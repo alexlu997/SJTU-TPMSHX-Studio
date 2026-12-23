@@ -10,9 +10,10 @@ function Row({name, value, cls = ''}: {name: string; value: string; cls?: string
 
 function Value({name, q, value, main = false, signed = false}: {name:string;q:Quantity;value:number;main?:boolean;signed?:boolean}) {
   const unit=q==='pressure'?'Pa':units[q]
+  const tiny=signed&&value!==0&&Math.abs(value)<.00005
   return <div className="row"><span>{name}</span>
     <strong className={main?'reading':''} title={`${value} ${unit}`} data-exact={value} data-unit={unit}>
-      {signed&&value>0?'+':''}{displayed(q,value).toFixed(4)} {units[q]}</strong>
+      {signed&&value>0?'+':''}{tiny?value.toExponential(3):displayed(q,value).toFixed(4)} {units[q]}</strong>
   </div>
 }
 

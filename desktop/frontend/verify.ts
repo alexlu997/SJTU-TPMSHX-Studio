@@ -1,7 +1,7 @@
 import {invoke} from '@tauri-apps/api/core'
 import {digest,holdNextDescriptor,transfers} from './mesh'
 import {defaultMap,type ColorMap} from './colormaps'
-import {groupTransfers} from './fieldGroups'
+import {groupTransfers,holdGroup} from './fieldGroups'
 import {crosses,intersect,overlap} from './leaders'
 import {bilinear,cell,idx,presets,weights,type Field,type Report} from './data'
 const q=(s:string)=>document.querySelector(s)
@@ -133,7 +133,7 @@ async function probe3D(shot:{x:number;y:number},lattice=false){
 }
 function checkToolbar(){
   const bar=q('.field-tools')!,{top,bottom}=bar.getBoundingClientRect()
-  assert(bar.scrollWidth<=bar.clientWidth,'toolbar overflow')
+  assert(bar.scrollWidth<=bar.clientWidth,`toolbar overflow: ${bar.scrollWidth}/${bar.clientWidth} ${bar.textContent}`)
   for(const item of bar.querySelectorAll(':scope > *,button')){
     const b=item.getBoundingClientRect()
     if(!b.width)continue
@@ -396,7 +396,12 @@ async function historyCheck(){
   const first = await select(1)
   await wait(()=>q('.plot canvas[height]'),'restored 2D')
   const pixels = await plots()
+  let resume!:()=>void
+  holdGroup(new Promise<void>(resolve=>{resume=resolve}))
+  const {described,discarded}=groupTransfers
+  click('压力');await wait(()=>groupTransfers.described===described+1,'held pressure')
   const second = await select(2)
+  resume();await wait(()=>groupTransfers.discarded===discarded+1,'discard old group')
   const shell = await capture(0,'S','Ts')
   choose('三维模式','晶格')
   const solid = await capture(1,'S','Ts')

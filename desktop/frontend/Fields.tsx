@@ -184,10 +184,10 @@ export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:
       <div className="seg" role="group" aria-label="物理量">{(Object.keys(quantities) as Quantity[]).map(q=>
         <button key={q} aria-pressed={quantity===q} onClick={()=>groups.choose(q)}>{quantities[q]}</button>)}</div>
       <div className="seg" role="group" aria-label="采样相">{!surface&&<button aria-pressed={sel===-1} onClick={()=>groups.set({sel:-1})}>{temp?'三相':'双相'}</button>}
-        {sides.map((s,i)=><button key={i} aria-label={s} aria-pressed={(surface?phase:sel)===i} onClick={()=>groups.set({phase:i,sel:surface?sel:i})}>{!surface&&i<2?'AB'[i]:s}</button>)}
+        {sides.map((s,i)=><button key={i} aria-label={s} aria-pressed={(surface?phase:sel)===i} onClick={()=>groups.set({phase:i,sel:surface&&sel===-1?-1:i})}>{!surface&&i<2?'AB'[i]:s}</button>)}
       </div>
       {surface?<><strong>显示为</strong><div className="seg" role="group" aria-label="三维模式">
-        {['外表面','晶格','剖切','二维'].map((s,i)=><button key={s} aria-pressed={mode===i} onClick={()=>{setMode(i);if(i===3&&sel>=0)groups.set({phase:sel});onPick(null)}}>{s}</button>)}
+        {['外表面','晶格','剖切','二维'].map((s,i)=><button key={s} aria-pressed={mode===i} onClick={()=>{setMode(i);onPick(null)}}>{s}</button>)}
       </div></>:<>
         <div className="seg">{['原始单元','连续插值'].map((s,i)=><button key={s} aria-pressed={smooth===!!i} onClick={()=>{
           setSmooth(!!i);if(probe)onPick(Object.assign([...probe] as Probe,probe,{smooth:!!i}))

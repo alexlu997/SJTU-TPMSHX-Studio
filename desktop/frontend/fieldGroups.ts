@@ -6,6 +6,8 @@ import {scalarPair,unpackGroup,type Descriptor,type Group,type Quantity} from '.
 
 export const groupTransfers={described:0,consumed:0,discarded:0,errors:0,lastHash:'',coldMs:{} as Record<string,number>}
 let flight=Promise.resolve()
+let gate:Promise<void>|undefined
+export function holdGroup(latch:Promise<void>){gate=latch}
 // There is only one group handle per Worker, even across view replacement.
 function createGroups(f:Field,refresh:()=>void){
   const cache={temperature:f,pressure:undefined as ReturnType<typeof scalarPair>|undefined,speed:undefined as ReturnType<typeof scalarPair>|undefined}
@@ -35,6 +37,7 @@ function createGroups(f:Field,refresh:()=>void){
       const start=performance.now()
       const d=await call<Descriptor>('describe_group',{id:f.job_id,resultId:f.result_id,group})
       groupTransfers.described++
+      if(testing&&gate){const latch=gate;gate=undefined;await latch}
       const discard=!state.live||d.job_id!==f.job_id||d.result_id!==f.result_id||d.group!==group
       const raw=await call<ArrayBuffer>('field_group',{id:d.resource_id,discard})
       if(discard){groupTransfers.discarded++;if(state.live)throw Error('物理场身份不匹配');return}
