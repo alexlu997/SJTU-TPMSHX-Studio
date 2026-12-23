@@ -139,6 +139,34 @@ async fn fields(
     Ok(Response::new(raw))
 }
 #[tauri::command]
+async fn describe_group(
+    id: String,
+    result_id: String,
+    group: block::Group,
+    generation: u32,
+    session: State<'_, Session>,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .describe_group(&id, &result_id, group)
+        .await
+}
+#[tauri::command]
+async fn field_group(
+    id: String,
+    discard: bool,
+    generation: u32,
+    session: State<'_, Session>,
+) -> Reply<Response> {
+    let raw = session
+        .current(generation)
+        .await?
+        .consume_group(&id, discard)
+        .await?;
+    Ok(Response::new(raw))
+}
+#[tauri::command]
 async fn describe_mesh(
     request: engine::MeshRequest,
     phase: String,
@@ -216,6 +244,8 @@ fn main() {
             describe,
             job,
             fields,
+            describe_group,
+            field_group,
             describe_mesh,
             mesh_bytes,
             show_files,
@@ -298,6 +328,65 @@ mod tests {
         let cfg = engine::fixture(dim - 2).unwrap();
         serde_json::from_value(json!({"preset":dim-2,"tpms":cfg["geometry"]["tpms"],"nx":cfg["solver"]["Nx"],"ny":cfg["solver"]["Ny"],"nz":cfg["solver"]["Nz"],"ta":cfg["fluid_A"]["T_in_K"],"tb":cfg["fluid_B"]["T_in_K"],
         "ua":cfg["fluid_A"]["u_mps"],"ub":cfg["fluid_B"]["u_mps"],"cell":cfg["geometry"]["L_cell_mm"],"wall":cfg["geometry"]["t_wall_mm"]})).unwrap()
+    }
+    fn exchange_file(id: &str) -> std::path::PathBuf {
+        assert!(block::token(id));
+        std::fs::read_dir(home().join("exchange"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join(format!("{id}.bin")))
+            .find(|p| p.is_file())
+            .unwrap()
+    }
+    async fn check_groups(service: &mut Worker, descriptor: &Value, temperature: &[u8]) {
+        use block::Group::*;
+        let job = descriptor["job_id"].as_str().unwrap();
+        let result = descriptor["result_id"].as_str().unwrap();
+        let end = descriptor["fields"][0]["offset_bytes"].as_u64().unwrap() as usize;
+        assert!(service
+            .describe_group("other", result, Speed)
+            .await
+            .is_err());
+        let old = service.describe_group(job, result, Pressure).await.unwrap();
+        let stale = old["resource_id"].as_str().unwrap();
+        let previous = exchange_file(stale);
+        assert!(service.describe_group(job, "wrong", Speed).await.is_err());
+        assert!(previous.is_file());
+        for group in [Pressure, Speed, VelocityA, VelocityB] {
+            let d = service.describe_group(job, result, group).await.unwrap();
+            let id = d["resource_id"].as_str().unwrap();
+            let file = exchange_file(id);
+            assert!(!previous.exists());
+            assert!(service.consume_group(stale, false).await.is_err());
+            assert!(service.consume(id, true).await.is_err());
+            assert!(service.consume_mesh(id, true).await.is_err());
+            assert_eq!(d["group"], json!(group));
+            assert_eq!(d["edges"], descriptor["edges"]);
+            assert_eq!(d["cell_shape"], descriptor["cell_shape"]);
+            let raw = service.consume_group(id, false).await.unwrap();
+            assert_eq!(d["byte_length"], raw.len());
+            assert_eq!(&raw[..end], &temperature[..end]);
+            assert!(!file.exists());
+            assert!(service.consume_group(id, false).await.is_err());
+        }
+        for fault in ["discard", "truncated", "invalid"] {
+            let d = service.describe_group(job, result, Speed).await.unwrap();
+            let id = d["resource_id"].as_str().unwrap();
+            let file = exchange_file(id);
+            if fault == "discard" {
+                assert!(service.consume_group(id, true).await.unwrap().is_empty());
+            } else {
+                let mut raw = std::fs::read(&file).unwrap();
+                if fault == "truncated" {
+                    raw.pop();
+                } else {
+                    raw[end..end + 8].copy_from_slice(&(-1f64).to_le_bytes());
+                }
+                std::fs::write(&file, raw).unwrap();
+                assert!(service.consume_group(id, false).await.is_err());
+            }
+            assert!(!file.exists());
+            assert!(service.consume_group(id, true).await.is_err());
+        }
     }
     #[tokio::test]
     #[ignore = "requires a configured Python interpreter and published native libraries"]
@@ -408,6 +497,7 @@ mod tests {
             assert_eq!(descriptor["byte_length"], bytes.len());
             assert!(service.consume(rid, false).await.is_err());
             assert_eq!(descriptor["dimension"], dim);
+            check_groups(&mut service, descriptor, &bytes).await;
             let mut bad = descriptor.clone();
             bad["fields"][1]["offset_bytes"] = json!(0);
             assert!(

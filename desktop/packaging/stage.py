@@ -1,4 +1,5 @@
 """Build a local Windows kit from clean sources and verified native images."""
+import argparse
 import hashlib
 import json
 import os
@@ -121,7 +122,26 @@ print(json.dumps({key: module.INTERFACE_VERSION for key, module in modules.items
     return records
 
 
-def stage():
+def stage_notices(kit):
+    place(DESKTOP / 'THIRD_PARTY_NOTICES.md', kit / 'THIRD_PARTY_NOTICES.md')
+    manifest = ROOT / 'engineering/native_build/notice-files.tsv'
+    with zipfile.ZipFile(kit / 'third-party-licenses.zip', 'x', zipfile.ZIP_DEFLATED) as archive:
+        for entry in manifest.read_text(encoding='utf-8').splitlines():
+            source, _ = entry.split('\t')
+            archive.write(ROOT / source, source)
+        modules = DESKTOP / 'node_modules'
+        dependencies = json.loads((DESKTOP / 'package.json').read_text(encoding='utf-8'))['dependencies']
+        packages = {name: modules / name for name in dependencies}
+        packages['scheduler'] = packages['react-dom'].resolve().parent / 'scheduler'
+        for package, directory in packages.items():
+            licenses = sorted(directory.glob('LICENSE*'))
+            if not licenses:
+                raise FileNotFoundError(f'Missing license for {package}')
+            for path in licenses:
+                archive.write(path, f'web/{package}/{path.name}')
+
+
+def stage(*, stage_only=False):
     tag = os.environ.get('TM1_DESKTOP_TAG', 'local')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', tag):
         raise ValueError('Invalid kit tag')
@@ -130,7 +150,7 @@ def stage():
         raise ValueError('Set TM1_SOURCE_REVISION to the expected full Worker commit ID')
     subprocess.run(['git', 'diff', '--quiet', revision, '--', 'src/tm1', 'main.py', 'examples/cases', 'LICENSE'],
                    cwd=ROOT, check=True)
-    nsis = find_nsis()
+    nsis = None if stage_only else find_nsis()
     output = OUTPUT / tag
     output.mkdir(parents=True, exist_ok=False)
     kit = output / 'stage'
@@ -155,9 +175,15 @@ def stage():
         'Do not use the results for engineering decisions.\n'
         'Requires Windows x64 with WebView2. This kit has no AI or optimization service.\n')
     print('Worker:', revision, 'Native:', records, flush=True)
+    if stage_only:
+        stage_notices(kit)
+        print('Run:', kit / 'TM1.exe', flush=True)
+        return
     subprocess.run([nsis, '/V3', '/INPUTCHARSET', 'UTF8', f'/DOUTPUT={output}', f'/DTAG={tag}',
                     DESKTOP / 'packaging/kit.nsi'], check=True)
 
 
 if __name__ == '__main__':
-    stage()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--stage-only', action='store_true', help='Create the runnable folder without NSIS.')
+    stage(stage_only=parser.parse_args().stage_only)

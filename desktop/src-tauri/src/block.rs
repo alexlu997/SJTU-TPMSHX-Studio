@@ -229,9 +229,246 @@ impl Layout {
         Ok(())
     }
 }
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Group {
+    Pressure,
+    Speed,
+    #[serde(rename = "velocity_A")]
+    VelocityA,
+    #[serde(rename = "velocity_B")]
+    VelocityB,
+}
+
+#[cfg_attr(test, derive(Default))]
+pub struct GroupLayout {
+    layout: Layout,
+    speed: bool,
+}
+impl GroupLayout {
+    pub fn check(v: &Value, job: &str, result: &str, group: Group) -> Reply<Self> {
+        let shape = v["cell_shape"].as_array().ok_or(INVALID)?;
+        let d = shape.len();
+        if !(2..=3).contains(&d)
+            || job.is_empty()
+            || result.is_empty()
+            || !v["resource_id"].as_str().is_some_and(token)
+            || !v["backend_version"].as_str().is_some_and(|s| !s.is_empty())
+        {
+            return Err(INVALID.into());
+        }
+        let axes = &["x", "y", "z"][..d];
+        let mut counts = Vec::new();
+        let mut edges = Vec::new();
+        let mut cells = 1usize;
+        let mut bytes = 0usize;
+        for (size, axis) in shape.iter().zip(axes) {
+            let n = size
+                .as_u64()
+                .filter(|n| (1..=(CAP / 8) as u64).contains(n))
+                .ok_or(INVALID)? as usize;
+            cells = cells
+                .checked_mul(n)
+                .filter(|n| *n <= CAP / 16)
+                .ok_or(INVALID)?;
+            counts.push(n + 1);
+            edges.push(json!({"axis":axis,"shape":[n+1],"offset_bytes":bytes}));
+            bytes += 8 * (n + 1);
+        }
+        let mut fields = Vec::new();
+        let mut add = |name: &str, component: Option<&str>, unit: &str, provenance: &str| {
+            fields.push(
+                json!({"name":name,"component":component,"unit":unit,"provenance":provenance,
+                "association":"cell-centered","shape":shape,"offset_bytes":bytes}),
+            );
+            bytes += cells * 8;
+        };
+        let side = match group {
+            Group::Pressure => {
+                for name in ["P_report_A", "P_report_B"] {
+                    add(name, None, "Pa", "stored");
+                }
+                None
+            }
+            Group::Speed => {
+                let source = if d == 2 {
+                    "derived_2d_hypot"
+                } else {
+                    "stored_3d"
+                };
+                for name in ["vmag_A", "vmag_B"] {
+                    add(name, None, "m/s", source);
+                }
+                None
+            }
+            Group::VelocityA | Group::VelocityB => {
+                let side = if matches!(group, Group::VelocityA) {
+                    "A"
+                } else {
+                    "B"
+                };
+                for (prefix, axis) in ["uc", "vc", "wc"].into_iter().zip(axes) {
+                    add(&format!("{prefix}{side}"), Some(axis), "m/s", "stored");
+                }
+                Some(side)
+            }
+        };
+        let expected = json!({
+            "format":"tm1.field-block/1", "resource_id":v["resource_id"], "job_id":job, "result_id":result,
+            "schema_version":"three_module_v1", "backend_version":v["backend_version"], "group":group,
+            "side":side, "dimension":d, "axis_order":axes, "cell_shape":shape, "length_unit":"m",
+            "dtype":"float64-le", "order":"C", "byte_length":bytes, "edges":edges, "fields":fields
+        });
+        if bytes > CAP || v != &expected {
+            return Err(INVALID.into());
+        }
+        Ok(Self {
+            layout: Layout {
+                bytes,
+                edges: counts,
+            },
+            speed: matches!(group, Group::Speed),
+        })
+    }
+    pub fn bytes(&self) -> usize {
+        self.layout.bytes
+    }
+    pub fn validate(&self, raw: &[u8]) -> Reply<()> {
+        self.layout.validate(raw)?;
+        if self.speed {
+            let start = self.layout.edges.iter().sum::<usize>() * 8;
+            if raw[start..]
+                .chunks_exact(8)
+                .any(|x| f64::from_le_bytes(x.try_into().unwrap()) < 0.)
+            {
+                return Err(INVALID.into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn descriptor(group: &str, shape: &[usize]) -> Value {
+        let dim = shape.len();
+        let axes = ["x", "y", "z"];
+        let mut offset = 0;
+        let mut edges = Vec::new();
+        for (i, n) in shape.iter().enumerate() {
+            edges.push(json!({"axis":axes[i],"shape":[n+1],"offset_bytes":offset}));
+            offset += (n + 1) * 8;
+        }
+        let (names, side, unit, source) = match group {
+            "pressure" => (vec!["P_report_A", "P_report_B"], None, "Pa", "stored"),
+            "speed" => (
+                vec!["vmag_A", "vmag_B"],
+                None,
+                "m/s",
+                if dim == 2 {
+                    "derived_2d_hypot"
+                } else {
+                    "stored_3d"
+                },
+            ),
+            "velocity_A" => (vec!["ucA", "vcA", "wcA"], Some("A"), "m/s", "stored"),
+            "velocity_B" => (vec!["ucB", "vcB", "wcB"], Some("B"), "m/s", "stored"),
+            _ => unreachable!(),
+        };
+        let mut fields = Vec::new();
+        for (i, name) in names.iter().take(dim).enumerate() {
+            fields.push(
+                json!({"association":"cell-centered","name":name,"component":side.map(|_| axes[i]),
+                "unit":unit,"provenance":source,"offset_bytes":offset,"shape":shape}),
+            );
+            offset += shape.iter().product::<usize>() * 8;
+        }
+        json!({"format":"tm1.field-block/1","job_id":"j","result_id":"r","resource_id":"a".repeat(32),
+            "schema_version":"three_module_v1","backend_version":"test","group":group,"side":side,
+            "dimension":dim,"axis_order":&axes[..dim],"cell_shape":shape,"length_unit":"m","dtype":"float64-le",
+            "order":"C","byte_length":offset,"edges":edges,"fields":fields})
+    }
+
+    #[test]
+    fn group_records_and_bytes() {
+        for shape in [&[2, 1][..], &[2, 1, 2][..]] {
+            for name in ["pressure", "speed", "velocity_A", "velocity_B"] {
+                let d = descriptor(name, shape);
+                let group = serde_json::from_value(json!(name)).unwrap();
+                let layout = GroupLayout::check(&d, "j", "r", group).unwrap();
+                let mut raw: Vec<u8> = shape
+                    .iter()
+                    .flat_map(|n| 0..=*n)
+                    .flat_map(|n| (n as f64).to_le_bytes())
+                    .collect();
+                let start = raw.len();
+                raw.resize(layout.bytes(), 0);
+                layout.validate(&raw).unwrap();
+                assert!(layout.validate(&raw[..raw.len() - 1]).is_err());
+                raw[start..start + 8].copy_from_slice(&(-1f64).to_le_bytes());
+                assert_eq!(layout.validate(&raw).is_err(), name == "speed");
+                raw[start..start + 8].copy_from_slice(&f64::NAN.to_le_bytes());
+                assert!(layout.validate(&raw).is_err());
+                raw[start..start + 8].fill(0);
+                raw[8..16].fill(0);
+                assert!(layout.validate(&raw).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn reject_invalid_group_descriptor() {
+        assert!(serde_json::from_value::<Group>(json!("velocity_S")).is_err());
+        let d = descriptor("velocity_A", &[2, 1]);
+        assert_eq!(d["byte_length"], 72);
+        assert!(GroupLayout::check(&d, "j", "r", Group::VelocityB).is_err());
+        for (path, value) in [
+            ("/format", json!("tm1.field-block/0")),
+            ("/side", json!("B")),
+            ("/group", json!("speed")),
+            ("/job_id", json!("other")),
+            ("/result_id", json!("wrong")),
+            ("/resource_id", json!("../x")),
+            ("/byte_length", json!(71)),
+            ("/cell_shape/0", json!(u64::MAX)),
+            ("/cell_shape/1", json!(0)),
+            ("/edges/1/offset_bytes", json!(0)),
+            ("/fields/0/name", json!("ucB")),
+            ("/fields/0/unit", json!("Pa")),
+            ("/fields/0/component", Value::Null),
+            ("/fields/0/association", json!("node-centered")),
+            ("/fields/0/provenance", json!("stored_3d")),
+            ("/fields/1/shape", json!([1, 2])),
+            ("/fields/1/offset_bytes", json!(40)),
+        ] {
+            let mut bad = d.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(
+                GroupLayout::check(&bad, "j", "r", Group::VelocityA).is_err(),
+                "{path}"
+            );
+        }
+        let mut scalar = descriptor("pressure", &[2, 1]);
+        scalar.as_object_mut().unwrap().remove("side");
+        assert!(GroupLayout::check(&scalar, "j", "r", Group::Pressure).is_err());
+    }
+
+    #[test]
+    fn group_block_cap_includes_edges() {
+        for (nx, valid) in [(645_277, true), (645_278, false)] {
+            let d = descriptor("velocity_B", &[nx, 2, 2]);
+            if valid {
+                assert_eq!(d["byte_length"], CAP);
+            }
+            assert_eq!(
+                GroupLayout::check(&d, "j", "r", Group::VelocityB).is_ok(),
+                valid
+            );
+        }
+    }
     #[test]
     fn bad_bytes() {
         let layout = Layout {

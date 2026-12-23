@@ -1,4 +1,4 @@
-use crate::block::{token, Layout, Pinned};
+use crate::block::{token, Group, GroupLayout, Layout, Pinned};
 use crate::mesh::MeshLayout;
 use crate::{
     bench,
@@ -236,6 +236,7 @@ pub enum MeshRequest {
 #[derive(Default)]
 struct Handles {
     live_field: Option<(String, Layout)>,
+    live_group: Option<(String, GroupLayout)>,
     live_mesh: Option<(String, MeshLayout)>,
 }
 fn take_live<T>(slot: &mut Option<(String, T)>, id: &str) -> Reply<T> {
@@ -336,6 +337,7 @@ impl Worker {
                 "geometry.export_lattice_mesh",
                 "result.export_surface_mesh",
                 "result.export_field_block",
+                "result.export_field_group",
                 "result.release_block",
                 "model.tpms_geometry",
                 "model.suggest_grid",
@@ -454,7 +456,14 @@ impl Worker {
             self.disconnect();
             return Err(format!("{OFFLINE}{}", result.err().unwrap_or_default()));
         }
-        result
+        // A duplicate is still owned by the first handle. Do not release it here.
+        let value = result?;
+        if let Some((id, _)) = &self.handles.live_group {
+            if value["resource_id"] == *id {
+                return Err("重复的交换资源标识".into());
+            }
+        }
+        Ok(value)
     }
     async fn exchange_rpc(&mut self, method: &str, params: Value) -> Reply<Value> {
         self.seq += 1;
@@ -675,9 +684,16 @@ impl Worker {
         }
         Ok(())
     }
+    async fn discard_group(&mut self) -> Reply<()> {
+        if let Some((id, _)) = self.handles.live_group.take() {
+            self.release(&id).await?
+        }
+        Ok(())
+    }
     async fn discard_all(&mut self) -> Reply<()> {
         let field = self.discard_field().await;
-        field.and(self.discard_mesh().await)
+        let group = self.discard_group().await;
+        field.and(group).and(self.discard_mesh().await)
     }
     fn completed_run(&self, id: &str) -> Reply<&CompletedRun> {
         self.completed
@@ -689,6 +705,48 @@ impl Worker {
             return Err("晶格与当前结果不匹配".into());
         }
         Ok(())
+    }
+    pub async fn describe_group(&mut self, job: &str, result: &str, group: Group) -> Reply<Value> {
+        if self.active() {
+            return Err("计算中暂停物理场切换".into());
+        }
+        if self.completed_run(job)?.result_id.as_deref() != Some(result) {
+            return Err("物理场与当前结果不匹配".into());
+        }
+        self.discard_group().await?;
+        let desc = self
+            .rpc(
+                "result.export_field_group",
+                json!({
+                    "job_id":job, "expected_result_id":result, "group":group
+                }),
+            )
+            .await?;
+        let id = desc["resource_id"]
+            .as_str()
+            .filter(|s| token(s))
+            .ok_or("交换标识无效")?;
+        if self
+            .handles
+            .live_field
+            .as_ref()
+            .is_some_and(|(f, _)| f == id)
+            || self
+                .handles
+                .live_mesh
+                .as_ref()
+                .is_some_and(|(m, _)| m == id)
+        {
+            return Err("重复的交换资源标识".into());
+        }
+        match GroupLayout::check(&desc, job, result, group) {
+            Ok(layout) => self.handles.live_group = Some((id.to_owned(), layout)),
+            Err(e) => {
+                self.release(id).await?;
+                return Err(e);
+            }
+        }
+        Ok(desc)
     }
     pub async fn describe_mesh(
         &mut self,
@@ -835,6 +893,11 @@ impl Worker {
         self.read_block(id, discard, layout.bytes, |raw| layout.validate(raw))
             .await
     }
+    pub async fn consume_group(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {
+        let layout = take_live(&mut self.handles.live_group, id)?;
+        self.read_block(id, discard, layout.bytes(), |raw| layout.validate(raw))
+            .await
+    }
     pub async fn consume_mesh(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {
         let layout = take_live(&mut self.handles.live_mesh, id)?;
         self.read_block(id, discard, layout.bytes, |raw| layout.validate(raw))
@@ -883,9 +946,9 @@ impl Worker {
     }
     pub async fn shutdown(&mut self) {
         self.exchange.take();
-        self.handles = Handles::default();
         let _ = timeout(Duration::from_secs(7), async {
             if self.connected {
+                let _ = self.discard_all().await;
                 let _ = self.rpc("sys.shutdown", json!({})).await;
             }
             self.child.stdin.take();
@@ -1013,6 +1076,7 @@ mod tests {
         for exit in [true, false] {
             let mut w = mock_worker();
             w.handles.live_field = Some(("f".into(), Layout::default()));
+            w.handles.live_group = Some(("g".into(), GroupLayout::default()));
             w.handles.live_mesh = Some(("m".into(), MeshLayout::default()));
             complete(&mut w, "old", true);
             w.job = json!({"state":"running"});
@@ -1033,6 +1097,7 @@ mod tests {
                     && w.job.is_null()
                     && w.exchange.is_none()
                     && w.handles.live_field.is_none()
+                    && w.handles.live_group.is_none()
                     && w.handles.live_mesh.is_none()
             );
             assert!(w.rpc("test", json!({})).await.is_err());
@@ -1047,8 +1112,14 @@ mod tests {
     fn isolated_handles() {
         let mut handles = Handles {
             live_field: Some((String::from("field"), Layout::default())),
+            live_group: Some((String::from("group"), GroupLayout::default())),
             live_mesh: Some((String::from("mesh"), MeshLayout::default())),
         };
+        assert!(take_live(&mut handles.live_group, "field").is_err());
+        assert!(take_live(&mut handles.live_group, "mesh").is_err());
+        assert!(take_live(&mut handles.live_field, "group").is_err());
+        take_live(&mut handles.live_group, "group").unwrap();
+        assert!(take_live(&mut handles.live_group, "group").is_err());
         assert!(take_live(&mut handles.live_field, "mesh").is_err());
         assert!(take_live(&mut handles.live_mesh, "field").is_err());
         take_live(&mut handles.live_mesh, "mesh").unwrap();
