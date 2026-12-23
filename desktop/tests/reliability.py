@@ -1,12 +1,15 @@
 """Inject faults only into an isolated installation and new test-owned runs."""
 from contextlib import contextmanager
 import argparse
+import io
 import json
 from pathlib import Path
 import struct
 import subprocess
 from time import monotonic
 from uuid import uuid4
+
+import h5py
 
 from installed_checks import (HERE, REPORTS, children, clean_env, install, kill_worker, post, processes,
                               sha, wait, window)
@@ -402,7 +405,14 @@ def faults(ui, result):
     original = json.loads(metrics.read_text(encoding='utf8'))
     mismatched = metrics.read_bytes().replace(original['source_result_id'].encode(), str(uuid4()).encode())
     outcomes = {}
+    pressure = ("rpc('describe_group',{id:'" + job + "',resultId:'" + original['source_result_id']
+                + "',group:'pressure'})")
+    damaged = io.BytesIO(data.read_bytes())
+    with h5py.File(damaged, 'r+') as result_file:
+        fields = json.loads(result_file['descriptor'][()])['mapping']['fields']['mapping']
+        result_file[fields['P_report_A']['array']][0, 0, 0] = float('nan')
     for name, file, bad, expected in [('hdf5', data, b'truncated', 'result.invalid'),
+                                       ('pressure', data, damaged.getvalue(), 'result.invalid'),
                                        ('metrics', metrics, b'{', '指标文件无效'),
                                        ('identity', metrics, mismatched,
                                         'result.identity_mismatch')]:
@@ -410,7 +420,9 @@ def faults(ui, result):
         file.rename(save)
         try:
             file.write_bytes(bad)
-            outcomes[name] = assert_error(ui, desc, expected)
+            outcomes[name] = assert_error(ui, pressure if name == 'pressure' else desc, expected)
+            if name == 'pressure':
+                assert 'P_report_A' in outcomes[name]
         finally:
             save.replace(file)
         assert not list(session_dir(ui).glob('*.bin'))

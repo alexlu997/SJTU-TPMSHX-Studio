@@ -439,6 +439,7 @@ impl Worker {
             let msg = match code {
                 "input.invalid" => "请检查结构参数、网格数量和入口工况",
                 "block.too_large" => "场数据超过 64 MiB，请减小网格",
+                "result.invalid" => "结果数据无效",
                 "result.identity_mismatch" => "结果与指标不匹配",
                 "block.io" => "交换文件读写失败",
                 "block.busy" => "交换空间不足，请稍后重试",
@@ -449,7 +450,7 @@ impl Worker {
                 _ => "计算服务未能完成请求",
             };
             if let Some(field) = error["data"]["details"]["field"].as_str() {
-                return Err(format!("{msg}（{field}）"));
+                return Err(format!("{msg}（{code} · {field}）"));
             }
             return Err(format!("{msg}（{code}）"));
         }
