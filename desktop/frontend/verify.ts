@@ -70,7 +70,8 @@ function checkLeaders(hasLegend:boolean,view='等轴'){
     const points=lines[i]
     const dot=bounds(tag.querySelector('circle')!)
     assert(box[2]>box[0]&&box[0]>=0&&box[1]>=0&&box[2]<=origin.width&&box[3]<=origin.height,'clipped port')
-    if(hasLegend)assert(tag.querySelectorAll('tspan').length===2&&tag.textContent?.match(/[←→↑↓⊙⊗]/g)?.length===1,'result port caption')
+    const linesExpected=q('.field-tools[data-quantity=temperature]')?2:1
+    if(hasLegend)assert(tag.querySelectorAll('tspan').length===linesExpected&&tag.textContent?.match(/[←→↑↓⊙⊗]/g)?.length===1,'result port caption')
     assert(points.length===3&&Math.abs(Math.abs(points[2][0]-points[1][0])-14)<.001&&points[1][1]===points[2][1]&&others.every(b=>!overlap(box,b)&&!overlap(dot,b)&&
       !crosses(points[0],points[1],b)&&!crosses(points[1],points[2],b)),'port collision: '+view+tag.getAttribute('data-port'))
     for(const [a,k,e] of lines.slice(0,i)){
@@ -145,6 +146,16 @@ async function openPalette(){
   trigger.click()
   await wait(()=>q('.palette [role=listbox]')&&q('.palette [role=switch]'),'open palette')
   assert(document.activeElement===q('.palette [aria-selected=true]'),'palette focus')
+  const dialog=q('#colormaps')!
+  assert(dialog.scrollWidth<=dialog.clientWidth,'settings overflow')
+  let bottom=0
+  for(const row of dialog.querySelectorAll('[role=switch],.setting')){
+    const b=row.getBoundingClientRect()
+    assert(b.top>=bottom&&row.scrollWidth<=row.clientWidth,'settings row: '+row.textContent)
+    bottom=b.bottom
+  }
+  const arrows=q('.plot')&&q('.field-tools[data-quantity=speed]')
+  assert(text('#colormaps').includes('速度方向箭头')===!!arrows,'arrow option visibility')
   return trigger
 }
 async function setShared(shared:boolean){
@@ -221,6 +232,11 @@ async function physical3D(restore:string){
 }
 async function physicalSlice(dim:number){
   const f=current().tm1Field
+  const size=()=>JSON.stringify(Array.from(document.querySelectorAll('.plot canvas'),e=>{
+    const {left,width,height}=e.getBoundingClientRect()
+    return [left,width,height]
+  }).slice(0,2))
+  const initial=size()
   click('压力');await wait(()=>text('.scale small')==='绝对压力 · 独立量程','pressure pair')
   checkToolbar()
   assert(document.querySelectorAll('.plot').length===2&&text('.scale b')==='P / kPa','pressure plots')
@@ -231,10 +247,19 @@ async function physicalSlice(dim:number){
   const trigger=await openPalette()
   click('A/B 统一量程');await wait(()=>text('.plots > .scale small')==='绝对压力 · 统一量程','shared pressure')
   click('A/B 统一量程');trigger.click();await wait(()=>!q('.palette [role=dialog]'),'close pressure')
-  click('速度');await wait(()=>document.querySelectorAll('.vectors path').length===4,'velocity arrows')
+  assert(size()===initial,'pressure resized the plots')
+  const before=groupTransfers.described
+  click('速度');await wait(()=>q('.field-tools[data-quantity=speed]'),'velocity pair')
+  await openPalette()
+  assert(size()===initial&&!q('.vectors')&&groupTransfers.described===before+Number(dim===2),'default speed layer')
+  click('速度方向箭头');await wait(()=>document.querySelectorAll('.vectors path').length===2,'velocity arrows')
+  const loaded=groupTransfers.described
+  assert(loaded===before+Number(dim===2)+2,'velocity side transfers')
   assert(text('.scale b')==='|u| / m/s'&&(dim===2||text('.hint').includes('面内矢量')),'velocity units')
-  await openPalette();click('速度方向箭头');await wait(()=>!q('.vectors'),'hide arrows')
-  click('速度方向箭头');trigger.click();await wait(()=>document.querySelectorAll('.vectors').length===2,'show arrows')
+  click('速度方向箭头');await wait(()=>!q('.vectors'),'hide arrows')
+  click('速度方向箭头');await wait(()=>document.querySelectorAll('.vectors').length===2,'show cached arrows')
+  assert(groupTransfers.described===loaded,'velocity cache miss')
+  click('速度方向箭头');trigger.click();await wait(()=>!q('.vectors')&&!q('#colormaps'),'close speed settings')
   const canvas=document.querySelectorAll('canvas')[1],b=canvas.getBoundingClientRect()
   canvas.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:b.x+b.width*.42,clientY:b.y+b.height*.38}))
   await wait(()=>text('.readings h3').includes('清除'),'velocity probe')
@@ -243,6 +268,46 @@ async function physicalSlice(dim:number){
   const values=Array.from(document.querySelectorAll<HTMLElement>('.all-values [data-exact]'),e=>Number(e.dataset.exact))
   assert(f===current().tm1Field,'field replaced')
   return {values,index:point().index.slice(0,dim)}
+}
+async function followDomains(){
+  const palette=await openPalette()
+  assert(text('[aria-label="晶格相"] [aria-pressed=true]')==='跟随','default geometry phase')
+  palette.click()
+  const before={...transfers}
+  choose('采样相','流体 A')
+  const a=await capture(1,'A','Ta')
+  assert(!q('.scale em'),'unexpected channel projection')
+  await probe3D(a,true)
+  choose('采样相','流体 B')
+  const b=await capture(1,'B','Tb')
+  assert(!q('[data-probe]')&&!q('.scale em'),'stale triangle or projection')
+  await probe3D(b,true)
+  assert(transfers.consumed===before.consumed+2,'missing channel meshes')
+  const warm={...transfers},rows=[]
+  for(const mode of [1,2]){
+    if(mode===2)choose('三维模式','剖切')
+    for(const [phase,field,label] of [['B','Tb','流体 B'],['A','Ta','流体 A']]){
+      choose('采样相',label)
+      const t=await capture(mode,phase,field)
+      if(phase==='A')assert(!q('[data-probe]'),'stale triangle on a cached channel')
+      for(const [name,code] of [['压力','P_report_'],['速度','vmag_']]){
+        click(name)
+        const shot=await capture(mode,phase,code+phase)
+        assert(!q('.scale em')&&shot.transfers.geometryHash===t.transfers.geometryHash&&
+          shot.transfers.geometryRebuilds===t.transfers.geometryRebuilds,'wrong channel')
+        rows.push({phase,mode,code:code+phase,hash:shot.transfers.displayHash,origin:shot.transfers.displayOrigin})
+      }
+      click('温度')
+      const restored=await capture(mode,phase,field)
+      assert(restored.transfers.geometryRebuilds===t.transfers.geometryRebuilds,'channel rebuilt on restore')
+    }
+    choose('采样相','固体')
+    const s=await capture(mode,'S','Ts')
+    assert(!q('.scale em')&&s.transfers.geometryHash===before.geometryHash,'solid cache')
+  }
+  choose('三维模式','晶格');await capture(1,'S','Ts')
+  for(const k of ['described','opened','consumed'] as const)assert(transfers[k]===warm[k],'cached mesh RPC: '+k)
+  return {a,b,rows}
 }
 async function checkScene(){
   const shell=await capture(0,'S','Ts'),shellProbe=await probe3D(shell)
@@ -285,14 +350,19 @@ async function checkScene(){
   await changeScale(defaultMap)
   assert(await changeScale('all')===solid.hash,'unstable scale restore')
   assert(solid.hash!==shell.hash,'identical mesh and shell')
+  const domains=await followDomains()
+  assert(new Set([solid,domains.a,domains.b].map(s=>s.transfers.geometryHash)).size===3,'duplicate geometry')
+  await openPalette();choose('晶格相','固体 S');palette.click()
+  const locked=await capture(1,'S','Ts')
+  assert(!q('.scale em'),'same-phase projection')
   click('流体 A')
   const recolored=await capture(1,'S','Ta'),recoloredProbe=await probe3D(recolored,true)
-  assert(solid.hash!==recolored.hash,'field did not change pixels')
+  assert(solid.hash!==recolored.hash&&text('.scale em').includes('流体 A 温度投影至固体壁面 S'),'field projection')
   click('固体')
   const restored=await capture(1,'S','Ts')
   click('流体 A')
   const repeated=await capture(1,'S','Ta')
-  const wire=solid.transfers
+  const wire=locked.transfers
   for(const [i,shot] of [recolored,restored,repeated].entries()){
     const t=shot.transfers
     assert(t.described===wire.described&&t.opened===wire.opened&&t.consumed===wire.consumed&&t.geometryRebuilds===wire.geometryRebuilds,'field change requested or rebuilt geometry')
@@ -302,7 +372,7 @@ async function checkScene(){
   assert(restored.transfers.displayHash===wire.displayHash&&repeated.transfers.displayHash===recolored.transfers.displayHash,'unstable recolor')
   await openPalette();choose('晶格相','流体 B');palette.click()
   const b=await capture(1,'B','Ta')
-  assert(b.hash!==recolored.hash,'phase did not change pixels')
+  assert(b.hash!==recolored.hash&&text('.scale em').includes('流体 B 通道域'),'channel projection')
   await openPalette();choose('晶格相','固体 S');palette.click()
   const again=await capture(1,'S','Ta')
   assert(again.transfers.geometryHash===wire.geometryHash&&again.transfers.displayHash===recolored.transfers.displayHash,'local and wire scalars differ')
@@ -335,7 +405,7 @@ async function checkScene(){
   choose('三维模式','剖切');const slice=await capture(2,'S','Ta')
   await probe3D(slice,true)
   const clipped=await physical3D('Ta')
-  return {shell,shellProbe,clip,solid,meshProbe,recolored,recoloredProbe,restored,repeated,b,again,exterior,lattice,clipped}
+  return {shell,shellProbe,clip,solid,meshProbe,domains,locked,recolored,recoloredProbe,restored,repeated,b,again,exterior,lattice,clipped}
 }
 type Wire = Report & {sha256:string}
 const current = () => window as unknown as {tm1Check:Wire;tm1Field:Field}
@@ -406,12 +476,12 @@ async function historyCheck(){
   choose('三维模式','晶格')
   const solid = await capture(1,'S','Ts')
   click('流体 A')
-  const recolored = await capture(1,'S','Ta')
+  const channel = await capture(1,'A','Ta')
   click('算例')
   await wait(()=>q('.plan > svg'),'return to draft')
   assert(JSON.stringify(before)===JSON.stringify(draft()) && q('.row .seg [aria-pressed=true]')?.textContent==='Diamond','draft lost')
   assert(list===text('.history'),'history changed')
-  return {first,second,pixels,shell,solid,recolored,before,after:draft()}
+  return {first,second,pixels,shell,solid,channel,before,after:draft()}
 }
 export async function verify(){
   const cases:unknown[]=[],report:Record<string,unknown>={passed:false,cases}

@@ -1,5 +1,5 @@
 import {call as invoke} from './bridge'
-import {useEffectEvent, useLayoutEffect, useState} from 'react'
+import {useEffectEvent, useLayoutEffect, useRef, useState} from 'react'
 import type {Field, Input} from './data'
 import type {Preview} from './Plan'
 import {fieldCodes} from './recolor'
@@ -14,6 +14,7 @@ type Descriptor={
 export type SurfaceData={descriptor:Descriptor;positions:Float32Array;normals:Float32Array;indices:Uint32Array;scalars?:Float32Array}
 export type Source={grid:Preview;input:Input;f?:never;field?:never}|{grid:Preview;f:Field;field:number;input?:never}
 type State={key:string;mesh?:SurfaceData;error?:string}
+type Cached={mesh:SurfaceData;lastHash:string;geometryHash:string}
 export const testing='__TM1_SELF_CHECK__' in window
 export const transfers={described:0,opened:0,consumed:0,discarded:0,pending:0,errors:0,
   lastHash:'',geometryHash:'',descriptor:null as Descriptor|null,
@@ -41,8 +42,22 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
   const key=enabled?JSON.stringify({request,phase,detail}):''
   const currentField=useEffectEvent(()=>f?fieldCodes[field]:undefined)
   const [state,set]=useState<State>({key:''})
+  // Only result meshes share a cache. Each run and detail has at most three phases.
+  const cache=useRef(new Map<string,Cached>())
+  useLayoutEffect(()=>()=>cache.current.clear(),[f,detail,enabled])
   useLayoutEffect(()=>{
     let active=true
+    function show(entry:Cached){
+      // Hashes identify the displayed wire block. Counters count only RPCs.
+      if(testing){
+        transfers.lastHash=entry.lastHash
+        transfers.geometryHash=entry.geometryHash
+        transfers.descriptor=entry.mesh.descriptor
+      }
+      set({key,mesh:entry.mesh})
+    }
+    const hit=cache.current.get(key)
+    if(hit){show(hit);return}
     set({key})
     if(!key)return
     async function load(){
@@ -67,13 +82,14 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
         if(!active)return
         if(!match||!(bytes instanceof ArrayBuffer)||bytes.byteLength!==d.byte_length)throw Error('晶格网格与当前算例或结果不匹配')
         const v=d.vertex_count,t=d.triangle_count
-        if(testing){
-          transfers.lastHash=await digest(bytes)
-          transfers.geometryHash=f?await digest(new Uint8Array(bytes,0,24*v+12*t)):transfers.lastHash
-          transfers.descriptor=d
-        }
-        if(active)set({key,mesh:{descriptor:d,positions:new Float32Array(bytes,0,3*v),normals:new Float32Array(bytes,12*v,3*v),
-          indices:new Uint32Array(bytes,24*v,3*t),scalars:f?new Float32Array(bytes,24*v+12*t,v):undefined}})
+        const lastHash=testing?await digest(bytes):''
+        const geometryHash=testing&&f?await digest(new Uint8Array(bytes,0,24*v+12*t)):lastHash
+        if(!active)return
+        const mesh={descriptor:d,positions:new Float32Array(bytes,0,3*v),normals:new Float32Array(bytes,12*v,3*v),
+          indices:new Uint32Array(bytes,24*v,3*t),scalars:f?new Float32Array(bytes,24*v+12*t,v):undefined}
+        const entry={mesh,lastHash,geometryHash}
+        if(f)cache.current.set(key,entry)
+        show(entry)
       }catch(e){transfers.errors++;if(active)set({key,error:String(e)})}
       finally{transfers.pending--}
     }

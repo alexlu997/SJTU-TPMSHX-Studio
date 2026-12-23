@@ -8,8 +8,8 @@ import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
-const {arrows,arrowLines}=await server.ssrLoadModule('/frontend/arrows.ts')
-const {tickLabels,unpackGroup}=await server.ssrLoadModule('/frontend/scalars.ts')
+const {arrows,arrowLines,velocityPlane}=await server.ssrLoadModule('/frontend/arrows.ts')
+const {rasterCells,tickLabels,unpackGroup}=await server.ssrLoadModule('/frontend/scalars.ts')
 const {maps,defaultMap,tables,colorIndex,extent}=await server.ssrLoadModule('/frontend/colormaps.ts')
 const {axisTarget,guides,projectAxis}=await server.ssrLoadModule('/frontend/guides.ts')
 const {flowSymbol,leaders,crosses,overlap,portArrow}=await server.ssrLoadModule('/frontend/leaders.ts')
@@ -101,22 +101,56 @@ test('physical ticks remain distinct at small spans and center constant values',
   assert.deepEqual(tickLabels('speed',[.1,.1],0),['0.10']);assert.equal(colorIndex(.1,[.1,.1]),128)
 })
 
+test('raw pixels match the rounded cell rectangles on nonuniform grids and collapsed cells',()=>{
+  const axes=[[0,.001,.19,.5,.99,1],[-1,-.5,.7,1]].map(a=>new Float64Array(a))
+  const g={axes,shape:[5,3,2]},values=Float64Array.from({length:30},(_,i)=>i)
+  for(const [w,h] of [[7,5],[240,66],[1301,300]])for(const map of maps){
+    const lut=new Uint32Array(tables[map].bytes.buffer)
+    const pixels=new Uint32Array(w*h),expected=new Uint32Array(w*h)
+    rasterCells(g,1,values,[0,29],lut,pixels,w,h)
+    const x=axes[0].map(v=>Math.round(v*w)),y=axes[1].map(v=>Math.round((1-(v+1)/2)*h))
+    for(let i=0;i<5;i++)for(let j=0;j<3;j++){
+      const rgba=lut[colorIndex(values[6*i+2*j+1],[0,29])]
+      for(let t=y[j+1];t<y[j];t++)for(let s=x[i];s<x[i+1];s++)expected[t*w+s]=rgba
+    }
+    assert.deepEqual(pixels,expected)
+  }
+})
+
+test('XY arrows retain only the selected plane when a velocity volume leaves the cache',()=>{
+  const u=new Float64Array([1,2,3,4,5,6,7,8]),v=u.map(n=>-n)
+  const [x,y]=velocityPlane({shape:[2,2,2]},1,[u,v])
+  assert.notEqual(x.buffer,u.buffer)
+  assert.notEqual(y.buffer,v.buffer)
+  assert.deepEqual([...x],[2,4,6,8])
+  assert.deepEqual([...y],[-2,-4,-6,-8])
+  const flat=velocityPlane({shape:[2,4]},0,[u,v])
+  assert.equal(flat[0],u)
+  assert.equal(flat[1],v)
+})
+
 test('sparse arrows use signed XY components, real centers, CSS spacing and the selected slice',()=>{
   for(const [nx,ny] of [[121,28],[132,31]]){
     const axes=[nx,ny].map(n=>Float64Array.from({length:n+1},(_,i)=>i/n))
     const g={axes,shape:[nx,ny,2]},u=new Float64Array(nx*ny*2),v=u.slice()
     for(let i=1;i<u.length;i+=2){u[i]=-3;v[i]=4}
-    const draw=k=>arrows(g,k,[u,v],540,135,5)
+    const draw=k=>arrows(g,velocityPlane(g,k,[u,v]),540,135,5)
     assert.equal(draw(0).length,0)
-    const items=draw(1);assert.equal(items.length,100)
+    const items=draw(1);assert.equal(items.length,36)
     for(const {x,y,dx,dy,index} of items){
-      assert.ok(Math.abs(x-(Math.floor(index/(2*ny))+.5)*540/nx)<1e-10)
-      assert.ok(Math.abs(y-135+(Math.floor(index/2)%ny+.5)*135/ny)<1e-10)
+      assert.ok(Math.abs(x-(Math.floor(index/ny)+.5)*540/nx)<1e-10)
+      assert.ok(Math.abs(y-135+(index%ny+.5)*135/ny)<1e-10)
       assert.equal(dx,-.6);assert.equal(dy,-.8)
     }
     const row=items.filter(a=>a.y===items[0].y)
-    assert.equal(row.length,20)
-    for(let i=1;i<row.length;i++)assert.ok(Math.abs(row[i].x-row[i-1].x-27)<5)
+    assert.equal(row.length,12)
+    for(let i=1;i<row.length;i++)assert.ok(Math.abs(row[i].x-row[i-1].x-45)<5)
+    for(const width of [940,1300,2560]){
+      const wide=arrows(g,velocityPlane(g,1,[u,v]),width,width/4,5)
+      assert.equal(new Set(wide.map(a=>a.x)).size,20)
+      assert.equal(new Set(wide.map(a=>a.y)).size,5)
+      assert.equal(wide.length,100)
+    }
     assert.doesNotMatch(arrowLines(items),/NaN|Infinity/)
     u.fill(5e-12);v.fill(0);assert.equal(draw(1).length,0)
   }

@@ -288,6 +288,20 @@ def check_physical(report, label, saved, cfg):
                 np.testing.assert_allclose(origin + np.array(v['weights']) @ values[v['indices']], row['value'],
                                            rtol=0, atol=1e-10)
             assert hashlib.sha256(values.tobytes()).hexdigest() == row['hash']
+    rows = scene['domains']['rows']
+    assert len(rows) == 8
+    for phase in 'AB':
+        channel = extract_lattice_mesh_native(topology=cfg.geometry.tpms, phase=phase, detail='low',
+                                              domain_m=tuple(a[-1] for a in edges), L_mm=cfg.geometry.L_cell_mm,
+                                              t_mm=cfg.geometry.t_wall_mm, delta=0, centers_m=centers)
+        for prefix in ('P_report_', 'vmag_'):
+            code = prefix + phase
+            values = fields[code]
+            origin = values.min()
+            samples = trilinear_sample_cell_field(values, centers, channel.positions)
+            digest = hashlib.sha256((samples - origin).astype('<f4')).hexdigest()
+            for mode in (1, 2):
+                assert dict(phase=phase, mode=mode, code=code, origin=origin, hash=digest) in rows
 
 
 def check_scene(report, label, saved, i):
@@ -316,16 +330,27 @@ def check_scene(report, label, saved, i):
             assert a[0] <= x <= a[-1] and j == min(np.searchsorted(a, x, side='right') - 1, len(a) - 2)
         np.testing.assert_array_equal([saved.fields[k][index] for k in ('Ta', 'Tb', 'Ts')], p['values'])
         assert ('vertex' in p) == (p is not scene['shellProbe'])
-    wire = scene['solid']['transfers']
+    for phase, field in [('A', 'Ta'), ('B', 'Tb')]:
+        shot = scene['domains'][phase.lower()]
+        assert shot['transfers']['descriptor']['field'] == field
+        meshes.append(check_mesh(shot, cfg, cfg.geometry.tpms, phase, saved, field))
+    wire = scene['locked']['transfers']
+    assert wire['consumed'] == solid['transfers']['consumed'] + 2
+    assert wire['descriptor'] == solid['transfers']['descriptor']
     for key in ('recolored', 'restored', 'repeated'):
         for attr in ('described', 'opened', 'consumed', 'geometryRebuilds', 'lastHash', 'geometryHash', 'descriptor'):
             assert scene[key]['transfers'][attr] == wire[attr]
     check_mesh(scene['recolored'], cfg, cfg.geometry.tpms, 'S', saved, 'Ta', scene['recoloredProbe'])
     assert scene['restored']['transfers']['displayHash'] == wire['displayHash']
-    for key, phase, field in [('solid', 'S', 'Ts'), ('b', 'B', 'Ta'), ('again', 'S', 'Ta')]:
-        assert scene[key]['transfers']['descriptor']['field'] == field
-        meshes.append(check_mesh(scene[key], cfg, cfg.geometry.tpms, phase, saved, field,
-                                 scene['meshProbe'] if key == 'solid' else None, clip if key == 'solid' else None))
+    assert solid['transfers']['descriptor']['field'] == 'Ts'
+    meshes.append(check_mesh(solid, cfg, cfg.geometry.tpms, 'S', saved, 'Ts', scene['meshProbe'], clip))
+    # The active wire seed stays Tb or Ts when the view projects Ta on a cached mesh.
+    for key, phase, seed in [('b', 'B', 'Tb'), ('again', 'S', 'Ts')]:
+        transfer = scene[key]['transfers']
+        assert transfer['descriptor']['field'] == seed
+        for counter in ('described', 'opened', 'consumed'):
+            assert transfer[counter] == wire[counter]
+        check_mesh(scene[key], cfg, cfg.geometry.tpms, phase, saved, 'Ta')
     assert report[label + ' cleanup'] == dict(geometries=0, textures=0)
     return meshes
 
@@ -345,16 +370,20 @@ def check_history(report, saved):
             assert desc[key] == original['wire']['descriptor'][key]
         assert desc['resource_id'] != original['wire']['descriptor']['resource_id']
     scene = report[report['cases'][1]['label'] + ' scene']
-    for key in ('shell', 'solid', 'recolored'):
+    for key in ('shell', 'solid'):
         assert history[key]['hash'] == scene[key]['hash']
-    solid, recolored = (history[k]['transfers'] for k in ('solid', 'recolored'))
-    for key in ('geometryHash', 'lastHash', 'described', 'opened', 'consumed', 'geometryRebuilds'):
-        assert solid[key] == recolored[key]
-    assert recolored['displayHash'] == scene['recolored']['transfers']['displayHash']
-    assert solid['descriptor']['job_id'] == history['second']['wire']['descriptor']['job_id']
+    solid, channel = (history[k]['transfers'] for k in ('solid', 'channel'))
+    assert history['channel']['hash'] == scene['domains']['a']['hash']
+    for key in ('described', 'opened', 'consumed', 'geometryRebuilds'):
+        assert channel[key] == solid[key] + 1
+    for transfer, original in [(solid, scene['solid']), (channel, scene['domains']['a'])]:
+        assert transfer['descriptor']['job_id'] == history['second']['wire']['descriptor']['job_id']
+        assert transfer['descriptor']['resource_id'] != original['transfers']['descriptor']['resource_id']
+        for key in ('geometryHash', 'lastHash', 'displayHash'):
+            assert transfer[key] == original['transfers'][key]
     cfg = reference(1)
-    check_mesh(history['recolored'], cfg, cfg.geometry.tpms, 'S', saved, 'Ta')
-    return check_mesh(history['solid'], cfg, cfg.geometry.tpms, 'S', saved, 'Ts')
+    return [check_mesh(history['solid'], cfg, cfg.geometry.tpms, 'S', saved, 'Ts'),
+            check_mesh(history['channel'], cfg, cfg.geometry.tpms, 'A', saved, 'Ta')]
 
 
 def check_job_inlets(job_file, inlets):
@@ -390,11 +419,13 @@ def check_webview(dest):
         if len(SHAPES[i]) == 3:
             meshes.extend(check_scene(report, item['label'], saved, i))
         if i == 1:
-            meshes.append(check_history(report, saved))
+            meshes.extend(check_history(report, saved))
         rows.append(row)
     stats = report['transfers']
     assert stats['consumed'] == len(meshes) and stats['discarded'] == 1
-    assert stats['opened'] == len(meshes) + 1 and stats['pending'] == stats['errors'] == 0
+    assert stats['described'] == stats['opened'] == len(meshes) + 1 and stats['pending'] == stats['errors'] == 0
+    groups = report['groupTransfers']
+    assert groups['described'] == groups['consumed'] + 1 and groups['discarded'] == 1 and not groups['errors']
     assert not any((dest / 'exchange').iterdir())
     assert not list((dest / 'runs').glob('*/tables/*'))
     return rows, meshes

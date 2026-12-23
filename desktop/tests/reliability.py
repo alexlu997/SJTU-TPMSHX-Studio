@@ -329,9 +329,10 @@ def check_settings(ui):
                                  ('ArrowDown', 40, 'Coolwarm')]:
         key(name, code)
         ui.until(f"document.activeElement.dataset.colormap==='{expected}'")
-    for _ in range(8):
+    for expected in ['各相统一温标', '低', '中', '高', '跟随', '流体 A', '流体 B', '固体 S', '端口标注']:
         key('Tab', 9)
         assert ui.js("!!document.activeElement.closest('[role=dialog]')")
+        assert ui.js("document.activeElement.textContent") == expected
     key('Home', 36)
     assert ui.js("document.activeElement.ariaLabel==='端口标注'&&q('.palette>button').dataset.colormap==='Coolwarm'")
     key('Escape', 27)

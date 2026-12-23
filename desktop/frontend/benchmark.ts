@@ -66,6 +66,8 @@ async function lattice(field:string){
   return {ms,triangles:Number(q('[data-triangles]')?.dataset.triangles)}
 }
 async function recolor(detail:string){
+  // Lock A to measure field changes on one geometry, including cross-phase projections.
+  await setting('晶格相','流体 A')
   const before={...transfers},intervals:number[]=[]
   // Start and finish on Ta, with a separate cold switch to Ts.
   for(let i=0;i<21;i++){
@@ -74,6 +76,7 @@ async function recolor(detail:string){
   }
   // Include any delayed mesh request in the counters, not in the timings.
   await new Promise(resolve=>setTimeout(resolve,200))
+  await setting('晶格相','跟随')
   const firstMs=intervals.shift()!,sorted=intervals.slice().sort((a,b)=>a-b)
   return {detail,firstMs,intervals,medianMs:(sorted[9]+sorted[10])/2,p95Ms:sorted[18],maxMs:sorted[19],
     described:transfers.described-before.described,opened:transfers.opened-before.opened,consumed:transfers.consumed-before.consumed,
@@ -83,14 +86,27 @@ async function physical(detail:string){
   const before={...transfers},cold:number[]=[],intervals:number[]=[]
   for(let i=0;i<24;i++){
     const [label,field]=[['压力','P_report_A'],['速度','vmag_A'],['温度','Ta']][i%3]
-    const ms=await latency(()=>click(label,'.tools'),()=>scene(1,field)&&transfers.displayField===field)
+    const ms=await latency(()=>click(label,'.tools'),()=>scene(1,field)?.dataset.phase==='A'&&transfers.displayField===field)
     if(i<3&&detail==='低')cold.push(ms);else intervals.push(ms)
   }
   const sorted=intervals.slice().sort((a,b)=>a-b),pct=(p:number)=>sorted[Math.ceil(p*sorted.length)-1]
   const deltas=Object.fromEntries((['described','opened','consumed','geometryRebuilds','shellBuilds','recolorCount'] as const).map(k=>[k,transfers[k]-before[k]]))
-  if(pct(.95)>=300||Object.entries(deltas).some(([k,v])=>v!==(k==='recolorCount'?24:0))||groupTransfers.consumed!==2||groupTransfers.errors)
+  if(pct(.95)>=100||Object.entries(deltas).some(([k,v])=>v!==(k==='recolorCount'?24:0))||groupTransfers.consumed!==2||groupTransfers.errors)
     throw Error('物理场切换异常：'+JSON.stringify(deltas))
   return {detail,cold,intervals,p50:pct(.5),p95:pct(.95),deltas,groups:{...groupTransfers}}
+}
+async function domains(detail:string){
+  const before={...transfers},rows=[]
+  for(const i of [1,2,0,1,2,0]){
+    const phase='ABS'[i],start=transfers.consumed
+    const ms=await latency(()=>click(phases[i],'.tools'),()=>scene(1,fieldCodes[i])?.dataset.phase===phase)
+    const rpc=transfers.consumed-start
+    if(rpc!==Number(rows.length<2)||q('.scale em'))throw Error('晶格相缓存异常：'+phase)
+    rows.push({phase,ms,rpc,triangles:Number(q('.scene')?.dataset.triangles)})
+  }
+  for(const k of ['described','opened','consumed','geometryRebuilds'] as const)
+    if(transfers[k]-before[k]!==(k==='geometryRebuilds'?6:2))throw Error('晶格切换异常：'+k)
+  return {detail,rows}
 }
 async function soak(){
   const rows=[]
@@ -160,6 +176,7 @@ export async function run(replay:()=>Promise<Field>){
         if(transfers[k]!==baseline[k])throw Error('剖切改变晶格：'+k)
       const switches:unknown[]=[];report.recolor=switches
       const fields:unknown[]=[];report.physical=fields
+      const domainSwitches:unknown[]=[];report.domains=domainSwitches
       const rotations:unknown[]=[];report.latticeRotation=rotations
       for(const detail of ['低','中','高']){
         if(detail!=='低'){
@@ -168,6 +185,7 @@ export async function run(replay:()=>Promise<Field>){
         }
         if(monitor.mode==='scene'||monitor.mode==='diamond'){
           fields.push(await physical(detail))
+          domainSwitches.push(await domains(detail))
           const row=await recolor(detail);switches.push(row)
           if(row.p95Ms>=300||row.described||row.opened||row.consumed||row.rebuilds||row.recolors!==21||transfers.pending||transfers.errors)
             throw Error(detail+'精细度重着色未通过')

@@ -11,13 +11,18 @@ export function holdGroup(latch:Promise<void>){gate=latch}
 // There is only one group handle per Worker, even across view replacement.
 function createGroups(f:Field,refresh:()=>void){
   const cache={temperature:f,pressure:undefined as ReturnType<typeof scalarPair>|undefined,speed:undefined as ReturnType<typeof scalarPair>|undefined}
-  let vector:{group:Group;values:Float64Array[]}|undefined
+  const vectors=new Map<Group,Float64Array[]>()
   const views={temperature:{phase:2,sel:-1,independent:false},pressure:{phase:0,sel:-1,independent:true},speed:{phase:0,sel:-1,independent:true}}
   const state={live:true,cache,quantity:'temperature' as Quantity,wanted:'temperature' as Quantity,warning:'',
     get scalar(){return cache[state.quantity]!},get view(){return views[state.quantity]},
     set(patch:Partial<typeof views.temperature>){Object.assign(state.view,patch);refresh()},
-    choose(q:Quantity){
+    choose(q:Quantity,followFluid=false){
       state.wanted=q;state.warning=''
+      // Keep the current fluid on a channel. Preserve a previous solid temperature selection.
+      if(followFluid&&state.view.phase<2&&views[q].phase<2){
+        views[q].phase=state.view.phase
+        if(views[q].sel!==-1)views[q].sel=state.view.phase
+      }
       if(cache[q])state.quantity=q
       else if(q!=='temperature')request(q)
       refresh()
@@ -32,8 +37,13 @@ function createGroups(f:Field,refresh:()=>void){
       if(!state.live)return
       const pair=group==='pressure'||group==='speed'
       if(pair&&cache[group])return
-      if(!pair&&vector?.group===group){sample?.(vector.values);return}
-      if(!pair)vector=undefined
+      if(!pair){
+        const hit=vectors.get(group)
+        if(hit){sample?.(hit);return}
+        // Both sides have the same layout. Release a large volume before the next transfer.
+        const other=vectors.get(group==='velocity_A'?'velocity_B':'velocity_A')
+        if(f.shape.length===3&&other&&other[0].buffer.byteLength>16*1024*1024)vectors.clear()
+      }
       const start=performance.now()
       const d=await call<Descriptor>('describe_group',{id:f.job_id,resultId:f.result_id,group})
       groupTransfers.described++
@@ -52,8 +62,8 @@ function createGroups(f:Field,refresh:()=>void){
         if(state.wanted===group)state.quantity=group
         refresh()
       }else{
-        vector={group,values:block.values}
-        sample?.(vector.values)
+        vectors.set(group,block.values)
+        sample?.(block.values)
       }
     }).catch(e=>{
       if(!state.live)return

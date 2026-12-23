@@ -1,15 +1,15 @@
-import {lazy,Suspense,useLayoutEffect,useRef,useState,type MouseEvent} from 'react'
+import {lazy,Suspense,useLayoutEffect,useMemo,useRef,useState,type MouseEvent} from 'react'
 import {observeSize,relative} from './dpi'
 import {Settings,Crosshair} from 'lucide-react'
 import {bilinear,weights,cell,center,idx,phases,span,reading,scalePoint,type Field,type Probe} from './data'
 import {colorIndex,defaultMap,maps,tables,type ColorMap,type Limits} from './colormaps'
-import {codes,displayed,quantities,tickLabels,units,type Quantity} from './scalars'
+import {codes,displayed,quantities,rasterCells,tickLabels,units,type Quantity} from './scalars'
 import type {Groups} from './fieldGroups'
-import {arrows,arrowLines} from './arrows'
+import {arrows,arrowLines,velocityPlane} from './arrows'
 const Surface=lazy(()=>import('./Surface'))
 
 type Colors={map:ColorMap;independent:boolean;quantity:Quantity}
-export type Display={phase:number;detail:number;ports:boolean;arrows:boolean}
+type Display={phase:-1|0|1|2;detail:number;ports:boolean;arrows:boolean}
 function Palette({map,select,independent,toggle,display,change,lattice,open,setOpen,quantity,slice}:Colors & {
   open:boolean;setOpen:(value:boolean)=>void;slice:boolean
   select:(m:ColorMap)=>void;toggle:()=>void;display:Display;change:(d:Display)=>void;lattice:boolean
@@ -49,8 +49,10 @@ function Palette({map,select,independent,toggle,display,change,lattice,open,setO
         const detail=key==='detail'
         return <div className="setting" key={key}>{detail?'晶格精细度':'晶格几何相'}
           <div className="seg" role="group" aria-label={detail?'精细度':'晶格相'}>
-            {(detail?['低','中','高']:['流体 A','流体 B','固体 S']).map((name,i)=><button key={i}
-              aria-pressed={display[key]===i} onClick={()=>change({...display,[key]:i})}>{name}</button>)}
+            {(detail?['低','中','高']:['跟随','流体 A','流体 B','固体 S']).map((name,i)=>{
+              const value=detail?i:i-1
+              return <button key={name} aria-pressed={display[key]===value} onClick={()=>change({...display,[key]:value})}>{name}</button>
+            })}
           </div></div>
       })}
       <button role="switch" aria-label="端口标注" aria-checked={display.ports} onClick={()=>change({...display,ports:!display.ports})}>端口标注<span/></button>
@@ -74,17 +76,17 @@ function Scale({map,independent,limits,small=false,value,quantity,projection}:Co
 
 function Vectors({f,groups,p,k,width}:{f:Field;groups:Groups;p:number;k:number;width:number}){
   const height=width*span(f.axes[1])/span(f.axes[0])
-  const [lines,setLines]=useState('')
+  const [plane,setPlane]=useState<Float64Array[]>()
   useLayoutEffect(()=>{
     let active=true
-    setLines('')
-    if(width)groups.vector(p,values=>{
-      if(active)setLines(arrowLines(arrows(f,k,values,width,height,groups.cache.speed!.ranges[p][1])))
-    })
+    setPlane(undefined)
+    groups.vector(p,values=>{if(active)setPlane(velocityPlane(f,k,values))})
     return ()=>{active=false}
-  },[f,groups,p,k,width,height])
+  },[f,groups,p,k])
+  const lines=useMemo(()=>plane&&width?arrowLines(arrows(f,plane,width,height,groups.cache.speed!.ranges[p][1])):'',
+    [f,groups,p,plane,width,height])
   return width>0&&lines?<svg className="vectors" aria-hidden="true" viewBox={`0 0 ${width} ${height}`}>
-    <path d={lines} stroke="#ffffffe0" strokeWidth="3.6"/><path d={lines} stroke="#142033" strokeWidth="1.55"/>
+    <path d={lines}/>
   </svg>:null
 }
 
@@ -108,28 +110,23 @@ function Grid({f,p,k,probe,onPick,smooth,map,independent,multi,width,ports,quant
   const [x,y]=f.axes,L=span(x),H=span(y),limits=independent?scalar.ranges[p]:scalar.limits
   const px=(v:number)=>(v-x[0])/L,py=(v:number)=>1-(v-y[0])/H
   useLayoutEffect(()=>{
-    const c=canvas.current!,ctx=c.getContext('2d')!,{bytes,css}=tables[map]
+    const c=canvas.current!,ctx=c.getContext('2d')!,lut=new Uint32Array(tables[map].bytes.buffer)
     hover.current!.hidden=true
     return observeSize(c,()=>{
       const b=c.getBoundingClientRect(),w=Math.round(b.width*devicePixelRatio),h=Math.round(b.height*devicePixelRatio)
       if(!w||!h)return
-      c.width=w;c.height=h
+      if(c.width!==w)c.width=w
+      if(c.height!==h)c.height=h
+      const image=ctx.createImageData(w,h),pixels=new Uint32Array(image.data.buffer)
       if(smooth){
         const xx=Array.from({length:w},(_,i)=>weights(x,x[0]+L*(i+.5)/w))
-        const image=ctx.createImageData(w,h)
-        const pixels=new Uint32Array(image.data.buffer),lut=new Uint32Array(bytes.buffer)
         let offset=0
         for(let j=0;j<h;j++){
           const yy=weights(y,y[0]+H*(1-(j+.5)/h))
           for(const xw of xx)pixels[offset++]=lut[colorIndex(bilinear(f,p,k,xw,yy,scalar),limits)]
         }
-        ctx.putImageData(image,0,0);return
-      }
-      const ux=x.map(v=>Math.round(px(v)*w)),uy=y.map(v=>Math.round(py(v)*h))
-      for(let i=0;i<f.shape[0];i++)for(let j=0;j<f.shape[1];j++){
-        ctx.fillStyle=css[colorIndex(scalar.values[p][idx(f,[i,j,k])],limits)]
-        ctx.fillRect(ux[i],uy[j+1],ux[i+1]-ux[i],uy[j]-uy[j+1])
-      }
+      }else rasterCells(f,k,scalar.values[p],limits,lut,pixels,w,h)
+      ctx.putImageData(image,0,0)
     })
   },[f,p,k,smooth,map,limits,scalar])
   function locate(e:MouseEvent<HTMLCanvasElement>,lock:boolean){
@@ -162,27 +159,30 @@ export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:
   const sides=phases.slice(0,scalar.values.length),temp=quantity==='temperature'
   const [smooth,setSmooth]=useState(false),[map,setMap]=useState<ColorMap>(defaultMap)
   const [mode,setMode]=useState(dim3?0:3)
-  const [display,setDisplay]=useState({phase:2,detail:0,ports:true,arrows:true})
+  const [display,setDisplay]=useState<Display>({phase:-1,detail:0,ports:true,arrows:false})
   const [open,setOpen]=useState(false)
   const surface=mode!==3
   const [k,setK]=useState(Math.floor((f.shape[2]??1)/2))
   const bounds=useRef<HTMLDivElement>(null),[w,setW]=useState(0)
-  const ratio=span(f.axes[0])/span(f.axes[1]),n=sel===-1?sides.length:1
+  // Keep the same cell scale for two and three panels, even at the height limit.
+  const ratio=span(f.axes[0])/span(f.axes[1]),n=sel===-1?phases.length:1
   useLayoutEffect(()=>{
-    if(!bounds.current)return
-    const obs=new ResizeObserver(([e])=>setW(Math.max(40,Math.min(e.contentRect.width-(temp?212:246),(e.contentRect.height-84-(n-1)*46)/n*ratio))))
+    if(surface||!bounds.current)return
+    const obs=new ResizeObserver(([e])=>setW(Math.max(40,Math.min(e.contentRect.width-246,(e.contentRect.height-84-(n-1)*46)/n*ratio))))
     obs.observe(bounds.current);return ()=>obs.disconnect()
-  },[surface,n,ratio,temp])
+  },[surface,n,ratio])
   const colors={map,independent,quantity},limits=independent?scalar.ranges[phase]:scalar.limits
   const vectors=!surface&&quantity==='speed'&&display.arrows
-  const projection=!temp&&surface&&mode!==0&&display.phase===2?`${phases[phase]} ${quantities[quantity]}投影至固体壁面 S`:undefined
+  const effectivePhase=display.phase===-1?phase:display.phase
+  const projection=surface&&mode!==0&&effectivePhase!==phase?
+    `${phases[phase]} ${quantities[quantity]}投影至${effectivePhase===2?'固体壁面 S':phases[effectivePhase]+' 通道域'}`:undefined
   const dimensions=`${f.topology} · ${f.axes.map(a=>+(1000*span(a)).toFixed(3)).join('×')} mm`
   const value=probe?reading(f,probe,phase,scalar):undefined
   return <>
     {groups.warning&&<div className="error" role="status">{groups.warning}</div>}
     <div className="tools field-tools" data-quantity={quantity} aria-busy={groups.wanted!==quantity}>
       <div className="seg" role="group" aria-label="物理量">{(Object.keys(quantities) as Quantity[]).map(q=>
-        <button key={q} aria-pressed={quantity===q} onClick={()=>groups.choose(q)}>{quantities[q]}</button>)}</div>
+        <button key={q} aria-pressed={quantity===q} onClick={()=>groups.choose(q,(mode===1||mode===2)&&display.phase===-1)}>{quantities[q]}</button>)}</div>
       <div className="seg" role="group" aria-label="采样相">{!surface&&<button aria-pressed={sel===-1} onClick={()=>groups.set({sel:-1})}>{temp?'三相':'双相'}</button>}
         {sides.map((s,i)=><button key={i} aria-label={s} aria-pressed={(surface?phase:sel)===i} onClick={()=>groups.set({phase:i,sel:surface&&sel===-1?-1:i})}>{!surface&&i<2?'AB'[i]:s}</button>)}
       </div>
@@ -201,7 +201,7 @@ export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:
     </div>
     <div className="field-body" ref={bounds}>
       {surface?<Suspense fallback={<p>正在准备三维视图…</p>}>
-        <Surface grid={f.grid} f={f} scalar={scalar} field={phase} mode={mode} display={display} settingsOpen={open} onPick={onPick} probe={probe} {...colors}
+        <Surface grid={f.grid} f={f} scalar={scalar} field={phase} mode={mode} display={{...display,phase:effectivePhase}} settingsOpen={open} onPick={onPick} probe={probe} {...colors}
           legend={<Scale {...colors} limits={limits} value={value} projection={projection}/>} />
       </Suspense>:
       <div className="plots" style={{width:w}}>
@@ -210,6 +210,6 @@ export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:
       </div>}
     </div>
     {!surface&&<div className="hint"><Crosshair/>{vectors&&dim3&&<span>面内矢量 (u, v) · 底色为三维速度幅值 |u|</span>}
-      {probe?<>原始单元（从 0 起）　{probe.slice(0,f.shape.length).join('，')}　{!(vectors&&dim3)&&sides.map((s,i)=>s+' '+displayed(quantity,scalar.values[i][idx(f,probe)]).toFixed(temp?2:4)+' '+units[quantity]).join('　')}<button onClick={()=>onPick(null)}>清除</button></>:vectors?null:smooth?'单元中心双线性插值 · 边界保持最近中心值 · 点击对照原值':'点击读取原始单元'+quantities[quantity]}</div>}
+      {probe?<>原始单元（从 0 起）　{probe.slice(0,f.shape.length).join('，')}　{!(vectors&&dim3)&&sides.map((s,i)=>s+' '+displayed(quantity,scalar.values[i][idx(f,probe)]).toFixed(temp?2:4)+' '+units[quantity]).join('　')}<button onClick={()=>onPick(null)}>清除</button></>:vectors&&dim3?null:smooth?'单元中心双线性插值 · 边界保持最近中心值 · 点击对照原值':'点击读取原始单元'+quantities[quantity]}</div>}
   </>
 }

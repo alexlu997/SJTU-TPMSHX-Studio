@@ -1,5 +1,5 @@
-import {extent,type Limits} from './colormaps'
-import type {Field} from './data'
+import {colorIndex,extent,type Limits} from './colormaps'
+import {idx,span,type Field} from './data'
 import {fieldCodes} from './recolor'
 
 export const quantities={temperature:'温度',pressure:'压力',speed:'速度'}
@@ -9,6 +9,21 @@ export type Scalars=Pick<Field,'values'|'ranges'|'limits'>
 export const codes={temperature:fieldCodes,pressure:['P_report_A','P_report_B'],speed:['vmag_A','vmag_B']}
 export const units={temperature:'K',pressure:'kPa',speed:'m/s'}
 export const displayed=(q:Quantity,v:number)=>q==='pressure'?v/1000:v
+
+// Round each physical edge once. Copy the first pixel row of each cell strip.
+export function rasterCells(f:Field,k:number,values:Float64Array,limits:Limits,lut:Uint32Array,
+  pixels:Uint32Array,w:number,h:number){
+  const [x,y]=f.axes,L=span(x),H=span(y)
+  const ux=x.map(v=>Math.round((v-x[0])/L*w)),uy=y.map(v=>Math.round((1-(v-y[0])/H)*h))
+  for(let j=0;j<f.shape[1];j++){
+    const start=uy[j+1]*w,end=uy[j]*w
+    if(start===end)continue
+    for(let i=0;i<f.shape[0];i++){
+      pixels.fill(lut[colorIndex(values[idx(f,[i,j,k])],limits)],start+ux[i],start+ux[i+1])
+    }
+    for(let offset=start+w;offset<end;offset+=w)pixels.copyWithin(offset,start,start+w)
+  }
+}
 export function tickLabels(q:Quantity,[lo,hi]:Limits,steps:number){
   const labels=Array.from({length:steps+1},(_,i)=>displayed(q,steps?hi-(hi-lo)*i/steps:lo))
   for(let digits=q==='temperature'?1:2;digits<=12;digits++){

@@ -1,7 +1,6 @@
 import {useLayoutEffect,useRef,useState,type ReactNode} from 'react'
 import * as T from 'three'
 import type {Case,Probe} from './data'
-import type {Display} from './Fields'
 import {gridMaterial,lattice,pick,planes,setClip,setScale,updateGridScalars,updateLatticeScalars,vertexValue} from './geometry'
 import {defaultMap,type ColorMap} from './colormaps'
 import {digest,phaseCodes,testing,transfers,useMesh,type Source} from './mesh'
@@ -17,7 +16,7 @@ function Options({items,index,select,name}:{items:string[];index:number;select:(
 }
 
 type Props=Source & {
-  setup?:Case;mode?:number;display?:Display;settingsOpen?:boolean;legend?:ReactNode
+  setup?:Case;mode?:number;display?:{phase:number;detail:number;ports:boolean};settingsOpen?:boolean;legend?:ReactNode
   map?:ColorMap;independent?:boolean;quantity?:Quantity;scalar?:Scalars;probe?:Probe|null;onPick?:(p:Probe|null)=>void
 }
 export default function Surface(props:Props){
@@ -50,7 +49,7 @@ export default function Surface(props:Props){
   },[grid,f,props.setup])
   useLayoutEffect(()=>{
     view.current?.measure();view.current?.mark(probe?.world)
-  },[probe,grid,clipping,props.settingsOpen,quantity])
+  },[probe,grid,clipping,props.settingsOpen,quantity,phase,field])
   const surface=useRef<{obj:T.Mesh<T.BufferGeometry,T.ShaderMaterial>;field?:string;origin?:number}>(undefined)
   useLayoutEffect(()=>{
     const v=view.current
@@ -86,13 +85,16 @@ export default function Surface(props:Props){
     return ()=>{active=false;transfers.displayHash='';transfers.displayField=''}
   },[grid,mesh,hasMesh,f,scalar,field,code,limits?.[0],failed])
   useLayoutEffect(()=>{
-    if(!probe||!surface.current||field===undefined)return
+    if(!probe||field===undefined)return
+    // A triangle pick belongs to one geometry, including when the next phase is cached.
+    if(probe.vertex&&!surface.current){onPick?.(null);return}
+    if(!surface.current)return
     const v=probe.vertex
     const value=v?vertexValue(surface.current.obj,v.indices,v.weights):undefined
     if(probe.phase!==field||v&&(v.field!==code||v.value!==value)){
       onPick?.(Object.assign([...probe] as Probe,probe,{phase:field,vertex:v&&{...v,field:code,value}}))
     }
-  },[probe,field,code,limits,onPick])
+  },[probe,field,code,limits,onPick,mesh])
   useLayoutEffect(()=>{
     const v=view.current,obj=surface.current?.obj
     if(!v||failed)return
