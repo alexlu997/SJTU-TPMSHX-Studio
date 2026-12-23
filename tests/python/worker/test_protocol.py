@@ -62,12 +62,13 @@ def test_catalog_handlers_and_validation():
     catalog = Catalog()
     assert set(catalog.operations) == {
         'protocol.hello', 'model.tpms_geometry', 'model.suggest_grid',
-        'model.tpms_point', 'case.resolve_inlet_flow', 'case.preflight',
-        'case.preview_grid', 'geometry.export_lattice_mesh',
-        'design.sensitivity_sweep', 'optimization.load_design',
-        'job.submit', 'job.status', 'job.events', 'job.pause', 'job.cancel',
-        'result.export_field_block', 'result.export_field_group',
-        'result.export_surface_mesh', 'result.release_block',
+        'model.tpms_point', 'case.normalize_config', 'case.resolve_inlet_flow',
+        'case.preflight', 'case.preview_grid', 'case.suggest_grid_from_config',
+        'geometry.export_lattice_mesh', 'design.sensitivity_sweep',
+        'optimization.load_design', 'job.submit', 'job.status', 'job.events',
+        'job.pause', 'job.cancel', 'result.export_field_block',
+        'result.export_field_group', 'result.export_surface_mesh',
+        'result.release_block',
     }
     assert catalog.routes == [
         'optimization.export_ntop', 'optimization.fine_check', 'optimization.repeat',

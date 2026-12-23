@@ -4,9 +4,11 @@ from math import isfinite
 from .framing import ProtocolError
 
 _OPERATIONS = {
+    'case.normalize_config': ('tm1.applications.worker.query.normalize_config', ('config',)),
     'case.preflight': ('tm1.applications.worker.query.preflight', ('config',)),
     'case.preview_grid': ('tm1.applications.worker.query.preview_grid', ('config',)),
     'case.resolve_inlet_flow': ('tm1.applications.worker.query.resolve_inlet_flow', ('config',)),
+    'case.suggest_grid_from_config': ('tm1.applications.worker.query.suggest_grid_from_config', ('config',)),
     'design.sensitivity_sweep': ('tm1.applications.design.sensitivity.sweep', ('topology', 'fixed', 'x_axis', 'y_axis', 'metric', 'steps')),
     'geometry.export_lattice_mesh': ('tm1.applications.worker.surface_mesh.export_lattice_mesh_handler', ('config', 'phase')),
     'job.cancel': ('tm1.applications.worker.control.cancel', ('job_id',)),
@@ -26,7 +28,9 @@ _OPERATIONS = {
 }
 
 _STRICT_ALLOWED = {
+    'case.normalize_config': {'config'},
     'case.preview_grid': {'config'},
+    'case.suggest_grid_from_config': {'config'},
     'geometry.export_lattice_mesh': {'config', 'phase', 'detail'},
     'result.export_field_block': {'job_id', 'expected_result_id'},
     'result.export_field_group': {'job_id', 'expected_result_id', 'group'},

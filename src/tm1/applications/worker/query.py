@@ -101,6 +101,14 @@ def preview_grid(config):
     except ValueError as exc:
         raise ProtocolError(-32000, 'input.invalid', str(exc), field='config') from exc
 
+def normalize_config(config):
+    from tm1.applications.worker.case_config import normalize_config as _normalize
+    return _normalize(config)
+
+def suggest_grid_from_config(config):
+    from tm1.applications.worker.case_config import suggest_grid_from_config as _suggest
+    return _suggest(config)
+
 def warm_geometry():
     from tm1.data_types.compute_config import GeometryConfig
     from tm1.physical_models.df_surrogate.predict import predict_K_cF
