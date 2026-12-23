@@ -1,6 +1,6 @@
 import {call as invoke} from './bridge'
 import {useEffectEvent, useLayoutEffect, useRef, useState} from 'react'
-import type {Field, Input} from './data'
+import type {Field, Case} from './data'
 import type {Preview} from './Plan'
 import {fieldCodes} from './recolor'
 
@@ -12,7 +12,7 @@ type Descriptor={
   vertex_count:number;triangle_count:number;byte_length:number
 }
 export type SurfaceData={descriptor:Descriptor;positions:Float32Array;normals:Float32Array;indices:Uint32Array;scalars?:Float32Array}
-export type Source={grid:Preview;input:Input;f?:never;field?:never}|{grid:Preview;f:Field;field:number;input?:never}
+export type Source={grid:Preview;input:Case;f?:never;field?:never}|{grid:Preview;f:Field;field:number;input?:never}
 type State={key:string;mesh?:SurfaceData;error?:string}
 type Cached={mesh:SurfaceData;lastHash:string;geometryHash:string}
 export const testing='__TM1_SELF_CHECK__' in window
@@ -38,8 +38,8 @@ let flight=Promise.resolve()
 export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabled:boolean){
   const {f,input,field,grid}=source
   const phase=phaseCodes[phaseIndex],detail=levels[detailIndex]
-  const request=f?{source:'result',job_id:f.job_id,result_id:f.result_id}:{source:'config',input}
-  const key=enabled?JSON.stringify({request,phase,detail}):''
+  const request=f?{source:'result',job_id:f.job_id,result_id:f.result_id}:{source:'config',config:input}
+  const key=enabled?JSON.stringify({request:input?.geometry??request,phase,detail}):''
   const currentField=useEffectEvent(()=>f?fieldCodes[field]:undefined)
   const [state,set]=useState<State>({key:''})
   // Only result meshes share a cache. Each run and detail has at most three phases.
@@ -69,7 +69,7 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
         transfers.described++
         const d=await invoke<Descriptor>('describe_mesh',{request:f?{...request,field:initial}:request,phase,detail})
         const match=d.format==='tm1.surface-mesh/0'&&d.source===request.source&&d.phase===phase&&d.detail===detail&&
-          d.topology===(f?.topology??input?.tpms)&&d.domain_m.every((v,i)=>Math.abs(v-grid.domain_m[i])<=1e-12)&&
+          d.topology===(f?.topology??input?.geometry.tpms)&&d.domain_m.every((v,i)=>Math.abs(v-grid.domain_m[i])<=1e-12)&&
           (!f||(d.result_id===f.result_id&&d.job_id===f.job_id&&d.field===initial))
         let bytes=new ArrayBuffer(0)
         if(d.resource_id!==null){

@@ -1,6 +1,6 @@
 import {useLayoutEffect,useRef,useState,type ReactNode} from 'react'
 import * as T from 'three'
-import type {Case,Probe} from './data'
+import type {Probe} from './data'
 import {gridMaterial,lattice,pick,planes,setClip,setScale,updateGridScalars,updateLatticeScalars,vertexValue} from './geometry'
 import {defaultMap,type ColorMap} from './colormaps'
 import {digest,phaseCodes,testing,transfers,useMesh,type Source} from './mesh'
@@ -16,7 +16,7 @@ function Options({items,index,select,name}:{items:string[];index:number;select:(
 }
 
 type Props=Source & {
-  setup?:Case;mode?:number;display?:{phase:number;detail:number;ports:boolean};settingsOpen?:boolean;legend?:ReactNode
+  mode?:number;display?:{phase:number;detail:number;ports:boolean};settingsOpen?:boolean;legend?:ReactNode
   map?:ColorMap;independent?:boolean;quantity?:Quantity;scalar?:Scalars;probe?:Probe|null;onPick?:(p:Probe|null)=>void
 }
 export default function Surface(props:Props){
@@ -42,11 +42,11 @@ export default function Surface(props:Props){
     }
   },[f,field,code,onPick])
   useLayoutEffect(()=>{
-    const v=viewport(target.current!,grid,h=>hit.current(h),()=>setFailed(true),f,props.setup)
+    const v=viewport(target.current!,grid,h=>hit.current(h),()=>setFailed(true),f,props.input)
     if(!v){setFailed(true);return}
     view.current=v
     return ()=>{v.dispose();view.current=undefined}
-  },[grid,f,props.setup])
+  },[grid,f,props.input])
   useLayoutEffect(()=>{
     view.current?.measure();view.current?.mark(probe?.world)
   },[probe,grid,clipping,props.settingsOpen,quantity,phase,field])

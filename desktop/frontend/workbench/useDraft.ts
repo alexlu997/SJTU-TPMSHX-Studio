@@ -1,64 +1,92 @@
 import {useEffect, useRef, useState} from 'react'
-import {call} from '../bridge'
-import {defaults, type Case, type Input, type Session} from '../data'
-import type {Preview} from '../Plan'
-import {request, type Form} from './SetupInspector'
+import {candidate, fields} from './caseDraft'
+import {preview, type Validated} from '../bridge'
+import type {Case, Session, Source, Template} from '../data'
+import type {Form} from './SetupInspector'
 
-const strings = (values: object) => Object.fromEntries(Object.entries(values).map(([k,v]) => [k, String(v)]))
+type Draft = {
+  source: Source
+  config: Case
+  raw: Form
+  gridMode: 'manual'|'auto'
+  recommend: boolean
+  revision: number
+}
 
 export function useDraft(session: Session | undefined, onEdit: () => void) {
-  const [preset, setPreset] = useState(2)
-  const [form, setForm] = useState<Form>({})
-  const [snapshot, setSnapshot] = useState<{grid: Preview; input: Input}>()
-  const [gridError, setGridError] = useState('')
-  const manualGrid = useRef(false)
-  const revision = useRef(0)
-  const [pending, setPending] = useState<{form: Form; autoGrid: boolean}>()
-  const c = session?.cases[preset]
+  const [draft,setDraft]=useState<Draft>()
+  const latest=useRef<Draft|undefined>(undefined)
+  const [saved,setSaved]=useState('')
+  const [validated,setValidated]=useState<Validated>()
+  const [gridError,setGridError]=useState('')
+  const sequence=useRef(0)
 
   function invalidate() {
-    revision.current++
-    setSnapshot(undefined)
+    sequence.current++
+    setValidated(undefined)
     setGridError('')
   }
-  function preview(next: Form, autoGrid: boolean) {
-    invalidate()
-    setPending({form: next, autoGrid})
+  function update(next: Omit<Draft,'revision'>) {
+    setGridError('')
+    const value={...next,revision:++sequence.current}
+    latest.current=value
+    setDraft(value)
   }
-  function change(key: string, value: string) {
-    setForm(prev => ({...prev, [key]: value}))
+  function replace(source: Source) {
+    setSaved(JSON.stringify(source.baseline))
+    setValidated(undefined)
+    update({source,config:source.baseline,raw:{},gridMode:source.kind==='file'?'manual':'auto',recommend:false})
+  }
+  function template({id,label,config}: Template) {
+    replace({kind:'template',id,label,baseline:config})
+  }
+  function reconnect(s: Session) {
+    if (latest.current) update(latest.current)
+    else template(s.cases.find(t=>t.id==='shanghai-2d')!)
+  }
+  function change(key:string,value:string) {
+    const prev=latest.current!
+    const counts=['nx','ny','nz'].includes(key)
+    const geometry=['tpms','cell','wall'].includes(key)
+    const gridMode=counts?'manual':prev.gridMode
+    update({...prev,raw:{...prev.raw,[key]:value},gridMode,recommend:gridMode==='auto'&&(geometry||prev.recommend)})
     onEdit()
-    if (['ta','tb','ua','ub'].includes(key)) return
-    if (['nx','ny','nz'].includes(key)) manualGrid.current = true
-    preview({...form, [key]: value}, !manualGrid.current)
   }
-  function reset(s: Session, i: number) {
-    const next = strings(defaults(s.cases[i]))
-    manualGrid.current = false
-    setPreset(i)
-    setForm(next)
-    preview(next, false)
+  function recommend() {
+    const prev=latest.current!
+    const raw={...prev.raw}
+    for (const k of ['nx','ny','nz']) delete raw[k]
+    update({...prev,raw,gridMode:'auto',recommend:true})
+    onEdit()
   }
-  useEffect(() => {
-    if (!c || !pending) return
-    const id = revision.current
-    const {ta,tb,ua,ub} = defaults(c)
-    const {form, autoGrid} = pending
-    const timer = setTimeout(async () => {
-      try {
-        const input = request(preset, {...form, ...strings({ta,tb,ua,ub})})
-        const {grid, solver} = await call<{grid: Preview; solver: Case['solver']}>('preview', {input, autoGrid})
-        if (id !== revision.current) return
-        if (grid.format !== 'tm1.grid-preview/0') throw Error('网格预览协议不匹配')
-        const counts = {nx: solver.Nx, ny: solver.Ny, nz: solver.Nz}
-        if (autoGrid && grid.axes && !grid.errors.length) setForm(prev => ({...prev, ...strings(counts)}))
-        setSnapshot({grid, input: {...input, ...counts}})
-      } catch (e) {
-        if (id === revision.current) setGridError(String(e))
-      }
-    }, 180)
-    return () => clearTimeout(timer)
-  }, [c, preset, pending])
 
-  return {preset, form, c, snapshot, gridError, reset, change, invalidate}
+  useEffect(()=>{
+    if (!session||!draft) return
+    const {revision}=draft
+    const timer=setTimeout(async()=>{
+      try {
+        const next=await preview(revision,candidate(draft),draft.recommend)
+        if (sequence.current!==revision||next.revision!==revision) return
+        const raw={...draft.raw}
+        if (draft.recommend) for (const k of ['nx','ny','nz']) delete raw[k]
+        latest.current={...draft,config:next.config,recommend:false,raw}
+        setValidated(next)
+      } catch (e) {
+        if (sequence.current===revision) setGridError(String(e))
+      }
+    },180)
+    return ()=>clearTimeout(timer)
+  },[session,draft])
+
+  const snapshot=validated?.revision===draft?.revision?validated:undefined
+  const c=snapshot?.config??draft?.config
+  const form:Form=c?{...Object.fromEntries(Object.entries(fields(c)).map(([k,v])=>[k,String(v)])),...draft?.raw}:{}
+  const dirty=!!draft&&(!snapshot||JSON.stringify(snapshot.config)!==saved)
+  function markSaved(revision:number) {
+    if (snapshot && sequence.current===revision && snapshot.revision===revision) setSaved(JSON.stringify(snapshot.config))
+  }
+  const stable=validated&&draft&&!gridError&&validated.config.geometry.tpms===form.tpms&&
+    validated.config.geometry.L_cell_mm===Number(form.cell)&&validated.config.geometry.t_wall_mm===Number(form.wall)
+  return {source:draft?.source,form,c,snapshot,display:stable?validated:undefined,gridError,dirty,
+    manual:draft?.gridMode==='manual',recommend,template,replace,reconnect,change,invalidate,markSaved}
 }

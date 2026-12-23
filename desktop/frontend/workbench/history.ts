@@ -1,11 +1,14 @@
 import {benchmark, call, fieldTimings} from '../bridge'
-import {unpack, type Field, type Job, type Metric, type Report, type Topology} from '../data'
+import {unpack, type Case, type Field, type Job, type Metric, type Report, type Topology} from '../data'
 import type {Preview} from '../Plan'
 
 // Retain the preview and summary, never the field buffers or mesh handles.
 export type Run = Readonly<{
   number: number
   label: string
+  config: Case
+  resolved: Case
+  templateId?: string
   job: Job
   topology: Topology
   grid: Preview

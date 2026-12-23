@@ -141,7 +141,7 @@ export async function run(replay:()=>Promise<Field>){
         const f=await replay();report.job={id:f.job_id,result:f.result_id,shape:f.shape,converged:f.converged,inletsK:f.inletsK,metrics:f.metrics}
       }else{
         q('.project>button')!.click();await wait(()=>q('.menu button'),'预设')
-        document.querySelectorAll<HTMLButtonElement>('.menu button')[3].click()
+        ;(q('[data-template-id="shanghai-3d"]') as HTMLButtonElement).click()
         await wait(()=>q('footer')?.textContent?.includes('53 × 24 × 24')&&q('.plan svg'),'上海三维')
         if(monitor.mode==='diamond'){
           click('Diamond');await frame();await wait(()=>q('footer')?.textContent?.includes('70 × 32 × 20')&&q('.plan svg')&&q('header .primary:not(:disabled)'),'Diamond')

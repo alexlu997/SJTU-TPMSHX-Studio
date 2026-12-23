@@ -3,7 +3,7 @@ import {digest,holdNextDescriptor,transfers} from './mesh'
 import {defaultMap,type ColorMap} from './colormaps'
 import {groupTransfers,holdGroup} from './fieldGroups'
 import {crosses,intersect,overlap} from './leaders'
-import {bilinear,cell,idx,presets,weights,type Field,type Report} from './data'
+import {bilinear,cell,idx,weights,type Field,type Report} from './data'
 const q=(s:string)=>document.querySelector(s)
 const text=(s:string)=>q(s)?.textContent||''
 function assert(ok:unknown,what:string){if(!ok)throw new Error(what)}
@@ -490,11 +490,15 @@ export async function verify(){
     await checkDraft()
     click('TPMS 晶格');await wait(()=>text('.plan').includes('二维算例没有三维晶格'),'2D guard')
     click('端口布局');await wait(()=>q('.plan > svg'),'layout')
+    const ids=['air-2d','air-3d','shanghai-2d','shanghai-3d']
     const shapes=[[121,28],[17,17,17],[132,31],[53,24,24]]
     for(const [ordinal,i] of [0,1,2,3,1].entries()){
-      const isDiamond=ordinal===4,label=isDiamond?'Diamond 3D':presets[i],shape=isDiamond?[23,23,23]:shapes[i],dim3=shape.length===3
-      ;(q('.project>button') as HTMLElement).click();await wait(()=>q('.menu button'),'presets');(document.querySelectorAll('.menu button')[i] as HTMLElement).click()
-      await wait(()=>text('.project').includes(presets[i])&&text('footer').includes(shapes[i].join(' × '))&&q('.plan > svg'),label+' preview')
+      ;(q('.project>button') as HTMLElement).click();await wait(()=>q('.menu button'),'presets')
+      const template=q('[data-template-id="'+ids[i]+'"]') as HTMLButtonElement
+      const name=template.querySelector('span')!.textContent!
+      const isDiamond=ordinal===4,label=isDiamond?'Diamond 3D':name,shape=isDiamond?[23,23,23]:shapes[i],dim3=shape.length===3
+      template.click()
+      await wait(()=>text('.project').includes(name)&&text('footer').includes(shapes[i].join(' × '))&&q('.plan > svg'),label+' preview')
       assert(document.querySelectorAll('[data-face]').length===4,'ports')
       assert(document.querySelectorAll('.plan pattern path').length===(dim3?6:2),'CAD sections')
       checkPortArrows()

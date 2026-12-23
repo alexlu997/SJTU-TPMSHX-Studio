@@ -1,4 +1,5 @@
 import {Box, Cpu, History, X} from 'lucide-react'
+import {fluids} from '../data'
 import {qualification, type Run} from './history'
 
 type Props = {
@@ -23,12 +24,12 @@ export function HistoryRail({version, runs, selected, busy, setup, select, close
       {runs.map(run => {
         const s = run.summary
         const grid = (s?.shape ?? run.grid.actual_shape)?.join('×')
-        const title = `#${run.number} ${run.label} · ${run.topology} · ${grid}`
+        const title = `#${run.number} ${run.label} · ${run.topology} · ${grid} · ${fluids(run.config)}`
         return <button key={run.job.id} data-job={run.job.id} data-run={run.number}
           aria-pressed={selected?.number === run.number} disabled={busy}
           onClick={() => select(run)} title={title}>
           <span className="run-title"><b>#{run.number}</b><strong>{run.label}</strong><small>{grid}</small></span>
-          <small>{run.topology}</small>
+          <small>{run.topology} · {fluids(run.config)}</small>
           {s ? <>
             <span className="quantity">Q {s.q.value?.toFixed(2) ?? '—'} {s.q.unit}</span>
             <span className="run-badges">

@@ -1,10 +1,11 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod bench;
 mod block;
+mod case_file;
 mod engine;
 mod mesh;
 mod tree;
-use engine::{home, Inputs, Reply, Worker};
+use engine::{home, Reply, Worker};
 use serde_json::{json, Value};
 use tauri::{ipc::Response, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::Mutex;
@@ -20,6 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[derive(Default)]
 struct Session {
     worker: Mutex<Option<Worker>>,
+    dialog: Mutex<()>,
     watch: tree::Watch,
 }
 impl Session {
@@ -100,8 +102,17 @@ async fn connect(app: tauri::AppHandle, session: State<'_, Session>) -> Reply<Va
     Ok(json!({"generation":worker.generation,"hello":worker.hello,"cases":worker.cases}))
 }
 #[tauri::command]
-async fn simulate(input: Inputs, generation: u32, session: State<'_, Session>) -> Reply<Value> {
-    session.current(generation).await?.start_run(input).await
+async fn simulate(
+    config: Value,
+    revision: u32,
+    generation: u32,
+    session: State<'_, Session>,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .start_run(revision, config)
+        .await
 }
 #[tauri::command]
 async fn job(action: String, generation: u32, session: State<'_, Session>) -> Reply<Value> {
@@ -109,16 +120,62 @@ async fn job(action: String, generation: u32, session: State<'_, Session>) -> Re
 }
 #[tauri::command]
 async fn preview(
-    input: Inputs,
+    config: Value,
+    revision: u32,
     auto_grid: bool,
     generation: u32,
     session: State<'_, Session>,
 ) -> Reply<Value> {
-    session
+    let mut worker = session.current(generation).await?;
+    worker.validated = None;
+    let mut snapshot = worker.preview(config, auto_grid).await?;
+    worker.validated = Some((revision, snapshot.clone()));
+    snapshot["revision"] = json!(revision);
+    Ok(snapshot)
+}
+#[tauri::command]
+async fn import_case(
+    window: tauri::WebviewWindow,
+    generation: u32,
+    session: State<'_, Session>,
+) -> Reply<Value> {
+    let _dialog = session
+        .dialog
+        .try_lock()
+        .map_err(|_| "请先关闭文件对话框")?;
+    let Some(path) = case_file::choose(&window, false).await? else {
+        return Ok(Value::Null);
+    };
+    let config = case_file::read(&path)?;
+    let snapshot = session
         .current(generation)
         .await?
-        .preview(input, auto_grid)
-        .await
+        .preview(config, false)
+        .await?;
+    Ok(json!({"label":path.file_name().unwrap().to_string_lossy(),"config":snapshot["config"]}))
+}
+#[tauri::command]
+async fn export_case(
+    window: tauri::WebviewWindow,
+    generation: u32,
+    revision: u32,
+    config: Value,
+    session: State<'_, Session>,
+) -> Reply<Value> {
+    let _dialog = session
+        .dialog
+        .try_lock()
+        .map_err(|_| "请先关闭文件对话框")?;
+    let Some(path) = case_file::choose(&window, true).await? else {
+        return Ok(Value::Null);
+    };
+    let snapshot = session
+        .current(generation)
+        .await?
+        .checked(revision, config)
+        .await?;
+    case_file::write(&path, &snapshot["config"])?;
+    Ok(json!({"label":path.file_name().unwrap().to_string_lossy(),"revision":revision}))
 }
 #[tauri::command]
 async fn describe(id: String, generation: u32, session: State<'_, Session>) -> Reply<Value> {
@@ -240,6 +297,8 @@ fn main() {
             bench::bench_monitor,
             bench::record_bench,
             simulate,
+            import_case,
+            export_case,
             preview,
             describe,
             job,
@@ -324,10 +383,10 @@ mod tests {
         }
         panic!("worker did not finish")
     }
-    fn example(dim: u8) -> Inputs {
-        let cfg = engine::fixture(dim - 2).unwrap();
-        serde_json::from_value(json!({"preset":dim-2,"tpms":cfg["geometry"]["tpms"],"nx":cfg["solver"]["Nx"],"ny":cfg["solver"]["Ny"],"nz":cfg["solver"]["Nz"],"ta":cfg["fluid_A"]["T_in_K"],"tb":cfg["fluid_B"]["T_in_K"],
-        "ua":cfg["fluid_A"]["u_mps"],"ub":cfg["fluid_B"]["u_mps"],"cell":cfg["geometry"]["L_cell_mm"],"wall":cfg["geometry"]["t_wall_mm"]})).unwrap()
+    async fn run_case(worker: &mut Worker, config: Value) -> Reply<Value> {
+        let snapshot = worker.preview(config.clone(), false).await?;
+        worker.validated = Some((1, snapshot));
+        worker.start_run(1, config).await
     }
     fn exchange_file(id: &str) -> std::path::PathBuf {
         assert!(block::token(id));
@@ -396,14 +455,13 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let solver = json!({"Nx":nx,"Ny":ny,"Nz":nz});
-            assert_eq!(service.cases[i]["solver"], solver);
-            let d = i as u8 + 2;
-            let manual = service.preview(example(d), false).await.unwrap();
+            let id = service.cases[i]["id"].as_str().unwrap().to_owned();
+            let fixed = engine::fixture(&id);
+            let manual = service.preview(fixed.clone(), false).await.unwrap();
             assert_eq!(manual["grid"]["ports"].as_array().unwrap().len(), 4);
-            assert_eq!(manual["solver"], engine::fixture(d - 2).unwrap()["solver"]);
-            let auto = service.preview(example(d), true).await.unwrap();
-            assert_eq!(auto["solver"], solver);
+            assert_eq!(manual["config"], fixed);
+            let auto = service.preview(fixed, true).await.unwrap();
+            assert_eq!(auto["config"], service.cases[i]["config"]);
             assert_eq!(
                 auto["grid"]["actual_shape"],
                 if nz == 1 {
@@ -414,16 +472,29 @@ mod tests {
             );
         }
         for auto in [false, true] {
-            let mut invalid = example(4);
-            invalid.wall = invalid.cell / 2.;
+            let mut invalid = engine::fixture("shanghai-2d");
+            invalid["geometry"]["t_wall_mm"] = json!(3.5);
             assert!(service.preview(invalid, auto).await.is_err());
         }
+        let mut mass = engine::fixture("shanghai-2d");
+        mass["fluid_B"]["mass_flow_kg_s"] = json!(0.025);
+        mass["fluid_B"]["u_mps"] = json!(0.);
+        let preview = service.preview(mass.clone(), false).await.unwrap();
+        assert_eq!(preview["config"], mass);
+        assert!(preview["resolved"]["fluid_B"]["u_mps"].as_f64().unwrap() > 0.);
+        service.validated = Some((7, preview));
+        assert!(service.checked(7, mass.clone()).await.is_ok());
+        assert!(service.start_run(6, mass.clone()).await.is_err());
+        mass["fluid_A"]["T_in_K"] = json!(411.);
+        assert!(service.start_run(7, mass.clone()).await.is_err());
+        mass["fluid_B"]["type"] = json!("sco2");
+        assert!(service.start_run(7, mass).await.unwrap_err().contains("A3"));
         // Shanghai Diamond high exceeds the former three-million-triangle cap.
-        let mut input = example(5);
-        input.tpms = "Diamond".into();
+        let mut config = engine::fixture("shanghai-3d");
+        config["geometry"]["tpms"] = "Diamond".into();
         let high = service
             .describe_mesh(
-                engine::MeshRequest::Config { input },
+                engine::MeshRequest::Config { config },
                 "S".into(),
                 "high".into(),
             )
@@ -434,16 +505,26 @@ mod tests {
         let payload = service.consume_mesh(high_id, false).await.unwrap();
         assert_eq!(high["byte_length"], payload.len());
         drop(payload);
-        let mut invalid = example(2);
-        invalid.wall = invalid.cell;
-        assert!(service.start_run(invalid).await.is_err());
-        service.start_run(example(2)).await.unwrap();
-        assert!(service.start_run(example(3)).await.is_err());
+        let mut invalid = engine::fixture("air-2d");
+        invalid["geometry"]["t_wall_mm"] = json!(7);
+        assert!(service.start_run(1, invalid).await.is_err());
+        run_case(&mut service, engine::fixture("air-2d"))
+            .await
+            .unwrap();
+        assert!(service
+            .start_run(1, engine::fixture("air-3d"))
+            .await
+            .is_err());
         service.control("cancel").await.unwrap();
         assert_eq!(terminal(&mut service).await["state"], "cancelled");
         let mut history = vec![];
         for dim in [3, 2] {
-            service.start_run(example(dim)).await.unwrap();
+            run_case(
+                &mut service,
+                engine::fixture(if dim == 3 { "air-3d" } else { "air-2d" }),
+            )
+            .await
+            .unwrap();
             if dim == 2 {
                 service.control("pause").await.unwrap();
                 let paused = terminal(&mut service).await;
@@ -465,7 +546,9 @@ mod tests {
             if dim == 3 {
                 let preview = service
                     .describe_mesh(
-                        engine::MeshRequest::Config { input: example(3) },
+                        engine::MeshRequest::Config {
+                            config: engine::fixture("air-3d"),
+                        },
                         "A".into(),
                         "low".into(),
                     )

@@ -2,13 +2,21 @@ import type { Preview } from './Plan'
 import type { Scalars } from './scalars'
 import {extent,type Limits} from './colormaps'
 export type Topology = 'Gyroid'|'Diamond'
-export type Input = {preset:number;tpms:Topology} & Record<string,number|string>
+export const fluidNames = {air:'空气', water:'水', sco2:'sCO₂', co2:'CO₂'}
+type Inlet = { type:keyof typeof fluidNames; T_in_K:number; u_mps:number; P_in_Pa:number; mass_flow_kg_s:number|null }
+type Port = {dir:number; uniform_inlet_2d:boolean} & Record<string,number|boolean|null>
 export type Case = {
-  geometry: { tpms:Topology; L_cell_mm:number; t_wall_mm:number; L_dom_m:number; H_dom_m:number; Lz_m?:number };
-  fluid_A: Inlet; fluid_B: Inlet; solver:{Nx:number;Ny:number;Nz:number}
+  geometry: {tpms:Topology; L_cell_mm:number; t_wall_mm:number; k_s_W_mK:number; L_dom_m:number; H_dom_m:number; Lz_m:number|null; delta_levelset:number}
+  fluid_A: Inlet; fluid_B: Inlet; bc_A:Port; bc_B:Port
+  solver:{Nx:number;Ny:number;Nz:number} & Record<string,number|string|boolean|null>
+  flags:{temp_unit:string;variable_rho_cp:boolean}; extrap:{allow:boolean}; envelope_mode:string
+  zones:Record<string,unknown>; df_mode:string; sco2_nu:Record<string,unknown>
 }
-type Inlet = { type:string; T_in_K:number; u_mps:number; P_in_Pa:number }
-export type Session = { generation:number; cases:Case[]; hello:{ protocol:string; package_version:string; native_libraries:{name:string}[] } }
+export type Template = {id:string;label:string;config:Case}
+export type Source = {kind:'file';label:string;baseline:Case} | {kind:'template';id:string;label:string;baseline:Case}
+export function fluids(c:Case){return fluidNames[c.fluid_A.type]+'–'+fluidNames[c.fluid_B.type]}
+export function counts({Nx,Ny,Nz}:Case['solver']){return Nz>1?[Nx,Ny,Nz]:[Nx,Ny]}
+export type Session = { generation:number; cases:Template[]; hello:{ protocol:string; package_version:string; native_libraries:{name:string}[] } }
 export type Job = { id:string; state:string; resumeFailed?:boolean; warnings:{message:string}[]; progress:number|null; error?:string }
 export type Metric = {value:number|null;unit:string;status:string}
 export type Field = {
@@ -18,7 +26,6 @@ export type Field = {
 }
 export type Probe = [number,number,number] & {phase?:number;cursor?:[number,number];world?:[number,number,number];smooth?:boolean;vertex?:{field:string;value:number;indices:number[];weights:number[]}}
 export type Report = Pick<Field,'inletsK'|'metrics'|'requirements'|'status'|'converged'> & {descriptor:{cell_shape:number[];job_id:string;result_id:string;resource_id:string;byte_length:number;format:string}}
-export const presets=['空气 2D','空气 3D','上海 2D','上海 3D']
 export const phases = ['流体 A','流体 B','固体']
 export function unpack(raw:ArrayBuffer,report:Report,topology:Topology,grid:Preview): Field {
   const {descriptor:d,...meta}=report, shape=d.cell_shape
@@ -79,4 +86,3 @@ export function interpolated(f:Field,p:number,probe:Probe,scalar:Scalars=f){
   const [x,y]=probe.cursor!
   return bilinear(f,p,probe[2],weights(f.axes[0],x),weights(f.axes[1],y),scalar)
 }
-export function defaults(c:Case){return {tpms:c.geometry.tpms,nx:c.solver.Nx,ny:c.solver.Ny,nz:c.solver.Nz,ta:c.fluid_A.T_in_K, tb:c.fluid_B.T_in_K, ua:c.fluid_A.u_mps, ub:c.fluid_B.u_mps, wall:c.geometry.t_wall_mm, cell:c.geometry.L_cell_mm}}

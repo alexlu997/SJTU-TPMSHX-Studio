@@ -113,118 +113,30 @@ fn python() -> Reply<Command> {
     Ok(cmd)
 }
 
-pub fn fixture(preset: u8) -> Reply<Value> {
-    if preset == 2 || preset == 3 {
-        let mut cfg: Value = serde_json::from_str(include_str!("../../fixtures/shanghai.json"))
-            .map_err(|_| "上海预设无效")?;
-        if preset == 3 {
-            let depth = cfg["geometry"]["Lz_m"].as_f64().ok_or("未指定深度")?;
-            for side in ["bc_A", "bc_B"] {
-                for end in ["in", "out"] {
-                    cfg[side][format!("{end}_z_ctr")] = json!(depth / 2.);
-                    cfg[side][format!("{end}_z_w")] = json!(depth);
-                }
-            }
-        }
-        cfg["solver"] = if preset == 2 {
-            json!({"Nx":84,"Ny":24,"Nz":1})
-        } else {
-            json!({"Nx":92,"Ny":14,"Nz":10})
-        };
-        return Ok(cfg);
-    }
-    if preset > 1 {
-        return Err("未知示例".into());
-    }
-    let dim = preset + 2;
-    let raw = fs::read(root().join(format!("examples/cases/air_{dim}d.json"))).map_err(io_error)?;
-    serde_json::from_slice(&raw).map_err(|e| e.to_string())
+fn templates() -> Vec<Value> {
+    serde_json::from_str(include_str!("../../fixtures/templates.json"))
+        .expect("checked case templates")
 }
 
-#[derive(Deserialize, serde::Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct Grid {
-    nx: usize,
-    ny: usize,
-    nz: usize,
-}
-impl Grid {
-    fn checked(self, preset: u8) -> Reply<Self> {
-        if self.nx == 0
-            || self.ny == 0
-            || self.nz == 0
-            || (self.nz == 1) != (preset % 2 == 0)
-            || self.nx.saturating_mul(self.ny).saturating_mul(self.nz) > 2_000_000
-        {
-            return Err(
-                "请输入正整数网格，二维 Nz 固定为 1，三维 Nz 至少为 2；桌面版上限为 200 万单元。"
-                    .into(),
-            );
-        }
-        Ok(self)
-    }
+#[cfg(test)]
+pub fn fixture(id: &str) -> Value {
+    templates().into_iter().find(|t| t["id"] == id).unwrap()["config"].take()
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Inputs {
-    pub preset: u8,
-    pub tpms: String,
-    pub nx: usize,
-    pub ny: usize,
-    pub nz: usize,
-    pub ta: f64,
-    pub tb: f64,
-    pub ua: f64,
-    pub ub: f64,
-    pub wall: f64,
-    pub cell: f64,
-}
-impl Inputs {
-    fn geometry_config(&self) -> Reply<Value> {
-        if !matches!(self.tpms.as_str(), "Gyroid" | "Diamond") {
-            return Err("未知晶格拓扑".into());
+fn supported(config: &Value) -> Reply<()> {
+    for side in ["fluid_A", "fluid_B"] {
+        if matches!(config[side]["type"].as_str(), Some("sco2" | "co2")) {
+            return Err("真气体（sCO₂/CO₂）将在 A3 便携验收后开放，当前原文件未修改".into());
         }
-        if !self.cell.is_finite()
-            || !self.wall.is_finite()
-            || self.wall <= 0.
-            || 2. * self.wall >= self.cell
-        {
-            return Err("胞元和壁厚须为正数，壁厚须小于半个胞元。".into());
-        }
-        let mut cfg = fixture(self.preset)?;
-        cfg["geometry"]["tpms"] = json!(self.tpms);
-        cfg["geometry"]["t_wall_mm"] = json!(self.wall);
-        cfg["geometry"]["L_cell_mm"] = json!(self.cell);
-        Ok(cfg)
     }
-    fn apply(&self) -> Reply<Value> {
-        let mut cfg = self.geometry_config()?;
-        cfg["solver"] = json!(Grid {
-            nx: self.nx,
-            ny: self.ny,
-            nz: self.nz
-        }
-        .checked(self.preset)?);
-        if [self.ta, self.tb, self.ua, self.ub]
-            .iter()
-            .any(|v| !v.is_finite() || *v <= 0.)
-        {
-            return Err("入口温度和速度须为正数。".into());
-        }
-        for (side, t, u) in [("fluid_A", self.ta, self.ua), ("fluid_B", self.tb, self.ub)] {
-            cfg[side]["T_in_K"] = json!(t);
-            cfg[side]["u_mps"] = json!(u);
-        }
-        Ok(cfg)
-    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "source", rename_all = "lowercase", deny_unknown_fields)]
 pub enum MeshRequest {
     Config {
-        input: Inputs,
+        config: Value,
     },
     Result {
         job_id: String,
@@ -244,6 +156,14 @@ fn take_live<T>(slot: &mut Option<(String, T)>, id: &str) -> Reply<T> {
         return Err("交换数据已失效".into());
     }
     Ok(slot.take().unwrap().1)
+}
+
+fn check_errors(report: &Value, label: &str) -> Reply<()> {
+    if let Some(error) = report["errors"].as_array().ok_or("校验响应无效")?.first() {
+        let detail = error["message"].as_str().unwrap_or_default();
+        return Err(format!("{label}。{detail}"));
+    }
+    Ok(())
 }
 
 fn inlets(config: &Value) -> Reply<[f64; 2]> {
@@ -276,6 +196,7 @@ pub struct Worker {
     seq: u64,
     pub hello: Value,
     pub cases: Vec<Value>,
+    pub validated: Option<(u32, Value)>,
     job: Value,
     report: Value,
     out: PathBuf,
@@ -339,8 +260,10 @@ impl Worker {
                 "result.export_field_block",
                 "result.export_field_group",
                 "result.release_block",
-                "model.tpms_geometry",
-                "model.suggest_grid",
+                "case.normalize_config",
+                "case.suggest_grid_from_config",
+                "case.resolve_inlet_flow",
+                "case.preflight",
             ]
             .iter()
             .any(|op| !operations.contains(&json!(op)))
@@ -356,10 +279,9 @@ impl Worker {
         );
         service.hello = json!({"protocol":PROTOCOL,"package_version":hello["package_version"],"native_libraries":hello["native_libraries"]});
         let start = Instant::now();
-        for preset in 0..4 {
-            let mut cfg = fixture(preset)?;
-            cfg["solver"] = json!(service.suggest(preset, &cfg["geometry"]).await?);
-            service.cases.push(cfg);
+        for mut template in templates() {
+            template["config"] = service.normalize(template["config"].take(), true).await?;
+            service.cases.push(template);
         }
         bench::mark("presetGrids", start);
         Ok(service)
@@ -378,6 +300,7 @@ impl Worker {
             seq: 0,
             hello: Value::Null,
             cases: Vec::new(),
+            validated: None,
             job: Value::Null,
             report: Value::Null,
             out: PathBuf::new(),
@@ -396,12 +319,10 @@ impl Worker {
     }
     pub async fn replay(&mut self) -> Reply<Value> {
         let record = self.replay.take().ok_or("未指定基准任务")?;
-        let mut config = record["args"]["config"].clone();
+        let config = record["args"]["config"].clone();
         let temperatures = inlets(&config)?;
         let topology = config["geometry"]["tpms"].clone();
-        let obj = config.as_object_mut().ok_or("基准算例无效")?;
-        obj.remove("fluid_A");
-        obj.remove("fluid_B");
+        supported(&config)?;
         let grid = self
             .rpc("case.preview_grid", json!({"config":config}))
             .await?;
@@ -422,7 +343,7 @@ impl Worker {
         self.job = job;
         self.inlets_k = Some(temperatures);
         self.report = json!({"warnings":[]});
-        Ok(json!({"job":self.status(),"topology":topology,"grid":grid}))
+        Ok(json!({"job":self.status(),"topology":topology,"grid":grid,"config":config}))
     }
     fn disconnect(&mut self) {
         self.connected = false;
@@ -527,6 +448,9 @@ impl Worker {
                 "mesh.too_large" => "晶格网格超过上限，请降低精细度",
                 _ => "计算服务未能完成请求",
             };
+            if let Some(field) = error["data"]["details"]["field"].as_str() {
+                return Err(format!("{msg}（{field}）"));
+            }
             return Err(format!("{msg}（{code}）"));
         }
         reply
@@ -541,55 +465,92 @@ impl Worker {
                 Some("completed" | "paused" | "cancelled" | "failed" | "interrupted")
             )
     }
-    async fn suggest(&mut self, preset: u8, g: &Value) -> Reply<Grid> {
-        let geom = self
-            .rpc(
-                "model.tpms_geometry",
-                json!({
-                    "topology":g["tpms"], "geometry_model":"tpms", "L_cell_mm":g["L_cell_mm"],
-                    "t_wall_mm":g["t_wall_mm"], "k_s_W_mK":g["k_s_W_mK"]
-                }),
-            )
-            .await?;
-        let mut args = json!({"dimension":2 + preset % 2, "D_h_m":geom["D_h_m"],
-            "L_dom_m":g["L_dom_m"], "H_dom_m":g["H_dom_m"]});
-        if preset % 2 == 0 {
-            args["alpha"] = json!(0.4);
+    async fn normalize(&mut self, config: Value, auto_grid: bool) -> Reply<Value> {
+        supported(&config)?;
+        let op = if auto_grid {
+            "case.suggest_grid_from_config"
         } else {
-            args["Lz_m"] = g["Lz_m"].clone();
+            "case.normalize_config"
+        };
+        let mut doc = self.rpc(op, json!({"config":config})).await?;
+        if doc["format"] != "tm1.compute-config/1" || !doc["config"].is_object() {
+            return Err("算例协议不匹配".into());
         }
-        let grid = self.rpc("model.suggest_grid", args).await?;
-        serde_json::from_value::<Grid>(grid)
-            .map_err(|_| "推荐网格无效")?
-            .checked(preset)
+        let config = doc["config"].take();
+        supported(&config)?;
+        Ok(config)
     }
-    pub async fn preview(&mut self, mut input: Inputs, auto_grid: bool) -> Reply<Value> {
-        if auto_grid {
-            let cfg = input.geometry_config()?;
-            let grid = self.suggest(input.preset, &cfg["geometry"]).await?;
-            (input.nx, input.ny, input.nz) = (grid.nx, grid.ny, grid.nz);
+    pub async fn preview(&mut self, input: Value, auto_grid: bool) -> Reply<Value> {
+        let config = self.normalize(input, auto_grid).await?;
+        let grid = self
+            .rpc("case.preview_grid", json!({"config":config}))
+            .await?;
+        check_errors(&grid, "端口或网格不符合要求")?;
+        let shape = grid["actual_shape"].as_array().ok_or("缺少实际网格")?;
+        let mut cells = 1u64;
+        let mut axes = 0u64;
+        for n in shape {
+            let n = n.as_u64().ok_or("网格计数无效")?;
+            cells = cells.saturating_mul(n);
+            axes = axes.saturating_add(n);
         }
-        let mut cfg = input.apply()?;
-        let obj = cfg.as_object_mut().unwrap();
-        obj.remove("fluid_A");
-        obj.remove("fluid_B");
-        let solver = cfg["solver"].clone();
-        let grid = self.rpc("case.preview_grid", json!({"config":cfg})).await?;
-        Ok(json!({"grid":grid,"solver":solver}))
+        let dim = if config["solver"]["Nz"] == 1 { 2 } else { 3 };
+        if grid["format"] != "tm1.grid-preview/0"
+            || shape.len() != dim
+            || grid["dimension"] != dim
+            || !(1..=2_000_000).contains(&cells)
+            || axes > 200_000
+            || grid["cell_count"] != cells
+        {
+            return Err("实际网格大小或维度无效，请减小网格".into());
+        }
+        let mut resolved = config.clone();
+        let sides = [("fluid_A", "u_A_mps"), ("fluid_B", "u_B_mps")];
+        if sides
+            .iter()
+            .any(|(side, _)| !config[*side]["mass_flow_kg_s"].is_null())
+        {
+            let flows = self
+                .rpc(
+                    "case.resolve_inlet_flow",
+                    json!({"config":config,"include_mass_flows":false}),
+                )
+                .await?;
+            for (side, key) in sides {
+                if !config[side]["mass_flow_kg_s"].is_null() {
+                    if !flows[key].as_f64().is_some_and(|u| u.is_finite() && u > 0.) {
+                        return Err("无法解析入口质量流量".into());
+                    }
+                    resolved[side]["u_mps"] = flows[key].clone();
+                }
+            }
+        }
+        let report = self
+            .rpc("case.preflight", json!({"config":resolved}))
+            .await?;
+        check_errors(&report, "预检失败，请核查网格与入口条件")?;
+        Ok(json!({"grid":grid,"config":config,"resolved":resolved,"report":report}))
     }
-    pub async fn start_run(&mut self, input: Inputs) -> Reply<Value> {
+    pub async fn checked(&mut self, revision: u32, config: Value) -> Reply<Value> {
+        let snapshot = self.preview(config, false).await?;
+        if !self
+            .validated
+            .as_ref()
+            .is_some_and(|(id, prior)| *id == revision && *prior == snapshot)
+        {
+            return Err("算例已更新，请等待最新预览".into());
+        }
+        Ok(snapshot)
+    }
+    pub async fn start_run(&mut self, revision: u32, config: Value) -> Reply<Value> {
         if self.active() {
             return Err("已有计算任务".into());
         }
+        let mut snapshot = self.checked(revision, config).await?;
         self.discard_all().await?;
-        let cfg = input.apply()?;
-        let report = self.rpc("case.preflight", json!({"config":cfg})).await?;
-        let errors = report["errors"].as_array().ok_or("预检响应无效")?;
-        if !errors.is_empty() {
-            return Err("预检失败，请核查网格与入口条件。".into());
-        }
-        self.report = report;
-        self.submit("run.full", json!({"config":cfg})).await
+        self.report = snapshot["report"].take();
+        self.submit("run.full", json!({"config":snapshot["resolved"]}))
+            .await
     }
     async fn submit(&mut self, route: &str, mut args: Value) -> Reply<Value> {
         // A resume submits only a checkpoint. Keep the original inlet pair.
@@ -763,13 +724,14 @@ impl Worker {
             return Err("无效的晶格选项".into());
         }
         let (method, params) = match request {
-            MeshRequest::Config { input } => {
-                if input.nz < 2 {
+            MeshRequest::Config { config } => {
+                let config = self.normalize(config, false).await?;
+                if config["solver"]["Nz"] == 1 {
                     return Err("二维算例没有三维晶格".into());
                 }
                 (
                     "geometry.export_lattice_mesh",
-                    json!({"config":input.apply()?,"phase":phase,"detail":detail}),
+                    json!({"config":config,"phase":phase,"detail":detail}),
                 )
             }
             MeshRequest::Result {
@@ -998,7 +960,7 @@ mod tests {
         assert!(session.current(next).await.is_ok());
     }
     fn complete(w: &mut Worker, id: &str, converged: bool) {
-        w.inlets_k = Some(inlets(&fixture(1).unwrap()).unwrap());
+        w.inlets_k = Some(inlets(&fixture("air-3d")).unwrap());
         w.job = json!({"job_id":id,"state":"completed","summary":{"converged":converged}});
         w.out = w.session.join(id);
         w.status();
@@ -1036,7 +998,7 @@ mod tests {
     async fn submitted_and_resumed_runs_keep_their_inlets() {
         let mut w = mock_worker();
         complete(&mut w, "first", true);
-        let mut cfg = fixture(1).unwrap();
+        let mut cfg = fixture("air-3d");
         cfg["fluid_A"]["T_in_K"] = json!(392.75);
         w.inlets_k = Some(inlets(&cfg).unwrap());
         w.resume_origin = Some(json!({"state":"paused"}));
@@ -1049,7 +1011,7 @@ mod tests {
     async fn replay_checks_inlets_before_preview() {
         let mut w = mock_worker();
         for value in [Value::Null, json!("300"), json!(0), json!(-1)] {
-            let mut cfg = fixture(3).unwrap();
+            let mut cfg = fixture("shanghai-3d");
             cfg["fluid_B"]["T_in_K"] = value;
             w.replay = Some(json!({"args":{"config":cfg}}));
             assert_eq!(w.replay().await.unwrap_err(), "入口温度无效");
@@ -1131,25 +1093,14 @@ mod tests {
         take_live(&mut handles.live_mesh, "new").unwrap();
     }
     #[test]
-    fn topology() {
-        let mut input = Inputs {
-            preset: 3,
-            tpms: "Diamond".into(),
-            nx: 92,
-            ny: 14,
-            nz: 10,
-            ta: 400.,
-            tb: 300.,
-            ua: 1.,
-            ub: 1.,
-            wall: 0.6,
-            cell: 7.,
-        };
-        assert_eq!(input.apply().unwrap()["geometry"]["tpms"], "Diamond");
-        input.wall = input.cell / 2.;
-        assert!(input.apply().is_err());
-        input.wall = 0.6;
-        input.tpms = "other".into();
-        assert!(input.apply().is_err());
+    fn gas_gate_is_independent_of_side_and_geometry() {
+        for side in ["fluid_A", "fluid_B"] {
+            for gas in ["sco2", "co2"] {
+                let mut cfg = fixture("air-3d");
+                supported(&cfg).unwrap();
+                cfg[side]["type"] = json!(gas);
+                assert!(supported(&cfg).unwrap_err().contains("A3"));
+            }
+        }
     }
 }

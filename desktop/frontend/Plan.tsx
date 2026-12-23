@@ -1,5 +1,5 @@
 import {lazy, Suspense, useMemo, useState} from 'react'
-import type {Case,Input} from './data'
+import {fluidNames,type Case} from './data'
 import {period,section} from './sections'
 import {arrowPath,leaders,portArrow,portColors} from './leaders'
 const Surface=lazy(()=>import('./Surface'))
@@ -23,10 +23,10 @@ export function gridErrorMessage({code,details:d}:Diagnostic){
     default:return `请核查网格和几何参数（${code}）。`
   }
 }
-export function fluid(c:Case,side:'A'|'B'){return c[`fluid_${side}`].type==='air'?'空气':'水'}
+export function fluid(c:Case,side:'A'|'B'){return fluidNames[c[`fluid_${side}`].type]}
 const names=['x','y','z']
-function Section({input,u,v,fixed,origin,width,height,scale}:{input:Input;u:number;v:number;fixed:number;origin:number[];width:number;height:number;scale:number}){
-  const {tpms,cell,wall}=input,id=`section-${u}-${v}`
+function Section({input,u,v,fixed,origin,width,height,scale}:{input:Case;u:number;v:number;fixed:number;origin:number[];width:number;height:number;scale:number}){
+  const {tpms,L_cell_mm:cell,t_wall_mm:wall}=input.geometry,id=`section-${u}-${v}`
   const paths=useMemo(()=>section(tpms,+cell,+wall,u,v,fixed*1000),[tpms,cell,wall,u,v,fixed])
   const unit=+cell/1000/period,axes=['1 0','0 -1','-.53 -.48']
   return <g transform={`translate(${origin}) matrix(${axes[u]} ${axes[v]} 0 0) scale(${scale*unit})`}>
@@ -36,7 +36,7 @@ function Section({input,u,v,fixed,origin,width,height,scale}:{input:Input;u:numb
   </g>
 }
 
-function Diagram({p,mesh,c,input}:{p:Preview;mesh:boolean;c:Case;input:Input}){
+function Diagram({p,mesh,input}:{p:Preview;mesh:boolean;input:Case}){
   const [L,H,Z=0]=p.domain_m,scale=Math.min(440/(L+.53*Z),194/(H+.48*Z))
   const xy=([x,y,z=0]:number[])=>[380+scale*(x-L/2-.53*(z-Z/2)),209-scale*(y-H/2+.48*(z-Z/2))]
   // Build the front, top and right faces from the actual edges. Show hidden ports in outline.
@@ -86,7 +86,7 @@ function Diagram({p,mesh,c,input}:{p:Preview;mesh:boolean;c:Case;input:Input}){
       return <g key={side+role}>
         <polyline points={`${x},${y} ${k} ${e}`}/>
         <circle cx={x} cy={y} r="3.5" fill="#ffffff" stroke="currentColor" strokeWidth="1.5"/>
-        <text x={slot.tx} y={k[1]+4} textAnchor={slot.align}>{side} {inlet?'入口':'出口'} · {fluid(c,side)}</text>
+        <text x={slot.tx} y={k[1]+4} textAnchor={slot.align}>{side} {inlet?'入口':'出口'} · {fluid(input,side)}</text>
       </g>
     })}</g>
     <g transform="translate(66,365)" fontWeight="600" fontSize="13">
@@ -101,10 +101,10 @@ function Diagram({p,mesh,c,input}:{p:Preview;mesh:boolean;c:Case;input:Input}){
     </g>
   </svg>
 }
-export function Plan({p,input,locked,c,invalid}:{p?:Preview;input?:Input;locked:boolean;c:Case;invalid:boolean}){
+export function Plan({p,input,locked,invalid}:{p?:Preview;input?:Case;locked:boolean;invalid:boolean}){
   const [mode,setMode]=useState(0)
-  return <><div className="tools"><div className="seg">{['端口布局','求解网格','TPMS 晶格'].map((s,i)=><button key={s} onClick={()=>setMode(i)} aria-pressed={i===mode}>{s}</button>)}</div><div className="grow"/><span className="muted">{input?.tpms??'—'}　/　{p?.cell_count.toLocaleString()??'—'} 单元</span></div>
-    <div className="plan">{invalid?null:!p||!input?<p>正在更新网格…</p>:mode!==2?<Diagram c={c} p={p} input={input} mesh={mode===1}/>:p.dimension!==3?<p>二维算例没有三维晶格，请切换到三维算例。</p>:locked?<p>计算期间暂停晶格预览。</p>:
-      <Suspense fallback={<p>正在准备晶格…</p>}><Surface grid={p} input={input} setup={c}/></Suspense>}</div>
+  return <><div className="tools"><div className="seg">{['端口布局','求解网格','TPMS 晶格'].map((s,i)=><button key={s} onClick={()=>setMode(i)} aria-pressed={i===mode}>{s}</button>)}</div><div className="grow"/><span className="muted">{input?.geometry.tpms??'—'}　/　{p?.cell_count.toLocaleString()??'—'} 单元</span></div>
+    <div className="plan">{invalid?null:!p||!input?<p>正在更新网格…</p>:mode!==2?<Diagram p={p} input={input} mesh={mode===1}/>:p.dimension!==3?<p>二维算例没有三维晶格，请切换到三维算例。</p>:locked?<p>计算期间暂停晶格预览。</p>:
+      <Suspense fallback={<p>正在准备晶格…</p>}><Surface grid={p} input={input}/></Suspense>}</div>
   </>
 }

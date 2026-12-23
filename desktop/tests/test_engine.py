@@ -8,6 +8,7 @@ import subprocess
 import numpy as np
 import pytest
 
+from desktop.scripts.templates import OUTPUT, render
 from tests.python.worker.client import HELLO, worker
 from tests.python.worker.test_m02_contracts import _shanghai_config
 from tm1.applications.worker.job_store import TERMINAL
@@ -26,6 +27,20 @@ NATIVE = os.environ['TPMSHX_NATIVE_SOLVER_EXTENSION']
 TABLES = DESKTOP / 'tmp' / 'empty-tables'
 TABLES.mkdir(parents=True, exist_ok=True)
 SHAPES = ((121, 28), (17, 17, 17), (132, 31), (53, 24, 24), (23, 23, 23))
+
+DIGESTS = (
+    '518396c7b268c6090581b0c82506e466d8b19a2ee9c549d831e7864f3cc5576e',
+    'd9111f9cdb45b3bd90168af8ced8b7f2634ef0120c7dd55341e59f1ef77e2e48',
+    'a5845ecc3c52bd6032510d4de64c0f0dab66f3be0a3de03d733f031f143a5686',
+    '6665da41ba63020a0ff706adb08b716a42ecb62a69cdae91c8ceab3b10e22b22',
+    '25f258c16bf5fd589c3452bc397d07402c52365cb43391675441132f38f52cb3',
+    'e9edc57dee38cdfdf2e1d0d0af31b4000fa72963996c5ffde40ae59285eab4ab',
+    'f8a7e141645b6a3944e1caf68f24b651e8a6ff26681e83b1040a077ef7facd34',
+)
+
+
+def test_template_sources():
+    assert OUTPUT.read_text(encoding='utf-8') == render()
 
 
 def reference(i):
@@ -53,8 +68,8 @@ def field_digest(result):
 
 
 @pytest.mark.parametrize(('shape', 'digest'), [
-    ((84, 24), 'e9edc57dee38cdfdf2e1d0d0af31b4000fa72963996c5ffde40ae59285eab4ab'),
-    ((92, 14, 10), 'f8a7e141645b6a3944e1caf68f24b651e8a6ff26681e83b1040a077ef7facd34'),
+    ((84, 24), DIGESTS[5]),
+    ((92, 14, 10), DIGESTS[6]),
 ])
 def test_fixed_shanghai(shape, digest):
     cfg = _shanghai_config(is_3d=len(shape) == 3)
@@ -89,9 +104,7 @@ def verify(folder, i, wire=None):
         np.testing.assert_array_equal(value, actual_design[name], err_msg=name)
     digest = field_digest(direct)
     assert field_digest(saved) == digest
-    if i in (2, 3):
-        assert digest == {2: 'a5845ecc3c52bd6032510d4de64c0f0dab66f3be0a3de03d733f031f143a5686',
-                          3: '6665da41ba63020a0ff706adb08b716a42ecb62a69cdae91c8ceab3b10e22b22'}[i]
+    assert digest == DIGESTS[i]
     if wire is not None:
         assert wire['inletsK'] == [cfg.fluid_A.T_in_K, cfg.fluid_B.T_in_K]
         assert set(wire['metrics']) == {'Q', 'T_out_A', 'T_out_B', 'dP_A', 'dP_B', 'energy_imbalance_rel'}

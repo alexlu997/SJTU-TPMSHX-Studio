@@ -1,14 +1,17 @@
-import {Box, Check, ChevronDown, FolderOpen, History, PanelRight, Pause, Play, Square} from 'lucide-react'
+import {Box, Check, ChevronDown, FileInput, Save, FolderOpen, History, PanelRight, Pause, Play, Square} from 'lucide-react'
 import sjtuLogo from '../assets/sjtu-emblem.svg'
-import {presets, type Job, type Session} from '../data'
+import {counts, fluids, type Job, type Session, type Case, type Source, type Template} from '../data'
 import type {Selection} from './history'
 
 type Props = {
   session?: Session
-  preset: number
+  source?: Source
+  config?: Case
+  dirty: boolean
+  file: (save:boolean) => void
   project: boolean
   setProject: (value: boolean) => void
-  reset: (preset: number) => void
+  reset: (t: Template) => void
   selection?: Selection
   job?: Job
   busy: boolean
@@ -22,7 +25,7 @@ type Props = {
   files: (jobId: string) => void
 }
 
-export function Header({session, preset, project, setProject, reset, selection, job, busy, ready,
+export function Header({session, source, config, dirty, file, project, setProject, reset, selection, job, busy, ready,
   message, history, panel, setPanel, run, control, files}: Props) {
   const paused = job?.state === 'paused'
   const running = busy && job && ['submitted','running'].includes(job.state)
@@ -35,15 +38,18 @@ export function Header({session, preset, project, setProject, reset, selection, 
     {history && <button className="history-trigger" aria-label={`算例和运行历史，${history.count} 条`} aria-haspopup="dialog" onClick={history.open}>
       <History/><small>{history.count}</small></button>}
     <img className="brand" src={sjtuLogo} alt="SJTU"/><h1>{selection ? `计算结果 #${selection.run.number}` : '算例设置'}</h1><i/>
-    {selection ? <strong>{selection.run.label} · {selection.run.topology}</strong> :
+    {selection ? <strong className="case-name" title={selection.run.label}>{selection.run.label} · {selection.run.topology} · {fluids(selection.run.config)}</strong> :
       <div className="project" onClick={e => e.stopPropagation()}>
         <button disabled={!session || busy || paused} onClick={() => setProject(!project)} aria-expanded={project}>
-          <FolderOpen/><strong>{presets[preset]}</strong>{preset > 1 ? '空气–水' : '空气–空气'}<ChevronDown/>
+          <FolderOpen/><strong title={source?.label}>{source?.label}</strong>{dirty && <b aria-label="未保存">*</b>}
+          {config && <span>{source?.kind==='file' && (config.solver.Nz>1?'3D · ':'2D · ')}{fluids(config)}</span>}<ChevronDown/>
         </button>
         {project && session && <div className="menu"><small>本地预设 · 切换将重置输入</small>
-          {session.cases.map((a,i) => <button key={i} onClick={() => reset(i)}>
-            <Box/><span>{presets[i]}</span><span>{Object.values(a.solver).slice(0,i%2+2).join(' × ')}</span>{i === preset && <Check/>}
+          {session.cases.map(t => <button key={t.id} data-template-id={t.id} onClick={() => reset(t)}>
+            <Box/><span>{t.label}</span><span>{counts(t.config.solver).join(' × ')}</span>{source?.kind==='template'&&t.id===source.id&&<Check/>}
           </button>)}
+          <button data-action="import" onClick={()=>file(false)}><FileInput/><span>导入 JSON…</span></button>
+          <button data-action="export" disabled={!ready} onClick={()=>file(true)}><Save/><span>另存 JSON…</span></button>
         </div>}
       </div>}
     <div className="grow"/>
@@ -52,7 +58,7 @@ export function Header({session, preset, project, setProject, reset, selection, 
         setPanel('检查器')
         requestAnimationFrame(() => document.querySelector<HTMLElement>('.verdict')?.focus())
       }}>
-        {paused && <span className="caution">{presets[preset]} 已暂停</span>}
+        {paused && <span className="caution">{source?.label} 已暂停</span>}
         <span className={f.converged ? 'ok' : 'caution'}>{f.converged ? '已收敛' : '未收敛'}</span>
         <span className={issue ? 'caution' : 'ok'}>{issue ?? '通过计算门槛'}</span>
       </button> : <span className={busy ? 'active' : ready && session && !paused && message === '就绪' ? 'ok' : 'caution'}>

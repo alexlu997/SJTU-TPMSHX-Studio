@@ -1070,3 +1070,22 @@ nav > strong {
     display: none;
   }
 }
+
+.project strong, .case-name, .replace-case span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: clamp(110px, 16vw, 310px);
+}
+.case-name {max-width: clamp(185px, 24vw, 420px);}
+.project b {color: var(--accent-main);}
+.menu [data-action="import"] {border-top: 1px solid var(--border-divider); margin-top: 4px;}
+.preflight {padding: 6px 16px; font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere;}
+.preflight summary {cursor: pointer;}
+.grid-mode {min-height: 24px; font-size: 12px; color: var(--text-muted); margin-top: 4px;}
+.grid-mode button {font-size: 12px; color: var(--accent-main); padding: 0 2px; height: 24px;}
+.replace-case {
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  padding: 7px 12px; background: var(--surface-input); border-bottom: 1px solid var(--border-divider);
+}
+.replace-case span {max-width: 65%;}

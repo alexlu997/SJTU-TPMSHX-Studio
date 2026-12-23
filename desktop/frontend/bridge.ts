@@ -1,5 +1,6 @@
 import {invoke} from '@tauri-apps/api/core'
-import type {Session} from './data'
+import type {Preview} from './Plan'
+import type {Case,Session} from './data'
 
 export const benchmark='__TM1_BENCH__' in window
 export const fieldTimings:Record<string,number>={}
@@ -25,4 +26,16 @@ export async function call<T>(method:string,args:Record<string,unknown>={}):Prom
     if(String(error).startsWith('计算服务已断开'))offline(id,String(error))
     throw error
   }
+}
+
+
+export type Validated = {
+  grid: Preview
+  config: Case
+  resolved: Case
+  revision: number
+  report: {warnings:{message:string}[]}
+}
+export function preview(revision:number, config:Case, autoGrid:boolean) {
+  return call<Validated>('preview',{revision,config,autoGrid})
 }

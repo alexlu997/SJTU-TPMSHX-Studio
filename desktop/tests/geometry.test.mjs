@@ -17,14 +17,33 @@ const {contactShadow,gridMaterial,lattice,pick,planes,setClip,setScale,updateGri
 const {scalePoint,pressure,reading,cell}=await server.ssrLoadModule('/frontend/data.ts')
 const {relative}=await server.ssrLoadModule('/frontend/dpi.ts')
 const {section,levels}=await server.ssrLoadModule('/frontend/sections.ts')
-const {compact,request}=await server.ssrLoadModule('/frontend/workbench/SetupInspector.tsx')
+const {fields,candidate}=await server.ssrLoadModule('/frontend/workbench/caseDraft.ts')
+const {default:templates}=await import('../fixtures/templates.json',{with:{type:'json'}})
+const {compact}=await server.ssrLoadModule('/frontend/workbench/SetupInspector.tsx')
 
 test('compact inputs never change the raw request',()=>{
   const form={tpms:'Gyroid',nx:'92',ny:'14',nz:'10',ta:'422.0583382933427',tb:'300.03908245097393',ua:'22.059876',ub:'.1337456'}
-  const before=request(3,form)
+  const config=templates.find(t=>t.id==='shanghai-3d').config
+  const before=candidate({config,raw:form})
   assert.deepEqual(['ta','tb','ua','ub'].map(k=>compact(form[k],k[0]==='t'?'K':'m/s')),['422.06','300.04','22.06','0.1337'])
   assert.equal(compact('7','mm'),'7');assert.equal(compact('','mm'),'')
-  assert.deepEqual(request(3,form),before);assert.equal(before.ta,422.0583382933427)
+  assert.deepEqual(candidate({config,raw:form}),before);assert.equal(before.fluid_A.T_in_K,422.0583382933427)
+  assert.equal(before.fluid_B.u_mps,.1337456)
+  assert.deepEqual(candidate({config,raw:{}}),config)
+})
+
+test('draft patches keep the file grid, precision, solver, ports and flow targets',()=>{
+  const config=structuredClone(templates.find(t=>t.id==='shanghai-2d').config)
+  config.solver.outer_tol_K=0.0009876543210987654
+  config.fluid_B.mass_flow_kg_s=0.123
+  const saved=structuredClone(config)
+  assert.equal(fields(config).ub,0.123)
+  const changed=candidate({config,raw:{tpms:'Diamond',ub:'0.445'}})
+  assert.deepEqual(changed,{...saved,geometry:{...saved.geometry,tpms:'Diamond'},
+    fluid_B:{...saved.fluid_B,mass_flow_kg_s:0.445}})
+  assert.deepEqual(saved,config)
+  for (const raw of [{wall:''},{nx:'1.5'},{ta:'9007199254740993'},{nz:'1'},{cell:'-'}])
+    assert.throws(()=>candidate({config,raw}))
 })
 
 test('both signed wall contours use the model coefficients and the actual face phase',async()=>{
