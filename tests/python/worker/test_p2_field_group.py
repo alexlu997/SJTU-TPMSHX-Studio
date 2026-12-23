@@ -319,10 +319,10 @@ def test_group_fault_matrix_and_quota(tmp_path: Path, monkeypatch):
     # Shared quota pool: /0 + /1 compete for the same cap and enforce pre-read reservation.
     small = FieldExchange(tmp_path / 'small', cap_bytes=360)
     try:
-        d0 = small.export_job(snap)
-        assert d0['byte_length'] == (3 + 4 + 3 + 3 * 12) * 8  # 368 > 360? Wait: check exact cap below
-    except ProtocolError as e:
-        assert e.data['code'] == 'block.too_large'
+        with pytest.raises(ProtocolError) as e:
+            small.export_job(snap)
+        assert e.value.data['code'] == 'block.too_large'
+        assert small._reserved_bytes == 0
     finally:
         small.close()
 

@@ -37,7 +37,7 @@ Every field uses `association: "cell-centered"` (`location == "cell"` in HDF5) a
 ## 4. Coordinates, Binary Layout, and Quota
 
 - Reuse all Contract 02 rules for `axis_order`, `dimension`, `cell_shape`, `length_unit: "m"`, `dtype: "float64-le"`, `order: "C"`, zero-based packed `offset_bytes`, exact `byte_length`, and identity checks (`result_id`, `metrics.source_result_id`, `expected_result_id`, per-field `source_result_id`, edges, and finite values).
-- Share the same **64 MiB (67,108,864 bytes)** single-block cap and **128 MiB (134,217,728 bytes)** per-Worker session cap across `tm1.field-block/0`, `tm1.field-block/1`, and `tm1.surface-mesh/0`.
+- Enforce the **64 MiB (67,108,864 bytes)** single-block cap for each `tm1.field-block/0` and `tm1.field-block/1` block (leaving the Contract 03 `tm1.surface-mesh/0` single-mesh cap at **128 MiB**), and share the same **128 MiB (134,217,728 bytes)** per-Worker session cap across all outstanding `/0`, `/1`, and mesh reservations.
 - Compute `8 * (sum(n + 1 for n in cell_shape) + k * product(cell_shape))` (`k = 2` for `pressure`, `speed`, and 2D velocity; `k = 3` for 3D velocity) and reserve session capacity **before** reading any HDF5 field arrays. At 2,000,000 cells, two scalars use at most 48,000,040 bytes and three components use at most 64,000,040 bytes. Never export both 3D fluid velocity vectors in one block.
 - On failure, publish no usable handle, remove owned temporary files, and release reserved bytes only after all owned files unlink cleanly.
 
