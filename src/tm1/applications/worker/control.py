@@ -94,6 +94,10 @@ def _queries(catalog, args, queries, events, exchange=None, mesh_cache=None):
                 if exchange is None:
                     raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
                 result = exchange.export_job(**params)
+            elif method == 'result.export_field_group':
+                if exchange is None:
+                    raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
+                result = exchange.export_group(**params)
             elif method == 'result.export_surface_mesh':
                 result = export_surface_mesh(exchange, mesh_cache, **params)
             elif method == 'result.release_block':
@@ -452,6 +456,31 @@ def serve(reader, writer, args):
                         service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
                         continue
                     queries.put((identifier, method, dict(job_snapshot=snapshot, expected_result_id=expected)))
+                    continue
+                if method == 'result.export_field_group':
+                    try:
+                        from .field_exchange import FIELD_GROUPS
+                        job_id = params['job_id']
+                        expected = params['expected_result_id']
+                        group = params['group']
+                        if not isinstance(job_id, str) or not job_id:
+                            raise ProtocolError(-32602, 'protocol.invalid_arguments',
+                                                'params.job_id: nonempty string required', path='params.job_id')
+                        if not isinstance(expected, str) or not expected:
+                            raise ProtocolError(-32602, 'protocol.invalid_arguments',
+                                                'params.expected_result_id: nonempty string required',
+                                                path='params.expected_result_id')
+                        if not isinstance(group, str) or group not in FIELD_GROUPS:
+                            raise ProtocolError(
+                                -32602, 'protocol.invalid_arguments',
+                                f'params.group: expected one of {sorted(FIELD_GROUPS)}',
+                                path='params.group',
+                            )
+                        snapshot = service.store.get(job_id).snapshot()
+                    except Exception as error:
+                        service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
+                        continue
+                    queries.put((identifier, method, dict(job_snapshot=snapshot, expected_result_id=expected, group=group)))
                     continue
                 if method == 'result.export_surface_mesh':
                     try:
