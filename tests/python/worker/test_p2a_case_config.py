@@ -223,17 +223,105 @@ def test_3d_specific_strict_rejections():
         normalize_config(d2)
     assert e2.value.data['details']['field'] == 'bc_B.in_z_w'
 
-    # 3D non-temperature_sou enthalpy_algorithm rejected
-    d3 = _mutate(air3d, lambda d: d['solver'].update({'enthalpy_algorithm': 'legacy_h_fou'}))
-    with pytest.raises(ProtocolError) as e3:
-        normalize_config(d3)
-    assert e3.value.data['details']['field'] == 'solver.enthalpy_algorithm'
+    # Non-temperature_sou enthalpy_algorithm rejected in both 2D and 3D
+    for base_doc in (_load_json('examples/cases/air_2d.json'), air3d):
+        d3 = _mutate(base_doc, lambda d: d['solver'].update({'enthalpy_algorithm': 'legacy_h_fou'}))
+        for fn in (normalize_config, suggest_grid_from_config):
+            with pytest.raises(ProtocolError) as e3:
+                fn(d3)
+            assert e3.value.data['details']['field'] == 'solver.enthalpy_algorithm'
 
-    # 3D model_h + EOS controls rejected
-    d4 = _mutate(air3d, lambda d: d['solver'].update({'model_h_max_iterations': 10, 'ltne_enthalpy_outer': 4}))
-    with pytest.raises(ProtocolError) as e4:
-        normalize_config(d4)
-    assert e4.value.data['details']['field'] == 'solver.model_h_max_iterations'
+    # Model-h + EOS controls rejected with exact first conflicting field
+    d4 = _mutate(air3d, lambda d: d['solver'].update({'model_h_temperature_tol_K': 0.01, 'ltne_enthalpy_outer': 4}))
+    for fn in (normalize_config, suggest_grid_from_config):
+        with pytest.raises(ProtocolError) as e4:
+            fn(d4)
+        assert e4.value.data['details']['field'] == 'solver.model_h_temperature_tol_K'
+
+
+def test_a11_m1_real_field_safe_integer_boundaries(tmp_path: Path):
+    """A1.1-M1: Exact ±(2^53-1) accepted on real fields; ±2^53 and ±(2^53+1) rejected on both RPCs."""
+    air2d = _load_json('examples/cases/air_2d.json')
+    safe_pos = (1 << 53) - 1
+    safe_neg = -safe_pos
+
+    with worker(tmp_path) as client:
+        # Safe boundary integers accepted without precision loss.
+        ok_pos = _mutate(air2d, lambda d: d['geometry'].update({'k_s_W_mK': safe_pos}))
+        assert client.call('case.normalize_config', {'config': ok_pos})['config']['geometry']['k_s_W_mK'] == float(safe_pos)
+
+        ok_neg = _mutate(air2d, lambda d: d['bc_A'].update({'in_ctr': safe_neg, 'in_w': 0.0, 'out_w': 0.0}))
+        assert client.call('case.normalize_config', {'config': ok_neg})['config']['bc_A']['in_ctr'] == float(safe_neg)
+
+        # Unsafe integer literals rejected on both RPCs with exact field path.
+        unsafe_cases = [
+            ('geometry.k_s_W_mK', lambda d, v: d['geometry'].update({'k_s_W_mK': v}), (1 << 53, (1 << 53) + 1)),
+            ('solver.outer_tol_K', lambda d, v: d['solver'].update({'outer_tol_K': v}), (1 << 53, (1 << 53) + 1)),
+            ('fluid_B.u_mps', lambda d, v: d['fluid_B'].update({'u_mps': v}), (1 << 53, (1 << 53) + 1)),
+            ('bc_A.in_ctr', lambda d, v: d['bc_A'].update({'in_ctr': v, 'in_w': 0.0, 'out_w': 0.0}),
+             (1 << 53, (1 << 53) + 1, -(1 << 53), -((1 << 53) + 1))),
+        ]
+        for field_path, mut, values in unsafe_cases:
+            for val in values:
+                doc = _mutate(air2d, lambda d, m=mut, x=val: m(d, x))
+                for method in ('case.normalize_config', 'case.suggest_grid_from_config'):
+                    err = client.response(client.send(method, {'config': doc}))['error']
+                    assert (err['code'], err['data']['code']) == (-32000, 'input.invalid')
+                    assert err['data']['details']['field'] == field_path
+        assert client.call('sys.shutdown', {}) == {}
+
+
+def test_a11_m2_solver_fluid_enthalpy_route_coupling():
+    """A1.1-M2: Reject incompatible fluid + model_h / EOS solver combinations on both RPCs."""
+    air2d = _load_json('examples/cases/air_2d.json')
+    air3d = _load_json('examples/cases/air_3d.json')
+
+    # 1. Air/water 2D rejects explicit EOS controls & require_enthalpy_update_on_temperature.
+    for key, val in (('ltne_enthalpy_outer', 4), ('require_enthalpy_update_on_temperature', True)):
+        doc = _mutate(air2d, lambda d, k=key, v=val: d['solver'].update({k: v}))
+        for fn in (normalize_config, suggest_grid_from_config):
+            with pytest.raises(ProtocolError) as err:
+                fn(doc)
+            assert err.value.number == -32000
+            assert err.value.data['code'] == 'input.invalid'
+            assert err.value.data['details']['field'] == f'solver.{key}'
+
+    # Positive control: air/water 2D accepts model_h controls; sCO2 2D accepts EOS controls.
+    ok_2d_mh = _mutate(air2d, lambda d: d['solver'].update({'model_h_max_iterations': 10}))
+    assert normalize_config(ok_2d_mh)['config']['solver']['model_h_max_iterations'] == 10
+    assert suggest_grid_from_config(ok_2d_mh)['config']['solver']['model_h_max_iterations'] == 10
+
+    ok_2d_eos = _mutate(air2d, lambda d: (
+        d['fluid_A'].update({'type': 'sco2', 'u_mps': 0.3, 'T_in_K': 350.0, 'P_in_Pa': 8.0e6}),
+        d['solver'].update({'ltne_enthalpy_outer': 4, 'require_enthalpy_update_on_temperature': True}),
+    ))
+    assert normalize_config(ok_2d_eos)['geometry_model'] == 'tpms'
+    assert suggest_grid_from_config(ok_2d_eos)['geometry_model'] == 'tpms'
+
+    # 2. Real-gas (sco2/co2 on either A or B) rejects model_h_* in both 2D and 3D with exact field.
+    for base in (air2d, air3d):
+        for side in ('fluid_A', 'fluid_B'):
+            for ftype in ('sco2', 'co2'):
+                for key, val in (('model_h_max_iterations', 10), ('model_h_temperature_tol_K', 0.01)):
+                    doc = _mutate(base, lambda d, s=side, ft=ftype, k=key, v=val: (
+                        d[s].update({'type': ft, 'u_mps': 0.3, 'T_in_K': 350.0, 'P_in_Pa': 8.0e6}),
+                        d['solver'].update({k: v}),
+                    ))
+                    for fn in (normalize_config, suggest_grid_from_config):
+                        with pytest.raises(ProtocolError) as err:
+                            fn(doc)
+                        assert err.value.number == -32000
+                        assert err.value.data['code'] == 'input.invalid'
+                        assert err.value.data['details']['field'] == f'solver.{key}'
+
+    # Positive control: air 3D accepts model_h controls; sco2 3D accepts EOS controls while keeping geometry_model=tpms.
+    ok_3d_mh = _mutate(air3d, lambda d: d['solver'].update({'model_h_max_iterations': 10}))
+    assert normalize_config(ok_3d_mh)['config']['solver']['model_h_max_iterations'] == 10
+    ok_3d_eos = _mutate(air3d, lambda d: (
+        d['fluid_B'].update({'type': 'sco2', 'u_mps': 0.3, 'T_in_K': 350.0, 'P_in_Pa': 8.0e6}),
+        d['solver'].update({'ltne_enthalpy_outer': 4}),
+    ))
+    assert normalize_config(ok_3d_eos)['geometry_model'] == 'tpms'
 
 
 def test_worker_rpc_normalize_and_suggest_strict_protocol(tmp_path: Path):

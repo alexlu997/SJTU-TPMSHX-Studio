@@ -81,6 +81,8 @@ def _check_unknown_keys(mapping: dict[str, Any], allowed: set[str], prefix: str)
 def _check_real(value: Any, field: str, *, positive: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _invalid(field, f'{field} must be a finite number.')
+    if type(value) is int and abs(value) > MAX_SAFE_INT:
+        raise _invalid(field, f'{field} integer literal exceeds exact integer range.')
     try:
         num = float(value)
     except OverflowError as exc:
@@ -261,14 +263,30 @@ def _parse_solver(raw: dict[str, Any], geom: GeometryConfig) -> SolverConfig:
         )
 
     solver = SolverConfig(**kwargs)
-    if is_3d:
-        if solver.enthalpy_algorithm != 'temperature_sou':
-            raise _invalid('solver.enthalpy_algorithm', '3D runs require solver.enthalpy_algorithm == "temperature_sou".')
-        has_model_h = any(getattr(solver, k) is not None for k in _MODEL_H_KEYS)
-        has_eos = solver.require_enthalpy_update_on_temperature or any(getattr(solver, k) is not None for k in _EOS_CONTROL_KEYS)
-        if has_model_h and has_eos:
-            raise _invalid('solver.model_h_max_iterations', '3D model-h iteration controls cannot be combined with EOS controls.')
+    if solver.enthalpy_algorithm != 'temperature_sou':
+        raise _invalid('solver.enthalpy_algorithm', 'Full 2D and 3D runs require solver.enthalpy_algorithm == "temperature_sou".')
     return solver
+
+
+def _validate_solver_fluid_route(solver: SolverConfig, fluid_a: FluidConfig, fluid_b: FluidConfig, *, is_3d: bool) -> None:
+    first_model_h = next((k for k in _MODEL_H_KEYS if getattr(solver, k) is not None), None)
+    first_eos = next((k for k in _EOS_CONTROL_KEYS if getattr(solver, k) is not None), None)
+    if first_eos is None and solver.require_enthalpy_update_on_temperature:
+        first_eos = 'require_enthalpy_update_on_temperature'
+    has_real_gas = fluid_a.type in ('sco2', 'co2') or fluid_b.type in ('sco2', 'co2')
+
+    if first_model_h is not None and first_eos is not None:
+        raise _invalid(f'solver.{first_model_h}', 'Model-h iteration controls cannot be combined with EOS energy controls.')
+    if first_model_h is not None and has_real_gas:
+        raise _invalid(
+            f'solver.{first_model_h}',
+            'Model-h iteration controls require an integral h(T) route (air/water only).',
+        )
+    if first_eos is not None and not is_3d and not has_real_gas:
+        raise _invalid(
+            f'solver.{first_eos}',
+            'Explicit 2D EOS energy controls require a true-h route (sCO2 or CO2 on at least one side).',
+        )
 
 
 def _parse_fluid(raw: dict[str, Any], side: str, geom: GeometryConfig) -> FluidConfig:
@@ -442,6 +460,7 @@ def decode_desktop_config(data: Any) -> tuple[ComputeConfig, int, str]:
     is_3d = solver.Nz >= 2
     fluid_a = _parse_fluid(data['fluid_A'], 'A', geom)
     fluid_b = _parse_fluid(data['fluid_B'], 'B', geom)
+    _validate_solver_fluid_route(solver, fluid_a, fluid_b, is_3d=is_3d)
     bc_a = _parse_bc(data['bc_A'], 'A', is_3d)
     bc_b = _parse_bc(data['bc_B'], 'B', is_3d)
 
