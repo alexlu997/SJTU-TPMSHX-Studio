@@ -1,8 +1,10 @@
 """Install and check the desktop kit in a new local sandbox with a restricted PATH."""
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from time import perf_counter
 
@@ -24,17 +26,32 @@ def inventory(root):
     return {p.relative_to(root): sha(p) for p in root.rglob('*') if p.is_file()}
 
 
-def main():
-    dest = OUTPUT / 'sandbox' / ('本机测试 ' + sha(SETUP)[:10])
+def copy_stage(label):
+    dest = OUTPUT / 'sandbox' / (label + ' ' + sha(SOURCE/'TM1.exe')[:10])
     if dest.exists():
+        raise FileExistsError(dest)
+    shutil.copytree(SOURCE, dest)
+    source = inventory(SOURCE)
+    assert inventory(dest) == source
+    print('Copied', len(source), 'files to', dest, flush=True)
+    return dest
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--stage-only', action='store_true')
+    portable = parser.parse_args().stage_only
+    dest = copy_stage('免安装 验收') if portable else OUTPUT / 'sandbox' / ('本机测试 ' + sha(SETUP)[:10])
+    if not portable and dest.exists():
         raise FileExistsError(dest)
     dest.parent.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'TEMP', 'TMP', 'USERNAME', 'USERPROFILE', 'LOCALAPPDATA',
         'APPDATA', 'COMSPEC', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMDATA', 'NUMBER_OF_PROCESSORS'}}
     env['PATH'] = os.environ['SYSTEMROOT'] + r'\System32'
-    print('Install:', dest, flush=True)
-    subprocess.run(f'"{SETUP}" /S /D={dest}', cwd=HERE, env=env, check=True, timeout=90)
+    if not portable:
+        print('Install:', dest, flush=True)
+        subprocess.run(f'"{SETUP}" /S /D={dest}', cwd=HERE, env=env, check=True, timeout=90)
     source = inventory(SOURCE)
     assert source and inventory(dest) == source
     for member in source:
@@ -56,17 +73,18 @@ def main():
     embedded = json.loads(audit)
     print('Embedded checks:', embedded, flush=True)
     rows, meshes = check_webview(dest)
+    REPORTS.mkdir(exist_ok=True)
+    (REPORTS / 'comparison.json').write_text(json.dumps(dict(rows=rows, meshes=meshes), indent=2), encoding='utf-8')
     print('History: Air 2D and 3D reloaded with new handles, identical fields, metrics, grids and pixels. Draft retained.')
     print('Mesh wire hashes matched:', len(meshes), 'bytes:', sum(meshes))
     print('Local recolor hashes and probes matched: Air, Shanghai and Air Diamond 3D; no mesh requests or rebuilds.')
-    REPORTS.mkdir(exist_ok=True)
     (REPORTS / 'embedded.json').write_text(json.dumps(embedded, indent=2) + '\n')
     (REPORTS / 'inventory.json').write_text(json.dumps({k.as_posix(): v for k, v in source.items()},
                                                           sort_keys=True, indent=2) + '\n')
     lines = [f'# TM1 Next {TAG} — local Windows x64 verification', '',
              'Local workflow verification only. Do not redistribute or use these results for design decisions.', '',
              '## Installed artifacts', '']
-    for path in (SETUP, exe):
+    for path in ([exe] if portable else [SETUP, exe]):
         line = f'`{path}` — {path.stat().st_size:,} bytes — SHA-256 `{sha(path)}`'
         lines.append('- ' + line)
         print(line)

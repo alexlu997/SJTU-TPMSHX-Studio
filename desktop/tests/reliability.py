@@ -1,5 +1,6 @@
 """Inject faults only into an isolated installation and new test-owned runs."""
 from contextlib import contextmanager
+import argparse
 import json
 from pathlib import Path
 import struct
@@ -10,6 +11,7 @@ from uuid import uuid4
 from installed_checks import (HERE, REPORTS, children, clean_env, install, kill_worker, post, processes,
                               sha, wait, window)
 from test_engine import check_job_inlets
+from verify_kit import copy_stage
 
 
 class Desktop:
@@ -66,7 +68,7 @@ class Desktop:
     def air(self):
         self.js("q('.project>button').click()")
         self.until("q('.menu button')")
-        self.js("document.querySelectorAll('.menu button')[1].click()")
+        self.js("q('[data-template-id=air-3d]').click()")
         self.until("grid().join()==='17,17,17'&&q('.plan svg')")
         self.js("document.querySelectorAll('.counts input').forEach((e,i)=>edit(e,[48,24,24][i]))")
         self.until("text('footer').includes('48 × 24 × 24')&&button('开始计算')")
@@ -227,7 +229,7 @@ def reconnect(ui, peer, child=None):
 def check_precision(ui):
     ui.js("q('.project>button').click()")
     ui.until("q('.menu button')")
-    ui.js("document.querySelectorAll('.menu button')[3].click()")
+    ui.js("q('[data-template-id=shanghai-3d]').click()")
     ui.until("text('footer').includes('53 × 24 × 24')&&q('.plan > svg')")
     ui.js('''window.ta=q('[aria-label="A 侧入口温度"]');ta.focus()''')
     raw = ui.js('ta.value')
@@ -275,7 +277,7 @@ def check_drawers(ui):
     rows = []
     ui.js("click('等轴');click('剖切')")
     ui.until("q('.scene[data-mode=\"2\"][data-ready=true]')", 60)
-    for width, height in ((940, 610), (1119, 610), (1120, 610), (1161, 610), (1300, 760), (2560, 1369)):
+    for width, height in ((940, 610), (1024, 610), (1040, 610), (1041, 610), (1119, 610), (1120, 610), (1161, 610), (1300, 760), (2560, 1369)):
         ui.js(dict(method='Emulation.setDeviceMetricsOverride', params=dict(width=width, height=height,
                                                                            deviceScaleFactor=1, mobile=False)))
         ui.until(f"innerWidth==={width}&&!!q('.history-trigger')==={str(width < 1120).lower()}")
@@ -502,4 +504,7 @@ def matrix(dest):
 
 
 if __name__ == '__main__':
-    matrix(install('可靠性验收'))
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--stage-only', action='store_true')
+    REPORTS.mkdir(exist_ok=True)
+    matrix(copy_stage('免安装 可靠性') if parser.parse_args().stage_only else install('可靠性验收'))

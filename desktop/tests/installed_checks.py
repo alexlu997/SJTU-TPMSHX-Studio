@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 from time import monotonic, sleep
 
-from verify_kit import HERE, OUTPUT, REPORTS, SETUP, SOURCE, inventory, sha
+from verify_kit import HERE, OUTPUT, REPORTS, SETUP, SOURCE, copy_stage, inventory, sha
 
 K = ct.WinDLL('kernel32', use_last_error=True)
 U = ct.WinDLL('user32', use_last_error=True)
@@ -197,14 +197,17 @@ def benchmarks(dest, cases):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--stage-only', action='store_true')
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--job', nargs=2, type=Path, metavar=('AIR72', 'AIR156'))
     group.add_argument('--recolor', action='store_true', help='Run both Shanghai scenes without job replay.')
     args = parser.parse_args()
+    REPORTS.mkdir(exist_ok=True)
+    deploy = copy_stage if args.stage_only else install
     if args.recolor:
-        dest = install('重着色验收')
+        dest = deploy('重着色验收')
         measure(dest, 'scene', ['--scene'])
         measure(dest, 'diamond', ['--diamond'])
     else:
         cases = [(name, path.resolve(strict=True)) for name, path in zip(('air72', 'air156'), args.job, strict=True)]
-        benchmarks(install('性能验收'), cases)
+        benchmarks(deploy('性能验收'), cases)

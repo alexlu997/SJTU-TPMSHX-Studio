@@ -54,10 +54,28 @@ The output directory is `TM1_DESKTOP_OUT/TM1_DESKTOP_TAG` (default `desktop/tmp/
 
 The checks compare five real solves with independent calls to the same engine API. They compare fields, design arrays, metrics, qualification, transport digests, picks and interpolation. They do not establish independent physical accuracy, clean-machine compatibility or release readiness.
 
+For a portable check, use these commands in the same environment from `desktop/`. Each check copies the stage to a new local folder. Keep the window visible during the dialog and rendering tests.
+
+```bash
+"$PY" -B packaging/stage.py --stage-only
+"$PY" -B tests/verify_kit.py --stage-only
+"$PY" -B tests/reliability.py --stage-only
+"$PY" -B tests/case_roundtrip.py
+"$PY" -B tests/installed_checks.py --stage-only --recolor
+```
+
+## Case documents
+
+Open the case menu to select a template or import a local JSON file. The Worker normalizes a complete `ComputeConfig`. The document keeps SI values and the two geometry lengths in mm (`L_cell_mm` and `t_wall_mm`). Both fluid inlets use K and Pa. The app supports air and water. The desktop gate for sCO₂ and CO₂ stays closed until the portable A3 tests pass.
+
+The import limit is 1 MiB of UTF-8 and 32 nested objects or arrays. The reader rejects duplicate keys and integer literals outside ±9007199254740991. An import keeps its explicit grid. Use `重算推荐` to apply a new recommendation or `还原文件` to restore the imported document and its grid lock. Use `另存 JSON…` to create a new file. If the name exists, choose another name. The app retains the current draft if you cancel or if validation fails.
+
+To update the four embedded templates, run `"$PY" -B scripts/templates.py` from this directory. The desktop tests compare the output with the two Air examples, the Shanghai fixture, and the fixed Shanghai grids. The round-trip test opens the native dialogs and compares seven pairs of real runs with the fixed field digests.
+
 ## Run a case
 
 1. Install into a new writable folder. Start `TM1.exe` there. Keep `engine/` beside it. Back up `runs/` before you remove the installation.
-2. Choose an Air or Shanghai preset. The engine recommends grid counts for the topology, cell size and wall thickness. If you change any count, the grid stays fixed. Restore the preset or select another preset to reset all inputs and use automatic grid counts again. In 2D, Nz stays at 1.
+2. Choose an Air or Shanghai preset. The engine recommends grid counts for the topology, cell size and wall thickness. If you change any count, the grid stays fixed. Select `重算推荐` to update only the grid. Select `还原预设` to restore the original preset and automatic grid. In 2D, Nz stays at 1.
 3. Focus a compact numeric input to see its full precision. The display does not round solver inputs. Below 1120 CSS pixels, open the history or inspector drawer from the header. Press Escape to close it. Compare the physical ports with the solver grid. A dashed outline marks a hidden port. The openings do not snap to grid nodes. In 3D, inspect the lattice and select phase S, A or B and the sampling detail. The lattice is not the solver grid. The port layout tiles two wall contours per period at z = 0, y = H and x = L (only z = 0 in 2D). Each exterior arrow shows only the flow direction at one physical opening. It points toward the inlet center or away from the outlet center. No arrow implies a path inside the exchanger. The setup lattice uses port tints, not a temperature scale. The port switch controls both annotations and tints.
 4. Run the case. Check convergence, physical checks, applicability and design qualification separately. Both Shanghai examples can converge but fail applicability. Inspect the diagnostics.
 5. Select temperature for A, B or S. Select absolute pressure or speed for A or B. The view shows pressure in kPa and keeps the original value in Pa. Open display settings to change the palette, shared range and port labels. Use the arrow keys, Home or End in the palette list. Escape returns focus to the settings button.
