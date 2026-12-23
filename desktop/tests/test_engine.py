@@ -11,6 +11,7 @@ import pytest
 from tests.python.worker.client import HELLO, worker
 from tests.python.worker.test_m02_contracts import _shanghai_config
 from tm1.applications.worker.job_store import TERMINAL
+from tm1.applications.worker.query import geometry, suggest_grid
 from tm1.compute import compute
 from tm1.cpp_interface import _native_geometry
 from tm1.file_io.config_io import load_config
@@ -24,19 +25,43 @@ ROOT = Path(os.environ.get('TM1_ROOT', DESKTOP.parent))
 NATIVE = os.environ['TPMSHX_NATIVE_SOLVER_EXTENSION']
 TABLES = DESKTOP / 'tmp' / 'empty-tables'
 TABLES.mkdir(parents=True, exist_ok=True)
-SHAPES = ((20, 40), (8, 6, 4), (84, 24), (92, 14, 10), (8, 6, 4))
+SHAPES = ((121, 28), (17, 17, 17), (132, 31), (53, 24, 24), (23, 23, 23))
 
 
 def reference(i):
+    if i in (2, 3):
+        cfg = _shanghai_config(is_3d=i == 3)
+    else:
+        cfg = load_config(ROOT / f'examples/cases/air_{2 if i == 0 else 3}d.json')
     if i == 4:
-        cfg = reference(1)
         cfg.geometry.tpms = 'Diamond'
         cfg.fluid_A.T_in_K = 420.125
         cfg.fluid_B.T_in_K = 320.375
-        return cfg
-    if i < 2:
-        return load_config(ROOT / f'examples/cases/air_{i+2}d.json')
-    return _shanghai_config(is_3d=i == 3)
+    g = cfg.geometry
+    dh = geometry(g.tpms, g.L_cell_mm, g.t_wall_mm, g.k_s_W_mK, 'tpms')['D_h_m']
+    dim = 3 if cfg.solver.Nz > 1 else 2
+    grid = suggest_grid(dim, g.L_dom_m, g.H_dom_m, dh, alpha=.4, Lz_m=g.Lz_m)
+    cfg.solver.Nx, cfg.solver.Ny, cfg.solver.Nz = grid['Nx'], grid['Ny'], grid['Nz']
+    assert (grid['Nx'], grid['Ny'], grid['Nz'])[:dim] == SHAPES[i]
+    return cfg
+
+
+def field_digest(result):
+    arrays = [result.grid[axis + '_edges'] for axis in result.grid['axis_order']]
+    arrays.extend(result.fields[k] for k in ('Ta', 'Tb', 'Ts'))
+    return hashlib.sha256(b''.join(np.asarray(a, dtype='<f8').tobytes(order='C') for a in arrays)).hexdigest()
+
+
+@pytest.mark.parametrize(('shape', 'digest'), [
+    ((84, 24), 'e9edc57dee38cdfdf2e1d0d0af31b4000fa72963996c5ffde40ae59285eab4ab'),
+    ((92, 14, 10), 'f8a7e141645b6a3944e1caf68f24b651e8a6ff26681e83b1040a077ef7facd34'),
+])
+def test_fixed_shanghai(shape, digest):
+    cfg = _shanghai_config(is_3d=len(shape) == 3)
+    control = RunControl(cpu_threads=1, native_library=NATIVE, native_table_directory=str(TABLES))
+    _, direct, _ = compute(cfg, case_id='reference', control=control)
+    assert direct.fields['Ta'].shape == shape
+    assert field_digest(direct) == digest
 
 
 def verify(folder, i, wire=None):
@@ -62,16 +87,11 @@ def verify(folder, i, wire=None):
     assert expected_design.keys() == actual_design.keys()
     for name, value in expected_design.items():
         np.testing.assert_array_equal(value, actual_design[name], err_msg=name)
-    arrays = []
-    for axis in direct.grid['axis_order']:
-        edges = direct.grid[axis + '_edges']
-        np.testing.assert_array_equal(edges, saved.grid[axis + '_edges'])
-        arrays.append(edges)
-    arrays.extend(direct.fields[k] for k in ('Ta', 'Tb', 'Ts'))
-    digest = hashlib.sha256(b''.join(np.asarray(a, dtype='<f8').tobytes(order='C') for a in arrays)).hexdigest()
+    digest = field_digest(direct)
+    assert field_digest(saved) == digest
     if i in (2, 3):
-        assert digest == {2: 'e9edc57dee38cdfdf2e1d0d0af31b4000fa72963996c5ffde40ae59285eab4ab',
-                          3: 'f8a7e141645b6a3944e1caf68f24b651e8a6ff26681e83b1040a077ef7facd34'}[i]
+        assert digest == {2: 'a5845ecc3c52bd6032510d4de64c0f0dab66f3be0a3de03d733f031f143a5686',
+                          3: '6665da41ba63020a0ff706adb08b716a42ecb62a69cdae91c8ceab3b10e22b22'}[i]
     if wire is not None:
         assert wire['inletsK'] == [cfg.fluid_A.T_in_K, cfg.fluid_B.T_in_K]
         assert set(wire['metrics']) == {'Q', 'T_out_A', 'T_out_B', 'dP_A', 'dP_B', 'energy_imbalance_rel'}

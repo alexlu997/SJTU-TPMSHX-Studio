@@ -27,15 +27,13 @@ type Props = {
   session: Session
   preset: number
   form: Form
-  suggested?: Form
   locked: boolean
   paused: boolean
-  suggest: () => void
   reset: () => void
-  change: (form: Form) => void
+  change: (key: string, value: string) => void
 }
 
-export function SetupInspector({session, preset, form, suggested, locked, paused, suggest, reset, change}: Props) {
+export function SetupInspector({session, preset, form, locked, paused, reset, change}: Props) {
   const c = session.cases[preset]
   function fluid(side: 'A' | 'B') {
     const inlet = side === 'A' ? c.fluid_A : c.fluid_B
@@ -46,30 +44,27 @@ export function SetupInspector({session, preset, form, suggested, locked, paused
   }
   return <>
     <section>
-      <h3>网格数量<button disabled={locked} onClick={suggest}>推荐网格</button></h3>
+      <h3>网格数量<button disabled={locked} onClick={reset}><RotateCcw/>还原预设</button></h3>
       <div className="counts">{['Nx','Ny','Nz'].map((axis,i) => {
         const key = axis.toLowerCase()
         return <label key={axis}>{axis}
           <input type="number" min={i === 2 && preset % 2 ? 2 : 1} step="1"
             disabled={locked || i === 2 && preset % 2 === 0} value={form[key]}
-            onChange={e => change({...form, [key]: e.target.value})}/>
+            onChange={e => change(key, e.target.value)}/>
         </label>
       })}</div>
-      {suggested && <h3 className="recommend">建议 {Object.values(suggested).slice(0,preset%2+2).join(' × ')}
-        <button disabled={locked} onClick={() => change({...form, ...suggested})}>应用推荐</button>
-      </h3>}
     </section>
     <section>
-      <h3>结构参数<button disabled={locked} onClick={reset}><RotateCcw/>还原预设</button></h3>
+      <h3>结构参数</h3>
       <div className="row"><span>拓扑类型</span><div className="seg">
         {['Gyroid','Diamond'].map(tpms => <button key={tpms} disabled={locked}
-          aria-pressed={form.tpms === tpms} onClick={() => change({...form, tpms})}>{tpms}</button>)}
+          aria-pressed={form.tpms === tpms} onClick={() => change('tpms', tpms)}>{tpms}</button>)}
       </div></div>
       {inputs.map(([k,label,unit],i) => <div key={k}>
         {i === 2 && fluid('A')}{i === 4 && fluid('B')}
         <label className="row"><span>{label}</span><div className="number">
           <input aria-label={label} type="number" min="0" step="any" disabled={locked} value={form[k]}
-            title={`完整值 ${form[k]} ${unit}`} onChange={e => change({...form, [k]: e.target.value})}/>
+            title={`完整值 ${form[k]} ${unit}`} onChange={e => change(k, e.target.value)}/>
           <span aria-hidden="true">{compact(form[k], unit)}</span>{unit}
         </div></label>
       </div>)}

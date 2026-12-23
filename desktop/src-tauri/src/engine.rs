@@ -141,6 +141,30 @@ pub fn fixture(preset: u8) -> Reply<Value> {
     serde_json::from_slice(&raw).map_err(|e| e.to_string())
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct Grid {
+    nx: usize,
+    ny: usize,
+    nz: usize,
+}
+impl Grid {
+    fn checked(self, preset: u8) -> Reply<Self> {
+        if self.nx == 0
+            || self.ny == 0
+            || self.nz == 0
+            || (self.nz == 1) != (preset % 2 == 0)
+            || self.nx.saturating_mul(self.ny).saturating_mul(self.nz) > 2_000_000
+        {
+            return Err(
+                "请输入正整数网格，二维 Nz 固定为 1，三维 Nz 至少为 2；桌面版上限为 200 万单元。"
+                    .into(),
+            );
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inputs {
@@ -157,37 +181,41 @@ pub struct Inputs {
     pub cell: f64,
 }
 impl Inputs {
-    fn apply(&self) -> Reply<Value> {
+    fn geometry_config(&self) -> Reply<Value> {
         if !matches!(self.tpms.as_str(), "Gyroid" | "Diamond") {
             return Err("未知晶格拓扑".into());
         }
+        if !self.cell.is_finite()
+            || !self.wall.is_finite()
+            || self.wall <= 0.
+            || 2. * self.wall >= self.cell
+        {
+            return Err("胞元和壁厚须为正数，壁厚须小于半个胞元。".into());
+        }
         let mut cfg = fixture(self.preset)?;
         cfg["geometry"]["tpms"] = json!(self.tpms);
-        if self.nx == 0
-            || self.ny == 0
-            || self.nz == 0
-            || (self.nz == 1) != (self.preset % 2 == 0)
-            || self.nx.saturating_mul(self.ny).saturating_mul(self.nz) > 2_000_000
-        {
-            return Err(
-                "请输入正整数网格，二维 Nz 固定为 1，三维 Nz 至少为 2；桌面版上限为 200 万单元。"
-                    .into(),
-            );
+        cfg["geometry"]["t_wall_mm"] = json!(self.wall);
+        cfg["geometry"]["L_cell_mm"] = json!(self.cell);
+        Ok(cfg)
+    }
+    fn apply(&self) -> Reply<Value> {
+        let mut cfg = self.geometry_config()?;
+        cfg["solver"] = json!(Grid {
+            nx: self.nx,
+            ny: self.ny,
+            nz: self.nz
         }
-        cfg["solver"] = json!({"Nx":self.nx,"Ny":self.ny,"Nz":self.nz});
-        if [self.ta, self.tb, self.ua, self.ub, self.wall, self.cell]
+        .checked(self.preset)?);
+        if [self.ta, self.tb, self.ua, self.ub]
             .iter()
             .any(|v| !v.is_finite() || *v <= 0.)
-            || self.wall >= self.cell
         {
-            return Err("输入须为正数，壁厚须小于胞元尺寸。".into());
+            return Err("入口温度和速度须为正数。".into());
         }
         for (side, t, u) in [("fluid_A", self.ta, self.ua), ("fluid_B", self.tb, self.ub)] {
             cfg[side]["T_in_K"] = json!(t);
             cfg[side]["u_mps"] = json!(u);
         }
-        cfg["geometry"]["t_wall_mm"] = json!(self.wall);
-        cfg["geometry"]["L_cell_mm"] = json!(self.cell);
         Ok(cfg)
     }
 }
@@ -246,6 +274,7 @@ pub struct Worker {
     session: PathBuf,
     seq: u64,
     pub hello: Value,
+    pub cases: Vec<Value>,
     job: Value,
     report: Value,
     out: PathBuf,
@@ -290,12 +319,14 @@ impl Worker {
             .map_err(io_error)?;
         let mut service = Self::attach(child, watch, session, pinned)?;
         service.replay = replay;
+        let hello_start = Instant::now();
         let hello = service
             .rpc(
                 "protocol.hello",
                 json!({"client":"desktop-poc", "protocols":[PROTOCOL]}),
             )
             .await?;
+        bench::mark("helloRpc", hello_start);
         let operations = hello["operations"]
             .as_array()
             .ok_or("计算服务缺少操作清单")?;
@@ -306,6 +337,7 @@ impl Worker {
                 "result.export_surface_mesh",
                 "result.export_field_block",
                 "result.release_block",
+                "model.tpms_geometry",
                 "model.suggest_grid",
             ]
             .iter()
@@ -321,6 +353,13 @@ impl Worker {
             )?,
         );
         service.hello = json!({"protocol":PROTOCOL,"package_version":hello["package_version"],"native_libraries":hello["native_libraries"]});
+        let start = Instant::now();
+        for preset in 0..4 {
+            let mut cfg = fixture(preset)?;
+            cfg["solver"] = json!(service.suggest(preset, &cfg["geometry"]).await?);
+            service.cases.push(cfg);
+        }
+        bench::mark("presetGrids", start);
         Ok(service)
     }
     fn attach(child: Child, watch: &Watch, session: PathBuf, pinned: Pinned) -> Reply<Self> {
@@ -336,6 +375,7 @@ impl Worker {
             session,
             seq: 0,
             hello: Value::Null,
+            cases: Vec::new(),
             job: Value::Null,
             report: Value::Null,
             out: PathBuf::new(),
@@ -492,18 +532,41 @@ impl Worker {
                 Some("completed" | "paused" | "cancelled" | "failed" | "interrupted")
             )
     }
-    pub async fn preview(&mut self, input: Inputs, suggest: bool) -> Reply<Value> {
-        let mut cfg = input.apply()?;
-        if !suggest {
-            if let Some(obj) = cfg.as_object_mut() {
-                obj.remove("fluid_A");
-                obj.remove("fluid_B");
-            }
-            return self.rpc("case.preview_grid", json!({"config":cfg})).await;
+    async fn suggest(&mut self, preset: u8, g: &Value) -> Reply<Grid> {
+        let geom = self
+            .rpc(
+                "model.tpms_geometry",
+                json!({
+                    "topology":g["tpms"], "geometry_model":"tpms", "L_cell_mm":g["L_cell_mm"],
+                    "t_wall_mm":g["t_wall_mm"], "k_s_W_mK":g["k_s_W_mK"]
+                }),
+            )
+            .await?;
+        let mut args = json!({"dimension":2 + preset % 2, "D_h_m":geom["D_h_m"],
+            "L_dom_m":g["L_dom_m"], "H_dom_m":g["H_dom_m"]});
+        if preset % 2 == 0 {
+            args["alpha"] = json!(0.4);
+        } else {
+            args["Lz_m"] = g["Lz_m"].clone();
         }
-        let g = &cfg["geometry"];
-        let geom=self.rpc("model.tpms_geometry",json!({"topology":g["tpms"],"geometry_model":"tpms","L_cell_mm":input.cell,"t_wall_mm":input.wall,"k_s_W_mK":g["k_s_W_mK"]})).await?;
-        self.rpc("model.suggest_grid",json!({"dimension":if input.nz>1{3}else{2},"D_h_m":geom["D_h_m"],"L_dom_m":g["L_dom_m"],"H_dom_m":g["H_dom_m"],"Lz_m":g["Lz_m"],"alpha":0.4})).await
+        let grid = self.rpc("model.suggest_grid", args).await?;
+        serde_json::from_value::<Grid>(grid)
+            .map_err(|_| "推荐网格无效")?
+            .checked(preset)
+    }
+    pub async fn preview(&mut self, mut input: Inputs, auto_grid: bool) -> Reply<Value> {
+        if auto_grid {
+            let cfg = input.geometry_config()?;
+            let grid = self.suggest(input.preset, &cfg["geometry"]).await?;
+            (input.nx, input.ny, input.nz) = (grid.nx, grid.ny, grid.nz);
+        }
+        let mut cfg = input.apply()?;
+        let obj = cfg.as_object_mut().unwrap();
+        obj.remove("fluid_A");
+        obj.remove("fluid_B");
+        let solver = cfg["solver"].clone();
+        let grid = self.rpc("case.preview_grid", json!({"config":cfg})).await?;
+        Ok(json!({"grid":grid,"solver":solver}))
     }
     pub async fn start_run(&mut self, input: Inputs) -> Reply<Value> {
         if self.active() {
@@ -1012,6 +1075,9 @@ mod tests {
             cell: 7.,
         };
         assert_eq!(input.apply().unwrap()["geometry"]["tpms"], "Diamond");
+        input.wall = input.cell / 2.;
+        assert!(input.apply().is_err());
+        input.wall = 0.6;
         input.tpms = "other".into();
         assert!(input.apply().is_err());
     }

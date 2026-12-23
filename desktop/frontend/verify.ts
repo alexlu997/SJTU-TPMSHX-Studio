@@ -289,11 +289,41 @@ const plots = () => Promise.all([...document.querySelectorAll<HTMLCanvasElement>
   const pixels = canvas.getContext('2d')!.getImageData(0,0,canvas.width,canvas.height)
   return digest(pixels.data.buffer)
 }))
+async function checkDraft(){
+  const [nx,ny,nz]=document.querySelectorAll<HTMLInputElement>('.counts input')
+  const input=(label:string)=>q(`[aria-label="${label}"]`) as HTMLInputElement
+  const wall=input('壁厚'),cell=input('胞元尺寸'),ta=input('A 侧入口温度'),raw=ta.value
+  const counts=()=>[nx,ny,nz].map(e=>e.value).join()
+  async function ready(topology:string,x:number,y:number){
+    await new Promise(requestAnimationFrame)
+    await wait(()=>q('.plan > svg')&&q('header .primary:not(:disabled)')&&text('footer').includes(`${x} × ${y}`),'grid: '+topology)
+    assert(counts()===`${x},${y},1`&&nz.disabled&&text('.row .seg [aria-pressed=true]')===topology,'draft counts')
+  }
+  async function invalid(field:HTMLInputElement,value:string){
+    const before=counts()
+    edit(field,value)
+    await wait(()=>q('[role=alert]'),'invalid geometry')
+    assert(q('header .primary:disabled')&&!q('.plan > svg')&&counts()===before,'invalid geometry changed grid')
+  }
+  await ready('Gyroid',132,31)
+  click('Diamond');await ready('Diamond',175,40)
+  await invalid(wall,'3.5');edit(wall,'0.6');await ready('Diamond',175,40)
+  edit(nx,'86');await ready('Diamond',86,40)
+  click('Gyroid');await ready('Gyroid',86,40)
+  await invalid(cell,'');edit(cell,'6');await ready('Gyroid',86,40)
+  click('还原预设');await ready('Gyroid',132,31)
+  click('Diamond');await ready('Diamond',175,40)
+  edit(cell,'6');edit(ta,'420.125');await ready('Diamond',218,50)
+  assert(ta.value==='420.125','pending preview replaced inlet')
+  edit(wall,'0.4');await ready('Diamond',190,44)
+  click('还原预设');await ready('Gyroid',132,31)
+  assert(ta.value===raw&&cell.value==='7'&&wall.value==='0.6','preset values')
+}
 async function historyCheck(){
   const list = text('.history')
   assert(document.querySelectorAll('[data-run]').length===5,'missing completed jobs')
   edit(q('.counts input') as HTMLInputElement,'11')
-  await wait(()=>text('footer').includes('11 × 6 × 4'),'draft grid')
+  await wait(()=>text('footer').includes('11 × 23 × 23'),'draft grid')
   edit(q('[aria-label="A 侧入口温度"]') as HTMLInputElement,'392.75')
   await wait(()=>text('footer').includes('392.75'),'draft temperature')
   const draft = () => [...document.querySelectorAll<HTMLInputElement>('aside input')].map(el=>el.value)
@@ -328,16 +358,14 @@ export async function verify(){
   const cases:unknown[]=[],report:Record<string,unknown>={passed:false,cases}
   try{
     await wait(()=>q('.plan > svg'),'connect');report.readyMs=performance.now()
-    const nx=q('.counts input') as HTMLInputElement
-    edit(nx,'86');await wait(()=>text('footer').includes('86 × 24'),'manual edit')
-    click('推荐网格');await wait(()=>q('.recommend'),'suggestion');assert(nx.value==='86','manual count changed')
+    await checkDraft()
     click('TPMS 晶格');await wait(()=>text('.plan').includes('二维算例没有三维晶格'),'2D guard')
     click('端口布局');await wait(()=>q('.plan > svg'),'layout')
-    const shapes=[[20,40],[8,6,4],[84,24],[92,14,10]]
+    const shapes=[[121,28],[17,17,17],[132,31],[53,24,24]]
     for(const [ordinal,i] of [0,1,2,3,1].entries()){
-      const isDiamond=ordinal===4,label=isDiamond?'Diamond 3D':presets[i],shape=shapes[i],dim3=shape.length===3
+      const isDiamond=ordinal===4,label=isDiamond?'Diamond 3D':presets[i],shape=isDiamond?[23,23,23]:shapes[i],dim3=shape.length===3
       ;(q('.project>button') as HTMLElement).click();await wait(()=>q('.menu button'),'presets');(document.querySelectorAll('.menu button')[i] as HTMLElement).click()
-      await wait(()=>text('.project').includes(presets[i])&&text('footer').includes(shape.join(' × '))&&q('.plan > svg'),label+' preview')
+      await wait(()=>text('.project').includes(presets[i])&&text('footer').includes(shapes[i].join(' × '))&&q('.plan > svg'),label+' preview')
       assert(document.querySelectorAll('[data-face]').length===4,'ports')
       assert(document.querySelectorAll('.plan pattern path').length===(dim3?6:2),'CAD sections')
       checkPortArrows()
@@ -359,7 +387,7 @@ export async function verify(){
         assert(window.tm1Pixels!().hash!==gyroid.hash,'port tint')
         toggle.click();await wait(()=>q('.setup-guides:not([hidden])'),'restore setup guides')
         click('Diamond')
-        await wait(()=>q('.scene[data-ready=true][data-topology=Diamond]'),'Diamond topology')
+        await wait(()=>q('.scene[data-ready=true][data-topology=Diamond]')&&text('footer').includes(i===1?'23 × 23 × 23':'70 × 32 × 20'),'Diamond topology')
         const diamond=await capture(1)
         assert(gyroid.hash!==diamond.hash,'topology did not change pixels')
         choose('晶格相','流体 A');const a=await capture(1,'A')
@@ -385,6 +413,7 @@ export async function verify(){
       }
       click('求解网格');await wait(()=>q('.plan > svg path[data-grid-lines]')?.getAttribute('d'),'grid lines')
       checkPortArrows()
+      assert(text('footer').includes(shape.join(' × ')),'final grid')
       if(isDiamond){
         edit(q('[aria-label="A 侧入口温度"]') as HTMLInputElement,'420.125')
         edit(q('[aria-label="B 侧入口温度"]') as HTMLInputElement,'320.375')
@@ -435,8 +464,8 @@ export async function verify(){
       assert(wire.descriptor.cell_shape.join()===shape.join(),'wire shape')
       if(i===3){
         const inlet=grid.ports.find(p=>p.side==='B'&&p.role==='inlet')!.discrete_coverage.axes.x
-        assert(inlet.cell_count===22&&inlet.aligned_edges===false,'B inlet coverage')
-        assert(grid.warnings.some(({code,details:d})=>code==='grid.stream_under_resolved'&&d.side==='B'&&d.axis==='y'&&d.cells===14),'stream warning')
+        assert(inlet.cell_count===13&&inlet.aligned_edges===false,'B inlet coverage')
+        assert(!grid.warnings.length,'unexpected Shanghai grid warning')
       }
       cases.push({label,wire,grid,summary:text('footer'),status:text('.status'),probe:text('.readings'),width:box.width,height:box.height})
       click('算例');await wait(()=>q('.plan > svg'),'setup')

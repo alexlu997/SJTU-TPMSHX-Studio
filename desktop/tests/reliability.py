@@ -67,7 +67,7 @@ class Desktop:
         self.js("q('.project>button').click()")
         self.until("q('.menu button')")
         self.js("document.querySelectorAll('.menu button')[1].click()")
-        self.until("grid().join()==='8,6,4'&&q('.plan svg')")
+        self.until("grid().join()==='17,17,17'&&q('.plan svg')")
         self.js("document.querySelectorAll('.counts input').forEach((e,i)=>edit(e,[48,24,24][i]))")
         self.until("text('footer').includes('48 × 24 × 24')&&button('开始计算')")
 
@@ -205,6 +205,10 @@ def reconnect(ui, peer, child=None):
     ui.js("click('重新连接')")
     ui.until("button('开始计算')&&q('.plan svg')")
     assert ui.js("[grid(),text('.project'),[...document.querySelectorAll('.number input')].map(x=>x.value)]") == form
+    ui.js("click('Diamond')")
+    ui.until("text('footer').includes('48 × 24 × 24')&&button('开始计算')&&q('.plan svg')")
+    ui.js("click('Gyroid')")
+    ui.until("text('footer').includes('48 × 24 × 24')&&button('开始计算')&&q('.plan svg')")
     old = ui.generation
     ui.generation = ui.js("rpc('connect',{}).then(s=>window.gen=s.generation)")
     ui.worker, = children(ui.proc.pid)
@@ -224,7 +228,7 @@ def check_precision(ui):
     ui.js("q('.project>button').click()")
     ui.until("q('.menu button')")
     ui.js("document.querySelectorAll('.menu button')[3].click()")
-    ui.until("text('footer').includes('92 × 14 × 10')&&q('.plan > svg')")
+    ui.until("text('footer').includes('53 × 24 × 24')&&q('.plan > svg')")
     ui.js('''window.ta=q('[aria-label="A 侧入口温度"]');ta.focus()''')
     raw = ui.js('ta.value')
     assert raw == '422.0583382933427' and ui.js("getComputedStyle(ta.nextElementSibling).display==='none'")
@@ -235,6 +239,36 @@ def check_precision(ui):
     ui.js("click('还原预设')")
     ui.until(f"ta.value==='{raw}'&&button('开始计算')")
     return dict(raw=raw, compact=ui.js('ta.nextElementSibling.textContent'))
+
+
+def check_reset_drawer(ui):
+    ui.js(dict(method='Emulation.setDeviceMetricsOverride', params=dict(width=940, height=610,
+                                                                       deviceScaleFactor=1, mobile=False)))
+    ui.until("innerWidth===940&&q('.history-trigger')")
+    ui.js("click('检查器')")
+    ui.until("q('dialog:modal')&&grid().join()==='132,31,1'")
+    ui.js("edit(q('.counts input'),86)")
+    ui.until("text('footer').includes('86 × 31')&&button('开始计算')")
+    x, y = ui.js('''(()=>{
+      const b=button('还原预设'),h=b.closest('h3'),r=b.getBoundingClientRect(),a=h.getBoundingClientRect();
+      if(h!==q('aside section h3')||h.firstChild.textContent!=='网格数量'||h.scrollWidth>h.clientWidth||
+         r.left<a.left||r.right>a.right||r.top<a.top||r.bottom>a.bottom)return null;
+      for(const x of [.1,.5,.9])for(const y of [.2,.5,.8])
+        if(!b.contains(document.elementFromPoint(r.x+r.width*x,r.y+r.height*y)))return null;
+      return [r.x+r.width/2,r.y+r.height/2]})()''')
+    for event, buttons in [('mousePressed', 1), ('mouseReleased', 0)]:
+        ui.js(dict(method='Input.dispatchMouseEvent', params=dict(type=event, x=x, y=y, button='left',
+                                                                   buttons=buttons, clickCount=1)))
+    ui.until("q('dialog:modal')&&document.activeElement===button('还原预设')&&grid().join()==='132,31,1'&&"
+             "text('footer').includes('132 × 31')&&button('开始计算')")
+    ui.js("click('Diamond')")
+    ui.until("grid().join()==='175,40,1'&&button('开始计算')")
+    ui.js("click('还原预设')")
+    ui.until("grid().join()==='132,31,1'&&button('开始计算')")
+    ui.js("q('[aria-label=收起面板]').click()")
+    ui.js(dict(method='Emulation.clearDeviceMetricsOverride', params={}))
+    ui.until("!q('dialog')&&q('aside')")
+    return dict(width=940, hit=[x, y], restored=ui.js('grid()'))
 
 
 def check_drawers(ui):
@@ -313,10 +347,11 @@ def pause_resume(ui):
     ui.js("edit(q('[aria-label=\"A 侧入口温度\"]'), 415.375)")
     ui.until("text('footer').includes('415.38')&&button('开始计算')")
     child, pid = ui.solve()
-    assert ui.js("q('[data-run]').disabled")
+    assert ui.js("q('[data-run]').disabled&&q('aside section h3 button').disabled")
     assert_error(ui, "rpc('describe',{id:q('[data-run]').dataset.job})", '计算中')
     ui.js("click('暂停')")
     ui.until("button('恢复计算')", 45)
+    assert ui.js("q('aside section h3 button').disabled")
     state = json.loads((child/'terminal.json').read_text())
     assert state['state'] == 'paused' and pid not in processes()
     checkpoint = Path(state['outputs']['checkpoint'])
@@ -402,6 +437,7 @@ def matrix(dest):
     ui = Desktop(dest)
     try:
         ui.start()
+        report['resetDrawer'] = check_reset_drawer(ui)
         ui.js("click('开始计算')")
         ui.until("q('.plot canvas')")
         first = ui.js("q('[data-run]').dataset.job")

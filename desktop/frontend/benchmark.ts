@@ -110,9 +110,9 @@ export async function run(replay:()=>Promise<Field>){
       }else{
         q('.project>button')!.click();await wait(()=>q('.menu button'),'预设')
         document.querySelectorAll<HTMLButtonElement>('.menu button')[3].click()
-        await wait(()=>q('footer')?.textContent?.includes('92 × 14 × 10')&&q('.plan svg'),'上海三维')
+        await wait(()=>q('footer')?.textContent?.includes('53 × 24 × 24')&&q('.plan svg'),'上海三维')
         if(monitor.mode==='diamond'){
-          click('Diamond');await frame();await wait(()=>q('.plan svg')&&q('header .primary:not(:disabled)'),'Diamond')
+          click('Diamond');await frame();await wait(()=>q('footer')?.textContent?.includes('70 × 32 × 20')&&q('.plan svg')&&q('header .primary:not(:disabled)'),'Diamond')
         }
         click('开始计算')
       }

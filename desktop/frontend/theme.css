@@ -735,11 +735,6 @@ details p {
   background: var(--surface-muted);
   color: var(--text-muted);
 }
-.recommend {
-  font-size: 12px;
-  margin: 6px 0 0;
-  color: var(--accent-main);
-}
 .plan p {
   margin: 22px;
 }

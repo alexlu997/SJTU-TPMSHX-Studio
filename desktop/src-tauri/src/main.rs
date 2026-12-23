@@ -4,7 +4,7 @@ mod block;
 mod engine;
 mod mesh;
 mod tree;
-use engine::{fixture, home, Inputs, Reply, Worker};
+use engine::{home, Inputs, Reply, Worker};
 use serde_json::{json, Value};
 use tauri::{ipc::Response, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::Mutex;
@@ -96,9 +96,8 @@ async fn connect(app: tauri::AppHandle, session: State<'_, Session>) -> Reply<Va
         tauri::async_runtime::spawn(monitor(app, worker.generation));
         *service = Some(worker);
     }
-    Ok(
-        json!({"generation":service.as_ref().unwrap().generation,"hello":service.as_ref().unwrap().hello, "cases":[fixture(0)?,fixture(1)?,fixture(2)?,fixture(3)?]}),
-    )
+    let worker = service.as_ref().unwrap();
+    Ok(json!({"generation":worker.generation,"hello":worker.hello,"cases":worker.cases}))
 }
 #[tauri::command]
 async fn simulate(input: Inputs, generation: u32, session: State<'_, Session>) -> Reply<Value> {
@@ -111,14 +110,14 @@ async fn job(action: String, generation: u32, session: State<'_, Session>) -> Re
 #[tauri::command]
 async fn preview(
     input: Inputs,
-    suggest: bool,
+    auto_grid: bool,
     generation: u32,
     session: State<'_, Session>,
 ) -> Reply<Value> {
     session
         .current(generation)
         .await?
-        .preview(input, suggest)
+        .preview(input, auto_grid)
         .await
 }
 #[tauri::command]
@@ -296,7 +295,7 @@ mod tests {
         panic!("worker did not finish")
     }
     fn example(dim: u8) -> Inputs {
-        let cfg = fixture(dim - 2).unwrap();
+        let cfg = engine::fixture(dim - 2).unwrap();
         serde_json::from_value(json!({"preset":dim-2,"tpms":cfg["geometry"]["tpms"],"nx":cfg["solver"]["Nx"],"ny":cfg["solver"]["Ny"],"nz":cfg["solver"]["Nz"],"ta":cfg["fluid_A"]["T_in_K"],"tb":cfg["fluid_B"]["T_in_K"],
         "ua":cfg["fluid_A"]["u_mps"],"ub":cfg["fluid_B"]["u_mps"],"cell":cfg["geometry"]["L_cell_mm"],"wall":cfg["geometry"]["t_wall_mm"]})).unwrap()
     }
@@ -304,15 +303,31 @@ mod tests {
     #[ignore = "requires a configured Python interpreter and published native libraries"]
     async fn real_engine() {
         let mut service = Worker::start(&tree::Watch::default()).await.unwrap();
-        for d in 2..=5 {
+        for (i, [nx, ny, nz]) in [[121, 28, 1], [17, 17, 17], [132, 31, 1], [53, 24, 24]]
+            .into_iter()
+            .enumerate()
+        {
+            let solver = json!({"Nx":nx,"Ny":ny,"Nz":nz});
+            assert_eq!(service.cases[i]["solver"], solver);
+            let d = i as u8 + 2;
+            let manual = service.preview(example(d), false).await.unwrap();
+            assert_eq!(manual["grid"]["ports"].as_array().unwrap().len(), 4);
+            assert_eq!(manual["solver"], engine::fixture(d - 2).unwrap()["solver"]);
+            let auto = service.preview(example(d), true).await.unwrap();
+            assert_eq!(auto["solver"], solver);
             assert_eq!(
-                service.preview(example(d), false).await.unwrap()["ports"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                4
+                auto["grid"]["actual_shape"],
+                if nz == 1 {
+                    json!([nx, ny])
+                } else {
+                    json!([nx, ny, nz])
+                }
             );
-            assert!(service.preview(example(d), true).await.unwrap()["Nx"].is_number());
+        }
+        for auto in [false, true] {
+            let mut invalid = example(4);
+            invalid.wall = invalid.cell / 2.;
+            assert!(service.preview(invalid, auto).await.is_err());
         }
         // Shanghai Diamond high exceeds the former three-million-triangle cap.
         let mut input = example(5);

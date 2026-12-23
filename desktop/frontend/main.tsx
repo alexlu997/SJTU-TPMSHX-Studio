@@ -63,7 +63,7 @@ function App() {
   const [selection, setSelection] = useState<Selection>()
   const [probe, setProbe] = useState<Probe | null>(null)
   const epoch = useRef(0), connecting = useRef(false)
-  const draft = useDraft(session, () => {setErr(''); setMsg('参数已更改')}, setErr)
+  const draft = useDraft(session, () => {setErr(''); setMsg('参数已更改')})
   const {preset, form, c, snapshot} = draft
   const grid = snapshot?.grid
   const ready = !!grid?.axes && !grid.errors.length
@@ -81,9 +81,15 @@ function App() {
     setProject(false)
     setMsg(paused ? '已暂停' : '就绪')
   }
-  function reset(i: number) {
+  function switchPreset(i: number) {
     draft.reset(session!, i)
+    setErr('')
     setup()
+  }
+  function resetCurrent() {
+    draft.reset(session!, preset)
+    setErr('')
+    setMsg('就绪')
   }
   async function connect() {
     if (connecting.current) return
@@ -187,12 +193,12 @@ function App() {
       <button aria-label="收起面板" onClick={narrow ? close : () => setPanel('')}><X/></button>
     </div>
     <div className="scroll">{selection ? <RunInspector selection={selection} probe={probe} onClear={() => setProbe(null)}/> : session &&
-      <SetupInspector session={session} preset={preset} form={form} suggested={draft.suggested} locked={locked}
-        paused={paused} suggest={draft.suggest} reset={() => reset(preset)} change={draft.change}/>}
+      <SetupInspector session={session} preset={preset} form={form} locked={locked}
+        paused={paused} reset={resetCurrent} change={draft.change}/>}
     </div>
   </aside>
   return <div className="app" onClick={() => setProject(false)}>
-    <Header session={session} preset={preset} project={project} setProject={setProject} reset={reset}
+    <Header session={session} preset={preset} project={project} setProject={setProject} reset={switchPreset}
       selection={selection} job={job} busy={busy} ready={ready} message={msg}
       history={narrow ? {count:runs.length, open:() => setDrawer('left')} : undefined}
       panel={narrow ? (drawer === 'right' ? '检查器' : '') : panel} setPanel={narrow ? () => setDrawer('right') : setPanel}
