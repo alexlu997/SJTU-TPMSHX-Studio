@@ -16,9 +16,7 @@ import numpy as np
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.file_io.metrics_io import load_metrics
 from tm1.file_io.output_lock import hold_lock
-from tm1.file_io.result_io import ResultFieldIndex, load_result_field, open_result_fields
-
-_DEFAULT_LOAD_RESULT_FIELD = load_result_field
+from tm1.file_io.result_io import ResultFieldIndex, open_result_fields
 
 FORMAT = 'tm1.field-block/0'
 GROUP_FORMAT = 'tm1.field-block/1'
@@ -51,8 +49,9 @@ class FieldExchange:
         self.cap_bytes = int(cap_bytes)
         self._lock = threading.Lock()
         self._reserved_bytes = 0
+        self._closed = False
         self._blocks: dict[str, _BlockEntry] = {}
-        self._header_cache: OrderedDict[tuple[str, int, int, int, int, int], ResultFieldIndex] = OrderedDict()
+        self._header_cache: OrderedDict[str, ResultFieldIndex] = OrderedDict()
         self.session_token: str | None = None
         self.session_dir: Path | None = None
         self._lock_cm = None
@@ -81,6 +80,8 @@ class FieldExchange:
                 required_bytes=nbytes, limit_bytes=effective_cap,
             )
         with self._lock:
+            if self._closed or self.session_dir is None:
+                raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
             self._retry_failed_unlinks_locked()
             if self._reserved_bytes + nbytes > self.cap_bytes:
                 raise ProtocolError(
@@ -140,6 +141,8 @@ class FieldExchange:
                 raise ProtocolError(-32000, 'block.io', 'Failed to publish exchange block.', **details) from exc
 
             with self._lock:
+                if self._closed:
+                    raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
                 self._blocks[resource_id] = _BlockEntry(
                     paths=[final_path], byte_length=total_bytes, job_id=job_id, result_id=result_id,
                 )
@@ -161,10 +164,11 @@ class FieldExchange:
                         stuck.append(path)
                 if stuck:
                     with self._lock:
-                        self._blocks[f'failed-{resource_id}'] = _BlockEntry(
-                            paths=stuck, byte_length=total_bytes, job_id=job_id,
-                            result_id=result_id, failed_unlink=True,
-                        )
+                        if not self._closed:
+                            self._blocks[f'failed-{resource_id}'] = _BlockEntry(
+                                paths=stuck, byte_length=total_bytes, job_id=job_id,
+                                result_id=result_id, failed_unlink=True,
+                            )
                 else:
                     self._unreserve(total_bytes)
 
@@ -187,21 +191,22 @@ class FieldExchange:
                 self._reserved_bytes = max(0, self._reserved_bytes - entry.byte_length)
                 del self._blocks[rid]
 
-    def _file_fingerprint(self, path: Path) -> tuple[str, int, int, int, int, int]:
-        st = path.stat()
-        return (str(path.resolve()), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-
-    def _get_cached_index(self, fp: tuple[str, int, int, int, int, int]) -> ResultFieldIndex | None:
+    def _lookup_cached_index(self, desc_sha256: str) -> ResultFieldIndex | None:
         with self._lock:
-            hit = self._header_cache.get(fp)
+            if self._closed:
+                return None
+            hit = self._header_cache.get(desc_sha256)
             if hit is not None:
-                self._header_cache.move_to_end(fp)
+                self._header_cache.move_to_end(desc_sha256)
             return hit
 
-    def _put_cached_index(self, fp: tuple[str, int, int, int, int, int], index: ResultFieldIndex) -> None:
+    def _put_cached_index(self, index: ResultFieldIndex) -> None:
         with self._lock:
-            self._header_cache[fp] = index
-            self._header_cache.move_to_end(fp)
+            if self._closed or self.session_dir is None:
+                return
+            key = index.descriptor_sha256
+            self._header_cache[key] = index
+            self._header_cache.move_to_end(key)
             while len(self._header_cache) > _HEADER_CACHE_MAX:
                 self._header_cache.popitem(last=False)
 
@@ -300,7 +305,6 @@ class FieldExchange:
 
     def _load_validated_field(
         self,
-        result_path: Path,
         reader: Any,
         header: Any,
         *,
@@ -314,7 +318,7 @@ class FieldExchange:
         nonnegative: bool = False,
     ) -> np.ndarray:
         try:
-            sel = reader.load_field(name) if load_result_field is _DEFAULT_LOAD_RESULT_FIELD else load_result_field(result_path, name)
+            sel = reader.load_field(name)
         except KeyError as exc:
             raise ProtocolError(-32000, 'result.field_missing', f'Required field {name} is missing.', job_id=job_id, field=name) from exc
         except Exception as exc:
@@ -338,26 +342,25 @@ class FieldExchange:
             raise ProtocolError(-32000, 'result.invalid', f'Field {name} contains negative values.', job_id=job_id, field=name)
         return arr
 
-    def _open_validated_reader(self, job_id: str, result_path: Path, metrics_path: Path):
+    def _load_metrics(self, job_id: str, metrics_path: Path):
         try:
-            fp = self._file_fingerprint(result_path)
-            metrics = load_metrics(metrics_path)
+            return load_metrics(metrics_path)
         except Exception as exc:
             raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved result metadata.', job_id=job_id) from exc
-        cached = self._get_cached_index(fp)
-        return fp, metrics, cached
 
     def export_job(self, job_snapshot: dict[str, Any], *, expected_result_id: str | None = None) -> dict[str, Any]:
         job_id, result_path, metrics_path = self._resolve_job_paths(job_snapshot)
-        fp, metrics, cached = self._open_validated_reader(job_id, result_path, metrics_path)
+        metrics = self._load_metrics(job_id, metrics_path)
         try:
-            cm = open_result_fields(result_path, include_model_parameters=False, cached_index=cached)
+            cm = open_result_fields(
+                result_path,
+                include_model_parameters=False,
+                lookup_index=self._lookup_cached_index,
+            )
             reader = cm.__enter__()
         except Exception as exc:
             raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved result metadata.', job_id=job_id) from exc
         try:
-            if cached is None:
-                self._put_cached_index(fp, reader.index)
             header = reader.header
             result_id, axis_order, cell_shape, edge_arrays = self._validate_header_and_metrics(
                 job_id, header, metrics, expected_result_id=expected_result_id,
@@ -387,7 +390,7 @@ class FieldExchange:
                     (
                         name,
                         self._load_validated_field(
-                            result_path, reader, header,
+                            reader, header,
                             job_id=job_id, result_id=result_id, name=name, unit='K',
                             axis_order=axis_order, cell_shape=cell_shape, edge_arrays=edge_arrays,
                         ),
@@ -414,6 +417,8 @@ class FieldExchange:
                 _write, total_bytes,
                 block_cap_bytes=FIELD_BLOCK_CAP_BYTES, job_id=job_id, result_id=result_id,
             )
+            if not reader.from_cache:
+                self._put_cached_index(reader.index)
             return {
                 'format': FORMAT,
                 'resource_id': resource_id,
@@ -455,15 +460,17 @@ class FieldExchange:
             )
 
         job_id, result_path, metrics_path = self._resolve_job_paths(job_snapshot)
-        fp, metrics, cached = self._open_validated_reader(job_id, result_path, metrics_path)
+        metrics = self._load_metrics(job_id, metrics_path)
         try:
-            cm = open_result_fields(result_path, include_model_parameters=False, cached_index=cached)
+            cm = open_result_fields(
+                result_path,
+                include_model_parameters=False,
+                lookup_index=self._lookup_cached_index,
+            )
             reader = cm.__enter__()
         except Exception as exc:
             raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved result metadata.', job_id=job_id) from exc
         try:
-            if cached is None:
-                self._put_cached_index(fp, reader.index)
             header = reader.header
             result_id, axis_order, cell_shape, edge_arrays = self._validate_header_and_metrics(
                 job_id, header, metrics, expected_result_id=expected_result_id,
@@ -518,7 +525,7 @@ class FieldExchange:
 
             def _load_one(name: str, unit: str, *, nonnegative: bool = False) -> np.ndarray:
                 return self._load_validated_field(
-                    result_path, reader, header,
+                    reader, header,
                     job_id=job_id, result_id=result_id, name=name, unit=unit,
                     axis_order=axis_order, cell_shape=cell_shape, edge_arrays=edge_arrays,
                     nonnegative=nonnegative,
@@ -586,6 +593,8 @@ class FieldExchange:
                 _write, total_bytes,
                 block_cap_bytes=FIELD_BLOCK_CAP_BYTES, job_id=job_id, result_id=result_id,
             )
+            if not reader.from_cache:
+                self._put_cached_index(reader.index)
             return {
                 'format': GROUP_FORMAT,
                 'resource_id': resource_id,
@@ -632,6 +641,7 @@ class FieldExchange:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self._blocks.clear()
             self._header_cache.clear()
             self._reserved_bytes = 0

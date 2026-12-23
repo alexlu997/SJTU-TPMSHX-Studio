@@ -529,22 +529,27 @@ def test_group_failed_unlink_retains_quota_until_retry(tmp_path: Path, monkeypat
 def test_header_index_cache_hits_and_invalidates_on_file_change(tmp_path: Path, monkeypatch):
     import tm1.file_io.result_io as rio
 
-    res_path, met_path, fields = _save_multifield_pair(tmp_path, dim=2)
+    res_path, met_path, _ = _save_multifield_pair(tmp_path, dim=2)
     snap = _snapshot(res_path, met_path)
     exchange = FieldExchange(tmp_path / 'exchange')
     parse_calls = [0]
-    real_open = rio._open_descriptor
+    real_parse = rio._parse_descriptor
 
-    def counted_open(*args, **kwargs):
+    def counted_parse(*args, **kwargs):
         parse_calls[0] += 1
-        return real_open(*args, **kwargs)
+        return real_parse(*args, **kwargs)
 
-    monkeypatch.setattr(rio, '_open_descriptor', counted_open)
+    monkeypatch.setattr(rio, '_parse_descriptor', counted_parse)
     try:
         # First export parses descriptor once (not 4 times).
         d0 = exchange.export_job(snap)
         assert parse_calls[0] == 1
         assert exchange.release(d0['resource_id']) == {'released': True}
+
+        # Lightweight index must not retain heavy diagnostics/metadata blobs.
+        assert len(exchange._header_cache) == 1
+        cached_idx = next(iter(exchange._header_cache.values()))
+        assert not hasattr(cached_idx, 'metadata')
 
         # Subsequent pressure/speed/velocity exports on unchanged file reuse validated index (0 new parses).
         for grp in ('pressure', 'speed', 'velocity_A', 'velocity_B'):
@@ -552,7 +557,7 @@ def test_header_index_cache_hits_and_invalidates_on_file_change(tmp_path: Path, 
             assert exchange.release(dg['resource_id']) == {'released': True}
         assert parse_calls[0] == 1
 
-        # Replacing results.h5 on disk changes fingerprint and forces full re-parse + validation.
+        # Replacing results.h5 on disk changes descriptor SHA-256 and forces full re-parse + validation.
         res_path2, met_path2, _ = _save_multifield_pair(tmp_path, dim=2, result_id='r2', metrics_source_id='r2')
         assert res_path2 == res_path and met_path2 == met_path
         with pytest.raises(ProtocolError) as e:
@@ -568,3 +573,245 @@ def test_header_index_cache_hits_and_invalidates_on_file_change(tmp_path: Path, 
         assert exchange._reserved_bytes == 0
     finally:
         exchange.close()
+
+
+def _make_tampered_h5_bytes(src_path: Path, mutator) -> bytes:
+    import h5py
+    import io
+
+    buf = io.BytesIO(src_path.read_bytes())
+    with h5py.File(buf, 'r+') as h5:
+        mutator(h5, h5py)
+    return buf.getvalue()
+
+
+def _assert_no_leaks(exchange: FieldExchange) -> None:
+    assert exchange._reserved_bytes == 0
+    assert exchange.session_dir is not None
+    assert not any(p.name.endswith('.bin') for p in exchange.session_dir.iterdir())
+
+
+def test_b2_io_h1_same_stat_inplace_tamper_rejected(tmp_path: Path, monkeypatch):
+    """B2-IO-H1: Even if path/stat stay unchanged, in-place identity, descriptor, grid, or link tampering fails."""
+    import h5py
+    import io
+    import json
+    from tm1.file_io.result_io import open_result_fields
+
+    res_path, met_path, orig_fields = _save_multifield_pair(tmp_path, dim=2, result_id='r1-aaaa', metrics_source_id='r1-aaaa')
+    snap = _snapshot(res_path, met_path)
+    exchange = FieldExchange(tmp_path / 'exchange')
+    real_h5_file = h5py.File
+    override_bytes: list[bytes | None] = [None]
+
+    def intercept_open(target, mode='r', *args, **kwargs):
+        if mode == 'r' and override_bytes[0] is not None and Path(target) == res_path:
+            return real_h5_file(io.BytesIO(override_bytes[0]), 'r', *args, **kwargs)
+        return real_h5_file(target, mode, *args, **kwargs)
+
+    monkeypatch.setattr(h5py, 'File', intercept_open)
+    try:
+        # Warm cache via /0 and /1.
+        d0 = exchange.export_job(snap, expected_result_id='r1-aaaa')
+        assert exchange.release(d0['resource_id']) == {'released': True}
+        dp = exchange.export_group(snap, expected_result_id='r1-aaaa', group='pressure')
+        assert exchange.release(dp['resource_id']) == {'released': True}
+
+        # 1. Equal-length result_id change + tampered pressure (123456.0 Pa) under identical path/stat.
+        def _swap_id_and_pressure(h5, h5mod):
+            raw = h5['descriptor'].asstr()[()]
+            obj = json.loads(raw)
+            p_arr_name = obj['mapping']['fields']['mapping']['P_report_A']['array']
+            h5[p_arr_name][0, 0] = 123456.0
+            mutated = raw.replace('"r1-aaaa"', '"r2-bbbb"', 1)
+            assert len(mutated) == len(raw)
+            del h5['descriptor']
+            h5.create_dataset('descriptor', data=mutated, dtype=h5mod.string_dtype('utf-8'))
+
+        override_bytes[0] = _make_tampered_h5_bytes(res_path, _swap_id_and_pressure)
+        with open_result_fields(res_path, include_model_parameters=False) as uncached:
+            assert uncached.header.result_id == 'r2-bbbb'
+        for fn in (
+            lambda: exchange.export_job(snap, expected_result_id='r1-aaaa'),
+            lambda: exchange.export_group(snap, expected_result_id='r1-aaaa', group='pressure'),
+        ):
+            with pytest.raises(ProtocolError) as e:
+                fn()
+            assert e.value.data['code'] == 'result.identity_mismatch'
+            _assert_no_leaks(exchange)
+
+        # 2. Equal-length invalid JSON descriptor ('!' first byte).
+        def _corrupt_descriptor(h5, h5mod):
+            raw = h5['descriptor'].asstr()[()]
+            mutated = '!' + raw[1:]
+            del h5['descriptor']
+            h5.create_dataset('descriptor', data=mutated, dtype=h5mod.string_dtype('utf-8'))
+
+        override_bytes[0] = _make_tampered_h5_bytes(res_path, _corrupt_descriptor)
+        for fn in (
+            lambda: exchange.export_job(snap, expected_result_id='r1-aaaa'),
+            lambda: exchange.export_group(snap, expected_result_id='r1-aaaa', group='pressure'),
+        ):
+            with pytest.raises(ProtocolError) as e:
+                fn()
+            assert e.value.data['code'] == 'result.invalid'
+            _assert_no_leaks(exchange)
+
+        # 3. Identical descriptor bytes, but tampered live grid edge (x_edges[1] = -1.0).
+        def _tamper_grid_edge(h5, _h5mod):
+            obj = json.loads(h5['descriptor'].asstr()[()])
+            x_edges_name = obj['mapping']['grid']['mapping']['x_edges']['array']
+            h5[x_edges_name][1] = -1.0
+
+        override_bytes[0] = _make_tampered_h5_bytes(res_path, _tamper_grid_edge)
+        for fn in (
+            lambda: exchange.export_job(snap, expected_result_id='r1-aaaa'),
+            lambda: exchange.export_group(snap, expected_result_id='r1-aaaa', group='pressure'),
+        ):
+            with pytest.raises(ProtocolError) as e:
+                fn()
+            assert e.value.data['code'] == 'result.invalid'
+            _assert_no_leaks(exchange)
+
+        # 4. Identical descriptor bytes, but grid edge replaced by HDF5 SoftLink.
+        def _softlink_grid(h5, h5mod):
+            obj = json.loads(h5['descriptor'].asstr()[()])
+            x_edges_name = obj['mapping']['grid']['mapping']['x_edges']['array']
+            leaf = x_edges_name.split('/', 1)[1]
+            h5['arrays'].create_dataset('copy_edge', data=h5[x_edges_name][...])
+            del h5['arrays'][leaf]
+            h5['arrays'][leaf] = h5mod.SoftLink('/arrays/copy_edge')
+
+        override_bytes[0] = _make_tampered_h5_bytes(res_path, _softlink_grid)
+        for fn in (
+            lambda: exchange.export_job(snap, expected_result_id='r1-aaaa'),
+            lambda: exchange.export_group(snap, expected_result_id='r1-aaaa', group='pressure'),
+        ):
+            with pytest.raises(ProtocolError) as e:
+                fn()
+            assert e.value.data['code'] == 'result.invalid'
+            _assert_no_leaks(exchange)
+
+        # 5. Identical descriptor bytes, but unselected field dataset replaced by HDF5 SoftLink.
+        def _softlink_unselected_field(h5, h5mod):
+            obj = json.loads(h5['descriptor'].asstr()[()])
+            ta_name = obj['mapping']['fields']['mapping']['Ta']['array']
+            leaf = ta_name.split('/', 1)[1]
+            h5['arrays'].create_dataset('copy_ta', data=h5[ta_name][...])
+            del h5['arrays'][leaf]
+            h5['arrays'][leaf] = h5mod.SoftLink('/arrays/copy_ta')
+
+        override_bytes[0] = _make_tampered_h5_bytes(res_path, _softlink_unselected_field)
+        with pytest.raises(ProtocolError) as e:
+            exchange.export_group(snap, expected_result_id='r1-aaaa', group='pressure')
+        assert e.value.data['code'] == 'result.invalid'
+        _assert_no_leaks(exchange)
+
+        # 6. Equal-length field mapping swap inside descriptor -> SHA changes, true values exported.
+        def _swap_pressure_mapping(h5, h5mod):
+            obj = json.loads(h5['descriptor'].asstr()[()])
+            fmap = obj['mapping']['fields']['mapping']
+            fmap['P_report_A'], fmap['P_report_B'] = fmap['P_report_B'], fmap['P_report_A']
+            mutated = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+            del h5['descriptor']
+            h5.create_dataset('descriptor', data=mutated, dtype=h5mod.string_dtype('utf-8'))
+
+        override_bytes[0] = _make_tampered_h5_bytes(res_path, _swap_pressure_mapping)
+        swapped = exchange.export_group(snap, expected_result_id='r1-aaaa', group='pressure')
+        _, swapped_fields = _read_arrays(exchange, swapped)
+        np.testing.assert_array_equal(swapped_fields['P_report_A'], orig_fields['P_report_B'])
+        np.testing.assert_array_equal(swapped_fields['P_report_B'], orig_fields['P_report_A'])
+        assert exchange.release(swapped['resource_id']) == {'released': True}
+
+        # 7. Restoring original file succeeds immediately on both /0 and /1.
+        override_bytes[0] = None
+        d0_ok = exchange.export_job(snap, expected_result_id='r1-aaaa')
+        assert exchange.release(d0_ok['resource_id']) == {'released': True}
+        dp_ok = exchange.export_group(snap, expected_result_id='r1-aaaa', group='pressure')
+        _, ok_fields = _read_arrays(exchange, dp_ok)
+        np.testing.assert_array_equal(ok_fields['P_report_A'], orig_fields['P_report_A'])
+        assert exchange.release(dp_ok['resource_id']) == {'released': True}
+        _assert_no_leaks(exchange)
+    finally:
+        override_bytes[0] = None
+        exchange.close()
+
+
+def test_b2_io_m1_cold_mismatch_does_not_poison_cache(tmp_path: Path, monkeypatch):
+    """B2-IO-M1: Cold open hitting wrong result B must not pollute cache; restoring A succeeds immediately."""
+    import h5py
+    import io
+
+    res_a, met_a, fields_a = _save_multifield_pair(tmp_path / 'a', dim=2, result_id='res-A', metrics_source_id='res-A')
+    res_b, _, _ = _save_multifield_pair(tmp_path / 'b', dim=2, result_id='res-B', metrics_source_id='res-B')
+    bytes_b = res_b.read_bytes()
+    snap_a = _snapshot(res_a, met_a)
+
+    real_h5_file = h5py.File
+    serve_b = [True]
+
+    def swap_to_b(target, open_mode='r', *args, **kwargs):
+        if open_mode == 'r' and serve_b[0] and isinstance(target, (str, os.PathLike)) and Path(target) == res_a:
+            return real_h5_file(io.BytesIO(bytes_b), 'r', *args, **kwargs)
+        return real_h5_file(target, open_mode, *args, **kwargs)
+
+    monkeypatch.setattr(h5py, 'File', swap_to_b)
+    for mode in ('job', 'group'):
+        exchange = FieldExchange(tmp_path / f'exchange-{mode}')
+        serve_b[0] = True
+        try:
+            with pytest.raises(ProtocolError) as e:
+                if mode == 'job':
+                    exchange.export_job(snap_a, expected_result_id='res-A')
+                else:
+                    exchange.export_group(snap_a, expected_result_id='res-A', group='pressure')
+            assert e.value.data['code'] == 'result.identity_mismatch'
+            assert len(exchange._header_cache) == 0
+            _assert_no_leaks(exchange)
+
+            # Restoring A immediately succeeds without cache eviction or session restart.
+            serve_b[0] = False
+            if mode == 'job':
+                desc = exchange.export_job(snap_a, expected_result_id='res-A')
+                _, out_fields = _read_arrays(exchange, desc)
+                np.testing.assert_array_equal(out_fields['Ta'], fields_a['Ta'])
+            else:
+                desc = exchange.export_group(snap_a, expected_result_id='res-A', group='pressure')
+                _, out_fields = _read_arrays(exchange, desc)
+                np.testing.assert_array_equal(out_fields['P_report_A'], fields_a['P_report_A'])
+            assert exchange.release(desc['resource_id']) == {'released': True}
+            assert len(exchange._header_cache) == 1
+            assert next(iter(exchange._header_cache.values())).result_id == 'res-A'
+            _assert_no_leaks(exchange)
+        finally:
+            serve_b[0] = False
+            exchange.close()
+
+
+def test_exchange_close_blocks_late_cache_and_publish(tmp_path: Path):
+    """Late reader completing after close() cannot repopulate cache or register blocks."""
+    from tm1.file_io.result_io import open_result_fields
+
+    res_path, met_path, _ = _save_multifield_pair(tmp_path, dim=2)
+    snap = _snapshot(res_path, met_path)
+    exchange = FieldExchange(tmp_path / 'exchange')
+    with open_result_fields(res_path, include_model_parameters=False) as reader:
+        idx = reader.index
+
+    def _close_during_write(stream) -> int:
+        stream.write(b'01234567')
+        exchange.close()
+        return 8
+
+    with pytest.raises(ProtocolError) as e:
+        exchange.publish_binary(_close_during_write, 8, job_id='j1', result_id='r1')
+    assert e.value.data['code'] == 'block.unavailable'
+    assert exchange._reserved_bytes == 0
+    assert len(exchange._blocks) == 0
+    assert len(exchange._header_cache) == 0
+
+    exchange._put_cached_index(idx)
+    assert len(exchange._header_cache) == 0
+    with pytest.raises(ProtocolError) as e2:
+        exchange.export_job(snap)
+    assert e2.value.data['code'] == 'block.unavailable'

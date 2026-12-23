@@ -64,7 +64,12 @@ def _validate_array_dataset(value, source, state, h5py):
         raise ValueError('arrays must contain real numeric or boolean data')
     if dataset.is_virtual or dataset.external:
         raise ValueError('external dataset storage is unsupported')
-    if dataset.dtype.str != value['dtype'] or list(dataset.shape) != list(value['shape']):
+    expected_shape = value['shape']
+    if (
+        dataset.dtype.str != value['dtype']
+        or not isinstance(expected_shape, (list, tuple))
+        or list(dataset.shape) != list(expected_shape)
+    ):
         raise ValueError('array dtype or shape disagrees with its descriptor')
     return dataset
 
@@ -115,12 +120,15 @@ def validate_record_file(source, kind):
     return dataset
 
 
-def read_validated_array(source, spec, *, state=None):
+def validate_array_metadata(source, spec, *, state=None):
     if state is None:
         import h5py
         state = {'h5py': h5py}
-    dataset = _validate_array_dataset(spec, source, state, state['h5py'])
-    return dataset[...]
+    return _validate_array_dataset(spec, source, state, state['h5py'])
+
+
+def read_validated_array(source, spec, *, state=None):
+    return validate_array_metadata(source, spec, state=state)[...]
 
 
 def _open_descriptor(source, kind):

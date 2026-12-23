@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields
+import hashlib
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -10,14 +12,14 @@ import numpy as np
 
 from tm1.data_types.field_result import FieldResult, validate_field_result_invariants
 from tm1.data_types.model_refs import ModelRef, freeze_mapping, freeze_value
-from tm1.data_types.persistence_validation import validate_result
+from tm1.data_types.persistence_validation import validate_grid, validate_result
 from .hdf5_data import (
     ArrayDescriptor,
     _decode,
-    _open_descriptor,
     read_record,
     read_record_selection,
     read_validated_array,
+    validate_array_metadata,
     validate_record_file,
     write_record,
 )
@@ -201,19 +203,52 @@ def _build_header(data: dict[str, Any], grid_shape: tuple[int, ...]) -> ResultHe
 
 @dataclass(frozen=True)
 class ResultFieldIndex:
-    """Validated result header and HDF5 array descriptors for single-open reads."""
+    """Content-bound validated FieldResult metadata and HDF5 array specs (without heavy diagnostics)."""
 
-    header: ResultHeader
+    descriptor_sha256: str
+    result_id: str
+    schema_version: str
+    backend_version: str
+    available_fields: tuple[str, ...]
+    field_metadata: Mapping[str, Any]
+    grid_meta: Mapping[str, Any]
+    grid_array_specs: Mapping[str, Mapping[str, Any]]
     field_specs: Mapping[str, Mapping[str, Any]]
+
+
+@dataclass(frozen=True)
+class _LiveHeader:
+    result_id: str
+    schema_version: str
+    backend_version: str
+    grid: Mapping[str, Any]
+    available_fields: tuple[str, ...]
+    field_metadata: Mapping[str, Any]
 
 
 class ResultFieldReader:
     """Read selected fields from one already-open validated FieldResult HDF5 file."""
 
-    def __init__(self, source: Any, index: ResultFieldIndex, h5py_mod: Any):
+    def __init__(
+        self,
+        source: Any,
+        index: ResultFieldIndex,
+        grid: Mapping[str, Any],
+        h5py_mod: Any,
+        *,
+        from_cache: bool,
+    ):
         self._source = source
         self.index = index
-        self.header = index.header
+        self.from_cache = from_cache
+        self.header = _LiveHeader(
+            result_id=index.result_id,
+            schema_version=index.schema_version,
+            backend_version=index.backend_version,
+            grid=grid,
+            available_fields=index.available_fields,
+            field_metadata=index.field_metadata,
+        )
         self._state: dict[str, Any] = {'h5py': h5py_mod}
 
     def load_field(self, field_name: str) -> SelectedResultField:
@@ -240,41 +275,95 @@ class ResultFieldReader:
         )
 
 
+def _read_descriptor_bytes(dataset: Any, h5py_mod: Any) -> bytes:
+    if dataset.shape != () or h5py_mod.check_string_dtype(dataset.dtype) is None:
+        raise ValueError('descriptor must be a scalar UTF-8 string dataset')
+    raw = dataset[()]
+    if isinstance(raw, bytes):
+        return raw
+    if isinstance(raw, str):
+        return raw.encode('utf-8')
+    if isinstance(raw, np.bytes_):
+        return bytes(raw)
+    raise ValueError('descriptor must contain UTF-8 string data')
+
+
+def _parse_descriptor(raw_bytes: bytes) -> Any:
+    return json.loads(raw_bytes.decode('utf-8'))
+
+
+def _load_live_grid(source: Any, index: ResultFieldIndex, state: dict[str, Any]) -> Mapping[str, Any]:
+    grid: dict[str, Any] = dict(index.grid_meta)
+    for key, spec in index.grid_array_specs.items():
+        raw = read_validated_array(source, spec, state=state)
+        if not isinstance(raw, np.ndarray):
+            raise ValueError(f'grid entry {key} must be a numeric array')
+        grid[key] = raw
+    validate_grid(grid)
+    return freeze_mapping(grid)
+
+
 @contextmanager
 def open_result_fields(
     path,
     *,
     include_model_parameters: bool = False,
-    cached_index: ResultFieldIndex | None = None,
+    lookup_index: Callable[[str], ResultFieldIndex | None] | None = None,
 ):
-    """Open a FieldResult HDF5 once, validate its descriptor or reuse a verified index, and load fields lazily."""
+    """Open a FieldResult HDF5 once, verify raw descriptor SHA-256 and live grid arrays, and load fields lazily."""
     import h5py
     with h5py.File(path, 'r') as source:
-        if cached_index is not None:
-            validate_record_file(source, 'FieldResult')
-            index = cached_index
-        else:
-            descriptor = _open_descriptor(source, 'FieldResult')
-            state = {'h5py': h5py, 'include_model_parameters': include_model_parameters}
-            data = _decode(
-                descriptor,
-                source,
-                load_array=lambda node: node[:1] == ('grid',),
-                state=state,
-            )
-            from dataclasses import fields as dataclass_fields
-            expected = {item.name for item in dataclass_fields(FieldResult)}
-            if not isinstance(data, dict) or set(data) != expected:
-                raise ValueError('record fields are missing or unknown')
-            grid_shape = _validate_selected_result_data(data)
-            header = _build_header(data, grid_shape)
-            raw_fields = descriptor['mapping']['fields']['mapping']
-            specs = {
-                name: freeze_mapping(spec)
-                for name, spec in raw_fields.items()
-                if isinstance(spec, dict) and set(spec) == {'array', 'dtype', 'shape'}
-            }
-            if set(specs) != set(header.available_fields):
-                raise ValueError('field array descriptors disagree with header fields')
-            index = ResultFieldIndex(header=header, field_specs=freeze_mapping(specs))
-        yield ResultFieldReader(source, index, h5py)
+        dataset = validate_record_file(source, 'FieldResult')
+        raw_bytes = _read_descriptor_bytes(dataset, h5py)
+        desc_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        state: dict[str, Any] = {'h5py': h5py, 'include_model_parameters': include_model_parameters}
+        cached = lookup_index(desc_sha256) if lookup_index is not None else None
+        if cached is not None:
+            grid = _load_live_grid(source, cached, state)
+            for spec in cached.field_specs.values():
+                validate_array_metadata(source, spec, state=state)
+            yield ResultFieldReader(source, cached, grid, h5py, from_cache=True)
+            return
+
+        descriptor = _parse_descriptor(raw_bytes)
+        data = _decode(
+            descriptor,
+            source,
+            load_array=lambda node: node[:1] == ('grid',),
+            state=state,
+        )
+        expected = {item.name for item in dataclass_fields(FieldResult)}
+        if not isinstance(data, dict) or set(data) != expected:
+            raise ValueError('record fields are missing or unknown')
+        grid_shape = _validate_selected_result_data(data)
+        header = _build_header(data, grid_shape)
+
+        raw_fields = descriptor['mapping']['fields']['mapping']
+        field_specs = {
+            name: freeze_mapping(spec)
+            for name, spec in raw_fields.items()
+            if isinstance(spec, dict) and set(spec) == {'array', 'dtype', 'shape'}
+        }
+        if set(field_specs) != set(header.available_fields):
+            raise ValueError('field array descriptors disagree with header fields')
+
+        raw_grid = descriptor['mapping']['grid']['mapping']
+        grid_array_specs: dict[str, Mapping[str, Any]] = {}
+        grid_meta: dict[str, Any] = {}
+        for key, item in raw_grid.items():
+            if isinstance(item, dict) and set(item) == {'array', 'dtype', 'shape'}:
+                grid_array_specs[key] = freeze_mapping(item)
+            else:
+                grid_meta[key] = header.grid[key]
+        index = ResultFieldIndex(
+            descriptor_sha256=desc_sha256,
+            result_id=header.result_id,
+            schema_version=header.schema_version,
+            backend_version=header.backend_version,
+            available_fields=header.available_fields,
+            field_metadata=header.field_metadata,
+            grid_meta=freeze_mapping(grid_meta),
+            grid_array_specs=freeze_mapping(grid_array_specs),
+            field_specs=freeze_mapping(field_specs),
+        )
+        yield ResultFieldReader(source, index, header.grid, h5py, from_cache=False)

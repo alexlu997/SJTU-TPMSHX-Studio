@@ -369,21 +369,22 @@ def test_field_exchange_edge_mismatch_collision_and_safe_errors(tmp_path, monkey
             'outputs': {'result': str(res_path), 'metrics': str(met_path)}}
     try:
         # Reject field snapshot whose stored edges differ from header even with same shape & result_id.
-        orig_load = fe_mod.load_result_field
+        from tm1.file_io.result_io import ResultFieldReader
+        orig_load = ResultFieldReader.load_field
 
-        def shifted_edges(path, name):
-            sel = orig_load(path, name)
+        def shifted_edges(self, name):
+            sel = orig_load(self, name)
             if name == 'Tb':
                 bad_grid = dict(sel.grid, x_edges=np.array([0.0, 0.015, 0.03], dtype=np.float64))
                 return replace(sel, grid=bad_grid)
             return sel
 
-        monkeypatch.setattr(fe_mod, 'load_result_field', shifted_edges)
+        monkeypatch.setattr(ResultFieldReader, 'load_field', shifted_edges)
         with pytest.raises(ProtocolError) as edge_err:
             ex.export_job(snap)
         assert edge_err.value.data['code'] == 'result.invalid'
         assert ex._reserved_bytes == 0
-        monkeypatch.setattr(fe_mod, 'load_result_field', orig_load)
+        monkeypatch.setattr(ResultFieldReader, 'load_field', orig_load)
 
         # Publication collision must preserve pre-existing file, raise block.io without leaking paths, and release capacity.
         fixed_id = 'a' * 32
