@@ -64,7 +64,7 @@ def _validate_array_dataset(value, source, state, h5py):
         raise ValueError('arrays must contain real numeric or boolean data')
     if dataset.is_virtual or dataset.external:
         raise ValueError('external dataset storage is unsupported')
-    if dataset.dtype.str != value['dtype'] or list(dataset.shape) != value['shape']:
+    if dataset.dtype.str != value['dtype'] or list(dataset.shape) != list(value['shape']):
         raise ValueError('array dtype or shape disagrees with its descriptor')
     return dataset
 
@@ -101,7 +101,7 @@ def _decode(value, source, *, load_array: Callable[[tuple[str | int, ...]], bool
         return float(value['nonfinite'])
     raise ValueError('unknown encoded data node')
 
-def _open_descriptor(source, kind):
+def validate_record_file(source, kind):
     import h5py
     if source.attrs.get('schema_version') != SCHEMA_VERSION or source.attrs.get('record_kind') != kind:
         raise ValueError('unsupported file schema or record kind')
@@ -112,6 +112,19 @@ def _open_descriptor(source, kind):
         raise ValueError('descriptor must be a local HDF5 dataset')
     if dataset.is_virtual or dataset.external:
         raise ValueError('external dataset storage is unsupported')
+    return dataset
+
+
+def read_validated_array(source, spec, *, state=None):
+    if state is None:
+        import h5py
+        state = {'h5py': h5py}
+    dataset = _validate_array_dataset(spec, source, state, state['h5py'])
+    return dataset[...]
+
+
+def _open_descriptor(source, kind):
+    dataset = validate_record_file(source, kind)
     return json.loads(dataset.asstr()[()])
 
 def write_record(path, record, kind):

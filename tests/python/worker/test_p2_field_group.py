@@ -358,7 +358,7 @@ def test_skinny_2m_cap_math_and_preread_rejection(tmp_path: Path, monkeypatch):
     assert 8 * (edge_3d_skinny + 2 * 2_000_000) == 48_000_040 < FIELD_BLOCK_CAP_BYTES
     assert 8 * (edge_3d_skinny + 3 * 2_000_000) == 64_000_040 < FIELD_BLOCK_CAP_BYTES
 
-    import tm1.applications.worker.field_exchange as fe
+    import tm1.file_io.result_io as rio
 
     res_path, met_path, _ = _save_multifield_pair(tmp_path, dim=3)
     snap = _snapshot(res_path, met_path)
@@ -367,9 +367,9 @@ def test_skinny_2m_cap_math_and_preread_rejection(tmp_path: Path, monkeypatch):
 
     def boom(*args, **kwargs):
         calls.append(args)
-        raise AssertionError('load_result_field must not run when reservation rejects size')
+        raise AssertionError('read_validated_array must not run when reservation rejects size')
 
-    monkeypatch.setattr(fe, 'load_result_field', boom)
+    monkeypatch.setattr(rio, 'read_validated_array', boom)
     try:
         with pytest.raises(ProtocolError) as e:
             exchange.export_group(snap, expected_result_id='r1', group='velocity_A')
@@ -523,4 +523,48 @@ def test_group_failed_unlink_retains_quota_until_retry(tmp_path: Path, monkeypat
         assert exchange._reserved_bytes == 0
     finally:
         block_unlink[0] = False
+        exchange.close()
+
+
+def test_header_index_cache_hits_and_invalidates_on_file_change(tmp_path: Path, monkeypatch):
+    import tm1.file_io.result_io as rio
+
+    res_path, met_path, fields = _save_multifield_pair(tmp_path, dim=2)
+    snap = _snapshot(res_path, met_path)
+    exchange = FieldExchange(tmp_path / 'exchange')
+    parse_calls = [0]
+    real_open = rio._open_descriptor
+
+    def counted_open(*args, **kwargs):
+        parse_calls[0] += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(rio, '_open_descriptor', counted_open)
+    try:
+        # First export parses descriptor once (not 4 times).
+        d0 = exchange.export_job(snap)
+        assert parse_calls[0] == 1
+        assert exchange.release(d0['resource_id']) == {'released': True}
+
+        # Subsequent pressure/speed/velocity exports on unchanged file reuse validated index (0 new parses).
+        for grp in ('pressure', 'speed', 'velocity_A', 'velocity_B'):
+            dg = exchange.export_group(snap, expected_result_id='r1', group=grp)
+            assert exchange.release(dg['resource_id']) == {'released': True}
+        assert parse_calls[0] == 1
+
+        # Replacing results.h5 on disk changes fingerprint and forces full re-parse + validation.
+        res_path2, met_path2, _ = _save_multifield_pair(tmp_path, dim=2, result_id='r2', metrics_source_id='r2')
+        assert res_path2 == res_path and met_path2 == met_path
+        with pytest.raises(ProtocolError) as e:
+            exchange.export_group(snap, expected_result_id='r1', group='pressure')
+        assert e.value.data['code'] == 'result.identity_mismatch'
+        assert parse_calls[0] == 2
+
+        # Corrupting results.h5 bytes fails cleanly with result.invalid.
+        res_path.write_bytes(b'corrupted-hdf5')
+        with pytest.raises(ProtocolError) as e:
+            exchange.export_job(snap)
+        assert e.value.data['code'] == 'result.invalid'
+        assert exchange._reserved_bytes == 0
+    finally:
         exchange.close()

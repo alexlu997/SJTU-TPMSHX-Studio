@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -10,7 +11,16 @@ import numpy as np
 from tm1.data_types.field_result import FieldResult, validate_field_result_invariants
 from tm1.data_types.model_refs import ModelRef, freeze_mapping, freeze_value
 from tm1.data_types.persistence_validation import validate_result
-from .hdf5_data import ArrayDescriptor, read_record, read_record_selection, write_record
+from .hdf5_data import (
+    ArrayDescriptor,
+    _decode,
+    _open_descriptor,
+    read_record,
+    read_record_selection,
+    read_validated_array,
+    validate_record_file,
+    write_record,
+)
 
 _DESIGN_FIELD_UNITS: dict[str, str] = {
     'L_field_m': 'm',
@@ -160,3 +170,111 @@ def load_result_header(path, *, include_model_parameters: bool = True) -> Result
         metadata=freeze_mapping(data['metadata'], preserved_types=(ArrayDescriptor,)),
         model_refs=tuple(data['model_refs']),
     )
+
+
+def _build_header(data: dict[str, Any], grid_shape: tuple[int, ...]) -> ResultHeader:
+    design_fields = data['metadata'].get('design_fields')
+    available_design: tuple[str, ...] = ()
+    if isinstance(design_fields, Mapping):
+        available_design = tuple(
+            key
+            for key, item in design_fields.items()
+            if key in _DESIGN_FIELD_UNITS
+            and isinstance(item, (np.ndarray, ArrayDescriptor))
+            and item.shape == grid_shape
+        )
+    return ResultHeader(
+        result_id=str(data['result_id']),
+        case_id=str(data['case_id']),
+        backend_id=str(data['backend_id']),
+        schema_version=str(data['schema_version']),
+        backend_version=str(data['backend_version']),
+        grid=freeze_mapping(data['grid']),
+        available_fields=tuple(data['fields']),
+        available_design_fields=available_design,
+        field_metadata=freeze_mapping(data['field_metadata']),
+        run_status=freeze_mapping(data['run_status'], preserved_types=(ArrayDescriptor,)),
+        metadata=freeze_mapping(data['metadata'], preserved_types=(ArrayDescriptor,)),
+        model_refs=tuple(data['model_refs']),
+    )
+
+
+@dataclass(frozen=True)
+class ResultFieldIndex:
+    """Validated result header and HDF5 array descriptors for single-open reads."""
+
+    header: ResultHeader
+    field_specs: Mapping[str, Mapping[str, Any]]
+
+
+class ResultFieldReader:
+    """Read selected fields from one already-open validated FieldResult HDF5 file."""
+
+    def __init__(self, source: Any, index: ResultFieldIndex, h5py_mod: Any):
+        self._source = source
+        self.index = index
+        self.header = index.header
+        self._state: dict[str, Any] = {'h5py': h5py_mod}
+
+    def load_field(self, field_name: str) -> SelectedResultField:
+        if not isinstance(field_name, str) or not field_name:
+            raise ValueError('field_name must be a non-empty string')
+        if field_name not in self.index.field_specs:
+            raise KeyError(field_name)
+        raw = read_validated_array(self._source, self.index.field_specs[field_name], state=self._state)
+        if not isinstance(raw, np.ndarray):
+            raise ValueError(f'field {field_name} must be a numeric array')
+        values = freeze_value(raw)
+        meta = self.header.field_metadata[field_name]
+        return SelectedResultField(
+            source_result_id=self.header.result_id,
+            name=field_name,
+            values=values,
+            unit=str(meta['unit']),
+            grid=self.header.grid,
+            axes=tuple(meta['axes']),
+            association=str(meta['location']),
+            shape=values.shape,
+            dtype=values.dtype,
+            state=str(meta['state']),
+        )
+
+
+@contextmanager
+def open_result_fields(
+    path,
+    *,
+    include_model_parameters: bool = False,
+    cached_index: ResultFieldIndex | None = None,
+):
+    """Open a FieldResult HDF5 once, validate its descriptor or reuse a verified index, and load fields lazily."""
+    import h5py
+    with h5py.File(path, 'r') as source:
+        if cached_index is not None:
+            validate_record_file(source, 'FieldResult')
+            index = cached_index
+        else:
+            descriptor = _open_descriptor(source, 'FieldResult')
+            state = {'h5py': h5py, 'include_model_parameters': include_model_parameters}
+            data = _decode(
+                descriptor,
+                source,
+                load_array=lambda node: node[:1] == ('grid',),
+                state=state,
+            )
+            from dataclasses import fields as dataclass_fields
+            expected = {item.name for item in dataclass_fields(FieldResult)}
+            if not isinstance(data, dict) or set(data) != expected:
+                raise ValueError('record fields are missing or unknown')
+            grid_shape = _validate_selected_result_data(data)
+            header = _build_header(data, grid_shape)
+            raw_fields = descriptor['mapping']['fields']['mapping']
+            specs = {
+                name: freeze_mapping(spec)
+                for name, spec in raw_fields.items()
+                if isinstance(spec, dict) and set(spec) == {'array', 'dtype', 'shape'}
+            }
+            if set(specs) != set(header.available_fields):
+                raise ValueError('field array descriptors disagree with header fields')
+            index = ResultFieldIndex(header=header, field_specs=freeze_mapping(specs))
+        yield ResultFieldReader(source, index, h5py)
