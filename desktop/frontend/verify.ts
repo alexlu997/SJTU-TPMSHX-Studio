@@ -1,6 +1,7 @@
 import {invoke} from '@tauri-apps/api/core'
 import {digest,holdNextDescriptor,transfers} from './mesh'
 import {defaultMap,type ColorMap} from './colormaps'
+import {groupTransfers} from './fieldGroups'
 import {crosses,intersect,overlap} from './leaders'
 import {bilinear,cell,idx,presets,weights,type Field,type Report} from './data'
 const q=(s:string)=>document.querySelector(s)
@@ -125,8 +126,8 @@ async function probe3D(shot:{x:number;y:number},lattice=false){
     assert(row.dataset.exact===String(t)&&row.title===`${t} K`&&row.textContent===`${t.toFixed(4)} K`,'wrong original value')
     return Number(row.dataset.exact)
   })
-  assert(lattice?Number.isFinite(p.vertex?.kelvin)&&text('[data-probe]').includes('顶点插值'):!p.vertex,'vertex temperature')
-  const value=p.vertex?.kelvin??values[['Ta','Tb','Ts'].indexOf(q('.scene')!.getAttribute('data-field')!)]
+  assert(lattice?Number.isFinite(p.vertex?.value)&&text('[data-probe]').includes('顶点插值'):!p.vertex,'vertex temperature')
+  const value=p.vertex?.value??values[['Ta','Tb','Ts'].indexOf(q('.scene')!.getAttribute('data-field')!)]
   assert(q('.pointer')?.getAttribute('data-kelvin')===String(value)&&q('.reading')?.getAttribute('data-exact')===String(value),'probe pointer')
   return {...p,values}
 }
@@ -197,8 +198,55 @@ async function checkClip(solid:Awaited<ReturnType<typeof capture>>,frontY:number
     assert(full.transfers[k]===solid.transfers[k],'clip changed mesh: '+k)
   return {cuts,threshold,back,tipProbe,full}
 }
+const point=()=>JSON.parse(q('[data-probe]')!.getAttribute('data-probe')!)
+async function physical3D(restore:string){
+  const original=point(),before={...transfers},f=current().tm1Field,rows=[]
+  const cut=text('.clip-controls output')
+  for(const [button,code] of [['压力','P_report_A'],['流体 B','P_report_B'],['速度','vmag_A'],['流体 B','vmag_B'],['压力','P_report_B'],['流体 A','P_report_A'],['速度','vmag_B'],['流体 A','vmag_A'],['温度',restore]]){
+    click(button)
+    await wait(()=>transfers.displayField===code&&transfers.displayHash.length===64,code)
+    const p=point(),value=Number(q('.reading')!.getAttribute('data-exact'))
+    assert(current().tm1Field===f&&JSON.stringify([p.world,p.index,p.vertex?.indices,p.vertex?.weights])===
+      JSON.stringify([original.world,original.index,original.vertex?.indices,original.vertex?.weights]),'probe moved')
+    assert(text('.clip-controls output')===cut&&q('.pointer')?.getAttribute('data-exact')===String(value),'cut or scale pointer')
+    for(const k of ['described','opened','consumed','geometryRebuilds','shellBuilds','geometryHash'] as const)
+      assert(transfers[k]===before[k],'geometry changed: '+k)
+    if(code===restore)break
+    assert(!q('.port-leaders tspan + tspan')&&!text('[aria-label="采样相"]').includes('固体'),'non-temperature labels')
+    assert(!p.vertex||text('.scale em').includes('投影至固体壁面 S'),'projection')
+    assert(q('.reading')!.getAttribute('title')===`${value} ${code.startsWith('P')?'Pa':'m/s'}`,'active unit')
+    if(rows.length<4)rows.push({code,p,value,hash:transfers.displayHash,origin:transfers.displayOrigin})
+  }
+  return rows
+}
+async function physicalSlice(dim:number){
+  const f=current().tm1Field
+  click('压力');await wait(()=>text('.scale small')==='绝对压力 · 独立量程','pressure pair')
+  checkToolbar()
+  assert(document.querySelectorAll('.plot').length===2&&text('.scale b')==='P / kPa','pressure plots')
+  for(const scale of document.querySelectorAll('.scale')){
+    const ticks=Array.from(scale.querySelectorAll('span'),s=>s.textContent)
+    assert(ticks.length===3&&new Set(ticks).size===3,'pressure ticks')
+  }
+  const trigger=await openPalette()
+  click('A/B 统一量程');await wait(()=>text('.plots > .scale small')==='绝对压力 · 统一量程','shared pressure')
+  click('A/B 统一量程');trigger.click();await wait(()=>!q('.palette [role=dialog]'),'close pressure')
+  click('速度');await wait(()=>document.querySelectorAll('.vectors path').length===4,'velocity arrows')
+  assert(text('.scale b')==='|u| / m/s'&&(dim===2||text('.hint').includes('面内矢量')),'velocity units')
+  await openPalette();click('速度方向箭头');await wait(()=>!q('.vectors'),'hide arrows')
+  click('速度方向箭头');trigger.click();await wait(()=>document.querySelectorAll('.vectors').length===2,'show arrows')
+  const canvas=document.querySelectorAll('canvas')[1],b=canvas.getBoundingClientRect()
+  canvas.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:b.x+b.width*.42,clientY:b.y+b.height*.38}))
+  await wait(()=>text('.readings h3').includes('清除'),'velocity probe')
+  ;(q('.readings summary') as HTMLElement).click()
+  await wait(()=>document.querySelectorAll('.all-values [data-exact]').length===7+dim&&text('.all-values h3').includes('流体 B'),'components')
+  const values=Array.from(document.querySelectorAll<HTMLElement>('.all-values [data-exact]'),e=>Number(e.dataset.exact))
+  assert(f===current().tm1Field,'field replaced')
+  return {values,index:point().index.slice(0,dim)}
+}
 async function checkScene(){
   const shell=await capture(0,'S','Ts'),shellProbe=await probe3D(shell)
+  const exterior=await physical3D('Ts')
   const clear=q('.readings h3 button') as HTMLButtonElement
   assert(clear.textContent==='清除','inspector probe control')
   clear.click()
@@ -226,7 +274,7 @@ async function checkScene(){
     checkToolbar()
     assert(palette.offsetWidth===width&&q('.scale')!.getBoundingClientRect().width===92&&!q('.scale > div > div'),'scale layout')
     const shot=await capture(1,'S','Ts')
-    for(const k of ['described','opened','consumed','geometryRebuilds','recolorCount','displayHash'] as const)
+    for(const k of ['described','opened','consumed','geometryRebuilds','recolorCount'] as const)
       assert(shot.transfers[k]===solid.transfers[k],'scale changed mesh: '+k)
     return shot.hash
   }
@@ -281,7 +329,13 @@ async function checkScene(){
     checkAxis(view,reverse,view)
   }
   click('复位');assert(window.tm1Pixels!().occupied>50,'blank reset');checkLeaders(true,'复位')
-  return {shell,shellProbe,clip,solid,meshProbe,recolored,recoloredProbe,restored,repeated,b,again}
+  click('等轴');await new Promise(requestAnimationFrame)
+  await probe3D(again,true)
+  const lattice=await physical3D('Ta')
+  choose('三维模式','剖切');const slice=await capture(2,'S','Ta')
+  await probe3D(slice,true)
+  const clipped=await physical3D('Ta')
+  return {shell,shellProbe,clip,solid,meshProbe,recolored,recoloredProbe,restored,repeated,b,again,exterior,lattice,clipped}
 }
 type Wire = Report & {sha256:string}
 const current = () => window as unknown as {tm1Check:Wire;tm1Field:Field}
@@ -468,6 +522,7 @@ export async function verify(){
         assert(!grid.warnings.length,'unexpected Shanghai grid warning')
       }
       cases.push({label,wire,grid,summary:text('footer'),status:text('.status'),probe:text('.readings'),width:box.width,height:box.height})
+      report[label+' physical']=await physicalSlice(shape.length)
       click('算例');await wait(()=>q('.plan > svg'),'setup')
     }
     report.history=await historyCheck()
@@ -481,6 +536,8 @@ export async function verify(){
     assert(Math.abs(bilinear(f,0,0,weights(axis,.03),weights(axis,.1275))-6.5)<1e-12,'nonuniform interpolation')
     assert(bilinear(f,0,0,weights(axis,0),weights(axis,.3))===2,'clamped edges')
     report.transfers={...transfers}
+    assert(!groupTransfers.errors&&groupTransfers.described===groupTransfers.consumed+groupTransfers.discarded,'group release')
+    report.groupTransfers={...groupTransfers}
     report.passed=true
   }catch(e){report.error=String(e)}
   await invoke('record_check',{report})

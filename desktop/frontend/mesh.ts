@@ -17,7 +17,7 @@ type State={key:string;mesh?:SurfaceData;error?:string}
 export const testing='__TM1_SELF_CHECK__' in window
 export const transfers={described:0,opened:0,consumed:0,discarded:0,pending:0,errors:0,
   lastHash:'',geometryHash:'',descriptor:null as Descriptor|null,
-  displayField:'',displayHash:'',recolorCount:0,geometryRebuilds:0}
+  displayField:'',displayHash:'',displayOrigin:0,recolorCount:0,geometryRebuilds:0,shellBuilds:0}
 // Hold one real reply in the hidden test to force a deterministic stale generation.
 let hold:(()=>Promise<void>)|undefined
 export function holdNextDescriptor(){

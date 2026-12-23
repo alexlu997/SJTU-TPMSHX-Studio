@@ -88,16 +88,16 @@ export function portLeaders(helpers:ReturnType<typeof guides>,offset:T.Vector3,f
     g.dataset.port=port.face
     const name=port.side+(inlet?' 入口':' 出口')+(setup?' · '+fluid(setup,port.side):'')
     const title=document.createElementNS(ns,'tspan');text.append(title)
+    const temp=document.createElementNS(ns,'tspan')
     if(f){
       const value=inlet?f.inletsK[port.side==='A'?0:1]:f.metrics['T_out_'+port.side].value
-      const temp=document.createElementNS(ns,'tspan')
       temp.setAttribute('x','0');temp.setAttribute('dy','16');temp.textContent=value==null?'—':`${value.toFixed(1)} K`
       text.append(temp)
     }
     dot.setAttribute('r','3.5');dot.setAttribute('fill','#ffffff');dot.setAttribute('stroke','currentColor');dot.setAttribute('stroke-width','1.5')
     g.append(line,dot,text);svg.append(g)
     const origin=center.clone().add(offset),end=origin.clone().addScaledVector(flow,offset.length()*.25)
-    return {g,line,dot,text,title,origin,end,inlet,flow,name,symbol:'',width:0,height:0,baseline:0}
+    return {g,line,dot,text,title,temp,origin,end,inlet,flow,name,symbol:'',width:0,height:0,baseline:0}
   })
   function draw(show:boolean,camera:T.Camera,project:(p:T.Vector3)=>number[],w:number,h:number,reserved:number[][]){
     extra?.svg.toggleAttribute('hidden',!show)
@@ -126,7 +126,15 @@ export function portLeaders(helpers:ReturnType<typeof guides>,offset:T.Vector3,f
       text.setAttribute('transform',`translate(${slot.tx} ${k[1]+item.baseline})`)
     })
   }
-  return {svg,draw,guide:extra?.svg}
+  function temperatures(visible:boolean){
+    if(!f)return
+    for(const item of ports){
+      if(visible===!!item.temp.parentNode)continue
+      if(visible)item.text.append(item.temp);else item.temp.remove()
+      item.width=0
+    }
+  }
+  return {svg,draw,guide:extra?.svg,temperatures}
 }
 
 export type AxisView=`${'+'|'-'}${'X'|'Y'|'Z'}`

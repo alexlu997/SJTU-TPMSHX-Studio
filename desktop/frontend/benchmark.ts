@@ -3,6 +3,7 @@ import {call,fieldTimings as marks} from './bridge'
 import {phases,type Field} from './data'
 import {transfers} from './mesh'
 import {fieldCodes} from './recolor'
+import {groupTransfers} from './fieldGroups'
 
 const q=(s:string)=>document.querySelector<HTMLElement>(s)
 const now=()=>performance.now()
@@ -78,6 +79,19 @@ async function recolor(detail:string){
     described:transfers.described-before.described,opened:transfers.opened-before.opened,consumed:transfers.consumed-before.consumed,
     rebuilds:transfers.geometryRebuilds-before.geometryRebuilds,recolors:transfers.recolorCount-before.recolorCount}
 }
+async function physical(detail:string){
+  const before={...transfers},cold:number[]=[],intervals:number[]=[]
+  for(let i=0;i<24;i++){
+    const [label,field]=[['压力','P_report_A'],['速度','vmag_A'],['温度','Ta']][i%3]
+    const ms=await latency(()=>click(label,'.tools'),()=>scene(1,field)&&transfers.displayField===field)
+    if(i<3&&detail==='低')cold.push(ms);else intervals.push(ms)
+  }
+  const sorted=intervals.slice().sort((a,b)=>a-b),pct=(p:number)=>sorted[Math.ceil(p*sorted.length)-1]
+  const deltas=Object.fromEntries((['described','opened','consumed','geometryRebuilds','shellBuilds','recolorCount'] as const).map(k=>[k,transfers[k]-before[k]]))
+  if(pct(.95)>=300||Object.entries(deltas).some(([k,v])=>v!==(k==='recolorCount'?24:0))||groupTransfers.consumed!==2||groupTransfers.errors)
+    throw Error('物理场切换异常：'+JSON.stringify(deltas))
+  return {detail,cold,intervals,p50:pct(.5),p95:pct(.95),deltas,groups:{...groupTransfers}}
+}
 async function soak(){
   const rows=[]
   for(let i=0;i<30;i++){
@@ -88,6 +102,8 @@ async function soak(){
     await setting('晶格相',i%2?'流体 A':'流体 B')
     await wait(()=>scene(1,code)?.dataset.phase===phase&&!transfers.pending,'晶格相')
     click('剖切');await wait(()=>scene(2,code)&&q('.clip-controls'),'剖切')
+    click(i%2?'压力':'速度');await wait(()=>scene(2,i%2?'P_report_A':'vmag_A'),'剖切着色')
+    click('温度');await wait(()=>scene(2,code),'恢复温度')
     click('二维');await wait(()=>q('.plot canvas'),'卸载');await frame()
     const memory=window.tm1GPU!()
     rows.push({round:i+1,memory,...await sample()})
@@ -143,6 +159,7 @@ export async function run(replay:()=>Promise<Field>){
       for(const k of ['described','opened','consumed','geometryRebuilds','recolorCount'] as const)
         if(transfers[k]!==baseline[k])throw Error('剖切改变晶格：'+k)
       const switches:unknown[]=[];report.recolor=switches
+      const fields:unknown[]=[];report.physical=fields
       const rotations:unknown[]=[];report.latticeRotation=rotations
       for(const detail of ['低','中','高']){
         if(detail!=='低'){
@@ -150,6 +167,7 @@ export async function run(replay:()=>Promise<Field>){
           await setting('精细度',detail);await wait(()=>scene(1,'Ta')&&transfers.consumed>count,'精细度')
         }
         if(monitor.mode==='scene'||monitor.mode==='diamond'){
+          fields.push(await physical(detail))
           const row=await recolor(detail);switches.push(row)
           if(row.p95Ms>=300||row.described||row.opened||row.consumed||row.rebuilds||row.recolors!==21||transfers.pending||transfers.errors)
             throw Error(detail+'精细度重着色未通过')

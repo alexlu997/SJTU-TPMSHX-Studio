@@ -139,7 +139,7 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
     if(r.info.render.frame!==before+1||!r.info.render.triangles)throw Error('相机旋转未触发有效绘制')
     return r.info.render.triangles
   }
-  return {data,clip,render,orient,measure,guides(show:boolean){showPorts=show;helpers.update(show)},
+  return {data,clip,render,orient,measure,guides(show:boolean,temperature:boolean){showPorts=show;helpers.update(show);labels.temperatures(temperature)},
     mark(p?:number[]){point=p?new T.Vector3().fromArray(p).add(root.position):undefined;render()},
     dispose(){
       delete window.tm1Pixels

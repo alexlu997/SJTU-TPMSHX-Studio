@@ -235,8 +235,9 @@ def check_mesh(shot, cfg, topology, phase, saved=None, field=None, probe=None, c
         h.update(wire)
         size += wire.nbytes
         assert transfer['displayField'] == field
-        values = wire if field == desc['field'] else trilinear_sample_cell_field(
-            saved.fields[field], centers, mesh.positions).astype('<f4')
+        origin = min(saved.fields[name].min() for name in ('Ta', 'Tb', 'Ts'))
+        assert transfer['displayOrigin'] == origin
+        values = (trilinear_sample_cell_field(saved.fields[field], centers, mesh.positions) - origin).astype('<f4')
         assert hashlib.sha256(values).hexdigest() == transfer['displayHash']
         probes = [probe] if probe else []
         if clip:
@@ -247,9 +248,46 @@ def check_mesh(shot, cfg, topology, phase, saved=None, field=None, probe=None, c
             ids, weights = v['indices'], np.array(v['weights'])
             assert v['field'] == field and np.any(np.all(mesh.indices == ids, axis=1))
             np.testing.assert_allclose(weights @ mesh.positions[ids], point['world'], rtol=0, atol=1e-12)
-            np.testing.assert_allclose(weights @ values[ids], v['kelvin'], rtol=0, atol=1e-10)
+            np.testing.assert_allclose(origin + weights @ values[ids], v['value'], rtol=0, atol=1e-10)
     assert h.hexdigest() == transfer['lastHash'] and size == desc['byte_length'], (topology, phase, field)
     return size
+
+
+def check_physical(report, label, saved, cfg):
+    fields = saved.fields
+    sample = report[label + ' physical']
+    index = tuple(sample['index'])
+    dim = len(index)
+    expected = [fields[k][index] for k in ('Ta', 'Tb', 'Ts', 'P_report_A', 'P_report_B')]
+    for side in 'AB':
+        expected.append(fields['vmag_' + side][index] if dim == 3 else
+                        np.hypot(fields['uc' + side][index], fields['vc' + side][index]))
+    expected.extend(fields[k + 'cB'][index] for k in 'uvw'[:dim])
+    np.testing.assert_array_equal(expected, sample['values'])
+    if dim == 2:
+        return
+    scene = report[label + ' scene']
+    edges = [saved.grid[ax + '_edges'] for ax in 'xyz']
+    centers = tuple((a[1:] + a[:-1]) * .5 for a in edges)
+    mesh = extract_lattice_mesh_native(topology=cfg.geometry.tpms, phase='S', detail='low',
+                                       domain_m=tuple(a[-1] for a in edges), L_mm=cfg.geometry.L_cell_mm,
+                                       t_mm=cfg.geometry.t_wall_mm, delta=0, centers_m=centers)
+    for mode in ('exterior', 'lattice', 'clipped'):
+        for row in scene[mode]:
+            p = row['p']
+            a = fields[row['code']]
+            origin = a.min()
+            assert row['origin'] == origin
+            if mode == 'exterior':
+                assert row['value'] == a[tuple(p['index'])]
+                values = (a - origin).astype('<f4')
+            else:
+                values = (trilinear_sample_cell_field(a, centers, mesh.positions) - origin).astype('<f4')
+                v = p['vertex']
+                assert v['field'] == row['code']
+                np.testing.assert_allclose(origin + np.array(v['weights']) @ values[v['indices']], row['value'],
+                                           rtol=0, atol=1e-10)
+            assert hashlib.sha256(values.tobytes()).hexdigest() == row['hash']
 
 
 def check_scene(report, label, saved, i):
@@ -348,6 +386,7 @@ def check_webview(dest):
         folder = by_id[wire['descriptor']['result_id']]
         check_job_inlets(folder.parent / 'jobs' / wire['descriptor']['job_id'] / 'job.json', wire['inletsK'])
         saved, row = verify(folder, i, wire)
+        check_physical(report, item['label'], saved, reference(i))
         if len(SHAPES[i]) == 3:
             meshes.extend(check_scene(report, item['label'], saved, i))
         if i == 1:

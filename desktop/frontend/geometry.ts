@@ -3,14 +3,14 @@ import {cell, type Field, type Probe} from './data'
 import {defaultMap,tables,type ColorMap,type Limits} from './colormaps'
 import type {Preview} from './Plan'
 import type {SurfaceData} from './mesh'
-import {fieldCodes,trilinearSampleCellField} from './recolor'
+import {trilinearSampleCellField} from './recolor'
 
 // Map the interpolated scalar to the shared sRGB palette, not the reverse.
 const ramp=`
 uniform vec2 limits;
 uniform highp sampler2D lut;
-vec3 temperature(float kelvin){
-  float t=limits.x==limits.y ? 0.5 : clamp((kelvin-limits.x)/(limits.y-limits.x),0.0,1.0);
+vec3 colorAt(float value){
+  float t=limits.x==limits.y ? 0.5 : clamp(value/limits.y,0.0,1.0);
   return texelFetch(lut,ivec2(int(floor(t*255.0+0.5)),0),0).rgb;
 }`
 function scale(f:Field){
@@ -21,12 +21,12 @@ function scale(f:Field){
   return {limits:{value:new T.Vector2(...f.limits)},lut:{value:lut}}
 }
 export function setScale(mat:T.ShaderMaterial,map:ColorMap,limits:Limits){
-  mat.uniforms.limits.value.set(...limits)
+  mat.uniforms.limits.value.set(0,limits[1]-limits[0])
   const lut:T.DataTexture=mat.uniforms.lut.value
   if(lut.image.data!==tables[map].bytes){lut.image.data=tables[map].bytes;lut.needsUpdate=true}
 }
 
-// Shade the display color in linear RGB, never the temperature attribute.
+// Shade the display color in linear RGB, never the scalar attribute.
 const studio=`
 uniform vec3 domain;
 uniform vec4 uClip;
@@ -78,16 +78,16 @@ function studioMaterial(source:Field|Preview,domain:number[],clip:T.Vector4){
     uniforms:{domain:{value:new T.Vector3().fromArray(domain)},uClip:{value:clip},
       ...(scalar?scale(source):openings(source))},
     vertexShader:`varying vec3 vNormal,vPos;
-      ${scalar?'attribute float kelvin; varying float value;':''}
+      ${scalar?'attribute float scalar; varying float value;':''}
       void main(){
-        ${scalar?'value=kelvin;':''}
+        ${scalar?'value=scalar;':''}
         vPos=position;vNormal=normalMatrix*normal;
         gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);
       }`,
     fragmentShader:studio+(scalar?ramp+'varying float value;':clay)+`
       void main(){
         if(dot(vPos,uClip.xyz)+uClip.w<0.)discard;
-        gl_FragColor=vec4(studio(${scalar?'temperature(value)':'porcelain()'}),1.);`+output})
+        gl_FragColor=vec4(studio(${scalar?'colorAt(value)':'porcelain()'}),1.);`+output})
   if(scalar)mat.addEventListener('dispose',()=>mat.uniforms.lut.value.dispose())
   return mat
 }
@@ -135,23 +135,32 @@ export function lattice(data:SurfaceData,clip:T.Vector4,source:Field|Preview){
   g.setAttribute('position',new T.BufferAttribute(data.positions,3))
   g.setAttribute('normal',new T.BufferAttribute(data.normals,3))
   g.setIndex(new T.BufferAttribute(data.indices,1))
-  if(data.scalars)g.setAttribute('kelvin',new T.BufferAttribute(data.scalars.slice(),1))
+  if(data.scalars)g.setAttribute('scalar',new T.BufferAttribute(data.scalars.slice(),1))
   return new T.Mesh(g,studioMaterial(source,data.descriptor.domain_m,clip))
 }
 
-export function updateLatticeScalars(obj:T.Mesh,data:SurfaceData,f:Field,fieldIndex:number){
-  const attr=obj.geometry.getAttribute('kelvin'),out=attr.array as Float32Array
-  if(fieldCodes[fieldIndex]===data.descriptor.field)out.set(data.scalars!)
-  else trilinearSampleCellField(f.values[fieldIndex],f.axes,data.positions,out)
+export function updateLatticeScalars(obj:T.Mesh,data:SurfaceData,f:Field,values:Float64Array,origin:number){
+  const attr=obj.geometry.getAttribute('scalar'),out=attr.array as Float32Array
+  // The mesh seed already lost precision. Always sample from the original cell values.
+  trilinearSampleCellField(values,f.axes,data.positions,out,origin)
+  obj.userData.origin=origin
   attr.needsUpdate=true
+  return out
+}
+export function updateGridScalars(mat:T.ShaderMaterial,values:Float64Array,origin:number){
+  const tex:T.DataTexture=mat.uniforms.cells.value,shape:T.Vector3=mat.uniforms.shape.value
+  const start=shape.x+shape.y+shape.z+3,a=tex.image.data as Float32Array
+  for(let i=0;i<values.length;i++)a[start+i]=values[i]-origin
+  tex.needsUpdate=true
+  return a.subarray(start,start+values.length)
 }
 
 // A single float texture holds the edge vectors and C-order cell values.
-export function gridMaterial(f:Field,field:number){
-  const [x,y,z]=f.axes,values=f.values[field],start=x.length+y.length+z.length
+export function gridMaterial(f:Field){
+  const [x,y,z]=f.axes,values=f.values[0],start=x.length+y.length+z.length
   const width=2048,height=Math.ceil((start+values.length)/width)
   const a=new Float32Array(width*height)
-  a.set(x);a.set(y,x.length);a.set(z,x.length+y.length);a.set(values,start)
+  a.set(x);a.set(y,x.length);a.set(z,x.length+y.length)
   const tex=new T.DataTexture(a,width,height,T.RedFormat,T.FloatType)
   tex.needsUpdate=true
   const mat=new T.ShaderMaterial({side:T.DoubleSide,toneMapped:false,uniforms:{...scale(f),cells:{value:tex},shape:{value:new T.Vector3(...f.shape)}},
@@ -169,7 +178,7 @@ export function gridMaterial(f:Field,field:number){
       void main(){
         int sy=shape.x+1,sz=sy+shape.y+1;
         int i=locate(point.x,0,shape.x),j=locate(point.y,sy,shape.y),k=locate(point.z,sz,shape.z);
-        vec3 base=temperature(atIndex(sz+shape.z+1+(i*shape.y+j)*shape.z+k));
+        vec3 base=colorAt(atIndex(sz+shape.z+1+(i*shape.y+j)*shape.z+k));
         gl_FragColor=vec4(base,1.);`+output})
   mat.addEventListener('dispose',()=>{tex.dispose();mat.uniforms.lut.value.dispose()})
   return mat
@@ -194,6 +203,10 @@ export function planes(f:Field){
     .setAttribute('normal',new T.Float32BufferAttribute(normals,3))
 }
 
+export function vertexValue(obj:T.Mesh,indices:number[],weights:number[]){
+  const a=obj.geometry.getAttribute('scalar')
+  return (obj.userData.origin??0)+indices.reduce((sum,index,i)=>sum+weights[i]*a.getX(index),0)
+}
 export function pick(hit:T.Intersection,f:Field,field:string):Probe|null{
   const point=hit.object.worldToLocal(hit.point.clone()).toArray()
   const indices:Probe=[0,0,0]
@@ -206,7 +219,10 @@ export function pick(hit:T.Intersection,f:Field,field:string):Probe|null{
     indices[d]=cell(a,point[d])
   }
   indices.world=point
-  const scalars=(hit.object as T.Mesh).geometry.getAttribute('kelvin'),b=hit.barycoord,face=hit.face
-  if(scalars&&b&&face)indices.vertex={field,indices:[face.a,face.b,face.c],weights:b.toArray(),kelvin:b.x*scalars.getX(face.a)+b.y*scalars.getX(face.b)+b.z*scalars.getX(face.c)}
+  const obj=hit.object as T.Mesh,b=hit.barycoord,face=hit.face
+  if(obj.geometry.hasAttribute('scalar')&&b&&face){
+    const ids=[face.a,face.b,face.c],weights=b.toArray()
+    indices.vertex={field,indices:ids,weights,value:vertexValue(obj,ids,weights)}
+  }
   return indices
 }

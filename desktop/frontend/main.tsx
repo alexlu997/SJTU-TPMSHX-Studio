@@ -42,6 +42,8 @@ function Drawer({side, close, children}: {side: string; close: () => void; child
   </dialog>
 }
 
+import {useFieldGroups} from './fieldGroups'
+
 function App() {
   const [session, setSession] = useState<Session>()
   const [offline, setOffline] = useState('')
@@ -62,6 +64,7 @@ function App() {
   const [runs, setRuns] = useState<Run[]>([])
   const [selection, setSelection] = useState<Selection>()
   const [probe, setProbe] = useState<Probe | null>(null)
+  const groups = useFieldGroups(selection?.field)
   const epoch = useRef(0), connecting = useRef(false)
   const draft = useDraft(session, () => {setErr(''); setMsg('参数已更改')})
   const {preset, form, c, snapshot} = draft
@@ -192,7 +195,7 @@ function App() {
     <div className="tools"><PanelRight/><strong>检查器</strong><div className="grow"/>
       <button aria-label="收起面板" onClick={narrow ? close : () => setPanel('')}><X/></button>
     </div>
-    <div className="scroll">{selection ? <RunInspector selection={selection} probe={probe} onClear={() => setProbe(null)}/> : session &&
+    <div className="scroll">{selection ? <RunInspector selection={selection} groups={groups!} probe={probe} onClear={() => setProbe(null)}/> : session &&
       <SetupInspector session={session} preset={preset} form={form} locked={locked}
         paused={paused} reset={resetCurrent} change={draft.change}/>}
     </div>
@@ -211,7 +214,7 @@ function App() {
           {!session ? <button onClick={connect}>{form.tpms ? '重新连接' : '重试'}</button> :
             err && <button aria-label="关闭提示" onClick={() => setErr('')}><X/></button>}
         </div>}
-        {selection ? <Fields key={selection.run.job.id} f={selection.field} probe={probe} onPick={setProbe}/> :
+        {selection ? <Fields key={selection.run.job.id} f={selection.field} groups={groups!} probe={probe} onPick={setProbe}/> :
           c ? <Plan p={grid} input={snapshot?.input} locked={locked} c={c} invalid={!!gridError}/> : <div className="grow"/>}
         <footer className={selection ? 'metrics' : ''}>{selection ? <Metrics metrics={selection.field.metrics}/> : c && <>
           <div><small>求解网格</small><strong>{grid?.actual_shape?.join(' × ') ?? '—'}</strong></div>

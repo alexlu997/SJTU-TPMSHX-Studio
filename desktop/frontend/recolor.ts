@@ -20,7 +20,7 @@ function bracket(c:Float64Array,x:number){
 
 // Match trilinear_sample_cell_field: reduce C-order values along z, y, then x.
 export function trilinearSampleCellField(values:Float64Array,edges:Float64Array[],positions:Float32Array,
-  out:Float32Array=new Float32Array(positions.length/3)){
+  out:Float32Array=new Float32Array(positions.length/3),origin=0){
   const [cx,cy,cz]=edges.map(centers),ny=cy.length,nz=cz.length
   for(let i=0;i<out.length;i++){
     const x=bracket(cx,positions[3*i]),y=bracket(cy,positions[3*i+1]),z=bracket(cz,positions[3*i+2])
@@ -30,7 +30,7 @@ export function trilinearSampleCellField(values:Float64Array,edges:Float64Array[
     const c10=values[c+z.lo]*(1-z.w)+values[c+z.hi]*z.w
     const c11=values[d+z.lo]*(1-z.w)+values[d+z.hi]*z.w
     const c0=c00*(1-y.w)+c01*y.w,c1=c10*(1-y.w)+c11*y.w
-    out[i]=c0*(1-x.w)+c1*x.w
+    out[i]=c0*(1-x.w)+c1*x.w-origin
   }
   return out
 }

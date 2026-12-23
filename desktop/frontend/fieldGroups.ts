@@ -1,0 +1,74 @@
+import {useLayoutEffect,useMemo,useReducer} from 'react'
+import {call} from './bridge'
+import {digest,testing} from './mesh'
+import type {Field} from './data'
+import {scalarPair,unpackGroup,type Descriptor,type Group,type Quantity} from './scalars'
+
+export const groupTransfers={described:0,consumed:0,discarded:0,errors:0,lastHash:'',coldMs:{} as Record<string,number>}
+let flight=Promise.resolve()
+// There is only one group handle per Worker, even across view replacement.
+function createGroups(f:Field,refresh:()=>void){
+  const cache={temperature:f,pressure:undefined as ReturnType<typeof scalarPair>|undefined,speed:undefined as ReturnType<typeof scalarPair>|undefined}
+  let vector:{group:Group;values:Float64Array[]}|undefined
+  const views={temperature:{phase:2,sel:-1,independent:false},pressure:{phase:0,sel:-1,independent:true},speed:{phase:0,sel:-1,independent:true}}
+  const state={live:true,cache,quantity:'temperature' as Quantity,wanted:'temperature' as Quantity,warning:'',
+    get scalar(){return cache[state.quantity]!},get view(){return views[state.quantity]},
+    set(patch:Partial<typeof views.temperature>){Object.assign(state.view,patch);refresh()},
+    choose(q:Quantity){
+      state.wanted=q;state.warning=''
+      if(cache[q])state.quantity=q
+      else if(q!=='temperature')request(q)
+      refresh()
+    },
+    all(){for(const q of ['pressure','speed'] as const)if(!cache[q])request(q)},
+    vector(side:number,sample:(values:Float64Array[])=>void){
+      request(side===1?'velocity_B':'velocity_A',sample)
+    },
+  }
+  function request(group:Group,sample?:(values:Float64Array[])=>void){
+    flight=flight.then(async()=>{
+      if(!state.live)return
+      const pair=group==='pressure'||group==='speed'
+      if(pair&&cache[group])return
+      if(!pair&&vector?.group===group){sample?.(vector.values);return}
+      if(!pair)vector=undefined
+      const start=performance.now()
+      const d=await call<Descriptor>('describe_group',{id:f.job_id,resultId:f.result_id,group})
+      groupTransfers.described++
+      const discard=!state.live||d.job_id!==f.job_id||d.result_id!==f.result_id||d.group!==group
+      const raw=await call<ArrayBuffer>('field_group',{id:d.resource_id,discard})
+      if(discard){groupTransfers.discarded++;if(state.live)throw Error('物理场身份不匹配');return}
+      groupTransfers.consumed++
+      if(!state.live)return
+      const block=unpackGroup(f,group,d,raw)
+      groupTransfers.coldMs[group]=performance.now()-start
+      if(testing)groupTransfers.lastHash=await digest(raw)
+      if(!state.live)return
+      if(pair){
+        cache[group]=scalarPair(block)
+        if(state.wanted===group)state.quantity=group
+        refresh()
+      }else{
+        vector={group,values:block.values}
+        sample?.(vector.values)
+      }
+    }).catch(e=>{
+      if(!state.live)return
+      groupTransfers.errors++
+      if(group===state.wanted)state.wanted=state.quantity
+      state.warning=`${group==='pressure'?'压力':group==='speed'?'速度大小':'速度分量'}暂不可用：${e}`;refresh()
+    })
+  }
+  return state
+}
+export type Groups=ReturnType<typeof createGroups>
+export function useFieldGroups(f?:Field){
+  const [,refresh]=useReducer(v=>v+1,0)
+  const groups=useMemo(()=>f&&createGroups(f,refresh),[f])
+  useLayoutEffect(()=>{
+    if(!groups)return
+    groups.live=true
+    return ()=>{groups.live=false}
+  },[groups])
+  return groups
+}

@@ -1,4 +1,5 @@
 import type { Preview } from './Plan'
+import type { Scalars } from './scalars'
 import {extent,type Limits} from './colormaps'
 export type Topology = 'Gyroid'|'Diamond'
 export type Input = {preset:number;tpms:Topology} & Record<string,number|string>
@@ -15,7 +16,7 @@ export type Field = {
   inletsK:[number,number]; metrics:Record<string,Metric>; requirements:Record<string,boolean>; status:string;
   axes:Float64Array[]; values:Float64Array[]
 }
-export type Probe = [number,number,number] & {phase?:number;cursor?:[number,number];world?:[number,number,number];smooth?:boolean;vertex?:{field:string;kelvin:number;indices:number[];weights:number[]}}
+export type Probe = [number,number,number] & {phase?:number;cursor?:[number,number];world?:[number,number,number];smooth?:boolean;vertex?:{field:string;value:number;indices:number[];weights:number[]}}
 export type Report = Pick<Field,'inletsK'|'metrics'|'requirements'|'status'|'converged'> & {descriptor:{cell_shape:number[];job_id:string;result_id:string;resource_id:string;byte_length:number;format:string}}
 export const presets=['空气 2D','空气 3D','上海 2D','上海 3D']
 export const phases = ['流体 A','流体 B','固体']
@@ -39,8 +40,8 @@ export function unpack(raw:ArrayBuffer,report:Report,topology:Topology,grid:Prev
   return {...meta,topology,grid,job_id:d.job_id,result_id:d.result_id,shape,axes,values,limits,ranges}
 }
 export function idx(f:Field,[i,j,k]:Probe){return (i*f.shape[1]+j)*(f.shape[2]??1)+k}
-export function reading(f:Field,p:Probe,phase=p.phase!){
-  return p.vertex?.kelvin??f.values[phase][idx(f,p)]
+export function reading(f:Field,p:Probe,phase=p.phase!,scalar:Scalars=f){
+  return p.vertex?.value??(p.smooth?interpolated(f,phase,p,scalar):scalar.values[phase][idx(f,p)])
 }
 export function pressure(pa:number|null){
   if(pa===null)return '—'
@@ -68,14 +69,14 @@ export function weights(a:Float64Array,x:number){
   return {lo,hi,t:(x-mid(lo))/(mid(hi)-mid(lo))}
 }
 type Pair=ReturnType<typeof weights>
-export function bilinear(f:Field,p:number,k:number,x:Pair,y:Pair){
-  const a=f.values[p], nz=f.shape[2]??1,ny=f.shape[1]
+export function bilinear(f:Field,p:number,k:number,x:Pair,y:Pair,scalar:Scalars=f){
+  const a=scalar.values[p], nz=f.shape[2]??1,ny=f.shape[1]
   const val=(i:number,j:number)=>a[(i*ny+j)*nz+k]
   const row=(j:number)=>val(x.lo,j)*(1-x.t)+val(x.hi,j)*x.t
   return row(y.lo)*(1-y.t)+row(y.hi)*y.t
 }
-export function interpolated(f:Field,p:number,probe:Probe){
+export function interpolated(f:Field,p:number,probe:Probe,scalar:Scalars=f){
   const [x,y]=probe.cursor!
-  return bilinear(f,p,probe[2],weights(f.axes[0],x),weights(f.axes[1],y))
+  return bilinear(f,p,probe[2],weights(f.axes[0],x),weights(f.axes[1],y),scalar)
 }
 export function defaults(c:Case){return {tpms:c.geometry.tpms,nx:c.solver.Nx,ny:c.solver.Ny,nz:c.solver.Nz,ta:c.fluid_A.T_in_K, tb:c.fluid_B.T_in_K, ua:c.fluid_A.u_mps, ub:c.fluid_B.u_mps, wall:c.geometry.t_wall_mm, cell:c.geometry.L_cell_mm}}

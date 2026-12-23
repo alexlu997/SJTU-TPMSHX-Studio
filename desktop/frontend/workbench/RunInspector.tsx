@@ -1,31 +1,61 @@
 import {center, idx, interpolated, phases, reading, type Field, type Probe} from '../data'
+import {useLayoutEffect,useState} from 'react'
 import {qualification, type Selection} from './history'
+import type {Groups} from '../fieldGroups'
+import {codes,displayed,units,type Quantity} from '../scalars'
 
 function Row({name, value, cls = ''}: {name: string; value: string; cls?: string}) {
   return <div className="row"><span>{name}</span><strong className={cls}>{value}</strong></div>
 }
 
-function Temperature({name, kelvin, main = false}: {name: string; kelvin: number; main?: boolean}) {
+function Value({name, q, value, main = false, signed = false}: {name:string;q:Quantity;value:number;main?:boolean;signed?:boolean}) {
+  const unit=q==='pressure'?'Pa':units[q]
   return <div className="row"><span>{name}</span>
-    <strong className={main ? 'reading' : ''} title={`${kelvin} K`} data-exact={kelvin}>{kelvin.toFixed(4)} K</strong>
+    <strong className={main?'reading':''} title={`${value} ${unit}`} data-exact={value} data-unit={unit}>
+      {signed&&value>0?'+':''}{displayed(q,value).toFixed(4)} {units[q]}</strong>
   </div>
 }
 
-function Readings({f, probe}: {f: Field; probe: Probe}) {
+function AllValues({groups,index,side}:{groups:Groups;index:number;side:number}){
+  const [components,setComponents]=useState<number[]>()
+  useLayoutEffect(()=>{
+    let active=true
+    setComponents(undefined)
+    groups.all()
+    groups.vector(side,values=>{if(active)setComponents(values.map(a=>a[index]))})
+    return ()=>{active=false}
+  },[groups,index,side])
+  return <div className="all-values">
+    {(['temperature','pressure','speed'] as const).map(q=>{
+      const label={temperature:'温度',pressure:'绝对压力',speed:'速度大小'}[q]
+      return <div key={q}>{groups.cache[q]?.values.map((a,i)=><Value key={i} name={`${label} ${'ABS'[i]}`} q={q} value={a[index]}/>)??<p>{label} · {groups.warning?'未加载':'读取中…'}</p>}</div>
+    })}
+    <h3>{phases[side]} · 单元中心速度分量</h3>
+    {components?.map((v,i)=><Value key={i} name={'uvw'[i]} value={v} q="speed" signed/>)??<p>{groups.warning?'未加载':'读取中…'}</p>}
+  </div>
+}
+
+function Readings({f, probe, groups}: {f: Field; probe: Probe; groups: Groups}) {
   const position = probe.world ?? probe.cursor!
+  const {scalar,quantity:q,view:{phase}}=groups,index=idx(f,probe)
+  const [open,setOpen]=useState(false)
+  const source=probe.vertex?'顶点插值':probe.smooth?'双线性插值':'单元值'
   return <>
-    <Temperature main name={probe.vertex ? `${probe.vertex.field} 顶点插值` : phases[probe.phase!]+' 单元值'} kelvin={reading(f,probe)}/>
+    <Value main name={`${codes[q][phase]} ${source}`} q={q} value={reading(f,probe,phase,scalar)}/>
     <Row name="光标 / mm" value={position.map(v => (1000*v).toFixed(4)).join('，')}/>
     <Row name="单元索引（从 0 起）" value={probe.slice(0,f.shape.length).join('，')}/>
     <Row name="中心 / mm" value={f.axes.map((a,i) => center(a,probe[i]).toFixed(4)).join('，')}/>
-    {phases.map((s,i) => <div className="cell-value" key={s}>
-      <Temperature name={s+' 原值'} kelvin={f.values[i][idx(f,probe)]}/>
-      {probe.smooth && <Temperature name="插值显示" kelvin={interpolated(f,i,probe)}/>}
+    {scalar.values.map((a,i) => <div className="cell-value" key={i}>
+      <Value name={phases[i]+' 原值'} q={q} value={a[index]}/>
+      {probe.smooth && <Value name="插值显示" q={q} value={interpolated(f,i,probe,scalar)}/>}
     </div>)}
+    <details onToggle={e=>setOpen(e.currentTarget.open)}><summary>全部物理量</summary>
+      {open&&<AllValues groups={groups} index={index} side={phase===1?1:0}/>}
+    </details>
   </>
 }
 
-export function RunInspector({selection, probe, onClear}: {selection: Selection; probe: Probe | null; onClear: () => void}) {
+export function RunInspector({selection, groups, probe, onClear}: {selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
   const {field: f, run: {job: {warnings}}} = selection
   const energy = f.metrics.energy_imbalance_rel.value
   const {physical, applicability} = f.requirements
@@ -49,10 +79,10 @@ export function RunInspector({selection, probe, onClear}: {selection: Selection;
       <Row name="适用范围" cls={badge(applicability)} value={check(applicability)}/>
       <Row name="设计资格" cls={badge(ok)} value={qualification(f.status)}/>
     </section>
-    <section className="readings" data-probe={probe?.world && '__TM1_SELF_CHECK__' in window ?
+    <section className="readings" data-probe={probe && '__TM1_SELF_CHECK__' in window ?
       JSON.stringify({world: probe.world, index: probe.slice(), vertex: probe.vertex}) : undefined}>
       <h3>定点读数{probe && <button onClick={onClear}>清除</button>}</h3>
-      {probe ? <Readings f={f} probe={probe}/> : <p>点击场图或切片，读取原始单元温度。</p>}
+      {probe ? <Readings f={f} groups={groups} probe={probe}/> : <p>点击场图或切片，读取单元原值。</p>}
     </section>
     <section><h3>计算网格</h3>
       <Row name="尺寸 / mm" value={f.grid.domain_m.map(v => +(v*1000).toFixed(3)).join(' × ')}/>

@@ -8,10 +8,12 @@ import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
+const {arrows,arrowLines}=await server.ssrLoadModule('/frontend/arrows.ts')
+const {tickLabels,unpackGroup}=await server.ssrLoadModule('/frontend/scalars.ts')
 const {maps,defaultMap,tables,colorIndex,extent}=await server.ssrLoadModule('/frontend/colormaps.ts')
 const {axisTarget,guides,projectAxis}=await server.ssrLoadModule('/frontend/guides.ts')
 const {flowSymbol,leaders,crosses,overlap,portArrow}=await server.ssrLoadModule('/frontend/leaders.ts')
-const {contactShadow,gridMaterial,lattice,pick,planes,setClip,setScale,updateLatticeScalars,visibleHit}=await server.ssrLoadModule('/frontend/geometry.ts')
+const {contactShadow,gridMaterial,lattice,pick,planes,setClip,setScale,updateGridScalars,updateLatticeScalars,visibleHit}=await server.ssrLoadModule('/frontend/geometry.ts')
 const {scalePoint,pressure,reading,cell}=await server.ssrLoadModule('/frontend/data.ts')
 const {relative}=await server.ssrLoadModule('/frontend/dpi.ts')
 const {section,levels}=await server.ssrLoadModule('/frontend/sections.ts')
@@ -61,6 +63,64 @@ test('leaders clear the bottom clip bar and adjacent controls',()=>{
   }
 })
 const {trilinearSampleCellField}=await server.ssrLoadModule('/frontend/recolor.ts')
+
+test('group decoding binds the run, axes, shape and byte count, including signed zero',()=>{
+  const run={...f,job_id:'j',result_id:'r'},raw=new Float64Array([...axes[0],...axes[1],...axes[2],...f.values[0],...f.values[0]])
+  const d={format:'tm1.field-block/1',job_id:'j',result_id:'r',group:'pressure',cell_shape:f.shape,byte_length:raw.byteLength,
+    edges:[0,32,56].map((offset_bytes,i)=>({axis:'xyz'[i],offset_bytes})),
+    fields:['A','B'].map((s,i)=>({name:'P_report_'+s,offset_bytes:80+96*i,provenance:'stored'}))}
+  const unpack=(patch={})=>unpackGroup(run,'pressure',{...d,...patch},raw.buffer)
+  assert.deepEqual(unpack().values,[f.values[0],f.values[0]])
+  for(const patch of [{job_id:'other'},{result_id:'old'},{format:'tm1.field-block/0'},{group:'speed'},
+    {cell_shape:[2,2,3]},{byte_length:raw.byteLength+8},{fields:[...d.fields].reverse()}])assert.throws(()=>unpack(patch))
+  raw[0]=-0;assert.throws(()=>unpack());raw[0]=0;raw[8]+=Number.EPSILON;assert.throws(()=>unpack())
+})
+
+test('8 MPa with a 100 Pa span retains sub-Pa differences in shell and lattice buffers',()=>{
+  const pa=Float64Array.from([7999950,8000000,8000000.0625,8000050]),origin=pa[0]
+  const g={shape:[2,2,1],axes:[[0,.5,1],[0,.5,1],[0,1]].map(a=>new Float64Array(a)),values:[pa],limits:[origin,pa[3]]}
+  assert.equal(Math.fround(pa[1]),Math.fround(pa[2]))
+  const mat=gridMaterial(g),tex=mat.uniforms.cells.value
+  const relative=updateGridScalars(mat,pa,origin)
+  assert.deepEqual([...relative],[0,50,50.0625,100]);updateGridScalars(mat,pa,8000000)
+  assert.equal(tex,mat.uniforms.cells.value);assert.equal(relative[2],.0625)
+  const data={positions:new Float32Array([0,0,.5,1,0,.5,0,1,.5]),normals:new Float32Array(9),indices:new Uint32Array([0,1,2]),descriptor:{domain_m:[1,1,1]},scalars:new Float32Array(3)}
+  const obj=lattice(data,new T.Vector4(),g)
+  for(const base of [origin,8000000]){
+    updateLatticeScalars(obj,data,g,pa,base)
+    assert.equal(probe(obj,.25,.125).vertex.value,.625*pa[0]+.25*pa[2]+.125*pa[1])
+  }
+  mat.dispose();obj.material.dispose();obj.geometry.dispose()
+})
+
+test('physical ticks remain distinct at small spans and center constant values',()=>{
+  for(const limits of [[101260,102010],[7999950,8000050],[8e6,8e6+.001]]){
+    const labels=tickLabels('pressure',limits,4)
+    assert.equal(new Set(labels).size,5);assert.ok(+labels[0]>+labels[4])
+  }
+  assert.deepEqual(tickLabels('speed',[.1,.1],0),['0.10']);assert.equal(colorIndex(.1,[.1,.1]),128)
+})
+
+test('sparse arrows use signed XY components, real centers, CSS spacing and the selected slice',()=>{
+  for(const [nx,ny] of [[121,28],[132,31]]){
+    const axes=[nx,ny].map(n=>Float64Array.from({length:n+1},(_,i)=>i/n))
+    const g={axes,shape:[nx,ny,2]},u=new Float64Array(nx*ny*2),v=u.slice()
+    for(let i=1;i<u.length;i+=2){u[i]=-3;v[i]=4}
+    const draw=k=>arrows(g,k,[u,v],540,135,5)
+    assert.equal(draw(0).length,0)
+    const items=draw(1);assert.equal(items.length,100)
+    for(const {x,y,dx,dy,index} of items){
+      assert.ok(Math.abs(x-(Math.floor(index/(2*ny))+.5)*540/nx)<1e-10)
+      assert.ok(Math.abs(y-135+(Math.floor(index/2)%ny+.5)*135/ny)<1e-10)
+      assert.equal(dx,-.6);assert.equal(dy,-.8)
+    }
+    const row=items.filter(a=>a.y===items[0].y)
+    assert.equal(row.length,20)
+    for(let i=1;i<row.length;i++)assert.ok(Math.abs(row[i].x-row[i-1].x-27)<5)
+    assert.doesNotMatch(arrowLines(items),/NaN|Infinity/)
+    u.fill(5e-12);v.fill(0);assert.equal(draw(1).length,0)
+  }
+})
 const axes=[[0,.125,.5,1],[0,.25,1],[0,.75,1]].map(a=>new Float64Array(a))
 const f={axes,shape:[3,2,2],values:[Float64Array.from({length:12},(_,i)=>300+i)],limits:[300,311]}
 function probe(obj,x,y){
@@ -98,7 +158,7 @@ test('changing the scale updates the LUT in place without touching grid data',()
   assert.equal(tex.generateMipmaps,false);assert.equal(mat.toneMapped,false)
   setScale(mat,'Inferno',[301,303]);const version=tex.version
   assert.equal(lut.value,tex);assert.equal(tex.image.data,tables.Inferno.bytes)
-  assert.deepEqual(limits.value.toArray(),[301,303]);assert.equal(cells.value,grid)
+  assert.deepEqual(limits.value.toArray(),[0,2]);assert.equal(cells.value,grid)
   setScale(mat,'Inferno',[300,311]);assert.equal(tex.version,version)
   let released=false;tex.addEventListener('dispose',()=>{released=true});mat.dispose();assert.ok(released)
 })
@@ -122,7 +182,7 @@ test('temperature endpoints clamp without expanding the LUT; probes retain the s
   assert.deepEqual(scalePoint(300,[300,300]),{y:50,outside:''})
   assert.deepEqual(scalePoint(359,limits),{y:50,outside:''})
   const p=Object.assign([0,0,0],{phase:1}),f={values:[[300],[301]],shape:[1,1]}
-  assert.equal(reading(f,p),301);p.vertex={kelvin:301.25};assert.equal(reading(f,p),301.25)
+  assert.equal(reading(f,p),301);p.vertex={value:301.25};assert.equal(reading(f,p),301.25)
 })
 test('pressure labels keep small drops in pascals',()=>{
   assert.deepEqual([24257.98,721.44,0.0001,0,null].map(pressure),['24.26 kPa','0.72 kPa','0.0001 Pa','0 Pa','—'])
@@ -192,21 +252,22 @@ test('nonuniform cell centers, interior, outer clamps and singleton axes',()=>{
 test('recolor updates the live probe and preserves geometry, material and wire scalars',()=>{
   const positions=new Float32Array([0,0,.5,1,0,.5,0,1,.5]),scalars=trilinearSampleCellField(f.values[0],axes,positions)
   const data={positions,normals:new Float32Array(9),indices:new Uint32Array([0,1,2]),descriptor:{field:'Ta',domain_m:[1,1,1]},scalars}
-  const obj=lattice(data,new T.Vector4(),f),{geometry,material}=obj,attr=geometry.getAttribute('kelvin'),array=attr.array
-  const original=scalars.slice(),before=probe(obj,.25,.125).vertex.kelvin
+  const obj=lattice(data,new T.Vector4(),f),{geometry,material}=obj,attr=geometry.getAttribute('scalar'),array=attr.array
+  const original=scalars.slice(),before=probe(obj,.25,.125).vertex.value
   assert.notEqual(array.buffer,scalars.buffer)
-  updateLatticeScalars(obj,data,{...f,values:[f.values[0],f.values[0].map(v=>v+10)]},1)
-  assert.equal(probe(obj,.25,.125).vertex.kelvin,before+10)
+  updateLatticeScalars(obj,data,f,f.values[0].map(v=>v+10),310)
+  assert.equal(probe(obj,.25,.125).vertex.value,before+10)
   assert.deepEqual(scalars,original);assert.equal(data.descriptor.field,'Ta')
-  updateLatticeScalars(obj,data,f,0)
+  updateLatticeScalars(obj,data,f,f.values[0],0)
   assert.equal(obj.geometry,geometry);assert.equal(obj.material,material)
-  assert.equal(geometry.getAttribute('kelvin'),attr);assert.equal(attr.array,array);assert.equal(attr.version,2)
-  assert.deepEqual(array,original);assert.equal(probe(obj,.25,.125).vertex.kelvin,before)
+  assert.equal(geometry.getAttribute('scalar'),attr);assert.equal(attr.array,array);assert.equal(attr.version,2)
+  assert.deepEqual(array,original);assert.equal(probe(obj,.25,.125).vertex.value,before)
   geometry.dispose();material.dispose()
 })
 
 test('shell picks half-open nonuniform cells, including the maximum corner',()=>{
-  const material=gridMaterial(f,0),obj=new T.Mesh(planes(f),material)
+  const material=gridMaterial(f),obj=new T.Mesh(planes(f),material)
+  updateGridScalars(material,f.values[0],0)
   assert.deepEqual(probe(obj,.125,.25).slice(),[1,1,1])
   assert.deepEqual(probe(obj,.124,.24).slice(),[0,0,1])
   assert.deepEqual(probe(obj,1,1).slice(),[2,1,1])
@@ -239,14 +300,14 @@ test('clipping skips the near face, picks the nearest retained back face and rej
   assert.equal(obj.material.side,T.DoubleSide);assert.equal(visibleHit(hits),hits[0])
   setClip(plane,2,.3);assert.equal(plane.w,Math.fround(.3))
   assert.equal(visibleHit(hits),hits[1]);assert.ok(hits[1].face.normal.z<0)
-  const p=pick(hits[1],f,'Ta');assert.equal(p.vertex.kelvin,310);assert.deepEqual(p.slice(),[1,0,0])
+  const p=pick(hits[1],f,'Ta');assert.equal(p.vertex.value,310);assert.deepEqual(p.slice(),[1,0,0])
   setClip(plane,2,.05);assert.equal(visibleHit(hits),undefined)
   setClip(plane,1,.126);assert.equal(visibleHit(hits),undefined)
   setClip(plane,1,.125);assert.equal(visibleHit(hits),hits[0])
   setClip(plane,0,.24);assert.equal(visibleHit(hits),undefined)
   setClip(plane,-1,0);assert.equal(visibleHit(hits),hits[0])
   assert.deepEqual(obj.material.uniforms.domain.value.toArray(),[1,1,1])
-  for(const term of ['gl_FrontFacing','discard','smoothstep','reflect','temperature(value)'])assert.ok(obj.material.fragmentShader.includes(term))
+  for(const term of ['gl_FrontFacing','discard','smoothstep','reflect','colorAt(value)'])assert.ok(obj.material.fragmentShader.includes(term))
   obj.geometry.dispose();obj.material.dispose()
 })
 
@@ -265,6 +326,6 @@ test('indexed lattice probes interpolate vertex kelvin, not cell or palette valu
     descriptor:{domain_m:[1,1,1]},indices:new Uint32Array([0,1,2]),scalars:new Float32Array([300,304,308])},new T.Vector4(),f)
   const p=probe(obj,.25,.125)
   assert.deepEqual(p.world,[.25,.125,.5]);assert.deepEqual(p.slice(),[1,0,0])
-  assert.deepEqual(p.vertex,{field:'Ta',kelvin:302,indices:[0,1,2],weights:[.625,.25,.125]});assert.equal(f.values[0][4],304)
+  assert.deepEqual(p.vertex,{field:'Ta',value:302,indices:[0,1,2],weights:[.625,.25,.125]});assert.equal(f.values[0][4],304)
   obj.geometry.dispose();obj.material.dispose()
 })

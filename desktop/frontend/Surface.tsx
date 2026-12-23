@@ -2,10 +2,10 @@ import {useLayoutEffect,useRef,useState,type ReactNode} from 'react'
 import * as T from 'three'
 import type {Case,Probe} from './data'
 import type {Display} from './Fields'
-import {gridMaterial,lattice,pick,planes,setClip,setScale,updateLatticeScalars} from './geometry'
+import {gridMaterial,lattice,pick,planes,setClip,setScale,updateGridScalars,updateLatticeScalars,vertexValue} from './geometry'
 import {defaultMap,type ColorMap} from './colormaps'
 import {digest,phaseCodes,testing,transfers,useMesh,type Source} from './mesh'
-import {fieldCodes} from './recolor'
+import {codes,type Quantity,type Scalars} from './scalars'
 import {RotateCcw} from 'lucide-react'
 import {viewport} from './viewport'
 import {benchmark,fieldTimings} from './bridge'
@@ -18,10 +18,12 @@ function Options({items,index,select,name}:{items:string[];index:number;select:(
 
 type Props=Source & {
   setup?:Case;mode?:number;display?:Display;settingsOpen?:boolean;legend?:ReactNode
-  map?:ColorMap;independent?:boolean;probe?:Probe|null;onPick?:(p:Probe|null)=>void
+  map?:ColorMap;independent?:boolean;quantity?:Quantity;scalar?:Scalars;probe?:Probe|null;onPick?:(p:Probe|null)=>void
 }
 export default function Surface(props:Props){
-  const {grid,f,field,onPick,probe,map=defaultMap,independent}=props
+  const {grid,f,field,onPick,probe,map=defaultMap,independent,quantity='temperature',scalar}=props
+  const code=field===undefined?'':codes[quantity][field]
+  const limits=scalar&&field!==undefined?(independent?scalar.ranges[field]:scalar.limits):undefined
   const [ports,setShowPorts]=useState(true)
   const target=useRef<HTMLDivElement>(null),view=useRef<ReturnType<typeof viewport>>(undefined)
   const [failed,setFailed]=useState(false),mode=props.mode??1
@@ -35,11 +37,11 @@ export default function Surface(props:Props){
   const hit=useRef<(h?:T.Intersection)=>void>(()=>{})
   useLayoutEffect(()=>{
     hit.current=h=>{
-      const p=h&&f?pick(h,f,fieldCodes[field]):null
+      const p=h&&f?pick(h,f,code):null
       if(p)p.phase=field
       onPick?.(p)
     }
-  },[f,field,onPick])
+  },[f,field,code,onPick])
   useLayoutEffect(()=>{
     const v=viewport(target.current!,grid,h=>hit.current(h),()=>setFailed(true),f,props.setup)
     if(!v){setFailed(true);return}
@@ -48,59 +50,61 @@ export default function Surface(props:Props){
   },[grid,f,props.setup])
   useLayoutEffect(()=>{
     view.current?.measure();view.current?.mark(probe?.world)
-  },[probe,grid,clipping,props.settingsOpen])
-  const surface=useRef<{obj:T.Mesh<T.BufferGeometry,T.ShaderMaterial>;field?:string}>(undefined)
-  const planeField=hasMesh?undefined:field
+  },[probe,grid,clipping,props.settingsOpen,quantity])
+  const surface=useRef<{obj:T.Mesh<T.BufferGeometry,T.ShaderMaterial>;field?:string;origin?:number}>(undefined)
   useLayoutEffect(()=>{
     const v=view.current
     if(!v||failed)return
     const obj=hasMesh?(mesh?.indices.length?lattice(mesh,v.clip,f??grid):null):
-      f&&planeField!==undefined?new T.Mesh(planes(f),gridMaterial(f,planeField)):null
+      f?new T.Mesh(planes(f),gridMaterial(f)):null
     setReady(!!obj)
     if(obj){
       v.data.add(obj)
-      if(hasMesh)transfers.geometryRebuilds++
-      surface.current={obj,field:mesh?.descriptor.field}
+      if(hasMesh)transfers.geometryRebuilds++;else transfers.shellBuilds++
+      surface.current={obj}
     }
     return ()=>{
       if(!obj)return
       surface.current=undefined;v.data.remove(obj);obj.geometry.dispose()
       obj.material.dispose()
     }
-  },[grid,hasMesh,mesh,f,planeField,failed])
-  useLayoutEffect(()=>{view.current?.guides(showPorts)},[grid,showPorts])
+  },[grid,hasMesh,mesh,f,failed])
+  useLayoutEffect(()=>{view.current?.guides(showPorts,quantity==='temperature')},[grid,showPorts,quantity])
   useLayoutEffect(()=>{
     if(view.current)setClip(view.current.clip,clipping?axis:-1,distance)
   },[grid,clipping,axis,distance])
   useLayoutEffect(()=>{
     const current=surface.current
-    if(!current||!mesh||!f||failed)return
-    const code=fieldCodes[field]
-    // The field can also change while the initial mesh is in flight.
-    if(current.field!==code){
-      updateLatticeScalars(current.obj,mesh,f,field)
-      current.field=code;transfers.recolorCount++
-    }
-    transfers.displayField=code
+    if(!current||!f||!scalar||!limits||failed)return
+    const origin=limits[0],values=scalar.values[field],obj=current.obj
+    const out=mesh?updateLatticeScalars(obj,mesh,f,values,origin):updateGridScalars(obj.material,values,origin)
+    if(current.field&&current.field!==code)transfers.recolorCount++
+    current.field=code;current.origin=origin
+    transfers.displayField=code;transfers.displayOrigin=origin
     let active=true
-    if(testing){
-      const kelvin=current.obj.geometry.getAttribute('kelvin')
-      void digest(kelvin.array.buffer as ArrayBuffer).then(hash=>{if(active)transfers.displayHash=hash})
-    }
+    if(testing)void digest(new Uint8Array(out.buffer as ArrayBuffer,out.byteOffset,out.byteLength)).then(hash=>{if(active)transfers.displayHash=hash})
     return ()=>{active=false;transfers.displayHash='';transfers.displayField=''}
-  },[grid,mesh,f,field,failed])
+  },[grid,mesh,hasMesh,f,scalar,field,code,limits?.[0],failed])
+  useLayoutEffect(()=>{
+    if(!probe||!surface.current||field===undefined)return
+    const v=probe.vertex
+    const value=v?vertexValue(surface.current.obj,v.indices,v.weights):undefined
+    if(probe.phase!==field||v&&(v.field!==code||v.value!==value)){
+      onPick?.(Object.assign([...probe] as Probe,probe,{phase:field,vertex:v&&{...v,field:code,value}}))
+    }
+  },[probe,field,code,limits,onPick])
   useLayoutEffect(()=>{
     const v=view.current,obj=surface.current?.obj
     if(!v||failed)return
     if(obj&&!f)obj.material.uniforms.showPorts.value=showPorts
-    if(obj&&f)setScale(obj.material,map,independent?f.ranges[field]:f.limits)
+    if(obj&&limits)setScale(obj.material,map,limits)
     v.render()
     if(benchmark&&obj&&f&&mode===0&&fieldTimings.unpacked&&!fieldTimings.submitted)fieldTimings.submitted=performance.now()
-  },[grid,mode,mesh,f,field,failed,axis,distance,map,independent,showPorts])
+  },[grid,mode,mesh,f,field,failed,axis,distance,map,limits,showPorts])
   function change(set:(i:number)=>void,i:number){onPick?.(null);set(i)}
   function stop(e:React.SyntheticEvent){e.stopPropagation()}
   const status=error||(!d?'正在提取晶格…':!d.vertex_count?'此相为空，未生成网格':'')
-  return <div className="scene" data-triangles={d?.triangle_count} data-topology={d?.topology} data-mode={mode} data-ready={ready&&!failed} data-phase={phaseCodes[phase]} data-field={field===undefined?'':fieldCodes[field]}>
+  return <div className="scene" data-triangles={d?.triangle_count} data-topology={d?.topology} data-mode={mode} data-ready={ready&&!failed} data-phase={phaseCodes[phase]} data-field={code}>
     {!f&&<div className="scene-tools">
       <Options name="晶格相" items={labels} index={phase} select={i=>change(setPhase,i)}/>
       <Options name="精细度" items={['低','中','高']} index={detail} select={i=>change(setDetail,i)}/>
