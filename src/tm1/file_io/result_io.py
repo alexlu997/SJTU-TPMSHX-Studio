@@ -214,6 +214,7 @@ class ResultFieldIndex:
     grid_meta: Mapping[str, Any]
     grid_array_specs: Mapping[str, Mapping[str, Any]]
     field_specs: Mapping[str, Mapping[str, Any]]
+    extra_array_specs: tuple[tuple[str, str, tuple[int, ...]], ...]
 
 
 @dataclass(frozen=True)
@@ -320,11 +321,13 @@ def open_result_fields(
         cached = lookup_index(desc_sha256) if lookup_index is not None else None
         if cached is not None:
             grid = _load_live_grid(source, cached, state)
-            for spec in cached.field_specs.values():
-                validate_array_metadata(source, spec, state=state)
+            for name, dtype_str, shape in cached.extra_array_specs:
+                validate_array_metadata(source, {'array': name, 'dtype': dtype_str, 'shape': shape}, state=state)
             yield ResultFieldReader(source, cached, grid, h5py, from_cache=True)
             return
 
+        collected_specs: dict[tuple[str, str, tuple[int, ...]], None] = {}
+        state['array_specs'] = collected_specs
         descriptor = _parse_descriptor(raw_bytes)
         data = _decode(
             descriptor,
@@ -350,11 +353,14 @@ def open_result_fields(
         raw_grid = descriptor['mapping']['grid']['mapping']
         grid_array_specs: dict[str, Mapping[str, Any]] = {}
         grid_meta: dict[str, Any] = {}
+        grid_spec_keys: set[tuple[str, str, tuple[int, ...]]] = set()
         for key, item in raw_grid.items():
             if isinstance(item, dict) and set(item) == {'array', 'dtype', 'shape'}:
                 grid_array_specs[key] = freeze_mapping(item)
+                grid_spec_keys.add((item['array'], item['dtype'], tuple(item['shape'])))
             else:
                 grid_meta[key] = header.grid[key]
+        extra_array_specs = tuple(spec for spec in collected_specs if spec not in grid_spec_keys)
         index = ResultFieldIndex(
             descriptor_sha256=desc_sha256,
             result_id=header.result_id,
@@ -365,5 +371,6 @@ def open_result_fields(
             grid_meta=freeze_mapping(grid_meta),
             grid_array_specs=freeze_mapping(grid_array_specs),
             field_specs=freeze_mapping(field_specs),
+            extra_array_specs=extra_array_specs,
         )
         yield ResultFieldReader(source, index, header.grid, h5py, from_cache=False)

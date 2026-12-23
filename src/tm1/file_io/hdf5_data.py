@@ -71,6 +71,9 @@ def _validate_array_dataset(value, source, state, h5py):
         or list(dataset.shape) != list(expected_shape)
     ):
         raise ValueError('array dtype or shape disagrees with its descriptor')
+    collected = state.get('array_specs')
+    if collected is not None:
+        collected[(name, value['dtype'], tuple(expected_shape))] = None
     return dataset
 
 def _decode(value, source, *, load_array: Callable[[tuple[str | int, ...]], bool] | None = None,

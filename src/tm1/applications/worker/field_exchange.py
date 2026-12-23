@@ -71,7 +71,7 @@ class FieldExchange:
     def enabled(self) -> bool:
         return self.session_dir is not None and self.session_token is not None
 
-    def _reserve(self, nbytes: int, *, block_cap_bytes: int | None = None, oversize_code: str = 'block.too_large') -> None:
+    def _reserve(self, nbytes: int, *, block_cap_bytes: int | None = None, oversize_code: str = 'block.too_large') -> Path:
         effective_cap = self.cap_bytes if block_cap_bytes is None else min(self.cap_bytes, int(block_cap_bytes))
         if nbytes <= 0 or nbytes > effective_cap:
             raise ProtocolError(
@@ -91,6 +91,7 @@ class FieldExchange:
                     reserved_bytes=self._reserved_bytes,
                 )
             self._reserved_bytes += nbytes
+            return self.session_dir
 
     def publish_binary(
         self,
@@ -112,7 +113,7 @@ class FieldExchange:
                 'Exchange block size exceeds safe integer limit.',
                 required_bytes=total_bytes, limit_bytes=effective_cap,
             )
-        self._reserve(total_bytes, block_cap_bytes=block_cap_bytes, oversize_code=oversize_code)
+        session_dir = self._reserve(total_bytes, block_cap_bytes=block_cap_bytes, oversize_code=oversize_code)
         reserved = True
         resource_id = ''
         tmp_path: Path | None = None
@@ -121,15 +122,21 @@ class FieldExchange:
         linked = False
         try:
             resource_id = secrets.token_hex(16)
-            tmp_path = self.session_dir / f'.tmp-{resource_id}.bin'
-            final_path = self.session_dir / f'{resource_id}.bin'
+            tmp_path = session_dir / f'.tmp-{resource_id}.bin'
+            final_path = session_dir / f'{resource_id}.bin'
             try:
+                with self._lock:
+                    if self._closed:
+                        raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
                 fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 tmp_created = True
                 with os.fdopen(fd, 'wb') as stream:
                     written = write_stream(stream)
                     stream.flush()
                     os.fsync(stream.fileno())
+                with self._lock:
+                    if self._closed:
+                        raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
                 if written != total_bytes or tmp_path.stat().st_size != total_bytes:
                     raise OSError('Written exchange block length does not match descriptor.')
                 os.link(tmp_path, final_path)
@@ -137,6 +144,9 @@ class FieldExchange:
                 tmp_path.unlink()
                 tmp_created = False
             except OSError as exc:
+                with self._lock:
+                    if self._closed:
+                        raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.') from exc
                 details = {'job_id': job_id} if job_id else {}
                 raise ProtocolError(-32000, 'block.io', 'Failed to publish exchange block.', **details) from exc
 
@@ -171,6 +181,13 @@ class FieldExchange:
                             )
                 else:
                     self._unreserve(total_bytes)
+                with self._lock:
+                    closed_now = self._closed
+                if closed_now:
+                    try:
+                        session_dir.rmdir()
+                    except OSError:
+                        pass
 
     def _unreserve(self, nbytes: int) -> None:
         with self._lock:

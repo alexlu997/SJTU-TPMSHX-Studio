@@ -117,6 +117,12 @@ def _save_multifield_pair(
         result_id=result_id, case_id='c1', backend_id='native', backend_version='example',
         grid=grid, fields=fields, field_metadata=field_meta,
         run_status={'converged': True, 'execution': 'completed'},
+        metadata={
+            'design_fields': {
+                'L_field_m': np.full(shape, 0.007, dtype=np.float64),
+                't_field_m': np.full(shape, 0.0006, dtype=np.float64),
+            },
+        },
     )
     perf = PerformanceResult(
         result_id='m1', source_result_id=metrics_source_id,
@@ -788,30 +794,162 @@ def test_b2_io_m1_cold_mismatch_does_not_poison_cache(tmp_path: Path, monkeypatc
             exchange.close()
 
 
-def test_exchange_close_blocks_late_cache_and_publish(tmp_path: Path):
-    """Late reader completing after close() cannot repopulate cache or register blocks."""
+def test_b2_io_m2_nested_design_field_tamper_rejected_cold_and_warm(tmp_path: Path, monkeypatch):
+    """B2-IO-M2: SoftLink, ExternalLink, missing, or wrong-shape nested design arrays fail on both cold and warm hits."""
+    import h5py
+    import io
+    import json
+
+    res_path, met_path, orig_fields = _save_multifield_pair(tmp_path, dim=2, result_id='r-m2', metrics_source_id='r-m2')
+    snap = _snapshot(res_path, met_path)
+    real_h5_file = h5py.File
+    override_bytes: list[bytes | None] = [None]
+
+    def intercept_open(target, mode='r', *args, **kwargs):
+        if mode == 'r' and override_bytes[0] is not None and isinstance(target, (str, os.PathLike)) and Path(target) == res_path:
+            return real_h5_file(io.BytesIO(override_bytes[0]), 'r', *args, **kwargs)
+        return real_h5_file(target, mode, *args, **kwargs)
+
+    monkeypatch.setattr(h5py, 'File', intercept_open)
+
+    def _design_leaf(h5) -> str:
+        obj = json.loads(h5['descriptor'].asstr()[()])
+        arr_name = obj['mapping']['metadata']['mapping']['design_fields']['mapping']['L_field_m']['array']
+        return arr_name.split('/', 1)[1]
+
+    mutations = [
+        lambda h5, h5mod: (
+            leaf := _design_leaf(h5),
+            h5['arrays'].__delitem__(leaf),
+            h5['arrays'].__setitem__(leaf, h5mod.SoftLink('/missing')),
+        ),
+        lambda h5, h5mod: (
+            leaf := _design_leaf(h5),
+            h5['arrays'].__delitem__(leaf),
+            h5['arrays'].__setitem__(leaf, h5mod.ExternalLink('unused.h5', '/arrays/0')),
+        ),
+        lambda h5, _h5mod: (
+            leaf := _design_leaf(h5),
+            h5['arrays'].__delitem__(leaf),
+        ),
+        lambda h5, _h5mod: (
+            leaf := _design_leaf(h5),
+            h5['arrays'].__delitem__(leaf),
+            h5['arrays'].create_dataset(leaf, data=np.zeros((1, 1), dtype=np.float64)),
+        ),
+    ]
+
+    warm = FieldExchange(tmp_path / 'warm')
+    cold = FieldExchange(tmp_path / 'cold')
+    try:
+        # Warm both /0 and /1 on valid original file.
+        d0 = warm.export_job(snap, expected_result_id='r-m2')
+        assert warm.release(d0['resource_id']) == {'released': True}
+        dp = warm.export_group(snap, expected_result_id='r-m2', group='pressure')
+        assert warm.release(dp['resource_id']) == {'released': True}
+
+        for mutate in mutations:
+            override_bytes[0] = _make_tampered_h5_bytes(res_path, mutate)
+            for ex in (cold, warm):
+                for fn in (
+                    lambda e=ex: e.export_job(snap, expected_result_id='r-m2'),
+                    lambda e=ex: e.export_group(snap, expected_result_id='r-m2', group='pressure'),
+                ):
+                    with pytest.raises(ProtocolError) as err:
+                        fn()
+                    assert err.value.data['code'] == 'result.invalid'
+                    _assert_no_leaks(ex)
+
+        # Restoring original file succeeds immediately on both /0 and /1.
+        override_bytes[0] = None
+        d0_ok = warm.export_job(snap, expected_result_id='r-m2')
+        assert warm.release(d0_ok['resource_id']) == {'released': True}
+        dp_ok = warm.export_group(snap, expected_result_id='r-m2', group='pressure')
+        _, ok_fields = _read_arrays(warm, dp_ok)
+        np.testing.assert_array_equal(ok_fields['P_report_A'], orig_fields['P_report_A'])
+        assert warm.release(dp_ok['resource_id']) == {'released': True}
+        _assert_no_leaks(warm)
+    finally:
+        override_bytes[0] = None
+        warm.close()
+        cold.close()
+
+
+def test_exchange_close_blocks_late_cache_and_publish(tmp_path: Path, monkeypatch):
+    """B2-IO-M3 & B2-IO-L1: Close races (Windows visible tmp, POSIX unlinked tmp, post-reserve close) return block.unavailable."""
     from tm1.file_io.result_io import open_result_fields
 
     res_path, met_path, _ = _save_multifield_pair(tmp_path, dim=2)
     snap = _snapshot(res_path, met_path)
-    exchange = FieldExchange(tmp_path / 'exchange')
     with open_result_fields(res_path, include_model_parameters=False) as reader:
         idx = reader.index
 
+    # 1. Close during write when tmp_path stays visible until fd closes (Windows semantics).
+    ex1 = FieldExchange(tmp_path / 'ex1')
     def _close_during_write(stream) -> int:
         stream.write(b'01234567')
-        exchange.close()
+        ex1.close()
         return 8
 
-    with pytest.raises(ProtocolError) as e:
-        exchange.publish_binary(_close_during_write, 8, job_id='j1', result_id='r1')
-    assert e.value.data['code'] == 'block.unavailable'
-    assert exchange._reserved_bytes == 0
-    assert len(exchange._blocks) == 0
-    assert len(exchange._header_cache) == 0
+    with pytest.raises(ProtocolError) as e1:
+        ex1.publish_binary(_close_during_write, 8, job_id='j1', result_id='r1')
+    assert e1.value.data['code'] == 'block.unavailable'
+    assert ex1._reserved_bytes == 0 and len(ex1._blocks) == 0 and len(ex1._header_cache) == 0
+    ex1._put_cached_index(idx)
+    assert len(ex1._header_cache) == 0
+    with pytest.raises(ProtocolError) as e1b:
+        ex1.export_job(snap)
+    assert e1b.value.data['code'] == 'block.unavailable'
 
-    exchange._put_cached_index(idx)
-    assert len(exchange._header_cache) == 0
-    with pytest.raises(ProtocolError) as e2:
-        exchange.export_job(snap)
-    assert e2.value.data['code'] == 'block.unavailable'
+    # 2. Close during write when tmp_path is unlinked while fd is open (POSIX semantics: stat/link raises FileNotFoundError).
+    ex2 = FieldExchange(tmp_path / 'ex2')
+    real_stat = Path.stat
+    closed_for_stat = [False]
+
+    def _close_and_vanish(stream) -> int:
+        stream.write(b'01234567')
+        ex2.close()
+        closed_for_stat[0] = True
+        return 8
+
+    def _missing_tmp_stat(self, *args, **kwargs):
+        if closed_for_stat[0] and self.name.startswith('.tmp-'):
+            raise FileNotFoundError(str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', _missing_tmp_stat)
+    try:
+        with pytest.raises(ProtocolError) as e2:
+            ex2.publish_binary(_close_and_vanish, 8, job_id='j1', result_id='r1')
+        assert e2.value.data['code'] == 'block.unavailable'
+        assert ex2._reserved_bytes == 0 and len(ex2._blocks) == 0 and len(ex2._header_cache) == 0
+    finally:
+        monkeypatch.setattr(Path, 'stat', real_stat)
+
+    # 3. B2-IO-L1: Close completing right after _reserve returns (before path join / os.open) returns block.unavailable, not TypeError.
+    ex3 = FieldExchange(tmp_path / 'ex3')
+    real_reserve = ex3._reserve
+
+    def _reserve_then_close(*args, **kwargs):
+        sdir = real_reserve(*args, **kwargs)
+        ex3.close()
+        return sdir
+
+    monkeypatch.setattr(ex3, '_reserve', _reserve_then_close)
+    with pytest.raises(ProtocolError) as e3:
+        ex3.publish_binary(lambda stream: stream.write(b'01234567'), 8, job_id='j1', result_id='r1')
+    assert e3.value.data['code'] == 'block.unavailable'
+    assert ex3._reserved_bytes == 0 and len(ex3._blocks) == 0 and len(ex3._header_cache) == 0
+
+    # 4. Ordinary OSError while session remains open still maps to block.io.
+    ex4 = FieldExchange(tmp_path / 'ex4')
+    try:
+        def _write_oserror(_stream) -> int:
+            raise OSError('disk full')
+
+        with pytest.raises(ProtocolError) as e4:
+            ex4.publish_binary(_write_oserror, 8, job_id='j1', result_id='r1')
+        assert e4.value.data['code'] == 'block.io'
+        _assert_no_leaks(ex4)
+    finally:
+        ex4.close()
