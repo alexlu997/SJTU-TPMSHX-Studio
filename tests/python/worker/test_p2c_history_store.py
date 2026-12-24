@@ -675,7 +675,7 @@ def test_c11_m2_r2_visibility_version_conflict_and_precedence(tmp_path: Path):
         HistoryStore(ws, f'{uuid4()}-6103', _fake_fp())
     assert err_a.value.data['code'] == 'history.visibility_corrupt'
     assert _db_vis_snap() == snap_before_a and vis_path.read_bytes() == file_before_a
-    p_a = _run_startup_subprocess('6103b')
+    p_a = _run_startup_subprocess('61031')
     assert p_a.returncode != 0
     assert _db_vis_snap() == snap_before_a and vis_path.read_bytes() == file_before_a
 
@@ -698,7 +698,7 @@ def test_c11_m2_r2_visibility_version_conflict_and_precedence(tmp_path: Path):
         HistoryStore(ws, f'{uuid4()}-6105', _fake_fp())
     assert err_b.value.data['code'] == 'history.visibility_corrupt'
     assert _db_vis_snap() == snap_before_b and vis_path.read_bytes() == file_before_b
-    p_b = _run_startup_subprocess('6105b')
+    p_b = _run_startup_subprocess('61051')
     assert p_b.returncode != 0
     assert _db_vis_snap() == snap_before_b and vis_path.read_bytes() == file_before_b
 
