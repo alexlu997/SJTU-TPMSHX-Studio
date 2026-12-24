@@ -38,10 +38,12 @@ def filename_edit(hwnd):
     return found[0] if len(found) == 1 else None
 
 
-def dialog(ui, save=False, path=None):
-    menu(ui)
+def dialog(ui, save=False, path=None, *, home=False):
+    if not home:
+        menu(ui)
     action, title = ('export', '另存 JSON · 请选择新文件名') if save else ('import', '导入算例 JSON')
-    ui.js(f"q('[data-action={action}]').click()")
+    selector = '[data-home-import]' if home else f'[data-action={action}]'
+    ui.js(f"q('{selector}').click()")
     hwnd = win.wait(lambda: win.window(ui.proc.pid, title))
     assert not ui.js("!!q('.menu')")
     if path is not None:
@@ -53,13 +55,15 @@ def dialog(ui, save=False, path=None):
     ui.until("!q('.project>button:disabled')||q('.replace-case')")
 
 
-def capture(ui, name):
+def capture(ui, name, *, stationary=False):
     folder = OUTPUT / 'screenshots' / ui.suite
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / (name + '.png')
     ui.until("document.visibilityState==='visible'")
     hwnd = win.window(ui.proc.pid)
-    for left, top in [(250, 180), (660, 190), (360, 460), (990, 450)]:
+    if stationary:
+        win.wait(lambda: win.unobscured(ui.proc.pid))
+    for left, top in [] if stationary else [(250, 180), (660, 190), (360, 460), (990, 450)]:
         assert win.U.SetWindowPos(wt.HWND(hwnd), wt.HWND(-1), left, top, 0, 0, 1)
         sleep(.35)
         if win.unobscured(ui.proc.pid):

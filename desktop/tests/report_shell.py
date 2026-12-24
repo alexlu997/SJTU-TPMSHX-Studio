@@ -9,13 +9,13 @@ from uuid import uuid4
 
 import installed_checks as win
 from case_editor import resize
-from case_roundtrip import capture, MESSAGE, filename_edit
-from reliability import Desktop
+from case_roundtrip import capture, dialog, MESSAGE, filename_edit
+from reliability import Desktop, check_bar
 from verify_kit import REPORTS, SOURCE, copy_stage, inventory
 from workspace_checks import read_only, reject_busy
 
 TITLE = 'TM1 · 录入 API Key'
-READY = "q('[data-create]:enabled')&&!q('.rp-alert')"
+READY = "q('[data-report][aria-busy=false]')&&!q('.rp-alert')&&(innerWidth<1120?q('[data-example]'):q('[data-create]:enabled'))"
 WORK = "q('.plan svg')&&button('开始计算')"
 LOCK = win.api(win.U, 'GetWindowLongW', ct.c_long, wt.HWND, ct.c_int)
 INPUT = 'sk-test-sentinel-'+uuid4().hex
@@ -29,7 +29,7 @@ def start(app):
     try:
         ui.start(report=True)
         ui.until(READY)
-        assert ui.js("q('.rp-composer textarea').disabled&&q('.rp-composer button').disabled")
+        assert ui.js("q('.rp-composer textarea').disabled&&q('.rp-composer [aria-label=发送]').disabled&&!!q('[data-settings=model]:enabled')")
         ui.js("""{const original=window.fetch;window.records=[];
           window.fetch=async function(url,options){
             const observed=String(url).startsWith('http://ipc.localhost/report_')
@@ -50,6 +50,7 @@ def check_clean(data):
 
 
 def audit(ui, report):
+    ui.until("q('[data-settings=model]:enabled')&&records.length%2===0")
     result = ui.js("rpc('report_profiles',{action:'read'})")
     assert result['transport'] == [0, 0]
     ui.until('records.length>0&&records.length%2===0')
@@ -82,14 +83,14 @@ def shot(ui, report, name):
         )].filter(e=>e.scrollWidth>e.clientWidth+1||e.getBoundingClientRect().right>innerWidth+1
         ||e.getBoundingClientRect().bottom>innerHeight+1).map(e=>[e.className,e.scrollWidth,e.clientWidth])""")
     assert not layout, layout
-    report['shots'].append(capture(ui, name))
+    report['shots'].append(capture(ui, name, stationary=name.startswith('01-')))
 
 
 def credentials(ui, report):
-    assert ui.js("text('[data-settings=header]').includes('未配置')")
-    shot(ui, report, '01-report-no-key-welcome')
-    ui.js("q('[data-settings=welcome]').click()")
+    assert ui.js("text('[data-settings=model]')==='连接模型'&&!q('header [data-settings]')")
+    ui.js("q('[data-settings=model]').click()")
     ui.until("q('dialog[open]')")
+    assert ui.js("!q('[data-base]')&&text('[data-record-key]')==='录入密钥并保存'")
     native(ui, None)
     assert not (ui.v1/'harness/profiles.json').exists()
     native(ui, INPUT)
@@ -99,8 +100,10 @@ def credentials(ui, report):
     native(ui, OTHER)
     second, = (ui.v1/'secrets').glob('*.dpapi')
     assert path != second and ui.js("text('[data-mask]')").endswith(OTHER[-4:])
+    height = ui.js("[q('.rp-modal').offsetHeight,q('.rp-key').offsetHeight]")
     ui.js("q('[data-delete-key]').click()")
     ui.until("q('[data-confirm-delete]')")
+    assert ui.js("[q('.rp-modal').offsetHeight,q('.rp-key').offsetHeight]") == height
     ui.js("q('[data-confirm-delete]').click()")
     ui.until("!q('[data-delete-key]')&&!q('fieldset:disabled')")
     assert not second.exists()
@@ -110,12 +113,17 @@ def credentials(ui, report):
     native(ui, INPUT)
     ui.until("q('[data-delete-key]')")
     assert ui.js("text('[data-mask]')").endswith(INPUT[-4:])
-    shot(ui, report, '02-report-provider-modal')
+    assert ui.js("text('.rp-actions .primary')==='保存'&&!q('[data-base]')")
+    shot(ui, report, '03-report-modal-deepseek-1300')
     ui.js("q('[data-provider=custom]').click()")
     ui.until("q('.rp-trust')&&q('[data-record-key]:disabled')")
     ui.js("""{const fields=q('fieldset').querySelectorAll('label input'); edit(fields[0],'model-test');
              edit(fields[1],'https://example.invalid/v1');fields[2].click()}""")
     ui.until("q('[data-record-key]:enabled')")
+    ui.js("""{const s=q('[data-proxy]'); s.value='explicit_https';s.dispatchEvent(new Event('change',{bubbles:true}))}""")
+    ui.until("q('[data-address]')")
+    ui.js("edit(q('[data-address]'),'127.0.0.1:7890')")
+    shot(ui, report, '04-report-modal-custom-1300')
     native(ui, INPUT)
     ui.until("text('dialog [role=alert]').includes('独立密钥')")
     native(ui, OTHER)
@@ -124,8 +132,8 @@ def credentials(ui, report):
     ui.until("!q('[data-delete-key]')&&q('[data-record-key]:disabled')")
     ui.js("q('[data-provider=deepseek]').click()")
     ui.until("q('[data-model]').value==='deepseek-reasoner'")
-    ui.js("click('保存设置')")
-    ui.until("!q('dialog')&&text('[data-settings=header]').includes('DeepSeek')")
+    ui.js("click('保存')")
+    ui.until("!q('dialog')&&text('[data-settings=model]').includes('DeepSeek')")
     report['vault'] = ['native-owner', 'password-style', 'cancel', 'rotate', 'recycle', 'thinking',
                        'custom-consent', 'reuse-refused', 'prefix-change']
     audit(ui, report)
@@ -137,54 +145,156 @@ def create(ui, n):
     return ui.js("q('.rp-selected').dataset.thread")
 
 
+def menu(ui, selector):
+    ui.js(f'q("{selector} .rp-more").click()')
+    ui.until("q('.rp-menu')")
+    assert ui.js("""(()=>{const r=q('.rp-menu').getBoundingClientRect()
+      return r.left>=0&&r.top>=0&&r.right<=innerWidth&&r.bottom<=innerHeight})()""")
+
+
 def threads(ui, report):
     ids = [create(ui, n) for n in range(1, 5)]
     assert len(set(ids)) == 4
+    menu(ui, '.rp-selected')
+    row = ui.js("q('.rp-selected').offsetHeight")
     ui.js("q('.rp-selected [data-clear]').click()")
     ui.until("q('[data-confirm-clear]')")
+    assert ui.js("q('.rp-selected').offsetHeight") == row
     ui.js("q('[data-confirm-clear]').click()")
     ui.until(READY+"&&document.querySelectorAll('[data-thread]').length===3")
     assert not (ui.v1/'threads'/ids.pop()).exists()
     first = f"[data-thread='{ids[0]}']"
     ui.js(f'q("{first} .rp-select").click()')
     ui.until(f'q("{first}.rp-selected")')
+    menu(ui, first)
     ui.js(f'q("{first} [data-visibility]").click()')
     ui.until(READY+f'&&!q("{first}")')
     ui.js("q('[data-hidden]').click()")
     ui.until(f'q("{first}")')
+    menu(ui, first)
     ui.js(f'q("{first} [data-visibility]").click()')
     ui.until(READY+f'&&!q("{first}")')
     ui.js("q('[data-hidden]').click()")
     ui.until(f'q("{first}.rp-selected")')
     assert len((ui.v1/'threads'/ids[0]/'thread.jsonl').read_bytes().splitlines()) == 3
-    shot(ui, report, '03-report-threads-configured')
+    assert ui.js("text('.rp-selected strong')==='未命名报告'&&!text('.rp-welcome').includes(q('.rp-selected').dataset.thread.slice(0,8))")
     return ids
 
 
 def switch(ui, mode):
     ui.js(f"q('[data-mode={mode}]').click()")
-    ui.until(READY if mode == 'report' else f"({WORK})||q('.plot canvas')")
+    ui.until(READY if mode == 'report' else f"({WORK})||q('.plot canvas,.scene[data-ready=true]')")
+
+
+def home(ui, report):
+    hwnd = win.window(ui.proc.pid)
+    assert win.U.SetWindowPos(wt.HWND(hwnd), wt.HWND(-1), 0, 0, 0, 0, 3)
+    assert win.post(hwnd, 0x112, 0xf030, 0)
+    ui.until("innerWidth===2560&&innerHeight===1369")
+    win.wait(lambda: win.unobscured(ui.proc.pid))
+    shot(ui, report, '01-report-home-2560')
+    assert win.post(hwnd, 0x112, 0xf120, 0)
+    ui.until("innerWidth===1300&&innerHeight===760")
+    shot(ui, report, '02-report-home-1300')
+    sizes = []
+    for width in [940, 1024, 1040, 1041, 1119, 1120, 1161, 1300, 1680, 2560]:
+        height = 610 if width < 1300 else 760 if width < 1680 else 1369
+        ui.js(dict(method='Emulation.setDeviceMetricsOverride',
+                   params=dict(width=width, height=height, deviceScaleFactor=1, mobile=False)))
+        ui.until(f"innerWidth==={width}&&!!q('.history-trigger')==={str(width < 1120).lower()}")
+        ui.js('new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))')
+        row = ui.js("""(()=>{
+          const art=q('.example-art'), body=q('.rp-body'), main=q('.rp-welcome')
+          const cards=[...document.querySelectorAll('[data-example]')]
+          return {width:innerWidth,rail:q('.rp-rail')?.offsetWidth||0,main:main.offsetWidth,
+            overflow:[body.scrollWidth-body.clientWidth,body.scrollHeight-body.clientHeight],
+            fit:cards.every(e=>e.scrollWidth<=e.clientWidth&&e.lastChild.scrollWidth<=e.lastChild.clientWidth),
+            cols:new Set(cards.map(e=>e.offsetLeft)).size,art:art.clientHeight,
+            input:q('.rp-composer textarea').offsetHeight,heading:getComputedStyle(q('.rp-welcome h2')).fontSize}
+        })()""")
+        assert row['overflow'] == [0, 0] and row['fit'], row
+        assert row['input'] >= (96 if width >= 1680 else 82)
+        if width >= 1680:
+            assert row['rail'] == 248 and row['cols'] == 4 and 120 <= row['art'] <= 128
+            assert row['heading'] == '32px' and (width < 2560 or row['main'] == 1160)
+        elif width >= 1120:
+            assert row['rail'] == 220 and row['cols'] == 4 and 84 <= row['art'] <= 92
+            assert row['heading'] == '26px' and row['main'] <= 860
+        else:
+            assert not row['rail'] and row['cols'] == 2
+        row['header'] = check_bar(ui)
+        switch(ui, 'workbench')
+        bar = check_bar(ui)
+        assert bar == row['header'], (row, bar)
+        switch(ui, 'report')
+        sizes.append(row)
+    report['layouts'] = sizes
+    ui.js(dict(method='Emulation.clearDeviceMetricsOverride', params={}))
+    ui.until("innerWidth===1300")
+    for tid, grid in [('air-2d', '121,28,1'), ('shanghai-3d', '53,24,24'),
+                      ('air-3d', '17,17,17'), ('shanghai-2d', '132,31,1')]:
+        ui.js(f"q('[data-example={tid}]').click()")
+        ui.until(f"button('开始计算')&&grid().join()==='{grid}'&&!q('.project b')")
+        switch(ui, 'report')
+    report['examples'] = 4
+
+
+def replacements(ui):
+    switch(ui, 'report')
+    ui.js("q('[data-example=air-3d]').click()")
+    ui.until("q('.replace-case')&&text('.replace-case').includes('空气 3D')")
+    ui.js("click('取消')")
+    ui.until("button('开始计算')&&!q('.replace-case')")
+    assert ui.js("""q('[aria-label="A 侧入口温度"]').value""") == '421.075'
+    switch(ui, 'report')
+    dialog(ui, path=ui.app_root/'engine/examples/cases/air_2d.json', home=True)
+    ui.until("text('.replace-case').includes('air_2d.json')")
+    ui.js("click('取消')")
+    ui.until("button('开始计算')&&!q('.replace-case')")
+    assert ui.js("""q('[aria-label="A 侧入口温度"]').value""") == '421.075'
 
 
 def smoke(ui, report):
     switch(ui, 'workbench')
-    shot(ui, report, '04-workbench-switched')
+    shot(ui, report, '06-workbench-setup-1300')
     ui.js("""edit(q('[aria-label="A 侧入口温度"]'),'421.075')""")
     ui.until("button('开始计算')&&q('.project b')")
+    replacements(ui)
+    report['dirtyCancel'] = ['template', 'import']
     switch(ui, 'report')
     resize(ui, 940, 610)
-    shot(ui, report, '05-report-narrow-940')
+    ui.until("!q('.rp-rail')&&q('.history-trigger')")
+    shot(ui, report, '08-report-narrow-940')
+    ui.js("q('.history-trigger').click()")
+    ui.until("q('.drawer[open] [data-create]:enabled')")
+    menu(ui, '.rp-selected')
+    ui.js(dict(method='Input.dispatchKeyEvent', params=dict(type='keyDown', key='Escape', windowsVirtualKeyCode=27)))
+    ui.until("q('.drawer[open]')&&!q('.rp-menu')")
+    ui.js("q('[aria-label=收起报告栏]').click()")
+    ui.until("!q('.drawer')")
     switch(ui, 'workbench')
     ui.js("click('检查器')")
     ui.until("q('.drawer.right aside')")
     assert ui.js("""q('[aria-label="A 侧入口温度"]').value""") == '421.075'
     ui.js("""q('[aria-label="收起面板"]').click()""")
     ui.until("!q('.drawer')")
-    shot(ui, report, '06-workbench-narrow-940')
+    shot(ui, report, '09-workbench-narrow-940')
     ui.js("click('开始计算')")
     ui.until("q('.plot canvas')", 90)
     ui.js("click('压力')")
     ui.until("q('.physical')")
+    report['result2d'] = []
+    for entry in report['layouts']:
+        width = entry['width']
+        height = 610 if width < 1300 else 760 if width < 1680 else 1369
+        ui.js(dict(method='Emulation.setDeviceMetricsOverride',
+                   params=dict(width=width, height=height, deviceScaleFactor=1, mobile=False)))
+        ui.until(f"innerWidth==={width}&&!!q('.history-trigger')==={str(width < 1120).lower()}&&q('.physical')")
+        bar = check_bar(ui)
+        assert bar == entry['header'], (bar, entry)
+        report['result2d'].append(bar)
+    ui.js(dict(method='Emulation.clearDeviceMetricsOverride', params={}))
+    ui.until("innerWidth===940")
     switch(ui, 'report')
     switch(ui, 'workbench')
     ui.until("q('.plot canvas')")
@@ -202,6 +312,59 @@ def smoke(ui, report):
     report.update(reconnect=True, draft=True, solved=True)
 
 
+def switch_3d(ui, report):
+    resize(ui, 1300, 760)
+    ui.until(READY)
+    dialog(ui, path=ui.app_root/'engine/examples/cases/air_2d.json', home=True)
+    ui.until("q('.replace-case')")
+    ui.js("click('替换草稿')")
+    ui.until("button('开始计算')&&q('[data-grid-mode=manual]')&&grid().join()==='20,40,1'")
+    ui.js("""edit(q('[aria-label="A 侧入口温度"]'),'572.75')""")
+    ui.until("button('开始计算')&&q('.project b')")
+    switch(ui, 'report')
+    ui.js("q('[data-example=air-3d]').click()")
+    ui.until("q('.replace-case')")
+    ui.js("click('替换草稿')")
+    ui.until("button('开始计算')&&grid().join()==='17,17,17'&&!q('[data-grid-mode=manual]')")
+    report['dirtyReplace'] = ['import', 'template']
+    ui.js("""{const p=WebGL2RenderingContext.prototype
+      window.live={};window.created={};window.contexts=new Set()
+      for(const k of ['Buffer','Texture','VertexArray','Program']){
+        const a=p['create'+k],b=p['delete'+k],set=new Set()
+        live[k]=set;created[k]=0
+        p['create'+k]=function(...args){contexts.add(this);const v=a.apply(this,args);if(v){set.add(v);created[k]++}return v}
+        p['delete'+k]=function(v){set.delete(v);return b.call(this,v)}
+      }
+      window.mem=()=>Object.fromEntries(Object.entries(live).map(([k,v])=>[k,v.size]))
+    }""")
+    ui.js("click('开始计算')")
+    rows = []
+    for n in range(12):
+        ui.until("q('.scene[data-ready=true] canvas')&&button('晶格')", 90)
+        ui.js("click('晶格')")
+        ui.until("q('.scene[data-ready=true][data-triangles]')")
+        ui.until("q('.surface canvas')")
+        sleep(.12)
+        if not n:
+            shot(ui, report, '07-workbench-3d-result-1300')
+        row = ui.js("({active:mem(),triangles:q('.scene').dataset.triangles,phase:q('.scene').dataset.phase})")
+        assert int(row['triangles']) > 0
+        bar = check_bar(ui)
+        switch(ui, 'report')
+        ui.until("!q('canvas')")
+        assert check_bar(ui) == bar
+        row.update(ui.js("({idle:mem(),created:{...created},contexts:contexts.size})"))
+        rows.append(row)
+        assert row['idle'] == dict(Buffer=0, Texture=4, VertexArray=0, Program=0), row
+        assert row['contexts'] == 1 and row['active']['Buffer'] > 0 and row['active']['Texture'] > 4
+        assert (row['triangles'], row['phase']) == (rows[0]['triangles'], rows[0]['phase'])
+        if n < 11:
+            switch(ui, 'workbench')
+    assert rows[-1]['created']['Buffer'] > rows[0]['created']['Buffer']
+    report['mode3d'] = rows
+    audit(ui, report)
+
+
 def history_state(v1):
     with sqlite3.connect((v1/'history.sqlite3').as_uri()+'?mode=ro', uri=True) as db:
         data = db.execute('SELECT number,job_id,state,result_sha256 FROM attempts ORDER BY number').fetchall()
@@ -212,16 +375,16 @@ def history_state(v1):
 def faults(app, lab, ids, report):
     db = lab.v1/'threads.sqlite3'
     before = history_state(lab.v1)
-    assert len(before) == 1 and before[0][2] == 'completed'
+    assert len(before) == 2 and all(row[2] == 'completed' for row in before)
     db.rename(lab.files/'previous.db')
     ui = start(app)
     try:
         ui.until("document.querySelectorAll('[data-health=ok]').length===3")
         assert db.exists()
-        ui.until("text('[data-settings=header]').includes('DeepSeek')")
+        ui.until("text('[data-settings=model]').includes('DeepSeek')")
         switch(ui, 'workbench')
         ui.until("q('[data-run]')")
-        ui.js("q('[data-run]').click()")
+        ui.js("q('[data-run=\\\"1\\\"]').click()")
         ui.until("q('.plot canvas')")
         switch(ui, 'report')
         audit(ui, report)
@@ -237,7 +400,15 @@ def faults(app, lab, ids, report):
     ui = start(app)
     try:
         ui.until("q('[data-health=truncated]')&&q('[data-health=corrupt]')&&q('[data-health=newer]')")
+        ui.js("q('[data-health=truncated] .rp-select').click()")
+        ui.until("q('.rp-damaged')&&q('[data-settings=model]')")
+        menu(ui, '[data-health=truncated]')
+        assert ui.js("!q('[data-visibility],[data-clear]')&&text('.rp-menu').includes('只读')")
+        ui.js("q('.rp-welcome h2').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
+        ui.until("!q('.rp-menu')")
         create(ui, 4)
+        menu(ui, '.rp-selected')
+        shot(ui, report, '05-report-rail-menu-1300')
         assert [p.read_bytes() for p in paths] == damage
         saved, = lab.v1.glob('threads-corrupt-*.sqlite3')
         assert saved.read_bytes() == b'broken index'
@@ -292,9 +463,11 @@ def main():
         report['workspace'] = lab.identity
         try:
             reject_busy(ui, app)
+            home(ui, report)
             credentials(ui, report)
             ids = threads(ui, report)
             smoke(ui, report)
+            switch_3d(ui, report)
             ui.proc.kill()
             ui.proc.wait(timeout=10)
             win.wait(lambda: not ui.pids.intersection(win.processes()))
@@ -310,6 +483,7 @@ def main():
         if path.is_file() and not path.is_symlink():
             check_clean(path.read_bytes())
             scanned += 1
+    assert len(report['shots']) == 9 and all(s['clear9'] for s in report['shots'])
     report.update(scannedFiles=scanned, leaked=0, passed=True)
     (REPORTS/'report-shell.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     print('PASS', report)

@@ -303,6 +303,27 @@ def check_reset_drawer(ui):
     return dict(width=940, hit=[x, y], restored=ui.js('grid()'))
 
 
+def check_bar(ui):
+    row = ui.js("""(()=>{
+      const bar=q('header'), height=innerWidth<1120?46:48
+      const rect=e=>{const b=e.getBoundingClientRect();return [b.x,b.y,b.width,b.height]}
+      const items=[...bar.children].filter(e=>e.offsetWidth>0)
+      const bad=items.filter((e,i)=>{
+        const r=e.getBoundingClientRect()
+        return r.left<0||r.right>innerWidth||r.top<0||r.bottom>height||
+          (i>0 && r.left<items[i-1].getBoundingClientRect().right-.1)
+      })
+      const clipped=[...bar.querySelectorAll('button,.status span,.case-name,.project strong')]
+        .filter(e=>e.offsetWidth>0&&e.scrollWidth>e.clientWidth+1)
+      return {width:innerWidth,height:bar.offsetHeight,overflow:bar.scrollWidth-bar.clientWidth,
+        bad:[...bad,...clipped].map(e=>e.outerHTML.slice(0,140)),
+        marks:['.brand','.app-identity b','[data-mode=report]','[data-mode=workbench]'].map(s=>rect(q(s)))}
+    })()""")
+    assert row['height'] == (46 if row['width'] < 1120 else 48), row
+    assert row['overflow'] == 0 and not row['bad'] and row['marks'][0][2:] == [28, 28], row
+    return row
+
+
 def check_drawers(ui):
     rows = []
     ui.js("click('等轴');click('剖切')")
@@ -323,7 +344,7 @@ def check_drawers(ui):
             Math.abs(boxes[0].left+boxes[0].right-frame.left-frame.right)<1&&
             boxes.every((a,i)=>boxes.slice(i+1).every(b=>a.right<=b.left||a.left>=b.right||a.bottom<=b.top||a.top>=b.bottom))})()''')
         canvas = ui.js("size('.surface canvas')[1]")
-        rows.append(dict(width=width, height=height, canvas=canvas))
+        rows.append(dict(width=width, height=height, canvas=canvas, header=check_bar(ui)))
         if width >= 1120:
             assert ui.js("!!q('nav')&&!!q('aside')&&!q('.drawer')")
             assert ui.js("[...document.querySelectorAll('nav,.history,aside,.scroll')].every(e=>e.scrollWidth<=e.clientWidth)")
@@ -382,10 +403,21 @@ def pause_resume(ui):
     ui.js("edit(q('[aria-label=\"A 侧入口温度\"]'), 415.375)")
     ui.until("text('footer').includes('415.38')&&button('开始计算')")
     child, pid = ui.solve()
+    setup_header = check_bar(ui)
+    ui.js("q('[data-mode=report]').click()")
+    ui.until("q('[data-activity=running]')&&q('[data-example]:disabled')")
+    assert check_bar(ui)['marks'] == setup_header['marks']
+    ui.js("q('[data-mode=workbench]').click()")
+    ui.until("button('暂停')")
     assert ui.js("q('[data-run]').disabled&&q('aside section h3 button').disabled")
     assert_error(ui, "rpc('describe',{id:q('[data-run]').dataset.job})", '计算中')
     ui.js("click('暂停')")
     ui.until("button('恢复计算')", 45)
+    ui.js("q('[data-mode=report]').click()")
+    ui.until("q('[data-activity=paused]')&&q('[data-home-import]:disabled')")
+    assert check_bar(ui)['marks'] == setup_header['marks']
+    ui.js("q('[data-mode=workbench]').click()")
+    ui.until("button('恢复计算')")
     assert ui.js("q('aside section h3 button').disabled")
     state = json.loads((child/'terminal.json').read_text())
     assert state['state'] == 'paused' and pid not in processes()

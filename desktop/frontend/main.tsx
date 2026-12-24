@@ -1,9 +1,9 @@
-import {useEffect, useLayoutEffect, useRef, useState, type ReactNode} from 'react'
+import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {flushSync} from 'react-dom'
 import {createRoot} from 'react-dom/client'
 import {CircleAlert, PanelRight, PauseCircle, X} from 'lucide-react'
 import {benchmark, call, open} from './bridge'
-import {fluidNames, pressure, type Case, type Template, type Field, type Job, type Probe, type Session} from './data'
+import {fluidNames, pressure, type AppMode, type Case, type Template, type Field, type Job, type Probe, type Session} from './data'
 import {Fields} from './Fields'
 import {gridErrorMessage, Plan} from './Plan'
 import {Header} from './workbench/Header'
@@ -17,7 +17,8 @@ import {historySource, sameEntry, submissionSource, type Entry} from './workbenc
 import {useHistory} from './workbench/useHistory'
 import {archive,loadRun,parameters,reference,type Run,type Selection} from './workbench/history'
 import {Shell} from './report/Shell'
-import type {AppMode} from './data'
+import {Drawer} from './Drawer'
+import {useFieldGroups} from './fieldGroups'
 import './theme.css'
 
 function Metrics({metrics,config}: Pick<Field,'metrics'>&{config:Case}) {
@@ -35,22 +36,6 @@ function Metrics({metrics,config}: Pick<Field,'metrics'>&{config:Case}) {
 }
 
 const smallScreen = matchMedia('(width < 1120px)')
-function Drawer({side, close, children}: {side: string; close: () => void; children: ReactNode}) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  useLayoutEffect(() => {
-    const el = dialog.current!
-    el.showModal()
-    el.querySelector<HTMLElement>('.verdict, .history-detail, .setup, [data-back]')?.focus()
-    return () => el.close()
-  }, [])
-  return <dialog ref={dialog} className={'drawer '+side} aria-label={side === 'left' ? '算例与运行历史' : '检查器'}
-    onCancel={e => {e.preventDefault(); close()}} onClick={e => {if (e.target === e.currentTarget) close()}}>
-    {children}
-  </dialog>
-}
-
-import {useFieldGroups} from './fieldGroups'
-
 type ResumeCheck = {allowed:boolean;reason:string;mismatches:string[];job_id:string;number:number;checkpoint_phase:number|null}
 type Detail = {row:Entry;error?:string;resume?:ResumeCheck;checking?:boolean;continuing?:boolean}
 
@@ -83,7 +68,7 @@ function App() {
   const epoch = useRef(0), connecting = useRef(false)
   const draft = useDraft(session, () => {setErr(''); setMsg('参数已更改')})
   const {source, form, c, snapshot} = draft
-  const [pending,setPending]=useState<{label:string;config:Case;row?:Entry;changed?:string}>()
+  const [pending,setPending]=useState<{label:string;config:Case;template?:Template;row?:Entry;changed?:string}>()
   const [choosing,setChoosing]=useState(false)
   const editor=useEditor(draft,session)
   const editing=!!editor.trial&&!!session
@@ -100,7 +85,7 @@ function App() {
 
   useLayoutEffect(()=>{
     if(editing){setPanel('检查器');setDrawer(narrow?'right':null)}
-  },[editing,narrow])
+  },[editing,narrow,mode])
   function guard(action:()=>void) {
     setProject(false)
     editor.back(action)
@@ -117,9 +102,20 @@ function App() {
     setMsg(paused ? '已暂停' : '就绪')
   }
   function switchPreset(t:Template) {
+    setPending(undefined)
     draft.template(t)
     setErr('')
     setup()
+  }
+  function openExample(template?:Template) {
+    if(!session||locked||editor.saving)return
+    setMode('workbench')
+    guard(()=>{
+      if(!template){void file(false);return}
+      if(!draft.dirty){switchPreset(template);return}
+      setPending({...template,template})
+      requestAnimationFrame(()=>document.querySelector<HTMLElement>('.replace-case button')?.focus())
+    })
   }
   function resetCurrent() {
     draft.replace(source!)
@@ -434,8 +430,9 @@ function App() {
         paused={paused} warnings={snapshot?.report.warnings??[]} reset={resetCurrent} change={draft.change}/>}
     </div>
   </>}</aside>
-  if(mode==='report')return <Shell generation={session?.generation} offline={offline} reconnect={connect}
-    selected={thread} select={setThread} workbench={()=>setMode('workbench')} activity={paused?'计算已暂停':busy?'计算中':''}/>
+  if(mode==='report')return <Shell session={session} offline={offline} reconnect={connect} narrow={narrow}
+    selected={thread} select={setThread} workbench={()=>setMode('workbench')}
+    openCase={locked||editor.saving?undefined:openExample} activity={busy?'running':paused?'paused':undefined}/>
   return <div className="app" onClick={() => setProject(false)}>
     <Header reports={()=>{close();setProject(false);setMode('report')}} session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>switchPreset(t))}
       record={detail?.row} selection={selection} job={job} busy={occupied||editor.saving} ready={ready&&!detail&&!rail.error.includes('history.corrupt')} message={editing?'预览未应用':msg}
@@ -449,7 +446,7 @@ function App() {
         {pending && <div className="replace-case" role="alert">
           <span title={pending.label}>{pending.changed&&pending.changed+'与原记录不同。'}{draft.dirty&&'当前改动尚未保存。'}{pending.row?'用历史 #'+pending.row.number+' 的参数替换？':'用「'+pending.label+'」替换？'}</span>
           <button disabled={choosing} onClick={cancelReplace}>取消</button>
-          <button className="primary" disabled={choosing} onClick={()=>pending.row?loadParameters(pending.row,true):adopt(pending)}>替换草稿</button>
+          <button className="primary" disabled={choosing} onClick={()=>pending.row?loadParameters(pending.row,true):pending.template?switchPreset(pending.template):adopt(pending)}>替换草稿</button>
         </div>}
         {!pending && alert && <div className="error" role="alert"><CircleAlert/><span>{alert}</span>
           {!session ? <button onClick={connect}>{form.tpms ? '重新连接' : '重试'}</button> :

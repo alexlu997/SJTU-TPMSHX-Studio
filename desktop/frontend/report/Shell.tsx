@@ -1,12 +1,23 @@
 import {useEffect,useRef,useState} from 'react'
-import {ArrowUp,KeyRound,LockKeyhole,Settings2,X,ShieldCheck,Check,FileText,PanelsTopLeft} from 'lucide-react'
-import emblem from '../assets/sjtu-emblem.svg'
+import {Settings2,X,Check} from 'lucide-react'
+import type {Session,Template} from '../data'
+import {TopBar} from '../TopBar'
+import {Drawer} from '../Drawer'
 import {profiles,threadList,changeThread} from '../bridge'
 import {ThreadList} from './ThreadList'
 import {Welcome} from './Welcome'
 import {configFor,credential,healthy,models,providers,selectedThread,threadAction,type Provider,type Config,type Profiles,type Thread,type Action} from './state'
 
-type Props={generation?:number;offline:string;reconnect:()=>void;selected?:string;select:(id?:string)=>void;workbench:()=>void;activity:string}
+// Rapid mode switches can mount a second reader before the first native call ends.
+let reading:ReturnType<typeof profiles>|undefined
+function readProfiles(){
+  return reading??=profiles('read').finally(()=>{reading=undefined})
+}
+
+type Props={
+  session?:Session;offline:string;reconnect:()=>void;selected?:string;select:(id?:string)=>void
+  narrow:boolean;workbench:()=>void;activity?:'running'|'paused';openCase?:(template?:Template)=>void
+}
 type SettingsProps={data:Profiles;update:(p:Profiles)=>void;close:()=>void}
 function Settings({data,update,close}:SettingsProps){
   const ref=useRef<HTMLDialogElement>(null)
@@ -18,6 +29,8 @@ function Settings({data,update,close}:SettingsProps){
   const {provider,base,model,proxy}=form
   const custom=provider==='custom'
   const key=credential(form,data)
+  const needsKey=!key?.mask
+  const blocked=busy||custom&&!form.trusted
   function patch(v:Partial<Config>){set({...form,...v});confirm(false);note('');fail('')}
   useEffect(()=>{const d=ref.current!;d.showModal();return ()=>d.close()},[])
   async function save(action:'record'|'save'|'remove'){
@@ -38,28 +51,36 @@ function Settings({data,update,close}:SettingsProps){
     <fieldset disabled={busy} className="rp-form">
       <div className="rp-services">{(Object.keys(providers) as Provider[]).map(p=>
         <button key={p} data-provider={p} aria-pressed={provider===p} onClick={()=>patch(configFor(p,data))}>{providers[p]}</button>)}</div>
-      <label>模型{custom?<input value={model} placeholder="输入模型名称" onChange={e=>patch({model:e.target.value})}/>:
+      <label>模型{custom?<input data-model value={model} placeholder="输入模型名称" onChange={e=>patch({model:e.target.value})}/>:
         <select data-model value={model} onChange={e=>patch({model:e.target.value})}>{models[provider].map(v=><option key={v}>{v}</option>)}</select>}</label>
-      <label>服务地址<input value={base} readOnly={!custom} placeholder="https://…" onChange={e=>patch({base:e.target.value,trusted:false})}/></label>
+      {custom&&<label>服务地址<input data-base value={base} placeholder="https://…" onChange={e=>patch({base:e.target.value,trusted:false})}/></label>}
       {custom&&<label className="rp-trust"><input type="checkbox" checked={form.trusted} onChange={e=>patch({trusted:e.target.checked})}/>我信任此 HTTPS 地址，将为它单独录入密钥</label>}
+      <div className="rp-key">{deleting?
+        <><span>将本机密文移入回收站？</span><button onClick={()=>confirm(false)}>取消</button>
+          <button className="danger" data-confirm-delete onClick={()=>save('remove')}>确认删除</button></>:
+        <><span>API Key</span><span data-mask>{key?key.mask||'无法解密':'尚未录入'}</span>
+          {key&&<>{!needsKey&&<button data-record-key disabled={blocked} onClick={()=>save('record')}>更换</button>}
+            <button className="danger" data-delete-key onClick={()=>confirm(true)}>删除</button></>}</>}
+      </div>
       <label>代理模式<select data-proxy value={proxy} onChange={e=>patch({proxy:e.target.value as Config['proxy'],proxy_address:''})}>
         <option value="system_auto">跟随系统设置</option><option value="explicit_https">指定 HTTPS 连接代理</option><option value="direct">直接连接</option>
       </select></label>
-      {proxy==='explicit_https'&&<label>代理地址<input placeholder="主机:端口" value={form.proxy_address} onChange={e=>patch({proxy_address:e.target.value})}/></label>}
-      <div className="rp-key"><KeyRound/><b>API Key</b><span data-mask>{key?key.mask||'无法解密':'尚未录入'}</span>
-        {key&&<button data-delete-key onClick={()=>confirm(true)}>删除</button>}
-        <button className="rp-edit-key" data-record-key disabled={custom&&!form.trusted} onClick={()=>save('record')}>{key?'更换密钥':'录入密钥'}</button></div>
-      {deleting&&<div className="rp-danger">将本机密文移入回收站？<button onClick={()=>confirm(false)}>取消</button><button data-confirm-delete onClick={()=>save('remove')}>确认删除</button></div>}
-      <div className="rp-safe"><ShieldCheck/><span>密钥只在 Windows 原生窗口中录入，使用当前账户加密。<br/>录入即保存当前设置。3A 不连接模型服务。</span></div>
-      {error&&<div role="alert">{error}</div>}
-      {message&&<div role="status"><Check/>{message}</div>}
+      {proxy==='explicit_https'&&<label>代理地址<input data-address placeholder="主机:端口" value={form.proxy_address} onChange={e=>patch({proxy_address:e.target.value})}/></label>}
+      <div className="rp-note">{error?<div role="alert">{error}</div>:message&&<div role="status"><Check/>{message}</div>}</div>
+      <div className="rp-safe"><span>密钥仅在 Windows 原生窗口中录入，经当前账户加密后保存在本机。3A 不连接模型服务。</span></div>
     </fieldset>
-    <div className="rp-actions"><button disabled={busy} onClick={close}>关闭</button><button className="primary" disabled={busy||custom&&!form.trusted} onClick={()=>save('save')}>保存设置</button></div>
+    <div className="rp-actions"><button disabled={busy} onClick={close}>关闭</button>
+      <button className="primary" disabled={blocked||deleting} data-record-key={needsKey?true:undefined}
+        onClick={()=>save(needsKey?'record':'save')}>{needsKey?'录入密钥并保存':'保存'}</button></div>
   </dialog>
 }
 
-export function Shell({generation,offline,reconnect,selected,select,workbench,activity}:Props){
+export function Shell({session,offline,reconnect,selected,select,workbench,activity,narrow,openCase}:Props){
+  const generation=session?.generation
+  const [drawer,showRail]=useState(false)
+  useEffect(()=>{showRail(false)},[narrow])
   const [data,update]=useState<Profiles>({profiles:[],active:null})
+  const [loading,setLoading]=useState(true)
   const [modal,show]=useState(false)
   const [items,list]=useState<Thread[]>([])
   const [error,fail]=useState('')
@@ -70,7 +91,8 @@ export function Shell({generation,offline,reconnect,selected,select,workbench,ac
   const current=selectedThread(items,selected)
   const settings=()=>show(true)
   useEffect(()=>{let live=true
-    profiles('read').then(p=>{if(live&&p)update(p.profiles)}).catch(e=>{if(live)warn(String(e))})
+    readProfiles().then(p=>{if(live&&p)update(p.profiles)}).catch(e=>{if(live)warn(String(e))})
+      .finally(()=>{if(live)setLoading(false)})
     return ()=>{live=false}
   },[])
   async function act(kind:Action|'create'|'list',item?:Thread){
@@ -85,6 +107,7 @@ export function Shell({generation,offline,reconnect,selected,select,workbench,ac
       list(page.items)
       const id=result?.id??selected
       select(selectedThread(page.items,id)?.id)
+      if(kind==='create'||kind==='open')showRail(false)
     }catch(e){if(n===ticket.current)fail(String(e))}
     finally{if(n===ticket.current)lock(false)}
   }
@@ -92,26 +115,17 @@ export function Shell({generation,offline,reconnect,selected,select,workbench,ac
     if(generation)void act('list')
     return ()=>{ticket.current++}
   },[generation])
-  return <div className="report-shell" data-report>
-    <div className="rp-top">
-      <div className="rp-logo"><img alt="SJTU" src={emblem}/><b>TM1</b></div>
-      <div className="rp-modes">
-        <button aria-pressed="true" disabled><FileText/>报告模式</button>
-        <button data-mode="workbench" onClick={workbench}><PanelsTopLeft/>工作台模式</button>
-      </div>
-      <div className="grow"/>
-      {activity&&<button onClick={workbench} className="rp-activity">{activity} · 查看</button>}
-      <button data-settings="header" onClick={settings}><i className={active?.mask?'configured':''}/>{active?.mask?providers[active.config.provider]:'未配置密钥'}<Settings2/></button>
-    </div>
-    <ThreadList items={items} busy={busy||!generation} id={current?.id} act={act}/>
+  const rail=<ThreadList items={items} busy={busy||!generation} id={current?.id} act={act}
+    close={narrow?()=>showRail(false):undefined}/>
+  return <div className="report-shell" data-report aria-busy={busy||loading}>
+    <TopBar mode="report" change={workbench} activity={activity}
+      rail={narrow?{count:items.filter(t=>!t.hidden).length,open:()=>showRail(true)}:undefined}/>
+    {!narrow?rail:drawer&&<Drawer side="left" label="我的报告" close={()=>showRail(false)}>{rail}</Drawer>}
     <div className="rp-body">
-      {(settingsError||offline||error)&&<div className="rp-alert" role="alert">{settingsError||offline||error}
+      {(settingsError||offline||error)&&<div className="rp-alert" role="alert">{offline||settingsError||error}
         {offline?<button onClick={reconnect}>重新连接</button>:error?<button onClick={()=>act('list')}>刷新报告</button>:null}</div>}
-      <Welcome current={current} active={active} settings={settings} workbench={workbench}/>
-      <div className="rp-composer">
-        <div><textarea aria-label="报告输入" rows={1} disabled placeholder="描述工况，或提出你的换热问题…"/><button disabled aria-label="发送"><ArrowUp/></button></div>
-        <small><LockKeyhole/>AI 对话求解将在 3B 开放，当前 3A 已启用双模式壳、线程管理与本机密钥库</small>
-      </div>
+      <Welcome current={current} active={active} settings={loading?undefined:settings} cases={session?.cases??[]}
+        openCase={session?openCase:undefined} busy={busy||!generation} create={()=>act('create')}/>
     </div>
     {modal&&<Settings data={data} update={update} close={()=>show(false)}/>}
   </div>

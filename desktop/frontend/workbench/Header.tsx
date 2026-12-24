@@ -1,5 +1,5 @@
-import {FileText,Box, Check, ChevronDown, FileInput, Save, FolderOpen, History, PanelRight, Pause, Play, Square} from 'lucide-react'
-import sjtuLogo from '../assets/sjtu-emblem.svg'
+import {Box, Check, ChevronDown, FileInput, Save, FolderOpen, PanelRight, Pause, Play, Square} from 'lucide-react'
+import {TopBar} from '../TopBar'
 import {counts, fluids, type Job, type Session, type Case, type Source, type Template} from '../data'
 import type {Selection} from './history'
 
@@ -39,12 +39,10 @@ export function Header({reports,session, source, config, dirty, file, project, s
   const issue = f?.requirements.applicability === false ? '适用范围未通过' :
     f?.status === 'rejected' ? '设计资格未通过' : f?.status !== 'eligible' ? '设计资格未核实' :
     selection?.run.job.warnings.length ? '计算有警告' : null
-  return <header>
-    {history && <button className="history-trigger" aria-label={`算例和运行历史，${history.count} 条`} aria-haspopup="dialog" onClick={history.open}>
-      <History/><small>{history.count}</small></button>}
-    <img className="brand" src={sjtuLogo} alt="SJTU"/><h1>{selection ? `计算结果 #${selection.run.number}` : record?'运行记录 #'+record.number:'算例设置'}</h1><i/>
-    {selection ? <strong className="case-name" title={selection.run.label}>{selection.run.label} · {selection.run.topology} · {fluids(selection.run.config)}</strong> :
-      record ? <strong className="case-name" title={record.label}>{record.label}</strong> :
+  return <TopBar mode="workbench" change={reports} rail={history}>
+    <i/>
+    {selection ? <strong className="case-name" title={selection.run.label}>{'#'+selection.run.number} {selection.run.label}<span> · {selection.run.topology} · {fluids(selection.run.config)}</span></strong> :
+      record ? <strong className="case-name" title={record.label}>#{record.number} {record.label}</strong> :
       <div className="project" onClick={e => e.stopPropagation()}>
         <button disabled={!session || busy || paused} onClick={() => setProject(!project)} aria-expanded={project}>
           <FolderOpen/><strong title={source?.label}>{changed?'自定义 '+dimension:source?.label}</strong>{dirty && <b aria-label="未保存">*</b>}
@@ -59,7 +57,6 @@ export function Header({reports,session, source, config, dirty, file, project, s
         </div>}
       </div>}
     <div className="grow"/>
-    <button className="to-report" data-mode="report" onClick={reports} title="切换到报告模式"><FileText/>报告模式</button>
     <div role="status" className="status">
       {selection && f ? <button aria-label="查看结果核查" aria-haspopup={history ? 'dialog' : undefined} onClick={() => {
         setPanel('检查器')
@@ -81,5 +78,5 @@ export function Header({reports,session, source, config, dirty, file, project, s
         {paused&&<button disabled={busy} onClick={detach} title="保留暂停点，解除草稿锁定">返回草稿</button>}
         <button className="primary" disabled={!ready || busy} onClick={run}><Play/>{paused ? '恢复计算' : '开始计算'}</button></>}
     <i/><button aria-haspopup={history ? 'dialog' : undefined} aria-pressed={!!panel} onClick={() => setPanel(panel ? '' : '检查器')}><PanelRight/>检查器</button>
-  </header>
+  </TopBar>
 }
