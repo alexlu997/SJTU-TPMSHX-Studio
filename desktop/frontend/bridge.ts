@@ -2,9 +2,9 @@ import {invoke} from '@tauri-apps/api/core'
 import type {Preview} from './Plan'
 import type {Case,Session} from './data'
 
-import type {Config,Settings,Thread} from './report/state'
+import type {Settings,Thread} from './report/state'
 export const benchmark='__TM1_BENCH__' in window
-export const profiles=(action:'read'|'save'|'record'|'remove',config?:Config)=>invoke<Settings|null>('report_profiles',{action,config})
+export const settings=(action:object={kind:'read'},key?:string)=>invoke<Settings>('report_settings',{action,key})
 export const threadList=()=>call<{items:Thread[];rebuilt:boolean}>('report_threads',{action:{kind:'list'}})
 export const changeThread=(action:object)=>call<Thread|null>('report_threads',{action})
 export const fieldTimings:Record<string,number>={}

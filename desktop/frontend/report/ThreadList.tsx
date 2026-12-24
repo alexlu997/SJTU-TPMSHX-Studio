@@ -78,8 +78,8 @@ export function ThreadList({items,id,act,busy,close}:Props){
       {!shown.length&&<div className="rp-empty"><FolderOpen/>{hidden?'没有隐藏的报告':'还没有报告'}<small>{hidden?'隐藏不会删除文件':'新建后自动保存在本机'}</small></div>}
       {shown.map(t=><div key={t.id} data-thread={t.id} data-health={t.health} className={id===t.id?'rp-selected':''}>
         <button className="rp-select" aria-current={id===t.id} disabled={busy||hidden} onClick={()=>act('open',t)}>
-          {healthy(t)?<FileText/>:<FileWarning/>}<strong>未命名报告</strong>
-          <small>{healthy(t)?new Date(t.utc_ms).toLocaleString('zh-CN',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) + ' · 空白':healthText[t.health!]}</small>
+          {healthy(t)?<FileText/>:<FileWarning/>}<strong title={t.status==='active'?t.title:undefined}>{t.status==='active'?t.title:'未命名报告'}</strong>
+          <small>{healthy(t)?new Date(t.utc_ms).toLocaleString('zh-CN',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) + (t.status==='active'?' · 进行中':' · 空白'):healthText[t.health!]}</small>
         </button>
         <More item={t} act={act} busy={busy}/>
       </div>)}

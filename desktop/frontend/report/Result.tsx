@@ -1,0 +1,75 @@
+import {useEffect,useState} from 'react'
+import {ArrowUpRight} from 'lucide-react'
+import {call} from '../bridge'
+import type {Job,Metric} from '../data'
+import type {Entry,Page} from '../workbench/historyState'
+import {checkFacts,reference,verdict,type Facts,type Binding} from './protocol'
+import {Progress} from './Progress'
+
+export type RunProps={job?:Job;control:(action:'pause'|'cancel')=>void;view?:(row:Entry)=>void;entries:Entry[]}
+function metric(m:Metric){
+  if(m.value===null)return '未核实'
+  return m.unit==='1'?Number((100*m.value).toPrecision(5))+' %':m.value.toLocaleString('zh-CN',{maximumFractionDigits:3})+' '+m.unit
+}
+async function findEntry(binding:Binding,live:()=>boolean){
+  for(const visibility of ['visible','hidden']){
+    let cursor:string|null=null
+    do{
+      const page:Page=await call('history_list',{visibility,limit:30,cursor})
+      if(!live())return
+      const row=page.items.find(r=>r.job_id===binding.job_id)
+      if(row)return row
+      cursor=page.next_cursor
+    }while(cursor)
+  }
+}
+export function Result({binding,job,view,control,entries}:RunProps&{binding:Binding}){
+  const current=job?.id===binding.job_id?job:undefined
+  const active=!!current&&['submitted','running'].includes(current.state)
+  const [result,set]=useState<{row:Entry;facts?:Facts}>()
+  const [error,fail]=useState('')
+  const [retry,refresh]=useState(0)
+  const known=entries.find(r=>r.job_id===binding.job_id)
+  useEffect(()=>{
+    let live=true
+    set(undefined);fail('')
+    if(active)return
+    async function load(){
+      const row=known??await findEntry(binding,()=>live)
+      if(!live)return
+      if(!row||row.number!==binding.number)throw Error('本次运行已变更，请核对运行历史。')
+      const ref=reference(row)
+      const facts=row.state==='completed'?checkFacts(ref,await call('report_facts',{reference:ref})):undefined
+      if(live)set({row,facts})
+    }
+    void load().catch(e=>{if(live)fail(String(e))})
+    return ()=>{live=false}
+  },[binding.job_id,known?.row_version,active,retry])
+  if(active)return <Progress job={current} number={binding.number} control={control}/>
+  const row=result?.row,f=result?.facts
+  if(!f||!row)return <div className="rp-heading" data-job={binding.job_id}>
+    <strong>#{binding.number}</strong>{error||(!row?'正在核验结果…':row.state==='paused'?'已保存暂停点':row.state==='cancelled'?'计算已停止':'暂无可用结果')}
+    {error&&<button onClick={()=>refresh(retry+1)}>重试</button>}
+    {row&&<button disabled={!view} onClick={()=>view?.(row)}>在工作台查看</button>}
+  </div>
+  const m=f.metrics
+  return <section data-facts={f.job_id} data-result-id={f.result_id}>
+    <div className="rp-heading"><h3>#{f.number} · 求解器核验事实</h3>
+      <button data-view disabled={!view} onClick={()=>view?.(row)}>在工作台查看场图<ArrowUpRight/></button>
+    </div>
+    <div className="rp-facts">
+      <div><span>换热量 Q</span><strong data-q={m.Q.value}>{metric(m.Q)}</strong></div>
+      <div><span>A 侧出口温度</span><strong>{metric(m.T_out_A)}</strong></div>
+      <div><span>B 侧出口温度</span><strong>{metric(m.T_out_B)}</strong></div>
+      <div><span>能量不平衡率</span><strong>{metric(m.energy_imbalance_rel)}</strong></div>
+      <div><span>A 侧压降</span><strong>{metric(m.dP_A)}</strong></div>
+      <div><span>B 侧压降</span><strong>{metric(m.dP_B)}</strong></div>
+    </div>
+    <div className="rp-grid-summary">实际网格　<strong>{f.actual_shape.join(' × ')}</strong>
+      <span>{([['收敛',f.converged],['物理',f.physics_ok],['适用范围',f.applicability_ok]] as const)
+        .map(([name,v])=>name+' '+(v===null?'未核实':v?'通过':'未通过')).join('　')}</span>
+    </div>
+    <div className="rp-gate"><strong data-verdict={f.eligibility}>{verdict(f.eligibility)}</strong>由检查程序判定，不是 AI 写的</div>
+    <details><summary>原始诊断（{f.diagnostics.length}）</summary>{f.diagnostics.length?f.diagnostics.map((text,i)=><p key={i}>{text}</p>):'无诊断信息'}</details>
+  </section>
+}

@@ -1,3 +1,5 @@
+@import './flow.css';
+@import './dialog.css';
 .report-shell {
   --line:#dfe6ef;
   display:grid;
@@ -7,8 +9,8 @@
   background:#fff;
 }
 .report-shell .app-bar {grid-column:1/-1}
-.rp-new-row,.rp-local,.rp-list-heading,.example-heading,.rp-composer>div,.rp-modal-head,.rp-services,
-.rp-key,.rp-safe,.rp-actions,.rp-form [role=status],.rp-alert,.rp-damaged>div {
+.rp-new-row,.rp-local,.rp-list-heading,.example-heading,.rp-composer>div,.rp-modal-head,
+.rp-key,.rp-actions,.rp-form [role=status],.rp-alert,.rp-damaged>div {
   display:flex;
   align-items:center;
   gap:8px;
@@ -128,10 +130,9 @@
 }
 .rp-composer textarea::placeholder {color:#798ba4}
 .rp-composer small {color:var(--text-muted);margin-right:4px}
-.rp-composer button:disabled {border-radius:50%;background:#e1e8f1;color:#7c8da4;width:32px;height:32px;opacity:1;padding:0}
-.rp-welcome .rp-connect {color:var(--accent-focus);background:#eef4ff;padding-inline:10px;height:31px}
+.report-shell .rp-connect {color:var(--accent-focus);background:#eef4ff;padding-inline:10px;height:31px}
 .rp-connect svg.lucide:last-child {width:13px}
-.rp-welcome .rp-connect:has(i) {background:#f0f4f9;color:var(--text-secondary)}
+.report-shell .rp-connect:has(i) {background:#f0f4f9;color:var(--text-secondary)}
 .rp-connect i {background:#159365;border-radius:50%;width:7px;height:7px}
 .rp-connect span {max-width:44vw;overflow:hidden;text-overflow:ellipsis}
 .example-heading {justify-content:space-between;margin:26px 0 10px}
@@ -158,7 +159,7 @@
 .rp-choices strong {font-size:14px;line-height:1.4;color:var(--text-primary)}
 .rp-choices small {line-height:1.45;color:var(--text-muted);font-size:12px}
 .rp-modal {
-  width:464px;
+  width:640px;
   max-height:calc(100dvh - 24px);
   border:none;
   border-radius:14px;
@@ -171,8 +172,6 @@
 .rp-modal-head h2 {font-size:16px;margin:0}
 .rp-modal-head button {margin-left:auto}
 .rp-form {padding:18px 22px 14px;display:flex;flex-direction:column;gap:12px;border:none;margin:0;min-width:0}
-.rp-services {padding:3px;border-radius:8px;background:#eff3f8;gap:3px;margin-bottom:3px}
-.rp-services button {flex:1;height:30px}
 .rp-form label {
   display:grid;
   grid-template-columns:84px minmax(0,1fr);
@@ -194,12 +193,8 @@
 .rp-key {height:34px;gap:4px;color:var(--text-secondary)}
 .rp-key>span:first-child {flex:1}
 .rp-key>span[data-mask] {flex:1;min-width:0;font-family:var(--font-mono)}
-.rp-key>span:first-child:has(+[data-mask]) {flex:0 0 80px}
 .rp-key button {color:var(--accent-focus);padding:0 9px;height:28px}
-.rp-safe {justify-content:center;margin-inline:-12px;font-size:11px;letter-spacing:-.23px;line-height:1.6;color:var(--text-muted);text-wrap:balance}
-.rp-note {min-height:18px;margin-top:-6px;font-size:12px}
 .rp-actions {justify-content:flex-end;padding:12px 22px 15px;border-top:1px solid var(--line)}
-.rp-form [role=status] {color:var(--ok)}
 .rp-form [role=alert],.rp-alert {color:var(--err)}
 .rp-alert {margin-top:8px}
 @media (min-width:1680px){

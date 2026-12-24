@@ -1,4 +1,4 @@
-import {ChevronRight, Info, RotateCcw, SlidersHorizontal, ArrowRightLeft} from 'lucide-react'
+import {Info, RotateCcw, SlidersHorizontal, ArrowRightLeft, Box, Droplets} from 'lucide-react'
 import type {Controller} from './useEditor'
 import {fluidNames, type Case} from '../data'
 
@@ -35,10 +35,9 @@ export function SetupInspector({edit, c, file, historyNumber, manual, recommend,
   function fluid(side: 'A' | 'B') {
     const inlet = side === 'A' ? c.fluid_A : c.fluid_B
     return <>
-      <h3 className="split"><button className="fluid-link" data-edit={'fluid-'+side} disabled={locked||!edit}
-        onClick={()=>edit?.({group:'fluid',side},'fluid-'+side)}>
-        <span className={side.toLowerCase()}>流体 {side} · {fluidNames[inlet.type]}</span>
-        工质与入口<ChevronRight/></button></h3>
+      <h3 className="split"><button className="fluid-link" data-edit={side==='B'?'fluid-B':undefined}
+        title={'编辑流体 '+side} disabled={locked||!edit} onClick={()=>edit?.({group:'fluid',side},'fluid-'+side)}>
+        <span className={side.toLowerCase()}>流体 {side} · {fluidNames[inlet.type]}</span></button></h3>
       <div className="row"><span>入口压力</span><strong>{(inlet.P_in_Pa/1000).toFixed(3)} kPa</strong></div>
     </>
   }
@@ -59,7 +58,7 @@ export function SetupInspector({edit, c, file, historyNumber, manual, recommend,
       </div>
     </section>
     <section>
-      <h3>结构参数<button disabled={locked||!edit} data-edit="domain" onClick={()=>edit?.({group:'domain',side:'A'},'domain')}>外域与导热<ChevronRight/></button></h3>
+      <h3>结构参数</h3>
       <div className="row"><span>拓扑类型</span><div className="seg">
         {['Gyroid','Diamond'].map(tpms => <button key={tpms} disabled={locked}
           aria-pressed={form.tpms === tpms} onClick={() => change('tpms', tpms)}>{tpms}</button>)}
@@ -69,7 +68,7 @@ export function SetupInspector({edit, c, file, historyNumber, manual, recommend,
         const label = mass ? name.replace('速度','质量流量') : name, unit = mass ? 'kg/s' : symbol
         return <div key={k}>
         {i === 2 && fluid('A')}{i === 4 && fluid('B')}
-        <label className="row"><span>{mass ? '入口质量流量' : label}</span><div className="number">
+        <label className="row"><span>{label.replace(/^[AB] 侧/,'')}</span><div className="number">
           <input aria-label={label} type="number" min="0" step="any" disabled={locked} value={form[k]}
             title={`完整值 ${form[k]} ${unit}`} onChange={e => change(k, e.target.value)}/>
           <span aria-hidden="true">{compact(form[k], unit)}</span>{unit}
@@ -77,13 +76,18 @@ export function SetupInspector({edit, c, file, historyNumber, manual, recommend,
       </div>})}
     </section>
     <div className="edit-links">
-      <button data-edit="ports" disabled={locked||!edit} onClick={()=>edit?.({group:'ports',side:'A'},'ports')}><ArrowRightLeft/>端口设置<ChevronRight/></button>
-      <button data-edit="solver" disabled={locked||!edit} onClick={()=>edit?.({group:'solver',side:'A'},'solver')}><SlidersHorizontal/>求解设置<ChevronRight/></button>
+      {([['domain','外域','外域与导热',Box],['fluid','流体','工质与入口',Droplets],
+        ['ports','端口','端口设置',ArrowRightLeft],['solver','求解','求解设置',SlidersHorizontal]] as const)
+        .map(([group,name,title,Icon])=>{
+          const key=group==='fluid'?'fluid-A':group
+          return <button key={group} data-edit={key} aria-label={title} title={title} disabled={locked||!edit}
+            onClick={()=>edit?.({group,side:'A'},key)}><Icon/>{name}</button>
+        })}
     </div>
     {warnings.length>0 && <details className="preflight"><summary>预检提示（{warnings.length}）</summary>
       {warnings.map((w,i)=><p key={i}>{w.message}</p>)}
     </details>}
     <div className="grow"/>
-    <div className="notice"><Info/>每次计算使用独立目录，不覆盖原始示例。{paused && '关闭窗口后不支持恢复。'}</div>
+    <div className="notice"><Info/>{paused?'暂停点已保存，可在相同构建中继续。':'每次计算单独保存，原算例保持不变。'}</div>
   </>
 }

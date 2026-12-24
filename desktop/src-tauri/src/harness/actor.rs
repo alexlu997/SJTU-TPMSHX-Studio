@@ -129,7 +129,6 @@ use super::{
     provider, submission,
     tools::{self, Outcome},
     transport::{Abort, Transport},
-    winhttp::WinHttp,
 };
 use std::{path::Path, sync::Arc};
 use tauri::Emitter;
@@ -224,7 +223,7 @@ pub async fn fetch_models(
     let (entry, key) = actor.credentials(&provider_id).await?;
     let abort = slot.1.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        provider::models(&WinHttp, &entry.service, &key, &abort)
+        provider::models(&*transport::select()?, &entry.service, &key, &abort)
     })
     .await
     .map_err(|_| super::IO)?
@@ -405,7 +404,7 @@ pub async fn report_send(
         entry,
         key: Arc::new(key),
         abort: slot.1.clone(),
-        net: Arc::new(WinHttp),
+        net: transport::select()?,
         emit: Arc::new(move |text| {
             let _ = window.emit(
                 "report-delta",

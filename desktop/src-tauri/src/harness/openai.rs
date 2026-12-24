@@ -120,7 +120,11 @@ impl Decoder {
                         if !valid_id(&self.id) || !valid_id(&self.name) {
                             return Err(INVALID.into());
                         }
-                    } else if !c["id"].is_null() || !c["function"]["name"].is_null() {
+                    } else if c["id"].as_str().is_some_and(|s| !s.is_empty())
+                        || c["function"]["name"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty())
+                    {
                         return Err(INVALID.into());
                     }
                     delta(&mut self.args, &c["function"]["arguments"])?;

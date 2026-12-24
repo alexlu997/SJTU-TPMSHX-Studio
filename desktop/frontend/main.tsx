@@ -16,6 +16,7 @@ import {useDraft} from './workbench/useDraft'
 import {historySource, sameEntry, submissionSource, type Entry} from './workbench/historyState'
 import {useHistory} from './workbench/useHistory'
 import {archive,loadRun,parameters,reference,type Run,type Selection} from './workbench/history'
+import {useReport} from './report/useReport'
 import {Shell} from './report/Shell'
 import {Drawer} from './Drawer'
 import {useFieldGroups} from './fieldGroups'
@@ -41,7 +42,6 @@ type Detail = {row:Entry;error?:string;resume?:ResumeCheck;checking?:boolean;con
 
 function App() {
   const [mode,setMode]=useState<AppMode>(benchmark||'__TM1_SELF_CHECK__' in window?'workbench':'report')
-  const [thread,setThread]=useState<string>()
   const [session, setSession] = useState<Session>()
   const [offline, setOffline] = useState('')
   const [panel, setPanel] = useState('检查器')
@@ -80,7 +80,8 @@ function App() {
     (grid && !grid.axes ? '网格无效，请检查参数。' : '')
   const alert = offline || err || (!editing && !selection && !detail && gridError)
   const paused = job?.state === 'paused'
-  const occupied=busy || choosing || !!pending
+  const flow=useReport(benchmark||'__TM1_SELF_CHECK__' in window?undefined:session?.generation,job=>{void execute(undefined,job)})
+  const occupied=busy || choosing || !!pending || !!flow.stream
   const locked = occupied || paused
 
   useLayoutEffect(()=>{
@@ -264,11 +265,11 @@ function App() {
     setBusy(true)
     try {await display(row)} finally {if(current===epoch.current)setBusy(false)}
   }
-  async function execute(row?:Entry) {
-    if(occupied||editing||!session)return
+  async function execute(row?:Entry,submitted?:Job) {
+    if(!session||!submitted&&(occupied||editing))return
     if(row&&paused&&job.id!==row.job_id)return
     const resumed=row??(paused?origin:undefined)
-    if(!resumed&&(!ready||!snapshot||!source||!grid))return
+    if(!submitted&&!resumed&&(!ready||!snapshot||!source||!grid))return
     const current=epoch.current
     setBusy(true)
     setErr('')
@@ -278,10 +279,10 @@ function App() {
     try {
       setMsg(paused||resumed?'正在恢复…':'正在预检…')
       if (!paused) setJob(undefined)
-      let s = paused ? await call<Job>('job', {action:'resume'}) :
+      let s = submitted??(paused ? await call<Job>('job', {action:'resume'}) :
         resumed ? await call<Job>('history_resume',reference(resumed)) :
         await call<Job>('simulate', {config:snapshot!.config,revision:snapshot!.revision,
-          source:submissionSource(source!,snapshot!.config)})
+          source:submissionSource(source!,snapshot!.config)}))
       while (['submitted','running'].includes(s.state)) {
         if(current!==epoch.current)return
         setJob(s)
@@ -295,6 +296,11 @@ function App() {
       const list=await rail.refresh(resumed?.hidden?'hidden':'visible',false,resumed?.root_job_id)
       if(current!==epoch.current)return
       const entry=list?.items.find(x=>resumed?x.root_job_id===resumed.root_job_id:x.job_id===s.id)
+      if(submitted){
+        setOrigin(s.state==='paused'?entry:undefined)
+        setMsg(s.state==='paused'?'已暂停':s.state==='completed'?'计算完成':'计算已停止')
+        return
+      }
       if(resumed){
         setDetail(undefined)
         if(s.state==='paused'&&entry)setOrigin(entry)
@@ -431,7 +437,9 @@ function App() {
     </div>
   </>}</aside>
   if(mode==='report')return <Shell session={session} offline={offline} reconnect={connect} narrow={narrow}
-    selected={thread} select={setThread} workbench={()=>setMode('workbench')}
+    flow={flow} rail={rail} locked={locked||editing} job={job}
+    control={action=>call('job',{action}).catch(report)}
+    view={occupied||editing?undefined:row=>{setMode('workbench');void select(row)}} workbench={()=>setMode('workbench')}
     openCase={locked||editor.saving?undefined:openExample} activity={busy?'running':paused?'paused':undefined}/>
   return <div className="app" onClick={() => setProject(false)}>
     <Header reports={()=>{close();setProject(false);setMode('report')}} session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>switchPreset(t))}

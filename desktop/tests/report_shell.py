@@ -1,5 +1,4 @@
 """Verify the local-only report shell with synthetic credentials and isolated workspaces."""
-import ctypes as ct
 from ctypes import wintypes as wt
 import json
 import shutil
@@ -9,33 +8,44 @@ from uuid import uuid4
 
 import installed_checks as win
 from case_editor import resize
-from case_roundtrip import capture, dialog, MESSAGE, filename_edit
+from case_roundtrip import capture, dialog
 from reliability import Desktop, check_bar, check_columns
 from verify_kit import REPORTS, SOURCE, copy_stage, inventory
 from workspace_checks import read_only, reject_busy
 
-TITLE = 'TM1 · 录入 API Key'
 READY = "q('[data-report][aria-busy=false]')&&!q('.rp-alert')&&(innerWidth<1120?q('[data-example]'):q('[data-create]:enabled'))"
 WORK = "q('.plan svg')&&button('开始计算')"
-LOCK = win.api(win.U, 'GetWindowLongW', ct.c_long, wt.HWND, ct.c_int)
 INPUT = 'sk-test-sentinel-'+uuid4().hex
 OTHER = 'sk-test-second-'+uuid4().hex
 ENV = 'sk-test-env-'+uuid4().hex
 
 
 def start(app):
-    ui = Desktop(app, suite='')
+    ui = Desktop(app, suite='shell')
     ui.lab.env.update(OPENAI_API_KEY=ENV, DEEPSEEK_API_KEY=ENV, TM1_EXAMPLE_KEY_TEST=ENV)
     try:
         ui.start(report=True)
         ui.until(READY)
-        assert ui.js("q('.rp-composer textarea').disabled&&q('.rp-composer [aria-label=发送]').disabled&&!!q('[data-settings=model]:enabled')")
-        ui.js("""{const original=window.fetch;window.records=[];
+        assert ui.js("!q('.rp-composer textarea').disabled&&q('.rp-composer [aria-label=发送]').disabled&&!!q('[data-settings=model]:enabled')")
+        ui.js("""{const original=window.fetch;window.records=[];window.transfers=0;window.approvals=[];
           window.fetch=async function(url,options){
-            const observed=String(url).startsWith('http://ipc.localhost/report_')
-            if(observed)records.push(typeof options.body==='string'?options.body:new TextDecoder().decode(options.body))
+            const observed=String(url).startsWith('http://ipc.localhost/report_')||String(url).endsWith('/fetch_models')
+            if(observed){
+              const request=JSON.parse(typeof options.body==='string'?options.body:new TextDecoder().decode(options.body))
+              if(String(url).endsWith('/report_settings')&&typeof request.key==='string'&&request.action.kind==='save'){
+                window.transfers++; delete request.key
+              }
+              records.push(request)
+            }
             const response=await original.call(this,url,options)
-            if(observed)records.push(await response.clone().text())
+            if(observed){
+              const reply=await response.clone().text()
+              records.push(reply)
+              if(response.ok&&reply.startsWith('{')){
+                const {token,hash,proposal}=JSON.parse(reply)
+                if(token)approvals.push({token,hash,proposalHash:proposal.proposal_hash})
+              }
+            }
             return response
           }}""")
         return ui
@@ -44,12 +54,12 @@ def start(app):
         raise
 
 
-def check_clean(data):
-    for secret in (INPUT, OTHER, ENV):
+def check_clean(data, extra=()):
+    for secret in (INPUT, OTHER, ENV, *extra):
         assert all(secret.encode(enc) not in data for enc in ('utf-8', 'utf-16-le'))
 
 
-def audit(ui, report):
+def audit(ui, report, extra=()):
     ui.until("q('[data-settings=model]:enabled')&&records.length%2===0")
     result = ui.js("rpc('report_profiles',{action:'read'})")
     assert result['transport'] == [0, 0]
@@ -57,23 +67,9 @@ def audit(ui, report):
     snapshot = ui.js(r"""[document.documentElement.outerHTML,records,Array.from(document.querySelectorAll('input,textarea'),v=>v.value),
         performance.getEntriesByType('resource').map(r=>r.name).filter(s=>/^https?:/.test(s)&&!/^https?:\/\/(tauri|ipc)\.localhost\//.test(s))]""")
     assert snapshot[1] and len(snapshot[1]) % 2 == 0 and not snapshot[3]
-    check_clean(json.dumps([result, snapshot], ensure_ascii=False).encode())
+    check_clean(json.dumps([result, snapshot], ensure_ascii=False).encode(), extra)
     report['audits'].append(dict(ipc=len(snapshot[1]), sessions=result['transport'][0],
                                  autoProxy=result['transport'][1], outsideResources=len(snapshot[3])))
-
-
-def native(ui, value):
-    ui.js("q('[data-record-key]').click()")
-    hwnd = win.wait(lambda: win.window(ui.proc.pid, TITLE), 6)
-    edit = win.wait(lambda: filename_edit(hwnd))
-    assert LOCK(edit, -16) & 32 and not win.U.IsWindowEnabled(wt.HWND(win.window(ui.proc.pid)))
-    if value:
-        assert MESSAGE(edit, 12, 0, value)
-        assert win.post(hwnd, 0x111, 1, 0)
-    else:
-        assert win.post(hwnd, 0x111, 2, 0)
-    win.wait(lambda: not win.window(ui.proc.pid, TITLE))
-    ui.until("q('[data-record-key]:enabled')")
 
 
 def shot(ui, report, name):
@@ -86,56 +82,33 @@ def shot(ui, report, name):
     report['shots'].append(capture(ui, name, stationary=name.startswith('01-')))
 
 
+def password(ui, key):
+    ui.until("q('[data-secret][type=password]')")
+    ui.js(f"""edit(q('[data-secret]'),{json.dumps(key)}); q('[data-save-service]').click()""")
+    assert ui.js("!q('[data-secret]')?.value")
+
+
 def credentials(ui, report):
-    assert ui.js("text('[data-settings=model]')==='连接模型'&&!q('header [data-settings]')")
     ui.js("q('[data-settings=model]').click()")
     ui.until("q('dialog[open]')")
-    assert ui.js("!q('[data-base]')&&text('[data-record-key]')==='录入密钥并保存'")
-    native(ui, None)
-    assert not (ui.v1/'harness/profiles.json').exists()
-    native(ui, INPUT)
-    ui.until("q('[data-delete-key]')")
-    path, = (ui.v1/'secrets').glob('*.dpapi')
-    assert ui.js("text('[data-mask]')").endswith(INPUT[-4:])
-    native(ui, OTHER)
-    second, = (ui.v1/'secrets').glob('*.dpapi')
-    assert path != second and ui.js("text('[data-mask]')").endswith(OTHER[-4:])
-    height = ui.js("[q('.rp-modal').offsetHeight,q('.rp-key').offsetHeight]")
-    ui.js("q('[data-delete-key]').click()")
-    ui.until("q('[data-confirm-delete]')")
-    assert ui.js("[q('.rp-modal').offsetHeight,q('.rp-key').offsetHeight]") == height
-    ui.js("q('[data-confirm-delete]').click()")
-    ui.until("!q('[data-delete-key]')&&!q('fieldset:disabled')")
-    assert not second.exists()
     ui.js("q('[data-provider=deepseek]').click()")
     ui.until("q('[data-model]').value==='deepseek-chat'")
     ui.js("q('[data-model]').value='deepseek-reasoner';q('[data-model]').dispatchEvent(new Event('change',{bubbles:true}))")
-    native(ui, INPUT)
+    password(ui, INPUT)
+    ui.until("!q('dialog')&&text('[data-settings=model]').includes('DeepSeek')")
+    ui.js("q('[data-settings=model]').click()")
     ui.until("q('[data-delete-key]')")
     assert ui.js("text('[data-mask]')").endswith(INPUT[-4:])
-    assert ui.js("text('.rp-actions .primary')==='保存'&&!q('[data-base]')")
     shot(ui, report, '03-report-modal-deepseek-1300')
-    ui.js("q('[data-provider=custom]').click()")
-    ui.until("q('.rp-trust')&&q('[data-record-key]:disabled')")
-    ui.js("""{const fields=q('fieldset').querySelectorAll('label input'); edit(fields[0],'model-test');
-             edit(fields[1],'https://example.invalid/v1');fields[2].click()}""")
-    ui.until("q('[data-record-key]:enabled')")
+    ui.js("q('[data-provider=new]').click()")
+    ui.until("q('.rp-trust')&&q('[data-save-service]:disabled')")
+    ui.js("q('.rp-advanced summary').click()")
     ui.js("""{const s=q('[data-proxy]'); s.value='explicit_https';s.dispatchEvent(new Event('change',{bubbles:true}))}""")
     ui.until("q('[data-address]')")
     ui.js("edit(q('[data-address]'),'127.0.0.1:7890')")
     shot(ui, report, '04-report-modal-custom-1300')
-    native(ui, INPUT)
-    ui.until("text('dialog [role=alert]').includes('独立密钥')")
-    native(ui, OTHER)
-    ui.until("q('[data-delete-key]')")
-    ui.js("edit(q('fieldset').querySelectorAll('label input')[1],'https://example.invalid/v2')")
-    ui.until("!q('[data-delete-key]')&&q('[data-record-key]:disabled')")
-    ui.js("q('[data-provider=deepseek]').click()")
-    ui.until("q('[data-model]').value==='deepseek-reasoner'")
-    ui.js("click('保存')")
-    ui.until("!q('dialog')&&text('[data-settings=model]').includes('DeepSeek')")
-    report['vault'] = ['native-owner', 'password-style', 'cancel', 'rotate', 'recycle', 'thinking',
-                       'custom-consent', 'reuse-refused', 'prefix-change']
+    ui.js("q('[aria-label=关闭]').click()")
+    ui.until("!q('dialog')")
     audit(ui, report)
 
 

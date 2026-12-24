@@ -6,19 +6,19 @@ import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
-const {configFor,credential,models,examples,thumbnail,menuPosition,threadAction,visibleThreads,selectedThread,healthy}=await server.ssrLoadModule('/frontend/report/state.ts')
+const {customService,credential,addModels,examples,thumbnail,menuPosition,threadAction,visibleThreads,selectedThread,healthy}=await server.ssrLoadModule('/frontend/report/state.ts')
 test('provider choices never copy keys between origins or prefixes',()=>{
-  const empty={profiles:[]}
-  const base=configFor('openai',empty)
-  assert.equal(base.base,'https://api.openai.com/v1')
-  assert.equal(configFor('deepseek',empty).base,'https://api.deepseek.com')
-  assert.deepEqual(models.deepseek,['deepseek-chat','deepseek-reasoner'])
-  assert.equal(configFor('custom',empty).trusted,false)
-  const p={config:base,mask:'••••',credential_id:'ref'}
-  const state={profiles:[p]}
+  const base={...customService('service-1'),base_url:'https://example.org/v1'}
+  assert.equal(base.trusted,false)
+  const p={service:base,mask:'••••',credential_id:'ref'}
+  const state={services:[p]}
+  const m={id:'research/alpha',display_name:'研究模型',reasoning:true}
+  const added=addModels(base,[m])
+  assert.equal(added.model,m.id)
+  assert.deepEqual(addModels(added,[{...m,reasoning:false}]).models,[m])
   assert.equal(credential(base,state),p)
-  assert.equal(credential({...base,base:base.base+'/other'},state),undefined)
-  assert.equal(credential({...base,provider:'custom'},state),undefined)
+  assert.equal(credential({...base,base_url:base.base_url+'/other'},state),undefined)
+  assert.equal(credential({...base,provider_id:'custom'},state),undefined)
 })
 test('clear and visibility bind to the selected revision only',()=>{
   const t={id:'1',hidden:false,hash:'abc',health:'ok'}

@@ -60,13 +60,13 @@ function Domain({ui}:Props){
     <Value ui={ui} path="geometry.H_dom_m" label="Y 高度" unit="mm"/>
     <Value ui={ui} path="geometry.Lz_m" label={volume?'Z 深度':'物理深度'} unit="mm"/>
     {!volume&&<>
-      <p>二维按单位深度求解。指定物理深度后可换算总质量流量，结果单位保持不变。</p>
+      <p>物理深度仅用于换算总质量流量。</p>
       {hasDepth(c)&&<button className="edit-link" data-clear-depth onClick={()=>ui.setPrompt({kind:'depth'})}>清除深度</button>}
     </>}
     {volume&&edit.manual&&<Value ui={ui} path="solver.Nz" label="Z 网格数 Nz"/>}
     <h4>固体导热</h4>
     <Value ui={ui} path="geometry.k_s_W_mK" label="导热率" unit="W/(m·K)"/>
-    <p>整面端口随外域更新。局部窗口保持物理尺寸，请在端口页核查。</p>
+    <p>局部端口尺寸不随外域变化。</p>
   </>
 }
 function Fluid({ui}:Props){
@@ -113,7 +113,7 @@ function Ports({ui}:Props){
         if(Math.floor(dir/2)!==Math.floor(next/2))ui.setPrompt({kind:'direction',dir:next})
         else ui.change(e=>direction(e,side,next))
       }}/>
-    <p>{directions[dir][1]} 轴 · {dir%2?'最大面 → 最小面':'最小面 → 最大面'}，出口与入口相对。</p>
+    <p>{directions[dir][1]} 轴 · {dir%2?'最大面 → 最小面':'最小面 → 最大面'}</p>
     {!volume&&<label className="check-line"><input type="checkbox" data-field={`bc_${side}.uniform_inlet_2d`}
       checked={port.uniform_inlet_2d} onChange={ev=>ui.change(e=>{e.config[`bc_${side}`].uniform_inlet_2d=ev.target.checked})}/>二维均匀入口</label>}
     {ends.map(end=><div className="port-end" key={end}>
@@ -141,24 +141,24 @@ function Solver({ui}:Props){
   const input=([key,label,unit]:readonly [string,string,string?])=>
     <Value key={key} path={'solver.'+key} ui={ui} label={label} unit={unit}/>
   return <>
-    <h4>常规控制</h4>
-    <p>可选数值留空使用引擎默认。实际控制以求解记录为准。</p>
-    {regular.map(input)}
-    {three(c)&&<p>固体初温适用于二维求解。三维保留文档设置。</p>}
+    {regular.slice(0,3).map(input)}
     <h4>收敛模式</h4>
     <Options name="收敛模式" choices={['引擎默认','F2']} value={s.convergence_mode==='f2'?1:0}
       onChange={v=>ui.change(e=>{e.config.solver.convergence_mode=v?'f2':null})}/>
     <label className="check-line"><input type="checkbox" data-field="extrap.allow" checked={c.extrap.allow}
       onChange={ev=>ui.change(e=>{e.config.extrap.allow=ev.target.checked})}/>允许外推</label>
-    <p>允许外推不会扩大模型适用范围。请核对结果中的适用性提示。</p>
+    <p>外推不扩大模型适用范围。</p>
     <label className="check-line"><input type="checkbox" data-field="flags.variable_rho_cp" checked={c.flags.variable_rho_cp}
       onChange={ev=>ui.change(e=>{e.config.flags.variable_rho_cp=ev.target.checked})}/>变密度与比热</label>
     <details className="advanced">
       <summary>高级求解设置</summary>
-      <p>全算例焓算法固定为 temperature_sou。Model-H 仅适用于两侧均为空气或水的算例，不能与 EOS 控制混用。</p>
+      {regular.slice(3).map(input)}
+      {three(c)&&<p>固体初温仅用于二维计算。</p>}
+      <h4 title="焓算法固定为 temperature_sou">焓与 Model-H</h4>
+      <p>Model-H 仅限空气和水，不与 EOS 混用。</p>
       {advanced.map(input)}
       <h4>EOS 能量控制</h4>
-      <p>二维使用真气体时可设置 EOS 参数。三维设置由计算服务联合校验。</p>
+      <p>二维限真气体，三维由引擎校验。</p>
       {eos.map(input)}
       <label className="check-line"><input type="checkbox" data-field="solver.require_enthalpy_update_on_temperature"
         checked={s.require_enthalpy_update_on_temperature===true}

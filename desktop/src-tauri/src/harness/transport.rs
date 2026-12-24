@@ -84,6 +84,60 @@ pub struct Request<'a> {
 pub trait Transport: Send + Sync {
     fn stream(&self, req: Request<'_>, on_data: &mut dyn FnMut(&[u8]) -> Reply<()>) -> Reply<()>;
 }
+
+// Workspace startup authenticates and pins the lab before it sets mode to test.
+// Never inspect a script in user mode. Never contact a network in a lab.
+pub fn select() -> Reply<Arc<dyn Transport>> {
+    let paths = crate::workspace::paths();
+    select_for(paths.mode, || {
+        let dir = paths.root.parent().ok_or(INVALID)?.join("files");
+        super::read_optional(&dir, "mock-transport.json")?
+            .ok_or_else(|| "测试工作区未提供离线响应".into())
+    })
+}
+fn select_for(mode: &str, load: impl FnOnce() -> Reply<Vec<u8>>) -> Reply<Arc<dyn Transport>> {
+    if mode != "test" {
+        return Ok(Arc::new(super::winhttp::WinHttp));
+    }
+    let script: LabScript = serde_json::from_slice(&load()?).map_err(|_| INVALID)?;
+    Ok(Arc::new(script))
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LabScript {
+    models: String,
+    streams: std::sync::Mutex<std::collections::VecDeque<String>>,
+    delay_ms: u64,
+}
+impl Transport for LabScript {
+    fn stream(&self, req: Request<'_>, sink: &mut dyn FnMut(&[u8]) -> Reply<()>) -> Reply<()> {
+        let body = match req.endpoint {
+            Endpoint::Models => self.models.clone(),
+            _ => self
+                .streams
+                .lock()
+                .map_err(|_| INVALID)?
+                .pop_front()
+                .ok_or(INVALID)?,
+        };
+        for chunk in body.as_bytes().chunks(61) {
+            req.abort.check()?;
+            if self.delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(self.delay_ms.min(40)));
+            }
+            req.abort.check()?;
+            sink(chunk)?;
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+#[test]
+fn production_never_reads_lab_transport() {
+    let _live = select_for("user", || panic!("must not read the file")).unwrap();
+    assert!(select_for("test", || Err(INVALID.into())).is_err());
+    assert!(select_for("test", || Ok(b"{}".to_vec())).is_err());
+}
 // Take ownership exactly once, even if abort races with shutdown.
 pub struct Pending<T>(Option<T>);
 impl<T> Pending<T> {

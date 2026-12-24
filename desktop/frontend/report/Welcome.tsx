@@ -1,8 +1,8 @@
 import {memo,useId,useMemo} from 'react'
-import {ArrowUp,ChevronDown,FileWarning,KeyRound,Plus,Upload} from 'lucide-react'
+import {FileWarning,Plus,Upload} from 'lucide-react'
 import {fluids,type Case,type Template} from '../data'
 import {period,section} from '../sections'
-import {examples,healthy,healthText,providers,thumbnail,type Profile,type Thread} from './state'
+import {examples,healthy,healthText,thumbnail,type Thread} from './state'
 
 const Preview=memo(function Preview({config}:{config:Case}){
   const id=useId()
@@ -47,31 +47,21 @@ const Preview=memo(function Preview({config}:{config:Case}){
 })
 
 type Props={
-  current?:Thread;active?:Profile;settings?:()=>void;cases:Template[]
+  current?:Thread;settings?:()=>void;cases:Template[];children:React.ReactNode
   create:()=>void;busy:boolean;openCase?:(template?:Template)=>void
 }
 
-export function Welcome({current,active,settings,cases,create,busy,openCase}:Props){
+export function Welcome({current,children,settings,cases,create,busy,openCase}:Props){
   const damaged=current&&!healthy(current)
-  const configured=active?.mask
-  const connect=<button className="rp-connect" data-settings="model" disabled={!settings} onClick={settings} title="模型与密钥">
-    {configured?<><i/><span>{providers[active.config.provider]} · {active.config.model}</span></>:<><KeyRound/>连接模型</>}
-    <ChevronDown/>
-  </button>
   return <div className="rp-welcome">
     {damaged?<div className="rp-damaged">
       <FileWarning/><h2>{healthText[current.health!]}</h2>
       <p>这份报告已设为只读，原始日志仍保存在本机。可新建报告或选择其他报告。</p>
-      <div><button className="primary" disabled={busy} onClick={create}><Plus/>新建报告</button>{connect}</div>
+      <div><button className="primary" disabled={busy} onClick={create}><Plus/>新建报告</button><button onClick={settings}>模型与密钥</button></div>
     </div>:<>
       <h2>从一个算例开始</h2>
-      <p>{current?'未命名报告 · 空白报告已保存在本机。':'选择内置算例或导入 JSON，即可在工作台离线计算。'}</p>
-      <div className="rp-composer">
-        <textarea aria-label="报告输入" disabled placeholder="描述工况，或提出你的换热问题…"/>
-        <div>{connect}<div className="grow"/><small>3B 开放对话求解</small>
-          <button disabled aria-label="发送"><ArrowUp/></button>
-        </div>
-      </div>
+      <p>{current?'未命名报告 · 空白报告已保存在本机。':'发送时将向所选模型提供对话和引用数据。也可直接选择算例，离线计算。'}</p>
+      {children}
     </>}
     <div className="example-heading"><h3>内置算例</h3>
       <button data-home-import disabled={!openCase} onClick={()=>openCase?.()}><Upload/>导入 JSON</button>

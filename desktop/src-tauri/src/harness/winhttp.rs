@@ -235,7 +235,10 @@ impl Transport for WinHttp {
         let r = self.prepare(req.config, &req.endpoint, req.body)?;
         let handle = r.request.get()?.0;
         let mut header = Vec::<u16>::with_capacity(256 + req.key.bytes().len());
-        header.extend("Content-Type: application/json\r\nAuthorization: Bearer ".encode_utf16());
+        if !matches!(req.endpoint, Endpoint::Models) {
+            header.extend("Content-Type: application/json\r\n".encode_utf16());
+        }
+        header.extend("Authorization: Bearer ".encode_utf16());
         header.extend(req.key.bytes().iter().map(|b| *b as u16));
         header.extend(
             if matches!(req.endpoint, Endpoint::Models) {

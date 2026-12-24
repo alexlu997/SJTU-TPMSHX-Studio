@@ -1,20 +1,22 @@
 # TM1 Next desktop for Windows x64
 
-Use this kit for local verification only. Do not redistribute it or use its results for design decisions. It requires WebView2 and a writable local user workspace. Use WebGL 2 for 3D views. The kit has no AI client or optimization service.
+Use this kit for local verification only. Do not redistribute it or use its results for design decisions. It requires WebView2 and a writable local user workspace. Use WebGL 2 for 3D views. The solver works offline.
 
-## Phase 3A
+## Reports and calculation
 
-Start TM1 in 报告模式. Select 工作台模式 to use the offline solver. Switch back with 报告模式. This release does not send prompts, contact providers or detect proxies. It does not validate a key with the provider.
+Start in 报告. Select 工作台 for local calculation. The workbench uses no model tokens.
 
-- Select 模型与密钥. Choose OpenAI, DeepSeek or a trusted compatible HTTPS service. Enter the key in the native Windows password dialog. Only a mask reaches the WebView. Windows DPAPI protects the key for this account and endpoint. Change the key if the endpoint changes. Deletion moves the encrypted file to the Recycle Bin. It does not revoke the key at the provider.
-- Blank reports use plain UTF-8 event logs under `v1/threads/<uuid>/thread.jsonl`. Each event links to the previous SHA-256 digest. This detects damage. It does not authenticate edits by a local user. `v1/threads.sqlite3` indexes the logs separately from run history. Hide a report to keep it in the list of hidden reports. Clear it to move its folder to the Windows Recycle Bin. Neither action changes solver results.
-- Use the offline commands below. Run `"$PY" -B -m pytest ../tests/python/worker/test_thread_index.py` from desktop. After staging, run `"$PY" -B tests/report_shell.py` with the same kit tag and output directory. Use fake credentials in an isolated lab only.
+- Select 连接模型. Choose OpenAI, DeepSeek or a trusted HTTPS service. Enter the key in the password field. The host saves it with Windows DPAPI for this account and endpoint. Use a separate key for each custom address. Deletion moves ciphertext to the Recycle Bin and does not revoke the key at the provider.
+- Save the service before you select 获取可用模型. Only this action and sending a message start provider requests. The provider can receive your text, report context and selected facts. Keep keys out of messages. AI text is unverified.
+- Check the proposed inputs before you select 开始计算. 直接算 applies only to small air or water cases with no preflight warnings. 停止生成 ends a model request. Use 停止计算 to cancel the solver.
+- Reports use plain UTF-8 event logs under `v1/threads/<uuid>/thread.jsonl`. Each event links to the previous SHA-256 digest. This detects damage. It does not authenticate edits by a local user. `v1/threads.sqlite3` indexes the logs separately from run history. Hide a report to keep it in the list of hidden reports. Clear it to move its folder to the Windows Recycle Bin. Neither action changes solver results.
+- Use the offline commands below. Run `"$PY" -B -m pytest ../tests/python/worker/test_thread_index.py` from desktop. After staging, run `"$PY" -B tests/report_flow.py` with the same kit tag and output directory. Use fake credentials in an isolated lab only.
 
-## Phase 2
+## Workbench
 
-- 2B displays temperature, pressure and speed. Select the A, B or solid domain in 3D. Use probes, cuts and optional velocity arrows.
-- 2A edits a uniform single case. Import and export SI JSON. Imported grid counts stay fixed until you request a new grid. The native models include sCO₂ and CO₂.
-- 2C keeps submitted runs on this PC. You can reopen results, hide or restore rows, and load parameters into a separate draft.
+- The viewer displays temperature, pressure and speed. Select the A, B or solid domain in 3D. Use probes, cuts and optional velocity arrows.
+- The editor changes a uniform single case. Import and export SI JSON. Imported grid counts stay fixed until you request a new grid. The native models include sCO₂ and CO₂.
+- Run history keeps submitted runs on this PC. You can reopen results, hide or restore rows, and load parameters into a separate draft.
 
 ## Migration boundary
 

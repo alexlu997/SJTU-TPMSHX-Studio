@@ -63,6 +63,19 @@ fn assign(
     let mut seen = std::collections::HashSet::new();
     let mut remaining = text.unwrap_or("").to_string();
     let mut links = Vec::new();
+    // Two dimensions can share one unit. Never treat the second as cell size.
+    const DOMAIN: &str = "外域尺寸请在工作台的“外域”中核对或修改。使用预设时，请省略外域尺寸。";
+    if let Some(message) = text {
+        for (pos, _) in message.match_indices("mm") {
+            let before = message[..pos]
+                .trim_end()
+                .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+                .trim_end();
+            if before.ends_with(['×', '*', 'X', 'x']) || before.ends_with("外域") {
+                return Err(DOMAIN.into());
+            }
+        }
+    }
     if changes.len() > FIELDS.len() {
         return Err(BAD.into());
     }
@@ -189,7 +202,10 @@ fn assign(
     for (i, c) in remaining.char_indices() {
         if c.is_ascii_digit() {
             let suffix = remaining[i + 1..].trim_start();
-            if ["℃", "°C", "K", "m/s", "kg/s", "mm", "MPa", "kPa", "Pa"]
+            if suffix.starts_with("mm") {
+                return Err("请明确胞元尺寸或壁厚。外域尺寸请在工作台的“外域”中修改。".into());
+            }
+            if ["℃", "°C", "K", "m/s", "kg/s", "MPa", "kPa", "Pa"]
                 .iter()
                 .any(|u| suffix.starts_with(u))
             {
@@ -289,4 +305,13 @@ fn actual_units() {
         assert!(assign(&mut c, &mut s, &changes, Some(text)).is_err());
     }
     assert!(assign(&mut c, &mut s, &[], Some(text)).is_err());
+    for q in ["182 × 42 mm", "100x42mm", "修改外域 42 mm"] {
+        let cell = Change {
+            field: "cell".into(),
+            quote: "42 mm".into(),
+        };
+        assert!(assign(&mut c, &mut s, &[cell], Some(q))
+            .unwrap_err()
+            .contains("外域"));
+    }
 }

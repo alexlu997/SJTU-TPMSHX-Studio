@@ -260,6 +260,9 @@ def solver(ui, report):
     field(ui, 'solver.outer_tol_K', '.009876543210987')
     press(ui, '[data-field="extrap.allow"]')
     press(ui, '.advanced summary')
+    for name, value in [('mom_tol', .00032), ('mass_local_tol', .00031), ('mass_global_tol', .00034),
+                        ('simple_velocity_relaxation', .81), ('T_s_init_K', 325)]:
+        field(ui, 'solver.'+name, value)
     field(ui, 'solver.model_h_max_iterations', 7)
     field(ui, 'solver.ltne_enthalpy_outer', 4)
     ui.until("q('[data-locate]')&&q('[data-apply]:disabled')")
@@ -276,6 +279,8 @@ def solver(ui, report):
     assert s['max_iter_simple'] == 321 and s['outer_tol_K'] == .009876543210987
     assert s['max_outer_ltne'] is None and s['ltne_enthalpy_outer'] is None
     assert doc['extrap']['allow'] and s['model_h_max_iterations'] == 7
+    assert [s[k] for k in ('mom_tol', 'mass_local_tol', 'mass_global_tol', 'simple_velocity_relaxation',
+                           'T_s_init_K')] == [.00032, .00031, .00034, .81, 325]
     assert doc['fluid_B']['type'] == 'water' and doc['fluid_B']['P_in_Pa'] == 194125
     dialog(ui, False, path)
     ui.until(READY+'&&'+MANUAL)

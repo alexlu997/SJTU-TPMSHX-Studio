@@ -1,0 +1,63 @@
+import {useState} from 'react'
+import {ArrowUp,ChevronDown,History,Square} from 'lucide-react'
+import type {Listing} from '../workbench/historyState'
+import {canSend,reference,type Reference} from './protocol'
+import type {Flow} from './useReport'
+
+type Props={flow:Flow;settings:()=>void;history:Listing;more:()=>void;home:boolean;locked:boolean;offline:boolean}
+const prompts=['用上海 2D 计算，149 ℃ 的空气以 22 m/s、27 ℃ 的水','用空气 3D 预设生成算例']
+export function Composer({flow,settings,history,more,home,locked,offline}:Props){
+  const [direct,auto]=useState(false),[text,set]=useState('')
+  const [refs,pick]=useState<Reference[]>([])
+  const {data,busy,stream}=flow
+  const current=data?.services.find(p=>p.service.provider_id===data.active)
+  const service=current?.service
+  const ready=!!current?.mask
+  const disabled=offline||busy||!ready||!text.trim()
+  function submit(){
+    if(disabled)return
+    void flow.send(text.trim(),refs,direct&&!locked)
+    set('');pick([]);auto(false)
+  }
+  const rows=history.items.filter(v=>['paused','completed'].includes(v.state)&&!refs.some(r=>r.number===v.number))
+  return <>
+    <div className="rp-composer">
+      {refs.length>0&&<div className="rp-chips">{refs.map(r=><button key={r.job_id} onClick={()=>pick(refs.filter(i=>i!==r))}>#{r.number} ×</button>)}</div>}
+      <textarea data-prompt value={text} aria-label="描述算例" maxLength={4000} placeholder={ready?'描述入口条件、工质和几何，或引用运行历史进行对比…':'连接模型后，输入工质、温度和流速等计算条件…'}
+        onChange={e=>set(e.target.value)} onKeyDown={e=>{if(canSend(e.nativeEvent)){e.preventDefault();submit()}}}/>
+      <div>
+        <div className="rp-model-select">
+        <button className="rp-connect" data-settings="model" disabled={!data||busy} onClick={settings} title="模型与密钥">
+          {ready&&service?<><i/><span>{service.display_name} · {service.model}</span></>:'连接模型'}
+        </button>
+        {ready&&service&&<label><ChevronDown/><select aria-label="快捷切换模型" disabled={busy}
+          value={JSON.stringify([service.provider_id,service.model])} onChange={e=>{
+            const [id,model]=JSON.parse(e.target.value)
+            const target=data?.services.find(p=>p.service.provider_id===id&&p.mask)
+            if(target)void flow.choose({...target.service,model})
+          }}>
+          {data?.services.filter(p=>p.mask).map(({service:s})=><optgroup key={s.provider_id} label={s.display_name}>
+            {s.models.map(m=><option key={m.id} value={JSON.stringify([s.provider_id,m.id])}>{m.display_name}{m.reasoning?' · 推理':''}</option>)}
+          </optgroup>)}
+        </select></label>}
+        </div>
+        <label className="rp-refer"><History/>引用历史<select aria-label="引用历史" value="" disabled={busy||refs.length>=8} onChange={e=>{
+          const item=rows.find(r=>r.job_id===e.target.value)
+          if(item)pick([...refs,reference(item)])
+          if(e.target.value==='more')more()
+        }}>
+          <option value="" disabled>{rows.length?'选择要引用的历史':'暂无可引用记录'}</option>
+          {rows.map(r=><option key={r.job_id} value={r.job_id}>#{r.number} {r.label}{r.state==='paused'?' · 已暂停':''}</option>)}
+          {history.next_cursor&&<option value="more">加载更多…</option>}
+        </select></label>
+        <div className="grow"/>
+        <select data-policy aria-label="计算审批" value={direct&&!locked?'auto':'ask'} disabled={busy||locked} onChange={e=>auto(e.target.value==='auto')}>
+          <option value="ask">算之前先问我</option><option value="auto">直接算</option>
+        </select>
+        {stream?<button className="danger" data-abort onClick={flow.stop}><Square/>停止生成</button>:
+          <button className="primary" data-send aria-label="发送" onClick={submit} disabled={disabled}><ArrowUp/></button>}
+      </div>
+    </div>
+    {home&&ready&&<div className="rp-examples">{prompts.map(p=><button key={p} onClick={()=>set(p)}>{p}</button>)}</div>}
+  </>
+}

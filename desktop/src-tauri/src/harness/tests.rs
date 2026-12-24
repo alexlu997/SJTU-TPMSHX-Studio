@@ -36,7 +36,7 @@ fn tool(name: &str, params: &str) -> String {
         json!({"reasoning_content":PRIVATE,"tool_calls":[{"id":"call-1","index":0,"type":"function","function":{"name":name,"arguments":a}}]}),
         Value::Null,
     ) + &chat(
-        json!({"tool_calls":[{"index":0,"function":{"arguments":b}}]}),
+        json!({"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":b}}]}),
         json!("tool_calls"),
     ) + "data: [DONE]\n\n"
 }
@@ -109,6 +109,8 @@ fn completion_and_thinking() {
 fn bad_chat() {
     let s = service().service;
     for bad in [
+        tool("list_presets", "{}").replace(r#""id":"""#, r#""id":"conflict""#),
+        tool("list_presets", "{}").replace(r#""name":"""#, r#""name":"conflict""#),
         tool("propose_case", r#"{"field":1,"field":2}"#),
         chat(json!({"content":"半句"}), Value::Null) + "data: [DONE]\n\n",
         chat(json!({"content":"半句"}), json!("stop")),
