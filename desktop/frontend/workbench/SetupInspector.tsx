@@ -19,6 +19,7 @@ type Props = {
   edit?:Controller['open']
   c: Case
   file: boolean
+  historyNumber?:number
   manual: boolean
   recommend: () => void
   warnings: {message:string}[]
@@ -29,7 +30,7 @@ type Props = {
   change: (key: string, value: string) => void
 }
 
-export function SetupInspector({edit, c, file, manual, recommend, warnings, form, locked, paused, reset, change}: Props) {
+export function SetupInspector({edit, c, file, historyNumber, manual, recommend, warnings, form, locked, paused, reset, change}: Props) {
   const three = c.solver.Nz > 1
   function fluid(side: 'A' | 'B') {
     const inlet = side === 'A' ? c.fluid_A : c.fluid_B
@@ -43,7 +44,7 @@ export function SetupInspector({edit, c, file, manual, recommend, warnings, form
   }
   return <>
     <section>
-      <h3>网格数量<button disabled={locked} onClick={reset}><RotateCcw/>{file ? '还原文件' : '还原预设'}</button></h3>
+      <h3>网格数量<button disabled={locked} onClick={reset}><RotateCcw/>{historyNumber?'还原历史参数':file ? '还原文件' : '还原预设'}</button></h3>
       <div className="counts">{['Nx','Ny','Nz'].map((axis,i) => {
         const key = axis.toLowerCase()
         return <label key={axis}>{axis}
@@ -53,7 +54,7 @@ export function SetupInspector({edit, c, file, manual, recommend, warnings, form
         </label>
       })}</div>
       <div className="row grid-mode" data-grid-mode={manual?'manual':'auto'}>
-        <span>{manual ? file?'文件锁定':'手动锁定' : '自动推荐'}</span>
+        <span>{historyNumber && '来自历史 #'+historyNumber+' · '}{manual ? historyNumber?'原网格锁定':file?'文件锁定':'手动锁定' : '自动推荐'}</span>
         <button disabled={locked} onClick={recommend}>重算推荐</button>
       </div>
     </section>

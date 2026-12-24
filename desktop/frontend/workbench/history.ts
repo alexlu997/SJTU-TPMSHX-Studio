@@ -1,6 +1,7 @@
 import {benchmark, call, fieldTimings} from '../bridge'
 import {unpack, type Case, type Field, type Job, type Metric, type Report, type Topology} from '../data'
 import type {Preview} from '../Plan'
+import {sameEntry,type Entry} from './historyState'
 
 // Retain the preview and summary, never the field buffers or mesh handles.
 export type Run = Readonly<{
@@ -8,7 +9,7 @@ export type Run = Readonly<{
   label: string
   config: Case
   resolved: Case
-  templateId?: string
+  entry?: Entry
   job: Job
   topology: Topology
   grid: Preview
@@ -18,6 +19,23 @@ export type Selection = {run: Run; field: Field}
 
 export function qualification(status: string) {
   return status === 'eligible' ? '通过计算门槛' : status === 'rejected' ? '未通过' : '未核实'
+}
+
+export type Candidate={job_id:string;number:number;config:Case;gridChanged:boolean;flowChanged:boolean}
+export function reference({job_id:jobId,row_version:rowVersion}:Entry){return {jobId,rowVersion}}
+export async function parameters(row:Entry){
+  const p=await call<Candidate>('history_parameters',reference(row))
+  if(p.job_id!==row.job_id||p.number!==row.number)throw Error('历史条目已变更')
+  return p
+}
+export async function archive(row:Entry):Promise<Run>{
+  const opened=await call<Pick<Run,'config'|'grid'|'resolved'>&{
+    item:Entry;job_id:string;warnings:Job['warnings']
+  }>('history_open',reference(row))
+  if(!sameEntry(row,opened.item)||opened.job_id!==row.job_id)throw Error('历史条目已变更')
+  return {entry:row,number:row.number,label:row.label,topology:row.topology,grid:opened.grid,
+    config:opened.config,resolved:opened.resolved,
+    job:{id:row.job_id,state:row.state,progress:null,warnings:opened.warnings}}
 }
 
 export async function loadRun(run: Run): Promise<Selection> {

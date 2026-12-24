@@ -13,7 +13,7 @@ export type Case = {
   zones:Record<string,unknown>; df_mode:string; sco2_nu:Record<string,unknown>
 }
 export type Template = {id:string;label:string;config:Case}
-export type Source = {kind:'file';label:string;baseline:Case} | {kind:'template';id:string;label:string;baseline:Case}
+export type Source = {kind:'history';number:number;label:string;baseline:Case} | {kind:'file';label:string;baseline:Case} | {kind:'template';id:string;label:string;baseline:Case}
 export function fluids(c:Case){return fluidNames[c.fluid_A.type]+'–'+fluidNames[c.fluid_B.type]}
 export function counts({Nx,Ny,Nz}:Case['solver']){return Nz>1?[Nx,Ny,Nz]:[Nx,Ny]}
 export type Session = { workspace_mode:'test'|'user'; workspace_id:string; generation:number; cases:Template[]; hello:{ protocol:string; package_version:string; native_libraries:{name:string}[] } }

@@ -56,7 +56,7 @@ function Readings({f, probe, groups}: {f: Field; probe: Probe; groups: Groups}) 
   </>
 }
 
-export function RunInspector({selection, groups, probe, onClear}: {selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
+export function RunInspector({selection, groups, probe, onClear,load}: {load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
   const {field: f, run: {job: {warnings}}} = selection
   const energy = f.metrics.energy_imbalance_rel.value
   const {physical, applicability} = f.requirements
@@ -73,6 +73,7 @@ export function RunInspector({selection, groups, probe, onClear}: {selection: Se
         {warnings.map((v,i) => <p key={i}>{v.message}</p>)}
       </details>}
     </section>
+    {selection.run.entry && <button data-load-case disabled={!load} onClick={load}>载入参数到算例</button>}
     <section><h3>结果核查</h3>
       <Row name="收敛状态" value={f.converged ? '已收敛' : '未收敛'} cls={badge(f.converged)}/>
       <Row name="能量不平衡率" value={energy == null ? '—' : (energy*100).toFixed(4)+' %'}/>

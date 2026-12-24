@@ -286,6 +286,64 @@ async fn mesh_bytes(
     Ok(Response::new(raw))
 }
 #[tauri::command]
+async fn history_list(
+    generation: u32,
+    session: State<'_, Session>,
+    visibility: String,
+    limit: Option<u32>,
+    cursor: Option<String>,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .history_list(visibility, limit, cursor)
+        .await
+}
+#[tauri::command]
+async fn history_open(
+    generation: u32,
+    session: State<'_, Session>,
+    job_id: String,
+    row_version: u64,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .history_open(job_id, row_version)
+        .await
+}
+#[tauri::command]
+async fn history_parameters(
+    generation: u32,
+    session: State<'_, Session>,
+    job_id: String,
+    row_version: u64,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .history_parameters(job_id, row_version)
+        .await
+}
+#[tauri::command]
+async fn history_set_hidden(
+    generation: u32,
+    session: State<'_, Session>,
+    job_id: String,
+    row_version: u64,
+    hidden: bool,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .history_set_hidden(job_id, row_version, hidden)
+        .await
+}
+#[tauri::command]
+async fn history_rebuild(generation: u32, session: State<'_, Session>) -> Reply<Value> {
+    session.current(generation).await?.history_rebuild().await
+}
+#[tauri::command]
 async fn show_files(
     job_id: Option<String>,
     generation: u32,
@@ -352,6 +410,11 @@ fn main() {
             field_group,
             describe_mesh,
             mesh_bytes,
+            history_list,
+            history_open,
+            history_parameters,
+            history_set_hidden,
+            history_rebuild,
             show_files,
             probe_transport,
             record_check
@@ -748,6 +811,31 @@ mod tests {
             );
         }
         let (id, first, bytes) = &history[0];
+        let page = service
+            .history_list("visible".into(), Some(100), None)
+            .await
+            .unwrap();
+        let row = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["job_id"] == *id)
+            .unwrap();
+        let version = row["row_version"].as_u64().unwrap();
+        let validated = service.validated.clone();
+        let trial = service.trial.clone();
+        let candidate = service
+            .history_parameters(id.clone(), version)
+            .await
+            .unwrap();
+        assert_eq!(candidate["gridChanged"], false);
+        assert_eq!(candidate["flowChanged"], false);
+        let opened = service.history_open(id.clone(), version).await.unwrap();
+        assert_eq!(opened["config"], candidate["config"]);
+        assert_eq!(opened["inlets_k"], first["inletsK"]);
+        assert!(opened.get("session_id").is_none() && opened.get("output_dir").is_none());
+        assert_eq!(service.validated, validated);
+        assert_eq!(service.trial, trial);
         let restored = service.describe(id).await.unwrap();
         assert_eq!(restored["metrics"], first["metrics"]);
         let resource = restored["descriptor"]["resource_id"].as_str().unwrap();
@@ -766,6 +854,20 @@ mod tests {
             .unwrap();
         service
             .consume_mesh(mesh["resource_id"].as_str().unwrap(), false)
+            .await
+            .unwrap();
+        let hidden = service
+            .history_set_hidden(id.clone(), version, true)
+            .await
+            .unwrap();
+        assert!(service.describe(id).await.is_err());
+        assert!(service.history_open(id.clone(), version).await.is_err());
+        assert!(service
+            .history_parameters(id.clone(), version)
+            .await
+            .is_err());
+        service
+            .history_set_hidden(id.clone(), hidden["row_version"].as_u64().unwrap(), false)
             .await
             .unwrap();
         service.shutdown().await;

@@ -54,7 +54,7 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   function replace(source: Source) {
     setSaved(JSON.stringify(source.baseline))
     setValidated(undefined)
-    update({source,config:source.baseline,raw:{},gridMode:source.kind==='file'?'manual':'auto',recommend:false})
+    update({source,config:source.baseline,raw:{},gridMode:source.kind==='template'?'auto':'manual',recommend:false})
   }
   function template({id,label,config}: Template) {
     replace({kind:'template',id,label,baseline:config})
@@ -110,6 +110,6 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   }
   const stable=validated&&draft&&!gridError&&validated.config.geometry.tpms===form.tpms&&
     validated.config.geometry.L_cell_mm===Number(form.cell)&&validated.config.geometry.t_wall_mm===Number(form.wall)
-  return {apply,revision,source:draft?.source,form,c,snapshot,display:stable?validated:undefined,gridError,dirty,
+  return {apply,revision,currentRevision:()=>sequence.current,source:draft?.source,form,c,snapshot,display:stable?validated:undefined,gridError,dirty,
     manual:draft?.gridMode==='manual',recommend,template,replace,reconnect,change,invalidate,markSaved}
 }

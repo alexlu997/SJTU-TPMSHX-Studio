@@ -18,7 +18,7 @@ class Lab:
     def __init__(self, app_root):
         self.app = Path(app_root).absolute()
         self.root = self.app.parent
-        assert self.app.name == 'app' and self.root.parent.name == 'sandbox'
+        assert self.app.name in ('app', 'app-2') and self.root.parent.name == 'sandbox'
         nonce = (self.root / '.tm1-lab').read_text(encoding='ascii')
         assert len(nonce) == 32 and nonce.isalnum()
         self.workspace = self.root / 'data'

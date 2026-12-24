@@ -44,7 +44,7 @@ export function Header({session, source, config, dirty, file, project, setProjec
       <div className="project" onClick={e => e.stopPropagation()}>
         <button disabled={!session || busy || paused} onClick={() => setProject(!project)} aria-expanded={project}>
           <FolderOpen/><strong title={source?.label}>{changed?'自定义 '+dimension:source?.label}</strong>{dirty && <b aria-label="未保存">*</b>}
-          {config && <span>{source?.kind==='file' && dimension+' · '}{fluids(config)}</span>}<ChevronDown/>
+          {config && <span>{source?.kind!=='template' && dimension+' · '}{fluids(config)}</span>}<ChevronDown/>
         </button>
         {project && session && <div className="menu"><small>本地预设 · 切换将重置输入</small>
           {session.cases.map(t => <button key={t.id} data-template-id={t.id} onClick={() => reset(t)}>
@@ -68,7 +68,7 @@ export function Header({session, source, config, dirty, file, project, setProjec
         {progress != null && <><progress aria-label="计算进度" max={100} value={progress}/><b>{progress}%</b></>}
       </span>}
     </div>
-    {selection ? <button className="primary" onClick={() => files(selection.run.job.id)}><FolderOpen/>结果目录</button> :
+    {selection ? <button className="primary" disabled={busy} onClick={() => files(selection.run.job.id)}><FolderOpen/>结果目录</button> :
       running ? <>
         <button onClick={() => control('pause')}><Pause/>暂停</button>
         <button className="primary" onClick={() => control('cancel')}><Square/>取消</button>

@@ -682,6 +682,7 @@ class HistoryStore:
         build_fingerprint: dict[str, Any],
         *,
         lock_held: bool = False,
+        allow_rebuild: bool = False,
     ):
         self.root = Path(workspace_root).resolve()
         self.session_id = _require_session_id(session_id, 'desktop_session')
@@ -713,7 +714,13 @@ class HistoryStore:
                 raise ProtocolError(-32000, 'history.busy', 'Another Worker holds this desktop workspace.') from exc
             self._lock_cm = cm
         try:
-            self._conn = self._open_db(self.db_path)
+            try:
+                self._conn = self._open_db(self.db_path)
+            except ProtocolError as exc:
+                # Keep the desktop lock. Permit only explicit recovery of a damaged index.
+                if allow_rebuild and exc.data['code'] == 'history.corrupt':
+                    return
+                raise
             self._replay_hidden_intents()
             self.reconcile_unfinished()
         except Exception:
@@ -778,7 +785,7 @@ class HistoryStore:
 
     def _db(self) -> sqlite3.Connection:
         if self._conn is None:
-            raise ProtocolError(-32000, 'history.unavailable', 'History store is closed.')
+            raise ProtocolError(-32000, 'history.corrupt', 'Rebuild the history index before continuing.')
         return self._conn
 
     def _bump_revision(self, conn: sqlite3.Connection) -> int:
@@ -955,6 +962,7 @@ class HistoryStore:
                 from tm1.file_io.metrics_io import load_metrics
                 _ensure_local_subtree(self.root, metrics_json)
                 perf = load_metrics(metrics_json)
+                info['metrics_sha256'] = _sha256_file(self.root, metrics_json)
                 info['result_id'] = perf.source_result_id
                 q = perf.metrics.get('Q')
                 if q is not None:
@@ -962,11 +970,11 @@ class HistoryStore:
                     info['q_value'] = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
                     info['q_unit'] = q.spec.unit
                     info['q_status'] = q.status
-                qual = perf.qualification if isinstance(perf.qualification, dict) else {}
-                design = qual.get('design') if isinstance(qual.get('design'), dict) else {}
+                qual = perf.qualification if isinstance(perf.qualification, Mapping) else {}
+                design = qual.get('design') if isinstance(qual.get('design'), Mapping) else {}
                 if isinstance(design.get('status'), str):
                     info['design'] = design['status']
-                reqs = design.get('requirements') if isinstance(design.get('requirements'), dict) else {}
+                reqs = design.get('requirements') if isinstance(design.get('requirements'), Mapping) else {}
                 for key in ('physical', 'applicability'):
                     flag = reqs.get(key)
                     if isinstance(flag, bool):
@@ -1006,6 +1014,8 @@ class HistoryStore:
                         'run_id': info['run_id'],
                         'result_id': info['result_id'],
                         'result_sha256': info['result_sha256'],
+                        'metrics_sha256': info.get('metrics_sha256'),
+                        'warnings': outcome.get('warnings', []),
                         'q_value': info['q_value'],
                         'q_unit': info['q_unit'],
                         'q_status': info['q_status'],
@@ -1079,6 +1089,10 @@ class HistoryStore:
         if row is None:
             return
         snap = job.snapshot()
+        snap['warnings'] = [
+            {'message': str(event['data']['message'])[:1024]} for event in job.log
+            if event['type'] == 'warning' and event['data'].get('message')
+        ][:256]
         self._settle_from_files(dict(row), snap)
 
     def _entry_summary(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -1586,7 +1600,7 @@ class HistoryStore:
         if entry is None or int(entry['row_version']) != ver:
             raise ProtocolError(-32000, 'history.conflict', 'History entry version mismatch.', job_id=jid)
         rec = _read_bounded_json(self.root, self.job_dir(attempt['session_id'], jid) / 'history.json')
-        canon_cfg, _canon_res, clean_source, _inlets = self._verify_record_binding(conn, entry, attempt, rec, jid=jid)
+        canon_cfg, canon_res, clean_source, _inlets = self._verify_record_binding(conn, entry, attempt, rec, jid=jid)
         grid_summary = rec.get('grid_summary')
         if grid_summary is not None and not isinstance(grid_summary, dict):
             raise ProtocolError(-32000, 'history.invalid', 'Saved history grid_summary is invalid.', job_id=jid)
@@ -1596,6 +1610,7 @@ class HistoryStore:
             'label': clean_source['label'],
             'source': clean_source,
             'config': canon_cfg,
+            'resolved': canon_res,
             'grid_summary': grid_summary,
         }
         try:
@@ -1655,6 +1670,11 @@ class HistoryStore:
         if attempt['result_sha256'] and actual_sha != attempt['result_sha256']:
             raise ProtocolError(-32000, 'result.invalid', 'Saved results.h5 digest disagrees with recorded archive.', job_id=jid)
         metrics_sha = _sha256_file(self.root, met_path)
+        summary = rec.get('terminal_summary') or {}
+        if not isinstance(summary, dict) or summary.get('metrics_sha256', metrics_sha) != metrics_sha:
+            raise ProtocolError(-32000, 'result.invalid', 'Saved metrics.json digest disagrees with archive.', job_id=jid)
+        if not attempt['result_sha256'] or not attempt['result_id']:
+            raise ProtocolError(-32000, 'result.invalid', 'Unverified results.h5 archive.', job_id=jid)
 
         response = {
             'item': self._entry_summary(entry),
@@ -1667,6 +1687,7 @@ class HistoryStore:
             'inlets_k': inlets,
             'grid_summary': grid_summary,
             'preflight_warnings': warnings_raw,
+            'warnings': summary.get('warnings', []),
             'source': clean_source,
         }
         # Verify the full JSON-RPC reply encodes cleanly (finite numbers, <= MAX_FRAME) BEFORE authorizing.
@@ -1965,7 +1986,7 @@ class HistoryStore:
             self._conn.close()
             self._conn = None
         if self.db_path.exists():
-            stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+            stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
             backup = self.v1_dir / f'history.sqlite3.backup-{stamp}'
             os.replace(self.db_path, backup)
         os.replace(tmp_db, self.db_path)

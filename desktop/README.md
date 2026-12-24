@@ -86,7 +86,9 @@ A port direction sets both faces. The transverse axes are Y/Z for X flow, X/Z fo
 
 A normal release uses %LOCALAPPDATA%\TM1-Next for the current user. Only one instance can open this workspace. Windows releases the lock when the process exits. Keep the lock file. Close TM1 before you back up the entire workspace. The v1 directory contains history.sqlite3, runs, webview, exchange and tmp. Each connection has its own session directory. Each submission has a new request UUID. A resume adds an attempt to the original entry.
 
-This version stores submitted runs and checkpoints. Its history panel displays the current session only. Save unsubmitted edits to a case file. The app does not import runs from older installations.
+The workspace stores submitted runs and checkpoints on this PC. The history panel lists 30 entries per page. Select a completed run to verify and open its results. Use 载入参数到算例 to copy the original inputs with an explicit grid. Hide an entry to remove it from the list without deleting files. Use 显示已隐藏 to restore it. If the index is corrupt, use 重建历史索引 to rebuild it from the saved records. TM1 keeps the old index as a backup.
+
+历史保存在本机。恢复暂停任务需要相同构建。In this release, only the original live session can resume a paused task. Save unsubmitted edits to a case file. The app does not import runs from older installations.
 
 The test launchers create a separate sandbox/<lab>/app and sandbox/<lab>/data. They pass --test-workspace and a matching TM1_DESKTOP_TEST_NONCE from the lab marker. Check the workspace ID on connection. An unattended second instance exits with code 3. The workspace check also exercises the native warning with --test-dialog.
 

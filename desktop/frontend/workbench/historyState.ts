@@ -1,0 +1,36 @@
+import type {Case,Metric,Source,Topology} from '../data'
+
+export type Visibility = 'visible' | 'hidden'
+export type Entry = {
+  number:number; root_job_id:string; job_id:string; row_version:number; hidden:boolean; state:string
+  label:string; dimension:2|3; topology:Topology; actual_shape:number[]; same_build:boolean
+  fluid_A:Case['fluid_A']['type']; fluid_B:Case['fluid_B']['type']
+  Q:Metric; converged:boolean|null; eligibility:{physical:string;applicability:string;design:string}
+}
+export type Page = {items:Entry[];total:number;index_revision:number;next_cursor:string|null}
+export type Listing = Page & {visibility:Visibility;other:number}
+export const empty:Listing = {visibility:'visible',items:[],total:0,index_revision:0,next_cursor:null,other:0}
+
+export function appendPage(list:Listing, page:Page, cursor:string) {
+  if(list.index_revision!==page.index_revision || list.next_cursor!==cursor) return
+  const rows = new Map(list.items.map(row=>[row.root_job_id,row]))
+  for(const row of page.items) {
+    const old=rows.get(row.root_job_id)
+    if(!old || row.row_version>=old.row_version) rows.set(row.root_job_id,row)
+  }
+  return {...list,...page,items:[...rows.values()].sort((a,b)=>b.number-a.number)}
+}
+
+export function sameEntry(a:Entry, b?:Entry) {
+  return a.job_id===b?.job_id && a.root_job_id===b.root_job_id && a.row_version===b.row_version
+}
+export function historySource(row:Entry,config:Case): Source {
+  return {kind:'history',number:row.number,label:row.label,baseline:structuredClone(config)}
+}
+export function submissionSource(source:Source,c:Case) {
+  const {kind,label}=source
+  if(kind==='history')return {kind,label,number:source.number}
+  if(kind==='file')return {kind,label}
+  const changed=(source.baseline.solver.Nz>1)!==(c.solver.Nz>1)
+  return {kind,id:source.id,label:changed?label+' → '+(c.solver.Nz>1?'3D':'2D'):label}
+}

@@ -98,7 +98,7 @@ pub fn paths() -> &'static Paths {
         let lab = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("tmp/kits/p2c-c1/sandbox")
+            .join("tmp/kits/p2c-c2/sandbox")
             .join(format!("Rust 单测 {}", uuid().unwrap()));
         fs::create_dir_all(&lab).unwrap();
         acquire(lab.join("data"), "test", Default::default()).unwrap()

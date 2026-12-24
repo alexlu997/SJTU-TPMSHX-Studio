@@ -239,12 +239,99 @@ fn inlets(config: &Value) -> Reply<[f64; 2]> {
     Ok([read("fluid_A")?, read("fluid_B")?])
 }
 
+fn guid(value: &str) -> bool {
+    value.len() == 36
+        && value.as_bytes().iter().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit() || (b'a'..=b'f').contains(c)
+            }
+        })
+}
+fn history_key(id: &str, version: u64) -> Reply<Value> {
+    if !guid(id) || version == 0 {
+        return Err("历史记录标识无效".into());
+    }
+    Ok(json!({"job_id":id,"row_version":version}))
+}
+fn public_row(row: &mut Value) -> Reply<()> {
+    let fields = row.as_object_mut().ok_or("历史摘要无效")?;
+    fields.retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "number"
+                | "root_job_id"
+                | "job_id"
+                | "created_utc"
+                | "label"
+                | "source_kind"
+                | "dimension"
+                | "topology"
+                | "fluid_A"
+                | "fluid_B"
+                | "actual_shape"
+                | "Q"
+                | "converged"
+                | "eligibility"
+                | "state"
+                | "hidden"
+                | "row_version"
+                | "same_build"
+                | "attempt_no"
+        )
+    });
+    if row["label"]
+        .as_str()
+        .is_some_and(|s| s.contains(['\\', '/', ':']))
+    {
+        row["label"] = json!("本机算例");
+    }
+    Ok(())
+}
+fn archive_path(saved: &Value) -> Reply<PathBuf> {
+    let sid = saved["session_id"].as_str().ok_or("运行会话标识无效")?;
+    let (session, pid) = sid.rsplit_once('-').ok_or("运行会话标识无效")?;
+    let request = saved["request_id"].as_str().ok_or("运行请求标识无效")?;
+    if !guid(session)
+        || !guid(request)
+        || !pid.bytes().all(|b| b.is_ascii_digit())
+        || pid.parse::<u32>().unwrap_or(0) == 0
+    {
+        return Err("运行目录归属无效".into());
+    }
+    Ok(paths()
+        .v1
+        .join("runs")
+        .join(sid)
+        .join(format!("run-{request}")))
+}
+fn checked_output(path: &Path) -> Reply<Vec<Pinned>> {
+    let invalid = "历史结果目录缺失或为非法链接";
+    if !path.starts_with(paths().v1.join("runs")) {
+        return Err(invalid.into());
+    }
+    let pins = crate::workspace::pin_chain(path).map_err(|_| invalid)?;
+    if pins.last().ok_or(invalid)?.absolute_name()? != path {
+        return Err(invalid.into());
+    }
+    Ok(pins)
+}
+fn read_metrics(folder: &Pinned) -> Reply<Value> {
+    let bytes = folder
+        .read_bounded("metrics.json")
+        .map_err(|_| "指标文件缺失、过大或为非法链接（metrics.json）")?;
+    serde_json::from_slice(&bytes).map_err(|_| "指标文件无效（metrics.json）".into())
+}
+
 // The registry key is the job ID. Only the current Worker can populate it.
 struct CompletedRun {
     inlets_k: [f64; 2],
     output_dir: PathBuf,
     converged: bool,
     result_id: Option<String>,
+    archived: bool,
+    order: u64,
 }
 
 pub struct Worker {
@@ -544,7 +631,28 @@ impl Worker {
             ) {
                 return Err(diagnostic(&error["data"], false));
             }
+            let detail = error["data"]["message"].as_str().unwrap_or("");
+            if method.starts_with("result.export_")
+                && (code.starts_with("history.")
+                    || matches!(
+                        code,
+                        "job.not_found" | "result.invalid" | "result.identity_mismatch"
+                    ))
+            {
+                if let Some(job) = params["job_id"].as_str() {
+                    if self.completed.get(job).is_some_and(|run| run.archived) {
+                        self.completed.remove(job);
+                    }
+                }
+            }
             let msg = match code {
+                "history.not_found" => "本机没有这条历史记录",
+                "history.missing" => "归档文件或目录缺失",
+                "history.path_invalid" => "归档路径包含非法链接或无法访问",
+                "history.corrupt" => "历史索引损坏，请从本机记录重建",
+                "history.visibility_corrupt" => "隐藏状态文件异常，已停止重建",
+                "job.not_found" => "结果授权已失效，请重新打开历史",
+                "result.not_ready" => "此记录没有已完成的结果",
                 "input.invalid" => "请检查结构参数、网格数量和入口工况",
                 "block.too_large" => "场数据超过 64 MiB，请减小网格",
                 "result.invalid" => "结果数据无效",
@@ -560,6 +668,20 @@ impl Worker {
                 "mesh.too_large" => "晶格网格超过上限，请降低精细度",
                 _ => "计算服务未能完成请求",
             };
+            if let Some(role) = [
+                "results.h5",
+                "metrics.json",
+                "run.json",
+                "history.json",
+                "source_result_id",
+                "case_id",
+                "result_id",
+            ]
+            .into_iter()
+            .find(|name| detail.contains(name))
+            {
+                return Err(format!("{msg}（{role} · {code}）"));
+            }
             if let Some(field) = error["data"]["details"]["field"].as_str() {
                 return Err(format!("{msg}（{code} · {field}）"));
             }
@@ -769,15 +891,19 @@ impl Worker {
             }
         }
         if self.job["state"] == "completed" {
-            if let (Some(id), Some(inlets_k)) = (self.job["job_id"].as_str(), self.inlets_k) {
-                self.completed
-                    .entry(id.to_owned())
-                    .or_insert_with(|| CompletedRun {
+            if let (Some(id), Some(inlets_k)) = (self.job["job_id"].as_str(), self.inlets_k.take())
+            {
+                self.register(
+                    id.to_owned(),
+                    CompletedRun {
                         inlets_k,
                         output_dir: self.out.clone(),
                         converged: self.job["summary"]["converged"] == true,
                         result_id: None,
-                    });
+                        archived: false,
+                        order: self.seq,
+                    },
+                );
             }
         }
         json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"].is_object().then(||diagnostic(&self.job["error"],true)),"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"]})
@@ -845,6 +971,143 @@ impl Worker {
         let field = self.discard_field().await;
         let group = self.discard_group().await;
         field.and(group).and(self.discard_mesh().await)
+    }
+    fn history_idle(&self) -> Reply<()> {
+        if self.active() {
+            return Err("计算中暂停历史操作".into());
+        }
+        Ok(())
+    }
+
+    pub async fn history_list(
+        &mut self,
+        visibility: String,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    ) -> Reply<Value> {
+        let mut args = json!({"visibility":visibility,"limit":limit.unwrap_or(30)});
+        if let Some(c) = cursor {
+            args["cursor"] = json!(c);
+        }
+        let mut page = self.rpc("history.list", args).await?;
+        for row in page["items"].as_array_mut().ok_or("历史列表无效")? {
+            public_row(row)?;
+        }
+        Ok(page)
+    }
+    pub async fn history_parameters(&mut self, id: String, version: u64) -> Reply<Value> {
+        self.history_idle()?;
+        let saved = self
+            .rpc("history.parameters", history_key(&id, version)?)
+            .await?;
+        // Do not set validated or trial. The editor still owns both snapshots.
+        let candidate = self.preview(saved["config"].clone(), false).await?;
+        let shape = &saved["grid_summary"]["actual_shape"];
+        Ok(
+            json!({"job_id":id,"number":saved["number"],"config":candidate["config"],
+                  "gridChanged":!shape.is_null() && *shape != candidate["grid"]["actual_shape"],
+                  "flowChanged":saved["resolved"] != candidate["resolved"]}),
+        )
+    }
+    pub async fn history_open(&mut self, id: String, version: u64) -> Reply<Value> {
+        self.history_idle()?;
+        self.completed.remove(&id);
+        let mut saved = self.rpc("history.open", history_key(&id, version)?).await?;
+        let folder = archive_path(&saved)?;
+        let item = &mut saved["item"];
+        public_row(item)?;
+        if item["job_id"] != id
+            || item["row_version"] != version
+            || item["state"] != "completed"
+            || saved["job_id"] != id
+        {
+            return Err("历史条目已改变，请刷新后重试".into());
+        }
+        let temps = inlets(&saved["resolved"])?;
+        if saved["inlets_k"] != json!(temps) || temps != inlets(&saved["config"])? {
+            return Err("归档入口温度不匹配".into());
+        }
+        let result = saved["result_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.contains(['/', '\\', ':']))
+            .ok_or("结果标识无效")?;
+        let grid = self
+            .rpc("case.preview_grid", json!({"config":saved["config"]}))
+            .await?;
+        check_errors(&grid, "归档网格不兼容")?;
+        if grid["actual_shape"] != saved["item"]["actual_shape"]
+            || !grid["axes"].is_object()
+            || grid["dimension"] != saved["item"]["dimension"]
+        {
+            return Err("归档网格与原算例不符，可载入参数重新计算".into());
+        }
+        let pins = checked_output(&folder)?;
+        let dir = pins.last().ok_or("历史目录无效")?;
+        let _h5 = dir.result_file()?;
+        if read_metrics(dir)?["source_result_id"] != result {
+            return Err("指标与归档标识不一致".into());
+        }
+        let warnings:Vec<_> = ["preflight_warnings","warnings"].iter()
+            .filter_map(|key| saved[*key].as_array()).flatten()
+            .filter_map(|w|w["message"].as_str())
+            .map(|s|json!({"message":if s.contains(":\\") || s.contains(":/") || s.contains("\\\\") {"计算服务报告文件警告，请检查结果目录。"} else {s}})).collect();
+        self.register(
+            id.clone(),
+            CompletedRun {
+                inlets_k: temps,
+                output_dir: folder,
+                converged: saved["item"]["converged"] == true,
+                result_id: Some(result.into()),
+                archived: true,
+                order: self.seq,
+            },
+        );
+        Ok(
+            json!({"item":saved["item"],"job_id":id,"result_id":result,"inlets_k":temps,
+            "config":saved["config"],"resolved":saved["resolved"],"grid":grid,"warnings":warnings}),
+        )
+    }
+    pub async fn history_set_hidden(
+        &mut self,
+        id: String,
+        version: u64,
+        hidden: bool,
+    ) -> Reply<Value> {
+        self.history_idle()?;
+        if self.job["state"] == "paused" && self.job["job_id"] == id {
+            return Err("当前暂停任务仍可继续，暂不能隐藏".into());
+        }
+        let mut args = history_key(&id, version)?;
+        args["hidden"] = json!(hidden);
+        let mut reply = self.rpc("history.set_hidden", args).await?;
+        public_row(&mut reply["item"])?;
+        if let Some(current) = reply["item"]["job_id"].as_str() {
+            self.completed.remove(current);
+        }
+        Ok(reply)
+    }
+    pub async fn history_rebuild(&mut self) -> Reply<Value> {
+        self.history_idle()?;
+        if self.job["state"] == "paused" {
+            return Err("请先处理当前暂停任务".into());
+        }
+        self.discard_all().await?;
+        let reply = self.rpc("history.rebuild", json!({})).await?;
+        self.completed.clear();
+        Ok(reply)
+    }
+    fn register(&mut self, id: String, run: CompletedRun) {
+        self.completed.insert(id, run);
+        if self.completed.len() > 8 {
+            if let Some(old) = self
+                .completed
+                .iter()
+                .min_by_key(|(_, run)| run.order)
+                .map(|(key, _)| key.clone())
+            {
+                self.completed.remove(&old);
+            }
+        }
     }
     fn completed_run(&self, id: &str) -> Reply<&CompletedRun> {
         self.completed
@@ -964,6 +1227,16 @@ impl Worker {
         Ok(desc)
     }
     pub async fn describe(&mut self, job: &str) -> Reply<Value> {
+        let result = self.describe_field(job).await;
+        if !self.active()
+            && result.is_err()
+            && self.completed.get(job).is_some_and(|run| run.archived)
+        {
+            self.completed.remove(job);
+        }
+        result
+    }
+    async fn describe_field(&mut self, job: &str) -> Reply<Value> {
         if self.active() {
             return Err("计算中暂停历史结果切换".into());
         }
@@ -971,18 +1244,10 @@ impl Worker {
         let converged = run.converged;
         let inlets_k = run.inlets_k;
         let start = Instant::now();
-        let folder = Pinned::new(run.output_dir.clone())?;
-        let n = run
-            .output_dir
-            .join("metrics.json")
-            .metadata()
-            .map_err(io_error)?
-            .len();
-        if n > MAX_FRAME as u64 {
-            return Err("指标记录过大".into());
-        }
-        let report: Value = serde_json::from_slice(&folder.read("metrics.json", n as usize)?)
-            .map_err(|_| "指标文件无效")?;
+        let pins = checked_output(&run.output_dir)?;
+        let folder = pins.last().ok_or("结果目录无效")?;
+        let _h5 = folder.result_file()?;
+        let report = read_metrics(folder)?;
         let result = report["source_result_id"]
             .as_str()
             .ok_or("指标缺少结果标识")?;
@@ -1090,8 +1355,23 @@ impl Worker {
         Ok(&self.completed_run(id)?.output_dir)
     }
     pub fn show_files(&self, job_id: Option<&str>) -> Reply<()> {
+        self.history_idle()?;
+        let id = job_id.ok_or("请选择已核验的结果")?;
+        let path = self.result_directory(Some(id))?;
+        let pins = checked_output(path)?;
+        let dir = pins.last().ok_or("结果目录无效")?;
+        let _h5 = dir.result_file()?;
+        let report = read_metrics(dir)?;
+        if self
+            .completed_run(id)?
+            .result_id
+            .as_deref()
+            .is_none_or(|r| report["source_result_id"] != r)
+        {
+            return Err("指标与已登记结果不匹配".into());
+        }
         std::process::Command::new("explorer.exe")
-            .arg(self.result_directory(job_id)?)
+            .arg(path)
             .spawn()
             .map_err(io_error)?;
         Ok(())
@@ -1156,6 +1436,30 @@ mod tests {
         w.status();
         w.completed.get_mut(id).unwrap().result_id = Some(format!("result-{id}"));
         w.status();
+    }
+    #[tokio::test]
+    async fn finite_history_registry_rejects_untrusted_locations() {
+        let mut w = mock_worker();
+        for n in 1..=10 {
+            w.seq = n;
+            complete(&mut w, &format!("job-{n}"), true);
+        }
+        assert_eq!(w.completed.len(), 8);
+        assert!(w.completed_run("job-1").is_err());
+        assert!(w.completed_run("job-10").is_ok());
+        let id = uuid().unwrap();
+        for sid in [
+            "..",
+            "C:/tmp",
+            "a-1",
+            &format!("{id}-3:1"),
+            &format!("{id}-0"),
+        ] {
+            assert!(archive_path(&json!({"session_id":sid,"request_id":id})).is_err());
+        }
+        assert!(
+            archive_path(&json!({"session_id":format!("{id}-123"),"request_id":"../a"})).is_err()
+        );
     }
     #[tokio::test]
     async fn completed_runs_are_bound_to_their_own_directory_and_identity() {

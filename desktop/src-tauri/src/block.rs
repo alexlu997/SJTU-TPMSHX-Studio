@@ -105,6 +105,10 @@ impl Pinned {
         let resolved = String::from_utf16(&final_name(&self.handle)?).map_err(|_| ACCESS)?;
         Ok(PathBuf::from(resolved.strip_prefix(r"\\?\").ok_or(ACCESS)?))
     }
+    pub fn result_file(&self) -> Reply<File> {
+        self.child("results.h5", false, false)
+            .map_err(|_| "结果文件缺失或为非法链接（results.h5）".into())
+    }
     pub fn read_bounded(&self, name: &str) -> Reply<Vec<u8>> {
         let mut buf = Vec::new();
         let max = 16 * 1024 * 1024;

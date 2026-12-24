@@ -231,10 +231,21 @@ def reconnect(ui, peer, child=None):
     ui.pids.add(ui.worker)
     assert ui.generation != old and not before.exists() and peer.is_dir()
     assert_error(ui, "rpc('job',{action:'status',generation:"+str(old)+"})", '断开')
-    assert ui.js("!q('[data-job]')")
+    ui.until(f"document.querySelectorAll('[data-job]').length==={len(history)}")
+    assert ui.js("[...document.querySelectorAll('[data-job]')].map(b=>b.dataset.job)") == history
     for job in history:
-        assert_error(ui, "rpc('describe',{id:'"+job+"'})", '本次会话')
-        assert_error(ui, "rpc('show_files',{jobId:'"+job+"'})", '本次会话')
+        for method, key in [('describe', 'id'), ('show_files', 'jobId')]:
+            assert_error(ui, f"rpc('{method}',{{{key}:'{job}',generation:{old}}})", '断开')
+            assert_error(ui, f"rpc('{method}',{{{key}:'{job}'}})", '本次会话')
+    if history:
+        item = ui.js("rpc('history_list',{visibility:'visible'}).then(x=>x.items.find(r=>r.state==='completed'))")
+        assert item['job_id'] == history[0]
+        ref = json.dumps(dict(jobId=history[0], rowVersion=item['row_version']))
+        opened = ui.js(f"rpc('history_open',{ref})")
+        d = ui.js("rpc('describe',{id:'"+history[0]+"'}).then(x=>x.descriptor)")
+        assert d['result_id'] == opened['result_id'] and d['resource_id']+'.bin' not in orphan_files
+        assert ui.js("rpc('fields',{id:'"+d['resource_id']+"',discard:false}).then(x=>x.byteLength)") == d['byte_length']
+        assert not list(session_dir(ui, peer).glob('*.bin'))
     return dict(message=message, form=form, orphan=orphan_files, generation=ui.generation,
                 worker=ui.worker, retired=history)
 
@@ -309,6 +320,7 @@ def check_drawers(ui):
         rows.append(dict(width=width, height=height, canvas=canvas))
         if width >= 1120:
             assert ui.js("!!q('nav')&&!!q('aside')&&!q('.drawer')")
+            assert ui.js("[...document.querySelectorAll('nav,.history,aside,.scroll')].every(e=>e.scrollWidth<=e.clientWidth)")
             continue
         assert canvas >= 890 and ui.js("!q('nav')&&!q('aside')")
         ui.js("hit('.surface canvas',.5,.5)")
@@ -318,6 +330,7 @@ def check_drawers(ui):
             ui.js(f"q('{trigger}').focus();q('{trigger}').click()")
             ui.until(f"q('dialog:modal')&&document.activeElement===q('{target}')")
             assert ui.js("!!q('nav')!==!!q('aside')")
+            assert ui.js("[...document.querySelectorAll('dialog,nav,.history,aside,.scroll')].every(e=>e.scrollWidth<=e.clientWidth)")
             if trigger == '.status button':
                 assert ui.js("q('.scale .pointer').dataset.kelvin===q('.reading').dataset.exact")
                 ui.js("q('.readings h3 button').click()")

@@ -50,13 +50,15 @@ impl Tree {
             let h = self.0.as_raw_handle();
             if TerminateJobObject(h, 1) != 0 {
                 let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-                while QueryInformationJobObject(
-                    h,
-                    JobObjectBasicAccountingInformation,
-                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    std::ptr::null_mut(),
-                ) != 0
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline
+                    && QueryInformationJobObject(
+                        h,
+                        JobObjectBasicAccountingInformation,
+                        (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                        size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                        std::ptr::null_mut(),
+                    ) != 0
                     && info.ActiveProcesses > 0
                 {
                     std::thread::sleep(std::time::Duration::from_millis(10));

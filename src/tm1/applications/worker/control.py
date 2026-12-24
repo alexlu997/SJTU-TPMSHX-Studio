@@ -236,6 +236,7 @@ class Service:
                 args.desktop_workspace,
                 args.desktop_session,
                 self.build_fingerprint,
+                allow_rebuild=True,
                 lock_held=bool(getattr(args, 'desktop_lock_held', False)),
             )
         self.store = JobStore(args.job_store)
@@ -269,12 +270,12 @@ class Service:
             child.close_input()
 
     def snapshot_for_result(self, job_id):
-        if job_id in self.store.jobs:
-            return self.store.jobs[job_id].snapshot()
         if self.history is not None:
             auth = self.history.authorized_snapshot(job_id)
             if auth is not None:
                 return auth
+        if job_id in self.store.jobs:
+            return self.store.jobs[job_id].snapshot()
         raise ProtocolError(-32000, 'job.not_found', 'Job not found', job_id=job_id)
 
     def _record_settled(self, job):

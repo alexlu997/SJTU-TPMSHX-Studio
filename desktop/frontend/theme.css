@@ -799,7 +799,7 @@ details p {
   .drawer :is(nav, aside) {width: 100%; height: 100%; margin: 0; border: 0; border-radius: 0;}
   .drawer nav {padding: 10px; gap: 6px; font-size: 12px;}
   .drawer nav .setup {height: 32px; margin-right: 44px; font-size: 12px;}
-  .drawer .history button {padding: 7px 8px 7px 12px; font-size: 11.5px;}
+  .drawer .history-row > button[aria-pressed] {padding: 7px 8px 7px 12px; font-size: 11.5px;}
   .close-history {position: absolute; right: 10px; top: 10px; height: 32px;}
   .drawer .tools {height: 38px; min-height: 0; padding: 0 12px; font-size: 12.5px;}
   .drawer .tools button {margin-left: auto; height: 26px;}
@@ -891,7 +891,7 @@ details p {
   }
 }
 
-/* Session history */
+/* Workspace history */
 nav {
   width: clamp(184px, 15vw, 212px);
   padding: 0 10px;
@@ -940,7 +940,7 @@ nav > strong {
   line-height: 1.75;
   padding: var(--space-xs) 6px;
 }
-.history button {
+.history-row > button[aria-pressed] {
   width: 100%;
   height: auto;
   display: flex;
@@ -976,6 +976,40 @@ nav > strong {
 .run-badges small::before {width: 5px; height: 5px;}
 .run-badges .ok {color: var(--ok); background: #eaf7f1;}
 .run-badges .caution {color: var(--warn); background: #fff4df;}
+.result-view {display: contents;}
+.history-filter, .history .more, .history-undo {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex: none;
+  min-height: 28px;
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--accent-main);
+}
+.history-filter small {margin-left: auto;}
+.history-undo {background: var(--accent-soft); border-radius: var(--radius-control); flex-wrap: wrap;}
+.history-undo button {height: 28px; margin-left: auto; color: inherit; padding: 0 3px;}
+.history-row {position: relative; margin-bottom: var(--space-sm);}
+.history-row .visibility {
+  position: absolute;
+  right: 3px;
+  top: 4px;
+  height: 26px;
+  width: 26px;
+  padding: 0;
+  color: var(--text-muted);
+}
+.history-row .visibility svg {width: 14px; height: 14px;}
+.history-row .run-title {padding-right: 22px;}
+.history-row .run-badges {gap: 3px; flex-wrap: wrap;}
+.history-row > button[aria-pressed] {margin-bottom: 0; overflow-wrap: anywhere; white-space: normal; text-align: left;}
+.history-row .run-title strong {white-space: nowrap;}
+.history-detail, .history p {overflow-wrap: anywhere;}
+.history-detail {display: grid; gap: 8px; padding: 14px 0; line-height: 1.6;}
+.history-detail p[role=alert] {color: var(--warn);}
+[data-load-case] {font-size: 13px; color: var(--accent-main); background: var(--accent-soft);}
+.scroll > [data-load-case] {display: flex; width: calc(100% - 32px); margin: 6px 16px;}
 .history b {
   font-family: var(--font-mono);
   color: var(--accent-main);
@@ -1003,7 +1037,7 @@ nav > strong {
     width: 164px;
     padding: 0 5px;
   }
-  .history button {
+  .history-row > button[aria-pressed] {
     padding: 8px 4px 8px 11px;
     font-size: 12px;
   }
