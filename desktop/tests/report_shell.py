@@ -392,7 +392,7 @@ def faults(app, lab, ids, report):
         ui.until("!q('dialog')")
         menu(ui, '[data-health=truncated]')
         assert ui.js("!q('[data-visibility],[data-clear]')&&text('.rp-menu').includes('只读')")
-        ui.js("q('.rp-welcome h1').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
+        ui.js("q('.rp-damaged h2').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
         ui.until("!q('.rp-menu')")
         create(ui, 4)
         menu(ui, '.rp-selected')

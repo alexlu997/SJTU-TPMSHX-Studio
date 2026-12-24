@@ -384,6 +384,8 @@ def check_policy(report):
         send('用空气二维预设直接计算', 'propose_case', dict(preset='air-2d', changes=[]))
         ui.until("q('[data-facts]')", 90)
         assert ui.js("text('[data-q]').endsWith(' W/m')&&q('[data-verdict]').dataset.verdict==='eligible'")
+        direct_q = ui.js("text('[data-q]')")
+        assert direct_q == '31,145.09 W/m'
         assert ui.js("q('[data-policy]').value==='ask'")
         job = ui.js("q('[data-facts]').dataset.facts")
         ui.until("q('.rp-refer select option:not([disabled])')")
@@ -414,7 +416,7 @@ def check_policy(report):
         assert len(history_state(ui.v1)) == 2 and any(row[2] == 'cancelled' for row in history_state(ui.v1))
         report['stopConfirmation'] = True
         audit(ui, report)
-        report.update(policy=dict(warningsRequireApproval=True, directQ=ui.js("text('[data-q]')"),
+        report.update(policy=dict(warningsRequireApproval=True, directQ=direct_q,
                                   readSelected=True, refusedUnselected=True, missingFixtureRefused=True))
         ui.stop()
     finally:
