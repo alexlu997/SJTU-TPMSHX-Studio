@@ -1,22 +1,25 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
+import ctypes
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sqlite3
 import stat
+import threading
 from typing import Any
 from uuid import uuid4
 
-from tm1.applications.protocol.framing import ProtocolError
+from tm1.applications.protocol.framing import MAX_FRAME, ProtocolError, decode_json, encode
 from tm1.applications.worker.case_config import decode_desktop_config
 from tm1.applications.worker.job_store import TERMINAL, compact, publish, utc_now
 from tm1.file_io.output_lock import LockBusy, hold_lock
-from tm1.file_io.text_file import read_json
 
 SCHEMA_VERSION = 1
 RECORD_FORMAT = 'tm1.history-record/1'
@@ -32,7 +35,144 @@ DESKTOP_CHECKPOINT_INTERVAL_S = 60
 
 _UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 _SESSION_RE = re.compile(r'^[0-9a-f-]{8,64}-[0-9]+$')
+_FILE_ATTRIBUTE_DIRECTORY = 0x0010
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_FRAME_ID_MARGIN_BYTES = 4096
+
+if os.name == 'nt':
+    import ctypes.wintypes as _wt
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ('dwFileAttributes', _wt.DWORD),
+            ('ftCreationTime', _wt.FILETIME),
+            ('ftLastAccessTime', _wt.FILETIME),
+            ('ftLastWriteTime', _wt.FILETIME),
+            ('dwVolumeSerialNumber', _wt.DWORD),
+            ('nFileSizeHigh', _wt.DWORD),
+            ('nFileSizeLow', _wt.DWORD),
+            ('nNumberOfLinks', _wt.DWORD),
+            ('nFileIndexHigh', _wt.DWORD),
+            ('nFileIndexLow', _wt.DWORD),
+        ]
+
+    _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    _CreateFileW = _k32.CreateFileW
+    _CreateFileW.argtypes = [_wt.LPCWSTR, _wt.DWORD, _wt.DWORD, ctypes.c_void_p, _wt.DWORD, _wt.DWORD, _wt.HANDLE]
+    _CreateFileW.restype = _wt.HANDLE
+    _CloseHandle = _k32.CloseHandle
+    _CloseHandle.argtypes = [_wt.HANDLE]
+    _CloseHandle.restype = _wt.BOOL
+    _GetFileInformationByHandle = _k32.GetFileInformationByHandle
+    _GetFileInformationByHandle.argtypes = [_wt.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    _GetFileInformationByHandle.restype = _wt.BOOL
+    _GetFinalPathNameByHandleW = _k32.GetFinalPathNameByHandleW
+    _GetFinalPathNameByHandleW.argtypes = [_wt.HANDLE, _wt.LPWSTR, _wt.DWORD, _wt.DWORD]
+    _GetFinalPathNameByHandleW.restype = _wt.DWORD
+    _INVALID_HANDLE_VALUE = _wt.HANDLE(-1).value
+    _GENERIC_READ = 0x80000000
+    _FILE_READ_ATTRIBUTES = 0x0080
+    _SYNCHRONIZE = 0x00100000
+    _FILE_SHARE_READ = 0x00000001
+    _FILE_SHARE_WRITE = 0x00000002
+    _OPEN_EXISTING = 3
+    _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+
+def _win_final_path(handle: Any) -> str:
+    size = 512
+    while True:
+        buf = ctypes.create_unicode_buffer(size)
+        n = _GetFinalPathNameByHandleW(handle, buf, size, 0)
+        if n == 0:
+            err = ctypes.get_last_error()
+            raise OSError(err, f'GetFinalPathNameByHandleW failed (winerr={err})')
+        if n < size:
+            return buf.value[:n]
+        size = n + 1
+
+
+def _win_pin_directory(path: Path, job_id: str | None = None) -> tuple[Any, str]:
+    details = {'job_id': job_id} if job_id else {}
+    handle = _CreateFileW(
+        str(path),
+        _FILE_READ_ATTRIBUTES | _SYNCHRONIZE,
+        _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+        None,
+        _OPEN_EXISTING,
+        _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle == _INVALID_HANDLE_VALUE:
+        err = ctypes.get_last_error()
+        if err in (2, 3):
+            raise ProtocolError(-32000, 'history.missing', f'Workspace directory is missing: {path.name}.', **details)
+        raise ProtocolError(
+            -32000, 'history.path_invalid',
+            f'Cannot pin workspace directory {path.name} (winerr={err}).',
+            **details,
+        )
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _GetFileInformationByHandle(handle, ctypes.byref(info)):
+            err = ctypes.get_last_error()
+            raise ProtocolError(-32000, 'history.path_invalid', f'Directory inspection failed (winerr={err}).', **details)
+        if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ProtocolError(-32000, 'history.path_invalid', f'Symlink or reparse point rejected: {path.name}.', **details)
+        if not (info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY):
+            raise ProtocolError(-32000, 'history.path_invalid', f'Expected directory: {path.name}.', **details)
+        final_path = _win_final_path(handle)
+        return handle, final_path
+    except Exception:
+        _CloseHandle(handle)
+        raise
+
+
+def _win_pin_file(path: Path, job_id: str | None = None) -> tuple[Any, str]:
+    details = {'job_id': job_id} if job_id else {}
+    handle = _CreateFileW(
+        str(path),
+        _GENERIC_READ,
+        _FILE_SHARE_READ,
+        None,
+        _OPEN_EXISTING,
+        _FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle == _INVALID_HANDLE_VALUE:
+        err = ctypes.get_last_error()
+        if err in (2, 3):
+            raise ProtocolError(-32000, 'history.missing', f'Archive file is missing: {path.name}.', **details)
+        raise ProtocolError(
+            -32000, 'history.path_invalid',
+            f'Cannot pin archive file {path.name} (winerr={err}).',
+            **details,
+        )
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _GetFileInformationByHandle(handle, ctypes.byref(info)):
+            err = ctypes.get_last_error()
+            raise ProtocolError(-32000, 'history.path_invalid', f'File inspection failed (winerr={err}).', **details)
+        if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ProtocolError(-32000, 'history.path_invalid', f'Symlink or reparse point rejected: {path.name}.', **details)
+        if info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY:
+            raise ProtocolError(-32000, 'history.path_invalid', f'Expected regular file: {path.name}.', **details)
+        if info.nNumberOfLinks != 1:
+            raise ProtocolError(-32000, 'history.path_invalid', f'Hardlinked file rejected: {path.name}.', **details)
+        final_path = _win_final_path(handle)
+        return handle, final_path
+    except Exception:
+        _CloseHandle(handle)
+        raise
+
+
+def _resolve_root_final_path(root: Path) -> str:
+    if os.name == 'nt':
+        handle, final_path = _win_pin_directory(root)
+        _CloseHandle(handle)
+        return final_path
+    return str(root.resolve())
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
@@ -86,26 +226,203 @@ def _require_pos_int(value: Any, path: str, *, max_value: int | None = None) -> 
     return value
 
 
-def _read_bounded_json(root: Path, path: Path) -> Any:
+def _require_local_regular_file(root: Path, path: Path) -> os.stat_result:
     _ensure_local_subtree(root, path)
-    st = os.lstat(path)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise ProtocolError(-32000, 'history.missing', f'Expected file is missing: {path.name}.') from exc
     if not stat.S_ISREG(st.st_mode):
-        raise ProtocolError(-32000, 'history.invalid', 'Expected regular JSON file.')
+        raise ProtocolError(-32000, 'history.invalid', f'Expected regular file: {path.name}.')
+    if st.st_nlink != 1:
+        raise ProtocolError(-32000, 'history.path_invalid', f'Hardlinked file rejected: {path.name}.')
+    return st
+
+
+def _read_bounded_json(root: Path, path: Path) -> Any:
+    st = _require_local_regular_file(root, path)
     if st.st_size > MAX_META_FILE_BYTES:
         raise ProtocolError(-32000, 'history.invalid', 'Metadata file exceeds size limit.')
-    return read_json(path)
+    try:
+        return decode_json(path.read_bytes())
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ProtocolError(-32000, 'history.invalid', f'Invalid JSON metadata in {path.name}: {exc}') from exc
 
 
-def _sha256_file(root: Path, path: Path) -> str:
-    _ensure_local_subtree(root, path)
-    st = os.lstat(path)
-    if not stat.S_ISREG(st.st_mode):
-        raise ProtocolError(-32000, 'history.invalid', 'Expected regular file for digest.')
+def _sha256_file_raw(path: Path) -> str:
     h = hashlib.sha256()
     with path.open('rb') as stream:
         while chunk := stream.read(1 << 20):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _sha256_file(root: Path, path: Path) -> str:
+    _require_local_regular_file(root, path)
+    return _sha256_file_raw(path)
+
+
+def _merge_visibility(root_job_id: str, *candidates: tuple[bool, int] | None) -> tuple[bool, int]:
+    """Merge visibility evidence from DB, pending intents, and disk; reject same-version conflicts."""
+    by_version: dict[int, bool] = {}
+    for item in candidates:
+        if item is None:
+            continue
+        hidden, ver = item
+        if ver in by_version and by_version[ver] != hidden:
+            raise ProtocolError(
+                -32000, 'history.visibility_corrupt',
+                f'Conflicting visibility flags at row_version {ver} for {root_job_id}.',
+                root_job_id=root_job_id,
+            )
+        by_version[ver] = hidden
+    if not by_version:
+        return (False, 1)
+    max_ver = max(by_version)
+    return (by_version[max_ver], max_ver)
+
+
+@contextmanager
+def open_verified_archive_outputs(job_snapshot: dict[str, Any]):
+    """Pin and verify archive outputs in the query thread before reading HDF5 or metrics."""
+    arc = job_snapshot.get('_archive')
+    job_id = job_snapshot['job_id']
+    if arc is None:
+        outputs = job_snapshot.get('outputs') or {}
+        result_raw, metrics_raw = outputs.get('result'), outputs.get('metrics')
+        if not result_raw or not metrics_raw:
+            raise ProtocolError(
+                -32000, 'result.missing',
+                'Completed job is missing registered result or metrics output.',
+                job_id=job_id,
+            )
+        result_path, metrics_path = Path(result_raw), Path(metrics_raw)
+        if not result_path.is_file() or not metrics_path.is_file():
+            raise ProtocolError(
+                -32000, 'result.missing',
+                'Registered result or metrics file does not exist.',
+                job_id=job_id,
+            )
+        yield result_path, metrics_path
+        return
+
+    revoke = arc['revoke']
+    handles: list[Any] = []
+    fds: list[int] = []
+    try:
+        root = Path(arc['root'])
+        sid = _require_session_id(arc['session_id'])
+        rid = _require_uuid(arc['request_id'], 'request_id')
+        dir_chain = [
+            root,
+            root / 'v1',
+            root / 'v1' / 'runs',
+            root / 'v1' / 'runs' / sid,
+            root / 'v1' / 'runs' / sid / f'run-{rid}',
+        ]
+        out_dir = dir_chain[-1]
+        res_path = out_dir / 'results.h5'
+        met_path = out_dir / 'metrics.json'
+
+        if os.name == 'nt':
+            prev_final = ''
+            expected_root_final = arc['root_final_path']
+            for idx, dpath in enumerate(dir_chain):
+                dh, final_d = _win_pin_directory(dpath, job_id=job_id)
+                handles.append(dh)
+                if idx == 0:
+                    if os.path.normcase(final_d) != os.path.normcase(expected_root_final):
+                        raise ProtocolError(
+                            -32000, 'history.path_invalid',
+                            'Workspace root redirected after authorization.',
+                            job_id=job_id,
+                        )
+                else:
+                    expected_child = prev_final.rstrip('\\') + '\\' + dpath.name
+                    if os.path.normcase(final_d) != os.path.normcase(expected_child):
+                        raise ProtocolError(
+                            -32000, 'history.path_invalid',
+                            f'Archive directory redirected: {dpath.name}.',
+                            job_id=job_id,
+                        )
+                prev_final = final_d
+
+            out_final = prev_final.rstrip('\\')
+            for fpath, expected_name in ((res_path, 'results.h5'), (met_path, 'metrics.json')):
+                fh, final_f = _win_pin_file(fpath, job_id=job_id)
+                handles.append(fh)
+                if os.path.normcase(final_f) != os.path.normcase(out_final + '\\' + expected_name):
+                    raise ProtocolError(
+                        -32000, 'history.path_invalid',
+                        f'Archive file redirected outside workspace: {expected_name}.',
+                        job_id=job_id,
+                    )
+        else:
+            o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
+            o_directory = getattr(os, 'O_DIRECTORY', 0)
+            for dpath in dir_chain:
+                if _is_reparse_or_symlink(dpath):
+                    raise ProtocolError(-32000, 'history.path_invalid', f'Symlink rejected: {dpath.name}.', job_id=job_id)
+                try:
+                    dfd = os.open(dpath, os.O_RDONLY | o_nofollow | o_directory)
+                except FileNotFoundError as exc:
+                    raise ProtocolError(-32000, 'history.missing', f'Workspace directory missing: {dpath.name}.', job_id=job_id) from exc
+                except OSError as exc:
+                    raise ProtocolError(-32000, 'history.path_invalid', f'Directory open failed: {dpath.name}.', job_id=job_id) from exc
+                fds.append(dfd)
+            for fpath in (res_path, met_path):
+                if _is_reparse_or_symlink(fpath):
+                    raise ProtocolError(-32000, 'history.path_invalid', f'Symlink rejected: {fpath.name}.', job_id=job_id)
+                try:
+                    ffd = os.open(fpath, os.O_RDONLY | o_nofollow)
+                except FileNotFoundError as exc:
+                    raise ProtocolError(-32000, 'history.missing', f'Archive file missing: {fpath.name}.', job_id=job_id) from exc
+                except OSError as exc:
+                    raise ProtocolError(-32000, 'history.path_invalid', f'File open failed: {fpath.name}.', job_id=job_id) from exc
+                fds.append(ffd)
+                st = os.fstat(ffd)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    raise ProtocolError(-32000, 'history.path_invalid', f'Non-regular or hardlinked file: {fpath.name}.', job_id=job_id)
+            if str(root.resolve()) != arc['root_final_path'] or out_dir.resolve() != (root.resolve() / 'v1' / 'runs' / sid / f'run-{rid}'):
+                raise ProtocolError(-32000, 'history.path_invalid', 'Archive path redirected outside workspace.', job_id=job_id)
+
+        # Verify sealed archive digests on the pinned files before exposing paths to readers.
+        expected_res_sha = arc.get('result_sha256')
+        if expected_res_sha and _sha256_file_raw(res_path) != expected_res_sha:
+            raise ProtocolError(
+                -32000, 'result.invalid',
+                'Saved results.h5 digest disagrees with recorded archive.',
+                job_id=job_id,
+            )
+        expected_met_sha = arc.get('metrics_sha256')
+        if expected_met_sha and _sha256_file_raw(met_path) != expected_met_sha:
+            raise ProtocolError(
+                -32000, 'result.invalid',
+                'Saved metrics.json digest disagrees with recorded archive.',
+                job_id=job_id,
+            )
+    except ProtocolError:
+        revoke()
+        for h in reversed(handles):
+            _CloseHandle(h)
+        for fd in reversed(fds):
+            os.close(fd)
+        raise
+    except Exception as exc:
+        revoke()
+        for h in reversed(handles):
+            _CloseHandle(h)
+        for fd in reversed(fds):
+            os.close(fd)
+        raise ProtocolError(-32000, 'history.path_invalid', f'Archive output verification failed: {exc}', job_id=job_id) from exc
+
+    try:
+        yield res_path, met_path
+    finally:
+        for h in reversed(handles):
+            _CloseHandle(h)
+        for fd in reversed(fds):
+            os.close(fd)
 
 
 def collect_build_fingerprint(args: Any) -> dict[str, Any]:
@@ -316,6 +633,7 @@ class HistoryStore:
         self.db_path = self.v1_dir / 'history.sqlite3'
         self._lock_cm = None
         self._conn: sqlite3.Connection | None = None
+        self._auth_lock = threading.Lock()
         self._authorized: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
         if _is_reparse_or_symlink(self.root):
@@ -324,6 +642,7 @@ class HistoryStore:
         self.v1_dir.mkdir(exist_ok=True)
         self.runs_dir.mkdir(exist_ok=True)
         _ensure_local_subtree(self.root, self.runs_dir)
+        self._root_final_path = _resolve_root_final_path(self.root)
 
         if not lock_held:
             lock_path = self.root / 'worker.lock'
@@ -384,7 +703,8 @@ class HistoryStore:
             raise ProtocolError(-32000, 'history.corrupt', f'History database is corrupted: {exc}.') from exc
 
     def close(self) -> None:
-        self._authorized.clear()
+        with self._auth_lock:
+            self._authorized.clear()
         if self._conn is not None:
             try:
                 self._conn.close()
@@ -1095,9 +1415,18 @@ class HistoryStore:
         if entry is None or int(entry['row_version']) != ver:
             raise ProtocolError(-32000, 'history.conflict', 'History entry version mismatch.', job_id=jid)
         rec = _read_bounded_json(self.root, self.job_dir(attempt['session_id'], jid) / 'history.json')
-        if not isinstance(rec, dict) or rec.get('job_id') != jid:
+        if (not isinstance(rec, dict)
+                or rec.get('format') != RECORD_FORMAT
+                or rec.get('job_id') != jid
+                or not isinstance(rec.get('config'), dict)):
             raise ProtocolError(-32000, 'history.invalid', 'Saved history parameters record is invalid.', job_id=jid)
-        return {
+        try:
+            decode_desktop_config(rec['config'])
+            if 'source' in rec:
+                _sanitize_source(rec['source'])
+        except (ProtocolError, TypeError, ValueError, KeyError) as exc:
+            raise ProtocolError(-32000, 'history.invalid', 'Saved history parameters record is invalid.', job_id=jid) from exc
+        response = {
             'number': int(entry['number']),
             'job_id': jid,
             'label': rec.get('label', entry['label']),
@@ -1105,12 +1434,23 @@ class HistoryStore:
             'config': rec['config'],
             'grid_summary': rec.get('grid_summary'),
         }
+        try:
+            encoded = encode({'jsonrpc': '2.0', 'id': '0' * 256, 'result': response})
+        except (ProtocolError, TypeError, ValueError) as exc:
+            raise ProtocolError(-32000, 'history.invalid', f'Saved parameters response cannot be encoded: {exc}', job_id=jid) from exc
+        if len(encoded) - 4 > MAX_FRAME - _FRAME_ID_MARGIN_BYTES:
+            raise ProtocolError(-32000, 'history.invalid', 'Saved parameters response exceeds protocol frame limit.', job_id=jid)
+        return response
+
+    def revoke_authorization(self, job_id: str) -> None:
+        with self._auth_lock:
+            self._authorized.pop(job_id, None)
 
     def open_result(self, *, job_id: str, row_version: int) -> dict[str, Any]:
         jid = _require_uuid(job_id, 'params.job_id')
         ver = _require_pos_int(row_version, 'params.row_version')
         # Revoke any stale authorization for this job before re-validating.
-        self._authorized.pop(jid, None)
+        self.revoke_authorization(jid)
         conn = self._db()
         attempt = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (jid,)).fetchone()
         if attempt is None:
@@ -1125,29 +1465,53 @@ class HistoryStore:
         request_id = attempt['request_id']
         jdir = self.job_dir(session_id, jid)
         out_dir = self.run_output_dir(session_id, request_id)
-        try:
-            rec = _read_bounded_json(self.root, jdir / 'history.json')
-        except ProtocolError:
-            raise
-        except Exception as exc:
-            raise ProtocolError(-32000, 'history.invalid', 'Saved history record could not be parsed.', job_id=jid) from exc
+        rec = _read_bounded_json(self.root, jdir / 'history.json')
         if (not isinstance(rec, dict)
                 or rec.get('format') != RECORD_FORMAT
                 or rec.get('job_id') != jid
+                or rec.get('root_job_id') != entry['root_job_id']
+                or rec.get('session_id') != session_id
+                or rec.get('request_id') != request_id
                 or not isinstance(rec.get('config'), dict)
                 or not isinstance(rec.get('resolved'), dict)
                 or not isinstance(rec.get('source'), dict)
                 or not isinstance(rec.get('inlets_k'), list)
                 or len(rec['inlets_k']) != 2
-                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0.0 for v in rec['inlets_k'])):
+                or any(
+                    isinstance(v, bool)
+                    or not isinstance(v, (int, float))
+                    or not math.isfinite(float(v))
+                    or float(v) <= 0.0
+                    for v in rec['inlets_k']
+                )):
             raise ProtocolError(-32000, 'history.invalid', 'Saved history record is missing required fields.', job_id=jid)
+        try:
+            _sanitize_source(rec['source'])
+            _, cfg_dim, _ = decode_desktop_config(rec['config'])
+            res_obj, res_dim, _ = decode_desktop_config(rec['resolved'])
+        except (ProtocolError, TypeError, ValueError, KeyError) as exc:
+            raise ProtocolError(-32000, 'history.invalid', f'Saved history config or source is invalid: {exc}', job_id=jid) from exc
+        if cfg_dim != res_dim:
+            raise ProtocolError(-32000, 'history.invalid', 'Saved config and resolved dimensions disagree.', job_id=jid)
+        canon_res = res_obj.to_dict()
+        expected_inlets = [float(canon_res['fluid_A']['T_in_K']), float(canon_res['fluid_B']['T_in_K'])]
+        if [float(rec['inlets_k'][0]), float(rec['inlets_k'][1])] != expected_inlets:
+            raise ProtocolError(
+                -32000, 'history.invalid',
+                'Saved inlets_k disagrees with resolved fluid inlet temperatures.',
+                job_id=jid,
+            )
         warnings_raw = rec.get('preflight_warnings', [])
         if not isinstance(warnings_raw, list):
             raise ProtocolError(-32000, 'history.invalid', 'Saved history preflight_warnings is invalid.', job_id=jid)
+        grid_summary = rec.get('grid_summary')
+        if grid_summary is not None and not isinstance(grid_summary, dict):
+            raise ProtocolError(-32000, 'history.invalid', 'Saved history grid_summary is invalid.', job_id=jid)
 
         res_path = _ensure_local_subtree(self.root, out_dir / 'results.h5')
         met_path = _ensure_local_subtree(self.root, out_dir / 'metrics.json')
         run_path = _ensure_local_subtree(self.root, out_dir / 'run.json')
+        _require_local_regular_file(self.root, res_path)
         metrics = _read_bounded_json(self.root, met_path)
         run_meta = _read_bounded_json(self.root, run_path)
         result_id = metrics.get('source_result_id') if isinstance(metrics, dict) else None
@@ -1157,10 +1521,10 @@ class HistoryStore:
             raise ProtocolError(-32000, 'result.identity_mismatch', 'Saved result_id disagrees with history index.', job_id=jid)
         if attempt['case_id'] and isinstance(run_meta, dict) and run_meta.get('case_id') != attempt['case_id']:
             raise ProtocolError(-32000, 'result.identity_mismatch', 'Saved case_id disagrees with history index.', job_id=jid)
-        if attempt['result_sha256']:
-            actual_sha = _sha256_file(self.root, res_path)
-            if actual_sha != attempt['result_sha256']:
-                raise ProtocolError(-32000, 'result.invalid', 'Saved results.h5 digest disagrees with recorded archive.', job_id=jid)
+        actual_sha = _sha256_file(self.root, res_path)
+        if attempt['result_sha256'] and actual_sha != attempt['result_sha256']:
+            raise ProtocolError(-32000, 'result.invalid', 'Saved results.h5 digest disagrees with recorded archive.', job_id=jid)
+        metrics_sha = _sha256_file(self.root, met_path)
 
         response = {
             'item': self._entry_summary(entry),
@@ -1170,29 +1534,57 @@ class HistoryStore:
             'request_id': request_id,
             'config': rec['config'],
             'resolved': rec['resolved'],
-            'inlets_k': rec['inlets_k'],
-            'grid_summary': rec.get('grid_summary'),
+            'inlets_k': [float(rec['inlets_k'][0]), float(rec['inlets_k'][1])],
+            'grid_summary': grid_summary,
             'preflight_warnings': warnings_raw,
             'source': rec['source'],
         }
-        # Publish read-only authorization ONLY after every check and response build succeed.
+        # Verify the full JSON-RPC reply encodes cleanly (finite numbers, <= MAX_FRAME) BEFORE authorizing.
+        try:
+            encoded = encode({'jsonrpc': '2.0', 'id': '0' * 256, 'result': response})
+        except (ProtocolError, TypeError, ValueError) as exc:
+            raise ProtocolError(
+                -32000, 'history.invalid',
+                f'History open response failed frame validation: {exc}',
+                job_id=jid,
+            ) from exc
+        if len(encoded) - 4 > MAX_FRAME - _FRAME_ID_MARGIN_BYTES:
+            raise ProtocolError(
+                -32000, 'history.invalid',
+                'History open response exceeds protocol frame budget.',
+                job_id=jid,
+            )
+
+        # Publish read-only authorization ONLY after every check and frame validation succeed.
         snapshot = {
             'job_id': jid,
             'route': attempt['route'],
             'state': 'completed',
             'outputs': {'result': str(res_path), 'metrics': str(met_path)},
+            '_archive': {
+                'root': self.root,
+                'root_final_path': self._root_final_path,
+                'session_id': session_id,
+                'request_id': request_id,
+                'result_id': result_id,
+                'result_sha256': actual_sha,
+                'metrics_sha256': metrics_sha,
+                'revoke': lambda j=jid: self.revoke_authorization(j),
+            },
         }
-        self._authorized[jid] = snapshot
-        self._authorized.move_to_end(jid)
-        while len(self._authorized) > MAX_AUTHORIZED_SNAPSHOTS:
-            self._authorized.popitem(last=False)
+        with self._auth_lock:
+            self._authorized[jid] = snapshot
+            self._authorized.move_to_end(jid)
+            while len(self._authorized) > MAX_AUTHORIZED_SNAPSHOTS:
+                self._authorized.popitem(last=False)
         return response
 
     def authorized_snapshot(self, job_id: str) -> dict[str, Any] | None:
-        hit = self._authorized.get(job_id)
-        if hit is not None:
-            self._authorized.move_to_end(job_id)
-        return hit
+        with self._auth_lock:
+            hit = self._authorized.get(job_id)
+            if hit is not None:
+                self._authorized.move_to_end(job_id)
+            return hit
 
     def resume_check(self, job_id: str, row_version: int) -> dict[str, Any]:
         jid = _require_uuid(job_id, 'params.job_id')
@@ -1270,20 +1662,19 @@ class HistoryStore:
 
     def rebuild(self) -> dict[str, Any]:
         """Rebuild history.sqlite3 from per-attempt history.json and visibility.json records."""
-        prior_vis: dict[str, tuple[bool, int]] = {}
+        prior_db_vis: dict[str, tuple[bool, int]] = {}
+        prior_intent_vis: dict[str, tuple[bool, int]] = {}
         if self._conn is not None:
             try:
                 for row in self._conn.execute('SELECT root_job_id, hidden, row_version FROM entries').fetchall():
-                    prior_vis[row['root_job_id']] = (bool(row['hidden']), int(row['row_version']))
+                    prior_db_vis[row['root_job_id']] = (bool(row['hidden']), int(row['row_version']))
                 for row in self._conn.execute(
                     'SELECT root_job_id, target_hidden, target_row_version FROM hidden_intents',
                 ).fetchall():
-                    prev = prior_vis.get(row['root_job_id'])
-                    target_ver = int(row['target_row_version'])
-                    if prev is None or target_ver >= prev[1]:
-                        prior_vis[row['root_job_id']] = (bool(row['target_hidden']), target_ver)
+                    prior_intent_vis[row['root_job_id']] = (bool(row['target_hidden']), int(row['target_row_version']))
             except sqlite3.DatabaseError:
-                prior_vis.clear()
+                prior_db_vis.clear()
+                prior_intent_vis.clear()
 
         records: list[dict[str, Any]] = []
         vis_map: dict[str, tuple[bool, int]] = {}
@@ -1337,6 +1728,24 @@ class HistoryStore:
                             )
                         vis_map[jdir.name] = (vdoc['hidden'], vdoc['row_version'])
 
+        # Group by logical number preserving original numbering and verify ALL visibility evidence
+        # BEFORE creating or replacing the database so conflicts leave the prior DB untouched.
+        records.sort(key=lambda r: (int(r['number']), int(r['attempt_no'])))
+        by_num: dict[int, list[dict[str, Any]]] = {}
+        for rec in records:
+            by_num.setdefault(int(rec['number']), []).append(rec)
+
+        all_roots = (
+            set(prior_db_vis)
+            | set(prior_intent_vis)
+            | set(vis_map)
+            | {group[0]['root_job_id'] for group in by_num.values()}
+        )
+        merged_vis: dict[str, tuple[bool, int]] = {
+            rid: _merge_visibility(rid, prior_db_vis.get(rid), prior_intent_vis.get(rid), vis_map.get(rid))
+            for rid in all_roots
+        }
+
         tmp_db = self.v1_dir / f'history.rebuild-{uuid4().hex[:8]}.sqlite3'
         new_conn = sqlite3.connect(str(tmp_db), isolation_level=None)
         new_conn.row_factory = sqlite3.Row
@@ -1346,25 +1755,10 @@ class HistoryStore:
             new_conn.execute('BEGIN IMMEDIATE')
             _init_schema(new_conn)
 
-            # Group by logical number preserving original numbering.
-            records.sort(key=lambda r: (int(r['number']), int(r['attempt_no'])))
-            by_num: dict[int, list[dict[str, Any]]] = {}
-            for rec in records:
-                by_num.setdefault(int(rec['number']), []).append(rec)
-
             for num, group in sorted(by_num.items()):
                 root_rec = group[0]
                 root_id = root_rec['root_job_id']
-                file_vis = vis_map.get(root_id)
-                prev_vis = prior_vis.get(root_id)
-                if file_vis is not None and prev_vis is not None:
-                    hidden, rver = file_vis if file_vis[1] >= prev_vis[1] else prev_vis
-                elif file_vis is not None:
-                    hidden, rver = file_vis
-                elif prev_vis is not None:
-                    hidden, rver = prev_vis
-                else:
-                    hidden, rver = (False, 1)
+                hidden, rver = merged_vis.get(root_id, (False, 1))
                 cfg = root_rec['config']
                 dim = 3 if int(cfg['solver']['Nz']) >= 2 else 2
                 shape = (root_rec.get('grid_summary') or {}).get('actual_shape')
@@ -1449,7 +1843,8 @@ class HistoryStore:
             raise
 
         # Clear stale read-only authorizations and preserve prior DB before atomic swap.
-        self._authorized.clear()
+        with self._auth_lock:
+            self._authorized.clear()
         if self._conn is not None:
             self._conn.close()
             self._conn = None

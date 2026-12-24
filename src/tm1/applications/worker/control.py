@@ -546,9 +546,14 @@ def serve(reader, writer, args):
                 try:
                     result = catalog.handler(method)(service, **params)
                     message = dict(jsonrpc='2.0', id=identifier, result=result)
+                    frame = encode(message)
                 except Exception as error:
-                    message = _exception_reply(identifier, error)
-                service.client(_reply_frame(identifier, message))
+                    if method == 'history.open' and service.history is not None:
+                        jid = params.get('job_id')
+                        if isinstance(jid, str):
+                            service.history.revoke_authorization(jid)
+                    frame = _reply_frame(identifier, _exception_reply(identifier, error))
+                service.client(frame)
         return service.final_status
     finally:
         queries.put(None)

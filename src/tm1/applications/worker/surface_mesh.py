@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from hashlib import blake2b
 import math
-from pathlib import Path
 import threading
 from typing import Any
 
@@ -11,6 +10,7 @@ import numpy as np
 
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.applications.worker.field_exchange import SURFACE_MESH_CAP_BYTES
+from tm1.applications.worker.history_store import open_verified_archive_outputs
 from tm1.data_types.compute_config import ComputeConfig, _decode_canonical_settings
 from tm1.data_types.numeric_inputs import non_boolean_float
 from tm1.file_io.metrics_io import load_metrics
@@ -364,119 +364,110 @@ def export_surface_mesh(
         raise ProtocolError(-32000, 'result.not_ready',
                             'Surface mesh export requires a completed run.full or run.resume job.', job_id=job_id)
 
-    outputs = job_snapshot.get('outputs') or {}
-    result_raw, metrics_raw = outputs.get('result'), outputs.get('metrics')
-    if not result_raw or not metrics_raw:
-        raise ProtocolError(-32000, 'result.missing',
-                            'Completed job is missing registered result or metrics output.', job_id=job_id)
-    result_path, metrics_path = Path(result_raw), Path(metrics_raw)
-    if not result_path.is_file() or not metrics_path.is_file():
-        raise ProtocolError(-32000, 'result.missing',
-                            'Registered result or metrics file does not exist.', job_id=job_id)
+    with open_verified_archive_outputs(job_snapshot) as (result_path, metrics_path):
+        try:
+            header = load_result_header(result_path, include_model_parameters=False)
+            metrics = load_metrics(metrics_path)
+        except Exception as exc:
+            raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved result metadata.', job_id=job_id) from exc
 
-    try:
-        header = load_result_header(result_path, include_model_parameters=False)
-        metrics = load_metrics(metrics_path)
-    except Exception as exc:
-        raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved result metadata.', job_id=job_id) from exc
+        result_id = str(header.result_id)
+        if result_id != expected_result_id:
+            raise ProtocolError(-32000, 'result.identity_mismatch',
+                                'Expected result_id does not match saved result header.', job_id=job_id)
+        if str(metrics.source_result_id) != result_id:
+            raise ProtocolError(-32000, 'result.identity_mismatch',
+                                'Saved metrics source_result_id does not match saved result header.', job_id=job_id)
 
-    result_id = str(header.result_id)
-    if result_id != expected_result_id:
-        raise ProtocolError(-32000, 'result.identity_mismatch',
-                            'Expected result_id does not match saved result header.', job_id=job_id)
-    if str(metrics.source_result_id) != result_id:
-        raise ProtocolError(-32000, 'result.identity_mismatch',
-                            'Saved metrics source_result_id does not match saved result header.', job_id=job_id)
+        axis_order = list(header.grid.get('axis_order', ()))
+        if header.grid.get('length_unit') != 'm':
+            raise ProtocolError(-32000, 'result.invalid', 'Unsupported result grid length_unit.', job_id=job_id)
+        if axis_order == ['x', 'y']:
+            raise ProtocolError(-32000, 'geometry.not_3d', 'Surface mesh export requires a 3D result (Nz >= 2).', job_id=job_id)
+        if axis_order != ['x', 'y', 'z']:
+            raise ProtocolError(-32000, 'result.invalid', 'Unsupported result grid axis_order.', job_id=job_id)
 
-    axis_order = list(header.grid.get('axis_order', ()))
-    if header.grid.get('length_unit') != 'm':
-        raise ProtocolError(-32000, 'result.invalid', 'Unsupported result grid length_unit.', job_id=job_id)
-    if axis_order == ['x', 'y']:
-        raise ProtocolError(-32000, 'geometry.not_3d', 'Surface mesh export requires a 3D result (Nz >= 2).', job_id=job_id)
-    if axis_order != ['x', 'y', 'z']:
-        raise ProtocolError(-32000, 'result.invalid', 'Unsupported result grid axis_order.', job_id=job_id)
+        edges_m: list[np.ndarray] = []
+        centers_m_list: list[np.ndarray] = []
+        cell_shape: list[int] = []
+        for axis in axis_order:
+            widths = np.asarray(header.grid['d' + axis], dtype=np.float64)
+            stored_raw = header.grid.get(axis + '_edges')
+            if stored_raw is None:
+                raise ProtocolError(-32000, 'result.invalid', f'Missing stored grid edges on axis {axis}.', job_id=job_id)
+            stored_edges = np.asarray(stored_raw, dtype='<f8')
+            if widths.ndim != 1 or widths.size < 1 or not np.isfinite(widths).all() or np.any(widths <= 0.0):
+                raise ProtocolError(-32000, 'result.invalid', f'Invalid grid spacing on axis {axis}.', job_id=job_id)
+            if (stored_edges.ndim != 1 or stored_edges.size != widths.size + 1
+                    or not np.isfinite(stored_edges).all() or stored_edges[0] != 0.0
+                    or not np.all(np.diff(stored_edges) > 0.0)):
+                raise ProtocolError(-32000, 'result.invalid', f'Invalid stored grid edges on axis {axis}.', job_id=job_id)
+            reconstructed = np.r_[0.0, np.cumsum(widths)].astype('<f8', copy=False)
+            if not np.array_equal(stored_edges, reconstructed):
+                raise ProtocolError(-32000, 'result.invalid', f'Stored grid edges disagree with widths on axis {axis}.', job_id=job_id)
+            edges_m.append(stored_edges)
+            centers_m_list.append(0.5 * (stored_edges[:-1] + stored_edges[1:]))
+            cell_shape.append(int(widths.size))
 
-    edges_m: list[np.ndarray] = []
-    centers_m_list: list[np.ndarray] = []
-    cell_shape: list[int] = []
-    for axis in axis_order:
-        widths = np.asarray(header.grid['d' + axis], dtype=np.float64)
-        stored_raw = header.grid.get(axis + '_edges')
-        if stored_raw is None:
-            raise ProtocolError(-32000, 'result.invalid', f'Missing stored grid edges on axis {axis}.', job_id=job_id)
-        stored_edges = np.asarray(stored_raw, dtype='<f8')
-        if widths.ndim != 1 or widths.size < 1 or not np.isfinite(widths).all() or np.any(widths <= 0.0):
-            raise ProtocolError(-32000, 'result.invalid', f'Invalid grid spacing on axis {axis}.', job_id=job_id)
-        if (stored_edges.ndim != 1 or stored_edges.size != widths.size + 1
-                or not np.isfinite(stored_edges).all() or stored_edges[0] != 0.0
-                or not np.all(np.diff(stored_edges) > 0.0)):
-            raise ProtocolError(-32000, 'result.invalid', f'Invalid stored grid edges on axis {axis}.', job_id=job_id)
-        reconstructed = np.r_[0.0, np.cumsum(widths)].astype('<f8', copy=False)
-        if not np.array_equal(stored_edges, reconstructed):
-            raise ProtocolError(-32000, 'result.invalid', f'Stored grid edges disagree with widths on axis {axis}.', job_id=job_id)
-        edges_m.append(stored_edges)
-        centers_m_list.append(0.5 * (stored_edges[:-1] + stored_edges[1:]))
-        cell_shape.append(int(widths.size))
+        if cell_shape[2] < 2:
+            raise ProtocolError(-32000, 'geometry.not_3d', 'Surface mesh export requires a 3D result (Nz >= 2).', job_id=job_id)
+        domain_m = (float(edges_m[0][-1]), float(edges_m[1][-1]), float(edges_m[2][-1]))
+        centers_m = (centers_m_list[0], centers_m_list[1], centers_m_list[2])
 
-    if cell_shape[2] < 2:
-        raise ProtocolError(-32000, 'geometry.not_3d', 'Surface mesh export requires a 3D result (Nz >= 2).', job_id=job_id)
-    domain_m = (float(edges_m[0][-1]), float(edges_m[1][-1]), float(edges_m[2][-1]))
-    centers_m = (centers_m_list[0], centers_m_list[1], centers_m_list[2])
+        params = header.metadata.get('parameters')
+        if not isinstance(params, dict) and not hasattr(params, 'get'):
+            raise ProtocolError(-32000, 'result.invalid', 'Saved result is missing geometry parameters.', job_id=job_id)
+        topology = str(params.get('tpms_type', ''))
+        if topology not in TOPOLOGIES:
+            raise ProtocolError(-32000, 'result.invalid', f'Unsupported saved TPMS topology: {topology!r}.', job_id=job_id)
+        if 'delta_levelset' not in params or params.get('delta_levelset') is None:
+            raise ProtocolError(-32000, 'result.invalid', 'Saved result is missing delta_levelset.', job_id=job_id)
+        try:
+            delta = non_boolean_float(params['delta_levelset'])
+        except (TypeError, ValueError) as exc:
+            raise ProtocolError(-32000, 'result.invalid', 'Invalid saved delta_levelset.', job_id=job_id) from exc
+        if not math.isfinite(delta) or any(v > _F32_MAX for v in domain_m):
+            raise ProtocolError(-32000, 'result.invalid', 'Saved delta_levelset and domain extents must be finite.', job_id=job_id)
 
-    params = header.metadata.get('parameters')
-    if not isinstance(params, dict) and not hasattr(params, 'get'):
-        raise ProtocolError(-32000, 'result.invalid', 'Saved result is missing geometry parameters.', job_id=job_id)
-    topology = str(params.get('tpms_type', ''))
-    if topology not in TOPOLOGIES:
-        raise ProtocolError(-32000, 'result.invalid', f'Unsupported saved TPMS topology: {topology!r}.', job_id=job_id)
-    if 'delta_levelset' not in params or params.get('delta_levelset') is None:
-        raise ProtocolError(-32000, 'result.invalid', 'Saved result is missing delta_levelset.', job_id=job_id)
-    try:
-        delta = non_boolean_float(params['delta_levelset'])
-    except (TypeError, ValueError) as exc:
-        raise ProtocolError(-32000, 'result.invalid', 'Invalid saved delta_levelset.', job_id=job_id) from exc
-    if not math.isfinite(delta) or any(v > _F32_MAX for v in domain_m):
-        raise ProtocolError(-32000, 'result.invalid', 'Saved delta_levelset and domain extents must be finite.', job_id=job_id)
+        def _check_selection(sel, expected_unit: str, label: str) -> np.ndarray:
+            if str(sel.source_result_id) != result_id:
+                raise ProtocolError(-32000, 'result.identity_mismatch', f'{label} identity disagrees with header.', job_id=job_id)
+            if sel.name != label or sel.unit != expected_unit or sel.association != 'cell' or list(sel.axes) != axis_order or list(sel.shape) != cell_shape:
+                raise ProtocolError(-32000, 'result.invalid', f'{label} layout disagrees with header.', job_id=job_id)
+            if (sel.grid.get('length_unit') != 'm'
+                    or list(sel.grid.get('axis_order', ())) != axis_order
+                    or any(not np.array_equal(np.asarray(sel.grid.get(ax + '_edges'), dtype='<f8'), ed)
+                           for ax, ed in zip(axis_order, edges_m))):
+                raise ProtocolError(-32000, 'result.invalid', f'{label} grid edges disagree with header.', job_id=job_id)
+            arr = np.ascontiguousarray(sel.values, dtype=np.float64)
+            if not np.isfinite(arr).all():
+                raise ProtocolError(-32000, 'result.invalid', f'{label} contains non-finite values.', job_id=job_id)
+            return arr
 
-    def _check_selection(sel, expected_unit: str, label: str) -> np.ndarray:
-        if str(sel.source_result_id) != result_id:
-            raise ProtocolError(-32000, 'result.identity_mismatch', f'{label} identity disagrees with header.', job_id=job_id)
-        if sel.name != label or sel.unit != expected_unit or sel.association != 'cell' or list(sel.axes) != axis_order or list(sel.shape) != cell_shape:
-            raise ProtocolError(-32000, 'result.invalid', f'{label} layout disagrees with header.', job_id=job_id)
-        if (sel.grid.get('length_unit') != 'm'
-                or list(sel.grid.get('axis_order', ())) != axis_order
-                or any(not np.array_equal(np.asarray(sel.grid.get(ax + '_edges'), dtype='<f8'), ed)
-                       for ax, ed in zip(axis_order, edges_m))):
-            raise ProtocolError(-32000, 'result.invalid', f'{label} grid edges disagree with header.', job_id=job_id)
-        arr = np.ascontiguousarray(sel.values, dtype=np.float64)
-        if not np.isfinite(arr).all():
-            raise ProtocolError(-32000, 'result.invalid', f'{label} contains non-finite values.', job_id=job_id)
-        return arr
+        try:
+            L_sel = load_result_design_field(result_path, 'L_field_m')
+            t_sel = load_result_design_field(result_path, 't_field_m')
+        except KeyError as exc:
+            raise ProtocolError(-32000, 'result.field_missing', f'Required design field {exc.args[0]} is missing.', job_id=job_id) from exc
+        except Exception as exc:
+            raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved design fields.', job_id=job_id) from exc
 
-    try:
-        L_sel = load_result_design_field(result_path, 'L_field_m')
-        t_sel = load_result_design_field(result_path, 't_field_m')
-    except KeyError as exc:
-        raise ProtocolError(-32000, 'result.field_missing', f'Required design field {exc.args[0]} is missing.', job_id=job_id) from exc
-    except Exception as exc:
-        raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved design fields.', job_id=job_id) from exc
+        L_mm = _check_selection(L_sel, 'm', 'L_field_m') * 1e3
+        t_mm = _check_selection(t_sel, 'm', 't_field_m') * 1e3
+        if not (np.isfinite(L_mm).all() and np.isfinite(t_mm).all()
+                and bool(np.all(L_mm > 0.0)) and bool(np.all(t_mm > 0.0))
+                and bool(np.all(2.0 * t_mm < L_mm))):
+            raise ProtocolError(-32000, 'result.invalid',
+                                'Saved L_field_m and t_field_m must satisfy 0 < 2*t < L on every cell.', job_id=job_id)
 
-    L_mm = _check_selection(L_sel, 'm', 'L_field_m') * 1e3
-    t_mm = _check_selection(t_sel, 'm', 't_field_m') * 1e3
-    if not (np.isfinite(L_mm).all() and np.isfinite(t_mm).all()
-            and bool(np.all(L_mm > 0.0)) and bool(np.all(t_mm > 0.0))
-            and bool(np.all(2.0 * t_mm < L_mm))):
-        raise ProtocolError(-32000, 'result.invalid',
-                            'Saved L_field_m and t_field_m must satisfy 0 < 2*t < L on every cell.', job_id=job_id)
+        try:
+            field_sel = load_result_field(result_path, field)
+        except KeyError as exc:
+            raise ProtocolError(-32000, 'result.field_missing', f'Required field {field} is missing.', job_id=job_id, field=field) from exc
+        except Exception as exc:
+            raise ProtocolError(-32000, 'result.invalid', f'Failed to read field {field}.', job_id=job_id, field=field) from exc
 
-    try:
-        field_sel = load_result_field(result_path, field)
-    except KeyError as exc:
-        raise ProtocolError(-32000, 'result.field_missing', f'Required field {field} is missing.', job_id=job_id, field=field) from exc
-    except Exception as exc:
-        raise ProtocolError(-32000, 'result.invalid', f'Failed to read field {field}.', job_id=job_id, field=field) from exc
-
-    field_values = _check_selection(field_sel, 'K', field)
+        field_values = _check_selection(field_sel, 'K', field)
 
     mesh = _extract_cached(
         cache,

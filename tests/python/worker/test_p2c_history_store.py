@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -539,4 +540,290 @@ def test_c11_m1_m2_m3_m4_regressions(tmp_path: Path):
         vfile.unlink()
         vfile.write_bytes(orig_v)
 
+        assert client.call('sys.shutdown', {}) == {}
+
+
+def test_c11_m2_r2_visibility_version_conflict_and_precedence(tmp_path: Path):
+    """Verify same-version visibility conflicts reject without exposing hidden rows, while valid versions follow strict precedence."""
+    ws = tmp_path / 'm2 r2 ws'
+    ws.mkdir()
+    cfg = _fast_2d_config()
+    req = str(uuid4())
+    sid1 = f'{uuid4()}-6101'
+    source = {'kind': 'template', 'id': 'air-2d', 'label': '空气 2D'}
+
+    with desktop_worker(ws, sid1) as (client, _ex):
+        client.call('protocol.hello', HELLO)
+        sub = client.call('history.submit', {'request_id': req, 'kind': 'full', 'config': cfg, 'resolved': cfg, 'source': source})
+        jid = sub['job']['job_id']
+        assert client.wait_state(jid, {'completed'})['state'] == 'completed'
+        assert client.call('sys.shutdown', {}) == {}
+
+    vis_path = ws / 'v1' / 'runs' / sid1 / 'jobs' / jid / 'visibility.json'
+    db_path = ws / 'v1' / 'history.sqlite3'
+
+    with desktop_worker(ws, f'{uuid4()}-6102') as (client, _ex):
+        client.call('protocol.hello', HELLO)
+        item = client.call('history.list', {'visibility': 'visible'})['items'][0]
+        h = client.call('history.set_hidden', {'job_id': jid, 'hidden': True, 'row_version': item['row_version']})
+        v_hidden = h['row_version']
+        orig_vis = vis_path.read_bytes()
+        assert json.loads(orig_vis) == {
+            'format': 'tm1.history-visibility/1', 'root_job_id': jid, 'hidden': True, 'row_version': v_hidden,
+        }
+
+        # 1. Same-version identical value -> idempotent rebuild succeeds and preserves hidden=True.
+        assert client.call('history.rebuild', {}) == {'entries': 1, 'attempts': 1, 'skipped': 0}
+        assert client.call('history.list', {'visibility': 'hidden'})['total'] == 1
+
+        # 2. Same-version opposite value (DB True vs file False) -> history.visibility_corrupt, stays hidden!
+        vis_path.write_bytes(json.dumps({
+            'format': 'tm1.history-visibility/1', 'root_job_id': jid, 'hidden': False, 'row_version': v_hidden,
+        }).encode('utf-8'))
+        e1 = client.response(client.send('history.rebuild', {}))['error']
+        assert e1['data']['code'] == 'history.visibility_corrupt'
+        assert client.call('history.list', {'visibility': 'visible'})['total'] == 0
+        hid = client.call('history.list', {'visibility': 'hidden'})['items'][0]
+        assert hid['hidden'] is True and hid['row_version'] == v_hidden
+
+        # 3. Older file version (row_version < DB) -> DB newer version wins.
+        vis_path.write_bytes(json.dumps({
+            'format': 'tm1.history-visibility/1', 'root_job_id': jid, 'hidden': False, 'row_version': v_hidden - 1,
+        }).encode('utf-8'))
+        assert client.call('history.rebuild', {}) == {'entries': 1, 'attempts': 1, 'skipped': 0}
+        hid = client.call('history.list', {'visibility': 'hidden'})['items'][0]
+        assert hid['hidden'] is True and hid['row_version'] == v_hidden
+
+        # 4. Valid strictly higher file version -> higher version wins (unhides cleanly).
+        vis_path.write_bytes(json.dumps({
+            'format': 'tm1.history-visibility/1', 'root_job_id': jid, 'hidden': False, 'row_version': v_hidden + 1,
+        }).encode('utf-8'))
+        assert client.call('history.rebuild', {}) == {'entries': 1, 'attempts': 1, 'skipped': 0}
+        vis_item = client.call('history.list', {'visibility': 'visible'})['items'][0]
+        assert vis_item['hidden'] is False and vis_item['row_version'] == v_hidden + 1
+
+        # 5. Reverse same-version conflict (DB False vs file True at same version) -> history.visibility_corrupt!
+        vis_path.write_bytes(json.dumps({
+            'format': 'tm1.history-visibility/1', 'root_job_id': jid, 'hidden': True, 'row_version': v_hidden + 1,
+        }).encode('utf-8'))
+        e2 = client.response(client.send('history.rebuild', {}))['error']
+        assert e2['data']['code'] == 'history.visibility_corrupt'
+        vis_item2 = client.call('history.list', {'visibility': 'visible'})['items'][0]
+        assert vis_item2['hidden'] is False and vis_item2['row_version'] == v_hidden + 1
+
+        # Restore file to match current DB state before shutdown.
+        vis_path.write_bytes(json.dumps({
+            'format': 'tm1.history-visibility/1', 'root_job_id': jid, 'hidden': False, 'row_version': v_hidden + 1,
+        }).encode('utf-8'))
+        assert client.call('sys.shutdown', {}) == {}
+
+    # 6. Same-version conflict involving pending hidden_intents -> rebuild rejects AND preserves old DB & intents!
+    store = HistoryStore(ws, f'{uuid4()}-6103', _fake_fp())
+    try:
+        conn = store._db()
+        next_ver = v_hidden + 2
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute(
+            'INSERT OR REPLACE INTO hidden_intents (root_job_id, target_hidden, target_row_version, created_utc) VALUES (?, 1, ?, ?)',
+            (jid, next_ver, utc_now()),
+        )
+        conn.execute('COMMIT')
+        vis_path.write_bytes(json.dumps({
+            'format': 'tm1.history-visibility/1', 'root_job_id': jid, 'hidden': False, 'row_version': next_ver,
+        }).encode('utf-8'))
+        with pytest.raises(ProtocolError) as err:
+            store.rebuild()
+        assert err.value.data['code'] == 'history.visibility_corrupt'
+        # Both entries row and pending hidden_intents row remain intact!
+        intent_row = conn.execute('SELECT target_hidden, target_row_version FROM hidden_intents WHERE root_job_id = ?', (jid,)).fetchone()
+        assert intent_row is not None and int(intent_row['target_hidden']) == 1 and int(intent_row['target_row_version']) == next_ver
+        entry_row = conn.execute('SELECT hidden, row_version FROM entries WHERE root_job_id = ?', (jid,)).fetchone()
+        assert int(entry_row['hidden']) == 0 and int(entry_row['row_version']) == v_hidden + 1
+    finally:
+        store.close()
+
+    # Restart replays pending intent cleanly once conflicting file is cleared/aligned.
+    vis_path.unlink()
+    with desktop_worker(ws, f'{uuid4()}-6104') as (client, _ex):
+        client.call('protocol.hello', HELLO)
+        hid = client.call('history.list', {'visibility': 'hidden'})['items'][0]
+        assert hid['hidden'] is True and hid['row_version'] == v_hidden + 2
+        assert db_path.is_file()
+        assert client.call('sys.shutdown', {}) == {}
+
+
+def test_c11_m3_r2_and_m5_3d_real_process_security(tmp_path: Path):
+    """Real 3D dual-process regression for M3-R2 (overflow/inconsistent/non-finite/oversize) and M5 (post-open swaps)."""
+    ws = tmp_path / '隔离 3D 工作区'
+    ws.mkdir()
+    cfg = json.loads((ROOT / 'examples/cases/air_3d.json').read_text(encoding='utf-8'))
+    req = str(uuid4())
+    sid1 = f'{uuid4()}-7101'
+    params = {
+        'request_id': req, 'kind': 'full', 'config': cfg, 'resolved': cfg,
+        'source': {'kind': 'template', 'id': 'air-3d', 'label': '3D'},
+    }
+
+    with desktop_worker(ws, sid1) as (client, _ex):
+        hello = client.call('protocol.hello', HELLO)
+        assert 'job.submit' not in hello['operations']
+        sub = client.call('history.submit', params)
+        jid = sub['job']['job_id']
+        assert client.wait_state(jid, {'completed'})['state'] == 'completed'
+        assert client.call('sys.shutdown', {}) == {}
+
+    hfile = ws / 'v1' / 'runs' / sid1 / 'jobs' / jid / 'history.json'
+    out_dir = ws / 'v1' / 'runs' / sid1 / f'run-{req}'
+    res_file = out_dir / 'results.h5'
+    met_file = out_dir / 'metrics.json'
+    rid = json.loads(met_file.read_bytes())['source_result_id']
+    db_path = ws / 'v1' / 'history.sqlite3'
+
+    with desktop_worker(ws, f'{uuid4()}-7102') as (client, ex_root):
+        token = client.call('protocol.hello', HELLO)['field_exchange_session']
+        item = client.call('history.list', {'visibility': 'visible'})['items'][0]
+        ref = {'job_id': jid, 'row_version': item['row_version']}
+
+        def call_code_or_result(op: str, payload: dict):
+            reply = client.response(client.send(op, payload))
+            if 'error' in reply:
+                return reply['error']['data']['code']
+            return reply['result']
+
+        export_specs = (
+            ('result.export_field_block', {'job_id': jid, 'expected_result_id': rid}),
+            ('result.export_field_group', {'job_id': jid, 'expected_result_id': rid, 'group': 'pressure'}),
+            ('result.export_surface_mesh', {'job_id': jid, 'expected_result_id': rid, 'phase': 'S', 'field': 'Ts', 'detail': 'low'}),
+        )
+
+        def run_exports(order=(0, 1, 2)):
+            out = []
+            for idx in order:
+                op, payload = export_specs[idx]
+                res = call_code_or_result(op, payload)
+                if isinstance(res, str):
+                    out.append(res)
+                    continue
+                buf = (ex_root / token / f"{res['resource_id']}.bin").read_bytes()
+                out.append((len(buf), hashlib.sha256(buf).hexdigest()[:12]))
+                assert client.call('result.release_block', {'resource_id': res['resource_id']}) == {'released': True}
+            assert not list((ex_root / token).glob('*.bin'))
+            return out
+
+        # Before open: all 3 exports return job.not_found.
+        assert run_exports() == ['job.not_found', 'job.not_found', 'job.not_found']
+
+        # Clean open & capture baseline (size, sha256) for all 3 exports.
+        opened = client.call('history.open', ref)
+        assert opened['inlets_k'] == [422.0, 322.0] and opened['result_id'] == rid
+        baseline = run_exports()
+        assert all(isinstance(entry, tuple) for entry in baseline)
+
+        # --- M3-R2: absent, 1e400 overflow, inconsistent inlets_k, bad source, bad config, oversize response ---
+        orig_h = hfile.read_bytes()
+        try:
+            for case in ('absent', 'overflow', 'inconsistent', 'bad_source', 'bad_config', 'oversize'):
+                rec = json.loads(orig_h)
+                if case == 'absent':
+                    del rec['inlets_k']
+                    raw = json.dumps(rec).encode('utf-8')
+                elif case == 'overflow':
+                    rec['inlets_k'][0] = 'OVERFLOW_SENTINEL'
+                    raw = json.dumps(rec).replace('"OVERFLOW_SENTINEL"', '1e400').encode('utf-8')
+                elif case == 'inconsistent':
+                    rec['inlets_k'][0] = 520.0
+                    raw = json.dumps(rec).encode('utf-8')
+                elif case == 'bad_source':
+                    rec['source'] = {'kind': 'unknown', 'label': 'x'}
+                    raw = json.dumps(rec).encode('utf-8')
+                elif case == 'bad_config':
+                    del rec['config']['fluid_A']
+                    raw = json.dumps(rec).encode('utf-8')
+                else:
+                    # Fits under 16 MiB file cap, overflows 16 MiB JSON-RPC frame after response wrapping.
+                    rec['preflight_warnings'] = [{'message': 'w' * 200_000} for _ in range(84)]
+                    raw = json.dumps(rec).encode('utf-8')
+                hfile.write_bytes(raw)
+                assert call_code_or_result('history.open', ref) == 'history.invalid', case
+                assert run_exports() == ['job.not_found', 'job.not_found', 'job.not_found'], case
+        finally:
+            hfile.write_bytes(orig_h)
+
+        # M3-R2: nested non-finite float in SQLite entries.q_value -> history.invalid and zero authorization!
+        c_db = sqlite3.connect(str(db_path))
+        orig_q = c_db.execute('SELECT q_value FROM entries WHERE root_job_id = ?', (jid,)).fetchone()[0]
+        try:
+            c_db.execute('UPDATE entries SET q_value = 9e999 WHERE root_job_id = ?', (jid,))
+            c_db.commit()
+            assert call_code_or_result('history.open', ref) == 'history.invalid'
+            assert run_exports() == ['job.not_found', 'job.not_found', 'job.not_found']
+        finally:
+            c_db.execute('UPDATE entries SET q_value = ? WHERE root_job_id = ?', (orig_q, jid))
+            c_db.commit()
+            c_db.close()
+
+        # Restoring evidence allows clean reopen and exact baseline exports.
+        assert client.call('history.open', ref)['result_id'] == rid
+        assert run_exports() == baseline
+
+        # --- M5: Post-authorization swaps WITHOUT calling history.open again ---
+        # Rotate first-hit export across /0 (0), /1 (1), and 03 (2) for results.h5, metrics.json, and parent dir!
+        ext_dir = tmp_path / 'external-vault'
+        ext_dir.mkdir()
+
+        # 5a. Swap results.h5 -> external symlink; hit /0 first -> rejected + revoked -> /1, 03 get job.not_found.
+        ext_res = ext_dir / 'moved-results.h5'
+        res_file.rename(ext_res)
+        try:
+            os.symlink(ext_res, res_file)
+            assert run_exports((0, 1, 2)) == ['history.path_invalid', 'job.not_found', 'job.not_found']
+        finally:
+            if res_file.is_symlink():
+                res_file.unlink()
+            ext_res.rename(res_file)
+        # Still revoked even after file restored until explicitly re-opened!
+        assert run_exports() == ['job.not_found', 'job.not_found', 'job.not_found']
+        assert client.call('history.open', ref)['result_id'] == rid
+        assert run_exports() == baseline
+
+        # 5b. Hardlink on results.h5 -> rejected + revoked on /1 first!
+        hard_res = ext_dir / 'hard-results.h5'
+        os.link(res_file, hard_res)
+        try:
+            assert run_exports((1, 2, 0)) == ['history.path_invalid', 'job.not_found', 'job.not_found']
+        finally:
+            hard_res.unlink()
+        assert run_exports() == ['job.not_found', 'job.not_found', 'job.not_found']
+        assert client.call('history.open', ref)['result_id'] == rid
+        assert run_exports() == baseline
+
+        # 5c. Swap metrics.json -> external symlink; hit /1 first -> rejected + revoked!
+        ext_met = ext_dir / 'moved-metrics.json'
+        met_file.rename(ext_met)
+        try:
+            os.symlink(ext_met, met_file)
+            assert run_exports((1, 0, 2)) == ['history.path_invalid', 'job.not_found', 'job.not_found']
+        finally:
+            if met_file.is_symlink():
+                met_file.unlink()
+            ext_met.rename(met_file)
+        assert run_exports() == ['job.not_found', 'job.not_found', 'job.not_found']
+        assert client.call('history.open', ref)['result_id'] == rid
+        assert run_exports() == baseline
+
+        # 5d. Swap parent run directory (run-<req>) -> external directory symlink; hit 03 first -> rejected + revoked!
+        ext_run = ext_dir / 'moved-run-dir'
+        out_dir.rename(ext_run)
+        try:
+            os.symlink(ext_run, out_dir, target_is_directory=True)
+            assert run_exports((2, 0, 1)) == ['history.path_invalid', 'job.not_found', 'job.not_found']
+        finally:
+            if out_dir.is_symlink():
+                out_dir.unlink()
+            ext_run.rename(out_dir)
+        assert run_exports() == ['job.not_found', 'job.not_found', 'job.not_found']
+        assert client.call('history.open', ref)['result_id'] == rid
+        assert run_exports() == baseline
+
+        assert not list((ex_root / token).glob('*.bin'))
         assert client.call('sys.shutdown', {}) == {}
