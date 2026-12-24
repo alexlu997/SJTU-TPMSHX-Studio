@@ -130,7 +130,7 @@ def main():
     records = []
     with read_only(lab.app):
         for index in range(2):
-            ui = Desktop(lab.app)
+            ui = Desktop(lab.app, suite='workspace')
             try:
                 ui.start()
                 reject_busy(ui, lab.app)
