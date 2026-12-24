@@ -261,7 +261,7 @@ def check_precision(ui):
     ui.until("q('.menu button')")
     ui.js("q('[data-template-id=shanghai-3d]').click()")
     ui.until("text('footer').includes('53 × 24 × 24')&&q('.plan > svg')")
-    ui.js('''window.ta=q('[aria-label="A 侧入口温度"]');''')
+    assert ui.js('''window.ta=q('[aria-label="A 侧入口温度"]');!!ta''')
     slot = "ta.nextElementSibling.getBoundingClientRect().toJSON()"
     before = ui.js(slot)
     assert before['width'] > 0 and ui.js("getComputedStyle(ta.nextElementSibling).visibility==='visible'")
