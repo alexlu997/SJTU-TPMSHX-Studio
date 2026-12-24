@@ -379,7 +379,11 @@ def faults(app, lab, ids, report):
     try:
         ui.until("q('[data-health=truncated]')&&q('[data-health=corrupt]')&&q('[data-health=newer]')")
         ui.js("q('[data-health=truncated] .rp-select').click()")
-        ui.until("q('.rp-damaged')&&q('[data-settings=model]')")
+        ui.until("q('.rp-damaged')&&button('模型与密钥')")
+        ui.js("click('模型与密钥')")
+        ui.until("q('dialog[open] [data-secret][type=password]')")
+        ui.js("q('[aria-label=关闭]').click()")
+        ui.until("!q('dialog')")
         menu(ui, '[data-health=truncated]')
         assert ui.js("!q('[data-visibility],[data-clear]')&&text('.rp-menu').includes('只读')")
         ui.js("q('.rp-welcome h2').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")

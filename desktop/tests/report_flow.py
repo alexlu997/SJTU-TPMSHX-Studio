@@ -142,7 +142,6 @@ def configure(ui, report):
     audit(ui, report, [*FAKES, HIDDEN])
 
 
-
 def inspect_workbench(ui, report):
     switch(ui, 'workbench')
     ui.until("q('[data-edit=solver]:enabled')")
@@ -233,7 +232,58 @@ def solve(ui, report):
     audit(ui, report, [*FAKES, HIDDEN])
     return ui.js("q('.rp-selected').dataset.thread")
 
+def check_policy(report):
+    app = copy_stage('直接计算与引用')
+    ui = start(app)
 
+    def send(question, tool, args, *, follow=False):
+        delta = dict(tool_calls=[dict(id='selected', index=0, type='function',
+                                      function=dict(name=tool, arguments=json.dumps(args)))])
+        streams = [frame(delta)+frame({}, 'tool_calls')+'data: [DONE]\n\n']
+        if follow:
+            streams.append(frame(dict(content='已按选择的运行记录核对结果。'))+frame({}, 'stop')+'data: [DONE]\n\n')
+        script = dict(models='{}', streams=streams, delay_ms=15)
+        (ui.lab.files/'mock-transport.json').write_text(json.dumps(script), encoding='utf-8')
+        ui.js("""{const e=q('[data-prompt]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')
+            .set.call(e,"""+json.dumps(question)+""");e.dispatchEvent(new Event('input',{bubbles:true}))}""")
+        ui.until("q('[data-send]:enabled')")
+        ui.js("q('[data-send]').click()")
+
+    try:
+        modal(ui)
+        password(ui, OTHER)
+        ui.until("!q('dialog')&&text('[data-settings=model]').includes('OpenAI')")
+        modal(ui)
+        ui.js("q('[data-fetch]').click()")
+        ui.until("text('dialog [role=alert]').includes('测试工作区未提供离线响应')")
+        ui.js("q('[aria-label=关闭]').click()")
+        ui.until("!q('dialog')")
+        select(ui, '[data-policy]', 'auto')
+        send('用空气三维预设直接计算', 'propose_case', dict(preset='air-3d', changes=[]))
+        ui.until("q('[data-approve]:enabled')")
+        assert ui.js("text('.rp-log').includes('预检提示（2）')") and not history_state(ui.v1)
+        ui.js("q('[data-create]').click()")
+        ui.until("q('[data-policy]:enabled')&&!q('.rp-log')")
+        select(ui, '[data-policy]', 'auto')
+        send('用空气二维预设直接计算', 'propose_case', dict(preset='air-2d', changes=[]))
+        ui.until("q('[data-facts]')", 90)
+        assert ui.js("text('[data-q]').endsWith(' W/m')&&q('[data-verdict]').dataset.verdict==='eligible'")
+        assert ui.js("q('[data-policy]').value==='ask'")
+        job = ui.js("q('[data-facts]').dataset.facts")
+        ui.until("q('.rp-refer select option:not([disabled])')")
+        select(ui, '.rp-refer select', job)
+        ui.until("q('.rp-chips button')")
+        send('核对引用历史', 'get_run_result', dict(number=1), follow=True)
+        ui.until(ROOM+"&&text('[data-speech=assistant]').includes('已按选择')")
+        send('没有引用再读取一次', 'get_run_result', dict(number=1), follow=True)
+        ui.until("q('[data-speech=error]')&&text('.rp-alert').includes('请先从运行历史选择')")
+        assert len(history_state(ui.v1)) == 1
+        audit(ui, report)
+        report.update(policy=dict(warningsRequireApproval=True, directQ=ui.js("text('[data-q]')"),
+                                  readSelected=True, refusedUnselected=True, missingFixtureRefused=True))
+        ui.stop()
+    finally:
+        ui.cleanup()
 
 
 def recover(app, lab, tid, report):
@@ -298,6 +348,7 @@ def run():
         ui.cleanup()
     recover(app, lab, tid, report)
     environment(app, lab, report)
+    check_policy(report)
     assert inventory(app) == inventory(SOURCE)
     assert not (lab.root/'local/TM1-Next').exists()
     scanned = 0
