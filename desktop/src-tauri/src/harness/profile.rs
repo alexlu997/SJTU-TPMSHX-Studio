@@ -178,6 +178,15 @@ impl Profiles {
             return Err("服务地址已更改，请为新地址单独录入密钥".into());
         }
         let id = if let Some(key) = key {
+            for p in &self.profiles {
+                if p.config.base != config.base || p.config.provider != provider {
+                    if let Some(id) = &p.credential_id {
+                        if vault::unlock(root, &p.config, id).is_ok_and(|stored| stored == key) {
+                            return Err("请为不同服务地址录入独立密钥".into());
+                        }
+                    }
+                }
+            }
             Some(vault::store(root, &config, key)?)
         } else if delete {
             None

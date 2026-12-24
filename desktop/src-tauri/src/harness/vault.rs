@@ -19,6 +19,7 @@ fn wipe<T: Copy + Default>(buf: &mut [T]) {
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
+#[derive(PartialEq, Eq)]
 pub struct Secret(Vec<u8>);
 impl Drop for Secret {
     fn drop(&mut self) {
