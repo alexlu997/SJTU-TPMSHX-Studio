@@ -261,10 +261,16 @@ def check_precision(ui):
     ui.until("q('.menu button')")
     ui.js("q('[data-template-id=shanghai-3d]').click()")
     ui.until("text('footer').includes('53 × 24 × 24')&&q('.plan > svg')")
-    ui.js('''window.ta=q('[aria-label="A 侧入口温度"]');ta.focus()''')
+    ui.js('''window.ta=q('[aria-label="A 侧入口温度"]');''')
+    slot = "ta.nextElementSibling.getBoundingClientRect().toJSON()"
+    before = ui.js(slot)
+    assert before['width'] > 0 and ui.js("getComputedStyle(ta.nextElementSibling).visibility==='visible'")
+    ui.js("ta.focus()")
     raw = ui.js('ta.value')
-    assert raw == '422.0583382933427' and ui.js("getComputedStyle(ta.nextElementSibling).display==='none'")
+    assert raw == '422.0583382933427' and ui.js("getComputedStyle(ta.nextElementSibling).visibility==='hidden'")
+    assert ui.js(slot) == before
     ui.js('ta.blur()')
+    assert ui.js(slot) == before and ui.js("getComputedStyle(ta.nextElementSibling).visibility==='visible'")
     assert ui.js('[ta.value,ta.title,ta.nextElementSibling.textContent]') == [raw, f'完整值 {raw} K', '422.06']
     ui.js("ta.focus();edit(ta,'420.125');ta.blur()")
     ui.until("ta.value==='420.125'&&text('footer').includes('420.13')&&button('开始计算')")

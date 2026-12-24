@@ -529,7 +529,12 @@ export async function verify(){
       if(i>=2){
         const ta=q('[aria-label="A 侧入口温度"]') as HTMLInputElement
         const raw=ta.value,compact=ta.nextElementSibling!
-        ta.focus();assert(getComputedStyle(compact).display==='none','focus precision');ta.blur()
+        const slot=()=>JSON.stringify(compact.getBoundingClientRect()),before=slot()
+        assert(getComputedStyle(compact).visibility==='visible'&&compact.getBoundingClientRect().width>0,'compact slot')
+        ta.focus()
+        assert(ta.value===raw&&getComputedStyle(compact).visibility==='hidden'&&slot()===before,'focus precision')
+        ta.blur()
+        assert(getComputedStyle(compact).visibility==='visible'&&slot()===before,'blur precision')
         assert(ta.value===raw&&ta.title===`完整值 ${raw} K`&&compact.textContent==='422.06','compact temperature')
         const range=JSON.parse(q('[data-face=y_max]')!.getAttribute('data-range')!).x
         assert(Math.abs(range[0]-.133)<1e-12&&Math.abs(range[1]-.175)<1e-12,'physical B inlet')

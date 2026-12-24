@@ -188,7 +188,7 @@ def inspect_workbench(ui, report):
     assert ui.js("""[...document.querySelectorAll('.edit-links button')].map(e=>e.textContent).join()==='外域,流体,端口,求解'""")
     contrast(ui, report, 'history', '.history-filter')
     ui.js("q('[data-edit=solver]').click()")
-    ui.until("q('[data-apply]:disabled:not(.primary)')&&!q('.advanced').open")
+    ui.until("q('[data-apply]:disabled:not(.primary)')&&!q('.advanced').open&&text('.edit-status').startsWith('网格 · ')")
     assert ui.js("button('开始计算')&&text('.status')==='就绪'&&!text('.edit-title').includes('未应用')")
     snap(ui, report, '08-workbench-editor-readonly-1300')
     ui.js("click('取消')")
@@ -387,6 +387,15 @@ def solve(ui, report):
     snap(ui, report, '07-workbench-result-cn-summary')
     assert ui.js("q('.readings+section h3').getBoundingClientRect().bottom<=q('.scroll').getBoundingClientRect().bottom")
     assert diagnostic(ui, '.verdict') == report['diagnosis']
+    ui.js("q('.verdict summary').click()")
+    ui.js(dict(method='Emulation.setDeviceMetricsOverride', params=dict(
+        width=1120, height=610, deviceScaleFactor=1, mobile=False)))
+    ui.until("innerWidth===1120&&q('.verdict details[open]')")
+    assert ui.js('''(()=>{const raw=q('.verdict .raw-lines'), scroll=q('.scroll')
+      return raw.clientHeight>0 && raw.scrollHeight>raw.clientHeight && scroll.scrollTop===0 &&
+        q('.readings+section h3').getBoundingClientRect().bottom<=scroll.getBoundingClientRect().bottom})()''')
+    ui.js(dict(method='Emulation.clearDeviceMetricsOverride', params={}))
+    ui.until("innerWidth===1300")
     ui.js("q('.setup').click()")
     ui.until("q('[data-edit=solver]')")
     ui.js("q('[data-edit=solver]').click()")
