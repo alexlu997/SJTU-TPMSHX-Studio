@@ -79,14 +79,12 @@ def test_fixed_shanghai(shape, digest):
     assert field_digest(direct) == digest
 
 
-def verify(folder, i, wire=None):
+def compare_config(folder, cfg):
     control = RunControl(cpu_threads=1, native_library=NATIVE, native_table_directory=str(TABLES))
-    cfg = reference(i)
     _, direct, metrics = compute(cfg, case_id='reference', control=control)
     saved = load_result(folder / 'results.h5')
     report = load_metrics(folder / 'metrics.json')
     assert saved.result_id == report.source_result_id
-    assert saved.fields['Ta'].shape == SHAPES[i]
     assert direct.run_status == saved.run_status
     assert metrics.metrics == report.metrics
     design = metrics.qualification['design']
@@ -104,6 +102,13 @@ def verify(folder, i, wire=None):
         np.testing.assert_array_equal(value, actual_design[name], err_msg=name)
     digest = field_digest(direct)
     assert field_digest(saved) == digest
+    return direct, saved, metrics, design, digest, actual_design
+
+
+def verify(folder, i, wire=None):
+    cfg = reference(i)
+    direct, saved, metrics, design, digest, actual_design = compare_config(folder, cfg)
+    assert saved.fields['Ta'].shape == SHAPES[i]
     assert digest == DIGESTS[i]
     if wire is not None:
         assert wire['inletsK'] == [cfg.fluid_A.T_in_K, cfg.fluid_B.T_in_K]
