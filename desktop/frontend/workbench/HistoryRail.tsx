@@ -8,11 +8,12 @@ type Props = {
   runs: Run[]
   selected?: Run
   busy: boolean
+  editing: boolean
   setup: () => void
   select: (run: Run) => void
 }
 
-export function HistoryRail({version, runs, selected, busy, setup, select, close}: Props) {
+export function HistoryRail({version, runs, selected, busy, editing, setup, select, close}: Props) {
   return <nav aria-label="算例导航">
     {close && <button className="close-history" aria-label="收起历史" onClick={close}><X/></button>}
     <button className="setup" aria-label="算例设置" aria-pressed={!selected} disabled={busy} onClick={setup}>
@@ -42,7 +43,7 @@ export function HistoryRail({version, runs, selected, busy, setup, select, close
         </button>
       })}
     </div>
-    <small>{busy ? '任务处理中，暂不可切换' : '仅限当前会话，断线或重启后不可恢复。'}</small>
+    <small>{editing ? '应用或取消编辑后可切换历史' : busy ? '任务处理中，暂不可切换' : '仅限当前会话，断线或重启后不可恢复。'}</small>
     <strong className={version ? 'green' : 'warn'}><Cpu/>{version ? `本机已连接 · v${version}` : '本机未连接'}</strong>
   </nav>
 }

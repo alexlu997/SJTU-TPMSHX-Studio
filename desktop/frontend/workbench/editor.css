@@ -68,3 +68,9 @@
   .edit-links button {font-size: 11px;}
   .editor-body p {font-size: 11.5px;}
 }
+.edit-number {position: relative;}
+.edit-number:has([aria-hidden]):not(:focus-within) input {color: transparent;}
+.edit-number [aria-hidden] {position: absolute; left: 7px; pointer-events: none; font-size: 12px;}
+.edit-number:focus-within [aria-hidden] {display: none;}
+.port-end {margin-top: 16px;}
+.port-end h4:first-child {margin-bottom: 2px;}

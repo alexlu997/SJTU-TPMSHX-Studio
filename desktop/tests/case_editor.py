@@ -85,6 +85,7 @@ def compare_run(ui, path, expected):
 
 
 def flows(ui, report):
+    report['screenshots'].append(capture(ui, '10-inspector'))
     entry(ui, 'fluid-A')
     masses = []
     for idx, side in enumerate('AB'):
@@ -159,6 +160,8 @@ def dimensions(ui, report):
     assert ui.js("!!q('[data-flow=mass]:disabled')&&text('.editor-body').includes('请先填写物理深度')")
     group(ui, 'ports')
     directions(ui, 4, report)
+    option(ui, '流向', 0)
+    press(ui, '[data-confirm]')
     press(ui, '[data-field="bc_A.uniform_inlet_2d"]')
     group(ui, 'domain')
     option(ui, '求解维度', 1)
@@ -176,7 +179,7 @@ def dimensions(ui, report):
     assert ui.js("grid()[2]>1&&!!q('[data-grid-mode=auto]')")
     _, doc = save(ui, '空气 升维')
     assert not doc['bc_A']['uniform_inlet_2d'] and doc['geometry']['Lz_m'] == .036
-    assert doc['bc_A']['dir'] == 3 and doc['bc_A']['in_z_w'] is None
+    assert doc['bc_A']['dir'] == 0 and doc['bc_A']['in_z_w'] is None
     report['auto3D'] = ui.js('grid()')
 
 
@@ -196,6 +199,14 @@ def z_ports(ui, report):
         assert abs(ports[0][1][axis][0]-length/4) < 1e-14
         assert abs(ports[0][1][axis][1]-length*.75) < 1e-14
     report['local'] = ports
+    field(ui, 'bc_A.in_z_w', '0.0001')
+    ui.until("q('[data-locate]')&&q('[data-apply]:disabled')")
+    press(ui, '[data-locate]')
+    ui.until("document.activeElement.dataset.field==='bc_A.in_z_w'")
+    report['zeroCoverage'] = ui.js("text('[data-locate]')")
+    field(ui, 'bc_A.in_z_w', '15')
+    ui.until(APPLY)
+    ui.js("q('.editor-body').scrollTop=0")
     report['screenshots'].append(capture(ui, '13-z-local'))
     ui.js("click('TPMS 晶格')")
     ui.until("q('.scene[data-ready=true]')&&+q('.scene').dataset.triangles>0")
@@ -321,6 +332,8 @@ def layouts(ui, report):
     ui.until("q('[data-continue]')&&q('dialog[open]')")
     press(ui, '[data-continue]')
     report['screenshots'].append(capture(ui, '17-narrow-drawer'))
+    group(ui, 'ports')
+    report['screenshots'].append(capture(ui, '18-narrow-ports'))
     press(ui, '[data-back]')
     press(ui, '[data-discard]')
     ui.until("document.activeElement===q('[data-edit=domain]')")
@@ -334,6 +347,11 @@ def layouts(ui, report):
     resize(ui, 1300, 760)
     entry(ui, 'domain')
     field(ui, 'geometry.L_dom_m', '184')
+    group(ui, 'fluid')
+    field(ui, 'fluid_A.T_in_K', '6e')
+    assert ui.js("!!q('[data-apply]:disabled')&&!button('开始计算')")
+    field(ui, 'fluid_A.T_in_K', '611.375')
+    group(ui, 'domain')
     ui.until(APPLY)
     menu(ui)
     press(ui, '[data-template-id=air-3d]')
@@ -342,6 +360,7 @@ def layouts(ui, report):
     ui.js("""q('[data-field="geometry.L_dom_m"]').focus()""")
     key(ui, 'Enter')
     ui.until(READY+"&&q('.project b')")
+    assert ui.js("""q('[aria-label="A 侧入口温度"]').value""") == '611.375'
     report['keyboard'] = ['Tab', 'Shift+Tab', 'Escape', 'Enter', 'overlay', 'source', 'focus']
 
 

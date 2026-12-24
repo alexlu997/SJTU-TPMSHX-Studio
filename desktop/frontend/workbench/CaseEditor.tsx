@@ -20,12 +20,14 @@ function Value({ui,path,label,unit}:FieldProps){
   const reset=optional(path)
   function set(text:string){ui.change(e=>numeric(e,path,text))}
   const raw=textOf(edit,path)
+  const compact=!error&&raw.length>9&&Number.isFinite(+raw)?String(+(+raw).toPrecision(6)):undefined
   return <div className="edit-field">
     <label><span>{label}</span>
-      <span className="edit-number">
+      <span className="edit-number" title={compact?raw:undefined}>
         <input data-field={path} aria-label={label} inputMode="decimal" spellCheck={false} autoComplete="off"
           aria-invalid={!!error} value={raw} onChange={e=>set(e.target.value)}
           placeholder={reset?'引擎默认':path==='geometry.Lz_m'&&!three(edit.config)?'未指定':'必填'}/>
+        {compact&&<span aria-hidden="true">{compact}</span>}
         {unit&&<small>{unit}</small>}
       </span>
     </label>
@@ -113,7 +115,7 @@ function Ports({ui}:Props){
     <p>{directions[dir][1]} 轴 · {dir%2?'最大面 → 最小面':'最小面 → 最大面'}，出口与入口相对。</p>
     {!volume&&<label className="check-line"><input type="checkbox" data-field={`bc_${side}.uniform_inlet_2d`}
       checked={port.uniform_inlet_2d} onChange={ev=>ui.change(e=>{e.config[`bc_${side}`].uniform_inlet_2d=ev.target.checked})}/>二维均匀入口</label>}
-    {ends.map(end=><div key={end}>
+    {ends.map(end=><div className="port-end" key={end}>
       <h4>{end==='in'?'入口':'出口'}窗口</h4>
       {axes(dir).slice(0,volume?2:1).map((axis,i)=>{
         const prefix=portPrefix(side,end,!!i),full=edit.full[prefix]

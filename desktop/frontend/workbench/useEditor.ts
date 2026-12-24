@@ -21,6 +21,7 @@ export function useEditor(parent:Parent,session?:Session){
   const [saving,setSaving]=useState(false)
   const start=useRef<{entry:string;scroll:number;config:Case}|undefined>(undefined)
   const recommendation=useRef<{key:string;config:Case}|undefined>(undefined)
+  const flight=useRef(Promise.resolve())
   const activeGeneration=useRef(session?.generation)
   activeGeneration.current=session?.generation
   const generation=session?.generation
@@ -47,7 +48,7 @@ export function useEditor(parent:Parent,session?:Session){
   }
   const local=trial&&firstProblem(trial.edit)
   const problem=local??failure
-  const current=ready&&ready.generation===generation&&ready.snapshot.revision===trial?.revision?ready:undefined
+  const current=parent.snapshot&&ready&&ready.generation===generation&&ready.snapshot.revision===trial?.revision?ready:undefined
   const last=ready?.generation===generation?ready?.snapshot:parent.snapshot
   const display=trial&&last&&gridKey(last.config)===gridKey(trial.edit.config)&&
     JSON.stringify([last.config.bc_A,last.config.bc_B])===JSON.stringify([trial.edit.config.bc_A,trial.edit.config.bc_B])?last:undefined
@@ -58,7 +59,8 @@ export function useEditor(parent:Parent,session?:Session){
     let active=true
     const {edit,revision}=trial
     const valid=()=>active&&latest.current===trial&&generation===activeGeneration.current
-    const timer=setTimeout(async()=>{
+    const validate=async()=>{
+      if(!valid())return
       try{
         const key=gridKey(edit.config)
         const cached=recommendation.current
@@ -79,7 +81,8 @@ export function useEditor(parent:Parent,session?:Session){
         const field=message.match(/(?:geometry|solver|fluid_[AB]|bc_[AB])\.\w+/)?.[0]??''
         setFailure({message,field})
       }
-    },180)
+    }
+    const timer=setTimeout(()=>{flight.current=flight.current.then(validate)},180)
     return ()=>{active=false;clearTimeout(timer)}
   },[trial,generation])
 

@@ -529,6 +529,27 @@ impl Worker {
         let grid = self
             .rpc("case.preview_grid", json!({"config":config}))
             .await?;
+        let error = &grid["errors"][0];
+        if error["code"] == "grid.port_zero_coverage" {
+            let details = &error["details"];
+            let side = details["side"].as_str().ok_or("端口侧无效")?;
+            let axis = details["axis"].as_str().ok_or("端口轴无效")?;
+            let (end, label) = if details["role"] == "inlet" {
+                ("in", "入口")
+            } else {
+                ("out", "出口")
+            };
+            let name = format!("bc_{side}");
+            let dir = config[&name]["dir"].as_u64().ok_or("端口流向无效")?;
+            let suffix = if axis == "z" || (dir >= 4 && axis == "y") {
+                "_z_w"
+            } else {
+                "_w"
+            };
+            return Err(format!(
+                "{side} 侧{label}在 {axis} 轴未覆盖网格，请调整窗口（{name}.{end}{suffix}）"
+            ));
+        }
         check_errors(&grid, "端口或网格不符合要求")?;
         let shape = grid["actual_shape"].as_array().ok_or("缺少实际网格")?;
         let mut cells = 1u64;

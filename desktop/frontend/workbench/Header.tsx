@@ -30,6 +30,8 @@ export function Header({session, source, config, dirty, file, project, setProjec
   const paused = job?.state === 'paused'
   const running = busy && job && ['submitted','running'].includes(job.state)
   const f = selection?.field
+  const dimension=config?.solver.Nz===1?'2D':'3D'
+  const changed=config&&source?.kind==='template'&&(source.baseline.solver.Nz>1)!==(config.solver.Nz>1)
   const progress = running && job.state === 'running' ? job.progress : null
   const issue = f?.requirements.applicability === false ? '适用范围未通过' :
     f?.status === 'rejected' ? '设计资格未通过' : f?.status !== 'eligible' ? '设计资格未核实' :
@@ -41,8 +43,8 @@ export function Header({session, source, config, dirty, file, project, setProjec
     {selection ? <strong className="case-name" title={selection.run.label}>{selection.run.label} · {selection.run.topology} · {fluids(selection.run.config)}</strong> :
       <div className="project" onClick={e => e.stopPropagation()}>
         <button disabled={!session || busy || paused} onClick={() => setProject(!project)} aria-expanded={project}>
-          <FolderOpen/><strong title={source?.label}>{source?.label}</strong>{dirty && <b aria-label="未保存">*</b>}
-          {config && <span>{(source?.kind==='file'||source?.kind==='template'&&(source.baseline.solver.Nz>1)!==(config.solver.Nz>1)) && (config.solver.Nz>1?'3D · ':'2D · ')}{fluids(config)}</span>}<ChevronDown/>
+          <FolderOpen/><strong title={source?.label}>{changed?'自定义 '+dimension:source?.label}</strong>{dirty && <b aria-label="未保存">*</b>}
+          {config && <span>{source?.kind==='file' && dimension+' · '}{fluids(config)}</span>}<ChevronDown/>
         </button>
         {project && session && <div className="menu"><small>本地预设 · 切换将重置输入</small>
           {session.cases.map(t => <button key={t.id} data-template-id={t.id} onClick={() => reset(t)}>
