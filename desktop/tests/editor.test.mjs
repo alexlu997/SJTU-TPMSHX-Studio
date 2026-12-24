@@ -1,0 +1,149 @@
+import {fileURLToPath} from 'node:url'
+import {after,test} from 'node:test'
+import assert from 'node:assert/strict'
+import {createServer} from 'vite'
+import templates from '../fixtures/templates.json' with {type:'json'}
+
+const root=fileURLToPath(new URL('../',import.meta.url))
+const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
+after(()=>server.close())
+const {candidate}=await server.ssrLoadModule('/frontend/workbench/caseDraft.ts')
+const {axes,clearDepth,destination,dimension,direction,firstProblem,gridKey,mergeCounts,
+  numeric,startEdit,switchMode,textOf,three,windowMode}=await server.ssrLoadModule('/frontend/workbench/editorModel.ts')
+const original=id=>templates.find(t=>t.id===id).config
+const edit=(id='air-2d',manual=false)=>startEdit(original(id),manual)
+
+test('SI and raw values survive inspection, errors and cancellation',()=>{
+  const config=original('shanghai-2d'),before=structuredClone(config),e=startEdit(config,false)
+  for(const path of ['geometry.L_dom_m','fluid_A.T_in_K','fluid_A.u_mps','fluid_A.P_in_Pa'])assert.ok(textOf(e,path))
+  assert.deepEqual(e.config,before)
+  numeric(e,'fluid_A.P_in_Pa',' 105.2 ')
+  numeric(e,'geometry.H_dom_m','42.025')
+  assert.equal(e.config.fluid_A.P_in_Pa,105200)
+  assert.equal(e.config.geometry.H_dom_m,42.025/1000)
+  assert.equal(e.config.fluid_A.u_mps,before.fluid_A.u_mps)
+  assert.equal(e.config.fluid_A.T_in_K,before.fluid_A.T_in_K)
+  for(const raw of ['1e','0','-1','1e333',' 9007199254740993 ']){
+    numeric(e,'geometry.H_dom_m',raw)
+    assert.equal(firstProblem(e).field,'geometry.H_dom_m')
+    assert.equal(e.config.geometry.H_dom_m,42.025/1000)
+  }
+  assert.throws(()=>candidate({config,raw:{ta:' 9007199254740993 '}}))
+  assert.deepEqual(config,before)
+})
+
+test('dimensional edits retain manual axes and require explicit reassignment',()=>{
+  const e=edit('air-2d',true),c=e.config,{Nx,Ny}=c.solver
+  c.bc_A.uniform_inlet_2d=true
+  dimension(e,true)
+  assert.ok(three(c))
+  assert.equal(c.bc_A.uniform_inlet_2d,false)
+  assert.equal(firstProblem(e).field,'solver.Nz')
+  numeric(e,'solver.Nz','1')
+  assert.ok(firstProblem(e))
+  numeric(e,'solver.Nz','12')
+  assert.equal(firstProblem(e).field,'geometry.Lz_m')
+  numeric(e,'geometry.Lz_m','55')
+  assert.equal(firstProblem(e),undefined)
+  assert.deepEqual([c.solver.Nx,c.solver.Ny,c.solver.Nz],[Nx,Ny,12])
+  direction(e,'A',4);direction(e,'B',5)
+  windowMode(e,'A','in',true,false)
+  assert.equal(c.bc_A.in_z_w,c.geometry.H_dom_m/2)
+  assert.throws(()=>clearDepth(e))
+  const prior=structuredClone(e)
+  assert.throws(()=>dimension(e,false,{A:1}))
+  assert.deepEqual(e,prior)
+  dimension(e,false,{A:3,B:1})
+  assert.deepEqual([c.solver.Nz,c.geometry.Lz_m,c.bc_A.dir,c.bc_B.dir,c.bc_A.in_z_w,c.bc_A.in_z_ctr],[1,.055,3,1,null,null])
+  assert.throws(()=>direction(e,'B',5))
+  assert.equal(e.manual,true)
+})
+
+test('full, sentinel, local, asymmetric and cross-axis ends',()=>{
+  const e=edit(),a=e.config.bc_A
+  a.in_w=-1;a.out_w=-1
+  const copy=startEdit(e.config,false)
+  numeric(copy,'geometry.H_dom_m','88')
+  assert.equal(copy.config.bc_A.out_w,-1)
+  windowMode(e,'A','out',false,false)
+  assert.deepEqual([a.in_ctr,a.in_w,a.out_ctr,a.out_w],[.021,.042,.021,.021])
+  direction(e,'A',2)
+  assert.deepEqual([a.in_ctr,a.in_w,a.out_ctr,a.out_w],[.091,.182,.021,.021])
+  numeric(e,'geometry.L_dom_m','30')
+  assert.equal(a.in_w,.03)
+  assert.equal(firstProblem(e).field,'bc_A.out_ctr')
+  numeric(e,'bc_A.out_ctr','12')
+  assert.equal(firstProblem(e),undefined)
+  windowMode(e,'A','out',false,true)
+  assert.deepEqual([a.in_w,a.out_w],[0,0])
+  assert.deepEqual([0,1,2,3,4,5].map(i=>axes(i).join('')),['YZ','YZ','XZ','XZ','XY','XY'])
+  const z=edit('air-3d')
+  direction(z,'B',5)
+  windowMode(z,'B','out',true,false)
+  assert.equal(z.config.bc_B.in_z_ctr,.015)
+  windowMode(z,'B','in',true,false)
+  windowMode(z,'B','in',true,true)
+  assert.equal(z.config.bc_B.in_z_ctr,null)
+  assert.equal(z.config.bc_B.out_z_w,.015)
+  numeric(z,'bc_B.out_z_w','0')
+  assert.deepEqual(destination(firstProblem(z).field),{group:'ports',side:'B'})
+  windowMode(z,'B','out',true,true)
+  assert.equal(z.config.bc_B.out_z_w,null)
+  assert.equal(firstProblem(z),undefined)
+})
+
+test('mode conversion requires a current Worker response at the original depth',()=>{
+  const e=edit('shanghai-2d')
+  const flows={revision:7,mass_flow_A_kg_s:.02276073333333331,mass_flow_B_kg_s:.08647227809999918,
+    u_A_mps:22.058558981502337,u_B_mps:2}
+  assert.throws(()=>switchMode(edit(),'A',true,flows,7))
+  for(const side of ['A','B'])switchMode(e,side,true,flows,7)
+  assert.equal(e.config.fluid_A.mass_flow_kg_s,flows.mass_flow_A_kg_s)
+  assert.equal(e.config.fluid_B.mass_flow_kg_s,flows.mass_flow_B_kg_s)
+  for(const field of ['geometry.H_dom_m','fluid_A.P_in_Pa','fluid_B.T_in_K','fluid_A.mass_flow_kg_s']){
+    numeric(e,field,'25')
+    assert.throws(()=>switchMode(e,'A',false,flows,8))
+  }
+  assert.throws(()=>clearDepth(e,undefined,8))
+  const current={...flows,revision:8}
+  switchMode(e,'A',false,current,8)
+  assert.equal(e.config.fluid_A.u_mps,flows.u_A_mps)
+  assert.equal(e.config.fluid_A.mass_flow_kg_s,null)
+  numeric(e,'geometry.Lz_m','')
+  assert.ok(firstProblem(e))
+  clearDepth(e,current,8)
+  assert.equal(e.config.fluid_B.mass_flow_kg_s,null)
+  assert.equal(e.config.fluid_B.u_mps,2)
+  assert.equal(e.config.geometry.Lz_m,null)
+  assert.equal(firstProblem(e),undefined)
+})
+
+test('a late recommendation updates counts alone',()=>{
+  const e=edit('shanghai-2d'),prior=structuredClone(e.config)
+  numeric(e,'fluid_A.P_in_Pa','500')
+  numeric(e,'fluid_B.T_in_K','301.125')
+  numeric(e,'geometry.Lz_m','40')
+  direction(e,'A',3)
+  assert.equal(gridKey(e.config),gridKey(prior))
+  prior.solver.Nx=211
+  assert.deepEqual(mergeCounts(e.config,prior),{...e.config,solver:{...e.config.solver,Nx:211}})
+  numeric(e,'geometry.k_s_W_mK','41')
+  assert.notEqual(gridKey(e.config),gridKey(prior))
+  dimension(e,true)
+  assert.equal(e.config.solver.Nz,2)
+  assert.equal(e.config.geometry.Lz_m,.04)
+})
+
+test('solver defaults are null, zero sweeps are distinct, relaxation is bounded',()=>{
+  const e=edit()
+  for(const [field,bad,good] of [['max_iter_simple',0,1],['max_outer_ltne',1,2],
+    ['simple_velocity_relaxation',1.01,1],['ltne_enthalpy_nsweep',-1,0],['mom_tol',0,1e-8]]){
+    const path='solver.'+field
+    numeric(e,path,String(bad));assert.equal(firstProblem(e).field,path)
+    numeric(e,path,String(good));assert.equal(firstProblem(e),undefined)
+    assert.equal(e.config.solver[field],good)
+    numeric(e,path,'');assert.equal(e.config.solver[field],null)
+  }
+  numeric(e,'solver.enthalpy_temperature_tol_K','')
+  assert.ok(firstProblem(e))
+})

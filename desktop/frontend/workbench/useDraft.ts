@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState} from 'react'
+import {gridKey,mergeCounts} from './editorModel'
 import {candidate, fields} from './caseDraft'
 import {preview, type Validated} from '../bridge'
 import type {Case, Session, Source, Template} from '../data'
@@ -15,20 +16,38 @@ type Draft = {
 
 export function useDraft(session: Session | undefined, onEdit: () => void) {
   const [draft,setDraft]=useState<Draft>()
+  const activeGeneration=useRef(session?.generation)
+  activeGeneration.current=session?.generation
   const latest=useRef<Draft|undefined>(undefined)
   const [saved,setSaved]=useState('')
   const [validated,setValidated]=useState<Validated>()
   const [gridError,setGridError]=useState('')
   const sequence=useRef(0)
+  const nextId=useRef(0)
+  const accepted=useRef(0)
+  const recommendation=useRef<{key:string;config:Case}|undefined>(undefined)
+  function revision(){return ++nextId.current}
+  function apply(next:Validated) {
+    const prev=latest.current!
+    const applied={...prev,config:next.config,raw:{},recommend:false,revision:next.revision}
+    sequence.current=accepted.current=next.revision
+    latest.current=applied
+    setDraft(applied)
+    setValidated(next)
+    setGridError('')
+    onEdit()
+  }
 
   function invalidate() {
-    sequence.current++
+    sequence.current=revision()
+    recommendation.current=undefined
     setValidated(undefined)
     setGridError('')
   }
   function update(next: Omit<Draft,'revision'>) {
     setGridError('')
-    const value={...next,revision:++sequence.current}
+    const value={...next,revision:revision()}
+    sequence.current=value.revision
     latest.current=value
     setDraft(value)
   }
@@ -61,11 +80,15 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   }
 
   useEffect(()=>{
-    if (!session||!draft) return
+    if (!session||!draft||draft.revision===accepted.current) return
     const {revision}=draft
     const timer=setTimeout(async()=>{
       try {
-        const next=await preview(revision,candidate(draft),draft.recommend)
+        const input=candidate(draft),key=gridKey(input)
+        const reuse=draft.recommend&&recommendation.current?.key===key
+        const next=await preview(revision,reuse?mergeCounts(input,recommendation.current!.config):input,draft.recommend&&!reuse)
+        if(draft.recommend&&next.revision===revision&&session.generation===activeGeneration.current)
+          recommendation.current={key,config:next.config}
         if (sequence.current!==revision||next.revision!==revision) return
         const raw={...draft.raw}
         if (draft.recommend) for (const k of ['nx','ny','nz']) delete raw[k]
@@ -87,6 +110,6 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   }
   const stable=validated&&draft&&!gridError&&validated.config.geometry.tpms===form.tpms&&
     validated.config.geometry.L_cell_mm===Number(form.cell)&&validated.config.geometry.t_wall_mm===Number(form.wall)
-  return {source:draft?.source,form,c,snapshot,display:stable?validated:undefined,gridError,dirty,
+  return {apply,revision,source:draft?.source,form,c,snapshot,display:stable?validated:undefined,gridError,dirty,
     manual:draft?.gridMode==='manual',recommend,template,replace,reconnect,change,invalidate,markSaved}
 }

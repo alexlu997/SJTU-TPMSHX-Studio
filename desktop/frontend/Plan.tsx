@@ -4,7 +4,7 @@ import {period,section} from './sections'
 import {arrowPath,leaders,portArrow,portColors} from './leaders'
 const Surface=lazy(()=>import('./Surface'))
 
-type Diagnostic={code:string; details:Record<string,string|number>}
+type Diagnostic={code:string;message:string; details:Record<string,string|number>}
 type Port={side:'A'|'B';role:'inlet'|'outlet';face:string;flow_direction:number[];full_face:boolean;
   physical_opening:{center_m:number[];ranges_m:Record<string,[number,number]>};
   discrete_coverage:{axes:Record<string,{cell_count:number;aligned_edges:boolean}>}}
@@ -12,6 +12,14 @@ export type Preview={format:string;dimension:number;domain_m:number[];requested_
   cell_count:number;grid_kind:string|null;axes:Record<string,{edges:number[];breaks:number[]}>|null;
   ports:Port[];warnings:Diagnostic[];errors:Diagnostic[]}
 const mm=(x:number)=>+(x*1000).toFixed(5)
+export function gridWarning({code,details:d,message}:Diagnostic) {
+  switch(code){
+    case 'grid.port_under_resolved':return `${d.side} 侧${d.role==='inlet'?'入口':'出口'}沿 ${d.axis} 轴仅覆盖 ${d.cells} 格，建议至少 ${d.minimum} 格。`
+    case 'grid.stream_under_resolved':return `${d.side} 侧流向 ${d.axis} 仅 ${d.cells} 格，建议至少 ${d.minimum} 格。`
+    case 'grid.richardson_large':return `加密后网格将达到 ${d.fine_cells} 个单元。`
+    default:return message
+  }
+}
 export function gridErrorMessage({code,details:d}:Diagnostic){
   const side=`${d.side} 侧${d.role?(d.role==='inlet'?'入口':'出口'):''}`
   switch(code){

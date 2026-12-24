@@ -1,4 +1,5 @@
-import {Info, RotateCcw} from 'lucide-react'
+import {ChevronRight, Info, RotateCcw, SlidersHorizontal, ArrowRightLeft} from 'lucide-react'
+import type {Controller} from './useEditor'
 import {fluidNames, type Case} from '../data'
 
 export type Form = Record<string, string>
@@ -15,6 +16,7 @@ export function compact(raw:string, unit:string) {
 }
 
 type Props = {
+  edit?:Controller['open']
   c: Case
   file: boolean
   manual: boolean
@@ -27,12 +29,15 @@ type Props = {
   change: (key: string, value: string) => void
 }
 
-export function SetupInspector({c, file, manual, recommend, warnings, form, locked, paused, reset, change}: Props) {
+export function SetupInspector({edit, c, file, manual, recommend, warnings, form, locked, paused, reset, change}: Props) {
   const three = c.solver.Nz > 1
   function fluid(side: 'A' | 'B') {
     const inlet = side === 'A' ? c.fluid_A : c.fluid_B
     return <>
-      <h3 className="split"><span className={side.toLowerCase()}>流体 {side} · {fluidNames[inlet.type]}</span></h3>
+      <h3 className="split"><button className="fluid-link" data-edit={'fluid-'+side} disabled={locked||!edit}
+        onClick={()=>edit?.({group:'fluid',side},'fluid-'+side)}>
+        <span className={side.toLowerCase()}>流体 {side} · {fluidNames[inlet.type]}</span>
+        工质与入口<ChevronRight/></button></h3>
       <div className="row"><span>入口压力</span><strong>{(inlet.P_in_Pa/1000).toFixed(3)} kPa</strong></div>
     </>
   }
@@ -48,12 +53,12 @@ export function SetupInspector({c, file, manual, recommend, warnings, form, lock
         </label>
       })}</div>
       <div className="row grid-mode" data-grid-mode={manual?'manual':'auto'}>
-        <span>{manual ? '手动锁定' : '自动推荐'}</span>
+        <span>{manual ? file?'文件锁定':'手动锁定' : '自动推荐'}</span>
         <button disabled={locked} onClick={recommend}>重算推荐</button>
       </div>
     </section>
     <section>
-      <h3>结构参数</h3>
+      <h3>结构参数<button disabled={locked||!edit} data-edit="domain" onClick={()=>edit?.({group:'domain',side:'A'},'domain')}>外域与导热<ChevronRight/></button></h3>
       <div className="row"><span>拓扑类型</span><div className="seg">
         {['Gyroid','Diamond'].map(tpms => <button key={tpms} disabled={locked}
           aria-pressed={form.tpms === tpms} onClick={() => change('tpms', tpms)}>{tpms}</button>)}
@@ -70,6 +75,10 @@ export function SetupInspector({c, file, manual, recommend, warnings, form, lock
         </div></label>
       </div>})}
     </section>
+    <div className="edit-links">
+      <button data-edit="ports" disabled={locked||!edit} onClick={()=>edit?.({group:'ports',side:'A'},'ports')}><ArrowRightLeft/>端口设置<ChevronRight/></button>
+      <button data-edit="solver" disabled={locked||!edit} onClick={()=>edit?.({group:'solver',side:'A'},'solver')}><SlidersHorizontal/>求解设置<ChevronRight/></button>
+    </div>
     {warnings.length>0 && <details className="preflight"><summary>预检提示（{warnings.length}）</summary>
       {warnings.map((w,i)=><p key={i}>{w.message}</p>)}
     </details>}

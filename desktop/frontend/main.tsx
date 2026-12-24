@@ -10,6 +10,8 @@ import {Header} from './workbench/Header'
 import {HistoryRail} from './workbench/HistoryRail'
 import {SetupInspector} from './workbench/SetupInspector'
 import {RunInspector} from './workbench/RunInspector'
+import {CaseEditor} from './workbench/CaseEditor'
+import {useEditor} from './workbench/useEditor'
 import {useDraft} from './workbench/useDraft'
 import {loadRun, type Run, type Selection} from './workbench/history'
 import './theme.css'
@@ -34,7 +36,7 @@ function Drawer({side, close, children}: {side: string; close: () => void; child
   useLayoutEffect(() => {
     const el = dialog.current!
     el.showModal()
-    el.querySelector<HTMLElement>('.verdict, .setup')?.focus()
+    el.querySelector<HTMLElement>('.verdict, .setup, [data-back]')?.focus()
     return () => el.close()
   }, [])
   return <dialog ref={dialog} className={'drawer '+side} aria-label={side === 'left' ? '算例与运行历史' : '检查器'}
@@ -71,14 +73,26 @@ function App() {
   const {source, form, c, snapshot} = draft
   const [pending,setPending]=useState<{label:string;config:Case}>()
   const [choosing,setChoosing]=useState(false)
-  const grid = snapshot?.grid
-  const ready = !!grid?.axes && !grid.errors.length
+  const editor=useEditor(draft,session)
+  const editing=!!editor.trial&&!!session
+  const shown=editing?editor.trial!.edit.config:c
+  const displayDraft=editing?editor.display:draft.display
+  const grid = editing?editor.current?.snapshot.grid:snapshot?.grid
+  const ready = !editing && !!grid?.axes && !grid.errors.length
   const gridError = draft.gridError || grid?.errors.map(gridErrorMessage).join(' ') ||
     (grid && !grid.axes ? '网格无效，请检查参数。' : '')
-  const alert = offline || err || (!selection && gridError)
+  const alert = offline || err || (!editing && !selection && gridError)
   const paused = job?.state === 'paused'
   const occupied=busy || choosing || !!pending
   const locked = occupied || paused
+
+  useLayoutEffect(()=>{
+    if(editing){setPanel('检查器');setDrawer(narrow?'right':null)}
+  },[editing,narrow])
+  function guard(action:()=>void) {
+    setProject(false)
+    editor.back(action)
+  }
 
   function setup() {
     close()
@@ -183,7 +197,7 @@ function App() {
     setMsg('计算完成')
   }
   async function execute(previous?: Run) {
-    if (occupied || (!previous && !ready)) return
+    if (occupied || editing || (!previous && !ready)) return
     close()
     const current = epoch.current
     setBusy(true)
@@ -204,7 +218,9 @@ function App() {
       }
       setJob(s)
       if (s.state === 'completed') {
-        const run = {number: runs.length + 1, label:source!.label, job:s, topology:snapshot!.config.geometry.tpms, grid:grid!,
+        const changedDimension=(source!.baseline.solver.Nz>1)!==(snapshot!.config.solver.Nz>1)
+        const label=changedDimension?source!.label+' → '+(snapshot!.config.solver.Nz>1?'3D':'2D'):source!.label
+        const run = {number: runs.length + 1, label, job:s, topology:snapshot!.config.geometry.tpms, grid:grid!,
           config:snapshot!.config, resolved:snapshot!.resolved, templateId:source?.kind==='template'?source.id:undefined}
         // Keep the completed job selectable even if its first read fails.
         setRuns(list => [run, ...list])
@@ -225,21 +241,21 @@ function App() {
   }
   const report = (e: unknown) => setErr(String(e))
   const history = <HistoryRail version={session?.hello.package_version} runs={runs} selected={selection?.run}
-    busy={occupied} setup={setup} select={execute} close={narrow ? close : undefined}/>
-  const inspector = <aside>
+    busy={occupied||editing} setup={setup} select={execute} close={narrow ? close : undefined}/>
+  const inspector = <aside>{editing?<CaseEditor ui={editor}/>:<>
     <div className="tools"><PanelRight/><strong>检查器</strong><div className="grow"/>
       <button aria-label="收起面板" onClick={narrow ? close : () => setPanel('')}><X/></button>
     </div>
     <div className="scroll">{selection ? <RunInspector selection={selection} groups={groups!} probe={probe} onClear={() => setProbe(null)}/> : session && c &&
-      <SetupInspector c={c} manual={draft.manual} file={source?.kind==='file'} recommend={draft.recommend} form={form} locked={locked}
+      <SetupInspector edit={snapshot?editor.open:undefined} c={c} manual={draft.manual} file={source?.kind==='file'} recommend={draft.recommend} form={form} locked={locked}
         paused={paused} warnings={snapshot?.report.warnings??[]} reset={resetCurrent} change={draft.change}/>}
     </div>
-  </aside>
+  </>}</aside>
   return <div className="app" onClick={() => setProject(false)}>
-    <Header session={session} source={source} config={c} dirty={draft.dirty} file={file} project={project} setProject={setProject} reset={switchPreset}
-      selection={selection} job={job} busy={occupied} ready={ready} message={msg}
+    <Header session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>switchPreset(t))}
+      selection={selection} job={job} busy={occupied||editor.saving} ready={ready} message={editing?'预览未应用':msg}
       history={narrow ? {count:runs.length, open:() => setDrawer('left')} : undefined}
-      panel={narrow ? (drawer === 'right' ? '检查器' : '') : panel} setPanel={narrow ? () => setDrawer('right') : setPanel}
+      panel={narrow ? (drawer === 'right' ? '检查器' : '') : panel} setPanel={narrow ? () => setDrawer('right') : name=>guard(()=>setPanel(name))}
       run={() => execute()} control={action => call('job', {action}).catch(report)}
       files={jobId => call('show_files', {jobId}).catch(report)}/>
     <main>
@@ -255,15 +271,15 @@ function App() {
             err && <button aria-label="关闭提示" onClick={() => setErr('')}><X/></button>}
         </div>}
         {selection ? <Fields key={selection.run.job.id} f={selection.field} groups={groups!} probe={probe} onPick={setProbe}/> :
-          c ? <Plan p={draft.display?.grid} input={draft.display?.config} locked={busy||paused} invalid={!!gridError}/> : <div className="grow"/>}
-        <footer className={selection ? 'metrics' : ''}>{selection ? <Metrics metrics={selection.field.metrics} config={selection.run.config}/> : c && <>
+          c ? <Plan p={displayDraft?.grid} input={displayDraft?.config} locked={busy||paused} invalid={editing?!!editor.problem:!!gridError}/> : <div className="grow"/>}
+        <footer className={selection ? 'metrics' : ''}>{selection ? <Metrics metrics={selection.field.metrics} config={selection.run.config}/> : shown && <>
           <div><small>求解网格</small><strong>{grid?.actual_shape?.join(' × ') ?? '—'}</strong></div>
-          <div><small>入口 A · {fluidNames[c.fluid_A.type]}</small><strong>{form.ta ? +Number(form.ta).toFixed(2) : '—'}</strong> K</div>
-          <div><small>入口 B · {fluidNames[c.fluid_B.type]}</small><strong>{form.tb ? +Number(form.tb).toFixed(2) : '—'}</strong> K</div>
+          <div><small>入口 A · {fluidNames[shown.fluid_A.type]}</small><strong>{editing?+shown.fluid_A.T_in_K.toFixed(2):form.ta ? +Number(form.ta).toFixed(2) : '—'}</strong> K</div>
+          <div><small>入口 B · {fluidNames[shown.fluid_B.type]}</small><strong>{editing?+shown.fluid_B.T_in_K.toFixed(2):form.tb ? +Number(form.tb).toFixed(2) : '—'}</strong> K</div>
         </>}</footer>
       </article>
       {!narrow && panel && inspector}
-      {narrow && drawer && <Drawer key={drawer} side={drawer} close={close}>{drawer === 'left' ? history : inspector}</Drawer>}
+      {narrow && drawer && <Drawer key={drawer} side={drawer} close={()=>guard(close)}>{drawer === 'left' ? history : inspector}</Drawer>}
     </main>
   </div>
 }

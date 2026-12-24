@@ -61,6 +61,7 @@ For a portable check, use these commands in the same environment from `desktop/`
 "$PY" -B tests/verify_kit.py --stage-only
 "$PY" -B tests/reliability.py --stage-only
 "$PY" -B tests/case_roundtrip.py
+"$PY" -B tests/case_editor.py
 "$PY" -B tests/installed_checks.py --stage-only --recolor
 ```
 
@@ -71,6 +72,14 @@ Open the case menu to select a template or import a local JSON file. The Worker 
 The import limit is 1 MiB of UTF-8 and 32 nested objects or arrays. The reader rejects duplicate keys and integer literals outside ±9007199254740991. An import keeps its explicit grid. Use `重算推荐` to apply a new recommendation or `还原文件` to restore the imported document and its grid lock. Use `另存 JSON…` to create a new file. If the name exists, choose another name. The app retains the current draft if you cancel or if validation fails.
 
 To update the four embedded templates, run `"$PY" -B scripts/templates.py` from this directory. The desktop tests compare the output with the two Air examples, the Shanghai fixture, and the fixed Shanghai grids. The round-trip test opens the native dialogs and compares seven pairs of real runs with the fixed field digests.
+
+## Edit a uniform case
+
+Open `外域与导热`, a fluid heading, `端口设置` or `求解设置` in the inspector. All four pages share one temporary copy. Switch pages to correct related values. The plan shows the preview. Select `应用` to accept all changes or `取消` to return to the applied case. You can run and save only the applied case.
+
+Enter domain lengths and port dimensions in mm and absolute pressure in kPa. The Worker converts between inlet speed and total mass flow. A 2D case needs a positive physical depth for that conversion. It still reports heat per unit depth. To remove depth, convert active targets back to speed in the confirmation view.
+
+A port direction sets both faces. The transverse axes are Y/Z for X flow, X/Z for Y flow and X/Y for Z flow. Each local window keeps its center and width if you change the domain. Check both ends before you change to 2D. Set each Z direction explicitly. In a locked grid, enter Nz when you change to 3D. Clear an optional solver value to use the engine default.
 
 ## Run a case
 

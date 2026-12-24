@@ -13,9 +13,10 @@ export function fields(c: Case) {
 // Patch only edited properties. Never use compact display values as input.
 export function candidate({config,raw}: {config:Case;raw:Form}) {
   const c=structuredClone(config)
-  for (const [key,text] of Object.entries(raw)) {
+  for (const [key,value] of Object.entries(raw)) {
+    const text=value.trim()
     if (key==='tpms' && (text==='Gyroid'||text==='Diamond')) {c.geometry.tpms=text;continue}
-    if (/^\d+$/.test(text) && BigInt(text)>9007199254740991n) throw Error('整数超出安全范围。')
+    if (/^\+?\d+$/.test(text) && !Number.isSafeInteger(Number(text))) throw Error('整数超出安全范围。')
     const n=Number(text)
     if (!Number.isFinite(n)||n<=0) throw Error('请输入有效的正数。')
     if (key==='nx'||key==='ny'||key==='nz') {

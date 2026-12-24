@@ -119,7 +119,26 @@ async fn job(action: String, generation: u32, session: State<'_, Session>) -> Re
     session.current(generation).await?.control(&action).await
 }
 #[tauri::command]
+async fn resolve_flow(
+    config: Value,
+    generation: u32,
+    revision: u32,
+    include_mass_flows: bool,
+    session: State<'_, Session>,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .resolve_flow(config, revision, include_mass_flows)
+        .await
+}
+#[tauri::command]
+async fn apply_preview(generation: u32, revision: u32, session: State<'_, Session>) -> Reply<()> {
+    session.current(generation).await?.apply_preview(revision)
+}
+#[tauri::command]
 async fn preview(
+    temporary: Option<bool>,
     config: Value,
     revision: u32,
     auto_grid: bool,
@@ -127,9 +146,19 @@ async fn preview(
     session: State<'_, Session>,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
-    worker.validated = None;
+    let trial = temporary.unwrap_or(false);
+    if trial {
+        worker.trial = None;
+    } else {
+        worker.validated = None;
+    }
     let mut snapshot = worker.preview(config, auto_grid).await?;
-    worker.validated = Some((revision, snapshot.clone()));
+    let slot = if trial {
+        &mut worker.trial
+    } else {
+        &mut worker.validated
+    };
+    *slot = Some((revision, snapshot.clone()));
     snapshot["revision"] = json!(revision);
     Ok(snapshot)
 }
@@ -300,6 +329,8 @@ fn main() {
             import_case,
             export_case,
             preview,
+            apply_preview,
+            resolve_flow,
             describe,
             job,
             fields,
@@ -476,13 +507,48 @@ mod tests {
             invalid["geometry"]["t_wall_mm"] = json!(3.5);
             assert!(service.preview(invalid, auto).await.is_err());
         }
+        let air = engine::fixture("air-2d");
+        assert!(service
+            .resolve_flow(air.clone(), 1, true)
+            .await
+            .unwrap_err()
+            .contains("物理深度"));
+        assert!(service
+            .resolve_flow(air, 2, false)
+            .await
+            .unwrap()
+            .get("mass_flow_A_kg_s")
+            .is_none());
+        for dim in ["shanghai-2d", "shanghai-3d"] {
+            let mut c = service.cases.iter().find(|t| t["id"] == dim).unwrap()["config"].clone();
+            let flows = service.resolve_flow(c.clone(), 3, true).await.unwrap();
+            assert_eq!(flows["revision"], 3);
+            for (side, key, expected) in [
+                ("fluid_A", "mass_flow_A_kg_s", 0.02276073333333331),
+                ("fluid_B", "mass_flow_B_kg_s", 0.08647227809999918),
+            ] {
+                assert!((flows[key].as_f64().unwrap() - expected).abs() < 1e-14);
+                c[side]["mass_flow_kg_s"] = flows[key].clone();
+            }
+            let back = service.resolve_flow(c, 4, false).await.unwrap();
+            assert!((back["u_A_mps"].as_f64().unwrap() - 22.058558981502337).abs() < 1e-12);
+        }
+        let mut gas = engine::fixture("air-3d");
+        gas["fluid_A"]["type"] = json!("co2");
+        assert!(service
+            .resolve_flow(gas, 5, true)
+            .await
+            .unwrap_err()
+            .contains("A3"));
         let mut mass = engine::fixture("shanghai-2d");
         mass["fluid_B"]["mass_flow_kg_s"] = json!(0.025);
         mass["fluid_B"]["u_mps"] = json!(0.);
         let preview = service.preview(mass.clone(), false).await.unwrap();
         assert_eq!(preview["config"], mass);
         assert!(preview["resolved"]["fluid_B"]["u_mps"].as_f64().unwrap() > 0.);
-        service.validated = Some((7, preview));
+        service.trial = Some((7, preview));
+        assert!(service.apply_preview(6).is_err());
+        service.apply_preview(7).unwrap();
         assert!(service.checked(7, mass.clone()).await.is_ok());
         assert!(service.start_run(6, mass.clone()).await.is_err());
         mass["fluid_A"]["T_in_K"] = json!(411.);
@@ -517,6 +583,18 @@ mod tests {
             .is_err());
         service.control("cancel").await.unwrap();
         assert_eq!(terminal(&mut service).await["state"], "cancelled");
+        for dir in [4, 5] {
+            let mut z = engine::fixture("air-3d");
+            z["bc_A"]["dir"] = json!(dir);
+            let g = service.preview(z.clone(), false).await.unwrap();
+            assert_eq!(
+                g["grid"]["ports"][0]["face"],
+                if dir == 4 { "z_min" } else { "z_max" }
+            );
+            run_case(&mut service, z).await.unwrap();
+            let done = terminal(&mut service).await;
+            assert_eq!(done["state"], "completed", "{done}");
+        }
         let mut history = vec![];
         for dim in [3, 2] {
             run_case(

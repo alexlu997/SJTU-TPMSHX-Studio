@@ -197,6 +197,7 @@ pub struct Worker {
     pub hello: Value,
     pub cases: Vec<Value>,
     pub validated: Option<(u32, Value)>,
+    pub trial: Option<(u32, Value)>,
     job: Value,
     report: Value,
     out: PathBuf,
@@ -301,6 +302,7 @@ impl Worker {
             hello: Value::Null,
             cases: Vec::new(),
             validated: None,
+            trial: None,
             job: Value::Null,
             report: Value::Null,
             out: PathBuf::new(),
@@ -481,6 +483,47 @@ impl Worker {
         supported(&config)?;
         Ok(config)
     }
+    async fn inlet_flows(&mut self, config: &Value, include_mass_flows: bool) -> Reply<Value> {
+        if include_mass_flows && config["solver"]["Nz"] == 1 && config["geometry"]["Lz_m"].is_null()
+        {
+            return Err("请先填写物理深度（geometry.Lz_m）".into());
+        }
+        let flows = self
+            .rpc(
+                "case.resolve_inlet_flow",
+                json!({"config":config,"include_mass_flows":include_mass_flows}),
+            )
+            .await?;
+        for key in ["u_A_mps", "u_B_mps", "mass_flow_A_kg_s", "mass_flow_B_kg_s"] {
+            if (include_mass_flows || key.starts_with("u_"))
+                && !flows[key].as_f64().is_some_and(|v| v.is_finite() && v > 0.)
+            {
+                return Err("无法解析入口流量，请检查入口条件和端口".into());
+            }
+        }
+        Ok(flows)
+    }
+    pub async fn resolve_flow(
+        &mut self,
+        config: Value,
+        revision: u32,
+        include_mass_flows: bool,
+    ) -> Reply<Value> {
+        let normalized = self.normalize(config, false).await?;
+        let mut flows = self.inlet_flows(&normalized, include_mass_flows).await?;
+        flows["revision"] = json!(revision);
+        Ok(flows)
+    }
+
+    // A trial never replaces the last applied preview on cancel.
+    pub fn apply_preview(&mut self, revision: u32) -> Reply<()> {
+        if !self.trial.as_ref().is_some_and(|(id, _)| *id == revision) {
+            return Err("预览已更新，请重新检查参数".into());
+        }
+        self.validated = self.trial.take();
+        Ok(())
+    }
+
     pub async fn preview(&mut self, input: Value, auto_grid: bool) -> Reply<Value> {
         let config = self.normalize(input, auto_grid).await?;
         let grid = self
@@ -496,7 +539,8 @@ impl Worker {
             axes = axes.saturating_add(n);
         }
         let dim = if config["solver"]["Nz"] == 1 { 2 } else { 3 };
-        if grid["format"] != "tm1.grid-preview/0"
+        if !grid["axes"].is_object()
+            || grid["format"] != "tm1.grid-preview/0"
             || shape.len() != dim
             || grid["dimension"] != dim
             || !(1..=2_000_000).contains(&cells)
@@ -511,17 +555,9 @@ impl Worker {
             .iter()
             .any(|(side, _)| !config[*side]["mass_flow_kg_s"].is_null())
         {
-            let flows = self
-                .rpc(
-                    "case.resolve_inlet_flow",
-                    json!({"config":config,"include_mass_flows":false}),
-                )
-                .await?;
+            let flows = self.inlet_flows(&config, false).await?;
             for (side, key) in sides {
                 if !config[side]["mass_flow_kg_s"].is_null() {
-                    if !flows[key].as_f64().is_some_and(|u| u.is_finite() && u > 0.) {
-                        return Err("无法解析入口质量流量".into());
-                    }
                     resolved[side]["u_mps"] = flows[key].clone();
                 }
             }

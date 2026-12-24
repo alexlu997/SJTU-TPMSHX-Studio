@@ -36,6 +36,13 @@ export type Validated = {
   revision: number
   report: {warnings:{message:string}[]}
 }
-export function preview(revision:number, config:Case, autoGrid:boolean) {
-  return call<Validated>('preview',{revision,config,autoGrid})
+export function preview(revision:number, config:Case, autoGrid:boolean,temporary=false) {
+  return call<Validated>('preview',{revision,config,autoGrid,temporary})
+}
+
+
+export type Flows={revision:number;u_A_mps:number;u_B_mps:number;mass_flow_A_kg_s?:number;mass_flow_B_kg_s?:number}
+export function resolveFlow(revision:number,config:Case,includeMassFlows:boolean) {
+  if(includeMassFlows&&!config.geometry.Lz_m)throw Error('请先填写物理深度')
+  return call<Flows>('resolve_flow',{revision,config,includeMassFlows})
 }
