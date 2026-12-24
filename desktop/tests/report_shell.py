@@ -11,7 +11,7 @@ import installed_checks as win
 from case_editor import resize
 from case_roundtrip import capture, MESSAGE, filename_edit
 from reliability import Desktop
-from verify_kit import REPORTS, SOURCE, copy_stage, inventory, sha
+from verify_kit import REPORTS, SOURCE, copy_stage, inventory
 from workspace_checks import read_only, reject_busy
 
 TITLE = 'TM1 · 录入 API Key'
@@ -30,12 +30,13 @@ def start(app):
         ui.start(report=True)
         ui.until(READY)
         assert ui.js("q('.rp-composer textarea').disabled&&q('.rp-composer button').disabled")
-        ui.js("""{const old=window.__TAURI_INTERNALS__.invoke; window.records=[];
-          window.__TAURI_INTERNALS__.invoke=async function(op,args,...rest){
-            if(op.startsWith('report_'))records.push(JSON.stringify([op,args]))
-            const reply=await old.call(this,op,args,...rest)
-            if(op.startsWith('report_'))records.push(JSON.stringify(reply))
-            return reply
+        ui.js("""{const original=window.fetch;window.records=[];
+          window.fetch=async function(url,options){
+            const observed=String(url).startsWith('http://ipc.localhost/report_')
+            if(observed)records.push(typeof options.body==='string'?options.body:new TextDecoder().decode(options.body))
+            const response=await original.call(this,url,options)
+            if(observed)records.push(await response.clone().text())
+            return response
           }}""")
         return ui
     except Exception:
@@ -51,9 +52,10 @@ def check_clean(data):
 def audit(ui, report):
     result = ui.js("rpc('report_profiles',{action:'read'})")
     assert result['transport'] == [0, 0]
+    ui.until('records.length>0&&records.length%2===0')
     snapshot = ui.js(r"""[document.documentElement.outerHTML,records,Array.from(document.querySelectorAll('input,textarea'),v=>v.value),
         performance.getEntriesByType('resource').map(r=>r.name).filter(s=>/^https?:/.test(s)&&!/^https?:\/\/(tauri|ipc)\.localhost\//.test(s))]""")
-    assert snapshot[1] and not snapshot[3]
+    assert snapshot[1] and len(snapshot[1]) % 2 == 0 and not snapshot[3]
     check_clean(json.dumps([result, snapshot], ensure_ascii=False).encode())
     report['audits'].append(dict(ipc=len(snapshot[1]), sessions=result['transport'][0],
                                  autoProxy=result['transport'][1], outsideResources=len(snapshot[3])))
@@ -161,7 +163,7 @@ def threads(ui, report):
 
 def switch(ui, mode):
     ui.js(f"q('[data-mode={mode}]').click()")
-    ui.until(READY if mode == 'report' else WORK)
+    ui.until(READY if mode == 'report' else f"({WORK})||q('.plot canvas')")
 
 
 def smoke(ui, report):
@@ -173,7 +175,11 @@ def smoke(ui, report):
     resize(ui, 940, 610)
     shot(ui, report, '05-report-narrow-940')
     switch(ui, 'workbench')
+    ui.js("click('检查器')")
+    ui.until("q('.drawer.right aside')")
     assert ui.js("""q('[aria-label="A 侧入口温度"]').value""") == '421.075'
+    ui.js("""q('[aria-label="收起面板"]').click()""")
+    ui.until("!q('.drawer')")
     shot(ui, report, '06-workbench-narrow-940')
     ui.js("click('开始计算')")
     ui.until("q('.plot canvas')", 90)

@@ -240,6 +240,20 @@ fn endpoint_policy() {
     ] {
         assert!(mock(base).normalize().is_err())
     }
+    let mut proxy = mock("https://m.test/v1");
+    proxy.proxy = Proxy::ExplicitHttps;
+    for bad in [
+        "",
+        "user:pass@proxy:3128",
+        "proxy:65536",
+        "proxy:0",
+        "proxy/other:8080",
+    ] {
+        proxy.proxy_address = bad.into();
+        assert!(proxy.clone().normalize().is_err());
+    }
+    proxy.proxy_address = "127.0.0.1:7890".into();
+    assert!(proxy.normalize().is_ok());
     let mut c = mock("https://M.test:443/v1/");
     assert_eq!(c.clone().normalize().unwrap().base, "https://m.test/v1");
     c.trusted = false;

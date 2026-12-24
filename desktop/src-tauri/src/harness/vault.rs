@@ -249,6 +249,16 @@ mod tests {
         let raw = "sk-test-假口令-sentinel".as_bytes();
         let id = store(root, &c, Secret(raw.to_vec())).unwrap();
         let second = store(root, &c, Secret(b"example-second".to_vec())).unwrap();
+        let mut wrong = c.clone();
+        wrong.provider = super::super::profile::Provider::Openai;
+        assert!(unlock(root, &wrong, &id).is_err());
+        let duplicate = uuid().unwrap();
+        std::fs::hard_link(
+            root.join("secrets").join(format!("{second}.dpapi")),
+            root.join("secrets").join(format!("{duplicate}.dpapi")),
+        )
+        .unwrap();
+        assert!(unlock(root, &c, &second).is_err());
         assert_ne!(id, second);
         assert_eq!(unlock(root, &c, &id).unwrap().0, raw);
         for other in [

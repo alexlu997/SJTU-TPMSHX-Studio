@@ -121,7 +121,11 @@ impl Transport for WinHttp {
             WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
         )?;
         let closed = Arc::new(AtomicBool::new(false));
-        request.set(WINHTTP_OPTION_CONTEXT_VALUE, Arc::as_ptr(&closed) as usize)?;
+        let context = Arc::into_raw(closed.clone());
+        if let Err(error) = request.set(WINHTTP_OPTION_CONTEXT_VALUE, context as usize) {
+            unsafe { drop(Arc::from_raw(context)) }
+            return Err(error);
+        }
         let prior = unsafe {
             WinHttpSetStatusCallback(
                 request.0,
@@ -130,11 +134,11 @@ impl Transport for WinHttp {
                 0,
             )
         };
-        if prior.is_some() {
+        // A new handle has no old callback. An invalid callback value indicates failure.
+        if prior.is_some_and(|cb| cb as usize == usize::MAX) {
+            unsafe { drop(Arc::from_raw(context)) }
             return Err(FAIL.into());
         }
-        // The single owner cannot close the request before this reference exists.
-        let _callback_ref = Arc::into_raw(closed.clone());
         Ok(Request {
             request: Pending::new(request),
             connection,

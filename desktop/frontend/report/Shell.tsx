@@ -77,7 +77,9 @@ export function Shell({generation,offline,reconnect,selected,select,workbench,ac
     const n=++ticket.current
     lock(true);fail('')
     try{
-      const result=kind==='list'?undefined:kind==='create'?await changeThread({kind}):item&&healthy(item)?await changeThread(threadAction(kind,item!)):item
+      let result:Thread|null|undefined
+      if(kind==='create')result=await changeThread({kind})
+      else if(kind!=='list'&&item)result=healthy(item)?await changeThread(threadAction(kind,item)):item
       const page=await threadList()
       if(n!==ticket.current)return
       list(page.items)
