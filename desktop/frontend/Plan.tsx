@@ -111,8 +111,8 @@ function Diagram({p,mesh,input}:{p:Preview;mesh:boolean;input:Case}){
 }
 export function Plan({p,input,locked,invalid}:{p?:Preview;input?:Case;locked:boolean;invalid:boolean}){
   const [mode,setMode]=useState(0)
-  return <><div className="tools"><div className="seg">{['端口布局','求解网格','TPMS 晶格'].map((s,i)=><button key={s} onClick={()=>setMode(i)} aria-pressed={i===mode}>{s}</button>)}</div><div className="grow"/><span className="muted">{input?.geometry.tpms??'—'}　/　{p?.cell_count.toLocaleString()??'—'} 单元</span></div>
-    <div className="plan">{invalid?null:!p||!input?<p>正在更新网格…</p>:mode!==2?<Diagram p={p} input={input} mesh={mode===1}/>:p.dimension!==3?<p>二维算例没有三维晶格，请切换到三维算例。</p>:locked?<p>计算期间暂停晶格预览。</p>:
+  return <><div className="tools"><div className="seg">{['端口布局','求解网格','TPMS 晶格'].map((s,i)=><button key={s} onClick={()=>setMode(i)} aria-pressed={i===mode}>{s}</button>)}</div><div className="grow"/><span className="muted">{input?.geometry.tpms??'—'}　/　{invalid?'—':p?.cell_count.toLocaleString()??'—'} 单元</span></div>
+    <div className="plan">{invalid?<p>请先修正输入，再查看预览。</p>:!p||!input?<p>正在更新网格…</p>:mode!==2?<Diagram p={p} input={input} mesh={mode===1}/>:p.dimension!==3?<p>二维算例没有三维晶格，请切换到三维算例。</p>:locked?<p>计算期间暂停晶格预览。</p>:
       <Suspense fallback={<p>正在准备晶格…</p>}><Surface grid={p} input={input}/></Suspense>}</div>
   </>
 }

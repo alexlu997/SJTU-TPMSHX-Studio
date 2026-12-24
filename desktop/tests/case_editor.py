@@ -384,7 +384,7 @@ def main():
     ui = Desktop(copy_stage('免安装 编辑'))
     report = dict(passed=False, directions=[], layout=[], screenshots=[])
     REPORTS.mkdir(exist_ok=True)
-    SAMPLES.mkdir()
+    SAMPLES.mkdir(exist_ok=True)
     try:
         ui.start()
         for check in [flows, dimensions, z_ports, solver, layouts, reconnect]:

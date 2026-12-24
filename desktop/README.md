@@ -67,7 +67,7 @@ For a portable check, use these commands in the same environment from `desktop/`
 
 ## Case documents
 
-Open the case menu to select a template or import a local JSON file. The Worker normalizes a complete `ComputeConfig`. The document keeps SI values and the two geometry lengths in mm (`L_cell_mm` and `t_wall_mm`). Both fluid inlets use K and Pa. The app supports air and water. The desktop gate for sCO₂ and CO₂ stays closed until the portable A3 tests pass.
+Open the case menu to select a template or import a local JSON file. The Worker normalizes a complete `ComputeConfig`. The document keeps SI values and the two geometry lengths in mm (`L_cell_mm` and `t_wall_mm`). Both fluid inlets use K and Pa. The app supports air, water, sCO₂ and CO₂. The native solver uses HEOS for real gases. The sCO₂ inlet limits are 280–700 K and 7.9–16 MPa, inclusive. The solver also checks the local states. CO₂ requires stable single-phase conditions. If either fluid is CO₂, both sides use the CO₂ geometry model. Other pairs use the TPMS geometry model.
 
 The import limit is 1 MiB of UTF-8 and 32 nested objects or arrays. The reader rejects duplicate keys and integer literals outside ±9007199254740991. An import keeps its explicit grid. Use `重算推荐` to apply a new recommendation or `还原文件` to restore the imported document and its grid lock. Use `另存 JSON…` to create a new file. If the name exists, choose another name. The app retains the current draft if you cancel or if validation fails.
 
@@ -119,3 +119,5 @@ Use a visible, unobstructed window for benchmarks. Do not combine `--benchmark` 
 In the scene and Diamond reports, `physical` measures changes of quantity on channel A. The warm P95 must stay below 100 ms with no new mesh requests or builds. The `domains` rows separate first loads from cached phase changes. The `recolor` rows hold geometry A fixed while the temperature field changes.
 
 `fieldExportRpc` includes HDF5 access. `tests/profile_io.py` times those reads in a separate export. Do not add the nested times to the RPC. `throughSubmitMs` ends at the first populated render submission. `throughRafMs` includes the next frame callback. Callback cadence does not measure physical presentation. Check focus, renderer, monitor, drawing buffer and triangle counts. Test real Windows DPI changes separately.
+
+Use a new portable tag for each acceptance run. Run `tests/gas_matrix.py` and `tests/gas_boundaries.py` with the reference interpreter. The scripts start a separate portable copy with only System32 on PATH. Only the reference interpreter uses Python CoolProp to generate phase test inputs. The matrix compares arrays, field transfers, probe values and checkpoint results with a single-thread reference run.

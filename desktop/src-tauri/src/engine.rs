@@ -151,7 +151,9 @@ fn diagnostic(data: &Value, running: bool) -> String {
         "sCO₂ 绝压超出物性范围（7.9–16 MPa）"
     } else if lower.contains("sco2") && lower.contains("temperature") {
         "sCO₂ 温度超出物性范围（280–700 K）"
-    } else if lower.contains("extrapolation") || lower.contains("geometry") {
+    } else if details["field"] == "geometry.Lz_m" {
+        "请填写正的物理深度，质量流量换算和三维算例需要此值"
+    } else if lower.contains("extrapolation") || lower.contains("geometry must lie") {
         "请检查所选模型的胞元尺寸和壁厚范围"
     } else if lower.contains("eos") || lower.contains("heos") || lower.contains("envelope") {
         "物性状态或焓计算超出模型范围"
@@ -1233,6 +1235,8 @@ mod tests {
     }
     #[test]
     fn gas_diagnostics_keep_the_phase_and_reason() {
+        let depth = json!({"message":"mass_flow_kg_s requires a positive geometry.Lz_m.", "details":{"field":"geometry.Lz_m"}});
+        assert!(diagnostic(&depth, false).contains("物理深度"));
         let error = json!({"code":"input.invalid","message":"sCO2 pressure","details":{"side":"B","field":"fluid_B.P_in_Pa","bounds":[7900000,16000000],"causes":[{"code":"stage.invalid_input","message":"HEOS"}]}});
         let text = diagnostic(&error, false);
         for value in [
