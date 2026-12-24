@@ -15,7 +15,7 @@ from tm1.applications.protocol.catalog import Catalog
 from tm1.applications.protocol.envelope import FROM_CHILD, private_notifications, request
 from tm1.applications.protocol.framing import ProtocolError, decode_json, encode, error_reply, read_frames
 
-def hello(catalog, args, client, protocols, *, exchange=None):
+def hello(catalog, args, client, protocols, *, exchange=None, build_fingerprint=None):
     from tm1.cpp_interface import extensions
     from tm1.run_control.module_ports import RunControl, resolve_control
 
@@ -29,9 +29,12 @@ def hello(catalog, args, client, protocols, *, exchange=None):
     solver = extension('solver', solver_path)
     preparation = extension('preparation')
     libraries = [extension('geometry'), solver, preparation, extension('result')]
-    return dict(protocol=VERSION, package_version=__version__, operations=catalog.operations,
-                routes=catalog.routes, native_libraries=libraries,
-                field_exchange_session=exchange.session_token if exchange is not None else None)
+    payload = dict(protocol=VERSION, package_version=__version__, operations=catalog.operations,
+                   routes=catalog.routes, native_libraries=libraries,
+                   field_exchange_session=exchange.session_token if exchange is not None else None)
+    if build_fingerprint is not None:
+        payload['build_fingerprint'] = build_fingerprint
+    return payload
 
 def _read(reader, catalog, events):
     status, final_frame = 1, None
@@ -79,7 +82,7 @@ def _reply_frame(identifier, message):
         return encode(ProtocolError(-32603, 'internal.error', str(exc),
                                     exception=type(exc).__name__, notes=[]).reply(identifier))
 
-def _queries(catalog, args, queries, events, exchange=None, mesh_cache=None):
+def _queries(catalog, args, queries, events, exchange=None, mesh_cache=None, build_fingerprint=None):
     from .query import warm_geometry
     from .surface_mesh import export_lattice_mesh, export_surface_mesh
     while item := queries.get():
@@ -87,7 +90,7 @@ def _queries(catalog, args, queries, events, exchange=None, mesh_cache=None):
         try:
             handler = catalog.handler(method)
             if method == 'protocol.hello':
-                result = handler(catalog, args, exchange=exchange, **params)
+                result = handler(catalog, args, exchange=exchange, build_fingerprint=build_fingerprint, **params)
             elif method == 'geometry.export_lattice_mesh':
                 result = export_lattice_mesh(exchange, mesh_cache, **params)
             elif method == 'result.export_field_block':
@@ -222,6 +225,12 @@ class Service:
         self.store = JobStore(args.job_store)
         self.exchange = FieldExchange()
         self.mesh_cache = GeometryCache()
+        self.history = None
+        self.build_fingerprint = None
+        if getattr(args, 'desktop_workspace', None) is not None:
+            from .history_store import HistoryStore, collect_build_fingerprint
+            self.build_fingerprint = collect_build_fingerprint(args)
+            self.history = HistoryStore(args.desktop_workspace, args.desktop_session, self.build_fingerprint)
         self.catalog = catalog
         self.incoming = incoming
         self.writer = writer
@@ -249,6 +258,19 @@ class Service:
         for child in self.children.values():
             child.close_input()
 
+    def snapshot_for_result(self, job_id):
+        if job_id in self.store.jobs:
+            return self.store.jobs[job_id].snapshot()
+        if self.history is not None:
+            auth = self.history.authorized_snapshot(job_id)
+            if auth is not None:
+                return auth
+        raise ProtocolError(-32000, 'job.not_found', 'Job not found', job_id=job_id)
+
+    def _record_settled(self, job):
+        if self.history is not None:
+            self.history.on_job_settled(job)
+
     def spawn(self, job):
         from .job_store import failed, utc_now
         command = [sys.executable]
@@ -270,6 +292,7 @@ class Service:
                 group.close()
             outcome = failed('failed', 'worker.child_start_failed', str(error))
             job.event('state', dict(outcome, ended_utc=utc_now(), exit_code=None))
+            self._record_settled(job)
             return
         child = Child(process, group, monotonic() + 30.)
         self.children[job.job_id] = child
@@ -279,6 +302,7 @@ class Service:
         except OSError as error:
             outcome = failed('failed', 'worker.child_start_failed', str(error))
             job.event('state', dict(outcome, ended_utc=utc_now(), exit_code=None))
+            self._record_settled(job)
             process.kill()
             child.close_input()
             child.deadline = None
@@ -339,7 +363,11 @@ class Service:
         child = self.children.pop(job_id)
         if child.group:
             child.group.close()
-        self.notify(self.store.get(job_id).settle(child.exit_code))
+        job = self.store.get(job_id)
+        event = job.settle(child.exit_code)
+        if event is not None:
+            self._record_settled(job)
+        self.notify(event)
 
     def tick(self):
         now = monotonic()
@@ -351,13 +379,17 @@ class Service:
                 child.deadline = None
             job = self.store.get(job_id)
             self.notify(job.event('control', dict(action='start_revoked')))
-            self.notify(job.settle())
+            event = job.settle()
+            if event is not None:
+                self._record_settled(job)
+            self.notify(event)
             child.process.kill()
             if child.group:
                 child.group.terminate(job_id)
             child.close_input()
         if self.store.recovering and now >= self.next_recovery:
             for event in self.store.recover():
+                self._record_settled(self.store.get(event['job_id']))
                 self.notify(event)
             self.next_recovery = now + 1.
 
@@ -408,12 +440,17 @@ def cancel(service, job_id):
     return service.action(job_id, 'cancel')
 
 def serve(reader, writer, args):
-    catalog = Catalog()
+    desktop_history = getattr(args, 'desktop_workspace', None) is not None
+    catalog = Catalog(desktop_history=desktop_history)
     events, queries = Queue(), Queue()
     service = Service(args, catalog, events, writer)
     Thread(target=_read, args=(reader, catalog, events), name='client-reader', daemon=True).start()
-    query_thread = Thread(target=_queries, args=(catalog, args, queries, events, service.exchange, service.mesh_cache),
-                          name='query', daemon=True)
+    query_thread = Thread(
+        target=_queries,
+        args=(catalog, args, queries, events, service.exchange, service.mesh_cache, service.build_fingerprint),
+        name='query',
+        daemon=True,
+    )
     query_thread.start()
     try:
         while not service.closing or service.children or service.store.recovering:
@@ -451,7 +488,7 @@ def serve(reader, writer, args):
                             raise ProtocolError(-32602, 'protocol.invalid_arguments',
                                                 'params.expected_result_id: nonempty string required',
                                                 path='params.expected_result_id')
-                        snapshot = service.store.get(job_id).snapshot()
+                        snapshot = service.snapshot_for_result(job_id)
                     except Exception as error:
                         service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
                         continue
@@ -476,7 +513,7 @@ def serve(reader, writer, args):
                                 f'params.group: expected one of {sorted(FIELD_GROUPS)}',
                                 path='params.group',
                             )
-                        snapshot = service.store.get(job_id).snapshot()
+                        snapshot = service.snapshot_for_result(job_id)
                     except Exception as error:
                         service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
                         continue
@@ -488,7 +525,7 @@ def serve(reader, writer, args):
                         if not isinstance(job_id, str) or not job_id:
                             raise ProtocolError(-32602, 'protocol.invalid_arguments',
                                                 'params.job_id: nonempty string required', path='params.job_id')
-                        snapshot = service.store.get(job_id).snapshot()
+                        snapshot = service.snapshot_for_result(job_id)
                     except Exception as error:
                         service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
                         continue
@@ -496,7 +533,7 @@ def serve(reader, writer, args):
                     forwarded['job_snapshot'] = snapshot
                     queries.put((identifier, method, forwarded))
                     continue
-                if not method.startswith('job.'):
+                if not method.startswith(('job.', 'history.')):
                     queries.put(value)
                     continue
                 try:
@@ -509,5 +546,7 @@ def serve(reader, writer, args):
     finally:
         queries.put(None)
         query_thread.join(timeout=10)
+        if service.history is not None:
+            service.history.close()
         service.mesh_cache.clear()
         service.exchange.close()

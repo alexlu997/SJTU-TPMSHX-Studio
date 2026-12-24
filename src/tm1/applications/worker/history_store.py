@@ -1,0 +1,1423 @@
+from __future__ import annotations
+
+from collections import OrderedDict
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+from typing import Any
+from uuid import uuid4
+
+from tm1.applications.protocol.framing import ProtocolError
+from tm1.applications.worker.case_config import decode_desktop_config
+from tm1.applications.worker.job_store import TERMINAL, compact, publish, utc_now
+from tm1.file_io.output_lock import LockBusy, hold_lock
+from tm1.file_io.text_file import read_json
+
+SCHEMA_VERSION = 1
+RECORD_FORMAT = 'tm1.history-record/1'
+VISIBILITY_FORMAT = 'tm1.history-visibility/1'
+FINGERPRINT_FORMAT = 'tm1.build-fingerprint/1'
+MAX_META_FILE_BYTES = 16 * 1024 * 1024
+MAX_AUTHORIZED_SNAPSHOTS = 16
+MAX_LABEL_LEN = 200
+MAX_PAGE_LIMIT = 100
+DEFAULT_PAGE_LIMIT = 30
+DESKTOP_CPU_LIMIT = 1
+DESKTOP_CHECKPOINT_INTERVAL_S = 60
+
+_UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+_SESSION_RE = re.compile(r'^[0-9a-f-]{8,64}-[0-9]+$')
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, 'st_file_attributes', 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _ensure_local_subtree(root: Path, target: Path, *, allow_missing_tail: bool = False) -> Path:
+    """Verify every path component from root down to target is local, non-reparse, and contained."""
+    try:
+        rel = target.relative_to(root)
+    except ValueError as exc:
+        raise ProtocolError(-32000, 'history.path_invalid', 'Path escapes desktop workspace.') from exc
+    if _is_reparse_or_symlink(root):
+        raise ProtocolError(-32000, 'history.path_invalid', 'Workspace root cannot be a symlink or reparse point.')
+    cur = root
+    for part in rel.parts:
+        if part in ('', '.', '..') or ':' in part or '\x00' in part:
+            raise ProtocolError(-32000, 'history.path_invalid', 'Unsafe path component in workspace.')
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            raise ProtocolError(-32000, 'history.path_invalid', f'Symlink or reparse point rejected: {part}.')
+        if not cur.exists():
+            if allow_missing_tail:
+                continue
+            raise ProtocolError(-32000, 'history.missing', f'Expected workspace entry is missing: {part}.')
+    return cur
+
+
+def _require_uuid(value: Any, path: str) -> str:
+    if type(value) is not str or _UUID_RE.fullmatch(value) is None:
+        raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{path}: expected lowercase UUID', path=path)
+    return value
+
+
+def _require_session_id(value: Any, path: str = 'session_id') -> str:
+    if type(value) is not str or _SESSION_RE.fullmatch(value) is None:
+        raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{path}: invalid session identifier', path=path)
+    return value
+
+
+def _require_pos_int(value: Any, path: str, *, max_value: int | None = None) -> int:
+    if type(value) is not int or value < 1 or (max_value is not None and value > max_value):
+        raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{path}: expected positive integer', path=path)
+    return value
+
+
+def _read_bounded_json(root: Path, path: Path) -> Any:
+    _ensure_local_subtree(root, path)
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ProtocolError(-32000, 'history.invalid', 'Expected regular JSON file.')
+    if st.st_size > MAX_META_FILE_BYTES:
+        raise ProtocolError(-32000, 'history.invalid', 'Metadata file exceeds size limit.')
+    return read_json(path)
+
+
+def _sha256_file(root: Path, path: Path) -> str:
+    _ensure_local_subtree(root, path)
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ProtocolError(-32000, 'history.invalid', 'Expected regular file for digest.')
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        while chunk := stream.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def collect_build_fingerprint(args: Any) -> dict[str, Any]:
+    """Collect the active engine commit, four native library ABIs/SHA-256s, and solver BUILD_ID."""
+    from tm1.cpp_interface import extensions
+    from tm1.run_control.module_ports import RunControl, resolve_control
+
+    solver_path = resolve_control(RunControl(
+        native_library=getattr(args, 'native_library', None),
+        native_table_directory=getattr(args, 'native_table_directory', None),
+    )).native_library
+
+    libraries: list[dict[str, Any]] = []
+    solver_build_id: str | None = None
+    for name, path in (
+        ('geometry', None),
+        ('preparation', None),
+        ('solver', solver_path),
+        ('result', None),
+    ):
+        loaded = extensions.load(name, path)
+        libraries.append({
+            'name': name,
+            'abi_version': int(loaded.module.INTERFACE_VERSION),
+            'sha256': str(loaded.sha256),
+            'source_commit': (loaded.published or {}).get('source_commit'),
+        })
+        if name == 'solver':
+            raw_bid = getattr(loaded.module, 'BUILD_ID', None)
+            solver_build_id = str(raw_bid) if raw_bid is not None else None
+
+    engine_commit: str | None = None
+    explicit_commit = getattr(args, 'desktop_engine_commit', None)
+    if isinstance(explicit_commit, str) and explicit_commit.strip():
+        engine_commit = explicit_commit.strip()
+    else:
+        for base in (Path.cwd(), Path.cwd().parent):
+            commit_file = base / 'engine-commit.txt'
+            if commit_file.is_file() and not _is_reparse_or_symlink(commit_file):
+                text = commit_file.read_text(encoding='utf-8').strip()
+                if text:
+                    engine_commit = text
+                    break
+
+    payload = {
+        'format': FINGERPRINT_FORMAT,
+        'engine_commit': engine_commit,
+        'solver_build_id': solver_build_id,
+        'libraries': libraries,
+    }
+    payload['digest'] = hashlib.sha256(compact(payload).encode('utf-8')).hexdigest()
+    return payload
+
+
+def compare_build_fingerprints(saved: dict[str, Any] | None, current: dict[str, Any]) -> list[str]:
+    """Return concrete mismatched fingerprint fields; empty list means exact build match."""
+    if not isinstance(saved, dict) or saved.get('format') != FINGERPRINT_FORMAT:
+        return ['fingerprint.missing']
+    mismatches: list[str] = []
+    if not saved.get('engine_commit') or not current.get('engine_commit'):
+        mismatches.append('engine_commit.unverified')
+    elif saved.get('engine_commit') != current.get('engine_commit'):
+        mismatches.append('engine_commit')
+    if not saved.get('solver_build_id') or saved.get('solver_build_id') != current.get('solver_build_id'):
+        mismatches.append('solver_build_id')
+    saved_libs = {item.get('name'): item for item in saved.get('libraries', []) if isinstance(item, dict)}
+    cur_libs = {item.get('name'): item for item in current.get('libraries', []) if isinstance(item, dict)}
+    for name in ('geometry', 'preparation', 'solver', 'result'):
+        s_lib, c_lib = saved_libs.get(name), cur_libs.get(name)
+        if not s_lib or not c_lib:
+            mismatches.append(f'library.{name}.missing')
+            continue
+        if s_lib.get('abi_version') != c_lib.get('abi_version'):
+            mismatches.append(f'library.{name}.abi')
+        if s_lib.get('sha256') != c_lib.get('sha256'):
+            mismatches.append(f'library.{name}.sha256')
+    return mismatches
+
+
+def _sanitize_source(raw: Any) -> tuple[dict[str, Any], str]:
+    if not isinstance(raw, dict):
+        raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source: expected object', path='params.source')
+    kind = raw.get('kind')
+    if kind not in ('template', 'file', 'history'):
+        raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.kind: invalid source kind', path='params.source.kind')
+    label = raw.get('label')
+    if type(label) is not str or not label.strip() or len(label) > MAX_LABEL_LEN:
+        raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.label: nonempty bounded string required', path='params.source.label')
+    clean_label = label.strip()
+    ref = ''
+    out: dict[str, Any] = {'kind': kind, 'label': clean_label}
+    if kind == 'template':
+        tid = raw.get('id')
+        if type(tid) is not str or not tid or len(tid) > 64:
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.id: template id required', path='params.source.id')
+        out['id'] = tid
+        ref = tid
+    elif kind == 'file':
+        name = Path(clean_label).name
+        if not name or name != clean_label or ':' in name or '/' in name or '\\' in name:
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.label: file basename only', path='params.source.label')
+        ref = name
+    else:
+        parent_num = raw.get('number')
+        if type(parent_num) is not int or parent_num < 1:
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.number: positive integer required', path='params.source.number')
+        out['number'] = parent_num
+        ref = f'#{parent_num}'
+    return out, ref
+
+
+_SCHEMA_STATEMENTS = (
+    '''CREATE TABLE IF NOT EXISTS meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        index_revision INTEGER NOT NULL
+    )''',
+    'INSERT OR IGNORE INTO meta (id, index_revision) VALUES (1, 1)',
+    '''CREATE TABLE IF NOT EXISTS entries (
+        number INTEGER PRIMARY KEY AUTOINCREMENT,
+        root_job_id TEXT UNIQUE NOT NULL,
+        current_job_id TEXT UNIQUE NOT NULL,
+        last_paused_job_id TEXT,
+        latest_attempt_no INTEGER NOT NULL,
+        created_utc TEXT NOT NULL,
+        updated_utc TEXT NOT NULL,
+        label TEXT NOT NULL,
+        source_kind TEXT NOT NULL,
+        source_ref TEXT NOT NULL,
+        dimension INTEGER NOT NULL,
+        topology TEXT NOT NULL,
+        fluid_a TEXT NOT NULL,
+        fluid_b TEXT NOT NULL,
+        actual_shape_json TEXT,
+        q_value REAL,
+        q_unit TEXT,
+        q_status TEXT,
+        converged INTEGER,
+        physical_status TEXT,
+        applicability_status TEXT,
+        design_status TEXT,
+        state TEXT NOT NULL,
+        hidden INTEGER NOT NULL DEFAULT 0,
+        row_version INTEGER NOT NULL DEFAULT 1,
+        check_status TEXT NOT NULL DEFAULT 'ok',
+        check_reason TEXT NOT NULL DEFAULT '',
+        build_fingerprint_json TEXT NOT NULL
+    )''',
+    'CREATE INDEX IF NOT EXISTS idx_entries_hidden_number ON entries(hidden, number DESC)',
+    '''CREATE TABLE IF NOT EXISTS attempts (
+        job_id TEXT PRIMARY KEY,
+        root_job_id TEXT NOT NULL,
+        parent_job_id TEXT,
+        number INTEGER NOT NULL,
+        attempt_no INTEGER NOT NULL,
+        request_id TEXT UNIQUE NOT NULL,
+        idempotency_key TEXT UNIQUE NOT NULL,
+        request_digest TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        route TEXT NOT NULL,
+        cpu_limit INTEGER NOT NULL,
+        checkpoint_interval_s INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        created_utc TEXT NOT NULL,
+        updated_utc TEXT NOT NULL,
+        case_id TEXT,
+        run_id TEXT,
+        result_id TEXT,
+        result_sha256 TEXT,
+        checkpoint_meta_json TEXT,
+        build_fingerprint_json TEXT NOT NULL,
+        error_code TEXT,
+        error_message TEXT,
+        UNIQUE(number, attempt_no)
+    )''',
+    'CREATE INDEX IF NOT EXISTS idx_attempts_state ON attempts(state)',
+    'CREATE INDEX IF NOT EXISTS idx_attempts_number ON attempts(number, attempt_no)',
+    '''CREATE TABLE IF NOT EXISTS hidden_intents (
+        root_job_id TEXT PRIMARY KEY,
+        target_hidden INTEGER NOT NULL,
+        target_row_version INTEGER NOT NULL,
+        created_utc TEXT NOT NULL
+    )''',
+    f'PRAGMA user_version = {SCHEMA_VERSION}',
+)
+
+
+def _init_schema(conn: sqlite3.Connection) -> None:
+    for stmt in _SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+
+
+class HistoryStore:
+    """Single-writer SQLite + per-attempt JSON history store for desktop Worker sessions."""
+
+    def __init__(self, workspace_root: str | Path, session_id: str, build_fingerprint: dict[str, Any]):
+        self.root = Path(workspace_root).resolve()
+        self.session_id = _require_session_id(session_id, 'desktop_session')
+        self.build_fingerprint = build_fingerprint
+        self.v1_dir = self.root / 'v1'
+        self.runs_dir = self.v1_dir / 'runs'
+        self.db_path = self.v1_dir / 'history.sqlite3'
+        self._lock_cm = None
+        self._conn: sqlite3.Connection | None = None
+        self._authorized: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+        if _is_reparse_or_symlink(self.root):
+            raise ProtocolError(-32000, 'history.path_invalid', 'Desktop workspace root cannot be a symlink.')
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.v1_dir.mkdir(exist_ok=True)
+        self.runs_dir.mkdir(exist_ok=True)
+        _ensure_local_subtree(self.root, self.runs_dir)
+
+        lock_path = self.root / 'worker.lock'
+        if _is_reparse_or_symlink(lock_path):
+            raise ProtocolError(-32000, 'history.path_invalid', 'worker.lock cannot be a symlink.')
+        cm = hold_lock(lock_path)
+        try:
+            cm.__enter__()
+        except LockBusy as exc:
+            raise ProtocolError(-32000, 'history.busy', 'Another Worker holds this desktop workspace.') from exc
+        self._lock_cm = cm
+        try:
+            self._conn = self._open_db(self.db_path)
+            self._replay_hidden_intents()
+            self.reconcile_unfinished()
+        except Exception:
+            self.close()
+            raise
+
+    def _open_db(self, path: Path) -> sqlite3.Connection:
+        _ensure_local_subtree(self.root, path, allow_missing_tail=True)
+        for suffix in ('-journal', '-wal', '-shm'):
+            sidecar = path.with_name(path.name + suffix)
+            if _is_reparse_or_symlink(sidecar):
+                raise ProtocolError(-32000, 'history.path_invalid', f'Symlink database sidecar rejected: {sidecar.name}.')
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(path), isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA journal_mode = DELETE')
+            conn.execute('PRAGMA synchronous = FULL')
+            conn.execute('PRAGMA foreign_keys = ON')
+            version = int(conn.execute('PRAGMA user_version').fetchone()[0])
+            if version > SCHEMA_VERSION:
+                conn.close()
+                conn = None
+                raise ProtocolError(
+                    -32000, 'history.schema_unsupported',
+                    f'History index schema version {version} is newer than supported version {SCHEMA_VERSION}.',
+                )
+            integrity = conn.execute('PRAGMA quick_check(1)').fetchone()[0]
+            if integrity != 'ok':
+                conn.close()
+                conn = None
+                raise ProtocolError(-32000, 'history.corrupt', f'History index integrity check failed: {integrity}.')
+            if version == 0:
+                conn.execute('BEGIN IMMEDIATE')
+                _init_schema(conn)
+                conn.execute('COMMIT')
+            return conn
+        except ProtocolError:
+            if conn is not None:
+                conn.close()
+            raise
+        except sqlite3.DatabaseError as exc:
+            if conn is not None:
+                conn.close()
+            raise ProtocolError(-32000, 'history.corrupt', f'History database is corrupted: {exc}.') from exc
+
+    def close(self) -> None:
+        self._authorized.clear()
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+        if self._lock_cm is not None:
+            try:
+                self._lock_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._lock_cm = None
+
+    def _db(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise ProtocolError(-32000, 'history.unavailable', 'History store is closed.')
+        return self._conn
+
+    def _bump_revision(self, conn: sqlite3.Connection) -> int:
+        conn.execute('UPDATE meta SET index_revision = index_revision + 1 WHERE id = 1')
+        return int(conn.execute('SELECT index_revision FROM meta WHERE id = 1').fetchone()[0])
+
+    def _index_revision(self, conn: sqlite3.Connection) -> int:
+        return int(conn.execute('SELECT index_revision FROM meta WHERE id = 1').fetchone()[0])
+
+    def session_dir(self, session_id: str) -> Path:
+        sid = _require_session_id(session_id)
+        return _ensure_local_subtree(self.root, self.runs_dir / sid, allow_missing_tail=True)
+
+    def job_dir(self, session_id: str, job_id: str) -> Path:
+        sid = _require_session_id(session_id)
+        jid = _require_uuid(job_id, 'job_id')
+        return _ensure_local_subtree(self.root, self.runs_dir / sid / 'jobs' / jid, allow_missing_tail=True)
+
+    def run_output_dir(self, session_id: str, request_id: str) -> Path:
+        sid = _require_session_id(session_id)
+        rid = _require_uuid(request_id, 'request_id')
+        return _ensure_local_subtree(self.root, self.runs_dir / sid / f'run-{rid}', allow_missing_tail=True)
+
+    def _replay_hidden_intents(self) -> None:
+        conn = self._db()
+        rows = conn.execute('SELECT root_job_id, target_hidden, target_row_version FROM hidden_intents').fetchall()
+        for row in rows:
+            root_id = row['root_job_id']
+            attempt = conn.execute('SELECT session_id FROM attempts WHERE job_id = ?', (root_id,)).fetchone()
+            if attempt is not None:
+                vis_path = self.job_dir(attempt['session_id'], root_id) / 'visibility.json'
+                if vis_path.parent.is_dir():
+                    publish(vis_path, {
+                        'format': VISIBILITY_FORMAT,
+                        'root_job_id': root_id,
+                        'hidden': bool(row['target_hidden']),
+                        'row_version': int(row['target_row_version']),
+                    })
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute(
+                'UPDATE entries SET hidden = ?, row_version = ?, updated_utc = ? WHERE root_job_id = ?',
+                (int(row['target_hidden']), int(row['target_row_version']), utc_now(), root_id),
+            )
+            conn.execute('DELETE FROM hidden_intents WHERE root_job_id = ?', (root_id,))
+            self._bump_revision(conn)
+            conn.execute('COMMIT')
+
+    def reconcile_unfinished(self) -> None:
+        """Reconcile only non-terminal rows left by previous crashed or interrupted Workers."""
+        conn = self._db()
+        unfinished = conn.execute(
+            "SELECT * FROM attempts WHERE state IN ('pending', 'submitted', 'running', 'lost') ORDER BY number, attempt_no",
+        ).fetchall()
+        for row in unfinished:
+            job_id = row['job_id']
+            session_id = row['session_id']
+            jdir = self.job_dir(session_id, job_id)
+            job_json = jdir / 'job.json'
+            if row['state'] == 'pending' and not job_json.is_file():
+                self._mark_attempt_terminal(
+                    job_id, state='failed', error_code='worker.not_started',
+                    error_message='Job reservation ended before job record was published.',
+                )
+                continue
+            # Check child.lock without stealing it.
+            lock_path = jdir / 'child.lock'
+            if lock_path.is_file() and not _is_reparse_or_symlink(lock_path):
+                try:
+                    with hold_lock(lock_path):
+                        pass
+                except LockBusy:
+                    self._mark_attempt_state(job_id, 'lost', check_status='verifying', check_reason='child_lock_busy')
+                    continue
+            term_path = jdir / 'terminal.json'
+            if term_path.is_file() and not _is_reparse_or_symlink(term_path):
+                try:
+                    outcome = _read_bounded_json(self.root, term_path)
+                    state = outcome.get('state') if isinstance(outcome, dict) else None
+                except Exception:
+                    state = None
+                if state in TERMINAL:
+                    self._settle_from_files(dict(row), outcome)
+                    continue
+            self._mark_attempt_terminal(
+                job_id, state='interrupted', error_code='worker.interrupted',
+                error_message='Previous Worker ended before a verified terminal state was recorded.',
+            )
+
+    def _mark_attempt_state(self, job_id: str, state: str, *, check_status: str = 'ok', check_reason: str = '') -> None:
+        conn = self._db()
+        now = utc_now()
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute('UPDATE attempts SET state = ?, updated_utc = ? WHERE job_id = ?', (state, now, job_id))
+        conn.execute(
+            'UPDATE entries SET state = ?, check_status = ?, check_reason = ?, updated_utc = ?, row_version = row_version + 1 WHERE current_job_id = ?',
+            (state, check_status, check_reason, now, job_id),
+        )
+        self._bump_revision(conn)
+        conn.execute('COMMIT')
+
+    def _mark_attempt_terminal(self, job_id: str, *, state: str, error_code: str, error_message: str) -> None:
+        conn = self._db()
+        now = utc_now()
+        row = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (job_id,)).fetchone()
+        if row is None:
+            return
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute(
+            'UPDATE attempts SET state = ?, updated_utc = ?, error_code = ?, error_message = ? WHERE job_id = ?',
+            (state, now, error_code, error_message, job_id),
+        )
+        entry = conn.execute('SELECT * FROM entries WHERE number = ?', (row['number'],)).fetchone()
+        if entry is not None:
+            # Failed/interrupted resume attempt must preserve parent's resumable paused entry state.
+            if row['parent_job_id'] and entry['last_paused_job_id']:
+                conn.execute(
+                    'UPDATE entries SET updated_utc = ?, row_version = row_version + 1 WHERE number = ?',
+                    (now, row['number']),
+                )
+            else:
+                conn.execute(
+                    'UPDATE entries SET state = ?, updated_utc = ?, row_version = row_version + 1 WHERE number = ?',
+                    (state, now, row['number']),
+                )
+        self._bump_revision(conn)
+        conn.execute('COMMIT')
+
+    def _extract_run_summary(self, session_id: str, request_id: str, state: str) -> dict[str, Any]:
+        out_dir = self.run_output_dir(session_id, request_id)
+        info: dict[str, Any] = {
+            'case_id': None, 'run_id': None, 'result_id': None, 'result_sha256': None,
+            'q_value': None, 'q_unit': None, 'q_status': None,
+            'converged': None, 'physical': None, 'applicability': None, 'design': None,
+            'checkpoint_meta': None, 'actual_shape': None,
+        }
+        run_json = out_dir / 'run.json'
+        if run_json.is_file() and not _is_reparse_or_symlink(run_json):
+            try:
+                rd = _read_bounded_json(self.root, run_json)
+                if isinstance(rd, dict):
+                    info['case_id'] = rd.get('case_id')
+                    info['run_id'] = rd.get('run_id')
+                    if state == 'paused':
+                        ckpt = out_dir / 'checkpoint.h5'
+                        case_h5 = out_dir / 'case.h5'
+                        info['checkpoint_meta'] = {
+                            'checkpoint_build': rd.get('checkpoint_build'),
+                            'checkpoint_phase': rd.get('checkpoint_phase'),
+                            'checkpoint_sha256': _sha256_file(self.root, ckpt) if ckpt.is_file() else None,
+                            'case_sha256': _sha256_file(self.root, case_h5) if case_h5.is_file() else None,
+                            'run_sha256': _sha256_file(self.root, run_json),
+                        }
+            except Exception:
+                pass
+        metrics_json = out_dir / 'metrics.json'
+        if state == 'completed' and metrics_json.is_file() and not _is_reparse_or_symlink(metrics_json):
+            try:
+                from tm1.file_io.metrics_io import load_metrics
+                _ensure_local_subtree(self.root, metrics_json)
+                perf = load_metrics(metrics_json)
+                info['result_id'] = perf.source_result_id
+                q = perf.metrics.get('Q')
+                if q is not None:
+                    val = q.value
+                    info['q_value'] = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+                    info['q_unit'] = q.spec.unit
+                    info['q_status'] = q.status
+                qual = perf.qualification if isinstance(perf.qualification, dict) else {}
+                design = qual.get('design') if isinstance(qual.get('design'), dict) else {}
+                if isinstance(design.get('status'), str):
+                    info['design'] = design['status']
+                reqs = design.get('requirements') if isinstance(design.get('requirements'), dict) else {}
+                for key in ('physical', 'applicability'):
+                    flag = reqs.get(key)
+                    if isinstance(flag, bool):
+                        info[key] = 'passed' if flag else 'failed'
+            except Exception:
+                pass
+        results_h5 = out_dir / 'results.h5'
+        if state == 'completed' and results_h5.is_file() and not _is_reparse_or_symlink(results_h5):
+            try:
+                info['result_sha256'] = _sha256_file(self.root, results_h5)
+            except Exception:
+                pass
+        return info
+
+    def _settle_from_files(self, attempt_row: dict[str, Any], outcome: dict[str, Any]) -> None:
+        job_id = attempt_row['job_id']
+        session_id = attempt_row['session_id']
+        request_id = attempt_row['request_id']
+        state = str(outcome.get('state') or 'failed')
+        summary = outcome.get('summary') if isinstance(outcome.get('summary'), dict) else {}
+        err = outcome.get('error') if isinstance(outcome.get('error'), dict) else None
+        info = self._extract_run_summary(session_id, request_id, state)
+        converged = summary.get('converged') if isinstance(summary.get('converged'), bool) else None
+        now = utc_now()
+
+        # Update per-attempt history.json with terminal summary (rebuild evidence).
+        jdir = self.job_dir(session_id, job_id)
+        hpath = jdir / 'history.json'
+        if hpath.is_file() and not _is_reparse_or_symlink(hpath):
+            try:
+                rec = _read_bounded_json(self.root, hpath)
+                if isinstance(rec, dict):
+                    rec['terminal_summary'] = {
+                        'state': state,
+                        'updated_utc': now,
+                        'case_id': info['case_id'],
+                        'run_id': info['run_id'],
+                        'result_id': info['result_id'],
+                        'result_sha256': info['result_sha256'],
+                        'q_value': info['q_value'],
+                        'q_unit': info['q_unit'],
+                        'q_status': info['q_status'],
+                        'converged': converged,
+                        'physical': info['physical'],
+                        'applicability': info['applicability'],
+                        'design': info['design'],
+                        'checkpoint_meta': info['checkpoint_meta'],
+                        'error_code': err.get('code') if err else None,
+                        'error_message': err.get('message') if err else None,
+                    }
+                    publish(hpath, rec)
+            except Exception:
+                pass
+
+        conn = self._db()
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute(
+            '''UPDATE attempts SET state = ?, updated_utc = ?, case_id = ?, run_id = ?, result_id = ?,
+               result_sha256 = ?, checkpoint_meta_json = ?, error_code = ?, error_message = ?
+               WHERE job_id = ?''',
+            (
+                state, now, info['case_id'], info['run_id'], info['result_id'],
+                info['result_sha256'],
+                compact(info['checkpoint_meta']) if info['checkpoint_meta'] is not None else None,
+                err.get('code') if err else None,
+                err.get('message') if err else None,
+                job_id,
+            ),
+        )
+        entry = conn.execute('SELECT * FROM entries WHERE number = ?', (attempt_row['number'],)).fetchone()
+        if entry is not None:
+            if state == 'completed':
+                conn.execute(
+                    '''UPDATE entries SET current_job_id = ?, last_paused_job_id = NULL, state = ?,
+                       updated_utc = ?, q_value = ?, q_unit = ?, q_status = ?, converged = ?,
+                       physical_status = ?, applicability_status = ?, design_status = ?,
+                       check_status = 'ok', check_reason = '', build_fingerprint_json = ?,
+                       row_version = row_version + 1 WHERE number = ?''',
+                    (
+                        job_id, state, now, info['q_value'], info['q_unit'], info['q_status'],
+                        None if converged is None else int(converged),
+                        info['physical'], info['applicability'], info['design'],
+                        attempt_row['build_fingerprint_json'], attempt_row['number'],
+                    ),
+                )
+            elif state == 'paused':
+                conn.execute(
+                    '''UPDATE entries SET current_job_id = ?, last_paused_job_id = ?, state = ?,
+                       updated_utc = ?, check_status = 'ok', check_reason = '',
+                       build_fingerprint_json = ?, row_version = row_version + 1 WHERE number = ?''',
+                    (job_id, job_id, state, now, attempt_row['build_fingerprint_json'], attempt_row['number']),
+                )
+            elif attempt_row['parent_job_id'] and entry['last_paused_job_id']:
+                # Failed/cancelled/interrupted resume attempt leaves parent paused checkpoint intact.
+                conn.execute(
+                    'UPDATE entries SET updated_utc = ?, row_version = row_version + 1 WHERE number = ?',
+                    (now, attempt_row['number']),
+                )
+            else:
+                conn.execute(
+                    'UPDATE entries SET state = ?, updated_utc = ?, row_version = row_version + 1 WHERE number = ?',
+                    (state, now, attempt_row['number']),
+                )
+        self._bump_revision(conn)
+        conn.execute('COMMIT')
+
+    def on_job_settled(self, job: Any) -> None:
+        conn = self._db()
+        row = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (job.job_id,)).fetchone()
+        if row is None:
+            return
+        snap = job.snapshot()
+        self._settle_from_files(dict(row), snap)
+
+    def _entry_summary(self, row: sqlite3.Row) -> dict[str, Any]:
+        shape = json.loads(row['actual_shape_json']) if row['actual_shape_json'] else None
+        saved_fp = json.loads(row['build_fingerprint_json'])
+        mismatches = compare_build_fingerprints(saved_fp, self.build_fingerprint)
+        return {
+            'number': int(row['number']),
+            'root_job_id': row['root_job_id'],
+            'job_id': row['current_job_id'],
+            'last_paused_job_id': row['last_paused_job_id'],
+            'attempt_no': int(row['latest_attempt_no']),
+            'created_utc': row['created_utc'],
+            'updated_utc': row['updated_utc'],
+            'label': row['label'],
+            'source_kind': row['source_kind'],
+            'source_ref': row['source_ref'],
+            'dimension': int(row['dimension']),
+            'topology': row['topology'],
+            'fluid_A': row['fluid_a'],
+            'fluid_B': row['fluid_b'],
+            'actual_shape': shape,
+            'Q': {'value': row['q_value'], 'unit': row['q_unit'], 'status': row['q_status']},
+            'converged': None if row['converged'] is None else bool(row['converged']),
+            'eligibility': {
+                'physical': row['physical_status'],
+                'applicability': row['applicability_status'],
+                'design': row['design_status'],
+            },
+            'state': row['state'],
+            'hidden': bool(row['hidden']),
+            'row_version': int(row['row_version']),
+            'check_status': row['check_status'],
+            'check_reason': row['check_reason'],
+            'same_build': not mismatches,
+            'build_mismatches': mismatches,
+        }
+
+    def submit(
+        self,
+        service: Any,
+        *,
+        request_id: str,
+        kind: str,
+        config: Any = None,
+        resolved: Any = None,
+        source: Any = None,
+        grid_summary: Any = None,
+        preflight_warnings: Any = None,
+        parent_job_id: str | None = None,
+        parent_row_version: int | None = None,
+    ) -> dict[str, Any]:
+        req_id = _require_uuid(request_id, 'params.request_id')
+        if kind not in ('full', 'resume'):
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.kind: expected full or resume', path='params.kind')
+        idempotency_key = f'run-{req_id}'
+
+        conn = self._db()
+        if kind == 'full':
+            cfg_obj, dim, _ = decode_desktop_config(config)
+            res_obj, res_dim, _ = decode_desktop_config(resolved if resolved is not None else config)
+            if res_dim != dim:
+                raise ProtocolError(-32000, 'input.invalid', 'Resolved config dimension disagrees with original config.', field='resolved')
+            canon_cfg = cfg_obj.to_dict()
+            canon_res = res_obj.to_dict()
+            clean_source, source_ref = _sanitize_source(source)
+            warnings_list = []
+            if preflight_warnings is not None:
+                if not isinstance(preflight_warnings, list) or len(preflight_warnings) > 256:
+                    raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.preflight_warnings: invalid list', path='params.preflight_warnings')
+                for item in preflight_warnings:
+                    if isinstance(item, dict) and isinstance(item.get('message'), str):
+                        warnings_list.append({'message': item['message'][:1024]})
+            g_summary = grid_summary if isinstance(grid_summary, dict) else None
+            actual_shape = None
+            if g_summary and isinstance(g_summary.get('actual_shape'), list):
+                actual_shape = [int(x) for x in g_summary['actual_shape']]
+            else:
+                s = canon_cfg['solver']
+                actual_shape = [s['Nx'], s['Ny'], s['Nz']] if dim == 3 else [s['Nx'], s['Ny']]
+
+            digest_payload = {
+                'kind': 'full', 'config': canon_cfg, 'resolved': canon_res,
+                'source': clean_source, 'cpu_limit': DESKTOP_CPU_LIMIT,
+                'checkpoint_interval_s': DESKTOP_CHECKPOINT_INTERVAL_S,
+            }
+            req_digest = hashlib.sha256(compact(digest_payload).encode('utf-8')).hexdigest()
+
+            existing = conn.execute('SELECT * FROM attempts WHERE request_id = ? OR idempotency_key = ?', (req_id, idempotency_key)).fetchone()
+            if existing is not None:
+                if existing['request_digest'] != req_digest:
+                    raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit request_id has different arguments.')
+                return self._existing_submit_reply(service, existing)
+
+            # Reserve job UUID and entry number before creating job files or spawning.
+            job_id = str(uuid4())
+            while conn.execute('SELECT 1 FROM attempts WHERE job_id = ?', (job_id,)).fetchone() is not None:
+                job_id = str(uuid4())
+            now = utc_now()
+            fp_json = compact(self.build_fingerprint)
+            conn.execute('BEGIN IMMEDIATE')
+            cur = conn.execute(
+                '''INSERT INTO entries (
+                    root_job_id, current_job_id, last_paused_job_id, latest_attempt_no,
+                    created_utc, updated_utc, label, source_kind, source_ref,
+                    dimension, topology, fluid_a, fluid_b, actual_shape_json,
+                    state, hidden, row_version, build_fingerprint_json
+                ) VALUES (?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 1, ?)''',
+                (
+                    job_id, job_id, now, now, clean_source['label'], clean_source['kind'], source_ref,
+                    dim, canon_cfg['geometry']['tpms'], canon_cfg['fluid_A']['type'], canon_cfg['fluid_B']['type'],
+                    compact(actual_shape), fp_json,
+                ),
+            )
+            number = int(cur.lastrowid)
+            conn.execute(
+                '''INSERT INTO attempts (
+                    job_id, root_job_id, parent_job_id, number, attempt_no,
+                    request_id, idempotency_key, request_digest, session_id,
+                    route, cpu_limit, checkpoint_interval_s, state, created_utc, updated_utc,
+                    build_fingerprint_json
+                ) VALUES (?, ?, NULL, ?, 1, ?, ?, ?, ?, 'run.full', ?, ?, 'pending', ?, ?, ?)''',
+                (
+                    job_id, job_id, number, req_id, idempotency_key, req_digest,
+                    self.session_id, DESKTOP_CPU_LIMIT, DESKTOP_CHECKPOINT_INTERVAL_S,
+                    now, now, fp_json,
+                ),
+            )
+            self._bump_revision(conn)
+            conn.execute('COMMIT')
+
+            out_dir = self.run_output_dir(self.session_id, req_id)
+            run_args = {
+                'config': canon_res,
+                'output_dir': str(out_dir),
+                'checkpoint_interval_s': DESKTOP_CHECKPOINT_INTERVAL_S,
+            }
+            job, created = service.store.accept(idempotency_key, 'run.full', run_args, DESKTOP_CPU_LIMIT, job_id=job_id)
+            publish(job.directory / 'history.json', {
+                'format': RECORD_FORMAT,
+                'number': number,
+                'root_job_id': job_id,
+                'job_id': job_id,
+                'parent_job_id': None,
+                'attempt_no': 1,
+                'request_id': req_id,
+                'idempotency_key': idempotency_key,
+                'request_digest': req_digest,
+                'session_id': self.session_id,
+                'route': 'run.full',
+                'created_utc': now,
+                'source': clean_source,
+                'label': clean_source['label'],
+                'config': canon_cfg,
+                'resolved': canon_res,
+                'inlets_k': [canon_res['fluid_A']['T_in_K'], canon_res['fluid_B']['T_in_K']],
+                'grid_summary': g_summary,
+                'preflight_warnings': warnings_list,
+                'build_fingerprint': self.build_fingerprint,
+            })
+            self._mark_attempt_state(job_id, 'submitted')
+            if created:
+                service.spawn(job)
+            return {
+                'job': job.snapshot(),
+                'number': number,
+                'root_job_id': job_id,
+                'attempt_no': 1,
+                'created': created,
+            }
+
+        # kind == 'resume'
+        p_jid = _require_uuid(parent_job_id, 'params.parent_job_id')
+        p_ver = _require_pos_int(parent_row_version, 'params.parent_row_version')
+        digest_payload = {
+            'kind': 'resume', 'parent_job_id': p_jid,
+            'cpu_limit': DESKTOP_CPU_LIMIT, 'checkpoint_interval_s': DESKTOP_CHECKPOINT_INTERVAL_S,
+        }
+        req_digest = hashlib.sha256(compact(digest_payload).encode('utf-8')).hexdigest()
+        existing = conn.execute('SELECT * FROM attempts WHERE request_id = ? OR idempotency_key = ?', (req_id, idempotency_key)).fetchone()
+        if existing is not None:
+            if existing['request_digest'] != req_digest:
+                raise ProtocolError(-32000, 'job.idempotency_conflict', 'The resume request_id has different arguments.')
+            return self._existing_submit_reply(service, existing)
+
+        check = self.resume_check(p_jid, p_ver)
+        if not check['allowed']:
+            raise ProtocolError(-32000, 'history.resume_rejected', check['reason'], mismatches=check['mismatches'])
+
+        parent = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (p_jid,)).fetchone()
+        entry = conn.execute('SELECT * FROM entries WHERE number = ?', (parent['number'],)).fetchone()
+        parent_rec = _read_bounded_json(self.root, self.job_dir(parent['session_id'], p_jid) / 'history.json')
+        parent_ckpt = self.run_output_dir(parent['session_id'], parent['request_id']) / 'checkpoint.h5'
+        _ensure_local_subtree(self.root, parent_ckpt)
+
+        job_id = str(uuid4())
+        while conn.execute('SELECT 1 FROM attempts WHERE job_id = ?', (job_id,)).fetchone() is not None:
+            job_id = str(uuid4())
+        now = utc_now()
+        fp_json = compact(self.build_fingerprint)
+        next_attempt = int(entry['latest_attempt_no']) + 1
+        number = int(entry['number'])
+        root_job_id = entry['root_job_id']
+
+        conn.execute('BEGIN IMMEDIATE')
+        upd = conn.execute(
+            'UPDATE entries SET latest_attempt_no = ?, updated_utc = ?, row_version = row_version + 1 WHERE number = ? AND row_version = ?',
+            (next_attempt, now, number, p_ver),
+        )
+        if upd.rowcount == 0:
+            conn.execute('ROLLBACK')
+            raise ProtocolError(-32000, 'history.conflict', 'History entry changed before resume could start.')
+        conn.execute(
+            '''INSERT INTO attempts (
+                job_id, root_job_id, parent_job_id, number, attempt_no,
+                request_id, idempotency_key, request_digest, session_id,
+                route, cpu_limit, checkpoint_interval_s, state, created_utc, updated_utc,
+                build_fingerprint_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'run.resume', ?, ?, 'pending', ?, ?, ?)''',
+            (
+                job_id, root_job_id, p_jid, number, next_attempt,
+                req_id, idempotency_key, req_digest, self.session_id,
+                DESKTOP_CPU_LIMIT, DESKTOP_CHECKPOINT_INTERVAL_S, now, now, fp_json,
+            ),
+        )
+        self._bump_revision(conn)
+        conn.execute('COMMIT')
+
+        out_dir = self.run_output_dir(self.session_id, req_id)
+        run_args = {
+            'checkpoint_file': str(parent_ckpt),
+            'output_dir': str(out_dir),
+            'checkpoint_interval_s': DESKTOP_CHECKPOINT_INTERVAL_S,
+        }
+        job, created = service.store.accept(idempotency_key, 'run.resume', run_args, DESKTOP_CPU_LIMIT, job_id=job_id)
+        publish(job.directory / 'history.json', {
+            'format': RECORD_FORMAT,
+            'number': number,
+            'root_job_id': root_job_id,
+            'job_id': job_id,
+            'parent_job_id': p_jid,
+            'attempt_no': next_attempt,
+            'request_id': req_id,
+            'idempotency_key': idempotency_key,
+            'request_digest': req_digest,
+            'session_id': self.session_id,
+            'route': 'run.resume',
+            'created_utc': now,
+            'source': parent_rec['source'],
+            'label': parent_rec['label'],
+            'config': parent_rec['config'],
+            'resolved': parent_rec['resolved'],
+            'inlets_k': parent_rec['inlets_k'],
+            'grid_summary': parent_rec.get('grid_summary'),
+            'preflight_warnings': parent_rec.get('preflight_warnings', []),
+            'build_fingerprint': self.build_fingerprint,
+        })
+        self._mark_attempt_state(job_id, 'submitted')
+        if created:
+            service.spawn(job)
+        return {
+            'job': job.snapshot(),
+            'number': number,
+            'root_job_id': root_job_id,
+            'attempt_no': next_attempt,
+            'created': created,
+        }
+
+    def _existing_submit_reply(self, service: Any, row: sqlite3.Row) -> dict[str, Any]:
+        job_id = row['job_id']
+        if job_id in service.store.jobs:
+            snap = service.store.jobs[job_id].snapshot()
+        else:
+            snap = {
+                'job_id': job_id,
+                'route': row['route'],
+                'state': row['state'],
+                'created_utc': row['created_utc'],
+                'outputs': {},
+                'summary': {},
+                'error': {'code': row['error_code'], 'message': row['error_message']} if row['error_code'] else None,
+            }
+        return {
+            'job': snap,
+            'number': int(row['number']),
+            'root_job_id': row['root_job_id'],
+            'attempt_no': int(row['attempt_no']),
+            'created': False,
+        }
+
+    def lookup(self, request_id: str) -> dict[str, Any]:
+        req_id = _require_uuid(request_id, 'params.request_id')
+        conn = self._db()
+        row = conn.execute('SELECT * FROM attempts WHERE request_id = ?', (req_id,)).fetchone()
+        if row is None:
+            return {'found': False}
+        entry = conn.execute('SELECT row_version, hidden FROM entries WHERE number = ?', (row['number'],)).fetchone()
+        return {
+            'found': True,
+            'number': int(row['number']),
+            'root_job_id': row['root_job_id'],
+            'job_id': row['job_id'],
+            'attempt_no': int(row['attempt_no']),
+            'state': row['state'],
+            'row_version': int(entry['row_version']) if entry else 1,
+            'hidden': bool(entry['hidden']) if entry else False,
+        }
+
+    def list_entries(self, *, visibility: str, limit: int = DEFAULT_PAGE_LIMIT, cursor: str | None = None) -> dict[str, Any]:
+        if visibility not in ('visible', 'hidden'):
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.visibility: expected visible or hidden', path='params.visibility')
+        page_limit = _require_pos_int(limit, 'params.limit', max_value=MAX_PAGE_LIMIT)
+        hidden_flag = 1 if visibility == 'hidden' else 0
+        before_number: int | None = None
+        if cursor is not None:
+            if type(cursor) is not str:
+                raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.cursor: expected string', path='params.cursor')
+            parts = cursor.split(':')
+            if len(parts) != 2 or parts[0] != visibility or not parts[1].isdigit():
+                raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.cursor: invalid cursor', path='params.cursor')
+            before_number = int(parts[1])
+
+        conn = self._db()
+        total = int(conn.execute('SELECT COUNT(*) FROM entries WHERE hidden = ?', (hidden_flag,)).fetchone()[0])
+        rev = self._index_revision(conn)
+        if before_number is None:
+            rows = conn.execute(
+                'SELECT * FROM entries WHERE hidden = ? ORDER BY number DESC LIMIT ?',
+                (hidden_flag, page_limit + 1),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                'SELECT * FROM entries WHERE hidden = ? AND number < ? ORDER BY number DESC LIMIT ?',
+                (hidden_flag, before_number, page_limit + 1),
+            ).fetchall()
+        has_more = len(rows) > page_limit
+        page_rows = rows[:page_limit]
+        next_cursor = f'{visibility}:{int(page_rows[-1]["number"])}' if has_more and page_rows else None
+        return {
+            'items': [self._entry_summary(r) for r in page_rows],
+            'next_cursor': next_cursor,
+            'total': total,
+            'index_revision': rev,
+        }
+
+    def set_hidden(self, *, job_id: str, hidden: bool, row_version: int) -> dict[str, Any]:
+        jid = _require_uuid(job_id, 'params.job_id')
+        if type(hidden) is not bool:
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.hidden: expected boolean', path='params.hidden')
+        ver = _require_pos_int(row_version, 'params.row_version')
+        conn = self._db()
+        entry = conn.execute('SELECT * FROM entries WHERE current_job_id = ? OR root_job_id = ?', (jid, jid)).fetchone()
+        if entry is None:
+            raise ProtocolError(-32000, 'history.not_found', 'History entry not found.', job_id=jid)
+        if bool(entry['hidden']) == hidden and int(entry['row_version']) in (ver, ver + 1):
+            return {
+                'item': self._entry_summary(entry),
+                'row_version': int(entry['row_version']),
+                'index_revision': self._index_revision(conn),
+            }
+        if int(entry['row_version']) != ver:
+            raise ProtocolError(-32000, 'history.conflict', 'History entry version mismatch.', job_id=jid)
+
+        root_id = entry['root_job_id']
+        next_ver = ver + 1
+        now = utc_now()
+        root_attempt = conn.execute('SELECT session_id FROM attempts WHERE job_id = ?', (root_id,)).fetchone()
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute(
+            'INSERT OR REPLACE INTO hidden_intents (root_job_id, target_hidden, target_row_version, created_utc) VALUES (?, ?, ?, ?)',
+            (root_id, int(hidden), next_ver, now),
+        )
+        conn.execute('COMMIT')
+
+        if root_attempt is not None:
+            vis_path = self.job_dir(root_attempt['session_id'], root_id) / 'visibility.json'
+            if vis_path.parent.is_dir():
+                publish(vis_path, {
+                    'format': VISIBILITY_FORMAT,
+                    'root_job_id': root_id,
+                    'hidden': hidden,
+                    'row_version': next_ver,
+                })
+
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute(
+            'UPDATE entries SET hidden = ?, row_version = ?, updated_utc = ? WHERE root_job_id = ?',
+            (int(hidden), next_ver, now, root_id),
+        )
+        conn.execute('DELETE FROM hidden_intents WHERE root_job_id = ?', (root_id,))
+        rev = self._bump_revision(conn)
+        conn.execute('COMMIT')
+        updated = conn.execute('SELECT * FROM entries WHERE root_job_id = ?', (root_id,)).fetchone()
+        return {
+            'item': self._entry_summary(updated),
+            'row_version': next_ver,
+            'index_revision': rev,
+        }
+
+    def parameters(self, *, job_id: str, row_version: int) -> dict[str, Any]:
+        jid = _require_uuid(job_id, 'params.job_id')
+        ver = _require_pos_int(row_version, 'params.row_version')
+        conn = self._db()
+        attempt = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (jid,)).fetchone()
+        if attempt is None:
+            raise ProtocolError(-32000, 'history.not_found', 'History entry not found.', job_id=jid)
+        entry = conn.execute('SELECT * FROM entries WHERE number = ?', (attempt['number'],)).fetchone()
+        if entry is None or int(entry['row_version']) != ver:
+            raise ProtocolError(-32000, 'history.conflict', 'History entry version mismatch.', job_id=jid)
+        rec = _read_bounded_json(self.root, self.job_dir(attempt['session_id'], jid) / 'history.json')
+        if not isinstance(rec, dict) or rec.get('job_id') != jid:
+            raise ProtocolError(-32000, 'history.invalid', 'Saved history parameters record is invalid.', job_id=jid)
+        return {
+            'number': int(entry['number']),
+            'job_id': jid,
+            'label': rec.get('label', entry['label']),
+            'source': rec.get('source', {'kind': entry['source_kind'], 'label': entry['label']}),
+            'config': rec['config'],
+            'grid_summary': rec.get('grid_summary'),
+        }
+
+    def open_result(self, *, job_id: str, row_version: int) -> dict[str, Any]:
+        jid = _require_uuid(job_id, 'params.job_id')
+        ver = _require_pos_int(row_version, 'params.row_version')
+        conn = self._db()
+        attempt = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (jid,)).fetchone()
+        if attempt is None:
+            raise ProtocolError(-32000, 'history.not_found', 'History entry not found.', job_id=jid)
+        entry = conn.execute('SELECT * FROM entries WHERE number = ?', (attempt['number'],)).fetchone()
+        if entry is None or int(entry['row_version']) != ver:
+            raise ProtocolError(-32000, 'history.conflict', 'History entry version mismatch.', job_id=jid)
+        if attempt['state'] != 'completed':
+            raise ProtocolError(-32000, 'result.not_ready', 'History entry is not in completed state.', job_id=jid)
+
+        session_id = attempt['session_id']
+        request_id = attempt['request_id']
+        jdir = self.job_dir(session_id, jid)
+        out_dir = self.run_output_dir(session_id, request_id)
+        rec = _read_bounded_json(self.root, jdir / 'history.json')
+        if not isinstance(rec, dict) or rec.get('job_id') != jid:
+            raise ProtocolError(-32000, 'history.invalid', 'History record identity mismatch.', job_id=jid)
+
+        res_path = _ensure_local_subtree(self.root, out_dir / 'results.h5')
+        met_path = _ensure_local_subtree(self.root, out_dir / 'metrics.json')
+        run_path = _ensure_local_subtree(self.root, out_dir / 'run.json')
+        metrics = _read_bounded_json(self.root, met_path)
+        run_meta = _read_bounded_json(self.root, run_path)
+        result_id = metrics.get('source_result_id') if isinstance(metrics, dict) else None
+        if not isinstance(result_id, str) or not result_id:
+            raise ProtocolError(-32000, 'result.invalid', 'Saved metrics is missing source_result_id.', job_id=jid)
+        if attempt['result_id'] and result_id != attempt['result_id']:
+            raise ProtocolError(-32000, 'result.identity_mismatch', 'Saved result_id disagrees with history index.', job_id=jid)
+        if attempt['case_id'] and isinstance(run_meta, dict) and run_meta.get('case_id') != attempt['case_id']:
+            raise ProtocolError(-32000, 'result.identity_mismatch', 'Saved case_id disagrees with history index.', job_id=jid)
+        if attempt['result_sha256']:
+            actual_sha = _sha256_file(self.root, res_path)
+            if actual_sha != attempt['result_sha256']:
+                raise ProtocolError(-32000, 'result.invalid', 'Saved results.h5 digest disagrees with recorded archive.', job_id=jid)
+
+        snapshot = {
+            'job_id': jid,
+            'route': attempt['route'],
+            'state': 'completed',
+            'outputs': {'result': str(res_path), 'metrics': str(met_path)},
+        }
+        self._authorized[jid] = snapshot
+        self._authorized.move_to_end(jid)
+        while len(self._authorized) > MAX_AUTHORIZED_SNAPSHOTS:
+            self._authorized.popitem(last=False)
+
+        return {
+            'item': self._entry_summary(entry),
+            'job_id': jid,
+            'result_id': result_id,
+            'session_id': session_id,
+            'request_id': request_id,
+            'config': rec['config'],
+            'resolved': rec['resolved'],
+            'inlets_k': rec['inlets_k'],
+            'grid_summary': rec.get('grid_summary'),
+            'preflight_warnings': rec.get('preflight_warnings', []),
+            'source': rec['source'],
+        }
+
+    def authorized_snapshot(self, job_id: str) -> dict[str, Any] | None:
+        hit = self._authorized.get(job_id)
+        if hit is not None:
+            self._authorized.move_to_end(job_id)
+        return hit
+
+    def resume_check(self, job_id: str, row_version: int) -> dict[str, Any]:
+        jid = _require_uuid(job_id, 'params.job_id')
+        ver = _require_pos_int(row_version, 'params.row_version')
+        conn = self._db()
+        attempt = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (jid,)).fetchone()
+        if attempt is None:
+            raise ProtocolError(-32000, 'history.not_found', 'History entry not found.', job_id=jid)
+        entry = conn.execute('SELECT * FROM entries WHERE number = ?', (attempt['number'],)).fetchone()
+        if entry is None or int(entry['row_version']) != ver:
+            raise ProtocolError(-32000, 'history.conflict', 'History entry version mismatch.', job_id=jid)
+
+        def _deny(reason: str, mismatches: list[str] | None = None) -> dict[str, Any]:
+            return {
+                'allowed': False,
+                'reason': reason,
+                'mismatches': mismatches or [],
+                'job_id': jid,
+                'number': int(entry['number']),
+            }
+
+        if attempt['state'] != 'paused' or entry['last_paused_job_id'] != jid:
+            return _deny('该条目不是当前可继续的暂停检查点。', ['state'])
+
+        active_child = conn.execute(
+            "SELECT 1 FROM attempts WHERE number = ? AND state IN ('pending', 'submitted', 'running', 'lost')",
+            (attempt['number'],),
+        ).fetchone()
+        if active_child is not None:
+            return _deny('该算例已有进行中的计算尝试。', ['active_attempt'])
+
+        saved_fp = json.loads(attempt['build_fingerprint_json'])
+        mismatches = compare_build_fingerprints(saved_fp, self.build_fingerprint)
+        if mismatches:
+            return _deny('此暂停点来自另一构建。可用原参数重新计算。', mismatches)
+
+        out_dir = self.run_output_dir(attempt['session_id'], attempt['request_id'])
+        ckpt_path = out_dir / 'checkpoint.h5'
+        case_path = out_dir / 'case.h5'
+        run_path = out_dir / 'run.json'
+        for p, tag in ((ckpt_path, 'checkpoint.h5'), (case_path, 'case.h5'), (run_path, 'run.json')):
+            try:
+                _ensure_local_subtree(self.root, p)
+            except ProtocolError:
+                return _deny('检查点或配套文件缺失。恢复文件后可重试。', [f'missing.{tag}'])
+
+        saved_meta = json.loads(attempt['checkpoint_meta_json']) if attempt['checkpoint_meta_json'] else {}
+        for p, key in ((ckpt_path, 'checkpoint_sha256'), (case_path, 'case_sha256'), (run_path, 'run_sha256')):
+            expected_sha = saved_meta.get(key)
+            if expected_sha and _sha256_file(self.root, p) != expected_sha:
+                return _deny('检查点或配套文件已改变，无法继续原计算。', [f'tampered.{key}'])
+
+        try:
+            run_doc = _read_bounded_json(self.root, run_path)
+            if not isinstance(run_doc, dict) or run_doc.get('status') != 'paused':
+                return _deny('检查点记录状态不是已暂停。', ['run.status'])
+            from tm1.applications.recovery import load_checkpoint_case, read_run_checkpoint
+            ckpt = read_run_checkpoint(ckpt_path)
+            load_checkpoint_case(ckpt_path)
+            ckpt_build = getattr(ckpt.native_state, 'build', None)
+            if (run_doc.get('checkpoint_build') != self.build_fingerprint.get('solver_build_id')
+                    or (ckpt_build is not None and str(ckpt_build) != str(self.build_fingerprint.get('solver_build_id')))):
+                return _deny('此暂停点来自另一求解器构建。可用原参数重新计算。', ['checkpoint_build'])
+        except Exception as exc:
+            return _deny(f'检查点校验失败：{exc}', ['checkpoint.invalid'])
+
+        return {
+            'allowed': True,
+            'reason': '',
+            'mismatches': [],
+            'job_id': jid,
+            'number': int(entry['number']),
+            'checkpoint_phase': run_doc.get('checkpoint_phase'),
+        }
+
+    def rebuild(self) -> dict[str, Any]:
+        """Rebuild history.sqlite3 from per-attempt history.json and visibility.json records."""
+        records: list[dict[str, Any]] = []
+        vis_map: dict[str, tuple[bool, int]] = {}
+        skipped = 0
+        if self.runs_dir.is_dir():
+            for sdir in sorted(self.runs_dir.iterdir()):
+                if not sdir.is_dir() or _is_reparse_or_symlink(sdir) or _SESSION_RE.fullmatch(sdir.name) is None:
+                    continue
+                jroot = sdir / 'jobs'
+                if not jroot.is_dir() or _is_reparse_or_symlink(jroot):
+                    continue
+                for jdir in sorted(jroot.iterdir()):
+                    if not jdir.is_dir() or _is_reparse_or_symlink(jdir) or _UUID_RE.fullmatch(jdir.name) is None:
+                        continue
+                    hpath = jdir / 'history.json'
+                    if hpath.is_file() and not _is_reparse_or_symlink(hpath):
+                        try:
+                            rec = _read_bounded_json(self.root, hpath)
+                            if isinstance(rec, dict) and rec.get('format') == RECORD_FORMAT and rec.get('job_id') == jdir.name:
+                                records.append(rec)
+                            else:
+                                skipped += 1
+                        except Exception:
+                            skipped += 1
+                    vpath = jdir / 'visibility.json'
+                    if vpath.is_file() and not _is_reparse_or_symlink(vpath):
+                        try:
+                            vdoc = _read_bounded_json(self.root, vpath)
+                            if isinstance(vdoc, dict) and vdoc.get('format') == VISIBILITY_FORMAT and vdoc.get('root_job_id') == jdir.name:
+                                vis_map[jdir.name] = (bool(vdoc['hidden']), int(vdoc.get('row_version', 1)))
+                        except Exception:
+                            pass
+
+        tmp_db = self.v1_dir / f'history.rebuild-{uuid4().hex[:8]}.sqlite3'
+        new_conn = sqlite3.connect(str(tmp_db), isolation_level=None)
+        new_conn.row_factory = sqlite3.Row
+        try:
+            new_conn.execute('PRAGMA journal_mode = DELETE')
+            new_conn.execute('PRAGMA synchronous = FULL')
+            new_conn.execute('BEGIN IMMEDIATE')
+            _init_schema(new_conn)
+
+            # Group by logical number preserving original numbering.
+            records.sort(key=lambda r: (int(r['number']), int(r['attempt_no'])))
+            by_num: dict[int, list[dict[str, Any]]] = {}
+            for rec in records:
+                by_num.setdefault(int(rec['number']), []).append(rec)
+
+            for num, group in sorted(by_num.items()):
+                root_rec = group[0]
+                root_id = root_rec['root_job_id']
+                hidden, rver = vis_map.get(root_id, (False, 1))
+                cfg = root_rec['config']
+                dim = 3 if int(cfg['solver']['Nz']) >= 2 else 2
+                shape = (root_rec.get('grid_summary') or {}).get('actual_shape')
+                if not shape:
+                    s = cfg['solver']
+                    shape = [s['Nx'], s['Ny'], s['Nz']] if dim == 3 else [s['Nx'], s['Ny']]
+                src = root_rec['source']
+                src_ref = src.get('id', src.get('label', '')) if src.get('kind') == 'template' else (
+                    f"#{src['number']}" if src.get('kind') == 'history' else src.get('label', '')
+                )
+
+                current_job_id = root_id
+                last_paused_job_id = None
+                entry_state = 'interrupted'
+                q_val = q_unit = q_status = converged = phys = app = design = None
+                latest_fp = root_rec['build_fingerprint']
+                updated_utc = root_rec['created_utc']
+
+                for rec in group:
+                    tsum = rec.get('terminal_summary') or {}
+                    st = tsum.get('state') or 'interrupted'
+                    if st == 'completed':
+                        current_job_id = rec['job_id']
+                        last_paused_job_id = None
+                        entry_state = 'completed'
+                        q_val, q_unit, q_status = tsum.get('q_value'), tsum.get('q_unit'), tsum.get('q_status')
+                        converged = None if tsum.get('converged') is None else int(bool(tsum['converged']))
+                        phys, app, design = tsum.get('physical'), tsum.get('applicability'), tsum.get('design')
+                        latest_fp = rec['build_fingerprint']
+                    elif st == 'paused':
+                        current_job_id = rec['job_id']
+                        last_paused_job_id = rec['job_id']
+                        entry_state = 'paused'
+                        latest_fp = rec['build_fingerprint']
+                    elif last_paused_job_id is None:
+                        entry_state = st
+                    updated_utc = tsum.get('updated_utc') or rec['created_utc']
+
+                    new_conn.execute(
+                        '''INSERT INTO attempts (
+                            job_id, root_job_id, parent_job_id, number, attempt_no,
+                            request_id, idempotency_key, request_digest, session_id,
+                            route, cpu_limit, checkpoint_interval_s, state, created_utc, updated_utc,
+                            case_id, run_id, result_id, result_sha256, checkpoint_meta_json,
+                            build_fingerprint_json, error_code, error_message
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                        (
+                            rec['job_id'], root_id, rec.get('parent_job_id'), num, int(rec['attempt_no']),
+                            rec['request_id'], rec['idempotency_key'], rec['request_digest'], rec['session_id'],
+                            rec['route'], DESKTOP_CPU_LIMIT, DESKTOP_CHECKPOINT_INTERVAL_S, st,
+                            rec['created_utc'], updated_utc, tsum.get('case_id'), tsum.get('run_id'),
+                            tsum.get('result_id'), tsum.get('result_sha256'),
+                            compact(tsum['checkpoint_meta']) if tsum.get('checkpoint_meta') is not None else None,
+                            compact(rec['build_fingerprint']), tsum.get('error_code'), tsum.get('error_message'),
+                        ),
+                    )
+
+                new_conn.execute(
+                    '''INSERT INTO entries (
+                        number, root_job_id, current_job_id, last_paused_job_id, latest_attempt_no,
+                        created_utc, updated_utc, label, source_kind, source_ref,
+                        dimension, topology, fluid_a, fluid_b, actual_shape_json,
+                        q_value, q_unit, q_status, converged, physical_status, applicability_status,
+                        design_status, state, hidden, row_version, build_fingerprint_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                    (
+                        num, root_id, current_job_id, last_paused_job_id, int(group[-1]['attempt_no']),
+                        root_rec['created_utc'], updated_utc, root_rec['label'], src['kind'], src_ref,
+                        dim, cfg['geometry']['tpms'], cfg['fluid_A']['type'], cfg['fluid_B']['type'],
+                        compact(shape), q_val, q_unit, q_status, converged, phys, app, design,
+                        entry_state, int(hidden), rver, compact(latest_fp),
+                    ),
+                )
+            new_conn.execute('COMMIT')
+            new_conn.close()
+        except Exception:
+            new_conn.close()
+            try:
+                tmp_db.unlink()
+            except OSError:
+                pass
+            raise
+
+        # Preserve prior DB before atomic swap.
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+        if self.db_path.exists():
+            stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+            backup = self.v1_dir / f'history.sqlite3.backup-{stamp}'
+            os.replace(self.db_path, backup)
+        os.replace(tmp_db, self.db_path)
+        self._conn = self._open_db(self.db_path)
+        return {'entries': len(by_num), 'attempts': len(records), 'skipped': skipped}
+
+
+# RPC handler entry points (called on Service thread).
+def history_submit(service, **params):
+    return service.history.submit(service, **params)
+
+
+def history_list(service, *, visibility, limit=DEFAULT_PAGE_LIMIT, cursor=None):
+    return service.history.list_entries(visibility=visibility, limit=limit, cursor=cursor)
+
+
+def history_lookup(service, *, request_id):
+    return service.history.lookup(request_id)
+
+
+def history_open(service, *, job_id, row_version):
+    return service.history.open_result(job_id=job_id, row_version=row_version)
+
+
+def history_parameters(service, *, job_id, row_version):
+    return service.history.parameters(job_id=job_id, row_version=row_version)
+
+
+def history_set_hidden(service, *, job_id, hidden, row_version):
+    return service.history.set_hidden(job_id=job_id, hidden=hidden, row_version=row_version)
+
+
+def history_resume_check(service, *, job_id, row_version):
+    return service.history.resume_check(job_id, row_version)
+
+
+def history_rebuild(service):
+    return service.history.rebuild()

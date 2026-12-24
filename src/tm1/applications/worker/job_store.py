@@ -156,7 +156,7 @@ class JobStore:
         self.jobs[job.job_id] = job
         self.keys[job.record['idempotency_key']] = job
 
-    def accept(self, key, route, args, cpu_limit):
+    def accept(self, key, route, args, cpu_limit, *, job_id=None):
         spec = dict(route=route, args=args, cpu_limit=cpu_limit)
         if key in self.keys:
             job = self.keys[key]
@@ -164,7 +164,7 @@ class JobStore:
             if compact(spec) != compact(original):
                 raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit key has different arguments')
             return job, False
-        job_id = str(uuid4())
+        job_id = str(uuid4()) if job_id is None else str(job_id)
         directory = self.root / job_id
         directory.mkdir()
         record = dict(format='tm1_job_v1', protocol=VERSION, job_id=job_id, idempotency_key=key,

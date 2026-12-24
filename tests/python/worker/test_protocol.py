@@ -70,6 +70,13 @@ def test_catalog_handlers_and_validation():
         'result.export_field_group', 'result.export_surface_mesh',
         'result.release_block',
     }
+    desktop = Catalog(desktop_history=True)
+    assert set(desktop.operations) == set(catalog.operations) | {
+        'history.list', 'history.lookup', 'history.open', 'history.parameters',
+        'history.rebuild', 'history.resume_check', 'history.set_hidden', 'history.submit',
+    }
+    for method in desktop.operations:
+        assert callable(desktop.handler(method))
     assert catalog.routes == [
         'optimization.export_ntop', 'optimization.fine_check', 'optimization.repeat',
         'optimization.resume', 'optimization.study', 'quick_design.search', 'run.full', 'run.resume',

@@ -38,6 +38,31 @@ _STRICT_ALLOWED = {
     'result.release_block': {'resource_id'},
 }
 
+_DESKTOP_OPERATIONS = {
+    'history.list': ('tm1.applications.worker.history_store.history_list', ('visibility',)),
+    'history.lookup': ('tm1.applications.worker.history_store.history_lookup', ('request_id',)),
+    'history.open': ('tm1.applications.worker.history_store.history_open', ('job_id', 'row_version')),
+    'history.parameters': ('tm1.applications.worker.history_store.history_parameters', ('job_id', 'row_version')),
+    'history.rebuild': ('tm1.applications.worker.history_store.history_rebuild', ()),
+    'history.resume_check': ('tm1.applications.worker.history_store.history_resume_check', ('job_id', 'row_version')),
+    'history.set_hidden': ('tm1.applications.worker.history_store.history_set_hidden', ('job_id', 'hidden', 'row_version')),
+    'history.submit': ('tm1.applications.worker.history_store.history_submit', ('request_id', 'kind')),
+}
+
+_DESKTOP_STRICT_ALLOWED = {
+    'history.list': {'visibility', 'limit', 'cursor'},
+    'history.lookup': {'request_id'},
+    'history.open': {'job_id', 'row_version'},
+    'history.parameters': {'job_id', 'row_version'},
+    'history.rebuild': set(),
+    'history.resume_check': {'job_id', 'row_version'},
+    'history.set_hidden': {'job_id', 'hidden', 'row_version'},
+    'history.submit': {
+        'request_id', 'kind', 'config', 'resolved', 'source',
+        'grid_summary', 'preflight_warnings', 'parent_job_id', 'parent_row_version',
+    },
+}
+
 _ROUTES = {
     'optimization.export_ntop': 'tm1.applications.optimization.export_ntop_csv.export_ntop',
     'optimization.fine_check': 'tm1.applications.optimization.optimization_job.fine_check',
@@ -71,11 +96,17 @@ def _check_finite(value, path):
             _check_finite(v, f'{path}.{i}')
 
 class Catalog:
-    def __init__(self):
-        self.operations = sorted(_OPERATIONS)
+    def __init__(self, *, desktop_history: bool = False):
+        ops = dict(_OPERATIONS)
+        strict = dict(_STRICT_ALLOWED)
+        if desktop_history:
+            ops.update(_DESKTOP_OPERATIONS)
+            strict.update(_DESKTOP_STRICT_ALLOWED)
+        self.operations = sorted(ops)
         self.routes = sorted(_ROUTES)
-        self.handlers = {k: v[0] for k, v in _OPERATIONS.items()} | _ROUTES
-        self._required = {k: v[1] for k, v in _OPERATIONS.items()} | _PRIVATE
+        self.handlers = {k: v[0] for k, v in ops.items()} | _ROUTES
+        self._required = {k: v[1] for k, v in ops.items()} | _PRIVATE
+        self._strict_allowed = strict
         self._loaded = {}
 
     def validate(self, name, part, value):
@@ -87,7 +118,7 @@ class Catalog:
             for key in self._required.get(name, ()):
                 if key not in value:
                     raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}.{key}: required', path=f'{part}.{key}')
-            if (allowed := _STRICT_ALLOWED.get(name)) is not None:
+            if (allowed := self._strict_allowed.get(name)) is not None:
                 for key in sorted(set(value) - allowed):
                     raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}.{key}: unknown parameter', path=f'{part}.{key}')
         _check_finite(value, part)

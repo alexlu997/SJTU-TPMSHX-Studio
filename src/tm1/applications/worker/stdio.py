@@ -52,14 +52,31 @@ def main(argv):
     entry.add_argument('--job-child', type=Path)
     parser.add_argument('--native-library')
     parser.add_argument('--native-table-directory')
+    parser.add_argument('--desktop-workspace', type=Path)
+    parser.add_argument('--desktop-session')
     args = parser.parse_args(argv)
     if args.job_child is not None:
+        if args.desktop_workspace is not None or args.desktop_session is not None:
+            parser.error('--desktop-workspace and --desktop-session require --job-store')
         if os.name == 'nt':
             join_job_object()
         reader, writer = private_pipes(args.job_child / 'child.log')
         from .job_child import run
         with writer:
             return run(reader, writer, args.job_child)
+    if (args.desktop_workspace is None) != (args.desktop_session is None):
+        parser.error('--desktop-workspace and --desktop-session must be provided together')
+    if args.desktop_workspace is not None:
+        from .history_store import _ensure_local_subtree, _is_reparse_or_symlink, _require_session_id
+        raw_root = args.desktop_workspace
+        if _is_reparse_or_symlink(raw_root) or _is_reparse_or_symlink(args.job_store):
+            parser.error('--desktop-workspace and --job-store cannot be symlinks or reparse points')
+        root = raw_root.resolve()
+        sid = _require_session_id(args.desktop_session, '--desktop-session')
+        expected_store = root / 'v1' / 'runs' / sid / 'jobs'
+        _ensure_local_subtree(root, expected_store, allow_missing_tail=True)
+        if args.job_store.resolve() != expected_store:
+            parser.error('--job-store must match <desktop-workspace>/v1/runs/<desktop-session>/jobs')
     args.job_store.mkdir(parents=True, exist_ok=True)
     reader, writer = private_pipes(args.job_store / 'worker.log')
     from .control import serve
