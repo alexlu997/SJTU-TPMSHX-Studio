@@ -339,7 +339,7 @@ aside {
   position: relative;
   display: grid;
   gap: 46px;
-  margin: 0 52px 0 0;
+  margin: 0 60px 0 0;
   grid-template-columns: minmax(0, 1fr);
 }
 .plot {
@@ -518,7 +518,7 @@ aside {
   width: max-content;
   min-width: 76px;
   white-space: nowrap;
-  left: calc(100% + 20px);
+  left: calc(100% + 40px);
   top: 50%;
   transform: translateY(-50%);
   color: #0f172a;

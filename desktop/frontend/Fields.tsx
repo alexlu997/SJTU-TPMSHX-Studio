@@ -172,8 +172,8 @@ export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:
   const ratio=span(f.axes[0])/span(f.axes[1]),n=sel===-1?phases.length:1
   useLayoutEffect(()=>{
     if(surface||!bounds.current)return
-    // Keep 80 px for Y labels and 132 px for the legend, its gap and the right inset.
-    const obs=new ResizeObserver(([e])=>setW(Math.max(40,Math.min(e.contentRect.width-212,(e.contentRect.height-84-(n-1)*46)/n*ratio))))
+    // Keep 80 px for Y labels and 152 px for the legend, its gap and the right inset.
+    const obs=new ResizeObserver(([e])=>setW(Math.max(40,Math.min(e.contentRect.width-232,(e.contentRect.height-84-(n-1)*46)/n*ratio))))
     obs.observe(bounds.current);return ()=>obs.disconnect()
   },[surface,n,ratio])
   const colors={map,independent,quantity},limits=independent?scalar.ranges[phase]:scalar.limits
