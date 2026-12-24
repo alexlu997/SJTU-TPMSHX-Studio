@@ -2,6 +2,12 @@
 
 Use this kit for local verification only. Do not redistribute it or use its results for design decisions. It requires WebView2 and a writable local user workspace. Use WebGL 2 for 3D views. The kit has no AI client or optimization service.
 
+## Phase 2
+
+- 2B displays temperature, pressure and speed. Select the A, B or solid domain in 3D. Use probes, cuts and optional velocity arrows.
+- 2A edits a uniform single case. Import and export SI JSON. Imported grid counts stay fixed until you request a new grid. The native models include sCO₂ and CO₂.
+- 2C keeps submitted runs on this PC. You can reopen results, hide or restore rows, and load parameters into a separate draft.
+
 ## Migration boundary
 
 Phase 1 imports 42 UTF-8 files from the 44-file Phase 0 source list. It excludes the reference packer `pack.py` and the one-time Rust downloader `bootstrap.py`. It does not import dependencies, generated icons, builds, installers, sandboxes, reports or runs. The Qt application and the engine stay in the repository outside `desktop/`.
@@ -88,7 +94,9 @@ A normal release uses %LOCALAPPDATA%\TM1-Next for the current user. Only one ins
 
 The workspace stores submitted runs and checkpoints on this PC. The history panel lists 30 entries per page. Select a completed run to verify and open its results. Use 载入参数到算例 to copy the original inputs with an explicit grid. Hide an entry to remove it from the list without deleting files. Use 显示已隐藏 to restore it. If the index is corrupt, use 重建历史索引 to rebuild it from the saved records. TM1 keeps the old index as a backup.
 
-历史保存在本机。恢复暂停任务需要相同构建。In this release, only the original live session can resume a paused task. Save unsubmitted edits to a case file. The app does not import runs from older installations.
+历史保存在本机。恢复暂停任务需要相同构建。Select 暂停 and wait until the app confirms the checkpoint. Use 返回草稿 to leave the pause in history. After restart, select the paused row and choose 继续计算. TM1 keeps the draft and the original run number. Each attempt uses a new directory. A new pause supersedes the previous checkpoint. A completed attempt ends the chain. TM1 never resumes a job automatically.
+
+Keep checkpoint.h5, case.h5, run.json and the job records in the workspace. A different install path is OK. The engine commit, the four native library names, ABIs and SHA-256 digests, and the solver build ID must match. TM1 verifies the saved identities, state and files again at submission. It uses the libraries in the current kit. If a file is missing, restore it and select 重试检查. If the build differs, use 载入参数到算例 to start a new run. Save unsubmitted edits to a case file. The app does not import runs from older installations.
 
 The test launchers create a separate sandbox/<lab>/app and sandbox/<lab>/data. They pass --test-workspace and a matching TM1_DESKTOP_TEST_NONCE from the lab marker. Check the workspace ID on connection. An unattended second instance exits with code 3. The workspace check also exercises the native warning with --test-dialog.
 
@@ -114,7 +122,7 @@ The WebView loads pressure, speed and velocity components on demand through `tm1
 
 The result view caches up to three CPU meshes for one run and one detail level. A change of run or detail, or exit from the lattice and clip views, clears this cache. The renderer keeps one active surface. It samples each selected field on the current geometry and updates the scalar buffer in place.
 
-The desktop checks idle Workers every 250 ms and detects EOF during RPCs. Reconnect keeps inputs and starts a new session. It does not resubmit a solve. A failed resume retains the previous checkpoint in the same session. The application cannot resume paused jobs after restart. Normal exit allows 9 s for the session lock and shutdown, then up to 2 s for forced cleanup. Each Worker has a separate kill-on-close Windows job. After an abnormal exit, the next connection reclaims abandoned exchange files. It skips locked sessions and keeps saved runs.
+The desktop checks idle Workers every 250 ms and detects EOF during RPCs. Reconnect keeps inputs and starts a new session. It does not resubmit a solve. If an attempt fails, stops or is interrupted, the previous confirmed pause remains available for an explicit retry. Normal exit allows 9 s for the session lock and shutdown, then up to 2 s for forced cleanup. Each Worker has a separate kill-on-close Windows job. After an abnormal exit, the next connection reclaims abandoned exchange files. It skips locked sessions and keeps saved runs.
 
 ## Optional installed tests
 

@@ -22,12 +22,13 @@ type Props = {
   panel: string
   setPanel: (name: string) => void
   run: () => void
+  detach: () => void
   control: (action: 'pause' | 'cancel') => void
   files: (jobId: string) => void
 }
 
 export function Header({session, source, config, dirty, file, project, setProject, reset, record, selection, job, busy, ready,
-  message, history, panel, setPanel, run, control, files}: Props) {
+  message, history, panel, setPanel, run, detach, control, files}: Props) {
   const paused = job?.state === 'paused'
   const running = busy && job && ['submitted','running'].includes(job.state)
   const f = selection?.field
@@ -62,7 +63,7 @@ export function Header({session, source, config, dirty, file, project, setProjec
         setPanel('检查器')
         requestAnimationFrame(() => document.querySelector<HTMLElement>('.verdict')?.focus())
       }}>
-        {paused && <span className="caution">{source?.label} 已暂停</span>}
+        {paused && <span className="caution">当前任务已暂停</span>}
         <span className={f.converged ? 'ok' : 'caution'}>{f.converged ? '已收敛' : '未收敛'}</span>
         <span className={issue ? 'caution' : 'ok'}>{issue ?? '通过计算门槛'}</span>
       </button> : <span className={busy ? 'active' : ready && session && !paused && message === '就绪' ? 'ok' : 'caution'}>
@@ -71,10 +72,12 @@ export function Header({session, source, config, dirty, file, project, setProjec
       </span>}
     </div>
     {selection ? <button className="primary" disabled={busy} onClick={() => files(selection.run.job.id)}><FolderOpen/>结果目录</button> :
-      record ? null : running ? <>
+      running ? <>
         <button onClick={() => control('pause')}><Pause/>暂停</button>
         <button className="primary" onClick={() => control('cancel')}><Square/>取消</button>
-      </> : <button className="primary" disabled={!ready || busy} onClick={run}><Play/>{paused ? '恢复计算' : '开始计算'}</button>}
+      </> : record ? null : <>
+        {paused&&<button disabled={busy} onClick={detach} title="保留暂停点，解除草稿锁定">返回草稿</button>}
+        <button className="primary" disabled={!ready || busy} onClick={run}><Play/>{paused ? '恢复计算' : '开始计算'}</button></>}
     <i/><button aria-haspopup={history ? 'dialog' : undefined} aria-pressed={!!panel} onClick={() => setPanel(panel ? '' : '检查器')}><PanelRight/>检查器</button>
   </header>
 }

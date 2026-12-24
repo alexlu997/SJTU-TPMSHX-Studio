@@ -129,7 +129,27 @@ def run(reader, writer, directory):
             publish(directory / 'terminal.json',
                     failed('interrupted', 'worker.child_not_started', 'The parent ended before child.start'))
             return 0
-        job = read_json(directory / 'job.json')
+        expected = host.pop('desktop_digest', None)
+        build = host.pop('resume_build', None)
+        if expected is not None:
+            from types import SimpleNamespace
+
+            from .history_store import _read_bounded_json, collect_build_fingerprint, desktop_job_digest
+            try:
+                job = _read_bounded_json(directory, directory / 'job.json')
+                if desktop_job_digest(job) != expected:
+                    raise ValueError('The accepted job changed.')
+                if build is not None:
+                    actual = collect_build_fingerprint(SimpleNamespace(**host, desktop_engine_commit=build['engine_commit']))
+                    if actual != build:
+                        raise ValueError('The active native build changed.')
+            except Exception:
+                publish(directory / 'terminal.json',
+                        failed('failed', 'history.invalid', 'The accepted job or native build changed.'))
+                channel.terminal()
+                return 0
+        else:
+            job = read_json(directory / 'job.json')
         actions = supported_actions(job['route'], job['args'])
 
         def cancelled():

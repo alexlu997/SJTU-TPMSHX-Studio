@@ -25,6 +25,8 @@ struct Session {
     worker: Mutex<Option<Worker>>,
     dialog: Mutex<()>,
     watch: tree::Watch,
+    // Keep the last known state available while a read-only RPC holds the async mutex.
+    prompt: std::sync::Mutex<Option<&'static str>>,
 }
 impl Session {
     async fn current(&self, generation: u32) -> Reply<MappedMutexGuard<'_, Worker>> {
@@ -96,6 +98,7 @@ async fn connect(app: tauri::AppHandle, session: State<'_, Session>) -> Reply<Va
     let mut service = session.worker.lock().await;
     if !service.as_mut().is_some_and(Worker::alive) {
         service.take();
+        *session.prompt.lock().unwrap() = None;
         let worker = Worker::start(&session.watch).await?;
         tauri::async_runtime::spawn(monitor(app, worker.generation));
         *service = Some(worker);
@@ -113,15 +116,18 @@ async fn simulate(
     generation: u32,
     session: State<'_, Session>,
 ) -> Reply<Value> {
-    session
-        .current(generation)
-        .await?
-        .start_run_from(revision, config, source)
-        .await
+    let mut worker = session.current(generation).await?;
+    *session.prompt.lock().unwrap() = Some(engine::RUNNING_CLOSE);
+    let result = worker.start_run_from(revision, config, source).await;
+    *session.prompt.lock().unwrap() = worker.close_prompt();
+    result
 }
 #[tauri::command]
 async fn job(action: String, generation: u32, session: State<'_, Session>) -> Reply<Value> {
-    session.current(generation).await?.control(&action).await
+    let mut worker = session.current(generation).await?;
+    let result = worker.control(&action).await;
+    *session.prompt.lock().unwrap() = worker.close_prompt();
+    result
 }
 #[tauri::command]
 async fn resolve_flow(
@@ -313,6 +319,32 @@ async fn history_open(
         .await
 }
 #[tauri::command]
+async fn history_resume_check(
+    generation: u32,
+    session: State<'_, Session>,
+    job_id: String,
+    row_version: u64,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .history_resume_check(job_id, row_version)
+        .await
+}
+#[tauri::command]
+async fn history_resume(
+    generation: u32,
+    session: State<'_, Session>,
+    job_id: String,
+    row_version: u64,
+) -> Reply<Value> {
+    let mut worker = session.current(generation).await?;
+    *session.prompt.lock().unwrap() = Some(engine::RUNNING_CLOSE);
+    let result = worker.history_resume(job_id, row_version).await;
+    *session.prompt.lock().unwrap() = worker.close_prompt();
+    result
+}
+#[tauri::command]
 async fn history_parameters(
     generation: u32,
     session: State<'_, Session>,
@@ -413,6 +445,8 @@ fn main() {
             history_list,
             history_open,
             history_parameters,
+            history_resume_check,
+            history_resume,
             history_set_hidden,
             history_rebuild,
             show_files,
@@ -451,16 +485,37 @@ fn main() {
     app.run(|app, event| {
         let session = app.state::<Session>();
         match event {
-            tauri::RunEvent::WindowEvent{event:tauri::WindowEvent::CloseRequested{api,..},..}=>{
-                let confirm=session.worker.try_lock().map_or(true,|slot|slot.as_ref().is_some_and(Worker::needs_confirmation));
-                if confirm && !self_check() {
-                    let message="计算服务正在工作或任务已暂停。关闭将停止当前会话，不能在本版中跨会话恢复。已保存的结果不会删除。是否关闭？\0".encode_utf16().collect::<Vec<_>>();
-                    let owner=app.get_webview_window("main").and_then(|w|w.hwnd().ok()).map_or(std::ptr::null_mut(),|h|h.0);
-                    if unsafe{MessageBoxW(owner,message.as_ptr(),windows_sys::w!("关闭工作台"),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)}!=IDYES {api.prevent_close()}
+            tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::CloseRequested { api, .. },
+                ..
+            } => {
+                let prompt = session.worker.try_lock().map_or_else(
+                    |_| *session.prompt.lock().unwrap(),
+                    |slot| slot.as_ref().and_then(Worker::close_prompt),
+                );
+                if let Some(text) = prompt.filter(|_| !self_check()) {
+                    let message = format!("{text}\0").encode_utf16().collect::<Vec<_>>();
+                    let owner = app
+                        .get_webview_window("main")
+                        .and_then(|w| w.hwnd().ok())
+                        .map_or(std::ptr::null_mut(), |h| h.0);
+                    if unsafe {
+                        MessageBoxW(
+                            owner,
+                            message.as_ptr(),
+                            windows_sys::w!("关闭工作台"),
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                        )
+                    } != IDYES
+                    {
+                        api.prevent_close()
+                    }
                 }
-            },
-            tauri::RunEvent::Exit=>tauri::async_runtime::block_on(session.stop(Duration::from_secs(9))),
-            _=>{}
+            }
+            tauri::RunEvent::Exit => {
+                tauri::async_runtime::block_on(session.stop(Duration::from_secs(9)))
+            }
+            _ => {}
         }
     });
 }

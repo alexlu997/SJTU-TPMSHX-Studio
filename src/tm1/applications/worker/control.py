@@ -337,8 +337,14 @@ class Service:
                 return
             child.deadline = None
             self.notify(job.event('state', dict(state='running', started_utc=utc_now())))
+            host = self.host
+            if self.history is not None:
+                from .history_store import desktop_job_digest
+                host = dict(host, desktop_digest=desktop_job_digest(job.record))
+                if job.record['route'] == 'run.resume':
+                    host['resume_build'] = self.build_fingerprint
             child.send('child.start', dict(pause_requested=job.values['pause_requested'],
-                                           cancel_requested=job.values['cancel_requested'], host=self.host))
+                                           cancel_requested=job.values['cancel_requested'], host=host))
         elif method == 'child.event':
             if job.state != 'running' or params['type'] in ('state', 'control'):
                 child.close_input()

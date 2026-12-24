@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+from dataclasses import fields
 import ctypes
 from datetime import datetime, timezone
 import hashlib
@@ -13,6 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import sys
 import threading
 from typing import Any
 from uuid import uuid4
@@ -483,6 +485,61 @@ def open_verified_archive_outputs(job_snapshot: dict[str, Any]):
             os.close(fd)
 
 
+_CHECKPOINT_FILES = {'checkpoint.h5': 'checkpoint_sha256', 'case.h5': 'case_sha256', 'run.json': 'run_sha256'}
+_DIFFERENT = '此暂停点来自另一构建。可用原参数重新计算。'
+_MISSING = '检查点或配套文件缺失。恢复文件后可重试。'
+_CHANGED = '检查点或配套文件已改变，无法继续原计算。'
+
+
+def _pin_members(stack: ExitStack, root: Path, final: str, folder: Path, names) -> None:
+    """Hold the directory chain and the named regular files until the consumer exits."""
+    _ensure_local_subtree(root, folder)
+    if os.name == 'nt':
+        current = root
+        for part in ('', *folder.relative_to(root).parts):
+            current = current / part
+            final = os.path.join(final, part) if part else final
+            handle, actual = _win_pin_directory(current)
+            stack.callback(_CloseHandle, handle)
+            if os.path.normcase(actual) != os.path.normcase(final):
+                raise ProtocolError(-32000, 'history.path_invalid', 'Directory identity changed.')
+    for name in names:
+        path = folder / name
+        _require_local_regular_file(root, path)
+        if os.name == 'nt':
+            handle, actual = _win_pin_file(path)
+            stack.callback(_CloseHandle, handle)
+            if os.path.normcase(actual) != os.path.normcase(os.path.join(final, name)):
+                raise ProtocolError(-32000, 'history.path_invalid', 'File identity changed.')
+        else:
+            stack.enter_context(path.open('rb'))
+
+
+def _digest(value):
+    return hashlib.sha256(compact(value).encode('utf-8')).hexdigest()
+
+
+def _checkpoint_evidence(folder, hashes=None):
+    from tm1.applications.recovery import read_run_checkpoint
+    from tm1.data_types.portable_data import mutable_data
+
+    if hashes is None:
+        hashes = {key: _sha256_file_raw(folder / name) for name, key in _CHECKPOINT_FILES.items()}
+    saved, case, record = read_run_checkpoint(folder / 'checkpoint.h5')
+    refs = [{f.name: mutable_data(getattr(ref, f.name)) for f in fields(ref)} for ref in case.model_refs]
+    return {
+        **hashes, 'case_id': saved.case_id, 'run_id': record['run_id'],
+        'state_format': saved.state_format, 'dimension': int(case.grid['dimension']),
+        'model_refs': refs, 'config_sha256': _digest(mutable_data(case.config_snapshot)),
+        'checkpoint_build': saved.native_state['build'], 'checkpoint_phase': int(saved.native_state['state.phase'][0]),
+    }
+
+
+def desktop_job_digest(record):
+    """Bind the private start message to the job that the service accepted."""
+    return _digest(record)
+
+
 def collect_build_fingerprint(args: Any) -> dict[str, Any]:
     """Collect the active engine commit, four native library ABIs/SHA-256s, and solver BUILD_ID."""
     from tm1.cpp_interface import extensions
@@ -493,6 +550,10 @@ def collect_build_fingerprint(args: Any) -> dict[str, Any]:
         native_table_directory=getattr(args, 'native_table_directory', None),
     )).native_library
 
+    engine = Path(__file__).resolve().parents[4]
+    portable = Path(sys.executable).resolve().parent == engine / 'python'
+    if portable:
+        manifest = decode_json((engine.parent / 'native-hashes.json').read_bytes())
     libraries: list[dict[str, Any]] = []
     solver_build_id: str | None = None
     for name, path in (
@@ -502,6 +563,13 @@ def collect_build_fingerprint(args: Any) -> dict[str, Any]:
         ('result', None),
     ):
         loaded = extensions.load(name, path)
+        if portable:
+            filename = f'_tm1_{name}.pyd'
+            expected = engine / 'native' / 'lib' / 'windows-x64' / filename
+            actual = manifest[filename]
+            if (loaded.path != expected or loaded.sha256 != actual['sha256']
+                    or loaded.module.INTERFACE_VERSION != actual['abi']):
+                raise RuntimeError(f'Native image mismatch: {name}')
         libraries.append({
             'name': name,
             'abi_version': int(loaded.module.INTERFACE_VERSION),
@@ -516,14 +584,6 @@ def collect_build_fingerprint(args: Any) -> dict[str, Any]:
     explicit_commit = getattr(args, 'desktop_engine_commit', None)
     if isinstance(explicit_commit, str) and explicit_commit.strip():
         engine_commit = explicit_commit.strip()
-    else:
-        for base in (Path.cwd(), Path.cwd().parent):
-            commit_file = base / 'engine-commit.txt'
-            if commit_file.is_file() and not _is_reparse_or_symlink(commit_file):
-                text = commit_file.read_text(encoding='utf-8').strip()
-                if text:
-                    engine_commit = text
-                    break
 
     payload = {
         'format': FINGERPRINT_FORMAT,
@@ -540,20 +600,24 @@ def compare_build_fingerprints(saved: dict[str, Any] | None, current: dict[str, 
     if not isinstance(saved, dict) or saved.get('format') != FINGERPRINT_FORMAT:
         return ['fingerprint.missing']
     mismatches: list[str] = []
-    if not saved.get('engine_commit') or not current.get('engine_commit'):
+    if not all(isinstance(commit, str) and re.fullmatch(r'[a-f0-9]{40}', commit)
+               for commit in (saved.get('engine_commit'), current.get('engine_commit'))):
         mismatches.append('engine_commit.unverified')
     elif saved.get('engine_commit') != current.get('engine_commit'):
         mismatches.append('engine_commit')
     if not saved.get('solver_build_id') or saved.get('solver_build_id') != current.get('solver_build_id'):
         mismatches.append('solver_build_id')
-    saved_libs = {item.get('name'): item for item in saved.get('libraries', []) if isinstance(item, dict)}
-    cur_libs = {item.get('name'): item for item in current.get('libraries', []) if isinstance(item, dict)}
+    if not isinstance(saved.get('libraries'), list) or len(saved['libraries']) != 4:
+        return mismatches + ['libraries']
+    saved_libs = {item.get('name'): item for item in saved['libraries']
+                  if isinstance(item, dict) and isinstance(item.get('name'), str)}
+    cur_libs = {item['name']: item for item in current['libraries']}
     for name in ('geometry', 'preparation', 'solver', 'result'):
         s_lib, c_lib = saved_libs.get(name), cur_libs.get(name)
         if not s_lib or not c_lib:
             mismatches.append(f'library.{name}.missing')
             continue
-        if s_lib.get('abi_version') != c_lib.get('abi_version'):
+        if type(s_lib.get('abi_version')) is not int or s_lib.get('abi_version') != c_lib.get('abi_version'):
             mismatches.append(f'library.{name}.abi')
         if s_lib.get('sha256') != c_lib.get('sha256'):
             mismatches.append(f'library.{name}.sha256')
@@ -692,6 +756,7 @@ class HistoryStore:
         self.db_path = self.v1_dir / 'history.sqlite3'
         self._lock_cm = None
         self._conn: sqlite3.Connection | None = None
+        self._resume_pins: dict[str, ExitStack] = {}
         self._auth_lock = threading.Lock()
         self._authorized: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
@@ -770,6 +835,8 @@ class HistoryStore:
             raise ProtocolError(-32000, 'history.corrupt', f'History database is corrupted: {exc}.') from exc
 
     def close(self) -> None:
+        while self._resume_pins:
+            self._resume_pins.popitem()[1].close()
         with self._auth_lock:
             self._authorized.clear()
         if self._conn is not None:
@@ -947,15 +1014,9 @@ class HistoryStore:
                     info['case_id'] = rd.get('case_id')
                     info['run_id'] = rd.get('run_id')
                     if state == 'paused':
-                        ckpt = out_dir / 'checkpoint.h5'
-                        case_h5 = out_dir / 'case.h5'
-                        info['checkpoint_meta'] = {
-                            'checkpoint_build': rd.get('checkpoint_build'),
-                            'checkpoint_phase': rd.get('checkpoint_phase'),
-                            'checkpoint_sha256': _sha256_file(self.root, ckpt) if ckpt.is_file() else None,
-                            'case_sha256': _sha256_file(self.root, case_h5) if case_h5.is_file() else None,
-                            'run_sha256': _sha256_file(self.root, run_json),
-                        }
+                        with ExitStack() as pins:
+                            _pin_members(pins, self.root, self._root_final_path, out_dir, _CHECKPOINT_FILES)
+                            info['checkpoint_meta'] = _checkpoint_evidence(out_dir)
             except Exception:
                 pass
         metrics_json = out_dir / 'metrics.json'
@@ -1086,6 +1147,9 @@ class HistoryStore:
         conn.execute('COMMIT')
 
     def on_job_settled(self, job: Any) -> None:
+        pins = self._resume_pins.pop(job.job_id, None)
+        if pins is not None:
+            pins.close()
         conn = self._db()
         row = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (job.job_id,)).fetchone()
         if row is None:
@@ -1275,89 +1339,93 @@ class HistoryStore:
                 raise ProtocolError(-32000, 'job.idempotency_conflict', 'The resume request_id has different arguments.')
             return self._existing_submit_reply(service, existing)
 
-        check = self.resume_check(p_jid, p_ver)
-        if not check['allowed']:
-            raise ProtocolError(-32000, 'history.resume_rejected', check['reason'], mismatches=check['mismatches'])
+        with ExitStack() as pins:
+            check = self._check_resume(p_jid, p_ver, pins)
+            if not check['allowed']:
+                raise ProtocolError(-32000, 'history.resume_rejected', check['reason'], mismatches=check['mismatches'])
 
-        parent = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (p_jid,)).fetchone()
-        entry = conn.execute('SELECT * FROM entries WHERE number = ?', (parent['number'],)).fetchone()
-        parent_rec = _read_bounded_json(self.root, self.job_dir(parent['session_id'], p_jid) / 'history.json')
-        self._verify_record_binding(conn, entry, parent, parent_rec, jid=p_jid)
-        parent_ckpt = self.run_output_dir(parent['session_id'], parent['request_id']) / 'checkpoint.h5'
-        _ensure_local_subtree(self.root, parent_ckpt)
+            parent = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (p_jid,)).fetchone()
+            entry = conn.execute('SELECT * FROM entries WHERE number = ?', (parent['number'],)).fetchone()
+            parent_rec = _read_bounded_json(self.root, self.job_dir(parent['session_id'], p_jid) / 'history.json')
+            self._verify_record_binding(conn, entry, parent, parent_rec, jid=p_jid)
+            parent_ckpt = self.run_output_dir(parent['session_id'], parent['request_id']) / 'checkpoint.h5'
+            _ensure_local_subtree(self.root, parent_ckpt)
 
-        job_id = str(uuid4())
-        while conn.execute('SELECT 1 FROM attempts WHERE job_id = ?', (job_id,)).fetchone() is not None:
+            out_dir = self.run_output_dir(self.session_id, req_id)
+            if out_dir.exists():
+                raise ProtocolError(-32000, 'history.conflict', 'The output directory already exists.')
             job_id = str(uuid4())
-        now = utc_now()
-        fp_json = compact(self.build_fingerprint)
-        next_attempt = int(entry['latest_attempt_no']) + 1
-        number = int(entry['number'])
-        root_job_id = entry['root_job_id']
+            while conn.execute('SELECT 1 FROM attempts WHERE job_id = ?', (job_id,)).fetchone() is not None:
+                job_id = str(uuid4())
+            now = utc_now()
+            fp_json = compact(self.build_fingerprint)
+            next_attempt = int(entry['latest_attempt_no']) + 1
+            number = int(entry['number'])
+            root_job_id = entry['root_job_id']
 
-        conn.execute('BEGIN IMMEDIATE')
-        upd = conn.execute(
-            'UPDATE entries SET latest_attempt_no = ?, updated_utc = ?, row_version = row_version + 1 WHERE number = ? AND row_version = ?',
-            (next_attempt, now, number, p_ver),
-        )
-        if upd.rowcount == 0:
-            conn.execute('ROLLBACK')
-            raise ProtocolError(-32000, 'history.conflict', 'History entry changed before resume could start.')
-        conn.execute(
-            '''INSERT INTO attempts (
-                job_id, root_job_id, parent_job_id, number, attempt_no,
-                request_id, idempotency_key, request_digest, session_id,
-                route, cpu_limit, checkpoint_interval_s, state, created_utc, updated_utc,
-                build_fingerprint_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'run.resume', ?, ?, 'pending', ?, ?, ?)''',
-            (
-                job_id, root_job_id, p_jid, number, next_attempt,
-                req_id, idempotency_key, req_digest, self.session_id,
-                DESKTOP_CPU_LIMIT, DESKTOP_CHECKPOINT_INTERVAL_S, now, now, fp_json,
-            ),
-        )
-        self._bump_revision(conn)
-        conn.execute('COMMIT')
+            conn.execute('BEGIN IMMEDIATE')
+            upd = conn.execute(
+                'UPDATE entries SET latest_attempt_no = ?, updated_utc = ?, row_version = row_version + 1 WHERE number = ? AND row_version = ?',
+                (next_attempt, now, number, p_ver),
+            )
+            if upd.rowcount == 0:
+                conn.execute('ROLLBACK')
+                raise ProtocolError(-32000, 'history.conflict', 'History entry changed before resume could start.')
+            conn.execute(
+                '''INSERT INTO attempts (
+                    job_id, root_job_id, parent_job_id, number, attempt_no,
+                    request_id, idempotency_key, request_digest, session_id,
+                    route, cpu_limit, checkpoint_interval_s, state, created_utc, updated_utc,
+                    build_fingerprint_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'run.resume', ?, ?, 'pending', ?, ?, ?)''',
+                (
+                    job_id, root_job_id, p_jid, number, next_attempt,
+                    req_id, idempotency_key, req_digest, self.session_id,
+                    DESKTOP_CPU_LIMIT, DESKTOP_CHECKPOINT_INTERVAL_S, now, now, fp_json,
+                ),
+            )
+            self._bump_revision(conn)
+            conn.execute('COMMIT')
 
-        out_dir = self.run_output_dir(self.session_id, req_id)
-        run_args = {
-            'checkpoint_file': str(parent_ckpt),
-            'output_dir': str(out_dir),
-            'checkpoint_interval_s': DESKTOP_CHECKPOINT_INTERVAL_S,
-        }
-        job, created = service.store.accept(idempotency_key, 'run.resume', run_args, DESKTOP_CPU_LIMIT, job_id=job_id)
-        publish(job.directory / 'history.json', {
-            'format': RECORD_FORMAT,
-            'number': number,
-            'root_job_id': root_job_id,
-            'job_id': job_id,
-            'parent_job_id': p_jid,
-            'attempt_no': next_attempt,
-            'request_id': req_id,
-            'idempotency_key': idempotency_key,
-            'request_digest': req_digest,
-            'session_id': self.session_id,
-            'route': 'run.resume',
-            'created_utc': now,
-            'source': parent_rec['source'],
-            'label': parent_rec['label'],
-            'config': parent_rec['config'],
-            'resolved': parent_rec['resolved'],
-            'inlets_k': parent_rec['inlets_k'],
-            'grid_summary': parent_rec.get('grid_summary'),
-            'preflight_warnings': parent_rec.get('preflight_warnings', []),
-            'build_fingerprint': self.build_fingerprint,
-        })
-        self._mark_attempt_state(job_id, 'submitted')
-        if created:
-            service.spawn(job)
-        return {
-            'job': job.snapshot(),
-            'number': number,
-            'root_job_id': root_job_id,
-            'attempt_no': next_attempt,
-            'created': created,
-        }
+            run_args = {
+                'checkpoint_file': str(parent_ckpt),
+                'output_dir': str(out_dir),
+                'checkpoint_interval_s': DESKTOP_CHECKPOINT_INTERVAL_S,
+            }
+            job, created = service.store.accept(idempotency_key, 'run.resume', run_args, DESKTOP_CPU_LIMIT, job_id=job_id)
+            publish(job.directory / 'history.json', {
+                'format': RECORD_FORMAT,
+                'number': number,
+                'root_job_id': root_job_id,
+                'job_id': job_id,
+                'parent_job_id': p_jid,
+                'attempt_no': next_attempt,
+                'request_id': req_id,
+                'idempotency_key': idempotency_key,
+                'request_digest': req_digest,
+                'session_id': self.session_id,
+                'route': 'run.resume',
+                'created_utc': now,
+                'source': parent_rec['source'],
+                'label': parent_rec['label'],
+                'config': parent_rec['config'],
+                'resolved': parent_rec['resolved'],
+                'inlets_k': parent_rec['inlets_k'],
+                'grid_summary': parent_rec.get('grid_summary'),
+                'preflight_warnings': parent_rec.get('preflight_warnings', []),
+                'build_fingerprint': self.build_fingerprint,
+            })
+            self._mark_attempt_state(job_id, 'submitted')
+            if created:
+                self._resume_pins[job_id] = pins.pop_all()
+                service.spawn(job)
+            return {
+                'job': job.snapshot(),
+                'number': number,
+                'root_job_id': root_job_id,
+                'attempt_no': next_attempt,
+                'created': created,
+            }
 
     def _existing_submit_reply(self, service: Any, row: sqlite3.Row) -> dict[str, Any]:
         job_id = row['job_id']
@@ -1746,6 +1814,10 @@ class HistoryStore:
             return hit
 
     def resume_check(self, job_id: str, row_version: int) -> dict[str, Any]:
+        with ExitStack() as pins:
+            return self._check_resume(job_id, row_version, pins)
+
+    def _check_resume(self, job_id, row_version, pins):
         jid = _require_uuid(job_id, 'params.job_id')
         ver = _require_pos_int(row_version, 'params.row_version')
         conn = self._db()
@@ -1753,81 +1825,101 @@ class HistoryStore:
         if attempt is None:
             raise ProtocolError(-32000, 'history.not_found', 'History entry not found.', job_id=jid)
         entry = conn.execute('SELECT * FROM entries WHERE number = ?', (attempt['number'],)).fetchone()
-        if entry is None or int(entry['row_version']) != ver:
+        if entry is None or entry['row_version'] != ver:
             raise ProtocolError(-32000, 'history.conflict', 'History entry version mismatch.', job_id=jid)
 
-        def _deny(reason: str, mismatches: list[str] | None = None) -> dict[str, Any]:
-            return {
-                'allowed': False,
-                'reason': reason,
-                'mismatches': mismatches or [],
-                'job_id': jid,
-                'number': int(entry['number']),
-            }
+        def deny(*keys, reason=_CHANGED):
+            return dict(allowed=False, reason=reason, mismatches=list(keys), job_id=jid,
+                        number=entry['number'], checkpoint_phase=None)
 
-        if attempt['state'] != 'paused' or entry['last_paused_job_id'] != jid:
-            return _deny('该条目不是当前可继续的暂停检查点。', ['state'])
-
-        active_child = conn.execute(
+        if (attempt['state'] != 'paused' or entry['state'] != 'paused' or entry['last_paused_job_id'] != jid
+                or entry['current_job_id'] != jid or attempt['route'] not in ('run.full', 'run.resume')):
+            return deny('state', reason='该条目不是当前可继续的暂停检查点。')
+        if conn.execute(
             "SELECT 1 FROM attempts WHERE number = ? AND state IN ('pending', 'submitted', 'running', 'lost')",
             (attempt['number'],),
-        ).fetchone()
-        if active_child is not None:
-            return _deny('该算例已有进行中的计算尝试。', ['active_attempt'])
+        ).fetchone():
+            return deny('active_attempt', reason='该算例已有进行中的计算尝试。')
 
-        saved_fp = json.loads(attempt['build_fingerprint_json'])
-        mismatches = compare_build_fingerprints(saved_fp, self.build_fingerprint)
-        if mismatches:
-            return _deny('此暂停点来自另一构建。可用原参数重新计算。', mismatches)
-
-        out_dir = self.run_output_dir(attempt['session_id'], attempt['request_id'])
-        ckpt_path = out_dir / 'checkpoint.h5'
-        case_path = out_dir / 'case.h5'
-        run_path = out_dir / 'run.json'
-        for p, tag in ((ckpt_path, 'checkpoint.h5'), (case_path, 'case.h5'), (run_path, 'run.json')):
-            try:
-                _ensure_local_subtree(self.root, p)
-            except ProtocolError:
-                return _deny('检查点或配套文件缺失。恢复文件后可重试。', [f'missing.{tag}'])
-
-        saved_meta = json.loads(attempt['checkpoint_meta_json']) if attempt['checkpoint_meta_json'] else {}
-        for p, key in ((ckpt_path, 'checkpoint_sha256'), (case_path, 'case_sha256'), (run_path, 'run_sha256')):
-            expected_sha = saved_meta.get(key)
-            if expected_sha and _sha256_file(self.root, p) != expected_sha:
-                return _deny('检查点或配套文件已改变，无法继续原计算。', [f'tampered.{key}'])
-
+        field = 'fingerprint'
         try:
-            run_doc = _read_bounded_json(self.root, run_path)
-            if not isinstance(run_doc, dict) or run_doc.get('state') != 'paused':
-                return _deny('检查点记录状态不是已暂停。', ['run.state'])
-            from tm1.applications.recovery import read_run_checkpoint
-            ckpt, saved_case, ckpt_record = read_run_checkpoint(ckpt_path)
-            if run_doc.get('case_id') and (
-                ckpt.case_id != run_doc.get('case_id')
-                or saved_case.case_id != ckpt.case_id
-                or ckpt_record.get('case_id') != ckpt.case_id
-            ):
-                return _deny('检查点与算例身份不一致。', ['checkpoint.case_id'])
-            ckpt_build = (
-                ckpt.native_state.get('build')
-                if isinstance(ckpt.native_state, Mapping)
-                else getattr(ckpt.native_state, 'build', None)
-            )
-            if (run_doc.get('checkpoint_build') != self.build_fingerprint.get('solver_build_id')
-                    or ckpt_build is None
-                    or str(ckpt_build) != str(self.build_fingerprint.get('solver_build_id'))):
-                return _deny('此暂停点来自另一求解器构建。可用原参数重新计算。', ['checkpoint_build'])
-        except Exception as exc:
-            return _deny(f'检查点校验失败：{exc}', ['checkpoint.invalid'])
+            sid = attempt['session_id']
+            folder = self.job_dir(sid, jid)
+            _pin_members(pins, self.root, self._root_final_path, folder, ('history.json', 'terminal.json', 'events.jsonl'))
+            rec = _read_bounded_json(self.root, folder / 'history.json')
+            for saved in (json.loads(attempt['build_fingerprint_json']), json.loads(entry['build_fingerprint_json']),
+                          rec.get('build_fingerprint')):
+                mismatches = compare_build_fingerprints(saved, self.build_fingerprint)
+                if (sid == self.session_id and mismatches == ['engine_commit.unverified']
+                        and saved == self.build_fingerprint):
+                    mismatches = []
+                if mismatches:
+                    return deny(*mismatches, reason=_DIFFERENT)
+                if saved.get('digest') != _digest({k: v for k, v in saved.items() if k != 'digest'}):
+                    return deny('fingerprint.digest', reason=_DIFFERENT)
+            field = 'history.config'
+            _, resolved, _, _ = self._verify_record_binding(conn, entry, attempt, rec, jid=jid)
+            summary = rec['terminal_summary']
+            field = 'terminal.state'
+            if summary['state'] != 'paused' or _read_bounded_json(self.root, folder / 'terminal.json')['state'] != 'paused':
+                return deny(field)
+            field = 'lifecycle.state'
+            last = None
+            with (folder / 'events.jsonl').open('rb') as events:
+                for seq, line in enumerate(events, 1):
+                    if len(line) > MAX_FRAME or not line.endswith(b'\n'):
+                        return deny(field)
+                    event = decode_json(line)
+                    if event['seq'] != seq or event['job_id'] != jid:
+                        return deny(field)
+                    if event['type'] == 'state':
+                        last = event['data']['state']
+            if last != 'paused':
+                return deny(field)
 
-        return {
-            'allowed': True,
-            'reason': '',
-            'mismatches': [],
-            'job_id': jid,
-            'number': int(entry['number']),
-            'checkpoint_phase': run_doc.get('checkpoint_phase'),
-        }
+            field = 'checkpoint_meta'
+            meta = json.loads(attempt['checkpoint_meta_json'])
+            out = self.run_output_dir(sid, attempt['request_id'])
+            _pin_members(pins, self.root, self._root_final_path, out, _CHECKPOINT_FILES)
+            hashes = {}
+            for name, key in _CHECKPOINT_FILES.items():
+                hashes[key] = _sha256_file_raw(out / name)
+                if not meta.get(key) or hashes[key] != meta[key]:
+                    return deny('tampered.' + key)
+            field = 'run.state'
+            run = _read_bounded_json(self.root, out / 'run.json')
+            if run['state'] != 'paused':
+                return deny(field)
+            for key in ('case_id', 'run_id'):
+                if not attempt[key] or attempt[key] != run.get(key) or summary.get(key) != attempt[key]:
+                    return deny(key)
+            if run.get('checkpoint_build') != self.build_fingerprint['solver_build_id']:
+                return deny('checkpoint_build', reason=_DIFFERENT)
+            field = 'checkpoint.invalid'
+            evidence = _checkpoint_evidence(out, hashes)
+            for key, value in evidence.items():
+                if meta.get(key) != value or summary['checkpoint_meta'].get(key) != value:
+                    return deny(key, reason=_DIFFERENT if key == 'checkpoint_build' else _CHANGED)
+            if (evidence['checkpoint_build'] != run['checkpoint_build']
+                    or evidence['checkpoint_build'] != self.build_fingerprint['solver_build_id']):
+                return deny('checkpoint_build', reason=_DIFFERENT)
+            if type(run.get('checkpoint_phase')) is not int or evidence['checkpoint_phase'] != run['checkpoint_phase']:
+                return deny('checkpoint_phase')
+            if evidence['dimension'] != entry['dimension']:
+                return deny('dimension')
+            if evidence['config_sha256'] != _digest(resolved):
+                return deny('config_sha256')
+        except ProtocolError as exc:
+            if exc.data['code'] == 'history.missing':
+                return deny('missing.file', reason=_MISSING)
+            return deny('path' if exc.data['code'] == 'history.path_invalid' else field)
+        except FileNotFoundError:
+            return deny('missing.file', reason=_MISSING)
+        except Exception:
+            # Malformed arrays, model references or headers must not disclose filesystem paths.
+            return deny(field)
+        return dict(allowed=True, reason='', mismatches=[], job_id=jid, number=entry['number'],
+                    checkpoint_phase=run['checkpoint_phase'])
 
     def rebuild(self) -> dict[str, Any]:
         """Rebuild history.sqlite3 from per-attempt history.json and visibility.json records."""

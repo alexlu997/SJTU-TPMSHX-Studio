@@ -1,7 +1,7 @@
 import {useEffect, useLayoutEffect, useRef, useState, type ReactNode} from 'react'
 import {flushSync} from 'react-dom'
 import {createRoot} from 'react-dom/client'
-import {CircleAlert, PanelRight, X} from 'lucide-react'
+import {CircleAlert, PanelRight, PauseCircle, X} from 'lucide-react'
 import {benchmark, call, open} from './bridge'
 import {fluidNames, pressure, type Case, type Template, type Field, type Job, type Probe, type Session} from './data'
 import {Fields} from './Fields'
@@ -49,6 +49,9 @@ function Drawer({side, close, children}: {side: string; close: () => void; child
 
 import {useFieldGroups} from './fieldGroups'
 
+type ResumeCheck = {allowed:boolean;reason:string;mismatches:string[];job_id:string;number:number;checkpoint_phase:number|null}
+type Detail = {row:Entry;error?:string;resume?:ResumeCheck;checking?:boolean;continuing?:boolean}
+
 function App() {
   const [session, setSession] = useState<Session>()
   const [offline, setOffline] = useState('')
@@ -67,7 +70,8 @@ function App() {
   const [err, setErr] = useState('')
   const [job, setJob] = useState<Job>()
   const rail=useHistory(session?.generation)
-  const [detail,setDetail]=useState<{row:Entry;error?:string}>()
+  const [detail,setDetail]=useState<Detail>()
+  const [origin,setOrigin]=useState<Entry>()
   const read=useRef(0)
   const [selection, setSelection] = useState<Selection>()
   const [probe, setProbe] = useState<Probe | null>(null)
@@ -170,6 +174,7 @@ function App() {
       setChoosing(false)
       setup()
       setJob(undefined)
+      setOrigin(undefined)
       setSession(undefined)
       setBusy(false)
       setMsg('未连接')
@@ -214,35 +219,71 @@ function App() {
       if(narrow)setDrawer('right')
     }
   }
+  async function checkResume(row:Entry) {
+    const ticket=++read.current
+    setDetail({row,checking:true})
+    setMsg('检查暂停点…')
+    try {
+      const resume=await call<ResumeCheck>('history_resume_check',reference(row))
+      if(ticket!==read.current)return
+      if(resume.job_id!==row.job_id||resume.number!==row.number)throw Error('暂停点已改变，请重新选择')
+      setDetail({row,resume})
+      setMsg(resume.allowed?'可继续计算':'暂停点不可用')
+    } catch(e){
+      if(ticket===read.current){
+        setDetail({row,error:String(e)})
+        setMsg('检查失败')
+      }
+    }
+  }
+  async function returnToDraft(){
+    if(occupied)return
+    if(paused){
+      setChoosing(true)
+      try{await call('job',{action:'detach'})}
+      catch(e){setErr(String(e));return}
+      finally{setChoosing(false)}
+      setJob(undefined)
+      setOrigin(undefined)
+    }
+    setup()
+    setMsg('就绪')
+    setErr('')
+  }
   async function select(row:Entry) {
     if(occupied||editing)return
     setup()
     setErr('')
     if(row.state!=='completed'){
-      if(row.job_id!==job?.id||!paused){
-        setDetail({row})
-        setMsg(row.state==='paused'?'已暂停':'暂无结果')
-        if(narrow)setDrawer('right')
-      }
+      if(narrow)setDrawer('right')
+      if(row.state==='paused')await checkResume(row)
+      else {setDetail({row}); setMsg('暂无结果')}
       return
     }
     const current=epoch.current
     setBusy(true)
     try {await display(row)} finally {if(current===epoch.current)setBusy(false)}
   }
-  async function execute() {
-    if (occupied || editing || !ready || !snapshot || !source || !grid) return
-    const current = epoch.current
+  async function execute(row?:Entry) {
+    if(occupied||editing||!session)return
+    if(row&&paused&&job.id!==row.job_id)return
+    const resumed=row??(paused?origin:undefined)
+    if(!resumed&&(!ready||!snapshot||!source||!grid))return
+    const current=epoch.current
     setBusy(true)
     setErr('')
     setup()
+    setOrigin(resumed)
+    if(resumed)setDetail({row:resumed,continuing:true})
     try {
-      setMsg(paused ? '正在恢复…' : '正在预检…')
+      setMsg(paused||resumed?'正在恢复…':'正在预检…')
       if (!paused) setJob(undefined)
-      let s = paused ? await call<Job>('job', {action: 'resume'}) :
-        await call<Job>('simulate', {config:snapshot.config,revision:snapshot.revision,
-          source:submissionSource(source,snapshot.config)})
+      let s = paused ? await call<Job>('job', {action:'resume'}) :
+        resumed ? await call<Job>('history_resume',reference(resumed)) :
+        await call<Job>('simulate', {config:snapshot!.config,revision:snapshot!.revision,
+          source:submissionSource(source!,snapshot!.config)})
       while (['submitted','running'].includes(s.state)) {
+        if(current!==epoch.current)return
         setJob(s)
         setMsg(s.state === 'submitted' ? '正在启动…' : '计算中')
         await new Promise(resolve => setTimeout(resolve, 180))
@@ -251,13 +292,23 @@ function App() {
       }
       if(current!==epoch.current)return
       setJob(s)
-      const list=await rail.refresh()
+      const list=await rail.refresh(resumed?.hidden?'hidden':'visible',false,resumed?.root_job_id)
       if(current!==epoch.current)return
+      const entry=list?.items.find(x=>resumed?x.root_job_id===resumed.root_job_id:x.job_id===s.id)
+      if(resumed){
+        setDetail(undefined)
+        if(s.state==='paused'&&entry)setOrigin(entry)
+        else setOrigin(undefined)
+      }
       if (s.state === 'completed') {
-        const entry=list?.items.find(row=>row.job_id===s.id)
-        if(!entry)throw Error('已计算完成，请刷新运行历史核对记录')
-        await display(entry,{entry,number:entry.number,label:entry.label,job:s,topology:entry.topology,grid,
-          config:snapshot.config,resolved:snapshot.resolved})
+        if(!entry||entry.job_id!==s.id)throw Error('已计算完成，请刷新运行历史核对记录')
+        if(resumed)await display(entry)
+        else await display(entry,{entry,number:entry.number,label:entry.label,job:s,topology:entry.topology,grid:grid!,
+          config:snapshot!.config,resolved:snapshot!.resolved})
+      } else if(resumed&&entry?.state==='paused'){
+        if(s.resumeFailed)setErr(s.state==='cancelled'?'已取消续算，原暂停点已保留。':'续算未完成，原暂停点已保留。请核查后重试。')
+        if(narrow)setDrawer('right')
+        await checkResume(entry)
       } else if (s.state === 'paused') {
         setMsg('已暂停')
         if (s.resumeFailed) setErr('恢复未完成，已保留原检查点。请核查后重试。')
@@ -267,9 +318,13 @@ function App() {
       if (current === epoch.current) {
         setErr(String(e))
         setMsg(paused ? '已暂停，请核查' : '请核查')
+        if(resumed){
+          if(narrow)setDrawer('right')
+          await checkResume(resumed)
+        }
       }
     } finally {
-      if (current === epoch.current) setBusy(false)
+      if (current ===epoch.current) setBusy(false)
     }
   }
 
@@ -347,6 +402,12 @@ function App() {
     select={select} toggle={toggle} rebuild={rebuild} close={narrow?close:undefined}/>
   const target=selection?.run.entry??detail?.row
   const load=target&&!locked?()=>guard(()=>loadParameters(target)):undefined
+  const pauseRow=detail?.row.state==='paused'
+  const reason=detail?.checking?'正在核对构建和检查点…':detail?.continuing?'正在沿用原参数继续计算，当前草稿保持不变。':
+    detail?.error||detail?.resume?.reason||(pauseRow?'已核对本机构建和检查点。':'这次运行没有可查看的结果。')
+  const pauseTitle=detail?.continuing?'正在继续计算':detail?.checking?'正在检查暂停点':
+    detail?.resume?.allowed?'可从暂停点继续计算':'暂时无法继续计算'
+  const back=paused?returnToDraft:()=>setup()
   const inspector = <aside>{editing?<CaseEditor ui={editor}/>:<>
     <div className="tools"><PanelRight/><strong>检查器</strong><div className="grow"/>
       <button aria-label="收起面板" onClick={narrow ? close : () => guard(()=>setPanel(''))}><X/></button>
@@ -354,12 +415,16 @@ function App() {
     <div className="scroll">{selection ? <RunInspector selection={selection} groups={groups!} probe={probe} onClear={() => setProbe(null)} load={load}/> :
       detail?<section className="history-detail" tabIndex={-1}>
         <h3>历史 #{detail.row.number} · {detail.row.label}</h3>
-        <p role={detail.error?'alert':undefined}>{detail.error|| (detail.row.state==='paused'?
-          '暂停记录仅可查看，跨重启继续计算尚未开放':'这次运行没有可查看的结果。')}</p>
-        {detail.error&&<button disabled={occupied} onClick={()=>select(detail.row)}>重试</button>}
+        <p role={detail.error||detail.resume?.allowed===false?'alert':undefined}>{reason}</p>
+        {pauseRow&&detail.resume?.allowed&&<button className="primary" disabled={occupied||paused&&job.id!==detail.row.job_id}
+          onClick={()=>execute(detail.row)}>继续计算 #{detail.row.number}</button>}
+        {pauseRow&&detail.resume?.allowed===false&&<small>差异项 · {detail.resume.mismatches.join('、')}</small>}
+        {pauseRow&&!detail.continuing&&!detail.checking&&!detail.resume?.allowed&&
+          <button disabled={occupied} onClick={()=>checkResume(detail.row)}>重试检查</button>}
+        {!pauseRow&&detail.error&&<button disabled={occupied} onClick={()=>select(detail.row)}>重试</button>}
         <button data-load-case disabled={!load} onClick={load}>载入参数到算例</button>
-        <button disabled={occupied} title="不删除结果文件" onClick={()=>toggle(detail.row)}>{detail.row.hidden?'取消隐藏':'隐藏'}</button>
-        <button disabled={occupied} onClick={()=>setup()}>返回算例</button>
+        <button disabled={occupied||paused&&job.id===detail.row.job_id} title="不删除结果文件" onClick={()=>toggle(detail.row)}>{detail.row.hidden?'取消隐藏':'隐藏'}</button>
+        <button disabled={occupied} onClick={back}>{paused?'保留暂停点并返回草稿':'返回算例'}</button>
       </section>: session && c &&
       <SetupInspector edit={snapshot?editor.open:undefined} c={c} manual={draft.manual} historyNumber={source?.kind==='history'?source.number:undefined} file={source?.kind==='file'} recommend={draft.recommend} form={form} locked={locked}
         paused={paused} warnings={snapshot?.report.warnings??[]} reset={resetCurrent} change={draft.change}/>}
@@ -370,7 +435,7 @@ function App() {
       record={detail?.row} selection={selection} job={job} busy={occupied||editor.saving} ready={ready&&!detail&&!rail.error.includes('history.corrupt')} message={editing?'预览未应用':msg}
       history={narrow ? {count:rail.list.total, open:() => setDrawer('left')} : undefined}
       panel={narrow ? (drawer === 'right' ? '检查器' : '') : panel} setPanel={narrow ? () => setDrawer('right') : name=>guard(()=>setPanel(name))}
-      run={() => execute()} control={action => call('job', {action}).catch(report)}
+      run={() => execute()} detach={returnToDraft} control={action => call('job', {action}).catch(report)}
       files={jobId => call('show_files', {jobId}).catch(report)}/>
     <main>
       {!narrow && history}
@@ -386,10 +451,11 @@ function App() {
         </div>}
         {selection ? <div className="result-view" inert={choosing||!!pending}><Fields key={selection.run.job.id} f={selection.field} groups={groups!} probe={probe} onPick={setProbe}/></div> :
           detail ? <div className="history-empty">
-            <CircleAlert/>
-            <h3>{detail.error?'未能打开计算结果':detail.row.state==='paused'?'已保存暂停记录':'本次运行没有结果'}</h3>
-            <p>{detail.error?'原算例和其他运行记录不受影响。可恢复原文件后重试，也可从检查器载入参数重新计算。':'可从检查器载入原参数，开始一次新的计算。'}</p>
-            <button disabled={occupied} onClick={()=>setup()}>返回当前草稿</button>
+            {pauseRow?<PauseCircle/>:<CircleAlert/>}
+            <h3>{pauseRow?pauseTitle:detail.error?'未能打开计算结果':'本次运行没有结果'}</h3>
+            <p>{pauseRow?(detail.resume?.allowed?'继续计算将沿用历史 #'+detail.row.number+' 的参数，不会替换当前草稿。':reason):
+              detail.error?'原算例和其他运行记录不受影响。可恢复原文件后重试，也可从检查器载入参数重新计算。':'可从检查器载入原参数，开始一次新的计算。'}</p>
+            {!detail.continuing&&<button disabled={occupied} onClick={back}>返回当前草稿</button>}
           </div> : c ? <Plan p={displayDraft?.grid} input={displayDraft?.config} locked={busy||paused} invalid={editing?!!editor.problem:!!gridError}/> : <div className="grow"/>}
         <footer className={selection ? 'metrics' : ''}>{selection ? <Metrics metrics={selection.field.metrics} config={selection.run.config}/> : detail ? <>
           <div><small>求解网格</small><strong>{detail.row.actual_shape?.join(' × ')}</strong></div>

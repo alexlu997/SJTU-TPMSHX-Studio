@@ -358,6 +358,10 @@ pub struct Worker {
     completed: HashMap<String, CompletedRun>,
 }
 
+pub const RUNNING_CLOSE: &str =
+    "正在计算。关闭将停止本次计算。需要稍后继续时，请先暂停并等待检查点保存。";
+const PAUSED_CLOSE: &str = "已保存暂停点。关闭后可在相同构建的运行历史中继续，原文件必须保留。";
+
 impl Worker {
     pub async fn start(watch: &Watch) -> Reply<Self> {
         let id = uuid()?;
@@ -550,8 +554,14 @@ impl Worker {
         self.disconnect();
         false
     }
-    pub fn needs_confirmation(&self) -> bool {
-        self.active() || self.job["state"] == "paused"
+    pub fn close_prompt(&self) -> Option<&'static str> {
+        if self.active() {
+            Some(RUNNING_CLOSE)
+        } else if self.job["state"] == "paused" {
+            Some(PAUSED_CLOSE)
+        } else {
+            None
+        }
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Reply<Value> {
         if !self.connected {
@@ -658,7 +668,7 @@ impl Worker {
                 "block.too_large" => "场数据超过 64 MiB，请减小网格",
                 "result.invalid" => "结果数据无效",
                 "result.identity_mismatch" => "结果与指标不匹配",
-                "history.resume_rejected" => "暂时无法恢复，请核对检查点及计算版本后重试",
+                "history.resume_rejected" => detail,
                 "history.conflict" => "任务状态已改变，请重新核对",
                 "history.invalid" => "历史记录无效，请检查保存的文件",
                 "block.io" => "交换文件读写失败",
@@ -847,18 +857,20 @@ impl Worker {
         config: Value,
         source: Value,
     ) -> Reply<Value> {
-        if self.active() {
-            return Err("已有计算任务".into());
+        if self.close_prompt().is_some() {
+            return Err("已有计算任务，请先返回草稿".into());
         }
         let mut snapshot = self.checked(revision, config).await?;
         self.discard_all().await?;
         self.report = snapshot["report"].take();
         self.submit(json!({"kind":"full", "config":snapshot["config"], "resolved":snapshot["resolved"], "source":source,
-             "grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},"preflight_warnings":self.report["warnings"]})).await
+             "grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},"preflight_warnings":self.report["warnings"]}), None).await
     }
-    async fn submit(&mut self, mut args: Value) -> Reply<Value> {
+    async fn submit(&mut self, mut args: Value, archived: Option<[f64; 2]>) -> Reply<Value> {
         let resume = args["kind"] == "resume";
-        let temperatures = if resume {
+        let temperatures = if let Some(pair) = archived {
+            pair
+        } else if resume {
             self.inlets_k.ok_or("缺少原始入口温度")?
         } else {
             inlets(&args["config"])?
@@ -866,11 +878,17 @@ impl Worker {
         let key = uuid()?;
         let out = self.session.join(format!("run-{key}"));
         args["request_id"] = json!(key);
+        let parent = args["parent_job_id"].clone();
         let mut submitted = self.rpc("history.submit", args).await?;
         if submitted["created"] != true || !submitted["job"]["job_id"].is_string() {
             return Err("计算请求标识不匹配".into());
         }
-        self.resume_origin = resume.then(|| self.job.take());
+        self.resume_origin = if archived.is_some() {
+            self.report = json!({"warnings":[]});
+            Some(json!({"job_id":parent,"archived":true}))
+        } else {
+            resume.then(|| self.job.take())
+        };
         self.job = submitted["job"].take();
         self.inlets_k = Some(temperatures);
         self.out = out;
@@ -879,15 +897,24 @@ impl Worker {
     fn status(&mut self) -> Value {
         if !self.active() {
             if let Some(mut paused) = self.resume_origin.take() {
-                if matches!(self.job["state"].as_str(), Some("failed" | "interrupted")) {
-                    paused["resume_failed"] = json!(true);
-                    if let Some(dir) = paused["outputs"]["checkpoint"]
-                        .as_str()
-                        .and_then(|s| Path::new(s).parent())
-                    {
-                        self.out = dir.to_owned();
+                if matches!(
+                    self.job["state"].as_str(),
+                    Some("failed" | "interrupted" | "cancelled")
+                ) {
+                    if paused["archived"] == true {
+                        // SQLite keeps the parent. Do not adopt its pause as the active draft.
+                        self.inlets_k = None;
+                        self.job["resume_failed"] = json!(true);
+                    } else {
+                        paused["resume_failed"] = json!(true);
+                        if let Some(dir) = paused["outputs"]["checkpoint"]
+                            .as_str()
+                            .and_then(|s| Path::new(s).parent())
+                        {
+                            self.out = dir.to_owned();
+                        }
+                        self.job = paused;
                     }
-                    self.job = paused;
                 }
             }
         }
@@ -913,6 +940,12 @@ impl Worker {
         if self.job.is_null() {
             return Err("尚无任务".into());
         }
+        if action == "detach" && self.job["state"] == "paused" {
+            self.job = Value::Null;
+            self.resume_origin = None;
+            self.inlets_k = None;
+            return Ok(Value::Null);
+        }
         if action == "resume" && self.job["state"] == "paused" {
             let request_id = self
                 .out
@@ -926,7 +959,7 @@ impl Worker {
             if parent["job_id"] != self.job["job_id"] || parent["state"] != "paused" {
                 return Err("未找到暂停的任务".into());
             }
-            return self.submit(json!({"kind":"resume","parent_job_id":parent["job_id"],"parent_row_version":parent["row_version"]})).await;
+            return self.submit(json!({"kind":"resume","parent_job_id":parent["job_id"],"parent_row_version":parent["row_version"]}), None).await;
         }
         if !matches!(action, "status" | "pause" | "cancel") {
             return Err("无效的任务操作".into());
@@ -995,6 +1028,41 @@ impl Worker {
             public_row(row)?;
         }
         Ok(page)
+    }
+    pub async fn history_resume_check(&mut self, id: String, version: u64) -> Reply<Value> {
+        self.history_idle()?;
+        let check = self
+            .rpc("history.resume_check", history_key(&id, version)?)
+            .await?;
+        if check["job_id"] != id
+            || !check["allowed"].is_boolean()
+            || !check["mismatches"].is_array()
+        {
+            return Err("检查点响应无效".into());
+        }
+        Ok(
+            json!({"allowed":check["allowed"], "reason":check["reason"], "mismatches":check["mismatches"],
+          "job_id":id,"number":check["number"],"checkpoint_phase":check["checkpoint_phase"]}),
+        )
+    }
+    pub async fn history_resume(&mut self, id: String, version: u64) -> Reply<Value> {
+        self.history_idle()?;
+        if self.job["state"] == "paused" {
+            return Err("请先返回草稿，保留当前暂停点。".into());
+        }
+        let saved = self
+            .rpc("history.parameters", history_key(&id, version)?)
+            .await?;
+        let pair = inlets(&saved["resolved"])?;
+        if saved["job_id"] != id || pair != inlets(&saved["config"])? {
+            return Err("暂停记录与入口条件不匹配".into());
+        }
+        self.discard_all().await?;
+        self.submit(
+            json!({"kind":"resume","parent_job_id":id,"parent_row_version":version}),
+            Some(pair),
+        )
+        .await
     }
     pub async fn history_parameters(&mut self, id: String, version: u64) -> Reply<Value> {
         self.history_idle()?;
@@ -1530,16 +1598,25 @@ mod tests {
     async fn failed_resume_keeps_the_previous_checkpoint() {
         let mut w = mock_worker();
         complete(&mut w, "old", true);
-        w.job = json!({"state":"failed"});
-        w.resume_origin =
-            Some(json!({"state":"paused","job_id":"original","outputs":{"checkpoint":"saved.h5"}}));
-        let restored = w.status();
-        assert!(
-            restored["id"] == "original"
-                && restored["resumeFailed"] == true
-                && w.needs_confirmation()
-        );
-        assert_eq!(w.job["outputs"]["checkpoint"], "saved.h5");
+        for state in ["failed", "cancelled", "interrupted"] {
+            w.job = json!({"state":state});
+            w.resume_origin = Some(
+                json!({"state":"paused","job_id":"original","outputs":{"checkpoint":"saved.h5"}}),
+            );
+            let restored = w.status();
+            assert!(
+                restored["id"] == "original"
+                    && restored["resumeFailed"] == true
+                    && w.close_prompt() == Some(PAUSED_CLOSE)
+            );
+            assert_eq!(w.job["outputs"]["checkpoint"], "saved.h5");
+            w.control("detach").await.unwrap();
+            assert_eq!(w.close_prompt(), None);
+            w.resume_origin = Some(json!({"archived":true,"job_id":"parent"}));
+            w.job = json!({"job_id":"child","state":state});
+            assert_eq!(w.status()["resumeFailed"], true);
+            assert_eq!(w.close_prompt(), None);
+        }
         w.check_mesh_result("old", "result-old").unwrap();
     }
     #[tokio::test]
