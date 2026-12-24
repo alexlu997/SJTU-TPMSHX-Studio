@@ -91,8 +91,11 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
       const b=el.getBoundingClientRect()
       return [b.left-rect.left-5,b.top-rect.top-5,b.right-rect.left+5,b.bottom-rect.top+5]
     })
-    // Keep the entire bounding sphere clear of the legend at the preset zoom.
-    return scaleIndex<0?w/2:reserved[scaleIndex][0]-w/2-10
+    if(scaleIndex<0)return w/2
+    // Reserve the pressure scale on the first frame so field changes do not move the camera.
+    const [left,,right]=reserved[scaleIndex]
+    const fullWidth=parseFloat(getComputedStyle(overlays[scaleIndex]).getPropertyValue('--physical-scale'))
+    return Math.min(left,right-fullWidth-10)-w/2-10
   }
   function resize(){
     w=target.clientWidth;h=target.clientHeight

@@ -324,6 +324,29 @@ def check_bar(ui):
     return row
 
 
+def check_columns(ui):
+    row = ui.js("""(()=>{
+      const w=s=>q(s)?.getBoundingClientRect().width||0
+      const bad=[...document.querySelectorAll(
+        'nav,.history,.run-title strong,.quantity,.run-badges,aside,.scroll,aside .row,aside h3,.editor-body,.edit-choice button,.scale'
+      )].filter(e=>e.scrollWidth>e.clientWidth+1||(e.matches('.run-badges')&&e.lastChild.offsetTop!==e.firstChild.offsetTop))
+      return {width:innerWidth,left:w('nav'),middle:w('article'),right:w('aside'),
+        switchX:q('.mode-switch').getBoundingClientRect().left,scale:w('.scale'),
+        clipped:bad.map(e=>[e.className,e.scrollWidth,e.clientWidth,e.textContent.slice(0,45)])}
+    })()""")
+    w = row['width']
+    assert not row['clipped'], row
+    if w >= 1120:
+        assert abs(row['left'] - min(224, max(172, w*.11))) < .1, row
+        assert abs(row['right'] - min(316, max(248, w*.12+100))) < .1, row
+        assert row['left'] == row['switchX'] and abs(row['middle']+row['left']+row['right']+12-w) < .1, row
+        if w >= 1600:
+            assert row['middle'] >= .7*w, row
+        elif w == 1300:
+            assert .66*w <= row['middle'] <= .68*w, row
+    return row
+
+
 def check_drawers(ui):
     rows = []
     ui.js("click('等轴');click('剖切')")
@@ -336,7 +359,7 @@ def check_drawers(ui):
         assert ui.js('''(()=>{const frame=q('.scene-frame').getBoundingClientRect(),
           boxes=['.clip-controls','.gizmo','.scale'].map(s=>q('.scene-frame '+s).getBoundingClientRect()),
           tick=getComputedStyle(q('.scale span'));
-          return !q('.scene-frame .hint,.scale > div > div')&&boxes[2].width===92&&
+          return !q('.scene-frame .hint,.scale > div > div')&&boxes[2].width===76&&q('.scale > div').offsetWidth===13&&
             tick.color==='rgb(15, 23, 42)'&&tick.fontSize==='12.5px'&&tick.fontWeight==='600'&&
             tick.fontFamily.includes('Segoe UI')&&tick.fontVariantNumeric==='tabular-nums'&&
             q('.gizmo-dial').offsetWidth===88&&q('.gizmo-dial').offsetHeight===88&&
@@ -344,7 +367,7 @@ def check_drawers(ui):
             Math.abs(boxes[0].left+boxes[0].right-frame.left-frame.right)<1&&
             boxes.every((a,i)=>boxes.slice(i+1).every(b=>a.right<=b.left||a.left>=b.right||a.bottom<=b.top||a.top>=b.bottom))})()''')
         canvas = ui.js("size('.surface canvas')[1]")
-        rows.append(dict(width=width, height=height, canvas=canvas, header=check_bar(ui)))
+        rows.append(dict(width=width, height=height, canvas=canvas, header=check_bar(ui), columns=check_columns(ui)))
         if width >= 1120:
             assert ui.js("!!q('nav')&&!!q('aside')&&!q('.drawer')")
             assert ui.js("[...document.querySelectorAll('nav,.history,aside,.scroll')].every(e=>e.scrollWidth<=e.clientWidth)")

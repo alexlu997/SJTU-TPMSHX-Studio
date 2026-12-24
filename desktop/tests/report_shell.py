@@ -10,7 +10,7 @@ from uuid import uuid4
 import installed_checks as win
 from case_editor import resize
 from case_roundtrip import capture, dialog, MESSAGE, filename_edit
-from reliability import Desktop, check_bar
+from reliability import Desktop, check_bar, check_columns
 from verify_kit import REPORTS, SOURCE, copy_stage, inventory
 from workspace_checks import read_only, reject_busy
 
@@ -197,7 +197,7 @@ def home(ui, report):
     ui.until("innerWidth===1300&&innerHeight===760")
     shot(ui, report, '02-report-home-1300')
     sizes = []
-    for width in [940, 1024, 1040, 1041, 1119, 1120, 1161, 1300, 1680, 2560]:
+    for width in [940, 1024, 1040, 1041, 1119, 1120, 1161, 1300, 1600, 1680, 2560]:
         height = 610 if width < 1300 else 760 if width < 1680 else 1369
         ui.js(dict(method='Emulation.setDeviceMetricsOverride',
                    params=dict(width=width, height=height, deviceScaleFactor=1, mobile=False)))
@@ -214,11 +214,13 @@ def home(ui, report):
         })()""")
         assert row['overflow'] == [0, 0] and row['fit'], row
         assert row['input'] >= (96 if width >= 1680 else 82)
+        if width >= 1120:
+            assert abs(row['rail'] - min(224, max(172, width*.11))) <= .5, row
         if width >= 1680:
-            assert row['rail'] == 248 and row['cols'] == 4 and 120 <= row['art'] <= 128
+            assert row['cols'] == 4 and 120 <= row['art'] <= 128
             assert row['heading'] == '32px' and (width < 2560 or row['main'] == 1160)
         elif width >= 1120:
-            assert row['rail'] == 220 and row['cols'] == 4 and 84 <= row['art'] <= 92
+            assert row['cols'] == 4 and 84 <= row['art'] <= 92
             assert row['heading'] == '26px' and row['main'] <= 860
         else:
             assert not row['rail'] and row['cols'] == 2
@@ -226,6 +228,7 @@ def home(ui, report):
         switch(ui, 'workbench')
         bar = check_bar(ui)
         assert bar == row['header'], (row, bar)
+        row['columns'] = check_columns(ui)
         switch(ui, 'report')
         sizes.append(row)
     report['layouts'] = sizes
@@ -292,6 +295,8 @@ def smoke(ui, report):
         ui.until(f"innerWidth==={width}&&!!q('.history-trigger')==={str(width < 1120).lower()}&&q('.physical')")
         bar = check_bar(ui)
         assert bar == entry['header'], (bar, entry)
+        columns = check_columns(ui)
+        assert columns['scale'] == 96, columns
         report['result2d'].append(bar)
     ui.js(dict(method='Emulation.clearDeviceMetricsOverride', params={}))
     ui.until("innerWidth===940")

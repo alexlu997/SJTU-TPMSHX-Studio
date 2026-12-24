@@ -80,6 +80,13 @@
 .rp-rail .rp-filter {justify-content:flex-start;flex:none;height:30px;font-size:12px;padding-inline:8px}
 .rp-local {color:var(--text-muted);border-top:1px solid var(--line);margin:10px 4px 0;padding:12px 4px 0;font-size:12px}
 .rp-local svg.lucide {width:14px}
+@media (1120px <= width < 1800px) {
+  .rp-rail {padding-inline:8px}
+  .rp-threads>[data-thread] {grid-template-columns:minmax(0,1fr) 22px;padding-right:2px}
+  .rp-threads .rp-select {padding-left:5px}
+  .rp-select small {font-size:10.5px}
+  .rp-local {gap:4px;margin-inline:0;font-size:11px}
+}
 .rp-body {
   min-height:0;
   display:flex;

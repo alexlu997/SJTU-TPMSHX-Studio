@@ -67,6 +67,7 @@ function Scale({map,independent,limits,small=false,value,quantity,fieldPhase,dom
   const [lo,hi]=limits,table=tables[map],ticks=tickLabels(quantity,limits,lo===hi?0:small?2:4)
   const temp=quantity==='temperature'
   return <div className={'scale'+(small?' compact':'')+(temp?'':' physical')}
+    data-longest-tick={ticks.reduce((a,b)=>a.length>b.length?a:b)}
     data-field-phase={fieldPhase} data-domain-phase={domainPhase}>
     <b>{{temperature:'T',pressure:'P',speed:'|u|'}[quantity]} / {units[quantity]}</b>
     <small>{temp?(independent?'独立温标':'统一温标'):(quantity==='pressure'?'绝对压力':'速度大小')+' · '+(independent?'独立量程':'统一量程')}</small>
@@ -171,7 +172,8 @@ export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:
   const ratio=span(f.axes[0])/span(f.axes[1]),n=sel===-1?phases.length:1
   useLayoutEffect(()=>{
     if(surface||!bounds.current)return
-    const obs=new ResizeObserver(([e])=>setW(Math.max(40,Math.min(e.contentRect.width-246,(e.contentRect.height-84-(n-1)*46)/n*ratio))))
+    // Keep 80 px for Y labels and 132 px for the legend, its gap and the right inset.
+    const obs=new ResizeObserver(([e])=>setW(Math.max(40,Math.min(e.contentRect.width-212,(e.contentRect.height-84-(n-1)*46)/n*ratio))))
     obs.observe(bounds.current);return ()=>obs.disconnect()
   },[surface,n,ratio])
   const colors={map,independent,quantity},limits=independent?scalar.ranges[phase]:scalar.limits

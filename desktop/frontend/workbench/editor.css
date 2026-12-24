@@ -59,7 +59,7 @@
 .editor-body .edit-actions {margin-top: 18px; grid-template-columns: auto auto;}
 .case-editor .edit-error {white-space: normal; padding: 0; height: auto; margin: 0 0 8px; font-size: 12px; text-align: left; width: 100%;}
 .edit-error span {max-height: 5em; overflow-y: auto; overflow-wrap: anywhere; flex: 1;}
-@media (width < 1200px), (height < 690px) {
+@media (width < 1420px), (height < 690px) {
   .case-editor, .edit-actions button {font-size: 12px;}
   .editor-body {padding: 10px 12px;}
   .editor-body h4 {margin: 13px 0 5px;}

@@ -84,7 +84,20 @@ function checkLeaders(hasLegend:boolean,view='等轴'){
     }
   })
 }
+function checkScaleLayout(){
+  for(const scale of document.querySelectorAll<HTMLElement>('.scale')){
+    const box=scale.getBoundingClientRect()
+    const base=scale.classList.contains('physical')?96:76
+    assert(box.width>=base&&box.left>=0&&box.right<=innerWidth&&scale.scrollWidth<=scale.clientWidth&&
+      scale.querySelector('div')!.getBoundingClientRect().width===13,'scale size')
+    for(const label of scale.querySelectorAll('b,small,span')){
+      const b=label.getBoundingClientRect()
+      assert(b.left>=box.left&&b.right<=box.right&&b.top>=box.top&&b.bottom<=box.bottom,'scale label clipped')
+    }
+  }
+}
 function checkScalePhase(field:string,domain:string){
+  checkScaleLayout()
   const scale=q('.scene-frame .scale')
   const phase=field.slice(-1).toUpperCase()
   assert(scale?.getAttribute('data-field-phase')===phase&&scale.getAttribute('data-domain-phase')===domain&&
@@ -232,6 +245,7 @@ async function physical3D(restore:string){
     for(const k of ['described','opened','consumed','geometryRebuilds','shellBuilds','geometryHash'] as const)
       assert(transfers[k]===before[k],'geometry changed: '+k)
     if(original.vertex)checkScalePhase(code,'S')
+    else checkScaleLayout()
     if(code===restore)break
     assert(!q('.port-leaders tspan + tspan')&&!text('[aria-label="采样相"]').includes('固体'),'non-temperature labels')
     assert(q('.reading')!.getAttribute('title')===`${value} ${code.startsWith('P')?'Pa':'m/s'}`,'active unit')
@@ -249,6 +263,7 @@ async function physicalSlice(dim:number){
   click('压力');await wait(()=>text('.scale small')==='绝对压力 · 独立量程','pressure pair')
   checkToolbar()
   assert(document.querySelectorAll('.plot').length===2&&text('.scale b')==='P / kPa','pressure plots')
+  checkScaleLayout()
   for(const scale of document.querySelectorAll('.scale')){
     const ticks=Array.from(scale.querySelectorAll('span'),s=>s.textContent)
     assert(ticks.length===3&&new Set(ticks).size===3,'pressure ticks')
@@ -264,6 +279,7 @@ async function physicalSlice(dim:number){
   click('速度方向箭头');await wait(()=>document.querySelectorAll('.vectors path').length===2,'velocity arrows')
   const loaded=groupTransfers.described
   assert(loaded===before+Number(dim===2)+2,'velocity side transfers')
+  checkScaleLayout()
   assert(text('.scale b')==='|u| / m/s'&&(dim===2||text('.hint').includes('面内矢量')),'velocity units')
   click('速度方向箭头');await wait(()=>!q('.vectors'),'hide arrows')
   click('速度方向箭头');await wait(()=>document.querySelectorAll('.vectors').length===2,'show cached arrows')
@@ -345,7 +361,7 @@ async function checkScene(){
     }
     await new Promise(requestAnimationFrame)
     checkToolbar()
-    assert(palette.offsetWidth===width&&q('.scale')!.getBoundingClientRect().width===92&&!q('.scale > div > div'),'scale layout')
+    assert(palette.offsetWidth===width&&q('.scale')!.getBoundingClientRect().width===76&&!q('.scale > div > div'),'scale layout')
     const shot=await capture(1,'S','Ts')
     for(const k of ['described','opened','consumed','geometryRebuilds','recolorCount'] as const)
       assert(shot.transfers[k]===solid.transfers[k],'scale changed mesh: '+k)

@@ -82,8 +82,7 @@ header, .tools, .row, h3, .number, .seg, footer, .field-head, .hint, .notice, .s
 }
 
 /* Both modes use the same coordinates, including the narrow drawer trigger. */
-:root {--rail:220px;--bar:48px}
-@media (min-width:1680px) {:root {--rail:248px}}
+:root {--rail:clamp(172px,11vw,224px);--bar:48px}
 .app-bar {
   height:var(--bar);
   background:#fff;
@@ -203,7 +202,7 @@ header > i, .tools > i {
 main {
   height: calc(100dvh - var(--bar));
   display: flex;
-  padding: 0 10px 10px 0;
+  padding: 0 6px 8px 0;
 }
 article, aside {
   display: flex;
@@ -222,8 +221,9 @@ article {
   position: relative;
 }
 aside {
-  width: clamp(288px, 26vw, 340px);
-  margin-left: 10px;
+  flex: none;
+  width: clamp(248px, calc(12vw + 100px), 316px);
+  margin-left: 6px;
 }
 .scroll {
   overflow-y: auto;
@@ -330,7 +330,7 @@ aside {
   position: relative;
   display: grid;
   gap: 46px;
-  margin: 0 78px 0 0;
+  margin: 0 52px 0 0;
   grid-template-columns: minmax(0, 1fr);
 }
 .plot {
@@ -500,17 +500,23 @@ aside {
 .x-axis span:before {width: 1px; height: 4px; top: -6px; left: 50%;}
 .y-axis span:before {height: 1px; width: 4px; top: 50%; right: -6px;}
 .scale {
+  --physical-scale: 96px;
   height: clamp(130px, 100%, 360px);
   position: absolute;
-  width: 92px;
-  left: calc(100% + 24px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: max-content;
+  min-width: 76px;
+  white-space: nowrap;
+  left: calc(100% + 20px);
   top: 50%;
   transform: translateY(-50%);
   color: #0f172a;
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
   font-variant-numeric: tabular-nums;
   font-size: 12px;
-  padding: 9px 11px 16px;
+  padding: 9px 6px 15px 8px;
   border: 1px solid var(--border-divider);
   border-radius: 9px;
   background: white;
@@ -520,38 +526,38 @@ aside {
 .scale > small {display: block; margin: 3px 0 11px; color: #334155; font-size: 11.5px; font-weight: 500;}
 .scale > div {
   position: relative;
-  height: calc(100% - 48px);
-  width: 15px;
+  flex: 1;
+  width: 13px;
   border: 1px solid #1e293b;
 }
 .scale .pointer {
   position: absolute; right: 100%; transform: translateY(-50%);
-  border: 6px solid transparent; border-right: none; border-left: 9px solid #142033;
+  border: 6px solid transparent; border-right: none; border-left: 8px solid #142033;
   filter: drop-shadow(0 0 1px white);
 }
-.scale.compact {height: calc(100% + 26px); top: calc(50% - 13px); padding: 7px 9px 10px; font-size: 11px;}
-.scale.compact small {display: inline; margin-left: 4px; font-size: 10px;}
-.scale.compact > div {margin-top: 9px; height: calc(100% - 20px);}
+.scale.compact {height: calc(100% + 26px); top: calc(50% - 13px); padding-block: 6px 11px;}
+.scale.compact > b {font-size: 12px;}
+.scale.compact > small {font-size: 10px; margin: 2px 0 10px;}
 .scale span {
   position: absolute;
-  left: 23px;
+  left: 19px;
   transform: translateY(-50%);
+}
+/* Reserve the exact tick width, including extra digits on very small ranges. */
+.scale::after {content: attr(data-longest-tick); height: 0; padding-left: 20px; visibility: hidden;}
+.scale span, .scale::after {
   font: 600 12.5px/1 "Segoe UI", system-ui, -apple-system, sans-serif;
   font-variant-numeric: tabular-nums;
   color: #0f172a;
 }
-.scale.physical {width: 125px; display: flex; flex-direction: column; align-items: flex-start;}
-.scale.physical > small {margin: 4px 0 11px; font-size: 10.5px; white-space: nowrap;}
-.scale.physical > div {flex: 1; height: auto; margin: 0;}
-.scale.physical.compact {padding-bottom: 12px;}
-.scale.physical.compact > b {font-size: 12px;}
-.scale.physical.compact > small {font-size: 10px;}
+.scale.physical {min-width: var(--physical-scale);}
+.scale.physical > small {font-size: 10px; word-spacing: -2px; letter-spacing: -.4px;}
 .scale span:before {
   content: '';
   position: absolute;
-  width: 6px;
+  width: 4px;
   top: 50%;
-  left: -10px;
+  left: -8px;
   border-bottom: 1px solid #1e293b;
 }
 .surface canvas {
@@ -1078,10 +1084,6 @@ nav > strong {
   .history small {
     font-size: 11px;
   }
-  aside {
-    width: 274px;
-    margin-left: 6px;
-  }
   section {
     margin: 0 var(--space-md);
   }
@@ -1109,6 +1111,37 @@ nav > strong {
   }
 }
 
+/* Keep the left and right columns compact while the inspector is docked. */
+@media (1120px <= width < 1800px) {
+  nav {padding: 0 6px;}
+  .history-row > button[aria-pressed] {padding: 8px 5px 8px 10px; font-size: 12px; gap: 4px;}
+  .history-row .run-title {padding-right: 20px;}
+  .history-row .run-badges {gap: 3px;}
+  .run-badges small {gap: 3px; padding-inline: 4px; white-space: nowrap;}
+  nav > small {padding-inline: 4px; font-size: 11px;}
+}
+@media (1120px <= width < 1600px) {
+  aside section {margin: 0 11px; padding-inline: 0;}
+  aside .tools {padding-inline: 12px;}
+  aside .row {font-size: 12px; gap: 5px;}
+  aside .row > span {white-space: nowrap;}
+  aside .row strong {font-size: 11.5px;}
+  aside .readings .row strong.reading {font-size: 16px;}
+  aside .badge {font-size: 11px; padding: 2px 5px;}
+  aside .counts {gap: 6px;}
+  aside .counts input {font-size: 12px; padding-inline: 6px;}
+  aside .number {width: 61%; flex: none; padding-inline: 5px; font-size: 11.5px;}
+  aside .number input, aside .number span[aria-hidden] {font-size: 12px;}
+  aside .number span[aria-hidden] {left: 5px;}
+  aside h3 {font-size: 13px; gap: 4px;}
+  aside .split span {font-size: 13px;}
+  aside h3 button {font-size: 11.5px;}
+  aside .seg button {min-width: 46px; padding-inline: 7px; font-size: 12px;}
+  aside .verdict {margin: 10px 10px 2px; padding: 10px;}
+  aside .verdict h3 {font-size: 15px;}
+  aside section p {font-size: 12px;}
+  aside .notice {margin-inline: 10px; padding: 10px;}
+}
 @media (max-width: 1040px) {
   .tools {
     height: auto;
