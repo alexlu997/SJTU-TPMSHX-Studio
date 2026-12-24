@@ -1,8 +1,19 @@
 //! Own report data under the locked desktop workspace.
 pub mod actor;
+mod context;
+mod deepseek;
 mod events;
+mod facts;
 mod journal;
+mod openai;
+mod policy;
 pub mod profile;
+mod proposal;
+mod provider;
+mod sse;
+mod submission;
+mod tools;
+pub(crate) use transport::Abort;
 mod transport;
 mod vault;
 mod winhttp;

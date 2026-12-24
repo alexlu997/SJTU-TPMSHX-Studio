@@ -138,7 +138,7 @@ fn check_path(path: &Path) -> Reply<()> {
 
 // Inspect raw tokens before serde_json can convert a large integer to f64
 // or replace an earlier member. The final parser checks the JSON grammar.
-fn decode(bytes: &[u8]) -> Reply<Value> {
+pub(crate) fn decode(bytes: &[u8]) -> Reply<Value> {
     if bytes.len() > LIMIT {
         return Err(LARGE.into());
     }

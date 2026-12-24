@@ -634,7 +634,7 @@ def _sanitize_source(raw: Any) -> tuple[dict[str, Any], str]:
     if not isinstance(raw, dict):
         raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source: expected object', path='params.source')
     kind = raw.get('kind')
-    if kind not in ('template', 'file', 'history'):
+    if kind not in ('template', 'file', 'history', 'report'):
         raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.kind: invalid source kind', path='params.source.kind')
     label = raw.get('label')
     if type(label) is not str or not label.strip() or len(label) > MAX_LABEL_LEN:
@@ -642,7 +642,10 @@ def _sanitize_source(raw: Any) -> tuple[dict[str, Any], str]:
     clean_label = label.strip()
     ref = ''
     out: dict[str, Any] = {'kind': kind, 'label': clean_label}
-    if kind == 'template':
+    if kind == 'report':
+        ref = _require_uuid(raw.get('id'), 'params.source.id')
+        out['id'] = ref
+    elif kind == 'template':
         tid = raw.get('id')
         if type(tid) is not str or not tid or len(tid) > 64:
             raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.id: template id required', path='params.source.id')

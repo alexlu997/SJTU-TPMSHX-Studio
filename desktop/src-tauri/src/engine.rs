@@ -450,6 +450,7 @@ impl Worker {
                 "history.list",
                 "history.lookup",
                 "history.open",
+                "history.report_facts",
                 "history.parameters",
                 "history.set_hidden",
                 "history.resume_check",
@@ -892,7 +893,78 @@ impl Worker {
         self.submit(json!({"kind":"full", "config":snapshot["config"], "resolved":snapshot["resolved"], "source":source,
              "grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},"preflight_warnings":self.report["warnings"]}), None).await
     }
-    async fn submit(&mut self, mut args: Value, archived: Option<[f64; 2]>) -> Reply<Value> {
+    async fn submit(&mut self, args: Value, archived: Option<[f64; 2]>) -> Reply<Value> {
+        self.submit_key(args, archived, uuid()?).await
+    }
+    pub async fn report_lookup(&mut self, key: &str) -> Reply<Value> {
+        self.rpc("history.lookup", json!({"request_id":key})).await
+    }
+    pub async fn report_facts(&mut self, args: Value) -> Reply<Value> {
+        let mut facts = self.rpc("history.report_facts", args).await?;
+        if facts["label"]
+            .as_str()
+            .is_some_and(|s| s.contains(['/', ':', '\\']))
+        {
+            facts["label"] = json!("本机算例")
+        }
+        Ok(facts)
+    }
+    pub async fn report_preview(&mut self, input: Value) -> Reply<Value> {
+        let normalized = self.normalize(input, false).await?;
+        let mut snap = self.preview(normalized, true).await?;
+        let flows = self.inlet_flows(&snap["config"], false).await?;
+        snap["grid"] = json!({"actual_shape":snap["grid"]["actual_shape"],"cell_count":snap["grid"]["cell_count"]});
+        snap["flows"] = flows;
+        snap["report"] = json!({"warnings":snap["report"]["warnings"]});
+        Ok(snap)
+    }
+    pub async fn report_submit(
+        &mut self,
+        key: &str,
+        thread: &str,
+        snapshot: &Value,
+        abort: Option<&crate::harness::Abort>,
+    ) -> Reply<Value> {
+        if self.close_prompt().is_some() {
+            return Err("请先处理当前计算任务".into());
+        }
+        if let Some(parent) = snapshot.get("parent") {
+            let id = parent["job_id"].as_str().ok_or("缺少暂停点")?;
+            let ver = parent["row_version"].as_u64().ok_or("缺少暂停版本")?;
+            let saved = self
+                .rpc("history.parameters", history_key(id, ver)?)
+                .await?;
+            if saved["config"] != snapshot["config"] || saved["job_id"] != id {
+                return Err("暂停参数已更改".into());
+            }
+            let pair = inlets(&saved["resolved"])?;
+            self.discard_all().await?;
+            return self
+                .submit_key(
+                    json!({"kind":"resume","parent_job_id":id,"parent_row_version":ver}),
+                    Some(pair),
+                    key.into(),
+                )
+                .await;
+        }
+        if self.report_preview(snapshot["config"].clone()).await? != *snapshot {
+            return Err("预检结果发生变化，请重新确认".into());
+        }
+        self.discard_all().await?;
+        if let Some(cancel) = abort {
+            cancel.check()?
+        }
+        self.report = snapshot["report"].clone();
+        self.submit_key(json!({"kind":"full","config":snapshot["config"],"resolved":snapshot["resolved"],
+            "source":{"kind":"report","id":thread,"label":"报告算例"},"grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},
+            "preflight_warnings":self.report["warnings"]}),None,key.into()).await
+    }
+    async fn submit_key(
+        &mut self,
+        mut args: Value,
+        archived: Option<[f64; 2]>,
+        key: String,
+    ) -> Reply<Value> {
         let resume = args["kind"] == "resume";
         let temperatures = if let Some(pair) = archived {
             pair
@@ -901,7 +973,6 @@ impl Worker {
         } else {
             inlets(&args["config"])?
         };
-        let key = uuid()?;
         let out = self.session.join(format!("run-{key}"));
         args["request_id"] = json!(key);
         let parent = args["parent_job_id"].clone();
@@ -918,7 +989,9 @@ impl Worker {
         self.job = submitted["job"].take();
         self.inlets_k = Some(temperatures);
         self.out = out;
-        Ok(self.status())
+        let mut status = self.status();
+        status["number"] = submitted["number"].take();
+        Ok(status)
     }
     fn status(&mut self) -> Value {
         if !self.active() {

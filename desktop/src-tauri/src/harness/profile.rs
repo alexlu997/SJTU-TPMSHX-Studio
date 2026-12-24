@@ -23,6 +23,8 @@ pub enum Proxy {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub provider: Provider,
+    #[serde(skip)]
+    scope: String,
     pub model: String,
     pub base: String,
     pub trusted: bool,
@@ -32,7 +34,9 @@ pub struct Config {
 impl Config {
     pub fn normalize(mut self) -> Reply<Self> {
         let raw = self.base.trim_end_matches('/');
-        if raw.len() > 256
+        if self.base.len() > 256
+            || self.base.ends_with("//")
+            || raw.len() > 256
             || !raw.starts_with("https://")
             || !raw.is_ascii()
             || raw
@@ -47,7 +51,15 @@ impl Config {
         let u = Url::parse(raw).map_err(|_| INVALID)?;
         let host = u.domain().ok_or(INVALID)?;
         if !host.contains('.')
-            || host.ends_with('.')
+            || host.len() > 253
+            || host.split('.').any(|s| {
+                s.is_empty()
+                    || s.len() > 63
+                    || s.starts_with('-')
+                    || s.ends_with('-')
+                    || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+            || raw[8..].split('/').next().is_some_and(|v| v.ends_with(':'))
             || host.ends_with(".localhost")
             || host.ends_with(".local")
             || u.port() == Some(0)
@@ -55,25 +67,12 @@ impl Config {
             return Err(INVALID.into());
         }
         self.base = u.as_str().trim_end_matches('/').into();
-        if self.model.is_empty()
-            || self.model.len() > 96
-            || self.model.starts_with("sk-")
-            || !self
-                .model
-                .bytes()
-                .all(|v| v.is_ascii_alphanumeric() || b"-_./:".contains(&v))
-        {
+        if !valid_model(&self.model) || self.base.to_ascii_lowercase().contains("sk-") {
             return Err(INVALID.into());
         }
         let allowed = match self.provider {
-            Provider::Openai => {
-                self.base == "https://api.openai.com/v1"
-                    && matches!(self.model.as_str(), "gpt-4o" | "gpt-4o-mini")
-            }
-            Provider::Deepseek => {
-                self.base == "https://api.deepseek.com"
-                    && matches!(self.model.as_str(), "deepseek-chat" | "deepseek-reasoner")
-            }
+            Provider::Openai => self.base == "https://api.openai.com/v1",
+            Provider::Deepseek => self.base == "https://api.deepseek.com",
             Provider::Custom => {
                 self.trusted && !matches!(host, "api.openai.com" | "api.deepseek.com")
             }
@@ -101,7 +100,11 @@ impl Config {
     pub fn entropy(&self, id: &str) -> Reply<Vec<u8>> {
         let u = Url::parse(&self.base).map_err(|_| INVALID)?;
         serde_json::to_vec(&(
-            "tm1.key/1",
+            if self.scope.is_empty() {
+                "tm1.key/1"
+            } else {
+                &self.scope
+            },
             self.provider,
             u.host_str(),
             u.port_or_known_default(),
@@ -123,103 +126,11 @@ pub struct Profiles {
     pub active: Option<Provider>,
     pub profiles: Vec<Profile>,
 }
-impl Profiles {
-    pub fn load(root: &Path) -> Reply<Self> {
-        let Some(bytes) = read_optional(&root.join("harness"), "profiles.json")? else {
-            return Ok(Self::default());
-        };
-        let state: Self = serde_json::from_slice(&bytes).map_err(|_| IO)?;
-        if state.profiles.len() > 3
-            || !state
-                .profiles
-                .iter()
-                .any(|p| Some(p.config.provider) == state.active)
-        {
-            return Err(IO.into());
-        }
-        for (i, p) in state.profiles.iter().enumerate() {
-            if p.config.clone().normalize()? != p.config
-                || p.credential_id.as_ref().is_some_and(|id| !valid_id(id))
-                || state.profiles[..i].iter().any(|q| {
-                    q.config.provider == p.config.provider
-                        || p.credential_id.is_some() && p.credential_id == q.credential_id
-                })
-            {
-                return Err(IO.into());
-            }
-        }
-        Ok(state)
-    }
-    pub fn view(&self, root: &Path) -> Reply<serde_json::Value> {
-        let mut view = serde_json::to_value(self).map_err(|_| IO)?;
-        for (i, p) in self.profiles.iter().enumerate() {
-            if let Some(id) = &p.credential_id {
-                view["profiles"][i]["mask"] = match vault::unlock(root, &p.config, id) {
-                    Ok(key) => serde_json::json!(key.mask()),
-                    Err(_) => serde_json::Value::Null,
-                };
-            }
-        }
-        Ok(view)
-    }
-    pub fn update(
-        &mut self,
-        root: &Path,
-        config: Config,
-        key: Option<vault::Secret>,
-        delete: bool,
-    ) -> Reply<()> {
-        let config = config.normalize()?;
-        let provider = config.provider;
-        let old = self.profiles.iter().find(|p| p.config.provider == provider);
-        let previous = old.and_then(|p| p.credential_id.clone());
-        if old.is_some_and(|p| p.config.base != config.base) && previous.is_some() && key.is_none()
-        {
-            return Err("服务地址已更改，请为新地址单独录入密钥".into());
-        }
-        let id = if let Some(key) = key {
-            for p in &self.profiles {
-                if p.config.base != config.base || p.config.provider != provider {
-                    if let Some(id) = &p.credential_id {
-                        if vault::unlock(root, &p.config, id).is_ok_and(|stored| stored == key) {
-                            return Err("请为不同服务地址录入独立密钥".into());
-                        }
-                    }
-                }
-            }
-            Some(vault::store(root, &config, key)?)
-        } else if delete {
-            None
-        } else {
-            previous.clone()
-        };
-        self.profiles.retain(|p| p.config.provider != provider);
-        self.profiles.push(Profile {
-            config,
-            credential_id: id.clone(),
-        });
-        self.active = Some(provider);
-        publish(
-            &root.join("harness"),
-            "profiles.json",
-            &serde_json::to_vec(self).map_err(|_| IO)?,
-            true,
-        )?;
-        if let Some(old) = previous.filter(|p| Some(p) != id.as_ref()) {
-            let dir = root.join("secrets");
-            let _pin = directory(&dir)?;
-            let name = format!("{old}.dpapi");
-            if read_optional(&dir, &name)?.is_some() {
-                super::recycle(&dir.join(name)).map_err(|_| "设置已保存，旧密文未能移入回收站")?;
-            }
-        }
-        Ok(())
-    }
-}
 #[cfg(test)]
 pub fn mock(base: &str) -> Config {
     Config {
         provider: Provider::Custom,
+        scope: String::new(),
         base: base.into(),
         model: "fake".into(),
         trusted: true,
@@ -234,6 +145,10 @@ fn endpoint_policy() {
         "http://m.test",
         "https://u:p@m.test",
         "https://m.test/../x",
+        "https://a..test",
+        "https://m.test:",
+        "https://bad-.test",
+        "https://m.test:0",
         "https://127.0.0.1/v1",
         "https://m.test/v1?key=no",
         "https://api.openai.com/v1",
@@ -258,4 +173,378 @@ fn endpoint_policy() {
     assert_eq!(c.clone().normalize().unwrap().base, "https://m.test/v1");
     c.trusted = false;
     assert!(c.normalize().is_err());
+}
+
+use serde_json::{json, Value};
+pub fn valid_model(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.to_ascii_lowercase().contains("sk-")
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|v| v.is_ascii_alphanumeric() || b"-_./:".contains(&v))
+        && !s.split('/').any(|v| matches!(v, "." | ".." | ""))
+}
+fn label(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.len() <= 128
+        && !s.chars().any(char::is_control)
+        && !s.contains(['\\', '/'])
+        && !s.to_ascii_lowercase().contains("sk-")
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    OpenaiChatCompletions,
+    OpenaiResponses,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    pub id: String,
+    pub display_name: String,
+    pub reasoning: bool,
+}
+impl Model {
+    fn default_for(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            display_name: id.into(),
+            reasoning: id == "deepseek-reasoner",
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub provider_id: String,
+    pub display_name: String,
+    pub protocol: Protocol,
+    pub base_url: String,
+    pub trusted: bool,
+    pub proxy: Proxy,
+    pub proxy_address: String,
+    pub models: Vec<Model>,
+    pub model: String,
+}
+impl Service {
+    pub fn config(&self) -> Reply<Config> {
+        let id = self.provider_id.as_str();
+        let provider = match id {
+            "openai" => Provider::Openai,
+            "deepseek" if self.protocol == Protocol::OpenaiChatCompletions => Provider::Deepseek,
+            "custom" => Provider::Custom,
+            _ if valid_id(id) => Provider::Custom,
+            _ => return Err(INVALID.into()),
+        };
+        if !label(&self.display_name)
+            || self.models.len() > 128
+            || !(self.models.is_empty() && self.model.is_empty()
+                || self.models.iter().any(|v| v.id == self.model))
+            || self.models.iter().enumerate().any(|(i, v)| {
+                !valid_model(&v.id)
+                    || (!label(&v.display_name) && v.id != v.display_name)
+                    || self.models[..i].iter().any(|p| p.id == v.id)
+            })
+        {
+            return Err(INVALID.into());
+        }
+        Config {
+            provider,
+            scope: if valid_id(id) {
+                format!("tm1.key/2/{id}")
+            } else {
+                String::new()
+            },
+            base: self.base_url.clone(),
+            model: if self.models.is_empty() {
+                "unselected".into()
+            } else {
+                self.model.clone()
+            },
+            proxy: self.proxy.clone(),
+            proxy_address: self.proxy_address.clone(),
+            trusted: self.trusted,
+        }
+        .normalize()
+    }
+    pub fn reasoning(&self) -> bool {
+        self.model == "deepseek-reasoner"
+            || self
+                .models
+                .iter()
+                .any(|v| v.id == self.model && v.reasoning)
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    pub service: Service,
+    pub credential_id: Option<String>,
+}
+impl Entry {
+    pub fn unlock(&self, root: &Path) -> Reply<vault::Secret> {
+        vault::unlock(
+            root,
+            &self.service.config()?,
+            self.credential_id.as_deref().ok_or("请先录入密钥")?,
+        )
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    version: u8,
+    pub active: String,
+    pub services: Vec<Entry>,
+}
+fn legacy_id(p: Provider) -> &'static str {
+    match p {
+        Provider::Openai => "openai",
+        Provider::Deepseek => "deepseek",
+        Provider::Custom => "custom",
+    }
+}
+fn defaults() -> Settings {
+    let mut services = Vec::new();
+    for (id, title, url, models) in [
+        (
+            "openai",
+            "OpenAI",
+            "https://api.openai.com/v1",
+            vec!["gpt-4o-mini", "gpt-4o", "gpt-4.1"],
+        ),
+        (
+            "deepseek",
+            "DeepSeek",
+            "https://api.deepseek.com",
+            vec!["deepseek-chat", "deepseek-reasoner"],
+        ),
+    ] {
+        services.push(Entry {
+            credential_id: None,
+            service: Service {
+                provider_id: id.into(),
+                display_name: title.into(),
+                base_url: url.into(),
+                trusted: true,
+                proxy: Proxy::SystemAuto,
+                proxy_address: String::new(),
+                protocol: Protocol::OpenaiChatCompletions,
+                model: models[0].into(),
+                models: models.into_iter().map(Model::default_for).collect(),
+            },
+        });
+    }
+    Settings {
+        version: 2,
+        active: "openai".into(),
+        services,
+    }
+}
+impl Settings {
+    pub fn find(&self, id: &str) -> Reply<&Entry> {
+        self.services
+            .iter()
+            .find(|p| p.service.provider_id == id)
+            .ok_or_else(|| INVALID.into())
+    }
+    fn migrate(&mut self, c: Config, credential_id: Option<String>) -> Reply<()> {
+        let id = legacy_id(c.provider);
+        let mut s = self
+            .find(id)
+            .map(|p| p.service.clone())
+            .unwrap_or_else(|_| self.services[0].service.clone());
+        if id == "custom" && self.find(id).is_err() {
+            s.protocol = Protocol::OpenaiChatCompletions;
+            s.models.clear();
+            s.display_name = "自定义兼容服务".into();
+        }
+        s.provider_id = id.into();
+        s.proxy = c.proxy;
+        s.proxy_address = c.proxy_address;
+        s.trusted = c.trusted;
+        s.base_url = c.base;
+        s.model = c.model;
+        if !s.models.iter().any(|v| v.id == s.model) {
+            s.models.push(Model::default_for(&s.model))
+        }
+        self.services.retain(|v| v.service.provider_id != id);
+        self.services.push(Entry {
+            service: s,
+            credential_id,
+        });
+        Ok(())
+    }
+    fn validate(&self) -> Reply<()> {
+        if self.version != 2 || self.services.len() > 32 {
+            return Err(IO.into());
+        }
+        self.find("openai")?;
+        self.find("deepseek")?;
+        self.find(&self.active)?;
+        for (i, p) in self.services.iter().enumerate() {
+            if p.service.config()?.base != p.service.base_url
+                || p.credential_id.as_ref().is_some_and(|s| !valid_id(s))
+                || self.services[..i].iter().any(|q| {
+                    q.service.provider_id == p.service.provider_id
+                        || p.credential_id.is_some() && p.credential_id == q.credential_id
+                })
+            {
+                return Err(IO.into());
+            }
+        }
+        Ok(())
+    }
+    pub fn load(root: &Path) -> Reply<Self> {
+        let Some(bytes) = read_optional(&root.join("harness"), "profiles.json")? else {
+            return Ok(defaults());
+        };
+        let state = if let Ok(old) = serde_json::from_slice::<Profiles>(&bytes) {
+            let mut state = defaults();
+            let mut seen = Vec::new();
+            for p in old.profiles {
+                if seen.contains(&p.config.provider) {
+                    return Err(IO.into());
+                }
+                seen.push(p.config.provider);
+                state.migrate(p.config, p.credential_id)?;
+            }
+            let active = old.active.ok_or(IO)?;
+            if !seen.contains(&active) {
+                return Err(IO.into());
+            }
+            state.active = legacy_id(active).into();
+            state
+        } else {
+            serde_json::from_slice::<Self>(&bytes).map_err(|_| IO)?
+        };
+        state.validate()?;
+        Ok(state)
+    }
+    pub fn view(&self, root: &Path) -> Reply<Value> {
+        let mut v = json!(self);
+        for (i, p) in self.services.iter().enumerate() {
+            let mask = p.unlock(root).ok().map(|k| k.mask());
+            v["services"][i]["health"] = json!(if p.credential_id.is_none() {
+                "missing"
+            } else if mask.is_some() {
+                "ok"
+            } else {
+                "damaged"
+            });
+            v["services"][i]["mask"] = json!(mask);
+        }
+        Ok(v)
+    }
+    pub fn legacy_view(&self, root: &Path) -> Reply<Value> {
+        let mut profiles = vec![];
+        for p in &self.services {
+            if valid_id(&p.service.provider_id) {
+                continue;
+            }
+            profiles.push(json!({"config":p.service.config()?,"credential_id":p.credential_id,"mask":p.unlock(root).ok().map(|k|k.mask())}));
+        }
+        Ok(
+            json!({"profiles":profiles,"active":if valid_id(&self.active){"openai"}else{&self.active}}),
+        )
+    }
+    pub fn legacy_update(
+        &mut self,
+        root: &Path,
+        c: Config,
+        key: Option<vault::Secret>,
+        delete: bool,
+    ) -> Reply<()> {
+        let mut next = Self {
+            version: 2,
+            active: self.active.clone(),
+            services: self.services.clone(),
+        };
+        next.migrate(c, None)?;
+        self.update(root, next.services.pop().ok_or(IO)?.service, key, delete)
+    }
+    pub fn remove(&mut self, root: &Path, id: &str) -> Reply<()> {
+        if matches!(id, "openai" | "deepseek") {
+            return Err(INVALID.into());
+        }
+        let old = self.find(id)?.credential_id.clone();
+        self.services.retain(|p| p.service.provider_id != id);
+        if self.active == id {
+            self.active = "openai".into()
+        }
+        self.save(root, old)
+    }
+    pub fn update(
+        &mut self,
+        root: &Path,
+        mut s: Service,
+        key: Option<vault::Secret>,
+        delete: bool,
+    ) -> Reply<()> {
+        let c = s.config()?;
+        s.base_url = c.base.clone();
+        let old = self.find(&s.provider_id).ok();
+        let previous = old.and_then(|p| p.credential_id.clone());
+        if delete && key.is_some() {
+            return Err(INVALID.into());
+        }
+        if !delete
+            && key.is_none()
+            && previous.is_some()
+            && old.is_some_and(|p| p.service.base_url != c.base)
+        {
+            return Err("服务地址已更改，请为新地址单独录入密钥".into());
+        }
+        let bytes = serde_json::to_vec(&s).map_err(|_| IO)?;
+        if key.as_ref().is_some_and(|k| k.contains_in(&bytes)) {
+            return Err(INVALID.into());
+        }
+        for p in self.services.iter().filter(|p| p.credential_id.is_some()) {
+            if let Ok(stored) = p.unlock(root) {
+                if stored.contains_in(&bytes) {
+                    return Err(INVALID.into());
+                }
+                if key.as_ref() == Some(&stored)
+                    && (p.service.provider_id != s.provider_id || p.service.base_url != c.base)
+                {
+                    return Err("请为不同服务地址录入独立密钥".into());
+                }
+            }
+        }
+        self.services
+            .retain(|p| p.service.provider_id != s.provider_id);
+        self.active = s.provider_id.clone();
+        self.services.push(Entry {
+            service: s,
+            credential_id: if delete { None } else { previous.clone() },
+        });
+        self.validate()?;
+        if serde_json::to_vec(self).map_err(|_| IO)?.len() > 65400 {
+            return Err("模型设置过大".into());
+        }
+        let replace = delete || key.is_some();
+        if let Some(k) = key {
+            self.services.last_mut().ok_or(IO)?.credential_id = Some(vault::store(root, &c, k)?);
+        }
+        self.save(root, previous.filter(|_| replace))
+    }
+    fn save(&self, root: &Path, old: Option<String>) -> Reply<()> {
+        self.validate()?;
+        publish(
+            &root.join("harness"),
+            "profiles.json",
+            &serde_json::to_vec(self).map_err(|_| IO)?,
+            true,
+        )?;
+        if let Some(id) = old {
+            let dir = root.join("secrets");
+            let _pin = directory(&dir)?;
+            let name = format!("{id}.dpapi");
+            if read_optional(&dir, &name)?.is_some() {
+                super::recycle(&dir.join(name)).map_err(|_| "设置已保存，旧密文未能移入回收站")?
+            }
+        }
+        Ok(())
+    }
 }

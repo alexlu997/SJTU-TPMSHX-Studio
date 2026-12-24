@@ -48,7 +48,7 @@ def _read(reader, catalog, events):
                     catalog.validate(method, 'params', params)
                 except ProtocolError as exc:
                     frame = encode(exc.reply(identifier))
-                    if method == 'history.open':
+                    if method in ('history.open', 'history.report_facts'):
                         jid = params.get('job_id') if isinstance(params, dict) and isinstance(params.get('job_id'), str) else None
                         events.put(('rejected_open', (jid, frame)))
                     else:
@@ -565,7 +565,7 @@ def serve(reader, writer, args):
                     message = dict(jsonrpc='2.0', id=identifier, result=result)
                     frame = encode(message)
                 except Exception as error:
-                    if method == 'history.open' and service.history is not None:
+                    if method in ('history.open', 'history.report_facts') and service.history is not None:
                         jid = params.get('job_id')
                         if isinstance(jid, str):
                             service.history.revoke_authorization(jid)

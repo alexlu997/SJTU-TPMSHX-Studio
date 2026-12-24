@@ -9,9 +9,18 @@ pub enum Kind {
     Created,
     Hidden,
     Restored,
+    User,
+    Assistant,
+    Proposal,
+    Approved,
+    Tool,
+    Binding,
+    Error,
+    Cancelled,
+    Title,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
     pub schema_version: u32,
@@ -20,6 +29,9 @@ pub struct Event {
     pub utc_ms: u64,
     pub kind: Kind,
     pub prev_hash: String,
+    // Keep nested numbers in their original Rust encoding for the Python projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

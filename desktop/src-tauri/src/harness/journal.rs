@@ -8,6 +8,7 @@ use crate::{
     workspace::{directory, uuid},
 };
 use serde::Serialize;
+use serde_json::Value;
 use std::{
     fs,
     io::{Read, Write},
@@ -30,6 +31,7 @@ pub struct Summary {
     pub utc_ms: u64,
     pub hidden: bool,
     pub hash: String,
+    pub events: Vec<Event>,
 }
 fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
     if !bytes.ends_with(b"\n") {
@@ -45,9 +47,10 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
         utc_ms: 0,
         hidden: false,
         hash: "0".repeat(64),
+        events: Vec::new(),
     };
     for line in bytes[..bytes.len() - 1].split(|b| *b == b'\n') {
-        if line.len() > 4096 {
+        if line.len() > 512 * 1024 {
             return Err(BAD.into());
         }
         let parsed: Record = serde_json::from_slice(line).map_err(|_| BAD)?;
@@ -55,17 +58,22 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
         if e.schema_version > 1 {
             return Err(NEW.into());
         }
-        let expected = if row.seq == 0 {
-            Kind::Created
-        } else if row.hidden {
-            Kind::Restored
-        } else {
-            Kind::Hidden
+        let legal = match e.kind {
+            Kind::Created => row.seq == 0 && e.payload.is_none(),
+            Kind::Hidden => row.seq > 0 && !row.hidden && e.payload.is_none(),
+            Kind::Restored => row.hidden && e.payload.is_none(),
+            _ => {
+                row.seq > 0
+                    && !row.hidden
+                    && e.payload.as_ref().is_some_and(|s| {
+                        crate::case_file::decode(s.as_bytes()).is_ok_and(|v| v.is_object())
+                    })
+            }
         };
         if e.schema_version != 1
             || e.thread_id != id
             || e.seq != row.seq + 1
-            || e.kind != expected
+            || !legal
             || e.utc_ms < row.utc_ms
             || e.utc_ms > 8_640_000_000_000_000
             || e.prev_hash != row.hash
@@ -78,10 +86,26 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
         row.seq = e.seq;
         row.utc_ms = e.utc_ms;
         row.hidden = e.kind == Kind::Hidden;
+        if e.kind == Kind::Title {
+            let value = data(e)?;
+            let title = value["text"].as_str().ok_or(BAD)?;
+            if title.is_empty() || title.chars().count() > 36 || title.chars().any(char::is_control)
+            {
+                return Err(BAD.into());
+            }
+            row.title = title.into()
+        }
+        row.events.push(parsed.event);
     }
     Ok(row)
 }
-fn append(file: &mut fs::File, id: &str, old: Option<&Summary>, kind: Kind) -> Reply<Summary> {
+fn append(
+    file: &mut fs::File,
+    id: &str,
+    old: Option<&Summary>,
+    kind: Kind,
+    payload: Option<String>,
+) -> Reply<Summary> {
     let utc = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| IO)?
@@ -92,10 +116,14 @@ fn append(file: &mut fs::File, id: &str, old: Option<&Summary>, kind: Kind) -> R
         seq: old.map_or(1, |r| r.seq + 1),
         utc_ms: utc.max(old.map_or(0, |r| r.utc_ms)),
         kind,
+        payload,
         prev_hash: old.map_or_else(|| "0".repeat(64), |r| r.hash.clone()),
     };
     let hash = event.digest()?;
     let mut bytes = serde_json::to_vec(&Record { event, hash }).map_err(|_| IO)?;
+    if bytes.len() > 512 * 1024 {
+        return Err("单条报告记录过大".into());
+    }
     bytes.push(b'\n');
     if file.metadata().map_err(|_| IO)?.len() + bytes.len() as u64 > LIMIT as u64 {
         return Err("报告日志已达上限".into());
@@ -121,7 +149,7 @@ pub fn create(root: &Path) -> Reply<Summary> {
     fs::create_dir(&folder).map_err(|_| IO)?;
     let _child = Pinned::new(folder.clone())?;
     let mut f = fs::File::create_new(folder.join(LOG)).map_err(|_| IO)?;
-    append(&mut f, &id, None, Kind::Created)
+    append(&mut f, &id, None, Kind::Created, None)
 }
 pub fn access(root: &Path, id: &str, hash: &str, hidden: Option<bool>) -> Reply<Summary> {
     if !valid_id(id) {
@@ -140,6 +168,7 @@ pub fn access(root: &Path, id: &str, hash: &str, hidden: Option<bool>) -> Reply<
             id,
             Some(&row),
             if v { Kind::Hidden } else { Kind::Restored },
+            None,
         ),
         _ => Ok(row),
     }
@@ -198,4 +227,28 @@ mod tests {
         assert!(fs::read(path).unwrap().starts_with(&both));
         assert!(access(&root, "..", &b.hash, None).is_err());
     }
+}
+
+pub fn data(e: &Event) -> Reply<Value> {
+    crate::case_file::decode(e.payload.as_deref().ok_or(BAD)?.as_bytes()).map_err(|_| BAD.into())
+}
+pub fn record(root: &Path, row: &mut Summary, kind: Kind, value: Value) -> Reply<()> {
+    if !valid_id(&row.id)
+        || row.hidden
+        || !value.is_object()
+        || matches!(kind, Kind::Hidden | Kind::Restored | Kind::Created)
+    {
+        return Err(BAD.into());
+    }
+    let payload = value.to_string();
+    crate::case_file::decode(payload.as_bytes()).map_err(|_| BAD)?;
+    let _parent = directory(root)?;
+    let pin = Pinned::new(root.join(&row.id))?;
+    let mut file = pin.journal().map_err(|_| IO)?;
+    let last = read_row(&mut file, &row.id)?;
+    if last.hash != row.hash || last.hidden {
+        return Err(STALE.into());
+    }
+    *row = append(&mut file, &last.id, Some(&last), kind, Some(payload))?;
+    Ok(())
 }

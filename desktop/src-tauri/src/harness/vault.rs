@@ -13,7 +13,7 @@ use windows_sys::Win32::{
 const FAIL: &str = "本机密钥无法使用，请重新录入";
 const EDIT: i32 = 1001;
 const MAX: usize = 2048;
-fn wipe<T: Copy + Default>(buf: &mut [T]) {
+pub(super) fn wipe<T: Copy + Default>(buf: &mut [T]) {
     for b in buf {
         unsafe { std::ptr::write_volatile(b, T::default()) }
     }
@@ -27,6 +27,20 @@ impl Drop for Secret {
     }
 }
 impl Secret {
+    pub fn input(value: String) -> Reply<Self> {
+        let key = Self(value.into_bytes());
+        if key.0.is_empty() || key.0.len() > MAX || !key.0.iter().all(u8::is_ascii_graphic) {
+            return Err("密钥长度或字符无效".into());
+        }
+        Ok(key)
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+    pub fn contains_in(&self, b: &[u8]) -> bool {
+        !self.0.is_empty() && b.windows(self.0.len()).any(|w| w == self.0)
+    }
+
     pub fn mask(&self) -> String {
         let key = std::str::from_utf8(&self.0).unwrap_or("");
         if key.chars().count() < 12 {
@@ -273,5 +287,25 @@ mod tests {
         assert!(unseal(&data, &c.entropy(&second).unwrap()).is_err());
         data[7] ^= 1;
         assert!(unseal(&data, &c.entropy(&id).unwrap()).is_err());
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Secret {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Key;
+        impl<'de> serde::de::Visitor<'de> for Key {
+            type Value = Secret;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("请输入有效密钥")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Secret, E> {
+                self.visit_string(v.into())
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Secret, E> {
+                Secret::input(v).map_err(|_| E::custom(FAIL))
+            }
+        }
+        d.deserialize_string(Key)
+            .map_err(|_| serde::de::Error::custom(FAIL))
     }
 }

@@ -1,0 +1,87 @@
+"""Use the real desktop protocol and a fresh process for archive reads."""
+import copy
+import hashlib
+import json
+from uuid import uuid4
+
+import pytest
+
+from .client import HELLO, ROOT
+from .test_p2c_history_store import desktop_worker
+
+
+@pytest.mark.parametrize('index,gas', [(0, False), (1, False), (2, False), (0, True)])
+def test_facts(tmp_path, index, gas):
+    config = json.loads((ROOT/'desktop/fixtures/templates.json').read_text(encoding='utf-8'))[index]['config']
+    if gas:
+        for side, temp in zip('AB', (350, 320), strict=True):
+            config['fluid_'+side].update(type='sco2', T_in_K=temp, P_in_Pa=12e6, u_mps=.3)
+        config['solver'].update(Nx=10, Ny=6, max_outer_ltne=2)
+    sid, req = f'{uuid4()}-12', str(uuid4())
+    with desktop_worker(tmp_path, sid) as (client, _):
+        client.call('protocol.hello', HELLO)
+        resolved = copy.deepcopy(config)
+        if index == 2:
+            config['fluid_A']['mass_flow_kg_s'] = 0.02276
+            flows = client.call('case.resolve_inlet_flow', dict(config=config, include_mass_flows=False))
+            resolved = copy.deepcopy(config)
+            resolved['fluid_A']['u_mps'] = flows['u_A_mps']
+        args = dict(request_id=req, kind='full', config=config, resolved=resolved,
+                    source=dict(kind='report', label='报告算例', id=str(uuid4())))
+        sub = client.call('history.submit', args)
+        jid = sub['job']['job_id']
+        job = client.wait_state(jid, {'completed', 'failed'})
+        assert job['state'] == 'completed', job
+        client.call('sys.shutdown', {})
+    method = 'history.report_facts'
+    with desktop_worker(tmp_path, f'{uuid4()}-13') as (client, exchange):
+        client.call('protocol.hello', HELLO)
+        assert client.call('history.submit', args)['created'] is False
+        item, = client.call('history.list', {'visibility': 'visible'})['items']
+        key = dict(job_id=jid, row_version=item['row_version'])
+        output = tmp_path/'v1'/'runs'/sid/f'run-{req}'
+        metrics = json.loads((output/'metrics.json').read_text(encoding='utf-8'))
+        sealed = hashlib.sha256((output/'results.h5').read_bytes()).hexdigest()
+        result = client.call(method, dict(key, expected_result_id=metrics['source_result_id'], expected_sha256=sealed))
+        assert result['format'] == 'RunFacts/v1' and result['result_sha256'] == sealed
+        assert result['inlets']['A']['type'] == config['fluid_A']['type']
+        assert result['eligibility'] == metrics['qualification']['design']['status']
+        assert result['converged'] == job['summary']['converged']
+        assert result['dimension'] == (3 if index == 1 else 2)
+        for k, m in result['metrics'].items():
+            saved = metrics['metrics'][k]
+            assert (m['value'], m['unit'], m['status']) == (saved['value'], saved['spec']['unit'], saved['status'])
+        assert result['inlets']['A']['u_mps'] == resolved['fluid_A']['u_mps']
+        if index == 2:
+            assert result['inlets']['A']['control'] == 'mass' and result['inlets']['A']['mass_flow_kg_s'] == .02276
+            assert result['converged'] and not result['applicability_ok'] and result['diagnostics']
+        elif gas:
+            assert not result['converged'] and result['eligibility'] == 'rejected'
+        else:
+            assert result['converged'] and result['eligibility'] == 'eligible'
+        for bad in [dict(row_version=0), dict(row_version=item['row_version']+1),
+                    dict(expected_sha256='0'*64), dict(expected_result_id=str(uuid4())), dict(path='x')]:
+            assert 'error' in client.response(client.send(method, key | bad))
+        for path in (output/'metrics.json', output/'results.h5', tmp_path/'v1'/'runs'/sid/'jobs'/jid/'history.json'):
+            client.call('history.open', key)
+            data = path.read_bytes()
+            path.write_bytes(data+b' ' if path.name != 'history.json' else b'{}')
+            assert 'error' in client.response(client.send(method, key))
+            path.write_bytes(data)
+            assert client.call(method, key) == result
+            assert client.response(client.send('result.export_field_block', dict(job_id=jid)))['error']['data']['code'] == 'job.not_found'
+        rec = tmp_path/'v1'/'runs'/sid/'jobs'/jid/'history.json'
+        data = rec.read_bytes()
+        for name in ('metrics_sha256', 'result_sha256'):
+            altered = json.loads(data)
+            altered['terminal_summary'][name] = '0'*64
+            rec.write_text(json.dumps(altered), encoding='utf-8')
+            assert 'error' in client.response(client.send(method, key))
+        rec.write_bytes(data)
+        moved = output/'missing'
+        (output/'results.h5').rename(moved)
+        assert client.response(client.send(method, key))['error']['data']['code'] == 'history.missing'
+        moved.rename(output/'results.h5')
+        assert client.call(method, key) == result
+        assert not list(exchange.rglob('*.bin'))
+        client.call('sys.shutdown', {})

@@ -1,0 +1,147 @@
+use super::{
+    openai::{Answer, Decoder},
+    profile::{valid_model, Protocol, Service},
+    sse, tools,
+    transport::{Abort, Endpoint, Request, Transport, INVALID, LIMIT},
+    vault::Secret,
+};
+use crate::engine::Reply;
+use serde_json::{json, Value};
+
+pub fn models(t: &dyn Transport, s: &Service, key: &Secret, abort: &Abort) -> Reply<Vec<String>> {
+    let mut buf = Vec::new();
+    t.stream(
+        Request {
+            config: s.config()?,
+            key,
+            endpoint: Endpoint::Models,
+            body: vec![],
+            abort,
+        },
+        &mut |chunk| {
+            abort.check()?;
+            if buf.len() + chunk.len() > 1024 * 1024 {
+                return Err(LIMIT.into());
+            }
+            buf.extend(chunk);
+            Ok(())
+        },
+    )?;
+    abort.check()?;
+    let value = sse::object(&buf)?;
+    let list = value["data"].as_array().ok_or(INVALID)?;
+    if list.len() > 2048 {
+        return Err(LIMIT.into());
+    }
+    let mut ids: Vec<_> = list
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .filter(|id| valid_model(id) && !key.contains_in(id.as_bytes()))
+        .map(String::from)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+pub fn turn(
+    t: &dyn Transport,
+    s: &Service,
+    key: &Secret,
+    abort: &Abort,
+    input: &[Value],
+    emit: &mut dyn FnMut(&str),
+) -> Reply<Answer> {
+    let responses = s.protocol == Protocol::OpenaiResponses;
+    let mut payload = json!({"model":s.model,"stream":true,"tools":tools::schemas(responses)});
+    let endpoint = if responses {
+        payload["input"] = json!(input);
+        payload["store"] = json!(false);
+        if s.reasoning() {
+            payload["include"] = json!(["reasoning.encrypted_content"])
+        }
+        Endpoint::Responses
+    } else {
+        payload["messages"] = json!(input);
+        Endpoint::Chat
+    };
+    let body = serde_json::to_vec(&payload).map_err(|_| INVALID)?;
+    if body.len() > 512 * 1024 || key.contains_in(&body) {
+        return Err(LIMIT.into());
+    }
+    let mut stream = sse::Stream::default();
+    let mut d = Decoder::default();
+    let mut shown = 0;
+    let check = |text: &str| -> Reply<()> {
+        if key.contains_in(text.as_bytes()) || text.to_ascii_lowercase().contains("sk-") {
+            Err("模型响应包含疑似敏感内容".into())
+        } else {
+            Ok(())
+        }
+    };
+    t.stream(
+        Request {
+            config: s.config()?,
+            key,
+            endpoint,
+            body,
+            abort,
+        },
+        &mut |chunk| {
+            abort.check()?;
+            stream.push(chunk, |frame| {
+                abort.check()?;
+                d.frame(s.protocol, frame)?;
+                // Hold back one key length so a token split across deltas cannot escape.
+                let mut end = d.text.len().saturating_sub(key.bytes().len().max(3));
+                if end > shown {
+                    check(&d.text[shown..])?;
+                    while !d.text.is_char_boundary(end) {
+                        end -= 1
+                    }
+                    if end > shown {
+                        emit(&d.text[shown..end]);
+                        shown = end
+                    }
+                }
+                Ok(())
+            })
+        },
+    )?;
+    abort.check()?;
+    stream.end()?;
+    let answer = d.end(s)?;
+    check(&answer.text)?;
+    if shown < answer.text.len() {
+        emit(&answer.text[shown..])
+    }
+    Ok(answer)
+}
+
+#[cfg(test)]
+pub struct Fake(
+    pub std::sync::Mutex<Vec<Vec<u8>>>,
+    pub std::sync::Mutex<Vec<Value>>,
+);
+#[cfg(test)]
+impl Fake {
+    pub fn new(streams: Vec<String>) -> Self {
+        Self(
+            std::sync::Mutex::new(streams.into_iter().rev().map(String::into_bytes).collect()),
+            Default::default(),
+        )
+    }
+}
+#[cfg(test)]
+impl Transport for Fake {
+    fn stream(&self, r: Request<'_>, on_data: &mut dyn FnMut(&[u8]) -> Reply<()>) -> Reply<()> {
+        if !r.body.is_empty() {
+            self.1.lock().unwrap().push(sse::object(&r.body)?)
+        }
+        let bytes = self.0.lock().unwrap().pop().ok_or(INVALID)?;
+        for chunk in bytes.chunks(1) {
+            on_data(chunk)?
+        }
+        Ok(())
+    }
+}

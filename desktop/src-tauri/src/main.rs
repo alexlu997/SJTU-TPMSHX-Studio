@@ -442,6 +442,14 @@ fn main() {
             connect,
             harness::actor::report_threads,
             harness::actor::report_profiles,
+            harness::actor::report_settings,
+            harness::actor::fetch_models,
+            harness::actor::report_send,
+            harness::actor::report_abort,
+            harness::actor::report_approve,
+            harness::actor::report_edit,
+            harness::actor::report_reconcile,
+            harness::actor::report_facts,
             bench_sample,
             bench_replay,
             bench::bench_monitor,
@@ -554,7 +562,7 @@ mod tests {
         drop(lock);
         assert!(session.current(1).await.is_err());
     }
-    async fn terminal(worker: &mut Worker) -> Value {
+    pub(crate) async fn terminal(worker: &mut Worker) -> Value {
         for _ in 0..450 {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let s = worker.control("status").await.unwrap();
@@ -942,6 +950,6 @@ mod tests {
             .history_set_hidden(id.clone(), hidden["row_version"].as_u64().unwrap(), false)
             .await
             .unwrap();
-        service.shutdown().await;
+        harness::actor::tests::real_report(service).await;
     }
 }

@@ -19,16 +19,24 @@ _LIMIT = 16 * 1024 * 1024
 
 
 def _compact(value):
-    return json.dumps(value, allow_nan=False, separators=(',', ':')).encode('utf-8')
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
+
+
+def _payload_fields(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError
+    return value
 
 
 def _scan(file, ident):
     previous = '0'*64
     seq = stamp = size = 0
     hidden = False
-    while line := file.readline(4098):
+    title = None
+    while line := file.readline(524290):
         size += len(line)
-        if size > _LIMIT or len(line) > 4097:
+        if size > _LIMIT or len(line) > 524289:
             raise ValueError
         if not line.endswith(b'\n'):
             return 'truncated', None
@@ -37,12 +45,30 @@ def _scan(file, ident):
         version = event['schema_version']
         if type(version) is int and version > 1:
             return 'newer', None
-        kind = 'created' if not seq else 'restored' if hidden else 'hidden'
+        kind = event['kind']
+        fields = _FIELDS
+        if kind in ('created', 'hidden', 'restored'):
+            if kind != ('created' if not seq else 'restored' if hidden else 'hidden'):
+                raise ValueError
+        else:
+            fields += ('payload',)
+            if not seq or hidden or kind not in ('user', 'assistant', 'proposal', 'approved', 'tool',
+                                                 'binding', 'error', 'cancelled', 'title'):
+                raise ValueError
+            payload = json.loads(event['payload'], object_pairs_hook=_payload_fields)
+            _compact(payload)
+            if not isinstance(payload, dict):
+                raise ValueError
+            if kind == 'title':
+                title = payload['text']
+                if type(title) is not str or not 0 < len(title) <= 36 or any(
+                        ord(c) < 32 or 127 <= ord(c) <= 159 for c in title):
+                    raise ValueError
         if (type(version) is not int or version != 1 or tuple(record) != ('event', 'hash')
-                or tuple(event) != _FIELDS or event['thread_id'] != ident
+                or tuple(event) != fields or event['thread_id'] != ident
                 or type(event['seq']) is not int or event['seq'] != seq + 1
                 or type(event['utc_ms']) is not int or not stamp <= event['utc_ms'] <= 8_640_000_000_000_000
-                or event['prev_hash'] != previous or event['kind'] != kind
+                or event['prev_hash'] != previous
                 or _compact(record) + b'\n' != line):
             raise ValueError
         previous = hashlib.sha256(_compact(event)).hexdigest()
@@ -53,7 +79,7 @@ def _scan(file, ident):
         seq += 1
     if not seq:
         raise ValueError
-    return 'ok', (stamp, hidden, seq, previous)
+    return 'ok', (stamp, hidden, seq, previous, title)
 
 
 def _row(root, final, folder):
@@ -67,9 +93,9 @@ def _row(root, final, folder):
         health, data = 'unavailable', None
     except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
         health, data = 'corrupt', None
-    stamp, hidden, seq, digest = data or (0, False, 0, '')
+    stamp, hidden, seq, digest, title = data or (0, False, 0, '', None)
     # Derive the title. Never project arbitrary text from a damaged record.
-    return (ident, f'新报告 · {ident[:8]}', stamp, 'blank' if data else 'readonly',
+    return (ident, title or f'新报告 · {ident[:8]}', stamp, 'active' if title else 'blank' if data else 'readonly',
             int(hidden), seq, health, digest)
 
 
