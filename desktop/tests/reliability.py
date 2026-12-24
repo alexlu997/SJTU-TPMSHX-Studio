@@ -665,7 +665,7 @@ def matrix(dest):
         ui.start()
         report['resetDrawer'] = check_reset_drawer(ui)
         ui.js("q('[data-edit=solver]').click()")
-        ui.until("q('[data-apply]:enabled')&&button('开始计算')&&!text('.edit-title').includes('未应用')")
+        ui.until("q('[data-apply]:disabled:not(.primary)')&&button('开始计算')&&!text('.edit-title').includes('未应用')")
         ui.js("click('开始计算')")
         ui.until("q('.plot canvas')")
         first = ui.js("q('[data-run]').dataset.job")
@@ -698,7 +698,7 @@ def matrix(dest):
         child, pid = ui.solve()
         assert ui.js("q('[data-stop]:not(.primary)').innerText==='停止计算'")
         ui.js("click('停止计算')")
-        ui.until("q('[data-keep]')")
+        ui.until("q('[data-keep]')&&!q('[data-pause]')")
         check_bar(ui)
         ui.js(dict(method='Emulation.setDeviceMetricsOverride', params=dict(
             width=940, height=610, deviceScaleFactor=1, mobile=False)))

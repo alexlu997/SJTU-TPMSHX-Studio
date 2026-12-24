@@ -27,14 +27,26 @@ export function Shell({session,offline,reconnect,flow,rail,workbench,activity,na
   useLayoutEffect(()=>{
     const el=log.current
     if(!el)return
-    el.scrollTop=el.scrollHeight
     let follow=true
-    function scroll(){follow=el!.scrollHeight-el!.clientHeight-el!.scrollTop<20}
+    let last=el.scrollTop
+    const scroll=()=>{
+      const top=el.scrollTop
+      if(el.scrollHeight-el.clientHeight-top<32)follow=true
+      else if(top<last)follow=false
+      last=top
+    }
+    const settle=()=>{
+      if(!follow)return
+      el.scrollTop=el.scrollHeight
+      last=el.scrollTop
+    }
+    settle()
     el.addEventListener('scroll',scroll)
-    const watcher=new ResizeObserver(()=>{if(follow&&!el.querySelector('details[open]'))el.scrollTop=el.scrollHeight})
+    const watcher=new ResizeObserver(settle)
+    watcher.observe(el)
     watcher.observe(el.firstElementChild!)
     return ()=>{watcher.disconnect();el.removeEventListener('scroll',scroll)}
-  },[doc?.hash,!!stream,job?.state])
+  },[doc?.id,home])
   const status=new Map<string,string>()
   for(const row of rail.list.items){
     const owner=flow.owners.get(row.job_id)

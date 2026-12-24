@@ -1,5 +1,6 @@
 import {center, idx, interpolated, phases, reading, type Field, type Probe} from '../data'
 import {useLayoutEffect,useState} from 'react'
+import {Diagnostics} from '../DiagnosticSummary'
 import {qualification, type Selection} from './history'
 import type {Groups} from '../fieldGroups'
 import {codes,displayed,units,type Quantity} from '../scalars'
@@ -69,10 +70,7 @@ export function RunInspector({selection, groups, probe, onClear,load}: {load?:()
     <section tabIndex={-1} className={'verdict'+(ok ? ' pass' : '')}>
       <h3>{ok ? '通过计算门槛' : rejected ? '不可用于设计' : '设计资格未核实'}</h3>
       <p>{ok ? '当前算例通过核查，不代表实验验证。' : failed.length ? failed.join('、')+'。' : rejected ? '设计资格未通过。' : '核查信息不完整，请核实后再使用。'}</p>
-      <details key={selection.run.job.id} open={!ok||warnings.length>0}><summary>原始诊断 ({warnings.length})</summary>
-        {warnings.map((v,i) => <p key={i}>{v.message}</p>)}
-        {!warnings.length&&<p>无诊断信息</p>}
-      </details>
+      <Diagnostics key={selection.run.job.id} lines={warnings.map(v=>v.message)} ok={!!ok}/>
     </section>
     {selection.run.entry && <button data-load-case disabled={!load} onClick={load}>载入参数到算例</button>}
     <section><h3>结果核查</h3>

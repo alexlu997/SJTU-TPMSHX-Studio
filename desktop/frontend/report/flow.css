@@ -1,4 +1,4 @@
-.rp-composer:focus-within {border-color:#799fde}
+.rp-composer:focus-within {outline:2px solid var(--accent-focus);outline-offset:1px}
 .rp-composer textarea {color:var(--text-primary);outline:none}
 .rp-connect span,.rp-select strong {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .report-shell .rp-connect span {max-width:240px}
@@ -22,8 +22,8 @@
 .rp-reading .rp-composer,.rp-log>[role=log] {width:min(860px,calc(100% - 64px));margin:0 auto}
 .rp-reading .rp-composer {margin-top:10px;flex:none;padding:12px 15px}
 .rp-reading .rp-composer textarea {min-height:48px}
-.rp-log {width:100%;min-height:0;flex:1;overflow-y:auto;scrollbar-width:thin}
-.rp-log>[role=log] {display:grid;grid-template-columns:minmax(0,1fr);gap:19px;padding:28px 0 8px;font-size:14px;line-height:1.65;overflow-wrap:anywhere}
+.rp-log {width:100%;min-height:0;flex:1;overflow-y:auto;scrollbar-width:thin;overflow-anchor:none}
+.rp-log>[role=log] {display:grid;grid-template-columns:minmax(0,1fr);gap:19px;padding:28px 0;font-size:14px;line-height:1.65;overflow-wrap:anywhere}
 .rp-log section {margin:0;padding:0}
 .rp-log [data-speech] {white-space:pre-wrap;max-width:100%}
 .rp-log [data-speech=user] {justify-self:end;max-width:85%;border-radius:14px 14px 3px 14px;background:#edf3fc;padding:9px 16px}
@@ -45,6 +45,8 @@
 .rp-diff strong {color:var(--text-primary);font-weight:550;text-align:right}
 .rp-diff button {padding:0 5px;height:26px;color:var(--text-muted)}
 .rp-diff svg.lucide {width:13px}
+.rp-diff [data-editing=true] {padding-block:5px;row-gap:1px}
+.rp-diff .rp-original {grid-column:2/-1;padding-right:32px}
 .rp-adjust {grid-column:2/-1;display:flex;align-items:center;gap:5px;justify-content:flex-end}
 .rp-adjust input,.rp-adjust select {height:29px;padding:3px 7px;border:1px solid var(--border-panel);border-radius:5px;color:var(--text-primary);background:white}
 .rp-adjust input {width:172px;text-align:right}
@@ -57,7 +59,7 @@
 .rp-grid-summary .rp-checks .badge {margin:0}
 @media (width < 1120px) {
   .rp-diff {grid-template-columns:minmax(0,1fr)}
-  .rp-diff [data-field] {grid-template-columns:1fr 1fr 1fr 26px}
+  .rp-diff [data-field] {grid-template-columns:minmax(96px, auto) 1fr auto 26px}
   .rp-diff [data-group=B] {border-top:1px solid var(--line)}
   .rp-diff [data-group=geometry] [data-field]+[data-field] {border-top:1px solid #eef2f7}
 }

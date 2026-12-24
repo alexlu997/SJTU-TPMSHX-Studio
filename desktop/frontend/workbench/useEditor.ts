@@ -113,7 +113,7 @@ export function useEditor(parent:Parent,session?:Session){
   },[trial])
 
   async function apply(){
-    if(!current||!trial||problem||saving||leave||trial!==latest.current)return
+    if(!dirty||!current||!trial||problem||saving||leave||trial!==latest.current)return
     setSaving(true)
     try{
       await call('apply_preview',{revision:trial.revision})

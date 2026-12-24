@@ -1,4 +1,4 @@
-import {Box, Check, ChevronDown, FileInput, Save, FolderOpen, PanelRight, Pause, Play} from 'lucide-react'
+import {Box, Check, ChevronDown, FileInput, Save, FolderOpen, PanelRight, Play} from 'lucide-react'
 import {StopCalculation} from '../StopCalculation'
 import {TopBar} from '../TopBar'
 import {counts, fluids, type Job, type Session, type Case, type Source, type Template} from '../data'
@@ -72,10 +72,7 @@ export function Header({reports,session, source, config, dirty, file, project, s
       </span>}
     </div>
     {selection ? <button className="result-folder" disabled={busy} onClick={() => files(selection.run.job.id)}><FolderOpen/>结果目录</button> :
-      running ? <>
-        <button onClick={() => control('pause')}><Pause/>暂停</button>
-        <StopCalculation key={job.id} stop={()=>control('cancel')}/>
-      </> : record ? null : <>
+      running ? <StopCalculation key={job.id} control={control}/> : record ? null : <>
         {paused&&<button disabled={busy} onClick={detach} title="保留暂停点，解除草稿锁定">返回草稿</button>}
         <button className="primary" disabled={!ready || busy} onClick={run}><Play/>{paused ? '恢复计算' : '开始计算'}</button></>}
     <i/><button aria-haspopup={history ? 'dialog' : undefined} aria-pressed={!!panel} onClick={() => setPanel(panel ? '' : '检查器')}><PanelRight/>检查器</button>

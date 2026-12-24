@@ -5,6 +5,7 @@ import {call} from '../bridge'
 import type {Job,Metric} from '../data'
 import type {Entry,Page} from '../workbench/historyState'
 import {checkFacts,reference,verdict,type Facts,type Binding} from './protocol'
+import {Diagnostics} from '../DiagnosticSummary'
 import {Progress} from './Progress'
 
 export type RunProps={job?:Job;control:(action:'pause'|'cancel')=>void;view?:(row:Entry)=>void;entries:Entry[]}
@@ -72,6 +73,6 @@ export function Result({binding,job,view,control,entries}:RunProps&{binding:Bind
           {v?<CircleCheck/>:<TriangleAlert/>}{name}{v===null?'未核实':v?'通过':'未通过'}</span>)}</span>
     </div>
     <div className="rp-gate"><strong data-verdict={f.eligibility}>{verdict(f.eligibility)}</strong>由检查程序判定，不是 AI 写的</div>
-    <details open={f.eligibility!=='eligible'||!!f.diagnostics.length||!f.applicability_ok||!f.physics_ok||!f.converged}><summary>原始诊断（{f.diagnostics.length}）</summary>{f.diagnostics.length?f.diagnostics.map((text,i)=><p key={i}>{text}</p>):'无诊断信息'}</details>
+    <Diagnostics key={f.result_id} lines={f.diagnostics} ok={f.eligibility==='eligible'&&!!f.applicability_ok&&!!f.physics_ok&&!!f.converged}/>
   </section>
 }

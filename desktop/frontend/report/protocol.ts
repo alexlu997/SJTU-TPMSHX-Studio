@@ -65,7 +65,17 @@ export function unitsFor(unit:string){
 }
 export function initialValue(si:number,unit:string,quote?:string):Adjustment{
   if(unit==='K'&&quote&&/(℃|°C)$/.test(quote))return {raw:quote.slice(0,quote.endsWith('℃')?-1:-2).trim(),unit:'℃'}
-  return {raw:String(unit==='Pa'?si/1000:si),unit:unitsFor(unit)[0]}
+  const value=unit==='Pa'?si/1000:si
+  const raw=unit==='Pa'&&Math.abs(value)>=.001?Number(value.toFixed(3)):Number(value.toPrecision(7))
+  return {raw:String(raw),unit:unitsFor(unit)[0]}
+}
+export type Edit={original:Adjustment;value:Adjustment}
+export function changed({original,value}:Edit){
+  return original.unit!==value.unit||original.raw!==value.raw.trim()
+}
+export function editsToChanges(edits:Record<string,Edit>):Change[]{
+  return Object.entries(edits).filter(([,edit])=>changed(edit))
+    .map(([field,{value}])=>({field,quote:adjustment(value)}))
 }
 export function adjustment({raw,unit}:Adjustment):string{
   const match=/^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(\S*)$/.exec(raw.trim())

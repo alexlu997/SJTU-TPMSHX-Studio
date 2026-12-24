@@ -12,7 +12,8 @@ from test_engine import compare_config
 from tm1.file_io.config_io import load_config
 from verify_kit import OUTPUT, REPORTS, copy_stage, sha
 
-APPLY = "q('[data-apply]:enabled')"
+APPLY = "q('[data-apply].primary:enabled')"
+CLEAN = "q('[data-apply]:disabled:not(.primary)')&&text('.edit-status').startsWith('网格 · ')"
 SAMPLES = OUTPUT / 'samples'
 
 
@@ -31,7 +32,7 @@ def field(ui, key, value):
 
 def entry(ui, page):
     press(ui, f'[data-edit={page}]')
-    ui.until(APPLY)
+    ui.until(CLEAN)
     assert ui.js("!!button('开始计算')&&!text('.edit-title').includes('未应用')&&!text('.status').includes('未应用')")
 
 
@@ -120,7 +121,7 @@ def flows(ui, report):
     press(ui, '[data-clear-depth]')
     ui.until("q('[data-confirm]:enabled')")
     press(ui, '[data-decline]')
-    ui.until(APPLY)
+    ui.until(CLEAN)
     assert ui.js("""q('[data-field="geometry.Lz_m"]').value""") == '42'
     press(ui, '[data-clear-depth]')
     press(ui, '[data-confirm]')
@@ -144,7 +145,7 @@ def directions(ui, count, report):
         option(ui, '流向', d)
         if ui.js("!!q('[data-confirm]')"):
             press(ui, '[data-confirm]')
-        ui.until(APPLY+"&&q('[data-face]')")
+        ui.until(("("+CLEAN+")" if d == 0 else APPLY)+"&&q('[data-face]')")
         ports = ui.js("""[...document.querySelectorAll('[data-face]')].slice(0,2)
             .map(e=>[e.dataset.face,JSON.parse(e.dataset.range)])""")
         axis = 'xyz'[d//2]

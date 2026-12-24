@@ -274,7 +274,7 @@ export function CaseEditor({ui}:Props){
       if(!confirm&&ev.key==='Enter'&&ev.target instanceof HTMLInputElement&&!ev.nativeEvent.isComposing){
         ev.preventDefault()
         if(problem)locate()
-        else void ui.apply()
+        else if(ui.dirty)void ui.apply()
       }
     }}>
       {confirm?<Confirm ui={ui}/>:<>
@@ -286,8 +286,9 @@ export function CaseEditor({ui}:Props){
     {!confirm&&<div className="edit-bottom">
       {problem?<button className="edit-error" data-locate onClick={locate} title={problem.message}><Info/><span>{problem.message}</span><ChevronRight/></button>:
         <div className="edit-status" role="status">{snapshot?'网格 · '+snapshot.grid.actual_shape?.join(' × '):'正在校验与预览…'}</div>}
+      {ui.dirty&&<div className="edit-status">请先应用更改再计算</div>}
       <div className="edit-actions"><button data-cancel onClick={()=>ui.cancel()}>取消</button>
-        <button data-apply className="primary" disabled={!snapshot?.grid.axes||!!problem||ui.saving} onClick={()=>void ui.apply()}><Check/>应用</button></div>
+        <button data-apply className={ui.dirty?'primary':undefined} disabled={!ui.dirty||!snapshot?.grid.axes||!!problem||ui.saving} onClick={()=>void ui.apply()}><Check/>应用</button></div>
     </div>}
   </div>
 }

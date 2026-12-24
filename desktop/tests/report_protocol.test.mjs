@@ -5,7 +5,7 @@ import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
-const {adjustment,initialValue,canSend,reference,checkFacts,verdict,project,currentCard}=await server.ssrLoadModule('/frontend/report/protocol.ts')
+const {adjustment,editsToChanges,initialValue,canSend,reference,checkFacts,verdict,project,currentCard}=await server.ssrLoadModule('/frontend/report/protocol.ts')
 test('IME, Shift and non-Enter keys cannot send',()=>{
   const enter={key:'Enter',shiftKey:false,isComposing:false,keyCode:13}
   assert.ok(canSend(enter))
@@ -46,4 +46,18 @@ test('edit quantities without duplicating units or accepting impossible absolute
   assert.equal(convert('422.15 K','℃'),'422.15 K')
   for(const unit of ['Pa','MPa','kPa'])assert.equal(convert('2.1'+unit,'kPa'),'2.1 '+unit)
   for(const invalid of ['0','-1 K','-273.15 ℃','Infinity','1e400','123 ℃ K','10 mm',''])assert.throws(()=>convert(invalid,'K'))
+})
+
+test('opening and cancelling a rounded input cannot submit its display precision',()=>{
+  const original=initialValue(192362.40144727776,'Pa')
+  assert.deepEqual(original,{raw:'192.362',unit:'kPa'})
+  assert.equal(initialValue(.000045123456,'Pa').raw,'4.512346e-8')
+  const edit={a_pressure:{original,value:{...original}}}
+  assert.deepEqual(editsToChanges(edit),[])
+  edit.b_temperature={original:initialValue(300.15,'K','27 ℃'),value:{raw:'29',unit:'℃'}}
+  assert.deepEqual(editsToChanges(edit),[{field:'b_temperature',quote:'29 ℃'}])
+  edit.a_pressure.value.unit='Pa'
+  assert.deepEqual(editsToChanges(edit)[0],{field:'a_pressure',quote:'192.362 Pa'})
+  delete edit.a_pressure
+  assert.equal(editsToChanges(edit).length,1)
 })

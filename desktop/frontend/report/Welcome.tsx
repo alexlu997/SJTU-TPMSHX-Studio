@@ -63,7 +63,7 @@ export function Welcome({current,children,settings,cases,create,busy,openCase}:P
       <p>{current?'未命名报告 · 空白报告已保存在本机。':'发送时将向所选模型提供对话和引用数据。也可直接选择算例，离线计算。'}</p>
       {children}
     </>}
-    <div className="example-heading"><h3>内置算例</h3>
+    <div className="example-heading"><h2>内置算例</h2>
       <button data-home-import disabled={!openCase} onClick={()=>openCase?.()}><Upload/>导入 JSON</button>
     </div>
     <div className="rp-choices">{examples(cases).map(t=>

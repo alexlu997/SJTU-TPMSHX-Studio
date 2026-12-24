@@ -3,38 +3,42 @@ import {Pencil,X} from 'lucide-react'
 import {fluidNames,pressure} from '../data'
 import {Approval} from './Approval'
 import type {Flow} from './useReport'
-import {type Adjustment,type ProposalData,adjustment,initialValue,unitsFor} from './protocol'
+import {type Adjustment,type ProposalData,type Edit,changed,editsToChanges,initialValue,unitsFor} from './protocol'
 
 type Props={data:ProposalData;flow:Flow;active:boolean;locked:boolean;last:boolean}
 export function Proposal({data,flow,active,locked,last}:Props){
-  const [edits,set]=useState<Record<string,Adjustment>>({})
+  const [edits,set]=useState<Record<string,Edit>>({})
   const [error,fail]=useState('')
   const {snapshot:{config:c,grid,parent,report},sources}=data
   const g=c.geometry,{Nx,Ny,Nz}=c.solver
   const shape=grid?.actual_shape??(Nz>1?[Nx,Ny,Nz]:[Nx,Ny])
   const title=(parent?'续算 #'+parent.number:({ 'shanghai-2d':'上海 2D','shanghai-3d':'上海 3D','air-2d':'空气 2D','air-3d':'空气 3D'}[data.preset]??'算例'))+' · '+g.tpms
-  const pending=Object.keys(edits).length
+  const editing=Object.keys(edits).length>0
+  const pending=Object.values(edits).filter(changed).length
   function change(field:string,next?:Adjustment){
     const values={...edits}
-    if(next)values[field]=next
+    if(next)values[field]={original:values[field]?.original??next,value:next}
     else delete values[field]
     set(values)
     fail('')
   }
   async function apply(){
-    if(!active||flow.busy||!pending)return
+    if(!active||flow.busy)return
+    if(!pending){set({});fail('');return}
     try{
-      const changes=Object.entries(edits).map(([field,value])=>({field,quote:adjustment(value)}))
+      const changes=editsToChanges(edits)
       const message=await flow.edit(changes)
       if(message)fail(message)
     }catch(e){fail((e as Error).message)}
   }
   function row(field:string,name:string,value:number,unit:string,path:string){
-    const source=sources[path],entry=active&&edits[field],units=unitsFor(unit)
+    const source=sources[path],entry=active&&edits[field]?.value,units=unitsFor(unit)
+    const origin=parent?'原参数':source?.quote?(source.origin==='你说的'?'你说 ':'你改的 · ')+source.quote:source?.origin
+    const original=edits[field]?.original
     const label=(field.startsWith('a_')?'A 侧':field.startsWith('b_')?'B 侧':'')+name
     return <div data-field={field} data-origin={source?.origin} data-editing={!!entry}>
       <span>{name}</span>
-      {entry?<div className="rp-adjust">
+      {entry?<><div className="rp-adjust">
         <input autoFocus aria-label={label} value={entry.raw} disabled={flow.busy}
           onChange={e=>{
             const raw=e.target.value
@@ -51,9 +55,11 @@ export function Proposal({data,flow,active,locked,last}:Props){
           {units.map(u=><option key={u}>{u}</option>)}
         </select>}
         <button aria-label={'撤销'+label} disabled={flow.busy} onClick={()=>change(field)}><X/></button>
-      </div>:<>
+      </div>
+        <small className="rp-original" title={value+' '+unit}>原值 {original.raw} {original.unit} · {origin}</small>
+      </>:<>
         <strong title={value+' '+unit}>{unit==='Pa'?pressure(value):Number(value.toPrecision(7))+' '+unit}</strong>
-        <small>{parent?'原参数':source?.quote?(source.origin==='你说的'?'你说 ':'你改的 · ')+source.quote:source?.origin}</small>
+        <small>{origin}</small>
         {active&&!parent&&<button data-adjust={field} aria-label={'修改'+label} disabled={flow.busy}
           onClick={()=>change(field,initialValue(value,unit,source?.quote))}><Pencil/></button>}
       </>}
@@ -85,8 +91,8 @@ export function Proposal({data,flow,active,locked,last}:Props){
   if(!last)return <details className="rp-old"><summary>{title} · 查看参数</summary>{body}</details>
   return <section data-proposal={data.proposal_hash}>
     <div className="rp-heading"><h3>{title}</h3>
-      {active&&(pending>0?<><span className="rp-pending">{pending} 项待核验</span>
-        <button className="primary" data-apply onClick={apply} disabled={flow.busy}>更新并核验</button></>:
+      {active&&(editing?<>{pending>0&&<span className="rp-pending">{pending} 项待核验</span>}
+        <button className={pending?'primary':undefined} data-apply onClick={apply} disabled={flow.busy}>{pending?'更新并核验':'结束编辑'}</button></>:
         <Approval locked={locked||flow.busy||!flow.card?.token} approve={flow.approve} resume={!!parent}/>)}
     </div>
     {error&&<p role="alert">{error}</p>}
