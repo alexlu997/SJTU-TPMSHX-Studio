@@ -54,10 +54,11 @@ def main(argv):
     parser.add_argument('--native-table-directory')
     parser.add_argument('--desktop-workspace', type=Path)
     parser.add_argument('--desktop-session')
+    parser.add_argument('--desktop-engine-commit')
     args = parser.parse_args(argv)
     if args.job_child is not None:
-        if args.desktop_workspace is not None or args.desktop_session is not None:
-            parser.error('--desktop-workspace and --desktop-session require --job-store')
+        if args.desktop_workspace is not None or args.desktop_session is not None or args.desktop_engine_commit is not None:
+            parser.error('--desktop-workspace, --desktop-session, and --desktop-engine-commit require --job-store')
         if os.name == 'nt':
             join_job_object()
         reader, writer = private_pipes(args.job_child / 'child.log')
@@ -66,6 +67,8 @@ def main(argv):
             return run(reader, writer, args.job_child)
     if (args.desktop_workspace is None) != (args.desktop_session is None):
         parser.error('--desktop-workspace and --desktop-session must be provided together')
+    if args.desktop_engine_commit is not None and args.desktop_workspace is None:
+        parser.error('--desktop-engine-commit requires --desktop-workspace')
     if args.desktop_workspace is not None:
         import stat
         from tm1.file_io.output_lock import LockBusy, hold_lock

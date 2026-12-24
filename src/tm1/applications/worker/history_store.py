@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager
 import ctypes
 from datetime import datetime, timezone
@@ -280,6 +281,63 @@ def _merge_visibility(root_job_id: str, *candidates: tuple[bool, int] | None) ->
         return (False, 1)
     max_ver = max(by_version)
     return (by_version[max_ver], max_ver)
+
+
+def _read_visibility_file(root: Path, vis_path: Path, expected_root_id: str) -> tuple[bool, int] | None:
+    """Validate and parse visibility.json; return None only when absent."""
+    if _is_reparse_or_symlink(vis_path):
+        raise ProtocolError(
+            -32000, 'history.visibility_corrupt',
+            f'Visibility file is a symlink or reparse point for {expected_root_id}.',
+            root_job_id=expected_root_id,
+        )
+    if not vis_path.exists():
+        return None
+    if not vis_path.is_file():
+        raise ProtocolError(
+            -32000, 'history.visibility_corrupt',
+            f'Visibility record is not a regular file for {expected_root_id}.',
+            root_job_id=expected_root_id,
+        )
+    try:
+        vdoc = _read_bounded_json(root, vis_path)
+    except Exception as exc:
+        raise ProtocolError(
+            -32000, 'history.visibility_corrupt',
+            f'Corrupt visibility record for {expected_root_id}; refusing to expose hidden entries.',
+            root_job_id=expected_root_id,
+        ) from exc
+    if (not isinstance(vdoc, dict)
+            or vdoc.get('format') != VISIBILITY_FORMAT
+            or vdoc.get('root_job_id') != expected_root_id
+            or type(vdoc.get('hidden')) is not bool
+            or type(vdoc.get('row_version')) is not int
+            or vdoc['row_version'] < 1):
+        raise ProtocolError(
+            -32000, 'history.visibility_corrupt',
+            f'Invalid visibility record for {expected_root_id}; refusing to expose hidden entries.',
+            root_job_id=expected_root_id,
+        )
+    return (vdoc['hidden'], vdoc['row_version'])
+
+
+def _full_request_digest(
+    canon_cfg: dict[str, Any],
+    canon_res: dict[str, Any],
+    clean_source: dict[str, Any],
+    *,
+    cpu_limit: int = DESKTOP_CPU_LIMIT,
+    checkpoint_interval_s: int = DESKTOP_CHECKPOINT_INTERVAL_S,
+) -> str:
+    payload = {
+        'kind': 'full',
+        'config': canon_cfg,
+        'resolved': canon_res,
+        'source': clean_source,
+        'cpu_limit': int(cpu_limit),
+        'checkpoint_interval_s': int(checkpoint_interval_s),
+    }
+    return hashlib.sha256(compact(payload).encode('utf-8')).hexdigest()
 
 
 @contextmanager
@@ -747,22 +805,38 @@ class HistoryStore:
     def _replay_hidden_intents(self) -> None:
         conn = self._db()
         rows = conn.execute('SELECT root_job_id, target_hidden, target_row_version FROM hidden_intents').fetchall()
+        if not rows:
+            return
+        # Phase 1: validate ALL pending intents against DB entries and disk visibility.json
+        # BEFORE mutating any file or DB row so same-version conflicts leave all evidence intact.
+        plans: list[tuple[str, Path | None, tuple[bool, int] | None, bool, int]] = []
         for row in rows:
             root_id = row['root_job_id']
+            entry = conn.execute('SELECT hidden, row_version FROM entries WHERE root_job_id = ?', (root_id,)).fetchone()
+            db_vis = (bool(entry['hidden']), int(entry['row_version'])) if entry is not None else None
+            intent_vis = (bool(row['target_hidden']), int(row['target_row_version']))
             attempt = conn.execute('SELECT session_id FROM attempts WHERE job_id = ?', (root_id,)).fetchone()
+            vis_path: Path | None = None
+            file_vis: tuple[bool, int] | None = None
             if attempt is not None:
                 vis_path = self.job_dir(attempt['session_id'], root_id) / 'visibility.json'
-                if vis_path.parent.is_dir():
-                    publish(vis_path, {
-                        'format': VISIBILITY_FORMAT,
-                        'root_job_id': root_id,
-                        'hidden': bool(row['target_hidden']),
-                        'row_version': int(row['target_row_version']),
-                    })
+                file_vis = _read_visibility_file(self.root, vis_path, root_id)
+            merged_hidden, merged_ver = _merge_visibility(root_id, db_vis, intent_vis, file_vis)
+            plans.append((root_id, vis_path, file_vis, merged_hidden, merged_ver))
+
+        # Phase 2: apply validated visibility plans atomically without overwriting valid newer files.
+        for root_id, vis_path, file_vis, merged_hidden, merged_ver in plans:
+            if vis_path is not None and vis_path.parent.is_dir() and file_vis != (merged_hidden, merged_ver):
+                publish(vis_path, {
+                    'format': VISIBILITY_FORMAT,
+                    'root_job_id': root_id,
+                    'hidden': merged_hidden,
+                    'row_version': merged_ver,
+                })
             conn.execute('BEGIN IMMEDIATE')
             conn.execute(
                 'UPDATE entries SET hidden = ?, row_version = ?, updated_utc = ? WHERE root_job_id = ?',
-                (int(row['target_hidden']), int(row['target_row_version']), utc_now(), root_id),
+                (int(merged_hidden), merged_ver, utc_now(), root_id),
             )
             conn.execute('DELETE FROM hidden_intents WHERE root_job_id = ?', (root_id,))
             self._bump_revision(conn)
@@ -1086,12 +1160,7 @@ class HistoryStore:
                 s = canon_cfg['solver']
                 actual_shape = [s['Nx'], s['Ny'], s['Nz']] if dim == 3 else [s['Nx'], s['Ny']]
 
-            digest_payload = {
-                'kind': 'full', 'config': canon_cfg, 'resolved': canon_res,
-                'source': clean_source, 'cpu_limit': DESKTOP_CPU_LIMIT,
-                'checkpoint_interval_s': DESKTOP_CHECKPOINT_INTERVAL_S,
-            }
-            req_digest = hashlib.sha256(compact(digest_payload).encode('utf-8')).hexdigest()
+            req_digest = _full_request_digest(canon_cfg, canon_res, clean_source)
 
             existing = conn.execute('SELECT * FROM attempts WHERE request_id = ? OR idempotency_key = ?', (req_id, idempotency_key)).fetchone()
             if existing is not None:
@@ -1197,6 +1266,7 @@ class HistoryStore:
         parent = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (p_jid,)).fetchone()
         entry = conn.execute('SELECT * FROM entries WHERE number = ?', (parent['number'],)).fetchone()
         parent_rec = _read_bounded_json(self.root, self.job_dir(parent['session_id'], p_jid) / 'history.json')
+        self._verify_record_binding(conn, entry, parent, parent_rec, jid=p_jid)
         parent_ckpt = self.run_output_dir(parent['session_id'], parent['request_id']) / 'checkpoint.h5'
         _ensure_local_subtree(self.root, parent_ckpt)
 
@@ -1404,6 +1474,107 @@ class HistoryStore:
             'index_revision': rev,
         }
 
+    def _verify_record_binding(
+        self,
+        conn: sqlite3.Connection,
+        entry: sqlite3.Row,
+        attempt: sqlite3.Row,
+        rec: Any,
+        *,
+        jid: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[float]]:
+        """Validate history.json structure and cryptographic binding to authoritative SQLite attempt evidence."""
+        if (not isinstance(rec, dict)
+                or rec.get('format') != RECORD_FORMAT
+                or rec.get('job_id') != jid
+                or rec.get('root_job_id') != entry['root_job_id']
+                or rec.get('session_id') != attempt['session_id']
+                or rec.get('request_id') != attempt['request_id']
+                or rec.get('route') != attempt['route']
+                or rec.get('attempt_no') != int(attempt['attempt_no'])
+                or rec.get('number') != int(entry['number'])
+                or rec.get('request_digest') != attempt['request_digest']
+                or not isinstance(rec.get('config'), dict)
+                or not isinstance(rec.get('resolved'), dict)
+                or not isinstance(rec.get('source'), dict)
+                or not isinstance(rec.get('inlets_k'), list)
+                or len(rec['inlets_k']) != 2
+                or any(
+                    isinstance(v, bool)
+                    or not isinstance(v, (int, float))
+                    or not math.isfinite(float(v))
+                    or float(v) <= 0.0
+                    for v in rec['inlets_k']
+                )):
+            raise ProtocolError(-32000, 'history.invalid', 'Saved history record is invalid or mismatched.', job_id=jid)
+
+        try:
+            clean_source, source_ref = _sanitize_source(rec['source'])
+            cfg_obj, cfg_dim, _ = decode_desktop_config(rec['config'])
+            res_obj, res_dim, _ = decode_desktop_config(rec['resolved'])
+        except (ProtocolError, TypeError, ValueError, KeyError) as exc:
+            raise ProtocolError(-32000, 'history.invalid', f'Saved history config or source is invalid: {exc}', job_id=jid) from exc
+
+        if (cfg_dim != res_dim
+                or cfg_dim != int(entry['dimension'])
+                or clean_source['kind'] != entry['source_kind']
+                or source_ref != entry['source_ref']
+                or clean_source['label'] != entry['label']
+                or rec.get('label') != entry['label']):
+            raise ProtocolError(-32000, 'history.invalid', 'Saved history source or dimension disagrees with index.', job_id=jid)
+
+        canon_cfg = cfg_obj.to_dict()
+        canon_res = res_obj.to_dict()
+        inlets = [float(rec['inlets_k'][0]), float(rec['inlets_k'][1])]
+        expected_inlets = [float(canon_res['fluid_A']['T_in_K']), float(canon_res['fluid_B']['T_in_K'])]
+        if inlets != expected_inlets:
+            raise ProtocolError(
+                -32000, 'history.invalid',
+                'Saved inlets_k disagrees with resolved fluid inlet temperatures.',
+                job_id=jid,
+            )
+
+        if attempt['route'] == 'run.full':
+            expected_digest = _full_request_digest(
+                canon_cfg,
+                canon_res,
+                clean_source,
+                cpu_limit=int(attempt['cpu_limit']),
+                checkpoint_interval_s=int(attempt['checkpoint_interval_s']),
+            )
+            if expected_digest != attempt['request_digest']:
+                raise ProtocolError(
+                    -32000, 'history.invalid',
+                    'Saved config, resolved settings, or source disagrees with recorded submission digest.',
+                    job_id=jid,
+                )
+        elif attempt['route'] == 'run.resume':
+            if rec.get('parent_job_id') != attempt['parent_job_id']:
+                raise ProtocolError(-32000, 'history.invalid', 'Saved resume parent_job_id disagrees with index.', job_id=jid)
+            root_attempt = conn.execute(
+                'SELECT * FROM attempts WHERE job_id = ?',
+                (entry['root_job_id'],),
+            ).fetchone()
+            if root_attempt is None or root_attempt['route'] != 'run.full':
+                raise ProtocolError(-32000, 'history.invalid', 'Root submission evidence missing for resumed attempt.', job_id=jid)
+            expected_root_digest = _full_request_digest(
+                canon_cfg,
+                canon_res,
+                clean_source,
+                cpu_limit=int(root_attempt['cpu_limit']),
+                checkpoint_interval_s=int(root_attempt['checkpoint_interval_s']),
+            )
+            if expected_root_digest != root_attempt['request_digest']:
+                raise ProtocolError(
+                    -32000, 'history.invalid',
+                    'Inherited parameters disagree with root submission digest.',
+                    job_id=jid,
+                )
+        else:
+            raise ProtocolError(-32000, 'history.invalid', 'Unsupported history attempt route.', job_id=jid)
+
+        return canon_cfg, canon_res, clean_source, inlets
+
     def parameters(self, *, job_id: str, row_version: int) -> dict[str, Any]:
         jid = _require_uuid(job_id, 'params.job_id')
         ver = _require_pos_int(row_version, 'params.row_version')
@@ -1415,24 +1586,17 @@ class HistoryStore:
         if entry is None or int(entry['row_version']) != ver:
             raise ProtocolError(-32000, 'history.conflict', 'History entry version mismatch.', job_id=jid)
         rec = _read_bounded_json(self.root, self.job_dir(attempt['session_id'], jid) / 'history.json')
-        if (not isinstance(rec, dict)
-                or rec.get('format') != RECORD_FORMAT
-                or rec.get('job_id') != jid
-                or not isinstance(rec.get('config'), dict)):
-            raise ProtocolError(-32000, 'history.invalid', 'Saved history parameters record is invalid.', job_id=jid)
-        try:
-            decode_desktop_config(rec['config'])
-            if 'source' in rec:
-                _sanitize_source(rec['source'])
-        except (ProtocolError, TypeError, ValueError, KeyError) as exc:
-            raise ProtocolError(-32000, 'history.invalid', 'Saved history parameters record is invalid.', job_id=jid) from exc
+        canon_cfg, _canon_res, clean_source, _inlets = self._verify_record_binding(conn, entry, attempt, rec, jid=jid)
+        grid_summary = rec.get('grid_summary')
+        if grid_summary is not None and not isinstance(grid_summary, dict):
+            raise ProtocolError(-32000, 'history.invalid', 'Saved history grid_summary is invalid.', job_id=jid)
         response = {
             'number': int(entry['number']),
             'job_id': jid,
-            'label': rec.get('label', entry['label']),
-            'source': rec.get('source', {'kind': entry['source_kind'], 'label': entry['label']}),
-            'config': rec['config'],
-            'grid_summary': rec.get('grid_summary'),
+            'label': clean_source['label'],
+            'source': clean_source,
+            'config': canon_cfg,
+            'grid_summary': grid_summary,
         }
         try:
             encoded = encode({'jsonrpc': '2.0', 'id': '0' * 256, 'result': response})
@@ -1466,41 +1630,7 @@ class HistoryStore:
         jdir = self.job_dir(session_id, jid)
         out_dir = self.run_output_dir(session_id, request_id)
         rec = _read_bounded_json(self.root, jdir / 'history.json')
-        if (not isinstance(rec, dict)
-                or rec.get('format') != RECORD_FORMAT
-                or rec.get('job_id') != jid
-                or rec.get('root_job_id') != entry['root_job_id']
-                or rec.get('session_id') != session_id
-                or rec.get('request_id') != request_id
-                or not isinstance(rec.get('config'), dict)
-                or not isinstance(rec.get('resolved'), dict)
-                or not isinstance(rec.get('source'), dict)
-                or not isinstance(rec.get('inlets_k'), list)
-                or len(rec['inlets_k']) != 2
-                or any(
-                    isinstance(v, bool)
-                    or not isinstance(v, (int, float))
-                    or not math.isfinite(float(v))
-                    or float(v) <= 0.0
-                    for v in rec['inlets_k']
-                )):
-            raise ProtocolError(-32000, 'history.invalid', 'Saved history record is missing required fields.', job_id=jid)
-        try:
-            _sanitize_source(rec['source'])
-            _, cfg_dim, _ = decode_desktop_config(rec['config'])
-            res_obj, res_dim, _ = decode_desktop_config(rec['resolved'])
-        except (ProtocolError, TypeError, ValueError, KeyError) as exc:
-            raise ProtocolError(-32000, 'history.invalid', f'Saved history config or source is invalid: {exc}', job_id=jid) from exc
-        if cfg_dim != res_dim:
-            raise ProtocolError(-32000, 'history.invalid', 'Saved config and resolved dimensions disagree.', job_id=jid)
-        canon_res = res_obj.to_dict()
-        expected_inlets = [float(canon_res['fluid_A']['T_in_K']), float(canon_res['fluid_B']['T_in_K'])]
-        if [float(rec['inlets_k'][0]), float(rec['inlets_k'][1])] != expected_inlets:
-            raise ProtocolError(
-                -32000, 'history.invalid',
-                'Saved inlets_k disagrees with resolved fluid inlet temperatures.',
-                job_id=jid,
-            )
+        canon_cfg, canon_res, clean_source, inlets = self._verify_record_binding(conn, entry, attempt, rec, jid=jid)
         warnings_raw = rec.get('preflight_warnings', [])
         if not isinstance(warnings_raw, list):
             raise ProtocolError(-32000, 'history.invalid', 'Saved history preflight_warnings is invalid.', job_id=jid)
@@ -1532,12 +1662,12 @@ class HistoryStore:
             'result_id': result_id,
             'session_id': session_id,
             'request_id': request_id,
-            'config': rec['config'],
-            'resolved': rec['resolved'],
-            'inlets_k': [float(rec['inlets_k'][0]), float(rec['inlets_k'][1])],
+            'config': canon_cfg,
+            'resolved': canon_res,
+            'inlets_k': inlets,
             'grid_summary': grid_summary,
             'preflight_warnings': warnings_raw,
-            'source': rec['source'],
+            'source': clean_source,
         }
         # Verify the full JSON-RPC reply encodes cleanly (finite numbers, <= MAX_FRAME) BEFORE authorizing.
         try:
@@ -1639,14 +1769,24 @@ class HistoryStore:
 
         try:
             run_doc = _read_bounded_json(self.root, run_path)
-            if not isinstance(run_doc, dict) or run_doc.get('status') != 'paused':
-                return _deny('检查点记录状态不是已暂停。', ['run.status'])
-            from tm1.applications.recovery import load_checkpoint_case, read_run_checkpoint
-            ckpt = read_run_checkpoint(ckpt_path)
-            load_checkpoint_case(ckpt_path)
-            ckpt_build = getattr(ckpt.native_state, 'build', None)
+            if not isinstance(run_doc, dict) or run_doc.get('state') != 'paused':
+                return _deny('检查点记录状态不是已暂停。', ['run.state'])
+            from tm1.applications.recovery import read_run_checkpoint
+            ckpt, saved_case, ckpt_record = read_run_checkpoint(ckpt_path)
+            if run_doc.get('case_id') and (
+                ckpt.case_id != run_doc.get('case_id')
+                or saved_case.case_id != ckpt.case_id
+                or ckpt_record.get('case_id') != ckpt.case_id
+            ):
+                return _deny('检查点与算例身份不一致。', ['checkpoint.case_id'])
+            ckpt_build = (
+                ckpt.native_state.get('build')
+                if isinstance(ckpt.native_state, Mapping)
+                else getattr(ckpt.native_state, 'build', None)
+            )
             if (run_doc.get('checkpoint_build') != self.build_fingerprint.get('solver_build_id')
-                    or (ckpt_build is not None and str(ckpt_build) != str(self.build_fingerprint.get('solver_build_id')))):
+                    or ckpt_build is None
+                    or str(ckpt_build) != str(self.build_fingerprint.get('solver_build_id'))):
                 return _deny('此暂停点来自另一求解器构建。可用原参数重新计算。', ['checkpoint_build'])
         except Exception as exc:
             return _deny(f'检查点校验失败：{exc}', ['checkpoint.invalid'])
@@ -1700,33 +1840,9 @@ class HistoryStore:
                         except Exception:
                             skipped += 1
                     vpath = jdir / 'visibility.json'
-                    if _is_reparse_or_symlink(vpath):
-                        raise ProtocolError(
-                            -32000, 'history.visibility_corrupt',
-                            f'Visibility file is a symlink or reparse point for {jdir.name}.',
-                            root_job_id=jdir.name,
-                        )
-                    if vpath.is_file():
-                        try:
-                            vdoc = _read_bounded_json(self.root, vpath)
-                        except Exception as exc:
-                            raise ProtocolError(
-                                -32000, 'history.visibility_corrupt',
-                                f'Corrupt visibility record for {jdir.name}; refusing to expose hidden entries.',
-                                root_job_id=jdir.name,
-                            ) from exc
-                        if (not isinstance(vdoc, dict)
-                                or vdoc.get('format') != VISIBILITY_FORMAT
-                                or vdoc.get('root_job_id') != jdir.name
-                                or type(vdoc.get('hidden')) is not bool
-                                or type(vdoc.get('row_version')) is not int
-                                or vdoc['row_version'] < 1):
-                            raise ProtocolError(
-                                -32000, 'history.visibility_corrupt',
-                                f'Invalid visibility record for {jdir.name}; refusing to expose hidden entries.',
-                                root_job_id=jdir.name,
-                            )
-                        vis_map[jdir.name] = (vdoc['hidden'], vdoc['row_version'])
+                    parsed_vis = _read_visibility_file(self.root, vpath, jdir.name)
+                    if parsed_vis is not None:
+                        vis_map[jdir.name] = parsed_vis
 
         # Group by logical number preserving original numbering and verify ALL visibility evidence
         # BEFORE creating or replacing the database so conflicts leave the prior DB untouched.

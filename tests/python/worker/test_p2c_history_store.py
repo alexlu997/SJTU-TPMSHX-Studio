@@ -48,7 +48,13 @@ def _fast_2d_config() -> dict:
 
 
 @contextmanager
-def desktop_worker(workspace: Path, session_id: str, *, env: dict | None = None):
+def desktop_worker(
+    workspace: Path,
+    session_id: str,
+    *,
+    env: dict | None = None,
+    engine_commit: str | None = None,
+):
     store = workspace / 'v1' / 'runs' / session_id / 'jobs'
     ex_root = workspace / 'v1' / 'exchange'
     run_env = {**os.environ, **(env or {}), 'TM1_FIELD_EXCHANGE_ROOT': str(ex_root)}
@@ -58,6 +64,8 @@ def desktop_worker(workspace: Path, session_id: str, *, env: dict | None = None)
         '--desktop-workspace', str(workspace),
         '--desktop-session', session_id,
     ]
+    if engine_commit is not None:
+        args.extend(['--desktop-engine-commit', engine_commit])
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=run_env) as proc:
         client = Client(proc, Catalog(desktop_history=True))
         try:
@@ -617,37 +625,102 @@ def test_c11_m2_r2_visibility_version_conflict_and_precedence(tmp_path: Path):
         }).encode('utf-8'))
         assert client.call('sys.shutdown', {}) == {}
 
-    # 6. Same-version conflict involving pending hidden_intents -> rebuild rejects AND preserves old DB & intents!
-    store = HistoryStore(ws, f'{uuid4()}-6103', _fake_fp())
-    try:
-        conn = store._db()
-        next_ver = v_hidden + 2
-        conn.execute('BEGIN IMMEDIATE')
-        conn.execute(
-            'INSERT OR REPLACE INTO hidden_intents (root_job_id, target_hidden, target_row_version, created_utc) VALUES (?, 1, ?, ?)',
-            (jid, next_ver, utc_now()),
-        )
-        conn.execute('COMMIT')
-        vis_path.write_bytes(json.dumps({
-            'format': 'tm1.history-visibility/1', 'root_job_id': jid, 'hidden': False, 'row_version': next_ver,
-        }).encode('utf-8'))
-        with pytest.raises(ProtocolError) as err:
-            store.rebuild()
-        assert err.value.data['code'] == 'history.visibility_corrupt'
-        # Both entries row and pending hidden_intents row remain intact!
-        intent_row = conn.execute('SELECT target_hidden, target_row_version FROM hidden_intents WHERE root_job_id = ?', (jid,)).fetchone()
-        assert intent_row is not None and int(intent_row['target_hidden']) == 1 and int(intent_row['target_row_version']) == next_ver
-        entry_row = conn.execute('SELECT hidden, row_version FROM entries WHERE root_job_id = ?', (jid,)).fetchone()
-        assert int(entry_row['hidden']) == 0 and int(entry_row['row_version']) == v_hidden + 1
-    finally:
-        store.close()
+    # 6. Same-version conflict involving pending hidden_intents -> rebuild AND direct restart MUST reject
+    #    in BOTH directions while leaving entries, hidden_intents, and visibility.json untouched!
+    def _db_vis_snap():
+        c = sqlite3.connect(str(db_path))
+        try:
+            return (
+                c.execute('SELECT hidden, row_version FROM entries WHERE root_job_id = ?', (jid,)).fetchone(),
+                c.execute('SELECT target_hidden, target_row_version FROM hidden_intents WHERE root_job_id = ?', (jid,)).fetchone(),
+            )
+        finally:
+            c.close()
 
-    # Restart replays pending intent cleanly once conflicting file is cleared/aligned.
-    vis_path.unlink()
+    def _inject_intent(target_hidden: int, target_ver: int):
+        c = sqlite3.connect(str(db_path))
+        try:
+            c.execute(
+                'INSERT OR REPLACE INTO hidden_intents (root_job_id, target_hidden, target_row_version, created_utc) VALUES (?, ?, ?, ?)',
+                (jid, target_hidden, target_ver, utc_now()),
+            )
+            c.commit()
+        finally:
+            c.close()
+
+    def _write_vis(flag: bool, ver: int):
+        vis_path.write_bytes(json.dumps({
+            'format': 'tm1.history-visibility/1', 'root_job_id': jid, 'hidden': flag, 'row_version': ver,
+        }).encode('utf-8'))
+
+    def _run_startup_subprocess(sid_suffix: str) -> subprocess.CompletedProcess:
+        sid = f'{uuid4()}-{sid_suffix}'
+        return subprocess.run(
+            [
+                sys.executable, str(ROOT / 'main.py'), 'worker',
+                '--job-store', str(ws / 'v1' / 'runs' / sid / 'jobs'),
+                '--desktop-workspace', str(ws),
+                '--desktop-session', sid,
+            ],
+            input=b'', capture_output=True, check=False,
+        )
+
+    # Direction A: entries=(0, v+1), intent=(1, v+2), file=(0, v+2) -> rebuild & direct restart refuse!
+    next_ver = v_hidden + 2
+    _inject_intent(1, next_ver)
+    _write_vis(False, next_ver)
+    snap_before_a = _db_vis_snap()
+    file_before_a = vis_path.read_bytes()
+    with pytest.raises(ProtocolError) as err_a:
+        HistoryStore(ws, f'{uuid4()}-6103', _fake_fp())
+    assert err_a.value.data['code'] == 'history.visibility_corrupt'
+    assert _db_vis_snap() == snap_before_a and vis_path.read_bytes() == file_before_a
+    p_a = _run_startup_subprocess('6103b')
+    assert p_a.returncode != 0
+    assert _db_vis_snap() == snap_before_a and vis_path.read_bytes() == file_before_a
+
+    # Repair A with same-version matching value -> startup replays cleanly and clears intent!
+    _write_vis(True, next_ver)
     with desktop_worker(ws, f'{uuid4()}-6104') as (client, _ex):
         client.call('protocol.hello', HELLO)
         hid = client.call('history.list', {'visibility': 'hidden'})['items'][0]
-        assert hid['hidden'] is True and hid['row_version'] == v_hidden + 2
+        assert hid['hidden'] is True and hid['row_version'] == next_ver
+        assert client.call('sys.shutdown', {}) == {}
+    assert _db_vis_snap() == ((1, next_ver), None)
+
+    # Direction B: entries=(1, v+2), intent=(0, v+3), file=(1, v+3) -> direct restart refuses (never unhides)!
+    rev_ver = v_hidden + 3
+    _inject_intent(0, rev_ver)
+    _write_vis(True, rev_ver)
+    snap_before_b = _db_vis_snap()
+    file_before_b = vis_path.read_bytes()
+    with pytest.raises(ProtocolError) as err_b:
+        HistoryStore(ws, f'{uuid4()}-6105', _fake_fp())
+    assert err_b.value.data['code'] == 'history.visibility_corrupt'
+    assert _db_vis_snap() == snap_before_b and vis_path.read_bytes() == file_before_b
+    p_b = _run_startup_subprocess('6105b')
+    assert p_b.returncode != 0
+    assert _db_vis_snap() == snap_before_b and vis_path.read_bytes() == file_before_b
+
+    # Higher-version file (hidden=True, rev_ver+1) overrides older pending intent (0, rev_ver) without clobbering file!
+    _write_vis(True, rev_ver + 1)
+    with desktop_worker(ws, f'{uuid4()}-6106') as (client, _ex):
+        client.call('protocol.hello', HELLO)
+        hid = client.call('history.list', {'visibility': 'hidden'})['items'][0]
+        assert hid['hidden'] is True and hid['row_version'] == rev_ver + 1
+        assert client.call('sys.shutdown', {}) == {}
+    assert json.loads(vis_path.read_bytes())['hidden'] is True
+    assert json.loads(vis_path.read_bytes())['row_version'] == rev_ver + 1
+
+    # Missing file with valid pending intent -> startup republishes file and applies intent cleanly!
+    final_ver = rev_ver + 2
+    _inject_intent(0, final_ver)
+    vis_path.unlink()
+    with desktop_worker(ws, f'{uuid4()}-6107') as (client, _ex):
+        client.call('protocol.hello', HELLO)
+        vis_item = client.call('history.list', {'visibility': 'visible'})['items'][0]
+        assert vis_item['hidden'] is False and vis_item['row_version'] == final_ver
+        assert vis_path.is_file() and json.loads(vis_path.read_bytes())['row_version'] == final_ver
         assert db_path.is_file()
         assert client.call('sys.shutdown', {}) == {}
 
@@ -719,10 +792,14 @@ def test_c11_m3_r2_and_m5_3d_real_process_security(tmp_path: Path):
         baseline = run_exports()
         assert all(isinstance(entry, tuple) for entry in baseline)
 
-        # --- M3-R2: absent, 1e400 overflow, inconsistent inlets_k, bad source, bad config, oversize response ---
+        # --- M3-R2 & M3-R3a: absent, 1e400 overflow, inconsistent inlets_k, bad source/config,
+        #     oversize response, AND structurally valid tampering against request_digest ---
         orig_h = hfile.read_bytes()
         try:
-            for case in ('absent', 'overflow', 'inconsistent', 'bad_source', 'bad_config', 'oversize'):
+            for case in (
+                'absent', 'overflow', 'inconsistent', 'bad_source', 'bad_config', 'oversize',
+                'tamper_config_valid', 'tamper_source_valid', 'tamper_resolved_and_inlets_valid',
+            ):
                 rec = json.loads(orig_h)
                 if case == 'absent':
                     del rec['inlets_k']
@@ -739,15 +816,68 @@ def test_c11_m3_r2_and_m5_3d_real_process_security(tmp_path: Path):
                 elif case == 'bad_config':
                     del rec['config']['fluid_A']
                     raw = json.dumps(rec).encode('utf-8')
-                else:
-                    # Fits under 16 MiB file cap, overflows 16 MiB JSON-RPC frame after response wrapping.
-                    rec['preflight_warnings'] = [{'message': 'w' * 200_000} for _ in range(84)]
+                elif case == 'tamper_config_valid':
+                    rec['config']['fluid_A']['T_in_K'] = 520.0
                     raw = json.dumps(rec).encode('utf-8')
+                elif case == 'tamper_source_valid':
+                    rec['source'] = {'kind': 'template', 'id': 'shanghai-3d', 'label': 'other'}
+                    rec['label'] = 'other'
+                    raw = json.dumps(rec).encode('utf-8')
+                elif case == 'tamper_resolved_and_inlets_valid':
+                    rec['resolved']['fluid_A']['T_in_K'] = 520.0
+                    rec['inlets_k'][0] = 520.0
+                    raw = json.dumps(rec).encode('utf-8')
+                else:
+                    # Fits under 16 MiB file cap, overflows 16 MiB JSON-RPC frame budget after response wrapping.
+                    rec['grid_summary'] = {'pad': ''}
+                    base_len = len(json.dumps(rec, separators=(',', ':')).encode('utf-8'))
+                    rec['grid_summary']['pad'] = 'w' * (16 * 1024 * 1024 - 2048 - base_len)
+                    raw = json.dumps(rec, separators=(',', ':')).encode('utf-8')
+                    assert len(raw) < 16 * 1024 * 1024
                 hfile.write_bytes(raw)
                 assert call_code_or_result('history.open', ref) == 'history.invalid', case
+                if case != 'oversize':
+                    assert call_code_or_result('history.parameters', ref) == 'history.invalid', case
                 assert run_exports() == ['job.not_found', 'job.not_found', 'job.not_found'], case
         finally:
             hfile.write_bytes(orig_h)
+
+        # --- M3-R3b: protocol-level early rejection of history.open revokes prior auth in FIFO order ---
+        from tm1.applications.protocol.framing import encode as encode_frame
+
+        # 1. Missing required row_version -> protocol.invalid_arguments AND revokes prior auth.
+        assert client.call('history.open', ref)['result_id'] == rid
+        assert call_code_or_result('history.open', {'job_id': jid}) == 'protocol.invalid_arguments'
+        assert run_exports() == ['job.not_found', 'job.not_found', 'job.not_found']
+
+        # 2. Unknown extra key -> protocol.invalid_arguments AND revokes prior auth.
+        assert client.call('history.open', ref)['result_id'] == rid
+        assert call_code_or_result('history.open', {**ref, 'extra': True}) == 'protocol.invalid_arguments'
+        assert run_exports() == ['job.not_found', 'job.not_found', 'job.not_found']
+
+        # 3. Pipelined sequence on wire: valid open -> invalid open (missing row_version) -> export /0
+        #    MUST execute in strict FIFO order on Service thread so export /0 gets job.not_found!
+        id1, id2, id3 = 'pipe-open-1', 'pipe-bad-open-2', 'pipe-exp-3'
+        client.process.stdin.write(
+            encode_frame({'jsonrpc': '2.0', 'id': id1, 'method': 'history.open', 'params': ref})
+            + encode_frame({'jsonrpc': '2.0', 'id': id2, 'method': 'history.open', 'params': {'job_id': jid}})
+            + encode_frame({'jsonrpc': '2.0', 'id': id3, 'method': 'result.export_field_block', 'params': {'job_id': jid, 'expected_result_id': rid}})
+        )
+        client.process.stdin.flush()
+        replies = {}
+        for _ in range(3):
+            msg = client.read_frame()
+            replies[msg['id']] = msg
+        assert 'result' in replies[id1] and replies[id1]['result']['result_id'] == rid
+        assert replies[id2]['error']['data']['code'] == 'protocol.invalid_arguments'
+        assert replies[id3]['error']['data']['code'] == 'job.not_found'
+        assert run_exports() == ['job.not_found', 'job.not_found', 'job.not_found']
+
+        # 4. Early-rejected history.open WITHOUT recognizable job_id must NOT disturb an existing valid auth!
+        assert client.call('history.open', ref)['result_id'] == rid
+        assert call_code_or_result('history.open', {}) == 'protocol.invalid_arguments'
+        assert call_code_or_result('history.open', {'job_id': 12345}) == 'protocol.invalid_arguments'
+        assert run_exports() == baseline
 
         # M3-R2: nested non-finite float in SQLite entries.q_value -> history.invalid and zero authorization!
         c_db = sqlite3.connect(str(db_path))
@@ -825,5 +955,109 @@ def test_c11_m3_r2_and_m5_3d_real_process_security(tmp_path: Path):
         assert client.call('history.open', ref)['result_id'] == rid
         assert run_exports() == baseline
 
+        assert not list((ex_root / token).glob('*.bin'))
+        assert client.call('sys.shutdown', {}) == {}
+
+
+def test_c11_m3_r3a_mass_flow_and_cross_restart_resume_binding(tmp_path: Path):
+    """Verify legitimate mass-flow resolution (config != resolved) and cross-restart resume binding + tamper rejection."""
+    ws = tmp_path / 'mass resume ws'
+    ws.mkdir()
+    commit = 'b' * 40
+
+    # 1. Legitimate mass-flow config (config uses mass_flow_kg_s, resolved uses solved u_mps).
+    cfg_mf = _fast_2d_config()
+    cfg_mf['geometry']['Lz_m'] = 0.042
+    res_mf = json.loads(json.dumps(cfg_mf))
+    cfg_mf['fluid_A'].pop('u_mps', None)
+    cfg_mf['fluid_A']['mass_flow_kg_s'] = 0.025
+    assert cfg_mf != res_mf
+    req_mf = str(uuid4())
+    sid1 = f'{uuid4()}-8101'
+    with desktop_worker(ws, sid1, engine_commit=commit) as (client, _ex):
+        client.call('protocol.hello', HELLO)
+        sub_mf = client.call('history.submit', {
+            'request_id': req_mf, 'kind': 'full', 'config': cfg_mf, 'resolved': res_mf,
+            'source': {'kind': 'template', 'id': 'air-2d', 'label': '质量流量 2D'},
+        })
+        jid_mf = sub_mf['job']['job_id']
+        assert client.wait_state(jid_mf, {'completed'})['state'] == 'completed'
+
+        # 2. Submit a 3D run large enough to pause mid-run, pause it, and wait for paused state.
+        cfg_3d = json.loads((ROOT / 'examples/cases/air_3d.json').read_text(encoding='utf-8'))
+        cfg_3d['solver'] = {'Nx': 48, 'Ny': 24, 'Nz': 24}
+        req_3d = str(uuid4())
+        sub_3d = client.call('history.submit', {
+            'request_id': req_3d, 'kind': 'full', 'config': cfg_3d, 'resolved': cfg_3d,
+            'source': {'kind': 'template', 'id': 'air-3d', 'label': '暂停续算 3D'},
+        })
+        jid_p = sub_3d['job']['job_id']
+        assert client.wait_state(jid_p, {'running'}, timeout=30)['state'] == 'running'
+        client.call('job.pause', {'job_id': jid_p})
+        paused_snap = client.wait_state(jid_p, {'paused', 'completed', 'failed'}, timeout=60)
+        assert paused_snap['state'] == 'paused', paused_snap
+        assert client.call('sys.shutdown', {}) == {}
+
+    # Session 2 (same engine_commit): open mass-flow run, verify resume_check + cross-restart resume to completed!
+    sid2 = f'{uuid4()}-8102'
+    with desktop_worker(ws, sid2, engine_commit=commit) as (client, ex_root):
+        token = client.call('protocol.hello', HELLO)['field_exchange_session']
+        items = {it['job_id']: it for it in client.call('history.list', {'visibility': 'visible'})['items']}
+        mf_ref = {'job_id': jid_mf, 'row_version': items[jid_mf]['row_version']}
+        opened_mf = client.call('history.open', mf_ref)
+        assert opened_mf['config']['fluid_A']['mass_flow_kg_s'] == 0.025
+        assert opened_mf['resolved']['fluid_A']['u_mps'] == res_mf['fluid_A']['u_mps']
+        params_mf = client.call('history.parameters', mf_ref)
+        assert params_mf['config']['fluid_A']['mass_flow_kg_s'] == 0.025
+        blk = client.call('result.export_field_block', {'job_id': jid_mf, 'expected_result_id': opened_mf['result_id']})
+        assert client.call('result.release_block', {'resource_id': blk['resource_id']}) == {'released': True}
+
+        # Check & execute cross-restart resume for paused 3D entry.
+        p_ver = items[jid_p]['row_version']
+        chk = client.call('history.resume_check', {'job_id': jid_p, 'row_version': p_ver})
+        assert chk['allowed'] is True, chk
+        res_sub = client.call('history.submit', {
+            'request_id': str(uuid4()), 'kind': 'resume',
+            'parent_job_id': jid_p, 'parent_row_version': p_ver,
+        })
+        assert res_sub['created'] is True and res_sub['number'] == items[jid_p]['number'] and res_sub['attempt_no'] == 2
+        jid_r = res_sub['job']['job_id']
+        assert client.wait_state(jid_r, {'completed', 'failed', 'cancelled'}, timeout=120)['state'] == 'completed'
+        assert not list((ex_root / token).glob('*.bin'))
+        assert client.call('sys.shutdown', {}) == {}
+
+    # Session 3: verify resumed attempt opens cleanly AND tampering its inherited config fails against root digest!
+    resumed_hfile = ws / 'v1' / 'runs' / sid2 / 'jobs' / jid_r / 'history.json'
+    with desktop_worker(ws, f'{uuid4()}-8103', engine_commit=commit) as (client, ex_root):
+        token = client.call('protocol.hello', HELLO)['field_exchange_session']
+        items3 = {it['job_id']: it for it in client.call('history.list', {'visibility': 'visible'})['items']}
+        r_ref = {'job_id': jid_r, 'row_version': items3[jid_r]['row_version']}
+        opened_r = client.call('history.open', r_ref)
+        rid_r = opened_r['result_id']
+        assert opened_r['inlets_k'] == [422.0, 322.0]
+        params_r = client.call('history.parameters', r_ref)
+        assert params_r['config']['fluid_A']['T_in_K'] == 422.0
+        blk_r = client.call('result.export_field_block', {'job_id': jid_r, 'expected_result_id': rid_r})
+        assert client.call('result.release_block', {'resource_id': blk_r['resource_id']}) == {'released': True}
+
+        # Tamper resumed attempt's inherited config -> MUST fail against root request_digest and revoke auth!
+        orig_rh = resumed_hfile.read_bytes()
+        try:
+            doc = json.loads(orig_rh)
+            doc['config']['fluid_A']['T_in_K'] = 520.0
+            resumed_hfile.write_bytes(json.dumps(doc).encode('utf-8'))
+            e_open = client.response(client.send('history.open', r_ref))['error']
+            e_par = client.response(client.send('history.parameters', r_ref))['error']
+            assert e_open['data']['code'] == 'history.invalid'
+            assert e_par['data']['code'] == 'history.invalid'
+            for op, payload in (
+                ('result.export_field_block', {'job_id': jid_r, 'expected_result_id': rid_r}),
+                ('result.export_field_group', {'job_id': jid_r, 'expected_result_id': rid_r, 'group': 'pressure'}),
+                ('result.export_surface_mesh', {'job_id': jid_r, 'expected_result_id': rid_r, 'phase': 'S', 'field': 'Ts', 'detail': 'low'}),
+            ):
+                e = client.response(client.send(op, payload))['error']
+                assert e['data']['code'] == 'job.not_found'
+        finally:
+            resumed_hfile.write_bytes(orig_rh)
         assert not list((ex_root / token).glob('*.bin'))
         assert client.call('sys.shutdown', {}) == {}

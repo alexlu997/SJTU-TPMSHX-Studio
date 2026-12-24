@@ -47,7 +47,12 @@ def _read(reader, catalog, events):
                         raise ProtocolError(-32601, 'protocol.invalid_arguments', 'Unknown method', path='method')
                     catalog.validate(method, 'params', params)
                 except ProtocolError as exc:
-                    events.put(('reply', encode(exc.reply(identifier))))
+                    frame = encode(exc.reply(identifier))
+                    if method == 'history.open':
+                        jid = params.get('job_id') if isinstance(params, dict) and isinstance(params.get('job_id'), str) else None
+                        events.put(('rejected_open', (jid, frame)))
+                    else:
+                        events.put(('reply', frame))
                     continue
                 if method == 'sys.shutdown':
                     final_frame = encode(dict(jsonrpc='2.0', id=identifier, result={}))
@@ -482,6 +487,11 @@ def serve(reader, writer, args):
                 service.child_message(*value)
             elif kind == 'reply':
                 service.client(value)
+            elif kind == 'rejected_open':
+                jid, frame = value
+                if jid is not None and service.history is not None:
+                    service.history.revoke_authorization(jid)
+                service.client(frame)
             elif not service.closing:
                 identifier, method, params = value
                 if method == 'result.export_field_block':
