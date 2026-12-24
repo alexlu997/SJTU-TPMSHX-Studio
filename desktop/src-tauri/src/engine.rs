@@ -11,17 +11,11 @@ use std::sync::{
 use std::time::Instant;
 pub const OFFLINE: &str = "计算服务已断开，请重新连接。";
 static GENERATION: AtomicU32 = AtomicU32::new(1);
+use crate::workspace::{paths, uuid};
 use serde::Deserialize;
 use serde_json::{json, Value};
-#[cfg(not(feature = "portable"))]
 use std::path::Path;
-use std::{
-    collections::HashMap,
-    fs,
-    path::PathBuf,
-    process::Stdio,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, fs, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
@@ -74,7 +68,7 @@ fn libraries() -> PathBuf {
             .unwrap_or_else(|| root().join(LIB))
     }
 }
-fn python() -> Reply<Command> {
+fn python(temp: &Path) -> Reply<Command> {
     #[cfg(not(feature = "portable"))]
     let mut cmd = if let Some(path) = std::env::var_os("TM1_PYTHON") {
         Command::new(path)
@@ -84,7 +78,6 @@ fn python() -> Reply<Command> {
     };
     #[cfg(feature = "portable")]
     let mut cmd = Command::new(root().join("python/python.exe"));
-    fs::create_dir_all(home().join("tmp")).map_err(io_error)?;
     cmd.current_dir(root())
         .arg("-B")
         .creation_flags(0x08000000)
@@ -94,8 +87,8 @@ fn python() -> Reply<Command> {
         )
         .env("PYTHONUTF8", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("TEMP", home().join("tmp"))
-        .env("TMP", home().join("tmp"))
+        .env("TEMP", temp)
+        .env("TMP", temp)
         .env(
             "TPMSHX_NATIVE_SOLVER_EXTENSION",
             libraries().join("_tm1_solver.pyd"),
@@ -280,26 +273,39 @@ pub struct Worker {
 
 impl Worker {
     pub async fn start(watch: &Watch) -> Reply<Self> {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_micros();
-        let session = home()
-            .join("runs")
-            .join(format!("{ts}-{}", std::process::id()));
-        fs::create_dir_all(&session).map_err(io_error)?;
-        let log = fs::File::create(session.join("startup.log")).map_err(io_error)?;
+        let id = uuid()?;
+        let sid = format!("{id}-{}", std::process::id());
+        let session = paths().v1.join("runs").join(&sid);
+        let temp = paths().v1.join("tmp").join(&id);
         let tables = session.join("tables");
-        fs::create_dir(&tables).map_err(io_error)?;
-        let base = home().join("exchange");
-        fs::create_dir_all(&base).map_err(io_error)?;
+        for folder in [&session, &temp, &tables] {
+            fs::create_dir(folder).map_err(io_error)?;
+        }
+        let log = fs::File::create_new(session.join("startup.log")).map_err(io_error)?;
+        let base = paths().v1.join("exchange");
         let pinned = Pinned::new(base.clone())?;
         pinned.reclaim();
         let replay = bench::import(&session)?;
-        let child = python()?
+        let mut cmd = python(&temp)?;
+        cmd.args(["main.py", "worker", "--desktop-workspace"])
+            .arg(&paths().root)
+            .arg("--desktop-session")
+            .arg(&sid);
+        #[cfg(feature = "portable")]
+        let commit = match fs::read_to_string(home().join("engine-commit.txt")) {
+            Ok(value) => value,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(io_error(e)),
+        };
+        #[cfg(not(feature = "portable"))]
+        let commit = std::env::var("TM1_SOURCE_REVISION").unwrap_or_default();
+        if !commit.trim().is_empty() {
+            cmd.arg("--desktop-engine-commit").arg(commit.trim());
+        }
+        let child = cmd
             .kill_on_drop(true)
             .env("TM1_FIELD_EXCHANGE_ROOT", base)
-            .args(["main.py", "worker", "--job-store"])
+            .arg("--job-store")
             .arg(session.join("jobs"))
             .arg("--native-library")
             .arg(libraries().join("_tm1_solver.pyd"))
@@ -324,7 +330,16 @@ impl Worker {
             .as_array()
             .ok_or("计算服务缺少操作清单")?;
         if hello["protocol"] != PROTOCOL
+            || operations.contains(&json!("job.submit"))
             || [
+                "history.submit",
+                "history.list",
+                "history.lookup",
+                "history.open",
+                "history.parameters",
+                "history.set_hidden",
+                "history.resume_check",
+                "history.rebuild",
                 "case.preview_grid",
                 "geometry.export_lattice_mesh",
                 "result.export_surface_mesh",
@@ -397,21 +412,30 @@ impl Worker {
         let grid = self
             .rpc("case.preview_grid", json!({"config":config}))
             .await?;
-        let job = self
-            .rpc("job.status", json!({"job_id":record["job_id"]}))
+        let key = record["idempotency_key"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("run-"))
+            .ok_or("基准请求无效")?;
+        let item = self
+            .rpc("history.lookup", json!({"request_id":key}))
             .await?;
-        if job["state"] != "completed"
-            || job["job_id"] != record["job_id"]
-            || job["route"] != "run.full"
-        {
+        if item["state"] != "completed" || item["job_id"] != record["job_id"] {
             return Err("基准任务身份不符".into());
         }
-        let path = PathBuf::from(job["outputs"]["metrics"].as_str().ok_or("缺少基准指标")?);
-        if path.file_name().is_none_or(|f| f != "metrics.json") {
-            return Err("基准指标无效".into());
+        let opened = self
+            .rpc(
+                "history.open",
+                json!({"job_id":item["job_id"],"row_version":item["row_version"]}),
+            )
+            .await?;
+        if opened["resolved"] != config
+            || opened["request_id"] != key
+            || opened["session_id"] != record["session_id"]
+        {
+            return Err("基准任务参数不符".into());
         }
-        self.out = path.parent().ok_or("基准目录无效")?.to_owned();
-        self.job = job;
+        self.out = self.session.join("replay");
+        self.job = json!({"job_id":item["job_id"],"state":"completed","route":"run.full","summary":{"converged":opened["item"]["converged"]}});
         self.inlets_k = Some(temperatures);
         self.report = json!({"warnings":[]});
         Ok(json!({"job":self.status(),"topology":topology,"grid":grid,"config":config}))
@@ -522,6 +546,9 @@ impl Worker {
                 "block.too_large" => "场数据超过 64 MiB，请减小网格",
                 "result.invalid" => "结果数据无效",
                 "result.identity_mismatch" => "结果与指标不匹配",
+                "history.resume_rejected" => "暂时无法恢复，请核对检查点及计算版本后重试",
+                "history.conflict" => "任务状态已改变，请重新核对",
+                "history.invalid" => "历史记录无效，请检查保存的文件",
                 "block.io" => "交换文件读写失败",
                 "block.busy" => "交换空间不足，请稍后重试",
                 "geometry.not_3d" => "二维算例没有三维晶格",
@@ -683,35 +710,42 @@ impl Worker {
         }
         Ok(snapshot)
     }
+    #[cfg(test)]
     pub async fn start_run(&mut self, revision: u32, config: Value) -> Reply<Value> {
+        self.start_run_from(revision, config, json!({"kind":"file","label":"test.json"}))
+            .await
+    }
+    pub async fn start_run_from(
+        &mut self,
+        revision: u32,
+        config: Value,
+        source: Value,
+    ) -> Reply<Value> {
         if self.active() {
             return Err("已有计算任务".into());
         }
         let mut snapshot = self.checked(revision, config).await?;
         self.discard_all().await?;
         self.report = snapshot["report"].take();
-        self.submit("run.full", json!({"config":snapshot["resolved"]}))
-            .await
+        self.submit(json!({"kind":"full", "config":snapshot["config"], "resolved":snapshot["resolved"], "source":source,
+             "grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},"preflight_warnings":self.report["warnings"]})).await
     }
-    async fn submit(&mut self, route: &str, mut args: Value) -> Reply<Value> {
-        // A resume submits only a checkpoint. Keep the original inlet pair.
-        let temperatures = if route == "run.resume" {
+    async fn submit(&mut self, mut args: Value) -> Reply<Value> {
+        let resume = args["kind"] == "resume";
+        let temperatures = if resume {
             self.inlets_k.ok_or("缺少原始入口温度")?
         } else {
             inlets(&args["config"])?
         };
-        let key = format!("run-{}", self.seq);
-        let out = self.session.join(&key);
-        args["output_dir"] = json!(out);
-        args["checkpoint_interval_s"] = json!(60);
-        let submitted = self
-            .rpc(
-                "job.submit",
-                json!({"route":route,"idempotency_key":key,"cpu_limit":1,"args":args}),
-            )
-            .await?;
-        self.resume_origin = (route == "run.resume").then(|| self.job.take());
-        self.job = submitted;
+        let key = uuid()?;
+        let out = self.session.join(format!("run-{key}"));
+        args["request_id"] = json!(key);
+        let mut submitted = self.rpc("history.submit", args).await?;
+        if submitted["created"] != true || !submitted["job"]["job_id"].is_string() {
+            return Err("计算请求标识不匹配".into());
+        }
+        self.resume_origin = resume.then(|| self.job.take());
+        self.job = submitted["job"].take();
         self.inlets_k = Some(temperatures);
         self.out = out;
         Ok(self.status())
@@ -721,6 +755,12 @@ impl Worker {
             if let Some(mut paused) = self.resume_origin.take() {
                 if matches!(self.job["state"].as_str(), Some("failed" | "interrupted")) {
                     paused["resume_failed"] = json!(true);
+                    if let Some(dir) = paused["outputs"]["checkpoint"]
+                        .as_str()
+                        .and_then(|s| Path::new(s).parent())
+                    {
+                        self.out = dir.to_owned();
+                    }
                     self.job = paused;
                 }
             }
@@ -744,13 +784,19 @@ impl Worker {
             return Err("尚无任务".into());
         }
         if action == "resume" && self.job["state"] == "paused" {
-            let file = self.job["outputs"]["checkpoint"]
-                .as_str()
-                .ok_or("未找到检查点")?
-                .to_owned();
-            return self
-                .submit("run.resume", json!({"checkpoint_file":file}))
-                .await;
+            let request_id = self
+                .out
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("run-"))
+                .ok_or("原始运行标识无效")?;
+            let parent = self
+                .rpc("history.lookup", json!({"request_id":request_id}))
+                .await?;
+            if parent["job_id"] != self.job["job_id"] || parent["state"] != "paused" {
+                return Err("未找到暂停的任务".into());
+            }
+            return self.submit(json!({"kind":"resume","parent_job_id":parent["job_id"],"parent_row_version":parent["row_version"]})).await;
         }
         if !matches!(action, "status" | "pause" | "cancel") {
             return Err("无效的任务操作".into());
@@ -1068,7 +1114,7 @@ impl Worker {
 mod tests {
     use super::*;
     fn mock_worker() -> Worker {
-        let dir = home().join("tmp");
+        let dir = paths().v1.join("tmp");
         fs::create_dir_all(&dir).unwrap();
         let child = Command::new("cmd.exe")
             .args(["/d", "/q", "/c", "for /l %i in (1,1,128) do @pause >nul"])

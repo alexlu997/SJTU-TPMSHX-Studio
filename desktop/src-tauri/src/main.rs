@@ -5,10 +5,12 @@ mod case_file;
 mod engine;
 mod mesh;
 mod tree;
-use engine::{home, Reply, Worker};
+mod workspace;
+use engine::{Reply, Worker};
 use serde_json::{json, Value};
 use tauri::{ipc::Response, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::Mutex;
+use workspace::paths;
 
 use std::time::Duration;
 use tokio::{
@@ -38,7 +40,7 @@ impl Session {
             let mut guard = self.worker.lock().await;
             if let Some(mut worker) = guard.take() {
                 worker.shutdown().await;
-            } else if let Ok(pin) = block::Pinned::new(home().join("exchange")) {
+            } else if let Ok(pin) = block::Pinned::new(paths().v1.join("exchange")) {
                 pin.reclaim()
             }
         })
@@ -48,7 +50,7 @@ impl Session {
             let _ = timeout(Duration::from_secs(2), async {
                 let mut guard = self.worker.lock().await;
                 drop(guard.take());
-                if let Ok(pin) = block::Pinned::new(home().join("exchange")) {
+                if let Ok(pin) = block::Pinned::new(paths().v1.join("exchange")) {
                     pin.reclaim()
                 }
             })
@@ -99,10 +101,13 @@ async fn connect(app: tauri::AppHandle, session: State<'_, Session>) -> Reply<Va
         *service = Some(worker);
     }
     let worker = service.as_ref().unwrap();
-    Ok(json!({"generation":worker.generation,"hello":worker.hello,"cases":worker.cases}))
+    Ok(
+        json!({"workspace_mode":paths().mode,"workspace_id":paths().id,"generation":worker.generation,"hello":worker.hello,"cases":worker.cases}),
+    )
 }
 #[tauri::command]
 async fn simulate(
+    source: Value,
     config: Value,
     revision: u32,
     generation: u32,
@@ -111,7 +116,7 @@ async fn simulate(
     session
         .current(generation)
         .await?
-        .start_run(revision, config)
+        .start_run_from(revision, config, source)
         .await
 }
 #[tauri::command]
@@ -292,7 +297,7 @@ async fn show_files(
         .show_files(job_id.as_deref())
 }
 fn self_check() -> bool {
-    std::env::args_os().any(|a| a == "--self-check")
+    paths().check
 }
 #[tauri::command]
 async fn probe_transport() -> Reply<Response> {
@@ -310,12 +315,21 @@ fn record_check(app: tauri::AppHandle, report: Value) -> Reply<()> {
     if !self_check() {
         return Err("仅用于界面测试".into());
     }
-    std::fs::write(home().join("self-check.json"), report.to_string())
+    let mut report = report;
+    report["workspace_id"] = json!(paths().id);
+    report["workspace_mode"] = json!(paths().mode);
+    std::fs::File::create_new(paths().v1.join("self-check.json"))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, report.to_string().as_bytes()))
         .map_err(|e| e.to_string())?;
     app.exit(if report["passed"] == true { 0 } else { 1 });
     Ok(())
 }
 fn main() {
+    if let Err(e) = workspace::init() {
+        workspace::fail(&e)
+    }
+    // Give the WebView its own profile even if the parent set a global override.
+    std::env::remove_var("WEBVIEW2_USER_DATA_FOLDER");
     bench::init();
     let app = tauri::Builder::default()
         .manage(Session::default())
@@ -343,10 +357,11 @@ fn main() {
             record_check
         ])
         .setup(|app| {
-            let data = home().join("webview");
-            std::fs::create_dir_all(&data)?;
+            let data = paths().v1.join("webview");
+
             let builder =
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .initialization_script(format!("window.__TM1_WORKSPACE__='{}';", paths().id));
             let builder = if self_check() {
                 builder
                     .visible(false)
@@ -421,7 +436,7 @@ mod tests {
     }
     fn exchange_file(id: &str) -> std::path::PathBuf {
         assert!(block::token(id));
-        std::fs::read_dir(home().join("exchange"))
+        std::fs::read_dir(paths().v1.join("exchange"))
             .unwrap()
             .map(|entry| entry.unwrap().path().join(format!("{id}.bin")))
             .find(|p| p.is_file())

@@ -1,10 +1,14 @@
-use crate::engine::{home, Reply};
+use crate::{
+    block::Pinned,
+    engine::Reply,
+    workspace::{paths, pin_chain},
+};
 use serde_json::{json, Value};
 use std::{
     fs,
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Mutex, OnceLock},
     time::Instant,
 };
@@ -20,7 +24,7 @@ use windows_sys::Win32::{
 static START: OnceLock<Instant> = OnceLock::new();
 static SPANS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 pub fn init() {
-    if !crate::self_check() && std::env::args_os().any(|a| a == "--benchmark") {
+    if paths().benchmark {
         START.set(Instant::now()).unwrap()
     }
 }
@@ -46,22 +50,46 @@ pub fn mode() -> &'static str {
         "startup"
     }
 }
-// Read only a completed, operator-selected job. Never attach a Worker to the original store.
+// A replay is confined to the selected lab. Ignore all output paths in the record.
 pub fn import(session: &Path) -> Reply<Option<Value>> {
-    if !enabled() || mode() != "job" {
+    let Some(path) = &paths().job else {
         return Ok(None);
+    };
+    let runs = paths().v1.join("runs");
+    let mut parts = path.strip_prefix(&runs).map_err(|_| "基准路径无效")?.iter();
+    let sid = parts.next().ok_or("缺少会话")?;
+    if parts.next().is_none_or(|s| s != "jobs") || parts.count() != 2 {
+        return Err("基准路径无效".into());
     }
-    let mut args = std::env::args_os();
-    let path = args
-        .find(|a| a == "--job")
-        .and_then(|_| args.next())
-        .map(PathBuf::from)
-        .ok_or("缺少基准任务路径")?;
-    copy_job(session, &path).map(Some)
+    let mut record = read_job(path)?;
+    let key = record["idempotency_key"].as_str().ok_or("基准标识无效")?;
+    if !key.starts_with("run-")
+        || key.len() != 40
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|p| p.to_str())
+            != record["job_id"].as_str()
+    {
+        return Err("基准标识无效".into());
+    }
+    let source = runs.join(sid).join(key);
+    let _pins = pin_chain(&source)?;
+    let src = Pinned::new(source)?;
+    let dst = session.join("replay");
+    fs::create_dir(&dst).map_err(|e| e.to_string())?;
+    for name in ["metrics.json", "results.h5"] {
+        src.copy_to(name, &dst)?;
+    }
+    record["session_id"] = json!(sid);
+    Ok(Some(record))
 }
-fn copy_job(session: &Path, path: &Path) -> Reply<Value> {
+fn read_job(path: &Path) -> Reply<Value> {
     let dir = path.parent().ok_or("基准任务路径无效")?;
-    let read = |name: &str| fs::read(dir.join(name)).map_err(|e| e.to_string());
+    let _pins = pin_chain(dir)?;
+    let pin = Pinned::new(dir.into())?;
+    let read = |name: &str| pin.read_bounded(name);
     let raw = read("job.json")?;
     let record: Value = serde_json::from_slice(&raw).map_err(|_| "基准任务无效")?;
     let terminal: Value =
@@ -90,10 +118,6 @@ fn copy_job(session: &Path, path: &Path) -> Reply<Value> {
     {
         return Err("基准日志与结果身份不符".into());
     }
-    let dst = session.join("jobs/replay");
-    fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
-    fs::write(dst.join("job.json"), raw).map_err(|e| e.to_string())?;
-    fs::write(dst.join("events.jsonl"), events).map_err(|e| e.to_string())?;
     Ok(record)
 }
 #[cfg(test)]
@@ -101,7 +125,9 @@ mod tests {
     use super::*;
     #[test]
     fn replay_checks_the_terminal_event_before_copying() {
-        let base = home().join(format!("tmp/replay-test-{}", std::process::id()));
+        let base = paths()
+            .v1
+            .join(format!("tmp/replay-test-{}", std::process::id()));
         let src = base.join("source");
         let dst = base.join("session");
         fs::create_dir_all(base.parent().unwrap()).unwrap();
@@ -115,17 +141,12 @@ mod tests {
         fs::write(src.join("terminal.json"), terminal.to_string()).unwrap();
         let event = |id: &str| json!({"type":"state","job_id":id,"data":terminal}).to_string();
         fs::write(&log, event("run")).unwrap();
-        assert!(copy_job(&dst, &job).is_err());
+        assert!(read_job(&job).is_err());
         fs::write(&log, event("stale") + "\n").unwrap();
-        assert!(copy_job(&dst, &job).is_err());
+        assert!(read_job(&job).is_err());
         assert!(!dst.exists());
         fs::write(&log, event("run") + "\n").unwrap();
-        assert_eq!(copy_job(&dst, &job).unwrap(), record);
-        assert_eq!(
-            fs::read(dst.join("jobs/replay/events.jsonl")).unwrap(),
-            fs::read(log).unwrap()
-        );
-        fs::remove_dir_all(base).unwrap();
+        assert_eq!(read_job(&job).unwrap(), record);
     }
 }
 fn rss(handle: RawHandle) -> Option<usize> {
@@ -214,8 +235,15 @@ pub fn record_bench(app: tauri::AppHandle, report: Value) -> Reply<()> {
     if !enabled() {
         return Err("未启动性能测试".into());
     }
-    let file = home().join(format!("benchmark-{}.json", std::process::id()));
-    fs::write(file, report.to_string()).map_err(|e| e.to_string())?;
+    let mut report = report;
+    report["workspace_id"] = json!(paths().id);
+    report["workspace_mode"] = json!(paths().mode);
+    let file = paths()
+        .v1
+        .join(format!("benchmark-{}.json", std::process::id()));
+    fs::File::create_new(file)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, report.to_string().as_bytes()))
+        .map_err(|e| e.to_string())?;
     app.exit(if report["passed"] == true { 0 } else { 1 });
     Ok(())
 }

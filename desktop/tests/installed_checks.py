@@ -3,12 +3,12 @@ import argparse
 import ctypes as ct
 from ctypes import wintypes as wt
 import json
-import os
 from pathlib import Path
 import subprocess
 from time import monotonic, sleep
 
-from verify_kit import HERE, OUTPUT, REPORTS, SETUP, SOURCE, copy_stage, inventory, sha
+from verify_kit import HERE, OUTPUT, REPORTS, SETUP, SOURCE, copy_stage, inventory
+from workspace_lab import Lab
 
 K = ct.WinDLL('kernel32', use_last_error=True)
 U = ct.WinDLL('user32', use_last_error=True)
@@ -113,28 +113,20 @@ def wait(fn, timeout=15):
     raise TimeoutError(fn)
 
 
-def clean_env():
-    env = {k: v for k, v in os.environ.items() if k.upper() in {
-        'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'TEMP', 'TMP', 'USERNAME', 'USERPROFILE', 'LOCALAPPDATA',
-        'APPDATA', 'COMSPEC', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMDATA', 'NUMBER_OF_PROCESSORS'}}
-    env['PATH'] = os.environ['SYSTEMROOT'] + r'\System32'
-    return env
-
-
 def install(label):
-    dest = OUTPUT / 'sandbox' / f'{label} {sha(SETUP)[:10]}'
-    dest.parent.mkdir(exist_ok=True)
+    dest = Lab.create(OUTPUT, label).app
     REPORTS.mkdir(exist_ok=True)
     assert not dest.exists(), dest
-    subprocess.run(f'"{SETUP}" /S /D={dest}', cwd=HERE, env=clean_env(), check=True, timeout=90)
+    subprocess.run(f'"{SETUP}" /S /D={dest}', cwd=HERE, env=Lab(dest).env, check=True, timeout=90)
     assert inventory(dest) == inventory(SOURCE)
     return dest
 
 
 def measure(dest, name, args):
     start = monotonic()
-    proc = subprocess.Popen([dest / 'TM1.exe', '--benchmark', *args], cwd=dest, env=clean_env())
-    out = dest / f'benchmark-{proc.pid}.json'
+    lab = Lab(dest)
+    proc = subprocess.Popen([*lab.command, '--benchmark', *args], cwd=dest, env=lab.env)
+    out = lab.v1 / f'benchmark-{proc.pid}.json'
     samples = []
     active = 0
     try:
@@ -151,13 +143,14 @@ def measure(dest, name, args):
             proc.kill()
             proc.wait(timeout=5)
     data = json.loads(out.read_text(encoding='utf8'))
+    lab.check(data)
     data.update(probe=samples, foregroundSamples=active, destination=str(dest), file=out.name, exit=proc.returncode)
     print(name, data.get('error'), data.get('startup', {}).get('sinceMainMs'), data.get('field', {}).get('throughRafMs'),
           data.get('shell', {}).get('rafFps'), [(x['triangles'], x['rafFps']) for x in data.get('latticeRotation', [])],
           'probe', sum(s[1] for s in samples), len(samples), flush=True)
     (REPORTS / f'{name}.json').write_text(json.dumps(data, indent=2), encoding='utf8')
     assert data['passed'] and proc.returncode == 0, data.get('error')
-    assert not children(proc.pid) and not any((dest / 'exchange').iterdir())
+    assert not children(proc.pid) and not any((lab.v1 / 'exchange').iterdir())
     if name in ('scene', 'diamond'):
         assert ('Gyroid' if name == 'scene' else 'Diamond') in data['label']
         assert [row['detail'] for row in data['recolor']] == ['低', '中', '高']
@@ -176,11 +169,11 @@ def profile_io(dest, jobs):
     for name, path in jobs:
         row = json.loads(subprocess.check_output([dest/'engine/python/python.exe', '-B', '-c',
                                                  (HERE/'profile_io.py').read_text(encoding='utf8'), str(path)],
-                                                cwd=dest, env=clean_env(), timeout=30))
+                                                cwd=dest, env=Lab(dest).env, timeout=30))
         actual = json.loads((REPORTS/f'{name}.json').read_text(encoding='utf8'))
         assert (row['job'], row['result'], row['size']) == (actual['job']['id'], actual['job']['result'],
                                                            actual['field']['bytes'])
-        assert not any((dest/'exchange').iterdir())
+        assert not any((Lab(dest).v1/'exchange').iterdir())
         rows.append(row)
     (REPORTS/'io.json').write_text(json.dumps(rows, indent=2), encoding='utf8')
 
@@ -210,4 +203,7 @@ if __name__ == '__main__':
         measure(dest, 'diamond', ['--diamond'])
     else:
         cases = [(name, path.resolve(strict=True)) for name, path in zip(('air72', 'air156'), args.job, strict=True)]
-        benchmarks(deploy('性能验收'), cases)
+        lab = Lab(cases[0][1].parents[6] / 'app')
+        assert inventory(lab.app) == inventory(SOURCE)
+        assert all(path.is_relative_to(lab.v1 / 'runs') for _, path in cases)
+        benchmarks(lab.app, cases)

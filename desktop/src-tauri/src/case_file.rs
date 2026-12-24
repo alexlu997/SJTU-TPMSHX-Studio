@@ -82,7 +82,7 @@ pub async fn choose(window: &tauri::WebviewWindow, save: bool) -> Reply<Option<P
     .map_err(|_| "系统文件选择失败")?
 }
 
-fn check_path(path: &Path) -> Reply<()> {
+pub(crate) fn local_path(path: &Path) -> Reply<()> {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return Err(INVALID.into());
     };
@@ -93,9 +93,6 @@ fn check_path(path: &Path) -> Reply<()> {
     // Accept removable disks, fixed disks and RAM disks.
     if !path.is_absolute()
         || !matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 6)
-        || !path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
         || path.components().skip(1).any(|c| {
             matches!(c, Component::ParentDir)
                 || c.as_os_str().encode_wide().any(|v| v == 58 || v == 0)
@@ -103,14 +100,16 @@ fn check_path(path: &Path) -> Reply<()> {
     {
         return Err(INVALID.into());
     }
-    let stem = path.file_name().ok_or(INVALID)?.to_string_lossy();
+    Ok(())
+}
+pub(crate) fn device_name(stem: &str) -> bool {
     let first = stem
         .split('.')
         .next()
         .unwrap()
         .trim_end()
         .to_ascii_uppercase();
-    if matches!(
+    matches!(
         first.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) || (first.starts_with("COM") || first.starts_with("LPT"))
@@ -118,6 +117,13 @@ fn check_path(path: &Path) -> Reply<()> {
         && first.ends_with([
             '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³',
         ])
+}
+fn check_path(path: &Path) -> Reply<()> {
+    local_path(path)?;
+    if !path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+        || device_name(&path.file_name().ok_or(INVALID)?.to_string_lossy())
     {
         return Err(INVALID.into());
     }
@@ -346,7 +352,7 @@ mod tests {
     }
     #[test]
     fn local_file_boundary() {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::workspace::paths().v1.join("tmp").join(format!(
             "算例 验收 {:x}",
             RandomState::new().hash_one("tm1")
         ));

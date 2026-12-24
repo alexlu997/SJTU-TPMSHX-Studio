@@ -152,7 +152,10 @@ def stage(*, stage_only=False):
                    cwd=ROOT, check=True)
     nsis = None if stage_only else find_nsis()
     output = OUTPUT / tag
-    output.mkdir(parents=True, exist_ok=False)
+    # Offline tests can create the isolated lab before the first staging run.
+    if not (stage_only and output.is_dir() and not output.is_junction() and not output.is_symlink()
+            and list(output.iterdir()) == [output / 'sandbox'] and (output / 'sandbox').is_dir()):
+        output.mkdir(parents=True, exist_ok=False)
     kit = output / 'stage'
     engine = kit / 'engine'
     stage_python(engine / 'python')

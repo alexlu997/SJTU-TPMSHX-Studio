@@ -1,6 +1,6 @@
 # TM1 Next desktop for Windows x64
 
-Use this kit for local verification only. Do not redistribute it or use its results for design decisions. It requires WebView2 and a writable installation directory. Use WebGL 2 for 3D views. The kit has no AI client or optimization service.
+Use this kit for local verification only. Do not redistribute it or use its results for design decisions. It requires WebView2 and a writable local user workspace. Use WebGL 2 for 3D views. The kit has no AI client or optimization service.
 
 ## Migration boundary
 
@@ -35,7 +35,7 @@ node --test tests/geometry.test.mjs
 (cd .. && "$PY" -m ruff check . && "$PY" -m pytest -q desktop/tests/test_engine.py)
 ```
 
-Omit `--offline` for an empty dependency cache. The Desktop CI job builds the frontend, runs the Node and Rust unit tests, checks the portable feature and runs Ruff. It does not need a Python engine environment, published libraries or packaging tools. The ignored `real_engine` test and the Python integration tests need all four published libraries. Run `cargo run --locked` in `src-tauri/` for the development host.
+Omit `--offline` for an empty dependency cache. The Desktop CI job builds the frontend, runs the Node and Rust unit tests, checks the portable feature and runs Ruff. It does not need a Python engine environment, published libraries or packaging tools. The ignored `real_engine` test and the Python integration tests need all four published libraries. The debug host requires a marked test lab. Use the portable checks below for a full launch.
 
 ## Build and verify a local kit
 
@@ -59,6 +59,7 @@ For a portable check, use these commands in the same environment from `desktop/`
 ```bash
 "$PY" -B packaging/stage.py --stage-only
 "$PY" -B tests/verify_kit.py --stage-only
+"$PY" -B tests/workspace_checks.py
 "$PY" -B tests/reliability.py --stage-only
 "$PY" -B tests/case_roundtrip.py
 "$PY" -B tests/case_editor.py
@@ -81,9 +82,17 @@ Enter domain lengths and port dimensions in mm and absolute pressure in kPa. The
 
 A port direction sets both faces. The transverse axes are Y/Z for X flow, X/Z for Y flow and X/Y for Z flow. Each local window keeps its center and width if you change the domain. Check both ends before you change to 2D. Set each Z direction explicitly. In a locked grid, enter Nz when you change to 3D. Clear an optional solver value to use the engine default.
 
+## Local workspace
+
+A normal release uses %LOCALAPPDATA%\TM1-Next for the current user. Only one instance can open this workspace. Windows releases the lock when the process exits. Keep the lock file. Close TM1 before you back up the entire workspace. The v1 directory contains history.sqlite3, runs, webview, exchange and tmp. Each connection has its own session directory. Each submission has a new request UUID. A resume adds an attempt to the original entry.
+
+This version stores submitted runs and checkpoints. Its history panel displays the current session only. Save unsubmitted edits to a case file. The app does not import runs from older installations.
+
+The test launchers create a separate sandbox/<lab>/app and sandbox/<lab>/data. They pass --test-workspace and a matching TM1_DESKTOP_TEST_NONCE from the lab marker. Check the workspace ID on connection. An unattended second instance exits with code 3. The workspace check also exercises the native warning with --test-dialog.
+
 ## Run a case
 
-1. Install into a new writable folder. Start `TM1.exe` there. Keep `engine/` beside it. Back up `runs/` before you remove the installation.
+1. Start TM1.exe. Keep the engine directory and the build records beside it. The installation folder can be read-only.
 2. Choose an Air or Shanghai preset. The engine recommends grid counts for the topology, cell size and wall thickness. If you change any count, the grid stays fixed. Select `重算推荐` to update only the grid. Select `还原预设` to restore the original preset and automatic grid. In 2D, Nz stays at 1.
 3. Focus a compact numeric input to see its full precision. The display does not round solver inputs. Below 1120 CSS pixels, open the history or inspector drawer from the header. Press Escape to close it. Compare the physical ports with the solver grid. A dashed outline marks a hidden port. The openings do not snap to grid nodes. In 3D, inspect the lattice and select phase S, A or B and the sampling detail. The lattice is not the solver grid. The port layout tiles two wall contours per period at z = 0, y = H and x = L (only z = 0 in 2D). Each exterior arrow shows only the flow direction at one physical opening. It points toward the inlet center or away from the outlet center. No arrow implies a path inside the exchanger. The setup lattice uses port tints, not a temperature scale. The port switch controls both annotations and tints.
 4. Run the case. Check convergence, physical checks, applicability and design qualification separately. Both Shanghai examples can converge but fail applicability. Inspect the diagnostics.
@@ -109,10 +118,10 @@ The desktop checks idle Workers every 250 ms and detects EOF during RPCs. Reconn
 
 Run these scripts separately after packaging. Give `tests/installed_checks.py --job <air72-job.json> <air156-job.json>` two paths to completed `run.full` job files. Keep `events.jsonl` and `terminal.json` beside each `job.json` and keep the original absolute output paths valid. Run `tests/reliability.py` only on a disposable installation. It uses Node 22, a temporary loopback debugger in the isolated WebView2 profile and process-specific Windows messages. Its scale tests use device emulation, not system settings.
 
-Use a visible, unobstructed window for benchmarks. Do not combine `--benchmark` and `--self-check`. Benchmark mode requests a topmost window and writes `benchmark-<pid>.json`. It does not hash payloads or read back pixels. WebView focus does not prove keyboard foreground ownership. Record OS cache conditions separately.
+Use tests/installed_checks.py in a marked lab. The modes below require the launcher arguments and environment. Use a visible, unobstructed window for benchmarks. Do not combine `--benchmark` and `--self-check`. Benchmark mode requests a topmost window and writes `benchmark-<pid>.json`. It does not hash payloads or read back pixels. WebView focus does not prove keyboard foreground ownership. Record OS cache conditions separately.
 
 - `TM1.exe --benchmark`: measure startup through grid preview and focus, including the Worker handshake. Use a new profile for a cold run and the same profile for warm runs.
-- `TM1.exe --benchmark --job <job.json>`: copy the selected job and event log to a private store and measure result export and transport. Do not count this as a solve.
+- `TM1.exe --benchmark --job <job.json>`: select a completed full job in the same test workspace. Check the terminal event, copy the fixed result files and measure result export and transport. Do not count this as a solve.
 - `TM1.exe --benchmark --diamond`: solve Shanghai Diamond 3D and measure three levels of lattice detail.
 - `TM1.exe --benchmark --scene`: solve Shanghai 3D and alternate fields, phases, cuts and views for 30 rounds. Do not sum per-process working sets. They include shared memory and do not measure GPU memory.
 

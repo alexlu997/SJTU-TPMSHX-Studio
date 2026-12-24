@@ -87,7 +87,7 @@ def requests(ui, report, dim, mass):
             cfg['geometry']['Lz_m'] = None
         else:
             cfg['fluid_A']['T_in_K'], cfg['fluid_A']['P_in_Pa'] = value
-        path = ui.dest/f'边界 {dim}d-{mass or "V"}-{name}.json'
+        path = ui.files/f'边界 {dim}d-{mass or "V"}-{name}.json'
         write(path, cfg)
         initial = sha(path)
         form = "[text('.project'),grid(),[...document.querySelectorAll('.number input')].map(e=>e.value)]"
@@ -107,7 +107,7 @@ def requests(ui, report, dim, mass):
         assert initial == sha(path)
         report['requests'].append(dict(dim=dim, mass=mass, test=name, value=value, message=message, ms=elapsed(start)))
         clean(ui)
-    path = ui.dest/f'非有限 {dim}d-{mass or "V"}.json'
+    path = ui.files/f'非有限 {dim}d-{mass or "V"}.json'
     doc = fixture(dim, 'sco2-water', mass)
     write(path, doc)
     raw = path.read_text(encoding='utf-8').replace('"T_in_K": 350.0', '"T_in_K": 1e999')
@@ -125,7 +125,7 @@ def requests(ui, report, dim, mass):
 def runtime(ui, report, dim, mass):
     cfg = fixture(dim, 'sco2-sco2', mass)
     cfg['fluid_A']['P_in_Pa'] = 7900000.
-    path = ui.dest/f'运行边界 {dim}d-{mass or "V"}.json'
+    path = ui.files/f'运行边界 {dim}d-{mass or "V"}.json'
     write(path, cfg)
     open_document(ui, path, cfg)
     row = dict(dim=dim, mass=mass)

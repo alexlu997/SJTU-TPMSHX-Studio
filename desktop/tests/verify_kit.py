@@ -9,6 +9,7 @@ import subprocess
 from time import perf_counter
 
 from test_engine import check_webview
+from workspace_lab import Lab
 
 HERE = Path(__file__).resolve().parent
 TAG = os.environ.get('TM1_DESKTOP_TAG', 'local')
@@ -27,9 +28,7 @@ def inventory(root):
 
 
 def copy_stage(label):
-    dest = OUTPUT / 'sandbox' / (label + ' ' + sha(SOURCE/'TM1.exe')[:10])
-    if dest.exists():
-        raise FileExistsError(dest)
+    dest = Lab.create(OUTPUT, label).app
     shutil.copytree(SOURCE, dest)
     source = inventory(SOURCE)
     assert inventory(dest) == source
@@ -41,14 +40,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--stage-only', action='store_true')
     portable = parser.parse_args().stage_only
-    dest = copy_stage('免安装 验收') if portable else OUTPUT / 'sandbox' / ('本机测试 ' + sha(SETUP)[:10])
-    if not portable and dest.exists():
-        raise FileExistsError(dest)
-    dest.parent.mkdir(exist_ok=True)
-    env = {k: v for k, v in os.environ.items() if k.upper() in {
-        'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'TEMP', 'TMP', 'USERNAME', 'USERPROFILE', 'LOCALAPPDATA',
-        'APPDATA', 'COMSPEC', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMDATA', 'NUMBER_OF_PROCESSORS'}}
-    env['PATH'] = os.environ['SYSTEMROOT'] + r'\System32'
+    dest = copy_stage('免安装 验收') if portable else Lab.create(OUTPUT, '本机测试').app
+    lab = Lab(dest)
+    env = lab.env
     if not portable:
         print('Install:', dest, flush=True)
         subprocess.run(f'"{SETUP}" /S /D={dest}', cwd=HERE, env=env, check=True, timeout=90)
@@ -58,21 +52,23 @@ def main():
         assert not any(p.lower().startswith(('coolprop', 'pyvista', 'vtk', 'scipy', 'native-deps'))
                        or p in {'pack.py', '__pycache__', 'tables', 'runs', 'webview'} for p in member.parts), member
     print('All installed files match the stage:', len(source), flush=True)
-    exe = dest / 'TM1.exe'
+    exe = lab.command[0]
     start = perf_counter()
-    check = subprocess.run([exe, '--self-check'], cwd=dest, env=env, timeout=300)
+    check = subprocess.run([*lab.command, '--self-check'], cwd=dest, env=env, timeout=300)
     elapsed = perf_counter() - start
-    report = json.loads((dest / 'self-check.json').read_text(encoding='utf-8'))
+    report = json.loads((lab.v1 / 'self-check.json').read_text(encoding='utf-8'))
     print('WebView:', report.get('error', 'PASS'), 'exit:', check.returncode, 'elapsed:', elapsed, flush=True)
+    lab.check(report)
+    assert inventory(dest) == source
     assert report['passed'] and check.returncode == 0
-    assert len(list((dest / 'runs').glob('*/run-*/results.h5'))) == 5
-    assert not any((dest / 'exchange').iterdir())
-    audit = subprocess.check_output([dest / 'engine/python/python.exe', '-B', '-c',
-                                     (HERE / 'check_embedded.py').read_text(encoding='utf-8')],
+    assert len(list((lab.v1 / 'runs').glob('*/run-*/results.h5'))) == 5
+    assert not any((lab.v1 / 'exchange').iterdir())
+    audit = subprocess.check_output([dest / 'engine/python/python.exe', '-I', '-B', '-c',
+                                     (HERE / 'check_embedded.py').read_text(encoding='utf-8'), lab.v1],
                                     cwd=dest, env=env, text=True, timeout=90)
     embedded = json.loads(audit)
     print('Embedded checks:', embedded, flush=True)
-    rows, meshes = check_webview(dest)
+    rows, meshes = check_webview(lab.v1)
     REPORTS.mkdir(exist_ok=True)
     (REPORTS / 'comparison.json').write_text(json.dumps(dict(rows=rows, meshes=meshes), indent=2), encoding='utf-8')
     print('History: Air 2D and 3D reloaded with new handles, identical fields, metrics, grids and pixels. Draft retained.')
@@ -100,7 +96,7 @@ def main():
                   'NumPy ships its own libscipy_openblas64 DLL. This BLAS library is not the SciPy Python package.',
                   'No preset property tables. All session table folders and the exchange directory were empty after exit.',
                   '', '## Checks', '',
-                  f'Hidden WebView2 self-check: {elapsed:.2f} s. Raw data: `{dest / "self-check.json"}`.',
+                  f'Hidden WebView2 self-check: {elapsed:.2f} s. Raw data: `{lab.v1 / "self-check.json"}`.',
                   'The installed self-check ran real solves. Separate single-thread direct API calls on the host verified every',
                   'saved field, design array, grid entry, run status, metric and design qualification, and the exact field bytes.', '',
                   '| Case | Fields + design arrays | Metrics | Converged | Design | Field SHA-256 |',

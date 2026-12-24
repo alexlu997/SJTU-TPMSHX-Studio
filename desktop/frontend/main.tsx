@@ -208,7 +208,8 @@ function App() {
       setMsg(paused ? '正在恢复…' : '正在预检…')
       if (!paused) setJob(undefined)
       let s = paused ? await call<Job>('job', {action: 'resume'}) :
-        await call<Job>('simulate', {config:snapshot!.config,revision:snapshot!.revision})
+        await call<Job>('simulate', {config:snapshot!.config,revision:snapshot!.revision,
+          source:source!.kind==='template'?{kind:'template',id:source!.id,label:source!.label}:{kind:'file',label:source!.label}})
       while (['submitted','running'].includes(s.state)) {
         setJob(s)
         setMsg(s.state === 'submitted' ? '正在启动…' : '计算中')

@@ -421,12 +421,12 @@ def check_replay(job_file, benchmark):
         assert item == dict(value=m.value, status=m.status, unit=m.spec.unit)
 
 
-def check_webview(dest):
-    report = json.loads((dest / 'self-check.json').read_text(encoding='utf-8'))
+def check_webview(v1):
+    report = json.loads((v1 / 'self-check.json').read_text(encoding='utf-8'))
     assert report['passed'], report.get('error')
     assert len(report['cases']) == len(SHAPES)
     rows, meshes = [], []
-    files = list((dest / 'runs').glob('*/run-*/metrics.json'))
+    files = list((v1 / 'runs').glob('*/run-*/metrics.json'))
     by_id = {load_metrics(p).source_result_id: p.parent for p in files}
     for i, item in enumerate(report['cases']):
         wire = item['wire']
@@ -444,10 +444,12 @@ def check_webview(dest):
     assert stats['described'] == stats['opened'] == len(meshes) + 1 and stats['pending'] == stats['errors'] == 0
     groups = report['groupTransfers']
     assert groups['described'] == groups['consumed'] + 1 and groups['discarded'] == 1 and not groups['errors']
-    assert not any((dest / 'exchange').iterdir())
-    assert not list((dest / 'runs').glob('*/tables/*'))
+    assert not any((v1 / 'exchange').iterdir())
+    assert not list((v1 / 'runs').glob('*/tables/*'))
     return rows, meshes
 
 
 if __name__ == '__main__':
-    check_webview(DESKTOP)
+    import sys
+    from workspace_lab import Lab
+    check_webview(Lab(sys.argv[1]).v1)

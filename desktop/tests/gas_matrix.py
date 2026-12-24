@@ -26,7 +26,7 @@ def image(ui, pid):
     try:
         buf, size = ct.create_unicode_buffer(32768), wt.DWORD(32768)
         assert win.image(handle, 0, buf, ct.byref(size))
-        assert Path(buf.value).samefile(ui.dest/'engine/python/python.exe')
+        assert Path(buf.value).samefile(ui.app_root/'engine/python/python.exe')
         ui.pids.add(pid)
         return dict(pid=pid, image=buf.value)
     finally:
@@ -35,7 +35,7 @@ def image(ui, pid):
 
 def clean(ui):
     assert not list((ui.run/'tables').rglob('*'))
-    win.wait(lambda: not list((ui.dest/'exchange').glob('*/*.bin')))
+    win.wait(lambda: not list((ui.v1/'exchange').glob('*/*.bin')))
 
 
 def launch(ui, row, action='开始计算'):
@@ -163,7 +163,7 @@ def positive(ui, report, dim, pair, mass='', auto=False, resume=False, photograp
     cfg = fixture(dim, pair, mass, auto)
     if suffix == '-liquid':
         cfg['fluid_B'].update(T_in_K=280., P_in_Pa=8e6)
-    original = ui.dest/(name+'.json')
+    original = ui.files/(name+'.json')
     write(original, cfg)
     start = perf_counter()
     open_document(ui, original, cfg, auto)
@@ -196,7 +196,7 @@ def positive(ui, report, dim, pair, mass='', auto=False, resume=False, photograp
     assert terminal['state'] == 'completed' and ui.js("q('[data-run]').dataset.job") == job.name
     folder = Path(terminal['outputs']['result']).parent
     row['output'] = str(folder)
-    saved = compare_job(folder, cfg, row, checkpoint, ui.dest/'直接恢复'/name)
+    saved = compare_job(folder, cfg, row, checkpoint, ui.files/'直接恢复'/name)
     assert row['status']['converged']
     start = perf_counter()
     row['wire'] = wire(ui, saved, job.name)
@@ -211,8 +211,8 @@ def positive(ui, report, dim, pair, mass='', auto=False, resume=False, photograp
 def exercise(label, run):
     REPORTS.mkdir(exist_ok=True)
     SAMPLES.mkdir(exist_ok=True)
-    report = dict(rows=[], screenshots=[], env=win.clean_env()['PATH'])
     ui = Desktop(copy_stage('免安装 真气体 '+label))
+    report = dict(rows=[], screenshots=[], env=ui.lab.env['PATH'])
     try:
         start = perf_counter()
         ui.start()

@@ -12,6 +12,9 @@ function offline(id:number,message:string){
 window.addEventListener('tm1-exited',e=>offline((e as CustomEvent<number>).detail,'计算服务已退出，请重新连接。'))
 export async function open(){
   const session=await invoke<Session>('connect')
+  if (session.workspace_id!==(window as Window & {__TM1_WORKSPACE__?:string}).__TM1_WORKSPACE__) throw Error('工作区标识不匹配')
+  document.documentElement.dataset.workspaceId=session.workspace_id
+  document.documentElement.dataset.workspaceMode=session.workspace_mode
   generation=session.generation
   return session
 }

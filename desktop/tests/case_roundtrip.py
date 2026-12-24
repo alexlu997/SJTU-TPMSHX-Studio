@@ -102,7 +102,7 @@ def roundtrip(ui, index, shots):
     if index > 4:
         ui.js("document.querySelectorAll('.counts input').forEach((el,i)=>edit(el," + str(grid) + "[i]))")
     ui.until(READY + "&&grid().join()===" + str(grid) + ".join()")
-    path = ui.dest / f'算例 {index + 1}.json'
+    path = ui.files / f'算例 {index + 1}.json'
     assert not path.exists()
     dialog(ui, True, path)
     ui.until("text('.status')==='已另存 JSON'&&!q('.project b')")
@@ -135,7 +135,7 @@ def roundtrip(ui, index, shots):
 
 
 def boundaries(ui, shots):
-    saved = ui.dest / '算例 7.json'
+    saved = ui.files / '算例 7.json'
     digest = sha(saved)
     doc = json.loads(saved.read_text(encoding='utf-8'))
     form = "[text('.project'),grid(),[...document.querySelectorAll('.number input')].map(e=>e.value)]"
@@ -156,7 +156,7 @@ def boundaries(ui, shots):
         ('sco2', json.dumps({**doc, 'fluid_A': {**doc['fluid_A'], 'type': 'sco2', 'P_in_Pa': 7e6}}).encode(), 'fluid_A.P_in_Pa'),
         ('co2', json.dumps({**doc, 'fluid_B': {**doc['fluid_B'], 'type': 'co2', 'T_in_K': 0}}).encode(), 'fluid_B.T_in_K'),
     ]:
-        path = ui.dest / f'拒绝 {key}.json'
+        path = ui.files / f'拒绝 {key}.json'
         path.write_bytes(raw)
         dialog(ui, False, path)
         ui.until("!!q('[role=alert]')")
@@ -168,12 +168,12 @@ def boundaries(ui, shots):
 
 
 def custom(ui, shots):
-    doc = json.loads((ui.dest/'算例 6.json').read_text(encoding='utf-8'))
+    doc = json.loads((ui.files/'算例 6.json').read_text(encoding='utf-8'))
     doc['fluid_A'], doc['fluid_B'] = doc['fluid_B'], doc['fluid_A']
     doc['fluid_A'].pop('u_mps')
     doc['fluid_A']['mass_flow_kg_s'] = .025
     doc['solver']['outer_tol_K'] = .009876543210987
-    source = ui.dest/'水和空气 自定义.json'
+    source = ui.files/'水和空气 自定义.json'
     source.write_text(json.dumps(doc), encoding='utf-8-sig')
     original = sha(source)
     ui.js("edit(q('.counts input'),90)")
@@ -185,7 +185,7 @@ def custom(ui, shots):
     assert ui.js("text('footer').includes('入口 A · 水')&&text('footer').includes('入口 B · 空气')")
     assert ui.js("""q('[aria-label="A 侧入口质量流量"]').value""") == '0.025'
     shots.append(capture(ui, '05-custom-flow'))
-    out = ui.dest/'自定义 另存.json'
+    out = ui.files/'自定义 另存.json'
     dialog(ui, True, out)
     ui.until("text('.status')==='已另存 JSON'")
     exported = json.loads(out.read_text(encoding='utf-8'))

@@ -11,29 +11,33 @@ from uuid import uuid4
 
 import h5py
 
-from installed_checks import (HERE, REPORTS, children, clean_env, install, kill_worker, post, processes,
-                              sha, wait, window)
+from workspace_lab import Lab
+from installed_checks import (HERE, REPORTS, children, install, kill_worker, post, processes,
+                              wait, window)
 from test_engine import check_job_inlets
-from verify_kit import copy_stage
+from verify_kit import copy_stage, sha
 
 
 class Desktop:
     def __init__(self, dest):
-        self.dest = dest
+        self.lab = Lab(dest)
+        self.app_root = dest
+        self.v1 = self.lab.v1
+        self.files = self.lab.files
         self.probe = None
         self.proc = None
         self.pids = set()
 
     def start(self):
-        portfile = self.dest / 'webview/EBWebView/DevToolsActivePort'
+        portfile = self.v1 / 'webview/EBWebView/DevToolsActivePort'
         previous = portfile.stat().st_mtime_ns if portfile.exists() else -1
-        env = {**clean_env(), 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS': '--remote-debugging-port=0'}
-        self.proc = subprocess.Popen([self.dest / 'TM1.exe'], cwd=self.dest, env=env)
+        env = {**self.lab.env, 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS': '--remote-debugging-port=0'}
+        self.proc = subprocess.Popen([*self.lab.command], cwd=self.app_root, env=env)
         self.pids.add(self.proc.pid)
-        self.run = wait(lambda: next((self.dest / 'runs').glob('*-' + str(self.proc.pid)), None))
+        self.run = wait(lambda: next((self.v1 / 'runs').glob('*-' + str(self.proc.pid)), None))
         wait(lambda: portfile.exists() and portfile.stat().st_mtime_ns != previous and portfile.stat().st_size > 0)
         port = portfile.read_text().splitlines()[0]
-        wait(lambda: list((self.dest / 'exchange').glob('*/session.lock')) and children(self.proc.pid))
+        wait(lambda: list((self.v1 / 'exchange').glob('*/session.lock')) and children(self.proc.pid))
         self.probe = subprocess.Popen(['node', str(HERE / 'probe_webview.mjs'), port], cwd=HERE,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf8')
         print('Test page:', self.probe.stdout.readline(), flush=True)
@@ -48,10 +52,15 @@ class Desktop:
           size:s=>{let c=q(s);return [devicePixelRatio,c.clientWidth,c.clientHeight,c.width,c.height]},
         });true''')
         self.until("q('.plan svg')")
-        self.generation = self.js("rpc('connect',{}).then(s=>window.gen=s.generation)")
+        self.identify()
         self.worker = children(self.proc.pid)[0]
         self.pids.add(self.worker)
         print('Connected', self.proc.pid, self.worker, self.run.name, flush=True)
+
+    def identify(self):
+        session = self.js("rpc('connect',{}).then(s=>{window.gen=s.generation;return s})")
+        self.lab.check(session)
+        self.generation = session['generation']
 
     def js(self, expression):
         self.probe.stdin.write(json.dumps(expression)+'\n')
@@ -95,7 +104,7 @@ class Desktop:
             assert post(confirm, 0x111, 6, 0)
         assert self.proc.wait(timeout=15) == 0
         wait(lambda: not self.pids.intersection(processes()), 3)
-        assert not any((self.dest / 'exchange').iterdir())
+        assert not any((self.v1 / 'exchange').iterdir())
         return {'closedPids':sorted(self.pids), 'ms':(monotonic()-start)*1000, 'confirmation':active}
 
     def cleanup(self):
@@ -163,8 +172,9 @@ def probe_dpi(ui):
 @contextmanager
 def peer_session(dest):
     engine = dest / 'engine'
-    store = dest / 'tmp' / 'peer-jobs'
-    env = {**clean_env(), 'TM1_FIELD_EXCHANGE_ROOT': str(dest / 'exchange')}
+    lab = Lab(dest)
+    store = lab.v1 / 'tmp' / 'peer-jobs'
+    env = {**lab.env, 'TM1_FIELD_EXCHANGE_ROOT': str(lab.v1 / 'exchange')}
     with subprocess.Popen([engine/'python/python.exe', '-B', 'main.py', 'worker', '--job-store', store], cwd=engine,
                           env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as peer:
         def rpc(seq, method, params):
@@ -179,7 +189,7 @@ def peer_session(dest):
             hello = rpc(1, 'protocol.hello', dict(client='tests', protocols=['tm1.protocol/1']))
             config = json.loads((engine / 'examples/cases/air_3d.json').read_text())
             mesh = rpc(2, 'geometry.export_lattice_mesh', dict(config=config, phase='S', detail='low'))
-            path = dest / 'exchange' / hello['field_exchange_session'] / (mesh['resource_id']+'.bin')
+            path = lab.v1 / 'exchange' / hello['field_exchange_session'] / (mesh['resource_id']+'.bin')
             digest = sha(path)
             yield path.parent, peer.pid
             assert peer.poll() is None and sha(path) == digest
@@ -190,7 +200,7 @@ def peer_session(dest):
 
 
 def session_dir(ui, peer=None):
-    sessions = [p for p in (ui.dest/'exchange').iterdir() if p != peer]
+    sessions = [p for p in (ui.v1/'exchange').iterdir() if p != peer]
     assert len(sessions) == 1, sessions
     return sessions[0]
 
@@ -199,7 +209,7 @@ def reconnect(ui, peer, child=None):
     before = session_dir(ui, peer)
     history = ui.js("[...document.querySelectorAll('[data-job]')].map(b=>b.dataset.job)")
     form = ui.js("[grid(),text('.project'),[...document.querySelectorAll('.number input')].map(x=>x.value)]")
-    kill_worker(ui.worker, ui.proc.pid, ui.dest)
+    kill_worker(ui.worker, ui.proc.pid, ui.app_root)
     ui.until("button('重新连接')")
     message = ui.js("text('[role=alert]')")
     assert ui.js("!q('[data-job]')")
@@ -215,9 +225,9 @@ def reconnect(ui, peer, child=None):
     ui.js("click('Gyroid')")
     ui.until("text('footer').includes('48 × 24 × 24')&&button('开始计算')&&q('.plan svg')")
     old = ui.generation
-    ui.generation = ui.js("rpc('connect',{}).then(s=>window.gen=s.generation)")
+    ui.identify()
     ui.worker, = children(ui.proc.pid)
-    ui.run = max((ui.dest/'runs').glob('*-' + str(ui.proc.pid)))
+    ui.run = max((ui.v1/'runs').glob('*-' + str(ui.proc.pid)), key=lambda p: p.stat().st_ctime_ns)
     ui.pids.add(ui.worker)
     assert ui.generation != old and not before.exists() and peer.is_dir()
     assert_error(ui, "rpc('job',{action:'status',generation:"+str(old)+"})", '断开')

@@ -3,6 +3,7 @@ import importlib.metadata
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 from time import perf_counter
 
@@ -16,6 +17,24 @@ from tm1.file_io.metrics_io import load_metrics
 
 
 root = Path.cwd().resolve()
+v1 = Path(sys.argv[1]).resolve()
+assert v1 == root.parent / 'data/v1' and root.name == 'app'
+probe = '''
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute('CREATE TABLE checks (value INTEGER)')
+with conn:
+    conn.execute('INSERT INTO checks VALUES (1)')
+conn.execute('INSERT INTO checks VALUES (2)')
+conn.rollback()
+conn.close()
+conn = sqlite3.connect(sys.argv[1])
+assert conn.execute('SELECT * FROM checks').fetchall() == [(1,)]
+conn.close()
+print(sqlite3.sqlite_version)
+'''
+sqlite = subprocess.check_output([sys.executable, '-I', '-B', '-c', probe, v1 / 'tmp/sqlite-probe.db'],
+                                 text=True, timeout=15).strip()
 assert Path(sys.executable).resolve().is_relative_to(root)
 assert all(Path(p).resolve().is_relative_to(root) for p in sys.path), sys.path
 absent = ['pyvista', 'vtk', 'vtkmodules', 'CoolProp', 'scipy']
@@ -35,7 +54,7 @@ assert cold is hot and cache.hits == cache.misses == 1
 assert cache.size_bytes == cold.nbytes and cache.size_bytes > 0
 cache.clear()
 assert cache.size_bytes == 0
-exchange = FieldExchange(root / 'exchange', cap_bytes=cold.nbytes)
+exchange = FieldExchange(v1 / 'exchange', cap_bytes=cold.nbytes)
 try:
     desc = export_lattice_mesh(exchange, cache, config=cfg, phase='S')
     assert desc['byte_length'] == cold.nbytes
@@ -56,8 +75,8 @@ try:
     assert not any(a['byte_length'] for a in ed['arrays'].values())
     assert exchange._reserved_bytes == 0 and not list(exchange.session_dir.glob('*.bin'))
     cache.clear()
-    wire = json.loads(Path('self-check.json').read_text(encoding='utf8'))['cases'][1]['wire']['descriptor']
-    metrics = next(p for p in Path('runs').glob('*/run-*/metrics.json')
+    wire = json.loads((v1 / 'self-check.json').read_text(encoding='utf8'))['cases'][1]['wire']['descriptor']
+    metrics = next(p for p in (v1 / 'runs').glob('*/run-*/metrics.json')
                    if load_metrics(p).source_result_id == wire['result_id'])
     job = dict(job_id=wire['job_id'], route='run.full', state='completed',
                outputs=dict(metrics=metrics, result=metrics.with_name('results.h5')))
@@ -96,8 +115,8 @@ try:
     assert exchange._reserved_bytes == 0 and not list(exchange.session_dir.glob('*.bin'))
 finally:
     exchange.close()
-assert not any((root / 'exchange').iterdir())
-print(json.dumps(dict(packages=packages, absent=absent, geometry_abi=abi, geometry_bytes=cold.nbytes,
+assert not any((v1 / 'exchange').iterdir())
+print(json.dumps(dict(sqlite=sqlite, packages=packages, absent=absent, geometry_abi=abi, geometry_bytes=cold.nbytes,
                       cold_ms=(mid-start)*1000, hot_ms=(end-mid)*1000, result_cache_hits=1,
                       reserved_bytes=exchange._reserved_bytes,
                       checks=['block.busy', 'mesh.too_large', 'empty', 'repeat release', 'cache clear', 'Ts to Ta',

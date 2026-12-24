@@ -101,7 +101,33 @@ impl Pinned {
         f.read_exact(&mut bytes).map_err(|_| ACCESS)?;
         Ok(bytes)
     }
+    pub fn absolute_name(&self) -> Reply<PathBuf> {
+        let resolved = String::from_utf16(&final_name(&self.handle)?).map_err(|_| ACCESS)?;
+        Ok(PathBuf::from(resolved.strip_prefix(r"\\?\").ok_or(ACCESS)?))
+    }
+    pub fn read_bounded(&self, name: &str) -> Reply<Vec<u8>> {
+        let mut buf = Vec::new();
+        let max = 16 * 1024 * 1024;
+        self.child(name, false, false)?
+            .take(max + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| ACCESS)?;
+        if buf.len() as u64 > max {
+            return Err(INVALID.into());
+        }
+        Ok(buf)
+    }
+    pub fn copy_to(&self, name: &str, dst: &Path) -> Reply<()> {
+        let mut src = self.child(name, false, false)?;
+        let mut out = File::create_new(dst.join(name)).map_err(|_| ACCESS)?;
+        std::io::copy(&mut src, &mut out).map_err(|_| ACCESS)?;
+        Ok(())
+    }
     pub fn reclaim(&self) {
+        if self.path != crate::workspace::paths().v1.join("exchange") {
+            return;
+        }
+
         let Ok(entries) = fs::read_dir(&self.path) else {
             return;
         };
@@ -502,7 +528,7 @@ mod tests {
     }
     #[test]
     fn links_and_locks() {
-        let root = crate::home().join(format!("tmp/block-test-{}", std::process::id()));
+        let root = crate::workspace::paths().v1.join("exchange");
         let id = "abcdef0123456789abcdef0123456789";
         let path = root.join(id);
         fs::create_dir_all(&path).unwrap();
@@ -533,6 +559,6 @@ mod tests {
         pin.reclaim();
         assert!(!path.exists());
         drop(pin);
-        fs::remove_dir(root).unwrap();
+        assert!(root.is_dir());
     }
 }

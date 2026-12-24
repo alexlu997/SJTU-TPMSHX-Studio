@@ -368,11 +368,12 @@ def reconnect(ui, report):
     entry(ui, 'fluid-B')
     field(ui, 'fluid_B.T_in_K', 303.5)
     ui.until(APPLY)
-    win.kill_worker(ui.worker, ui.proc.pid, ui.dest)
+    win.kill_worker(ui.worker, ui.proc.pid, ui.app_root)
     ui.until("button('重新连接')&&!button('开始计算')")
     ui.js("click('重新连接')")
     ui.until(APPLY)
     assert ui.js("""q('[data-field="fluid_B.T_in_K"]').value""") == '303.5'
+    ui.identify()
     ui.worker, = win.children(ui.proc.pid)
     ui.pids.add(ui.worker)
     apply(ui)
