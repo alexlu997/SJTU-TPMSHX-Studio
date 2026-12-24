@@ -78,6 +78,29 @@ fn python(temp: &Path) -> Reply<Command> {
     };
     #[cfg(feature = "portable")]
     let mut cmd = Command::new(root().join("python/python.exe"));
+    // The job child inherits this environment. Pass no host credentials or proxy settings.
+    cmd.env_clear();
+    for name in [
+        "SystemRoot",
+        "WINDIR",
+        "SystemDrive",
+        "ComSpec",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    if let Some(win) = std::env::var_os("SystemRoot") {
+        cmd.env("PATH", PathBuf::from(win).join("System32"));
+    }
     cmd.current_dir(root())
         .arg("-B")
         .creation_flags(0x08000000)
@@ -562,6 +585,9 @@ impl Worker {
         } else {
             None
         }
+    }
+    pub async fn thread_list(&mut self) -> Reply<Value> {
+        self.rpc("history.thread_list", json!({})).await
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Reply<Value> {
         if !self.connected {

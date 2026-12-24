@@ -1,9 +1,10 @@
-import {Box, Check, ChevronDown, FileInput, Save, FolderOpen, History, PanelRight, Pause, Play, Square} from 'lucide-react'
+import {FileText,Box, Check, ChevronDown, FileInput, Save, FolderOpen, History, PanelRight, Pause, Play, Square} from 'lucide-react'
 import sjtuLogo from '../assets/sjtu-emblem.svg'
 import {counts, fluids, type Job, type Session, type Case, type Source, type Template} from '../data'
 import type {Selection} from './history'
 
 type Props = {
+  reports:()=>void
   session?: Session
   source?: Source
   config?: Case
@@ -27,7 +28,7 @@ type Props = {
   files: (jobId: string) => void
 }
 
-export function Header({session, source, config, dirty, file, project, setProject, reset, record, selection, job, busy, ready,
+export function Header({reports,session, source, config, dirty, file, project, setProject, reset, record, selection, job, busy, ready,
   message, history, panel, setPanel, run, detach, control, files}: Props) {
   const paused = job?.state === 'paused'
   const running = busy && job && ['submitted','running'].includes(job.state)
@@ -58,6 +59,7 @@ export function Header({session, source, config, dirty, file, project, setProjec
         </div>}
       </div>}
     <div className="grow"/>
+    <button className="to-report" data-mode="report" onClick={reports} title="切换到报告模式"><FileText/>报告模式</button>
     <div role="status" className="status">
       {selection && f ? <button aria-label="查看结果核查" aria-haspopup={history ? 'dialog' : undefined} onClick={() => {
         setPanel('检查器')

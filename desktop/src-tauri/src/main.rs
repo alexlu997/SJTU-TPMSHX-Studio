@@ -3,6 +3,7 @@ mod bench;
 mod block;
 mod case_file;
 mod engine;
+mod harness;
 mod mesh;
 mod tree;
 mod workspace;
@@ -420,11 +421,27 @@ fn main() {
     }
     // Give the WebView its own profile even if the parent set a global override.
     std::env::remove_var("WEBVIEW2_USER_DATA_FOLDER");
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if key.ends_with("_API_KEY")
+            || key.starts_with("TM1_") && key.contains("KEY")
+            || matches!(
+                key.as_str(),
+                "ALL_PROXY" | "HTTP_PROXY" | "HTTPS_PROXY" | "OPENAI_API_KEY" | "DEEPSEEK_API_KEY"
+            )
+            || (paths().mode != "test" && key == "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+        {
+            std::env::remove_var(name)
+        }
+    }
     bench::init();
     let app = tauri::Builder::default()
         .manage(Session::default())
+        .manage(harness::actor::HarnessActor::default())
         .invoke_handler(tauri::generate_handler![
             connect,
+            harness::actor::report_threads,
+            harness::actor::report_profiles,
             bench_sample,
             bench_replay,
             bench::bench_monitor,

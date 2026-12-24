@@ -98,7 +98,7 @@ pub fn paths() -> &'static Paths {
         let lab = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("tmp/kits/p2c-c2/sandbox")
+            .join("tmp/rust-labs/sandbox")
             .join(format!("Rust 单测 {}", uuid().unwrap()));
         fs::create_dir_all(&lab).unwrap();
         acquire(lab.join("data"), "test", Default::default()).unwrap()
@@ -198,7 +198,7 @@ pub fn pin_chain(path: &Path) -> Reply<Vec<Pinned>> {
     }
     Ok(pins)
 }
-fn directory(path: &Path) -> Reply<Pinned> {
+pub(crate) fn directory(path: &Path) -> Reply<Pinned> {
     match fs::create_dir(path) {
         Ok(()) => (),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),

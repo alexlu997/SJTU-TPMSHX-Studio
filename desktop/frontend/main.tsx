@@ -16,6 +16,8 @@ import {useDraft} from './workbench/useDraft'
 import {historySource, sameEntry, submissionSource, type Entry} from './workbench/historyState'
 import {useHistory} from './workbench/useHistory'
 import {archive,loadRun,parameters,reference,type Run,type Selection} from './workbench/history'
+import {Shell} from './report/Shell'
+import type {AppMode} from './data'
 import './theme.css'
 
 function Metrics({metrics,config}: Pick<Field,'metrics'>&{config:Case}) {
@@ -53,6 +55,8 @@ type ResumeCheck = {allowed:boolean;reason:string;mismatches:string[];job_id:str
 type Detail = {row:Entry;error?:string;resume?:ResumeCheck;checking?:boolean;continuing?:boolean}
 
 function App() {
+  const [mode,setMode]=useState<AppMode>(benchmark||'__TM1_SELF_CHECK__' in window?'workbench':'report')
+  const [thread,setThread]=useState<string>()
   const [session, setSession] = useState<Session>()
   const [offline, setOffline] = useState('')
   const [panel, setPanel] = useState('检查器')
@@ -75,7 +79,7 @@ function App() {
   const read=useRef(0)
   const [selection, setSelection] = useState<Selection>()
   const [probe, setProbe] = useState<Probe | null>(null)
-  const groups = useFieldGroups(selection?.field)
+  const groups = useFieldGroups(mode==='workbench'?selection?.field:undefined)
   const epoch = useRef(0), connecting = useRef(false)
   const draft = useDraft(session, () => {setErr(''); setMsg('参数已更改')})
   const {source, form, c, snapshot} = draft
@@ -430,8 +434,10 @@ function App() {
         paused={paused} warnings={snapshot?.report.warnings??[]} reset={resetCurrent} change={draft.change}/>}
     </div>
   </>}</aside>
+  if(mode==='report')return <Shell generation={session?.generation} offline={offline} reconnect={connect}
+    selected={thread} select={setThread} workbench={()=>setMode('workbench')} activity={paused?'计算已暂停':busy?'计算中':''}/>
   return <div className="app" onClick={() => setProject(false)}>
-    <Header session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>switchPreset(t))}
+    <Header reports={()=>{close();setProject(false);setMode('report')}} session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>switchPreset(t))}
       record={detail?.row} selection={selection} job={job} busy={occupied||editor.saving} ready={ready&&!detail&&!rail.error.includes('history.corrupt')} message={editing?'预览未应用':msg}
       history={narrow ? {count:rail.list.total, open:() => setDrawer('left')} : undefined}
       panel={narrow ? (drawer === 'right' ? '检查器' : '') : panel} setPanel={narrow ? () => setDrawer('right') : name=>guard(()=>setPanel(name))}

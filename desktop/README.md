@@ -2,6 +2,14 @@
 
 Use this kit for local verification only. Do not redistribute it or use its results for design decisions. It requires WebView2 and a writable local user workspace. Use WebGL 2 for 3D views. The kit has no AI client or optimization service.
 
+## Phase 3A
+
+Start TM1 in 报告模式. Select 工作台模式 to use the offline solver. Switch back with 报告模式. This release does not send prompts, contact providers or detect proxies. It does not validate a key with the provider.
+
+- Select 模型与密钥. Choose OpenAI, DeepSeek or a trusted compatible HTTPS service. Enter the key in the native Windows password dialog. Only a mask reaches the WebView. Windows DPAPI protects the key for this account and endpoint. Change the key if the endpoint changes. Deletion moves the encrypted file to the Recycle Bin. It does not revoke the key at the provider.
+- Blank reports use plain UTF-8 event logs under `v1/threads/<uuid>/thread.jsonl`. Each event links to the previous SHA-256 digest. This detects damage. It does not authenticate edits by a local user. `v1/threads.sqlite3` indexes the logs separately from run history. Hide a report to keep it in the list of hidden reports. Clear it to move its folder to the Windows Recycle Bin. Neither action changes solver results.
+- Use the offline commands below. Run `"$PY" -B -m pytest ../tests/python/worker/test_thread_index.py` from desktop. After staging, run `"$PY" -B tests/report_shell.py` with the same kit tag and output directory. Use fake credentials in an isolated lab only.
+
 ## Phase 2
 
 - 2B displays temperature, pressure and speed. Select the A, B or solid domain in 3D. Use probes, cuts and optional velocity arrows.

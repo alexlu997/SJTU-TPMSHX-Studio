@@ -249,15 +249,16 @@ pub fn read(path: &Path) -> Reply<Value> {
     decode(&bytes)
 }
 
-fn publish(file: &File, path: &Path) -> Reply<()> {
+pub(crate) fn publish(file: &File, path: &Path, replace: bool) -> Reply<()> {
     let name: Vec<u16> = path.as_os_str().encode_wide().collect();
     let len = name.len() * 2;
     let size = size_of::<FILE_RENAME_INFO>() + len;
     let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
     // The aligned buffer contains the variable-length UTF-16 name. A zero
-    // ReplaceIfExists flag makes the same-volume rename fail on conflicts.
+    // ReplaceIfExists flag makes the same-volume case rename fail on conflicts.
     unsafe {
         let p = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*p).Anonymous.ReplaceIfExists = replace;
         (*p).FileNameLength = len as u32;
         let target = storage
             .as_mut_ptr()
@@ -303,7 +304,7 @@ pub fn write(path: &Path, config: &Value) -> Reply<()> {
         file.write_all(&bytes)
             .and_then(|_| file.sync_all())
             .map_err(|_| "写入失败，请检查磁盘空间".to_string())
-            .and_then(|_| publish(&file, path))
+            .and_then(|_| publish(&file, path, false))
     };
     if result.is_err() {
         // Only remove our unpublished temporary file by its original handle.
@@ -371,7 +372,7 @@ mod tests {
             .create_new(true)
             .open(tmp)
             .unwrap();
-        assert_eq!(publish(&f, &path).unwrap_err(), CONFLICT);
+        assert_eq!(publish(&f, &path, false).unwrap_err(), CONFLICT);
         assert_eq!(fs::read(&path).unwrap(), raw);
         let mut perm = path.metadata().unwrap().permissions();
         perm.set_readonly(true);

@@ -39,6 +39,7 @@ _STRICT_ALLOWED = {
 }
 
 _DESKTOP_OPERATIONS = {
+    'history.thread_list': ('tm1.applications.worker.history_store.history_thread_list', ()),
     'history.list': ('tm1.applications.worker.history_store.history_list', ('visibility',)),
     'history.lookup': ('tm1.applications.worker.history_store.history_lookup', ('request_id',)),
     'history.open': ('tm1.applications.worker.history_store.history_open', ('job_id', 'row_version')),
@@ -50,6 +51,7 @@ _DESKTOP_OPERATIONS = {
 }
 
 _DESKTOP_STRICT_ALLOWED = {
+    'history.thread_list': set(),
     'history.list': {'visibility', 'limit', 'cursor'},
     'history.lookup': {'request_id'},
     'history.open': {'job_id', 'row_version'},

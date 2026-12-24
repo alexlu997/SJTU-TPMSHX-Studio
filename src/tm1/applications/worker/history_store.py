@@ -83,6 +83,12 @@ if os.name == 'nt':
     _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 
 
+def history_thread_list(service):
+    from tm1.applications.worker.thread_index import list_threads
+
+    return list_threads(service.history.root, service.history._root_final_path)
+
+
 def _win_final_path(handle: Any) -> str:
     size = 512
     while True:

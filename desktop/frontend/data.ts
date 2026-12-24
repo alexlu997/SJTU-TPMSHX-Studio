@@ -1,6 +1,7 @@
 import type { Preview } from './Plan'
 import type { Scalars } from './scalars'
 import {extent,type Limits} from './colormaps'
+export type AppMode = 'report'|'workbench'
 export type Topology = 'Gyroid'|'Diamond'
 export const fluidNames = {air:'空气', water:'水', sco2:'sCO₂', co2:'CO₂'}
 type Inlet = { type:keyof typeof fluidNames; T_in_K:number; u_mps:number; P_in_Pa:number; mass_flow_kg_s:number|null }

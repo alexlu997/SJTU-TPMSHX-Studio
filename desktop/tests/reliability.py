@@ -31,7 +31,7 @@ class Desktop:
         self.proc = None
         self.pids = set()
 
-    def start(self):
+    def start(self, *, report=False):
         portfile = self.v1 / 'webview/EBWebView/DevToolsActivePort'
         previous = portfile.stat().st_mtime_ns if portfile.exists() else -1
         env = {**self.lab.env, 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS': '--remote-debugging-port=0'}
@@ -54,7 +54,10 @@ class Desktop:
           hit:(s,x,y)=>{let c=q(s),b=c.getBoundingClientRect();c.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:b.left+x*b.width,clientY:b.top+y*b.height}))},
           size:s=>{let c=q(s);return [devicePixelRatio,c.clientWidth,c.clientHeight,c.width,c.height]},
         });true''')
-        self.until("q('.plan svg')")
+        self.until("q('[data-report]') && document.documentElement.dataset.workspaceId")
+        if not report:
+            self.js("q('[data-mode=workbench]').click()")
+            self.until("q('.plan svg')")
         self.identify()
         self.worker = children(self.proc.pid)[0]
         self.pids.add(self.worker)
