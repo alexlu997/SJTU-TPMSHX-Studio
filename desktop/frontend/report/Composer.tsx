@@ -6,7 +6,7 @@ import type {Flow} from './useReport'
 type Props={flow:Flow;settings:()=>void;history:Listing;more:()=>void;home:boolean;locked:boolean;offline:boolean}
 const prompts=[
   ['空气 2D 基础算例','用空气 2D 预设生成算例'],
-  ['上海 2D 换热与适用范围核查','用上海 2D 计算，149 ℃ 的空气以 22 m/s、27 ℃ 的水']
+  ['上海 2D 空气–水换热算例','用上海 2D 计算，149 ℃ 的空气以 22 m/s、27 ℃ 的水']
 ]
 export function Composer({flow,settings,history,more,home,locked,offline}:Props){
   const {draft:{direct,text,references:refs},compose}=flow

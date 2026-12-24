@@ -1,5 +1,6 @@
 import {Box, Cpu, Eye, EyeOff, History, X} from 'lucide-react'
 import {fluidNames,heat} from '../data'
+import {displayGate} from '../diagnostics'
 import {qualification} from './history'
 import type {Entry} from './historyState'
 import type {HistoryState} from './useHistory'
@@ -21,7 +22,8 @@ const states:Record<string,string>={paused:'已暂停',failed:'计算失败',can
 
 function Summary({row}:{row:Entry}){
   const {eligibility:s,converged,Q}=row
-  const good=s.design==='eligible'&&s.physical==='passed'&&s.applicability==='passed'
+  const {ok:good,notice}=displayGate(row.nu_only_applicability,converged,s.physical==='passed',
+    s.applicability==='failed'?false:s.applicability==='passed'?true:null,s.design)
   return <>
     <span className="run-title"><b>#{row.number}</b><strong>{row.label}</strong></span>
     <small>{row.topology} · {fluidNames[row.fluid_A]}–{fluidNames[row.fluid_B]}</small>
@@ -30,7 +32,7 @@ function Summary({row}:{row:Entry}){
       <span className="quantity" data-q={Q.value} title={Q.value==null?undefined:Q.value+' '+Q.unit}>Q {heat(Q.value)} {Q.unit}</span>
       <span className="run-badges">
         <small className={converged?'ok':'caution'}>{converged==null?'未核实':converged?'已收敛':'未收敛'}</small>
-        <small className={good?'ok':'caution'}>{s.applicability==='failed'?'适用范围未通过':good?'资格通过':
+        <small title={notice} className={good?'ok':'caution'}>{good?'资格通过':s.applicability==='failed'?'适用范围未通过':
           s.design==='eligible'?'未核实':qualification(s.design)}</small>
       </span>
     </>:<span>{states[row.state]??'暂无结果'}</span>}

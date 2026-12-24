@@ -108,6 +108,7 @@ def check_result(ui, doc):
     assert meta['inletsK'] == doc['inlets_k'] and meta['metrics']['Q']['unit'] == unit
     assert meta['metrics']['Q']['value'] == doc['terminal_summary']['q_value']
     assert meta['status'] == doc['terminal_summary']['design']
+    assert meta['nuOnlyApplicability'] is doc['terminal_summary']['nu_only_applicability']
     nonuniform = []
     for axis in saved.grid['axis_order']:
         steps = np.diff(saved.grid[axis+'_edges'])
@@ -154,6 +155,7 @@ def reopen(ui, docs, report):
         row = rows(ui)[-doc['number']]
         assert row['job_id'] == doc['job_id'] and row['Q']['unit'] == live['unit']
         assert row['eligibility']['design'] == doc['terminal_summary']['design']
+        assert row['nu_only_applicability'] is doc['terminal_summary']['nu_only_applicability']
         assert_error(ui, "rpc('describe',{id:'"+doc['job_id']+"'})", '本次会话')
         assert_error(ui, "rpc('show_files',{jobId:'"+doc['job_id']+"'})", '本次会话')
         assert_error(ui, "rpc('history_open',"+json.dumps(dict(**ref(row), generation=ui.generation+1))+")", '断开')
@@ -474,15 +476,33 @@ def main():
             files = [output(ui, doc)/'results.h5' for doc in docs[:-1]]
             files.append(output(ui, docs[-1])/'checkpoint.h5')
             digest = [sha(p) for p in files]
+            metrics = output(ui, docs[0])/'metrics.json'
+            before = sha(metrics)
+            assert before == docs[0]['terminal_summary']['metrics_sha256']
+            assert read(metrics)['qualification']['design']['status'] == 'rejected'
         with ExitStack() as handles:
             for path in files:
                 handles.enter_context(denied(path))
             # Keep the service live after the exclusive startup check.
             second = Desktop(other, suite='history')
             try:
-                second.start()
+                second.start(report=True)
+                second.js("""window.badgeSamples=[]
+                  window.observeBadges=new MutationObserver(()=>{
+                    const badges=q('[data-run="1"] .run-badges')
+                    if(badges)badgeSamples.push([badges.innerText,badges.querySelectorAll('.ok').length])
+                  })
+                  observeBadges.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true})
+                  q('[data-mode=workbench]').click()""")
+                second.until("q('.plan svg')")
                 second.until(IDLE+"&&document.querySelectorAll('[data-history-id]').length===5")
                 assert len(rows(second)) == 5 and not list(session_dir(second).glob('*.bin'))
+                row = rows(second)[-1]
+                assert row['number'] == 1 and row['nu_only_applicability']
+                assert row['eligibility'] == dict(physical='passed', applicability='failed', design='rejected')
+                samples = second.js('observeBadges.disconnect();badgeSamples')
+                assert samples and all(n == 2 and '资格通过' in t and '已收敛' in t for t, n in samples), samples
+                report['startupNu'] = dict(samples=samples, eligibility=row['eligibility'], metricsSHA256=before)
                 report['lockedOnStartup'] = len(files)
                 handles.close()
                 reopen(second, docs, report)
@@ -494,6 +514,7 @@ def main():
                 second.cleanup()
         recover(app, report)
         assert digest == [sha(p) for p in files]
+        assert sha(metrics) == before
         report['unchanged'] = digest
         report['passed'] = True
         print('PASS', flush=True)

@@ -57,7 +57,16 @@ function describe(line:string):Summary|undefined{
     return {reason:'一维等温空气压降模型未得到正出口压力解，不能据此判定阻塞。',advice:'检查质量通量、通道长度和入口压力。'}
 }
 
-export function summarize(lines:string[]):Summary{
+const blockers:Record<string,string>={
+  model_scope:'算例超出模型适用域',convergence:'求解未收敛',physical:'物理核查未通过',
+  metrics:'指标核查未通过',execution:'执行核查未通过',full_solve:'未完成完整求解',
+}
+export function summarize(lines:string[],reasons:string[]=[]):Summary{
+  const cause=reasons.filter(r=>Object.hasOwn(blockers,r)).map(r=>blockers[r])
+  if(cause.length)return {reason:cause.join('、')+'。',advice:reasons.includes('model_scope')?'核对模型支持的工质和端口布置。':'检查求解设置、边界与运行记录。'}
+  const other=lines.filter(line=>!isNuRangeLine(line))
+  // Keep the complete raw evidence available for mixed failures.
+  if(other.length)lines=other
   const unique=new Set<string>()
   let first:Summary|undefined
   for(const line of lines){
@@ -69,4 +78,31 @@ export function summarize(lines:string[]):Summary{
   }
   if(!first)return {reason:lines.length?'有 '+lines.length+' 条适用范围或诊断提示，请展开查看原始诊断。':'未提供原始诊断，请查看各项核查结果。',advice:''}
   return {...first,reason:first.reason+(unique.size>1?'另有 '+(unique.size-1)+' 项提示。':'')}
+}
+
+// Classify text only for the warning list. The archive supplies the gate decision.
+export function isNuRangeLine(line:string){
+  const m=line.match(range)
+  if(!m||!['Re','Pr'].includes(m[2])||m[5]!=='-'||m[17]!=='0'||!describeRange(m))return false
+  const label=m[1].match(/^\[(?:(?:air|water|sco2|co2) )?Nu (raw|extrap)\] \w+$/i)
+  return !!label&&m[6]===(label[1].toLowerCase()==='raw'?'nu_raw':'nu')
+}
+
+export const nuNotice='桌面核查未计入 Nu 关联式范围，原始判定保留在计算记录中。'
+
+export function displayGate<T extends boolean|null>(nuOnly:boolean,converged:boolean|null,physical:boolean|null,
+    applicability:T,status:string,lines:string[]=[]){
+  const omit=nuOnly===true&&converged===true&&physical===true&&applicability===false&&status==='rejected'
+  return {
+    status:omit?'eligible':status,
+    applicability:omit?true:applicability,
+    ok:omit||(status==='eligible'&&converged===true&&physical===true&&applicability===true),
+    notice:omit?nuNotice:undefined,
+    lines:omit?lines.filter(line=>!isNuRangeLine(line)):lines,
+  }
+}
+
+export function fieldGate(f:import('./data').Field, warnings:{message:string}[]){
+  return displayGate(f.nuOnlyApplicability,f.converged,f.requirements.physical,
+    f.requirements.applicability,f.status,warnings.map(w=>w.message))
 }

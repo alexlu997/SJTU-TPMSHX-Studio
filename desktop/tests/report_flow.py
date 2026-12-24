@@ -10,7 +10,7 @@ from case_editor import resize
 from case_roundtrip import capture
 from report_shell import (INPUT, OTHER, audit, check_clean, environment,
                           history_state, password, start, switch)
-from verify_kit import HERE, REPORTS, SOURCE, copy_stage, inventory
+from verify_kit import HERE, REPORTS, SOURCE, copy_stage, inventory, sha
 from workspace_lab import Lab
 
 QUESTION = '用上海 2D 计算，149 ℃ 的空气以 22 m/s、27 ℃ 的水'
@@ -36,12 +36,14 @@ def frame(delta, finish=None):
                               ensure_ascii=False)+'\r\n\r\n'
 
 
-def fixture(lab, *, answer=False):
+def fixture(lab, *, answer=False, mixed=False):
     stream = frame(dict(reasoning_content=HIDDEN))
     if answer:
         stream += frame(dict(content='正在读取已选条件，将分别检查入口的温度、压力和流速。')) + frame(dict(content='延时测试'*250)) + frame({}, 'stop')
     else:
         args = json.dumps(dict(preset='shanghai-2d', changes=[
+            dict(field='a_temperature', quote='440 K'), dict(field='b_temperature', quote='405 K'),
+            dict(field='b_pressure', quote='1800 kPa')] if mixed else [
             dict(field='a_temperature', quote='149 ℃'), dict(field='a_velocity', quote='22 m/s'),
             dict(field='b_temperature', quote='27 ℃')]), ensure_ascii=False)
         stream += frame(dict(content='已按上海二维算例整理入口条件。请核对带有原文标记的数值，以及由预设补全的水速和压力。'))
@@ -155,7 +157,7 @@ def configure(ui, report):
     assert ui.js("getComputedStyle(q('.rp-composer')).outlineWidth==='2px'")
     assert ui.js("q('h1')&&q('.rp-refer select').disabled&&q('.rp-refer').title==='完成计算后可引用'")
     assert ui.js("getComputedStyle(q('[data-send]')).borderTopColor==='rgba(0, 0, 0, 0)'")
-    assert ui.js("text('.rp-examples button').includes('空气 2D')&&text('.rp-examples').includes('上海 2D 换热与适用范围核查')")
+    assert ui.js("text('.rp-examples button').includes('空气 2D')&&text('.rp-examples').includes('上海 2D 空气–水换热算例')")
     contrast(ui, report, 'placeholder', '[data-prompt]', '::placeholder')
     snap(ui, report, '01-report-home-1300')
     modal(ui)
@@ -207,11 +209,11 @@ def diagnostic(ui, target):
     ui.js(f"q('{target} [data-copy]').click()")
     ui.until(f"text('{target} [data-copy]')==='已复制'")
     raw = ui.js(f"""[...q('{target} .raw-lines').children].map(e=>e.textContent)""")
-    assert len(raw) == 2 and ui.js('copyText') == chr(10).join(raw)
+    assert len(raw) > 2 and ui.js('copyText') == chr(10).join(raw)
     summary = ui.js(f"text('{target} [data-summary]')")
     print('Summary', summary, flush=True)
-    assert all(s in summary for s in ('B 侧', '雷诺数', '90–51000', '70/4092', '1.71%', '索引 0, 30', '提高'))
-    assert '另有' not in summary and all('[water Nu' in s for s in raw)
+    assert '物性温度' in summary and '273.15–363.15 K' in summary and '换热关联式' not in summary
+    assert any('view=property,' in line for line in raw) and any('view=nu_raw,' in line for line in raw)
     ui.js(f"delete navigator.clipboard.writeText; q('{target} summary').click()")
     return dict(summary=summary, raw=raw, copyVerified=True)
 
@@ -356,7 +358,7 @@ def solve(ui, report):
     ui.js(f"""q('[data-thread="{tid}"] .rp-select').click()""")
     ui.until("q('[data-solving]')")
     ui.until("q('[data-facts]')", 90)
-    assert ui.js("text('[data-verdict]')==='不可用于设计'&&text('[data-q]').endsWith('W/m')")
+    assert ui.js("text('[data-verdict]')==='通过计算门槛'&&text('[data-q]').endsWith('W/m')")
     attempts = history_state(ui.v1)
     assert len(attempts) == 1 and attempts[0][2] == 'completed'
     assert ui.js("q('[data-facts]').dataset.facts") == attempts[0][1]
@@ -364,13 +366,13 @@ def solve(ui, report):
     ui.until(ROOM+"&&q('[data-facts]')")
     assert ui.js("q('[data-q]').title.startsWith(q('[data-q]').dataset.q)")
     report.update(fields=fields, stale=stale, attempts=attempts, abortKeptRun=True, q=ui.js("text('[data-q]')"))
-    assert ui.js("q('[data-facts] details:not([open])')&&text('.rp-checks').includes('适用范围未通过')")
+    assert ui.js("!q('[data-facts] .diagnostics')&&document.querySelectorAll('.rp-checks .green').length===3")
     assert ui.js("text('.rp-selected small').includes('已记录')&&!text('.rp-rail').includes('进行中')")
     assert ui.js("document.querySelectorAll('.rp-facts strong[title$=Pa]').length===2")
     assert ui.js("[...document.querySelectorAll('.rp-facts strong[title$=Pa]')].every(s=>s.innerText.endsWith(' kPa'))")
     ui.js("q('.rp-log').scrollTop=0")
-    snap(ui, report, '05-report-result-cn-summary')
-    report['diagnosis'] = diagnostic(ui, '[data-facts]')
+    snap(ui, report, '05-shanghai-report-passed')
+    report['shanghai'] = evidence(ui, False)
     hwnd = win.window(ui.proc.pid)
     assert win.post(hwnd, 0x112, 0xf030, 0)
     ui.until("innerWidth===2560&&innerHeight===1369")
@@ -382,20 +384,12 @@ def solve(ui, report):
     resize(ui, 1300, 760)
     ui.js("q('[data-view]').click()")
     ui.until("q('.plot canvas')")
-    assert ui.js("text('header').includes('#1')&&q('.result-folder:not(.primary)')&&!!q('.verdict details:not([open])')")
-    assert ui.js("text('.run-badges').includes('适用范围未通过')&&text('.quantity').includes(text('footer [data-q]'))")
-    snap(ui, report, '07-workbench-result-cn-summary')
+    assert ui.js("text('header').includes('#1')&&q('.result-folder:not(.primary)')&&!!q('.verdict.pass')&&!q('.verdict .diagnostics')")
+    assert ui.js("text('.run-badges').includes('资格通过')&&text('.quantity').includes(text('footer [data-q]'))")
+    assert ui.js("document.querySelectorAll('.run-badges .ok').length===2&&document.querySelectorAll('.status .ok').length===2")
+    assert ui.js("text('.status').includes('通过计算门槛')&&document.querySelectorAll('aside .badge.green').length===4")
+    snap(ui, report, '07-shanghai-workbench-passed')
     assert ui.js("q('.readings+section h3').getBoundingClientRect().bottom<=q('.scroll').getBoundingClientRect().bottom")
-    assert diagnostic(ui, '.verdict') == report['diagnosis']
-    ui.js("q('.verdict summary').click()")
-    ui.js(dict(method='Emulation.setDeviceMetricsOverride', params=dict(
-        width=1120, height=610, deviceScaleFactor=1, mobile=False)))
-    ui.until("innerWidth===1120&&q('.verdict details[open]')")
-    assert ui.js('''(()=>{const raw=q('.verdict .raw-lines'), scroll=q('.scroll')
-      return raw.clientHeight>0 && raw.scrollHeight>raw.clientHeight && scroll.scrollTop===0 &&
-        q('.readings+section h3').getBoundingClientRect().bottom<=scroll.getBoundingClientRect().bottom})()''')
-    ui.js(dict(method='Emulation.clearDeviceMetricsOverride', params={}))
-    ui.until("innerWidth===1300")
     ui.js("q('.setup').click()")
     ui.until("q('[data-edit=solver]')")
     ui.js("q('[data-edit=solver]').click()")
@@ -500,6 +494,66 @@ def check_policy(report):
         ui.cleanup()
 
 
+def evidence(ui, mixed):
+    job = ui.js("q('[data-facts]').dataset.facts")
+    path = next((ui.v1/'runs').glob('*/jobs/'+job+'/history.json'))
+    rec = json.loads(path.read_bytes())
+    meta = rec['terminal_summary']
+    saved = path.parents[2]/('run-'+rec['request_id'])/'metrics.json'
+    assert sha(saved) == meta['metrics_sha256']
+    raw = json.loads(saved.read_bytes())['qualification']
+    assert raw['design']['status'] == 'rejected' and raw['design']['reasons'] == ['applicability']
+    failed = sorted({r['source'][0] for r in raw['applicability']['checks'] if not r['passed']})
+    assert 'nu' in failed and 'nu_raw' in failed and ('property' in failed) == mixed
+    facts = ui.js("""rpc('history_list',{visibility:'visible',limit:30}).then(({items})=>{
+      const {number,job_id,row_version}=items.find(x=>x.job_id===q('[data-facts]').dataset.facts)
+      return rpc('report_facts',{reference:{number,job_id,row_version}})})""")
+    assert facts['eligibility'] == 'rejected' and facts['reasons'] == ['applicability']
+    assert facts['converged'] and facts['physics_ok'] and not facts['applicability_ok']
+    assert any('view=nu_raw,' in line for line in facts['diagnostics'])
+    assert meta['nu_only_applicability'] is facts['nu_only_applicability'] is not mixed
+    return dict(job=job, failed=failed, nuOnly=facts['nu_only_applicability'], rawStatus=facts['eligibility'],
+                rawWarnings=len(facts['diagnostics']), metricsSHA256=meta['metrics_sha256'])
+
+
+def mixed_case(ui, report):
+    ui.suite = ''
+    assert win.U.SetWindowPos(wt.HWND(win.window(ui.proc.pid)), wt.HWND(-1), 250, 180, 0, 0, 1)
+    ui.js("q('[data-create]').click()")
+    ui.until(ROOM+"&&!q('[data-facts]')&&q('[data-prompt]').value===''")
+    fixture(ui.lab, mixed=True)
+    prompt(ui, '上海 2D，空气 440 K，水 405 K，B 侧压力 1800 kPa')
+    ui.js("q('[data-send]').click()")
+    ui.until("q('[data-approve]:enabled')")
+    ui.js("q('[data-approve]').click()")
+    ui.until("q('[data-facts]')", 90)
+    assert ui.js("text('[data-verdict]')==='不可用于设计'&&text('.rp-checks').includes('适用范围未通过')")
+    assert ui.js("!!q('[data-facts] details:not([open])')")
+    report['mixed'] = evidence(ui, True)
+    ui.js("q('.rp-log').scrollTop=q('.rp-log').scrollHeight")
+    snap(ui, report, '09-report-property-rejected')
+    report['diagnosis'] = diagnostic(ui, '[data-facts]')
+    ui.js("q('[data-view]').click()")
+    ui.until("q('.plot canvas')&&q('.verdict details:not([open])')")
+    assert ui.js("""text('.status').includes('适用范围未通过')&&text('.verdict h3')==='不可用于设计'&&
+      text('[data-run="2"] .run-badges').includes('适用范围未通过')&&
+      text('[data-run="1"] .run-badges').includes('资格通过')""")
+    snap(ui, report, '10-workbench-property-rejected')
+    report['workbenchDiagnosis'] = diagnostic(ui, '.verdict')
+    assert all(line in report['workbenchDiagnosis']['raw'] for line in report['diagnosis']['raw'])
+    ui.js("q('.verdict summary').click()")
+    ui.js(dict(method='Emulation.setDeviceMetricsOverride', params=dict(
+        width=1120, height=610, deviceScaleFactor=1, mobile=False)))
+    ui.until("innerWidth===1120&&q('.verdict details[open]')")
+    assert ui.js('''(()=>{const raw=q('.verdict .raw-lines'), scroll=q('.scroll')
+      return raw.clientHeight>0 && raw.scrollHeight>raw.clientHeight && scroll.scrollTop===0 &&
+        q('.readings+section h3').getBoundingClientRect().bottom<=scroll.getBoundingClientRect().bottom})()''')
+    ui.js(dict(method='Emulation.clearDeviceMetricsOverride', params={}))
+    ui.until("innerWidth===1300")
+    ui.js("q('[data-mode=report]').click()")
+    ui.until(ROOM+"&&q('[data-facts] details:not([open])')")
+
+
 def recover(app, lab, tid, report):
     assert history_state(lab.v1) == report['attempts']
     folder = lab.v1/'threads'/tid
@@ -521,8 +575,11 @@ def recover(app, lab, tid, report):
         restored = [json.loads(line)['event'] for line in path.read_bytes().splitlines()]
         refs = [json.loads(e['payload']) for e in restored if e['kind'] == 'binding']
         assert len(refs) == 1 and refs[0]['job_id'] == report['attempts'][0][1]
-        check_follow(ui, report)
         assert history_state(ui.v1) == report['attempts']
+        assert evidence(ui, False) == report['shanghai']
+        mixed_case(ui, report)
+        check_follow(ui, report)
+        assert len(history_state(ui.v1)) == 2
         audit(ui, report, [*FAKES, HIDDEN])
         ui.stop()
     finally:
@@ -576,7 +633,7 @@ def run():
             if path.parent != lab.files:
                 assert HIDDEN.encode() not in data, path.name
             scanned += 1
-    assert len(report['shots']) == 8 and all(s['clear9'] for s in report['shots'])
+    assert len(report['shots']) == 10 and all(s['clear9'] for s in report['shots'])
     report.update(scannedFiles=scanned, leaked=0, passed=True)
     (REPORTS/'report-flow.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     print('PASS', report['q'], report['attempts'], report['gate'], scanned)

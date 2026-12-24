@@ -22,6 +22,7 @@ from uuid import uuid4
 from tm1.applications.protocol.framing import MAX_FRAME, ProtocolError, decode_json, encode
 from tm1.applications.worker.case_config import decode_desktop_config
 from tm1.applications.worker.job_store import TERMINAL, compact, publish, utc_now
+from tm1.applications.worker.nu_policy import is_nu_only_applicability
 from tm1.file_io.output_lock import LockBusy, hold_lock
 
 SCHEMA_VERSION = 1
@@ -1007,7 +1008,7 @@ class HistoryStore:
         self._bump_revision(conn)
         conn.execute('COMMIT')
 
-    def _extract_run_summary(self, session_id: str, request_id: str, state: str) -> dict[str, Any]:
+    def _extract_run_summary(self, session_id: str, request_id: str, state: str, converged: bool | None) -> dict[str, Any]:
         out_dir = self.run_output_dir(session_id, request_id)
         info: dict[str, Any] = {
             'case_id': None, 'run_id': None, 'result_id': None, 'result_sha256': None,
@@ -1043,6 +1044,7 @@ class HistoryStore:
                     info['q_unit'] = q.spec.unit
                     info['q_status'] = q.status
                 qual = perf.qualification if isinstance(perf.qualification, Mapping) else {}
+                info['nu_only_applicability'] = is_nu_only_applicability(qual, converged)
                 design = qual.get('design') if isinstance(qual.get('design'), Mapping) else {}
                 if isinstance(design.get('status'), str):
                     info['design'] = design['status']
@@ -1068,8 +1070,8 @@ class HistoryStore:
         state = str(outcome.get('state') or 'failed')
         summary = outcome.get('summary') if isinstance(outcome.get('summary'), dict) else {}
         err = outcome.get('error') if isinstance(outcome.get('error'), dict) else None
-        info = self._extract_run_summary(session_id, request_id, state)
         converged = summary.get('converged') if isinstance(summary.get('converged'), bool) else None
+        info = self._extract_run_summary(session_id, request_id, state, converged)
         now = utc_now()
 
         # Update per-attempt history.json with terminal summary (rebuild evidence).
@@ -1095,6 +1097,7 @@ class HistoryStore:
                         'physical': info['physical'],
                         'applicability': info['applicability'],
                         'design': info['design'],
+                        'nu_only_applicability': info.get('nu_only_applicability', False),
                         'checkpoint_meta': info['checkpoint_meta'],
                         'error_code': err.get('code') if err else None,
                         'error_message': err.get('message') if err else None,
@@ -1170,7 +1173,40 @@ class HistoryStore:
         ][:256]
         self._settle_from_files(dict(row), snap)
 
-    def _entry_summary(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _listed_nu_only(self, row: sqlite3.Row) -> bool:
+        """Verify candidate rows without opening a field archive or granting access."""
+        if not (row['state'] == 'completed' and row['converged'] == 1
+                and row['physical_status'] == 'passed' and row['applicability_status'] == 'failed'
+                and row['design_status'] == 'rejected'):
+            return False
+        db = self._db()
+        jid = row['current_job_id']
+        attempt = db.execute('SELECT * FROM attempts WHERE job_id=?', (jid,)).fetchone()
+        if not attempt or attempt['state'] != 'completed' or not attempt['result_sha256']:
+            return False
+        try:
+            sid = attempt['session_id']
+            folder = self.job_dir(sid, jid)
+            with ExitStack() as pins:
+                _pin_members(pins, self.root, self._root_final_path, folder, ('history.json',))
+                rec = _read_bounded_json(self.root, folder / 'history.json')
+                self._verify_record_binding(db, row, attempt, rec, jid=jid)
+                terminal = rec['terminal_summary']
+                if (terminal.get('nu_only_applicability', True) is not True
+                        or terminal['state'] != 'completed' or terminal['converged'] is not True
+                        or any(terminal[k] != attempt[k] for k in ('result_id', 'result_sha256', 'case_id'))):
+                    return False
+                # The summary flag is not a seal. Check the same evidence for old and new runs.
+                out = self.run_output_dir(sid, attempt['request_id'])
+                _pin_members(pins, self.root, self._root_final_path, out, ('metrics.json',))
+                metrics = _read_bounded_json(self.root, out / 'metrics.json')
+                return (metrics['source_result_id'] == attempt['result_id']
+                        and _sha256_file(self.root, out / 'metrics.json') == terminal['metrics_sha256']
+                        and is_nu_only_applicability(metrics['qualification'], terminal['converged']))
+        except (ProtocolError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+            return False
+
+    def _entry_summary(self, row: sqlite3.Row, *, qualification=None) -> dict[str, Any]:
         shape = json.loads(row['actual_shape_json']) if row['actual_shape_json'] else None
         saved_fp = json.loads(row['build_fingerprint_json'])
         mismatches = compare_build_fingerprints(saved_fp, self.build_fingerprint)
@@ -1192,6 +1228,8 @@ class HistoryStore:
             'actual_shape': shape,
             'Q': {'value': row['q_value'], 'unit': row['q_unit'], 'status': row['q_status']},
             'converged': None if row['converged'] is None else bool(row['converged']),
+            'nu_only_applicability': (self._listed_nu_only(row) if qualification is None else
+                                      is_nu_only_applicability(qualification, row['converged'] == 1)),
             'eligibility': {
                 'physical': row['physical_status'],
                 'applicability': row['applicability_status'],
@@ -1762,7 +1800,7 @@ class HistoryStore:
             raise ProtocolError(-32000, 'result.invalid', 'Unverified results.h5 archive.', job_id=jid)
 
         response = {
-            'item': self._entry_summary(entry),
+            'item': self._entry_summary(entry, qualification=metrics.get('qualification')),
             'job_id': jid,
             'result_id': result_id,
             'session_id': session_id,

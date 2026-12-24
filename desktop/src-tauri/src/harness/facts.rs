@@ -26,6 +26,7 @@ impl Reference {
             .await?;
         if facts["format"] != "RunFacts/v1"
             || facts["state"] != "completed"
+            || !facts["nu_only_applicability"].is_boolean()
             || facts["job_id"] != self.job_id
             || facts["row_version"] != self.row_version
             || facts["number"] != self.number
@@ -66,6 +67,7 @@ pub fn projection(row: &Value) -> Value {
                     | "converged"
                     | "physics_ok"
                     | "applicability_ok"
+                    | "nu_only_applicability"
                     | "eligibility"
                     | "reasons"
             )
@@ -102,4 +104,17 @@ impl Reference {
                 .as_ref()
                 .is_none_or(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
     }
+}
+
+#[test]
+fn projection_preserves_recorded_qualification_and_display_policy() {
+    let raw = json!({"eligibility":"rejected","applicability_ok":false,"reasons":["applicability"],"nu_only_applicability":true});
+    let mut row = raw.clone();
+    row["diagnostics"] = json!(["local warning"]);
+    assert_eq!(projection(&row), raw);
+    let context = super::context::convert(vec![], &[]);
+    assert!(context[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("nu_only_applicability 为 true"));
 }

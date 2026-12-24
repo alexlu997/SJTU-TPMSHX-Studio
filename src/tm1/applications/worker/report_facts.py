@@ -61,6 +61,7 @@ def _facts(item, config, resolved, attempt, header, perf):
                 dimension=dim, actual_shape=shape, requested_shape=requested, cell_count=math.prod(shape),
                 inlets=inlets, metrics=metrics, converged=converged, physics_ok=physical,
                 applicability_ok=applicability, eligibility=status, diagnostics=diagnostics,
+                nu_only_applicability=item['nu_only_applicability'],
                 reasons=list(design['reasons']))
 
 
@@ -101,7 +102,9 @@ def report_facts(service, *, job_id, row_version, expected_result_id=None, expec
             _require(all(re.fullmatch('[a-f0-9]{64}', arc[k]) for k in ('result_sha256', 'metrics_sha256')))
             with open_verified_archive_outputs(dict(job_id=jid, _archive=arc)) as (result, metrics):
                 header = load_result_header(result, include_model_parameters=False)
-                return _facts(store._entry_summary(entry), config, resolved, attempt, header, load_metrics(metrics))
+                perf = load_metrics(metrics)
+                item = store._entry_summary(entry, qualification=perf.qualification)
+                return _facts(item, config, resolved, attempt, header, perf)
     except ProtocolError:
         raise
     except (ValueError, KeyError, TypeError, OSError, AttributeError, OverflowError) as exc:

@@ -1,5 +1,6 @@
 import {center, idx, interpolated, phases, reading, type Field, type Probe} from '../data'
 import {useLayoutEffect,useState} from 'react'
+import {fieldGate} from '../diagnostics'
 import {Diagnostics} from '../DiagnosticSummary'
 import {qualification, type Selection} from './history'
 import type {Groups} from '../fieldGroups'
@@ -60,17 +61,18 @@ function Readings({f, probe, groups}: {f: Field; probe: Probe; groups: Groups}) 
 export function RunInspector({selection, groups, probe, onClear,load}: {load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
   const {field: f, run: {job: {warnings}}} = selection
   const energy = f.metrics.energy_imbalance_rel.value
-  const {physical, applicability} = f.requirements
+  const {physical} = f.requirements
+  const {status,applicability,ok,lines,notice} = fieldGate(f,warnings)
+  const reasons = Object.keys(f.requirements).filter(key=>f.requirements[key]!==true)
   const failed = [!f.converged && '求解未收敛', physical === false && '物理核查未通过', applicability === false && '适用范围未通过'].filter(Boolean)
-  const ok = !failed.length && physical && applicability && f.status === 'eligible'
-  const rejected = failed.length > 0 || f.status === 'rejected'
+  const rejected = failed.length > 0 || status === 'rejected'
   const badge = (passed: boolean) => passed ? 'badge green' : 'badge warn'
   const check = (v: boolean) => v === true ? '通过' : v === false ? '未通过' : '未核实'
   return <>
     <section tabIndex={-1} className={'verdict'+(ok ? ' pass' : '')}>
-      <h3>{ok ? '通过计算门槛' : rejected ? '不可用于设计' : '设计资格未核实'}</h3>
+      <h3 title={notice}>{ok ? '通过计算门槛' : rejected ? '不可用于设计' : '设计资格未核实'}</h3>
       <p>{ok ? '当前算例通过核查，不代表实验验证。' : failed.length ? failed.join('、')+'。' : rejected ? '设计资格未通过。' : '核查信息不完整，请核实后再使用。'}</p>
-      <Diagnostics key={selection.run.job.id} lines={warnings.map(v=>v.message)} ok={!!ok}/>
+      <Diagnostics key={selection.run.job.id} lines={lines} ok={ok} reasons={reasons}/>
     </section>
     {selection.run.entry && <button data-load-case disabled={!load} onClick={load}>载入参数到算例</button>}
     <section><h3>结果核查</h3>
@@ -78,7 +80,7 @@ export function RunInspector({selection, groups, probe, onClear,load}: {load?:()
       <Row name="能量不平衡率" value={energy == null ? '—' : (energy*100).toFixed(4)+' %'}/>
       <Row name="物理检查" cls={badge(physical)} value={check(physical)}/>
       <Row name="适用范围" cls={badge(applicability)} value={check(applicability)}/>
-      <Row name="设计资格" cls={badge(ok)} value={qualification(f.status)}/>
+      <Row name="设计资格" cls={badge(ok)} value={qualification(status)}/>
     </section>
     <section className="readings" data-probe={probe && '__TM1_SELF_CHECK__' in window ?
       JSON.stringify({world: probe.world, index: probe.slice(), vertex: probe.vertex}) : undefined}>

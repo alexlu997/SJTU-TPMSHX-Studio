@@ -483,8 +483,8 @@ async function historyCheck(){
     const {tm1Check:wire,tm1Field:field} = current()
     assert(wire.descriptor.job_id===button.dataset.job,'wrong history job')
     assert(button.textContent?.includes(wire.converged?'已收敛':'未收敛'),'wrong history convergence')
-    assert(button.textContent?.includes('适用范围未通过')===(wire.requirements.applicability===false),'wrong history applicability')
-    assert(text('.status').includes('适用范围未通过')===(wire.requirements.applicability===false),'wrong header applicability')
+    assert(button.textContent?.includes('适用范围未通过')===(wire.requirements.applicability===false&&!wire.nuOnlyApplicability),'wrong history applicability')
+    assert(text('.status').includes('适用范围未通过')===(wire.requirements.applicability===false&&!wire.nuOnlyApplicability),'wrong header applicability')
     return {wire,grid:field.grid,summary:text('footer'),status:text('.status')}
   }
   const first = await select(1)
@@ -624,6 +624,11 @@ export async function verify(){
       await wait(()=>text('aside').includes('插值显示')&&pixel().some((v,j)=>v!==original[j]),'continuous mode')
       const {tm1Check:wire,tm1Field:{grid}}=current()
       assert(wire.descriptor.cell_shape.join()===shape.join(),'wire shape')
+      if(i===2||i===3){
+        assert(wire.nuOnlyApplicability&&wire.status==='rejected'&&!wire.requirements.applicability,'Shanghai recorded gates')
+        assert(text('.status').includes('通过计算门槛')&&!!q('.verdict.pass')&&!document.querySelector('.verdict .diagnostics'),'Shanghai desktop gates')
+        assert(document.querySelectorAll(`[data-run="${i+1}"] .run-badges .ok`).length===2,'Shanghai history badges')
+      }
       if(i===3){
         const inlet=grid.ports.find(p=>p.side==='B'&&p.role==='inlet')!.discrete_coverage.axes.x
         assert(inlet.cell_count===13&&inlet.aligned_edges===false,'B inlet coverage')

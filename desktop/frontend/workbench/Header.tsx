@@ -1,5 +1,6 @@
 import {Box, Check, ChevronDown, FileInput, Save, FolderOpen, PanelRight, Play} from 'lucide-react'
 import {StopCalculation} from '../StopCalculation'
+import {fieldGate} from '../diagnostics'
 import {TopBar} from '../TopBar'
 import {counts, fluids, type Job, type Session, type Case, type Source, type Template} from '../data'
 import type {Selection} from './history'
@@ -37,9 +38,10 @@ export function Header({reports,session, source, config, dirty, file, project, s
   const dimension=config?.solver.Nz===1?'2D':'3D'
   const changed=config&&source?.kind==='template'&&(source.baseline.solver.Nz>1)!==(config.solver.Nz>1)
   const progress = running && job.state === 'running' ? job.progress : null
-  const issue = f?.requirements.applicability === false ? '适用范围未通过' :
-    f?.status === 'rejected' ? '设计资格未通过' : f?.status !== 'eligible' ? '设计资格未核实' :
-    selection?.run.job.warnings.length ? '计算有警告' : null
+  const gate = selection && fieldGate(selection.field, selection.run.job.warnings)
+  const issue = gate?.applicability === false ? '适用范围未通过' :
+    gate?.status === 'rejected' ? '设计资格未通过' : gate?.status !== 'eligible' ? '设计资格未核实' :
+    gate?.lines.length ? '计算有警告' : null
   return <TopBar mode="workbench" change={reports} rail={history}>
     <i/>
     {selection ? <strong className="case-name" title={selection.run.label}>{'#'+selection.run.number} {selection.run.label}<span> · {selection.run.topology} · {fluids(selection.run.config)}</span></strong> :
@@ -65,7 +67,7 @@ export function Header({reports,session, source, config, dirty, file, project, s
       }}>
         {paused && <span className="caution">当前任务已暂停</span>}
         <span className={f.converged ? 'ok' : 'caution'}>{f.converged ? '已收敛' : '未收敛'}</span>
-        <span className={issue ? 'caution' : 'ok'}>{issue ?? '通过计算门槛'}</span>
+        <span title={gate?.notice} className={issue ? 'caution' : 'ok'}>{issue ?? '通过计算门槛'}</span>
       </button> : <span className={busy ? 'active' : ready && session && !paused && message === '就绪' ? 'ok' : 'caution'}>
         {message}
         {progress != null && <><progress aria-label="计算进度" max={100} value={progress}/><b>{progress}%</b></>}

@@ -18,7 +18,7 @@ export type Facts=Reference&{
   format:'RunFacts/v1';result_id:string;result_sha256:string;state:'completed'
   metrics:Record<string,Metric>;eligibility:'eligible'|'rejected'|'unverified'
   converged:boolean|null;physics_ok:boolean|null;applicability_ok:boolean|null
-  diagnostics:string[];actual_shape:number[];dimension:2|3
+  nu_only_applicability:boolean;reasons:string[];diagnostics:string[];actual_shape:number[];dimension:2|3
 }
 export type Change={field:string;quote:string}
 export type Event={seq:number;kind:string;payload?:string}

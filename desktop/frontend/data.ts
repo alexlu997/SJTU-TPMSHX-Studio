@@ -21,12 +21,12 @@ export type Session = { workspace_mode:'test'|'user'; workspace_id:string; gener
 export type Job = { started?:number; id:string; state:string; resumeFailed?:boolean; warnings:{message:string}[]; progress:number|null; error?:string }
 export type Metric = {value:number|null;unit:string;status:string}
 export type Field = {
-  job_id:string; result_id:string; topology:Topology; grid:Preview; shape:number[]; limits:Limits; ranges:Limits[]; converged:boolean;
+  job_id:string; result_id:string; topology:Topology; grid:Preview; shape:number[]; limits:Limits; ranges:Limits[]; converged:boolean; nuOnlyApplicability:boolean;
   inletsK:[number,number]; metrics:Record<string,Metric>; requirements:Record<string,boolean>; status:string;
   axes:Float64Array[]; values:Float64Array[]
 }
 export type Probe = [number,number,number] & {phase?:number;cursor?:[number,number];world?:[number,number,number];smooth?:boolean;vertex?:{field:string;value:number;indices:number[];weights:number[]}}
-export type Report = Pick<Field,'inletsK'|'metrics'|'requirements'|'status'|'converged'> & {descriptor:{cell_shape:number[];job_id:string;result_id:string;resource_id:string;byte_length:number;format:string}}
+export type Report = Pick<Field,'inletsK'|'metrics'|'requirements'|'status'|'converged'|'nuOnlyApplicability'> & {descriptor:{cell_shape:number[];job_id:string;result_id:string;resource_id:string;byte_length:number;format:string}}
 export const phases = ['流体 A','流体 B','固体']
 export function unpack(raw:ArrayBuffer,report:Report,topology:Topology,grid:Preview): Field {
   const {descriptor:d,...meta}=report, shape=d.cell_shape

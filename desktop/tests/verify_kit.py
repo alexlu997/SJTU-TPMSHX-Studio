@@ -106,7 +106,7 @@ def main():
         lines.append(f"| {label} | {row['fields']} + {row['design_fields']} | {row['metrics']} | "
                      f"{row['converged']} | {row['qualification']} | `{row['digest']}` |")
     transfers = report['transfers']
-    lines.extend(['', 'Shanghai convergence does not imply design eligibility. Inspect the applicability diagnostics.', '',
+    lines.extend(['', 'The desktop gate can omit Nu-only range failures. The archive retains the solver decision.', '',
                   '## Session history', '',
                   'After five solves, the WebView edited the Diamond draft and reopened Air 2D and Air 3D.',
                   'Both field exports had fresh handles and identical SHA-256, metrics, qualification and grid data.',

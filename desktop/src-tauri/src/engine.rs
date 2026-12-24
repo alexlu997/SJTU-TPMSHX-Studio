@@ -278,6 +278,81 @@ fn history_key(id: &str, version: u64) -> Reply<Value> {
     }
     Ok(json!({"job_id":id,"row_version":version}))
 }
+// Keep this display rule in sync with worker/nu_policy.py. Never change the archived gates.
+fn nu_only_applicability(q: &Value, converged: bool) -> bool {
+    let design = &q["design"];
+    let req = &design["requirements"];
+    let app = &q["applicability"];
+    if !converged
+        || design["status"] != "rejected"
+        || req["physical"] != true
+        || req["applicability"] != false
+        || req
+            .as_object()
+            .is_none_or(|obj| obj.iter().any(|(k, v)| k != "applicability" && v != true))
+        || design["reasons"]
+            .as_array()
+            .is_none_or(|r| r.is_empty() || r.iter().any(|k| k != "applicability"))
+        || !app["missing"].as_array().is_some_and(Vec::is_empty)
+        || app.get("status").is_some_and(|s| s != "failed")
+        || app.get("passed").is_some_and(|v| v != false)
+    {
+        return false;
+    }
+    let Some(checks) = app["checks"].as_array() else {
+        return false;
+    };
+    let mut failed = false;
+    for row in checks {
+        let Some(source) = row["source"][0].as_str() else {
+            return false;
+        };
+        if row.as_object().is_none_or(|o| {
+            o.iter()
+                .any(|(k, v)| k.contains("nonfinite") && v.as_u64() != Some(0))
+        }) {
+            return false;
+        }
+        let nu = matches!(source, "nu" | "nu_raw");
+        match (row["passed"].as_bool(), row["status"].as_str()) {
+            (Some(true), Some("within_original")) => {}
+            (Some(true), Some("within_margin")) if nu => {}
+            (Some(false), Some("outside_limit")) if nu => failed = true,
+            _ => return false,
+        }
+    }
+    failed
+}
+
+#[test]
+fn only_finite_nu_range_can_change_the_display() {
+    let q = json!({"design":{"status":"rejected","requirements":{"physical":true,"applicability":false},"reasons":["applicability"]},
+        "applicability":{"missing":[],"checks":[
+            {"source":["nu_raw"],"status":"outside_limit","passed":false,"nonfinite":0},
+            {"source":["nu"],"status":"outside_limit","passed":false},
+            {"source":["property"],"status":"within_original","passed":true}]}});
+    assert!(nu_only_applicability(&q, true));
+    assert!(!nu_only_applicability(&q, false));
+    for (path, value) in [
+        ("/design/requirements/physical", json!(false)),
+        ("/design/reasons", json!(["applicability", "model_scope"])),
+        ("/design/reasons", json!([])),
+        ("/design/status", json!("unverified")),
+        ("/applicability/missing", json!(["physical"])),
+        ("/applicability/checks", json!([])),
+        ("/applicability/checks/0/nonfinite", json!(1)),
+        ("/applicability/checks/1/status", json!("invalid")),
+        ("/applicability/checks/1/status", json!("nonfinite")),
+        ("/applicability/checks/1/source", json!(["f"])),
+        ("/applicability/checks/1/source", json!(["property"])),
+        ("/applicability/checks/2/status", json!("within_margin")),
+    ] {
+        let mut mixed = q.clone();
+        *mixed.pointer_mut(path).unwrap() = value;
+        assert!(!nu_only_applicability(&mixed, true), "{path}");
+    }
+}
+
 fn public_row(row: &mut Value) -> Reply<()> {
     let fields = row.as_object_mut().ok_or("历史摘要无效")?;
     fields.retain(|k, _| {
@@ -297,6 +372,7 @@ fn public_row(row: &mut Value) -> Reply<()> {
                 | "Q"
                 | "converged"
                 | "eligibility"
+                | "nu_only_applicability"
                 | "state"
                 | "hidden"
                 | "row_version"
@@ -1483,7 +1559,8 @@ impl Worker {
         self.completed.get_mut(job).unwrap().result_id = Some(result.to_owned());
         self.handles.live_field = Some((id, layout));
         Ok(
-            json!({"descriptor":desc,"inletsK":inlets_k,"metrics":metrics,"status":design["status"],"requirements":design["requirements"],"converged":converged}),
+            json!({"descriptor":desc,"inletsK":inlets_k,"metrics":metrics,"status":design["status"],"requirements":design["requirements"],"converged":converged,
+                  "nuOnlyApplicability":nu_only_applicability(&report["qualification"],converged)}),
         )
     }
     pub async fn consume(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {

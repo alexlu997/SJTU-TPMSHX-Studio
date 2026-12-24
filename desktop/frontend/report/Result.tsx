@@ -5,6 +5,7 @@ import {call} from '../bridge'
 import type {Job,Metric} from '../data'
 import type {Entry,Page} from '../workbench/historyState'
 import {checkFacts,reference,verdict,type Facts,type Binding} from './protocol'
+import {displayGate} from '../diagnostics'
 import {Diagnostics} from '../DiagnosticSummary'
 import {Progress} from './Progress'
 
@@ -55,6 +56,7 @@ export function Result({binding,job,view,control,entries}:RunProps&{binding:Bind
     {row&&<button disabled={!view} onClick={()=>view?.(row)}>在工作台查看</button>}
   </div>
   const m=f.metrics
+  const gate=displayGate(f.nu_only_applicability,f.converged,f.physics_ok,f.applicability_ok,f.eligibility,f.diagnostics)
   return <section data-facts={f.job_id} data-result-id={f.result_id}>
     <div className="rp-heading"><h3>#{f.number} · 求解器核验事实</h3>
       <button data-view disabled={!view} onClick={()=>view?.(row)}>在工作台查看场图<ArrowUpRight/></button>
@@ -68,11 +70,11 @@ export function Result({binding,job,view,control,entries}:RunProps&{binding:Bind
       <div><span>B 侧压降</span><strong title={m.dP_B.value==null?undefined:m.dP_B.value+" Pa"}>{pressure(m.dP_B.value)}</strong></div>
     </div>
     <div className="rp-grid-summary">实际网格　<strong>{f.actual_shape.join(' × ')}</strong>
-      <span className="rp-checks">{([['收敛',f.converged],['物理',f.physics_ok],['适用范围',f.applicability_ok]] as const)
+      <span className="rp-checks">{([['收敛',f.converged],['物理',f.physics_ok],['适用范围',gate.applicability]] as const)
         .map(([name,v])=><span key={name} className={v?'badge green':'badge warn'}>
           {v?<CircleCheck/>:<TriangleAlert/>}{name}{v===null?'未核实':v?'通过':'未通过'}</span>)}</span>
     </div>
-    <div className="rp-gate"><strong data-verdict={f.eligibility}>{verdict(f.eligibility)}</strong>由检查程序判定，不是 AI 写的</div>
-    <Diagnostics key={f.result_id} lines={f.diagnostics} ok={f.eligibility==='eligible'&&!!f.applicability_ok&&!!f.physics_ok&&!!f.converged}/>
+    <div className="rp-gate"><strong data-verdict={gate.status}>{verdict(gate.status)}</strong>{gate.notice??'由检查程序判定，不是 AI 写的'}</div>
+    <Diagnostics key={f.result_id} lines={gate.lines} ok={gate.ok} reasons={f.reasons}/>
   </section>
 }

@@ -12,6 +12,7 @@ from desktop.scripts.templates import OUTPUT, render
 from tests.python.worker.client import HELLO, worker
 from tests.python.worker.test_m02_contracts import _shanghai_config
 from tm1.applications.worker.job_store import TERMINAL
+from tm1.applications.worker.nu_policy import is_nu_only_applicability
 from tm1.applications.worker.query import geometry, suggest_grid
 from tm1.compute import compute
 from tm1.cpp_interface import _native_geometry
@@ -110,12 +111,16 @@ def verify(folder, i, wire=None):
     direct, saved, metrics, design, digest, actual_design = compare_config(folder, cfg)
     assert saved.fields['Ta'].shape == SHAPES[i]
     assert digest == DIGESTS[i]
+    nu_only = is_nu_only_applicability(metrics.qualification, direct.run_status['converged'])
+    if i in (2, 3):
+        assert nu_only and design['status'] == 'rejected'
     if wire is not None:
         assert wire['inletsK'] == [cfg.fluid_A.T_in_K, cfg.fluid_B.T_in_K]
         assert set(wire['metrics']) == {'Q', 'T_out_A', 'T_out_B', 'dP_A', 'dP_B', 'energy_imbalance_rel'}
         desc = wire['descriptor']
         assert tuple(desc['cell_shape']) == SHAPES[i] and desc['result_id'] == saved.result_id
         assert wire['sha256'] == digest, (i, wire['sha256'], digest)
+        assert wire['nuOnlyApplicability'] is nu_only
         assert wire['status'] == design['status'] and wire['requirements'] == design['requirements']
         assert wire['converged'] == bool(direct.run_status['converged'])
         for name, m in wire['metrics'].items():
@@ -381,7 +386,7 @@ def check_history(report, saved):
         for key in ('grid', 'summary', 'status'):
             assert restored[key] == original[key]
         wire = restored['wire']
-        for key in ('sha256', 'metrics', 'inletsK', 'converged', 'requirements', 'status'):
+        for key in ('sha256', 'metrics', 'inletsK', 'converged', 'requirements', 'status', 'nuOnlyApplicability'):
             assert wire[key] == original['wire'][key]
         desc = wire['descriptor']
         for key in ('job_id', 'result_id', 'cell_shape', 'format'):
