@@ -540,10 +540,9 @@ aside {
   font-variant-numeric: tabular-nums;
   color: #0f172a;
 }
-.scale.physical, .scale:has(> em) {width: 125px; display: flex; flex-direction: column; align-items: flex-start;}
+.scale.physical {width: 125px; display: flex; flex-direction: column; align-items: flex-start;}
 .scale.physical > small {margin: 4px 0 11px; font-size: 10.5px; white-space: nowrap;}
-.scale.physical > div, .scale:has(> em) > div {flex: 1; height: auto; margin: 0;}
-.scale > em {font: 500 11px/1.5 var(--font-sans); margin-top: 14px; border-top: 1px solid var(--border-divider); padding-top: 6px; color: var(--text-secondary);}
+.scale.physical > div {flex: 1; height: auto; margin: 0;}
 .scale.physical.compact {padding-bottom: 12px;}
 .scale.physical.compact > b {font-size: 12px;}
 .scale.physical.compact > small {font-size: 10px;}

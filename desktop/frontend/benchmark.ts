@@ -65,6 +65,11 @@ async function lattice(field:string){
   const ms=await latency(()=>click('晶格'),()=>scene(1,field)&&transfers.consumed>count)
   return {ms,triangles:Number(q('[data-triangles]')?.dataset.triangles)}
 }
+function checkScalePhase(field:string,domain:string){
+  const scale=q('.scene-frame .scale')
+  if(scale?.dataset.fieldPhase!==field||scale.dataset.domainPhase!==domain||scale.querySelector('em'))
+    throw Error('色标相与晶格相不匹配：'+field+' / '+domain)
+}
 async function recolor(detail:string){
   // Lock A to measure field changes on one geometry, including cross-phase projections.
   await setting('晶格相','流体 A')
@@ -73,6 +78,7 @@ async function recolor(detail:string){
   for(let i=0;i<21;i++){
     const index=2-i%3,code=fieldCodes[index]
     intervals.push(await latency(()=>click(phases[index],'.tools'),()=>scene(1,code)&&transfers.displayField===code))
+    checkScalePhase('ABS'[index],'A')
   }
   // Include any delayed mesh request in the counters, not in the timings.
   await new Promise(resolve=>setTimeout(resolve,200))
@@ -87,6 +93,7 @@ async function physical(detail:string){
   for(let i=0;i<24;i++){
     const [label,field]=[['压力','P_report_A'],['速度','vmag_A'],['温度','Ta']][i%3]
     const ms=await latency(()=>click(label,'.tools'),()=>scene(1,field)?.dataset.phase==='A'&&transfers.displayField===field)
+    checkScalePhase('A','A')
     if(i<3&&detail==='低')cold.push(ms);else intervals.push(ms)
   }
   const sorted=intervals.slice().sort((a,b)=>a-b),pct=(p:number)=>sorted[Math.ceil(p*sorted.length)-1]
@@ -101,7 +108,8 @@ async function domains(detail:string){
     const phase='ABS'[i],start=transfers.consumed
     const ms=await latency(()=>click(phases[i],'.tools'),()=>scene(1,fieldCodes[i])?.dataset.phase===phase)
     const rpc=transfers.consumed-start
-    if(rpc!==Number(rows.length<2)||q('.scale em'))throw Error('晶格相缓存异常：'+phase)
+    checkScalePhase(phase,phase)
+    if(rpc!==Number(rows.length<2))throw Error('晶格相缓存异常：'+phase)
     rows.push({phase,ms,rpc,triangles:Number(q('.scene')?.dataset.triangles)})
   }
   for(const k of ['described','opened','consumed','geometryRebuilds'] as const)

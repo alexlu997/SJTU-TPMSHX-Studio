@@ -4,6 +4,7 @@ import {Settings,Crosshair} from 'lucide-react'
 import {bilinear,weights,cell,center,idx,phases,span,reading,scalePoint,type Field,type Probe} from './data'
 import {colorIndex,defaultMap,maps,tables,type ColorMap,type Limits} from './colormaps'
 import {codes,displayed,quantities,rasterCells,tickLabels,units,type Quantity} from './scalars'
+import {phaseCodes} from './mesh'
 import type {Groups} from './fieldGroups'
 import {arrows,arrowLines,velocityPlane} from './arrows'
 const Surface=lazy(()=>import('./Surface'))
@@ -60,17 +61,19 @@ function Palette({map,select,independent,toggle,display,change,lattice,open,setO
   </div>
 }
 
-function Scale({map,independent,limits,small=false,value,quantity,projection}:Colors & {limits:Limits;small?:boolean;value?:number;projection?:string}){
+function Scale({map,independent,limits,small=false,value,quantity,fieldPhase,domainPhase}:Colors & {
+  limits:Limits;small?:boolean;value?:number;fieldPhase?:string;domainPhase?:string
+}){
   const [lo,hi]=limits,table=tables[map],ticks=tickLabels(quantity,limits,lo===hi?0:small?2:4)
   const temp=quantity==='temperature'
-  return <div className={'scale'+(small?' compact':'')+(temp?'':' physical')}>
+  return <div className={'scale'+(small?' compact':'')+(temp?'':' physical')}
+    data-field-phase={fieldPhase} data-domain-phase={domainPhase}>
     <b>{{temperature:'T',pressure:'P',speed:'|u|'}[quantity]} / {units[quantity]}</b>
     <small>{temp?(independent?'独立温标':'统一温标'):(quantity==='pressure'?'绝对压力':'速度大小')+' · '+(independent?'独立量程':'统一量程')}</small>
     <div style={{background:lo===hi?table.css[128]:table.gradient}}>
       {value!==undefined&&<i className="pointer" data-exact={value} data-kelvin={temp?value:undefined} style={{top:`${scalePoint(value,limits).y}%`}}/>}
       {ticks.map((label,i)=><span key={i} style={{top:`${ticks.length===1?50:100*i/(ticks.length-1)}%`}}>{label}</span>)}
     </div>
-    {projection&&<em>{projection}</em>}
   </div>
 }
 
@@ -174,8 +177,6 @@ export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:
   const colors={map,independent,quantity},limits=independent?scalar.ranges[phase]:scalar.limits
   const vectors=!surface&&quantity==='speed'&&display.arrows
   const effectivePhase=display.phase===-1?phase:display.phase
-  const projection=surface&&mode!==0&&effectivePhase!==phase?
-    `${phases[phase]} ${quantities[quantity]}投影至${effectivePhase===2?'固体壁面 S':phases[effectivePhase]+' 通道域'}`:undefined
   const dimensions=`${f.topology} · ${f.axes.map(a=>+(1000*span(a)).toFixed(3)).join('×')} mm`
   const value=probe?reading(f,probe,phase,scalar):undefined
   return <>
@@ -202,7 +203,8 @@ export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:
     <div className="field-body" ref={bounds}>
       {surface?<Suspense fallback={<p>正在准备三维视图…</p>}>
         <Surface grid={f.grid} f={f} scalar={scalar} field={phase} mode={mode} display={{...display,phase:effectivePhase}} settingsOpen={open} onPick={onPick} probe={probe} {...colors}
-          legend={<Scale {...colors} limits={limits} value={value} projection={projection}/>} />
+          legend={<Scale {...colors} limits={limits} value={value}
+            fieldPhase={phaseCodes[phase]} domainPhase={mode===0?undefined:phaseCodes[effectivePhase]}/>} />
       </Suspense>:
       <div className="plots" style={{width:w}}>
         {sides.map((_,i)=>(sel===-1||sel===i)&&<Grid key={i} vectors={vectors} groups={groups} smooth={smooth} p={i} f={f} k={k} probe={probe} onPick={onPick} {...colors} multi={n>1} width={w} ports={display.ports}/>)}

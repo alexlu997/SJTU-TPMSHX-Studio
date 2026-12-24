@@ -84,6 +84,14 @@ function checkLeaders(hasLegend:boolean,view='等轴'){
     }
   })
 }
+function checkScalePhase(field:string,domain:string){
+  const scale=q('.scene-frame .scale')
+  const phase=field.slice(-1).toUpperCase()
+  assert(scale?.getAttribute('data-field-phase')===phase&&scale.getAttribute('data-domain-phase')===domain&&
+    q('.scene')?.getAttribute('data-field')===field&&q('.scene')?.getAttribute('data-phase')===domain,
+    'scale mismatch: '+field+' on '+domain)
+  assert(!scale?.querySelector('em')&&!scale?.textContent?.includes('投影'),'unexpected projection text')
+}
 async function capture(mode:number,phase='S',field=''){
   await wait(()=>window.tm1Pixels&&q(`.scene[data-ready=true][data-mode="${mode}"][data-phase="${phase}"][data-field="${field}"]`),'3D '+mode+phase+field)
   if(mode!==0&&field)await wait(()=>transfers.displayField===field&&transfers.displayHash.length===64,'display hash')
@@ -94,6 +102,7 @@ async function capture(mode:number,phase='S',field=''){
   const t=shot.transfers
   assert(!t.pending&&!t.errors&&t.opened===t.discarded+t.consumed,'unreleased mesh')
   if(mode!==0){
+    if(field)checkScalePhase(field,phase)
     assert(t.descriptor?.phase===phase&&t.geometryHash.length===64,'missing mesh provenance')
     assert(q('.scene')?.getAttribute('data-topology')===t.descriptor?.topology&&
       Number(q('.scene')?.getAttribute('data-triangles'))===t.descriptor?.triangle_count,'wrong scene metadata')
@@ -222,9 +231,9 @@ async function physical3D(restore:string){
     assert(text('.clip-controls output')===cut&&q('.pointer')?.getAttribute('data-exact')===String(value),'cut or scale pointer')
     for(const k of ['described','opened','consumed','geometryRebuilds','shellBuilds','geometryHash'] as const)
       assert(transfers[k]===before[k],'geometry changed: '+k)
+    if(original.vertex)checkScalePhase(code,'S')
     if(code===restore)break
     assert(!q('.port-leaders tspan + tspan')&&!text('[aria-label="采样相"]').includes('固体'),'non-temperature labels')
-    assert(!p.vertex||text('.scale em').includes('投影至固体壁面 S'),'projection')
     assert(q('.reading')!.getAttribute('title')===`${value} ${code.startsWith('P')?'Pa':'m/s'}`,'active unit')
     if(rows.length<4)rows.push({code,p,value,hash:transfers.displayHash,origin:transfers.displayOrigin})
   }
@@ -276,11 +285,10 @@ async function followDomains(){
   const before={...transfers}
   choose('采样相','流体 A')
   const a=await capture(1,'A','Ta')
-  assert(!q('.scale em'),'unexpected channel projection')
   await probe3D(a,true)
   choose('采样相','流体 B')
   const b=await capture(1,'B','Tb')
-  assert(!q('[data-probe]')&&!q('.scale em'),'stale triangle or projection')
+  assert(!q('[data-probe]'),'stale triangle')
   await probe3D(b,true)
   assert(transfers.consumed===before.consumed+2,'missing channel meshes')
   const warm={...transfers},rows=[]
@@ -293,7 +301,7 @@ async function followDomains(){
       for(const [name,code] of [['压力','P_report_'],['速度','vmag_']]){
         click(name)
         const shot=await capture(mode,phase,code+phase)
-        assert(!q('.scale em')&&shot.transfers.geometryHash===t.transfers.geometryHash&&
+        assert(shot.transfers.geometryHash===t.transfers.geometryHash&&
           shot.transfers.geometryRebuilds===t.transfers.geometryRebuilds,'wrong channel')
         rows.push({phase,mode,code:code+phase,hash:shot.transfers.displayHash,origin:shot.transfers.displayOrigin})
       }
@@ -303,7 +311,7 @@ async function followDomains(){
     }
     choose('采样相','固体')
     const s=await capture(mode,'S','Ts')
-    assert(!q('.scale em')&&s.transfers.geometryHash===before.geometryHash,'solid cache')
+    assert(s.transfers.geometryHash===before.geometryHash,'solid cache')
   }
   choose('三维模式','晶格');await capture(1,'S','Ts')
   for(const k of ['described','opened','consumed'] as const)assert(transfers[k]===warm[k],'cached mesh RPC: '+k)
@@ -354,10 +362,9 @@ async function checkScene(){
   assert(new Set([solid,domains.a,domains.b].map(s=>s.transfers.geometryHash)).size===3,'duplicate geometry')
   await openPalette();choose('晶格相','固体 S');palette.click()
   const locked=await capture(1,'S','Ts')
-  assert(!q('.scale em'),'same-phase projection')
   click('流体 A')
   const recolored=await capture(1,'S','Ta'),recoloredProbe=await probe3D(recolored,true)
-  assert(solid.hash!==recolored.hash&&text('.scale em').includes('流体 A 温度投影至固体壁面 S'),'field projection')
+  assert(solid.hash!==recolored.hash&&locked.transfers.displayHash!==recolored.transfers.displayHash,'field projection')
   click('固体')
   const restored=await capture(1,'S','Ts')
   click('流体 A')
@@ -372,7 +379,8 @@ async function checkScene(){
   assert(restored.transfers.displayHash===wire.displayHash&&repeated.transfers.displayHash===recolored.transfers.displayHash,'unstable recolor')
   await openPalette();choose('晶格相','流体 B');palette.click()
   const b=await capture(1,'B','Ta')
-  assert(b.hash!==recolored.hash&&text('.scale em').includes('流体 B 通道域'),'channel projection')
+  assert(b.hash!==recolored.hash&&b.transfers.geometryHash===domains.b.transfers.geometryHash&&
+    b.transfers.geometryHash!==wire.geometryHash&&b.transfers.displayHash!==domains.b.transfers.displayHash,'channel projection')
   await openPalette();choose('晶格相','固体 S');palette.click()
   const again=await capture(1,'S','Ta')
   assert(again.transfers.geometryHash===wire.geometryHash&&again.transfers.displayHash===recolored.transfers.displayHash,'local and wire scalars differ')
