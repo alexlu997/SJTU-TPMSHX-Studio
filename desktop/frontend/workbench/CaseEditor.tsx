@@ -1,5 +1,6 @@
 import {useEffect,useLayoutEffect,useRef} from 'react'
 import {ArrowLeft,Check,ChevronRight,Info} from 'lucide-react'
+import {fluidNames} from '../data'
 import {gridWarning} from '../Plan'
 import type {Controller} from './useEditor'
 import {
@@ -77,11 +78,11 @@ function Fluid({ui}:Props){
     <SideTabs ui={ui}/>
     <h4>工质</h4>
     <div className="edit-choice" role="group" aria-label="工质">
-      {(['air','water'] as const).map((type,i)=><button key={type} data-fluid={type} aria-pressed={inlet.type===type}
-        onClick={()=>ui.change(e=>{e.config[name].type=type})}>{i?'水':'空气'}</button>)}
-      <button disabled>sCO₂</button><button disabled>CO₂</button>
+      {(['air','water','sco2','co2'] as const).map(type=><button key={type} data-fluid={type} aria-pressed={inlet.type===type}
+        onClick={()=>{if(type!==inlet.type)ui.change(e=>{e.config[name].type=type})}}>{fluidNames[type]}</button>)}
     </div>
-    <p>真气体将在 A3 便携验收后开放。</p>
+    {inlet.type==='sco2'&&<p>入口 280–700 K，绝压 7.9–16 MPa（含端点）。沿程状态也须在物性范围内。</p>}
+    {inlet.type==='co2'&&<p>支持稳定单相液体、气体及超临界状态。饱和、两相和临界点不可用。两侧共用 CO₂ 几何模型。</p>}
     <Value ui={ui} path={name+'.P_in_Pa'} label="入口绝对压力" unit="kPa"/>
     <Value ui={ui} path={name+'.T_in_K'} label="入口温度" unit="K"/>
     <h4>入口控制</h4>
@@ -154,10 +155,10 @@ function Solver({ui}:Props){
       onChange={ev=>ui.change(e=>{e.config.flags.variable_rho_cp=ev.target.checked})}/>变密度与比热</label>
     <details className="advanced">
       <summary>高级求解设置</summary>
-      <p>全算例焓算法固定为 temperature_sou。Model-H 适用于空气和水，不能与 EOS 控制混用。</p>
+      <p>全算例焓算法固定为 temperature_sou。Model-H 仅适用于两侧均为空气或水的算例，不能与 EOS 控制混用。</p>
       {advanced.map(input)}
       <h4>EOS 能量控制</h4>
-      <p>二维空气与水不支持显式 EOS 参数。三维设置由计算服务联合校验。</p>
+      <p>二维使用真气体时可设置 EOS 参数。三维设置由计算服务联合校验。</p>
       {eos.map(input)}
       <label className="check-line"><input type="checkbox" data-field="solver.require_enthalpy_update_on_temperature"
         checked={s.require_enthalpy_update_on_temperature===true}

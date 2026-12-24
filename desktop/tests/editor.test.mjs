@@ -147,3 +147,23 @@ test('solver defaults are null, zero sweeps are distinct, relaxation is bounded'
   numeric(e,'solver.enthalpy_temperature_tol_K','')
   assert.ok(firstProblem(e))
 })
+
+test('only CO2 changes the shared geometry model on either side',()=>{
+  for(const id of ['air-2d','air-3d']){
+    const c=edit(id).config
+    const tpms=gridKey(c)
+    c.fluid_A.type=c.fluid_B.type='sco2'
+    assert.equal(gridKey(c),tpms)
+    for(const side of ['fluid_A','fluid_B']){
+      c[side].type='co2'
+      const co2=gridKey(c)
+      assert.notEqual(co2,tpms)
+      c.fluid_A.type=c.fluid_B.type='co2'
+      assert.equal(gridKey(c),co2)
+      c[side].type='water'
+      assert.equal(gridKey(c),co2)
+      c.fluid_A.type=c.fluid_B.type='sco2'
+      assert.equal(gridKey(c),tpms)
+    }
+  }
+})

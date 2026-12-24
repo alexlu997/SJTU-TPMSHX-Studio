@@ -533,13 +533,67 @@ mod tests {
             let back = service.resolve_flow(c, 4, false).await.unwrap();
             assert!((back["u_A_mps"].as_f64().unwrap() - 22.058558981502337).abs() < 1e-12);
         }
-        let mut gas = engine::fixture("air-3d");
-        gas["fluid_A"]["type"] = json!("co2");
-        assert!(service
-            .resolve_flow(gas, 5, true)
-            .await
-            .unwrap_err()
-            .contains("A3"));
+        for (id, topology, cell, wall, counts, diameters) in [
+            (
+                "air-2d",
+                "Gyroid",
+                6.,
+                0.4,
+                [[146, 34, 1], [145, 33, 1]],
+                [0.0031264405388665224, 0.0031382250686184817],
+            ),
+            (
+                "air-2d",
+                "Diamond",
+                6.,
+                0.6,
+                [[218, 50, 1], [219, 51, 1]],
+                [0.002089541357861302, 0.0020748000000000003],
+            ),
+            (
+                "air-3d",
+                "Gyroid",
+                7.,
+                0.6,
+                [[17, 17, 17], [17, 17, 17]],
+                [0.0034387086805555554, 0.0034381638898333894],
+            ),
+        ] {
+            let mut gas = engine::fixture(id);
+            gas["geometry"]["tpms"] = json!(topology);
+            gas["geometry"]["L_cell_mm"] = json!(cell);
+            gas["geometry"]["t_wall_mm"] = json!(wall);
+            gas["geometry"]["Lz_m"] = json!(0.03);
+            gas["extrap"]["allow"] = json!(true);
+            for (i, side) in ["fluid_A", "fluid_B"].into_iter().enumerate() {
+                gas[side] = json!({"type":"sco2","T_in_K":([350.,320.][i]),"P_in_Pa":12e6,"u_mps":0.3,"mass_flow_kg_s":null});
+            }
+            for (a, b, index) in [("sco2", "sco2", 0), ("co2", "sco2", 1), ("sco2", "co2", 1)] {
+                gas["fluid_A"]["type"] = json!(a);
+                gas["fluid_B"]["type"] = json!(b);
+                let doc = service.config_document(gas.clone(), true).await.unwrap();
+                assert_eq!(doc["geometry_model"], ["tpms", "co2"][index]);
+                assert_eq!(doc["D_h_m"], diameters[index]);
+                let grid = &doc["config"]["solver"];
+                assert_eq!(
+                    json!([grid["Nx"], grid["Ny"], grid["Nz"]]),
+                    json!(counts[index])
+                );
+                let snapshot = service.preview(gas.clone(), false).await.unwrap();
+                let flows = service
+                    .resolve_flow(snapshot["config"].clone(), 5, true)
+                    .await
+                    .unwrap();
+                assert!(flows["mass_flow_A_kg_s"].as_f64().unwrap() > 0.);
+                if id == "air-3d" && a == "sco2" {
+                    run_case(&mut service, snapshot["config"].clone())
+                        .await
+                        .unwrap();
+                    let done = terminal(&mut service).await;
+                    assert_eq!(done["state"], "completed", "{done}");
+                }
+            }
+        }
         let mut mass = engine::fixture("shanghai-2d");
         mass["fluid_B"]["mass_flow_kg_s"] = json!(0.025);
         mass["fluid_B"]["u_mps"] = json!(0.);
@@ -554,7 +608,11 @@ mod tests {
         mass["fluid_A"]["T_in_K"] = json!(411.);
         assert!(service.start_run(7, mass.clone()).await.is_err());
         mass["fluid_B"]["type"] = json!("sco2");
-        assert!(service.start_run(7, mass).await.unwrap_err().contains("A3"));
+        assert!(service
+            .start_run(7, mass)
+            .await
+            .unwrap_err()
+            .contains("fluid_B.P_in_Pa"));
         // Shanghai Diamond high exceeds the former three-million-triangle cap.
         let mut config = engine::fixture("shanghai-3d");
         config["geometry"]["tpms"] = "Diamond".into();

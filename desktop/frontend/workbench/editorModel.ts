@@ -29,7 +29,8 @@ export function portPrefix(side:Side,end:End,second:boolean) {
 }
 export function gridKey(c:Case){
   const g=c.geometry
-  return JSON.stringify([three(c),g.L_dom_m,g.H_dom_m,three(c)?g.Lz_m:null,g.tpms,g.L_cell_mm,g.t_wall_mm,g.k_s_W_mK])
+  const co2=c.fluid_A.type==='co2'||c.fluid_B.type==='co2'
+  return JSON.stringify([co2,three(c),g.L_dom_m,g.H_dom_m,three(c)?g.Lz_m:null,g.tpms,g.L_cell_mm,g.t_wall_mm,g.k_s_W_mK])
 }
 
 export function startEdit(config:Case,manual:boolean):Edit {

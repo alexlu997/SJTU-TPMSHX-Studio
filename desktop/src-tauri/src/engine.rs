@@ -123,13 +123,81 @@ pub fn fixture(id: &str) -> Value {
     templates().into_iter().find(|t| t["id"] == id).unwrap()["config"].take()
 }
 
-fn supported(config: &Value) -> Reply<()> {
-    for side in ["fluid_A", "fluid_B"] {
-        if matches!(config[side]["type"].as_str(), Some("sco2" | "co2")) {
-            return Err("真气体（sCO₂/CO₂）将在 A3 便携验收后开放，当前原文件未修改".into());
+fn real_gas(config: &Value) -> bool {
+    ["fluid_A", "fluid_B"]
+        .iter()
+        .any(|side| matches!(config[*side]["type"].as_str(), Some("sco2" | "co2")))
+}
+
+// Keep the native stage, field and causes when a state falls outside its model.
+fn diagnostic(data: &Value, running: bool) -> String {
+    let stage = if running {
+        "求解期间"
+    } else {
+        "请求校验"
+    };
+    let code = data["code"].as_str().unwrap_or("internal.error");
+    let details = &data["details"];
+    let raw = data["message"].as_str().unwrap_or_default();
+    let lower = raw.to_ascii_lowercase();
+    let reason = if lower.contains("single-phase")
+        || lower.contains("two-phase")
+        || lower.contains("saturation")
+    {
+        "CO₂ 需要稳定单相，不能使用饱和、两相或临界点状态"
+    } else if lower.contains("triple-point") {
+        "CO₂ 温度不高于三相点，请核对入口温度和绝压"
+    } else if lower.contains("sco2") && lower.contains("pressure") {
+        "sCO₂ 绝压超出物性范围（7.9–16 MPa）"
+    } else if lower.contains("sco2") && lower.contains("temperature") {
+        "sCO₂ 温度超出物性范围（280–700 K）"
+    } else if lower.contains("extrapolation") || lower.contains("geometry") {
+        "请检查所选模型的胞元尺寸和壁厚范围"
+    } else if lower.contains("eos") || lower.contains("heos") || lower.contains("envelope") {
+        "物性状态或焓计算超出模型范围"
+    } else if running {
+        "计算未完成，请检查求解记录"
+    } else {
+        "请检查算例参数与入口工况"
+    };
+    let mut tags = vec![code.to_owned()];
+    for (key, label) in [("stage", "阶段"), ("side", "流体"), ("field", "字段")] {
+        if let Some(v) = details[key].as_str() {
+            tags.push(format!("{label} {v}"));
         }
     }
-    Ok(())
+    if let Some(bounds) = details["bounds"].as_array() {
+        let values = bounds
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("–");
+        let unit = if details["field"]
+            .as_str()
+            .is_some_and(|k| k.ends_with("_Pa"))
+        {
+            " Pa"
+        } else {
+            ""
+        };
+        tags.push(format!("范围 {values}{unit}"));
+    }
+    let mut text = format!("{stage} · {reason}（{}）", tags.join(" · "));
+    if !raw.is_empty() {
+        text.push_str(&format!(" {raw}"));
+    }
+    if let Some(causes) = details["causes"].as_array() {
+        for cause in causes {
+            let label = cause["code"].as_str().unwrap_or("原因");
+            let why = cause["message"].as_str().unwrap_or_default();
+            let side = cause["details"]["side"].as_str().unwrap_or_default();
+            text.push_str(&format!(" 原因 {label} {side}"));
+            if !why.is_empty() && !raw.contains(why) {
+                text.push_str(&format!(" {why}"));
+            }
+        }
+    }
+    text
 }
 
 #[derive(Deserialize)]
@@ -324,7 +392,6 @@ impl Worker {
         let config = record["args"]["config"].clone();
         let temperatures = inlets(&config)?;
         let topology = config["geometry"]["tpms"].clone();
-        supported(&config)?;
         let grid = self
             .rpc("case.preview_grid", json!({"config":config}))
             .await?;
@@ -438,6 +505,16 @@ impl Worker {
         self.connected = true;
         if let Some(error) = reply.get("error") {
             let code = error["data"]["code"].as_str().unwrap_or("internal.error");
+            if matches!(
+                method,
+                "case.normalize_config"
+                    | "case.suggest_grid_from_config"
+                    | "case.resolve_inlet_flow"
+                    | "case.preflight"
+                    | "case.preview_grid"
+            ) {
+                return Err(diagnostic(&error["data"], false));
+            }
             let msg = match code {
                 "input.invalid" => "请检查结构参数、网格数量和入口工况",
                 "block.too_large" => "场数据超过 64 MiB，请减小网格",
@@ -469,19 +546,19 @@ impl Worker {
             )
     }
     async fn normalize(&mut self, config: Value, auto_grid: bool) -> Reply<Value> {
-        supported(&config)?;
+        Ok(self.config_document(config, auto_grid).await?["config"].take())
+    }
+    pub(super) async fn config_document(&mut self, config: Value, auto_grid: bool) -> Reply<Value> {
         let op = if auto_grid {
             "case.suggest_grid_from_config"
         } else {
             "case.normalize_config"
         };
-        let mut doc = self.rpc(op, json!({"config":config})).await?;
+        let doc = self.rpc(op, json!({"config":config})).await?;
         if doc["format"] != "tm1.compute-config/1" || !doc["config"].is_object() {
             return Err("算例协议不匹配".into());
         }
-        let config = doc["config"].take();
-        supported(&config)?;
-        Ok(config)
+        Ok(doc)
     }
     async fn inlet_flows(&mut self, config: &Value, include_mass_flows: bool) -> Reply<Value> {
         if include_mass_flows && config["solver"]["Nz"] == 1 && config["geometry"]["Lz_m"].is_null()
@@ -583,6 +660,10 @@ impl Worker {
                 }
             }
         }
+        // Check velocity-controlled real-gas states before accepting a file.
+        else if real_gas(&config) && config["geometry"]["Lz_m"].is_number() {
+            self.inlet_flows(&config, true).await?;
+        }
         let report = self
             .rpc("case.preflight", json!({"config":resolved}))
             .await?;
@@ -654,7 +735,7 @@ impl Worker {
                     });
             }
         }
-        json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"]["code"],"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"]})
+        json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"].is_object().then(||diagnostic(&self.job["error"],true)),"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"]})
     }
     pub async fn control(&mut self, action: &str) -> Reply<Value> {
         if self.job.is_null() {
@@ -1151,14 +1232,26 @@ mod tests {
         take_live(&mut handles.live_mesh, "new").unwrap();
     }
     #[test]
-    fn gas_gate_is_independent_of_side_and_geometry() {
-        for side in ["fluid_A", "fluid_B"] {
-            for gas in ["sco2", "co2"] {
-                let mut cfg = fixture("air-3d");
-                supported(&cfg).unwrap();
-                cfg[side]["type"] = json!(gas);
-                assert!(supported(&cfg).unwrap_err().contains("A3"));
-            }
+    fn gas_diagnostics_keep_the_phase_and_reason() {
+        let error = json!({"code":"input.invalid","message":"sCO2 pressure","details":{"side":"B","field":"fluid_B.P_in_Pa","bounds":[7900000,16000000],"causes":[{"code":"stage.invalid_input","message":"HEOS"}]}});
+        let text = diagnostic(&error, false);
+        for value in [
+            "请求校验",
+            "input.invalid",
+            "sCO₂",
+            "流体 B",
+            "fluid_B.P_in_Pa",
+            "7900000",
+            "16000000",
+            "stage.invalid_input",
+            "HEOS",
+        ] {
+            assert!(text.contains(value), "{text}");
         }
+        let text = diagnostic(
+            &json!({"code":"stage.invalid_input","message":"CO2 requires a stable single-phase PT state"}),
+            true,
+        );
+        assert!(text.contains("求解期间") && text.contains("饱和、两相或临界点"));
     }
 }

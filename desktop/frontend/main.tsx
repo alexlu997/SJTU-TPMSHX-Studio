@@ -229,7 +229,7 @@ function App() {
         setMsg('已暂停')
         if (s.resumeFailed) setErr('恢复未完成，已保留原检查点。请核查后重试。')
       } else if (s.state === 'cancelled') setMsg('已取消')
-      else throw Error('计算未完成，请检查输入与求解记录。')
+      else throw Error(s.error||'计算未完成，请检查输入与求解记录。')
     } catch (e) {
       if (current === epoch.current) {
         setErr(String(e))

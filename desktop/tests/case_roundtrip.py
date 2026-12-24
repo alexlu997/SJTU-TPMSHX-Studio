@@ -153,8 +153,8 @@ def boundaries(ui, shots):
         ('depth', b'[' * 33 + b']' * 33, '32'),
         ('utf8', b'{"x":"\xff"}', 'UTF-8'),
         ('solver', json.dumps({**doc, 'solver': {**doc['solver'], 'Nx': True}}).encode(), 'solver.Nx'),
-        ('sco2', json.dumps({**doc, 'fluid_A': {**doc['fluid_A'], 'type': 'sco2'}}).encode(), 'A3'),
-        ('co2', json.dumps({**doc, 'fluid_B': {**doc['fluid_B'], 'type': 'co2'}}).encode(), 'A3'),
+        ('sco2', json.dumps({**doc, 'fluid_A': {**doc['fluid_A'], 'type': 'sco2', 'P_in_Pa': 7e6}}).encode(), 'fluid_A.P_in_Pa'),
+        ('co2', json.dumps({**doc, 'fluid_B': {**doc['fluid_B'], 'type': 'co2', 'T_in_K': 0}}).encode(), 'fluid_B.T_in_K'),
     ]:
         path = ui.dest / f'拒绝 {key}.json'
         path.write_bytes(raw)
@@ -163,7 +163,7 @@ def boundaries(ui, shots):
         message = ui.js("text('[role=alert]')")
         assert expected in message and path.read_bytes() == raw and ui.js(form) == before, (key, message)
         failures[key] = message
-    shots.append(capture(ui, '04-gas-gate'))
+    shots.append(capture(ui, '04-invalid-inlet'))
     return failures
 
 
