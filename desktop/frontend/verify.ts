@@ -483,7 +483,7 @@ async function historyCheck(){
     const {tm1Check:wire,tm1Field:field} = current()
     assert(wire.descriptor.job_id===button.dataset.job,'wrong history job')
     assert(button.textContent?.includes(wire.converged?'已收敛':'未收敛'),'wrong history convergence')
-    assert(button.textContent?.includes('范围超限')===(wire.requirements.applicability===false),'wrong history applicability')
+    assert(button.textContent?.includes('适用范围未通过')===(wire.requirements.applicability===false),'wrong history applicability')
     assert(text('.status').includes('适用范围未通过')===(wire.requirements.applicability===false),'wrong header applicability')
     return {wire,grid:field.grid,summary:text('footer'),status:text('.status')}
   }

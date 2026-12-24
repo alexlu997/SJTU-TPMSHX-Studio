@@ -664,6 +664,8 @@ def matrix(dest):
     try:
         ui.start()
         report['resetDrawer'] = check_reset_drawer(ui)
+        ui.js("q('[data-edit=solver]').click()")
+        ui.until("q('[data-apply]:enabled')&&button('开始计算')&&!text('.edit-title').includes('未应用')")
         ui.js("click('开始计算')")
         ui.until("q('.plot canvas')")
         first = ui.js("q('[data-run]').dataset.job")
@@ -694,7 +696,22 @@ def matrix(dest):
         assert sha(saved) == checksum
         report['savedSha256'] = checksum
         child, pid = ui.solve()
-        ui.js("click('取消')")
+        assert ui.js("q('[data-stop]:not(.primary)').innerText==='停止计算'")
+        ui.js("click('停止计算')")
+        ui.until("q('[data-keep]')")
+        check_bar(ui)
+        ui.js(dict(method='Emulation.setDeviceMetricsOverride', params=dict(
+            width=940, height=610, deviceScaleFactor=1, mobile=False)))
+        ui.until("innerWidth===940&&q('.history-trigger')")
+        report['stopNarrow'] = check_bar(ui)
+        ui.js(dict(method='Emulation.clearDeviceMetricsOverride', params={}))
+        ui.until("innerWidth===1300")
+        ui.js("click('继续运行')")
+        ui.until("button('暂停')&&button('停止计算')")
+        assert pid in processes()
+        ui.js("click('停止计算')")
+        ui.until("button('确认停止')")
+        ui.js("click('确认停止')")
         ui.until("text('.status')==='已取消'")
         assert json.loads((child/'terminal.json').read_text())['state'] == 'cancelled' and pid not in processes()
         report['cancel'] = dict(job=child.name, pid=pid)

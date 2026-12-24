@@ -14,20 +14,30 @@ export function Settings({data,update,close}:Props){
   const [reveal,expose]=useState(false),[busy,wait]=useState(false),[error,fail]=useState('')
   const [deleting,confirm]=useState(''),[editing,edit]=useState<Model>()
   const [choices,show]=useState<string[]>(),[checked,mark]=useState<string[]>([])
+  const [leave,ask]=useState<{proceed:()=>void}>()
+  const [removed,undo]=useState<Pick<Service,'models'|'model'>>()
   const current=data.services.find(p=>p.service.provider_id===id)
   const oldKey=current?.credential_id
   const request=useRef(''),original=useRef('')
+  const changed=JSON.stringify(current?.service??customService(id))!==JSON.stringify(s)
+  function guard(proceed:()=>void){
+    if(busy)return
+    if(changed||secret.current?.value||editing||checked.length)ask({proceed})
+    else proceed()
+  }
   function clear(){if(secret.current)secret.current.value='';expose(false)}
   function patch(fields:Partial<Service>){
+    if(fields.models||fields.model)undo(undefined)
     set({...s,...fields});fail('');confirm('')
     if(fields.base_url!==undefined){clear();show(undefined)}
   }
   function choose(value:Service){
-    clear();set(value);edit(undefined);fail('');confirm('');show(undefined);mark([])
+    clear();undo(undefined);set(value);edit(undefined);fail('');confirm('');show(undefined);mark([])
   }
   function cancel(){
     if(request.current)void invoke('report_abort',{requestId:request.current})
-    if(!busy){clear();close()}
+    if(leave)ask(undefined)
+    else guard(()=>{clear();close()})
   }
   useEffect(()=>{
     const d=modal.current!,input=secret.current
@@ -55,75 +65,77 @@ export function Settings({data,update,close}:Props){
   }
   async function fetchList(){
     if(busy)return
-    if(!saved?.mask||secret.current?.value||s.proxy!==saved.service.proxy||s.proxy_address!==saved.service.proxy_address){
-      fail('请先保存服务地址、密钥和代理，再获取模型。');return
+    if(!saved?.mask&&!secret.current?.value){
+      fail('请填写此服务的 API 密钥。');return
     }
     wait(true);fail('');mark([])
-    request.current=crypto.randomUUID()
     try{
+      if(changed||secret.current?.value){
+        const pending=settings({kind:'save',service:s,delete_key:false},secret.current?.value||undefined)
+        clear()
+        const next=await pending
+        update(next)
+        choose(next.services.find(p=>p.service.provider_id===id)!.service)
+      }
+      request.current=crypto.randomUUID()
       const result=await invoke<string[]>('fetch_models',{providerId:id,requestId:request.current})
       show(result.filter(model=>!s.models.some(m=>m.id===model)))
     }catch(e){fail(String(e))}finally{request.current='';wait(false)}
   }
   function add(models:Model[]){
-    patch(addModels(s,models));edit(undefined);show(undefined)
+    patch(addModels(s,models));edit(undefined);show(undefined);mark([])
   }
   const invalid=busy||!!deleting||!!editing||!!choices||custom&&(!s.trusted||!s.display_name.trim()||!s.base_url)
   return <dialog className="rp-modal" ref={modal} aria-labelledby="settings-title" onCancel={e=>{e.preventDefault();cancel()}}>
     <div className="rp-modal-head"><Settings2/><h2 id="settings-title">模型与密钥</h2>
       <button aria-label="关闭" onClick={cancel}><X/></button></div>
     <div className="rp-scroll">
-      <fieldset disabled={busy} className="rp-form">
+      <fieldset disabled={busy||!!leave} className="rp-form">
         <div className="rp-providers" aria-label="提供商列表">{rows.map(p=>{
           const item=p.service,k=item.provider_id
           return <div key={k} className={id===k?'rp-picked':''}>
-            <button data-provider={k} onClick={()=>choose(item)} title={item.display_name}>
+            <button data-provider={k} aria-pressed={id===k} onClick={()=>{if(id!==k)guard(()=>choose(item))}} title={item.display_name}>
               <strong>{item.display_name}</strong>{data.active===k&&<small>当前</small>}
-              <span data-health-key={p.health}>{p.mask?'已配置':p.credential_id?'需更换':'未配置'}</span>编辑
+              <span data-health-key={p.health}>{p.mask?'已配置':p.credential_id?'需更换':'未配置'}</span>
             </button>
             {!builtin(k)&&(deleting===k?<><button onClick={()=>confirm('')}>取消</button>
-              <button className="danger" data-confirm-provider onClick={()=>save(k)}>确认删除</button></>:
+              <button className="danger" data-confirm-provider onClick={()=>guard(()=>save(k))}>确认删除</button></>:
               <button className="danger" data-remove-provider={k} onClick={()=>confirm(k)}>删除</button>)}
           </div>
         })}</div>
-        <div className="rp-tabs">
-          <button aria-pressed={!custom} onClick={()=>choose(rows[0].service)}>内置提供商</button>
-          <button aria-pressed={custom} data-provider="new" onClick={customTab}>自定义模型 API</button>
-          {custom&&current&&<button onClick={customTab}><Plus/>新增服务</button>}
-        </div>
-        {custom?<>
-          <label>显示名称<input data-display value={s.display_name} placeholder="例如：实验室模型" onChange={e=>patch({display_name:e.target.value})}/></label>
+        <button className="rp-new-service" data-provider="new" onClick={()=>guard(customTab)}><Plus/>新增自定义 API</button>
+        {custom&&<>
+          <label>服务名称<input data-display value={s.display_name} placeholder="例如：实验室模型" onChange={e=>patch({display_name:e.target.value})}/></label>
           <label>API 协议<select data-protocol value={s.protocol} onChange={e=>patch({protocol:e.target.value as Service['protocol']})}>
             <option value="openai_chat_completions">OpenAI Chat Completions</option><option value="openai_responses">OpenAI Responses</option></select></label>
           <label>API 地址<input data-base value={s.base_url} placeholder="https://…" onChange={e=>patch({base_url:e.target.value,trusted:false})}/></label>
           <label className="rp-trust"><input type="checkbox" checked={s.trusted} onChange={e=>patch({trusted:e.target.checked})}/>我信任此 HTTPS 地址，将为它单独录入密钥</label>
-        </>:<label>提供商<select data-builtin value={id} onChange={e=>choose(rows.find(p=>p.service.provider_id===e.target.value)!.service)}>
-          {rows.filter(p=>builtin(p.service.provider_id)).map(p=><option key={p.service.provider_id} value={p.service.provider_id}>{p.service.display_name}</option>)}
-        </select></label>}
+        </>}
         <div className="rp-secret">
           <label>API 密钥<input ref={secret} data-secret type={reveal?'text':'password'} autoComplete="new-password" spellCheck={false}
             autoCapitalize="off" maxLength={2048} placeholder={saved?.mask?'留空保持不变':'输入 API 密钥'}/></label>
           <button aria-label={reveal?'隐藏密钥':'显示密钥'} onClick={()=>expose(!reveal)}>{reveal?<EyeOff/>:<Eye/>}</button>
         </div>
         {oldKey&&<div className="rp-key">{deleting==='key'?<>
-          <span>将旧密文移入回收站？</span><button onClick={()=>confirm('')}>取消</button>
+          <span>删除已保存的 API 密钥？</span><button onClick={()=>confirm('')}>取消</button>
           <button className="danger" data-confirm-delete onClick={()=>save('key')}>确认删除</button></>:<>
           <span data-mask>{saved?.mask?'已加密保存 '+saved.mask:saved?'密钥不可用，请重新录入':'地址已更改，请单独录入密钥'}</span>
-          <button className="danger" data-delete-key onClick={()=>confirm('key')}>删除密钥</button></>}</div>}
+          <button className="danger" data-delete-key disabled={!!editing||!!choices} onClick={()=>confirm('key')}>删除密钥</button></>}</div>}
         <div className="rp-model-row">
-          <label>当前模型<select data-model value={s.model} onChange={e=>patch({model:e.target.value})}>
+          <label>当前模型<select disabled={!!editing||!!choices} data-model value={s.model} onChange={e=>patch({model:e.target.value})}>
             {!s.models.length&&<option value="">请添加模型</option>}
             {s.models.map(m=><option key={m.id} value={m.id}>{m.display_name}{m.reasoning?' · 推理':''}</option>)}
           </select></label>
-          {s.model&&<button onClick={()=>{original.current=s.model;edit(s.models.find(m=>m.id===s.model))}}>编辑</button>}
-          {s.model&&<button className="danger" onClick={()=>{
+          {s.model&&<button disabled={!!editing||!!choices} onClick={()=>{original.current=s.model;edit(s.models.find(m=>m.id===s.model))}}>编辑</button>}
+          {s.model&&<button disabled={!!editing||!!choices} className="danger" onClick={()=>{
             const models=s.models.filter(m=>m.id!==s.model)
-            patch({models,model:models[0]?.id??''});edit(undefined)
+            patch({models,model:models[0]?.id??''});undo({models:s.models,model:s.model});edit(undefined)
           }}>移除</button>}
         </div>
+        {removed&&!editing&&<div role="status">已移除 {removed.model}<button data-undo-model onClick={()=>patch(removed)}>撤销</button></div>}
         {editing?<div className="rp-add-model">
           <label>模型 ID<input data-model-id value={editing.id} onChange={e=>edit({...editing,id:e.target.value})}/></label>
-          <label>显示名称<input data-model-name value={editing.display_name} placeholder="可选，默认使用模型 ID" onChange={e=>edit({...editing,display_name:e.target.value})}/></label>
+          <label>模型别名<input data-model-name value={editing.display_name} placeholder="可选，默认使用模型 ID" onChange={e=>edit({...editing,display_name:e.target.value})}/></label>
           <div><label><input data-thinking type="checkbox" checked={editing.reasoning} onChange={e=>edit({...editing,reasoning:e.target.checked})}/>推理/思考模型</label>
             <button onClick={()=>edit(undefined)}>取消</button>
             <button data-add-ok disabled={!editing.id.trim()} onClick={()=>{
@@ -135,11 +147,11 @@ export function Settings({data,update,close}:Props){
         </div>:choices?<div className="rp-fetched">
           <div>{!choices.length?'没有可新增的模型':choices.map(m=><label key={m}><input type="checkbox" value={m} checked={checked.includes(m)}
             onChange={e=>mark(e.target.checked?[...checked,m]:checked.filter(v=>v!==m))}/>{m}</label>)}</div>
-          <button onClick={()=>show(undefined)}>返回</button>
+          <button onClick={()=>{show(undefined);mark([])}}>返回</button>
           <button data-pick disabled={!checked.length} onClick={()=>add(checked.map(id=>({id,display_name:id,reasoning:id==='deepseek-reasoner'})))}>添加所选（{checked.length}）</button>
         </div>:<div className="rp-model-actions">
           <button data-add-model onClick={()=>{original.current='';edit(blank)}}><Plus/>添加模型</button>
-          <button data-fetch onClick={fetchList}><Download/>{request.current?'正在获取…':'获取可用模型'}</button>
+          <button data-fetch disabled={invalid} title={changed?'先保存当前设置，再获取可用模型':'从当前服务获取模型列表'} onClick={fetchList}><Download/>{request.current?'正在获取…':'获取可用模型'}</button>
         </div>}
         <details className="rp-advanced" key={id}><summary>高级设置</summary>
           <label>代理模式<select data-proxy value={s.proxy} onChange={e=>patch({proxy:e.target.value as Service['proxy'],proxy_address:''})}>
@@ -150,8 +162,12 @@ export function Settings({data,update,close}:Props){
       </fieldset>
     </div>
     {error&&<p role="alert">{error}</p>}
-    <div className="rp-actions"><span>密钥经当前 Windows 账户加密保存在本机，不会写入报告或传给求解进程。</span>
+    {leave?<div className="rp-actions" role="alert">
+      <span>设置尚未保存。放弃更改？</span>
+      <button autoFocus onClick={()=>ask(undefined)}>继续编辑</button>
+      <button data-discard className="danger" onClick={()=>{ask(undefined);leave.proceed()}}>放弃更改</button>
+    </div>:<div className="rp-actions"><span>{editing?'请先完成上方模型编辑':choices?'请添加所选模型或返回':deleting?'请先确认或取消删除':'密钥经当前 Windows 账户加密保存在本机，不会写入报告或传给求解进程。'}</span>
       <button onClick={cancel}>{request.current?'停止获取':'取消'}</button>
-      <button className="primary" data-save-service disabled={invalid} onClick={()=>save()}><Check/>保存</button></div>
+      <button className="primary" data-save-service disabled={invalid} onClick={()=>save()}><Check/>保存</button></div>}
   </dialog>
 }

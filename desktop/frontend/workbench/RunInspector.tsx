@@ -60,7 +60,7 @@ export function RunInspector({selection, groups, probe, onClear,load}: {load?:()
   const {field: f, run: {job: {warnings}}} = selection
   const energy = f.metrics.energy_imbalance_rel.value
   const {physical, applicability} = f.requirements
-  const failed = [!f.converged && '求解未收敛', physical === false && '物理核查未通过', applicability === false && '超出适用范围'].filter(Boolean)
+  const failed = [!f.converged && '求解未收敛', physical === false && '物理核查未通过', applicability === false && '适用范围未通过'].filter(Boolean)
   const ok = !failed.length && physical && applicability && f.status === 'eligible'
   const rejected = failed.length > 0 || f.status === 'rejected'
   const badge = (passed: boolean) => passed ? 'badge green' : 'badge warn'
@@ -69,9 +69,10 @@ export function RunInspector({selection, groups, probe, onClear,load}: {load?:()
     <section tabIndex={-1} className={'verdict'+(ok ? ' pass' : '')}>
       <h3>{ok ? '通过计算门槛' : rejected ? '不可用于设计' : '设计资格未核实'}</h3>
       <p>{ok ? '当前算例通过核查，不代表实验验证。' : failed.length ? failed.join('、')+'。' : rejected ? '设计资格未通过。' : '核查信息不完整，请核实后再使用。'}</p>
-      {warnings.length > 0 && <details><summary>查看原始诊断 ({warnings.length})</summary>
+      <details key={selection.run.job.id} open={!ok||warnings.length>0}><summary>原始诊断 ({warnings.length})</summary>
         {warnings.map((v,i) => <p key={i}>{v.message}</p>)}
-      </details>}
+        {!warnings.length&&<p>无诊断信息</p>}
+      </details>
     </section>
     {selection.run.entry && <button data-load-case disabled={!load} onClick={load}>载入参数到算例</button>}
     <section><h3>结果核查</h3>

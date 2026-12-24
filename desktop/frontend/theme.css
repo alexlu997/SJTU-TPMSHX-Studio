@@ -99,7 +99,7 @@ header, .tools, .row, h3, .number, .seg, footer, .field-head, .hint, .notice, .s
 .mode-switch button {position:relative;width:83px;height:28px;padding:0;gap:6px}
 .mode-switch button+button {width:99px}
 .mode-switch button:disabled {opacity:1}
-.mode-switch .activity {position:absolute;right:5px;display:flex;color:var(--accent-main)}
+.mode-switch .activity {display:inline-flex;flex:none;color:var(--accent-main)}
 .activity[data-activity=paused] {width:7px;height:7px;background:#db8a17;border-radius:50%}
 .activity svg.lucide {width:12px;height:12px;animation:app-spin .9s linear infinite}
 @keyframes app-spin {to{transform:rotate(360deg)}}
@@ -181,9 +181,9 @@ header > i, .tools > i {
   background: var(--dot);
 }
 .status span + span {border-left: 1px solid #bac8da; padding-left: 12px;}
-.status progress {appearance: none; width: 78px; height: 4px; border: none;}
-.status progress::-webkit-progress-bar {background: #cad6e7; border-radius: 4px;}
-.status progress::-webkit-progress-value {background: var(--accent-main); border-radius: 4px;}
+:is(.status,.rp-progress) progress {appearance: none; width: 78px; height: 4px; border: none;}
+:is(.status,.rp-progress) progress::-webkit-progress-bar {background: #cad6e7; border-radius: 4px;}
+:is(.status,.rp-progress) progress::-webkit-progress-value {background: var(--accent-main); border-radius: 4px;}
 .status b {font-family: var(--font-mono); min-width: 4ch;}
 .green {
   color: var(--ok) !important;
@@ -794,8 +794,8 @@ details p {
 @media (width < 1120px) {
   :root {--bar:46px}
   .app-bar {padding-right:8px;font-size:12px}
-  .app-bar .app-identity {padding-left:7px;width:148px;gap:6px}
-  .app-bar .history-trigger {margin:0;width:57px;gap:4px;padding-inline:3px}
+  .app-bar .app-identity {padding-left:7px;width:172px;gap:6px}
+  .app-bar .history-trigger {margin:0;width:81px;gap:4px;padding-inline:3px}
   .app-bar .history-trigger small {max-width:29px;overflow:hidden;text-overflow:ellipsis}
   .app-bar .mode-switch button {width:68px;height:26px}
   .app-bar .mode-switch button+button {width:94px}
@@ -811,8 +811,8 @@ details p {
   footer.metrics > div:first-child strong {font-size: 20px;}
   footer.metrics strong {font-size: 13.5px;}
   .app footer small {font-size: 10.5px;}
-  .history-trigger {color:var(--accent-main);background:var(--surface-panel)}
-  .history-trigger small {border-radius: 12px; background: var(--accent-soft); padding: 1px 6px; font-size: 11px;}
+  .history-trigger {color:var(--accent-focus);background:var(--surface-panel)}
+  .history-trigger small {color:var(--accent-focus);border-radius: 12px; background: var(--accent-soft); padding: 1px 6px; font-size: 11px;}
   .drawer {
     position: fixed; inset: 0; margin: 0; width: clamp(264px, 28vw, 300px); height: 100dvh; max-height: none;
     border: none; padding: 0; background: var(--surface-panel); color: var(--text-primary);
@@ -1011,7 +1011,7 @@ nav > strong {
   min-height: 28px;
   padding: 0 6px;
   font-size: 12px;
-  color: var(--accent-main);
+  color: var(--accent-focus);
 }
 .history-filter small {margin-left: auto;}
 .history-undo {background: var(--accent-soft); border-radius: var(--radius-control); flex-wrap: wrap;}
@@ -1196,3 +1196,16 @@ nav > strong {
   padding: 7px 12px; background: var(--surface-input); border-bottom: 1px solid var(--border-divider);
 }
 .replace-case span {max-width: 65%;}
+
+.stop-confirm {display:inline-flex;align-items:center;gap:6px;color:var(--err);font-size:13px}
+button.stop-action,.app-bar .result-folder {border:1px solid var(--border-panel);background:var(--surface-panel)}
+button.stop-action {color:var(--err);border-color:#e4bcb9}
+button.stop-action:hover {background:#fff2f0}
+@media (width < 1120px) {
+  .app-bar:has(.stop-confirm) .status progress {display:none}
+  .app-bar:has(.stop-confirm) button:not(.history-trigger) {padding-inline:6px}
+}
+@media (1120px <= width < 1800px) {
+  .history-row .run-badges small::before {display:none}
+}
+.rp-title {overflow:hidden;text-overflow:ellipsis;padding:0 12px;font-size:14px;font-weight:550}

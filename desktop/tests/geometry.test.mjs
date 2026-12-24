@@ -237,8 +237,8 @@ test('temperature endpoints clamp without expanding the LUT; probes retain the s
   const p=Object.assign([0,0,0],{phase:1}),f={values:[[300],[301]],shape:[1,1]}
   assert.equal(reading(f,p),301);p.vertex={value:301.25};assert.equal(reading(f,p),301.25)
 })
-test('pressure labels keep small drops in pascals',()=>{
-  assert.deepEqual([24257.98,721.44,0.0001,0,null].map(pressure),['24.26 kPa','0.72 kPa','0.0001 Pa','0 Pa','—'])
+test('pressure labels use kPa without zeroing small drops',()=>{
+  assert.deepEqual([24257.98,721.44,0.0001,0,null].map(pressure),['24.258 kPa','0.721 kPa','1e-7 kPa','0 kPa','—'])
 })
 test('overlapping axial ports use separate labels and avoid controls',()=>{
   const ports=[true,false].map(inlet=>({x:200,y:150,dx:0,dy:0,inlet,width:60,height:35}))

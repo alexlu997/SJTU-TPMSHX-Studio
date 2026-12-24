@@ -85,14 +85,36 @@ def custom(ui, report, i):
     select(ui, '[data-proxy]', 'explicit_https')
     ui.until("q('[data-address]')")
     ui.js("edit(q('[data-address]'),'127.0.0.1:7890');q('.rp-scroll').scrollTop=500")
-    if i == 1:
-        snap(ui, report, '03-dsh-settings-custom-api')
+    assert ui.js("text('dialog').includes('服务名称')&&text('dialog').includes('模型别名')&&!text('dialog').includes('显示名称')")
+    assert ui.js("q('[data-save-service]').disabled&&text('.rp-actions').includes('先完成上方模型编辑')")
     ui.js("q('[data-add-ok]').click()")
     ui.until("q('[data-save-service]:enabled')")
     password(ui, FAKES[i+1])
     ui.until("!q('dialog')")
     modal(ui)
     assert ui.js("q('[data-protocol]').value==='openai_responses'&&q('[data-model]').value==='lab-reasoner'")
+
+
+def contrast(ui, report, name, selector, pseudo=None):
+    pair = ui.js(r"""((sel,pseudo)=>{
+      const el=q(sel), fg=getComputedStyle(el,pseudo).color
+      let bg
+      for(let p=el;p;p=p.parentElement){
+        bg=getComputedStyle(p).backgroundColor
+        if(!bg.startsWith('rgba'))break
+      }
+      const lum=c=>c.match(/\d+/g).slice(0,3).map(v=>v/255)
+        .map(x=>x<=.04045?x/12.92:((x+.055)/1.055)**2.4)
+        .reduce((a,x,i)=>a+x*[.2126,.7152,.0722][i],0)
+      return {fg,bg,ratio:(lum(bg)+.05)/(lum(fg)+.05)}
+    })("""+json.dumps(selector)+','+json.dumps(pseudo)+')')
+    assert pair['ratio'] >= 4.5, (name, pair)
+    report.setdefault('contrast', {})[name] = pair
+
+
+def prompt(ui, text):
+    ui.js("""{const e=q('[data-prompt]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')
+        .set.call(e,"""+json.dumps(text)+""");e.dispatchEvent(new Event('input',{bubbles:true}))}""")
 
 
 def configure(ui, report):
@@ -103,21 +125,36 @@ def configure(ui, report):
     ui.js("q('[aria-label=显示密钥]').click()")
     ui.until("q('[data-secret]').type==='text'")
     ui.js("q('[aria-label=隐藏密钥]').click()")
-    for key in [INPUT, OTHER]:
-        password(ui, key)
-        ui.until("!q('dialog')&&text('[data-settings=model]').includes('deepseek-reasoner')")
-        modal(ui)
-        assert ui.js("text('[data-mask]')").endswith(key[-4:])
-    snap(ui, report, '02-dsh-settings-providers')
-    ui.js("q('[data-fetch]').click()")
+    assert ui.js("!q('.rp-tabs,[data-builtin]')&&!text('.rp-picked').includes('编辑')")
+    password(ui, INPUT)
+    ui.until("!q('dialog')&&text('[data-settings=model]').includes('deepseek-reasoner')")
+    modal(ui)
+    assert ui.js("text('[data-mask]')").endswith(INPUT[-4:])
+    snap(ui, report, '02-dsh-settings-simplified')
+    ui.js("q('.rp-model-row .danger').click()")
+    ui.until("q('[data-undo-model]')")
+    ui.js("q('[data-undo-model]').click()")
+    ui.until("q('[data-model]').value==='deepseek-reasoner'")
+    ui.js(f"edit(q('[data-secret]'),{json.dumps(OTHER)});q('[data-provider=openai]').click()")
+    ui.until("q('[data-discard]')")
+    ui.js("click('继续编辑')")
+    ui.until("q('[data-fetch]:enabled')")
+    ui.js("window.settingsDialog=q('dialog');q('[data-fetch]').click()")
     ui.until("q('.rp-fetched input')")
+    assert ui.js("q('dialog[open]')===settingsDialog&&!q('[data-secret]').value")
+    assert ui.js("text('[data-mask]')").endswith(OTHER[-4:])
+    report['savedBeforeFetch'] = True
     assert ui.js("document.querySelectorAll('.rp-fetched input').length===2&&q('[data-pick]').disabled")
     ui.js("q('.rp-fetched input[value=test-pro]').click()")
     ui.js("q('[data-pick]').click()")
     ui.until("q('[data-model]').value==='deepseek-reasoner'&&q('[data-model] option[value=test-pro]')")
     ui.js("q('[data-save-service]').click()")
     ui.until("!q('dialog')")
-    snap(ui, report, '01-report-home-ready-1300')
+    assert ui.js("q('h1')&&q('.rp-refer select').disabled&&q('.rp-refer').title==='完成计算后可引用'")
+    assert ui.js("getComputedStyle(q('[data-send]')).borderTopColor==='rgba(0, 0, 0, 0)'")
+    assert ui.js("text('.rp-examples button').includes('空气 2D')&&text('.rp-examples').includes('上海 2D 换热与适用范围核查')")
+    contrast(ui, report, 'placeholder', '[data-prompt]', '::placeholder')
+    snap(ui, report, '01-report-home-1300')
     modal(ui)
     custom(ui, report, 1)
     custom(ui, report, 2)
@@ -146,10 +183,11 @@ def inspect_workbench(ui, report):
     switch(ui, 'workbench')
     ui.until("q('[data-edit=solver]:enabled')")
     assert ui.js("""[...document.querySelectorAll('.edit-links button')].map(e=>e.textContent).join()==='外域,流体,端口,求解'""")
-    snap(ui, report, '09-workbench-slim-inspector-1300')
+    contrast(ui, report, 'history', '.history-filter')
     ui.js("q('[data-edit=solver]').click()")
     ui.until("q('[data-apply]:enabled')&&!q('.advanced').open")
-    snap(ui, report, '10-workbench-slim-solver-editor')
+    assert ui.js("button('开始计算')&&text('.status')==='就绪'&&!text('.edit-title').includes('未应用')")
+    snap(ui, report, '08-workbench-editor-readonly-1300')
     ui.js("click('取消')")
     ui.until("q('[data-edit=solver]:enabled')")
     ui.js("""edit(q('[aria-label="A 侧入口温度"]'),'421.075')""")
@@ -158,7 +196,12 @@ def inspect_workbench(ui, report):
 
 
 def solve(ui, report):
-    ui.js("q('.rp-examples button').click()")
+    prompt(ui, '首页保留草稿')
+    ui.js("q('[data-create]').click()")
+    ui.until("q('[data-home-draft]')&&q('[data-prompt]').value===''")
+    ui.js("q('[data-home-draft]').click()")
+    ui.until(ROOM+"&&q('[data-prompt]').value==='首页保留草稿'")
+    ui.js("q('.rp-examples button:nth-child(2)').click()")
     assert ui.js("q('[data-prompt]').value") == QUESTION
     assert ui.js("""q('[data-prompt]').dispatchEvent(new KeyboardEvent('keydown',
       {key:'Enter',bubbles:true,cancelable:true,isComposing:true}))""")
@@ -175,13 +218,48 @@ def solve(ui, report):
                              ('a_velocity', '22 m/s', '22 m/s')]:
         assert fields[name] == ['你说的', value, '你说 '+raw], fields
     assert fields['b_velocity'][0] == '预设补全'
-    snap(ui, report, '04-report-proposal-diff-1300')
+    assert ui.js("[...document.querySelectorAll('.rp-diff [data-group]')].map(e=>e.dataset.group).join()==='A,B,geometry'")
+    assert ui.js("text('[data-field=a_pressure] strong').endsWith(' kPa')&&q('[data-field=a_pressure] strong').title.endsWith(' Pa')")
+    for key in ['a_temperature', 'b_temperature', 'a_velocity', 'a_pressure']:
+        ui.js(f"q('[data-adjust={key}]').click()")
+        ui.until(f"q('[data-field={key}] input')")
+    ui.until("q('[data-apply]')&&!q('[data-approve]:enabled')")
+    assert ui.js("q('[data-field=a_temperature] select').value==='℃'&&q('[data-field=a_pressure] select').value==='kPa'")
+    select(ui, '[data-field=b_temperature] select', 'K')
+    ui.js("edit(q('[data-field=b_temperature] input'),'300.15')")
+    ui.js("edit(q('[data-field=a_velocity] input'),'0')")
+    ui.js("q('[data-apply]').click()")
+    ui.until("q('[data-proposal] [role=alert]')&&q('[data-field=a_velocity] input').value==='0'")
+    ui.js("edit(q('[data-field=a_velocity] input'),'22')")
+    ui.js("q('[data-adjust=wall]').click()")
+    ui.js("edit(q('[data-field=wall] input'),'200')")
+    ui.js("q('[data-apply]').click()")
+    ui.until(ROOM+"&&q('[data-proposal] [role=alert]')&&q('[data-field=wall] input').value==='200'")
+    ui.js("q('[data-field=wall] button').click()")
+    assert ui.js("q('[data-field=b_temperature] input').value==='300.15'")
+    ui.js("q('[data-field=a_velocity] button').click();q('.rp-log').scrollTop=0")
+    ui.until("q('[data-adjust=a_velocity]')")
+    assert ui.js("[...document.querySelectorAll('.rp-adjust input')].every(e=>e.scrollWidth<=e.clientWidth)")
+    snap(ui, report, '03-report-proposal-grouped-edit')
+    resize(ui, 940, 610)
+    assert ui.js("text('.rp-title')===text('[data-speech=user]')&&text('.history-trigger').startsWith('报告')")
+    assert ui.js("getComputedStyle(q('.rp-diff')).gridTemplateColumns.split(' ').length===1")
+    contrast(ui, report, 'reportTrigger', '.history-trigger')
+    contrast(ui, report, 'reportCount', '.history-trigger small')
+    ui.js("q('[data-proposal]').scrollIntoView()")
+    snap(ui, report, '06-report-narrow-940')
+    resize(ui, 1300, 760)
     ui.js("q('[data-adjust=a_velocity]').click()")
-    ui.until("q('[data-approve]:disabled')")
-    ui.js("edit(q('.rp-diff input'),'22')")
+    ui.js("edit(q('[data-field=a_velocity] input'),'22')")
+    ui.js("edit(q('[data-field=a_temperature] input'),'149 °C')")
+    assert ui.js("q('[data-field=a_temperature] input').value==='149'&&q('[data-field=a_temperature] select').value==='℃'")
     ui.js("q('[data-apply]').click()")
     ui.until("q('[data-approve]:enabled')&&approvals.length===2")
     assert ui.js("q('[data-field=a_velocity]').dataset.origin==='你改的'")
+    assert ui.js("text('[data-field=a_temperature] strong')==='422.15 K'&&text('[data-field=b_temperature] strong')==='300.15 K'")
+    assert ui.js("text('[data-field=a_pressure] strong')") == fields['a_pressure'][1]
+    report['batchEdit'] = ui.js("records.filter(r=>r.changes).map(r=>r.changes)")
+    assert [len(v) for v in report['batchEdit']] == [5, 4]
     assert ui.js("q('[data-proposal]').dataset.proposal") != first
     stale = ui.js("""rpc('report_approve',{...approvals[1],id:q('.rp-selected').dataset.thread,token:approvals[0].token})
                     .then(()=>'',e=>String(e))""")
@@ -193,7 +271,13 @@ def solve(ui, report):
     ui.until("button('暂停')")
     ui.js("q('[data-mode=report]').click()")
     ui.until("q('[data-solving]')")
-    snap(ui, report, '05-report-solving-progress')
+    assert ui.js("text('.rp-selected small').includes('计算中')&&!!q('[data-stop]:not(.primary)')")
+    ui.until("!text('.rp-progress').startsWith('已运行 0 秒')")
+    ui.js("click('停止计算')")
+    ui.until("button('继续运行')&&button('确认停止')")
+    snap(ui, report, '04-report-stop-confirm')
+    ui.js("click('继续运行')")
+    ui.until("button('停止计算')&&q('[data-solving]')")
     tid = ui.js("q('.rp-selected').dataset.thread")
     ui.js("q('[data-create]').click()")
     ui.until("q('[data-send]')&&!q('[data-solving]')&&"+ROOM)
@@ -213,24 +297,56 @@ def solve(ui, report):
     assert ui.js("q('[data-facts]').dataset.facts") == attempts[0][1]
     ui.js("q('.rp-alert button')?.click()")
     ui.until(ROOM+"&&q('[data-facts]')")
+    assert ui.js("q('[data-q]').title.startsWith(q('[data-q]').dataset.q)")
     report.update(fields=fields, stale=stale, attempts=attempts, abortKeptRun=True, q=ui.js("text('[data-q]')"))
-    snap(ui, report, '06-report-grounded-result-1300')
+    assert ui.js("q('[data-facts] details[open]')&&text('.rp-checks').includes('适用范围未通过')")
+    assert ui.js("text('.rp-selected small').includes('已记录')&&!text('.rp-rail').includes('进行中')")
+    assert ui.js("document.querySelectorAll('.rp-facts strong[title$=Pa]').length===2")
+    assert ui.js("[...document.querySelectorAll('.rp-facts strong[title$=Pa]')].every(s=>s.innerText.endsWith(' kPa'))")
+    ui.js("q('.rp-log').scrollTop=0")
+    snap(ui, report, '05-report-result-expanded-diag')
     hwnd = win.window(ui.proc.pid)
     assert win.post(hwnd, 0x112, 0xf030, 0)
     ui.until("innerWidth===2560&&innerHeight===1369")
-    snap(ui, report, '07-report-flow-wide-2560')
+    assert ui.js("q('.rp-log').scrollWidth===q('.rp-log').clientWidth")
     assert win.post(hwnd, 0x112, 0xf120, 0)
     ui.until("innerWidth===1300")
     resize(ui, 940, 610)
-    snap(ui, report, '08-report-flow-narrow-940')
+    assert ui.js("q('.rp-title')&&q('.rp-log').scrollWidth===q('.rp-log').clientWidth")
     resize(ui, 1300, 760)
     ui.js("q('[data-view]').click()")
     ui.until("q('.plot canvas')")
-    assert ui.js("text('header').includes('#1')")
+    assert ui.js("text('header').includes('#1')&&q('.result-folder:not(.primary)')&&!!q('.verdict details[open]')")
+    assert ui.js("text('.run-badges').includes('适用范围未通过')&&text('.quantity').includes(text('footer [data-q]'))")
+    snap(ui, report, '07-workbench-result-header-1300')
+    ui.js("q('.setup').click()")
+    ui.until("q('[data-edit=solver]')")
+    ui.js("q('[data-edit=solver]').click()")
+    ui.until("q('[data-apply]:enabled')&&q('[data-run]:enabled')")
+    ui.js("q('[data-run]').click()")
+    ui.until("q('.plot canvas')&&!q('.case-editor')")
     ui.js("q('[data-mode=report]').click()")
     ui.until("q('[data-facts]')")
     audit(ui, report, [*FAKES, HIDDEN])
     return ui.js("q('.rp-selected').dataset.thread")
+
+def draft_cycle(ui, job):
+    select(ui, '.rp-refer select', job)
+    ui.until("q('.rp-chips button')")
+    select(ui, '[data-policy]', 'auto')
+    prompt(ui, '  保留原文与引用  ')
+    current = ui.js("q('.rp-selected').dataset.thread")
+    expected = "q('[data-prompt]').value==='  保留原文与引用  '&&text('.rp-chips').includes('#1')&&q('[data-policy]').value==='auto'"
+    switch(ui, 'workbench')
+    switch(ui, 'report')
+    ui.until(expected)
+    ui.js("q('[data-create]').click()")
+    ui.until(ROOM+"&&!q('.rp-chips')&&q('[data-prompt]').value===''&&q('[data-policy]').value==='ask'")
+    prompt(ui, '独立草稿')
+    ui.js(f'''q('[data-thread="{current}"] .rp-select').click()''')
+    ui.until(ROOM+'&&'+expected)
+    select(ui, '[data-policy]', 'ask')
+
 
 def check_policy(report):
     app = copy_stage('直接计算与引用')
@@ -271,13 +387,32 @@ def check_policy(report):
         assert ui.js("q('[data-policy]').value==='ask'")
         job = ui.js("q('[data-facts]').dataset.facts")
         ui.until("q('.rp-refer select option:not([disabled])')")
-        select(ui, '.rp-refer select', job)
-        ui.until("q('.rp-chips button')")
+        draft_cycle(ui, job)
+        report['draftCycle'] = True
         send('核对引用历史', 'get_run_result', dict(number=1), follow=True)
         ui.until(ROOM+"&&text('[data-speech=assistant]').includes('已按选择')")
         send('没有引用再读取一次', 'get_run_result', dict(number=1), follow=True)
         ui.until("q('[data-speech=error]')&&text('.rp-alert').includes('请先从运行历史选择')")
         assert len(history_state(ui.v1)) == 1
+        ui.until("q('[data-prompt]').value==='没有引用再读取一次'")
+        fixture(ui.lab)
+        ui.js("q('[data-create]').click()")
+        ui.until(ROOM+"&&q('[data-prompt]').value===''")
+        prompt(ui, QUESTION)
+        ui.js("q('[data-send]').click()")
+        ui.until("q('[data-approve]:enabled')")
+        ui.js("q('[data-approve]').click()")
+        ui.until("q('[data-stop]')")
+        ui.js("click('停止计算')")
+        ui.until("button('确认停止')")
+        ui.js(dict(method='Input.dispatchKeyEvent', params=dict(type='keyDown', key='Escape', windowsVirtualKeyCode=27)))
+        ui.until("button('停止计算')&&!button('确认停止')")
+        ui.js("click('停止计算')")
+        ui.until("button('确认停止')")
+        ui.js("click('确认停止')")
+        ui.until("text('.rp-log').includes('计算已停止')")
+        assert len(history_state(ui.v1)) == 2 and any(row[2] == 'cancelled' for row in history_state(ui.v1))
+        report['stopConfirmation'] = True
         audit(ui, report)
         report.update(policy=dict(warningsRequireApproval=True, directQ=ui.js("text('[data-q]')"),
                                   readSelected=True, refusedUnselected=True, missingFixtureRefused=True))
@@ -361,7 +496,7 @@ def run():
             if path.parent != lab.files:
                 assert HIDDEN.encode() not in data, path.name
             scanned += 1
-    assert len(report['shots']) == 10 and all(s['clear9'] for s in report['shots'])
+    assert len(report['shots']) == 8 and all(s['clear9'] for s in report['shots'])
     report.update(scannedFiles=scanned, leaked=0, passed=True)
     (REPORTS/'report-flow.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     print('PASS', report['q'], report['attempts'], report['gate'], scanned)

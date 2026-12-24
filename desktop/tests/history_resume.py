@@ -285,7 +285,9 @@ def retry_faults(ui, report):
             marker.write_bytes(b'preserve')
         ui.until("button('暂停')")
         if action == 'cancelled':
-            ui.js("click('取消')")
+            ui.js("click('停止计算')")
+            ui.until("q('[data-confirm-stop]')")
+            ui.js("click('确认停止')")
         if action == 'kill':
             ui.proc.kill()
             ui.proc.wait(timeout=5)

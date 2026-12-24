@@ -58,3 +58,23 @@ export function currentCard(card:Card|undefined,doc:Document|undefined,block:Blo
   return card&&card.hash===doc?.hash&&block.kind==='proposal'&&block.data.proposal_hash===card.proposal.proposal_hash&&
     doc.events.at(-1)?.seq===block.seq?card:undefined
 }
+
+export type Adjustment={raw:string;unit:string}
+export function unitsFor(unit:string){
+  return unit==='K'?['K','℃']:unit==='Pa'?['kPa','Pa','MPa']:[unit]
+}
+export function initialValue(si:number,unit:string,quote?:string):Adjustment{
+  if(unit==='K'&&quote&&/(℃|°C)$/.test(quote))return {raw:quote.slice(0,quote.endsWith('℃')?-1:-2).trim(),unit:'℃'}
+  return {raw:String(unit==='Pa'?si/1000:si),unit:unitsFor(unit)[0]}
+}
+export function adjustment({raw,unit}:Adjustment):string{
+  const match=/^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(\S*)$/.exec(raw.trim())
+  if(!match)throw Error('请输入有效数值')
+  const suffix=match[2]==='°C'?'℃':match[2]||unit
+  const allowed=unit==='℃'?'K':['kPa','MPa'].includes(unit)?'Pa':unit
+  if(!unitsFor(allowed).includes(suffix))throw Error('请核对单位')
+  const value=Number(match[1])
+  if(!Number.isFinite(value)||value<=(suffix==='℃'?-273.15:0))
+    throw Error(suffix==='℃'?'温度须高于 −273.15 ℃':'数值须大于零')
+  return match[1]+' '+suffix
+}

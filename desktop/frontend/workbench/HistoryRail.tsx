@@ -1,5 +1,5 @@
 import {Box, Cpu, Eye, EyeOff, History, X} from 'lucide-react'
-import {fluidNames} from '../data'
+import {fluidNames,heat} from '../data'
 import {qualification} from './history'
 import type {Entry} from './historyState'
 import type {HistoryState} from './useHistory'
@@ -27,10 +27,10 @@ function Summary({row}:{row:Entry}){
     <small>{row.topology} · {fluidNames[row.fluid_A]}–{fluidNames[row.fluid_B]}</small>
     <small>{row.dimension}D · {row.actual_shape?.join('×')}</small>
     {row.state==='completed'?<>
-      <span className="quantity">Q {Q.value?.toFixed(2)??'—'} {Q.unit}</span>
+      <span className="quantity" data-q={Q.value} title={Q.value==null?undefined:Q.value+' '+Q.unit}>Q {heat(Q.value)} {Q.unit}</span>
       <span className="run-badges">
         <small className={converged?'ok':'caution'}>{converged==null?'未核实':converged?'已收敛':'未收敛'}</small>
-        <small className={good?'ok':'caution'}>{s.applicability==='failed'?'范围超限':good?'资格通过':
+        <small className={good?'ok':'caution'}>{s.applicability==='failed'?'适用范围未通过':good?'资格通过':
           s.design==='eligible'?'未核实':qualification(s.design)}</small>
       </span>
     </>:<span>{states[row.state]??'暂无结果'}</span>}

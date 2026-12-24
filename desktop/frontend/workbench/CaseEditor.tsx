@@ -265,7 +265,7 @@ export function CaseEditor({ui}:Props){
   }
   return <div className="case-editor" inert={ui.saving}>
     <div className="edit-title"><button data-back disabled={confirm} onClick={()=>ui.back()}><ArrowLeft/>返回</button>
-      <strong>{titles[group]}</strong><span>未应用</span></div>
+      <strong>{titles[group]}</strong>{ui.dirty&&<span>未应用</span>}</div>
     <div className="edit-tabs">
       {(Object.keys(titles) as Group[]).map(g=><button key={g} data-group={g} disabled={confirm}
         aria-pressed={g===group} onClick={()=>ui.setPage({group:g,side})}>{shortcuts[g]}</button>)}

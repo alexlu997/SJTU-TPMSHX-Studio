@@ -125,3 +125,6 @@ src/tm1/skills-lock.json
 /desktop/self-check.json
 /desktop/benchmark-*.json
 /desktop/*.exe
+
+# Agent / tooling scratch
+.impeccable/

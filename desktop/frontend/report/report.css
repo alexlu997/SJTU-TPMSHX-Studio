@@ -99,7 +99,7 @@
 }
 .rp-welcome,.rp-alert {width:min(100%,860px)}
 .rp-welcome {margin:auto 0}
-.rp-welcome h2 {font-size:26px;line-height:1.35;font-weight:600;letter-spacing:.2px;margin:0 0 7px}
+.rp-welcome :is(h1,h2) {font-size:26px;line-height:1.35;font-weight:600;letter-spacing:.2px;margin:0 0 7px}
 .rp-welcome p {font-size:14px;line-height:1.6;color:var(--text-muted)}
 .rp-damaged {
   background:#fffbf2;
@@ -128,7 +128,7 @@
   background:transparent;
   font:14px/1.5 var(--font-sans);
 }
-.rp-composer textarea::placeholder {color:#798ba4}
+.rp-composer textarea::placeholder {color:#5a6c82}
 .rp-composer small {color:var(--text-muted);margin-right:4px}
 .report-shell .rp-connect {color:var(--accent-focus);background:#eef4ff;padding-inline:10px;height:31px}
 .rp-connect svg.lucide:last-child {width:13px}
@@ -199,7 +199,7 @@
 .rp-alert {margin-top:8px}
 @media (min-width:1680px){
   .rp-welcome,.rp-alert {width:min(1160px,68%)}
-  .rp-welcome h2 {font-size:32px;margin-bottom:10px}
+  .rp-welcome :is(h1,h2) {font-size:32px;margin-bottom:10px}
   .rp-welcome p,.rp-composer textarea {font-size:15px}
   .rp-composer {margin-top:26px;padding:20px 22px 16px}
   .rp-composer textarea {min-height:96px}
@@ -217,7 +217,7 @@
   .drawer .rp-rail {width:100%;height:100%;padding:14px 10px 12px}
   .rp-body {padding:12px 5vw 18px}
   .rp-welcome,.rp-alert {width:100%}
-  .rp-welcome h2 {font-size:23px;margin-bottom:4px}
+  .rp-welcome :is(h1,h2) {font-size:23px;margin-bottom:4px}
   .rp-welcome p {font-size:13px}
   .rp-composer {padding:12px 14px 10px;margin-top:13px}
   .rp-composer textarea {min-height:82px}

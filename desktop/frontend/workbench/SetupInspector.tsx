@@ -1,6 +1,6 @@
 import {Info, RotateCcw, SlidersHorizontal, ArrowRightLeft, Box, Droplets} from 'lucide-react'
 import type {Controller} from './useEditor'
-import {fluidNames, type Case} from '../data'
+import {fluidNames,pressure, type Case} from '../data'
 
 export type Form = Record<string, string>
 const inputs = [
@@ -38,7 +38,7 @@ export function SetupInspector({edit, c, file, historyNumber, manual, recommend,
       <h3 className="split"><button className="fluid-link" data-edit={side==='B'?'fluid-B':undefined}
         title={'编辑流体 '+side} disabled={locked||!edit} onClick={()=>edit?.({group:'fluid',side},'fluid-'+side)}>
         <span className={side.toLowerCase()}>流体 {side} · {fluidNames[inlet.type]}</span></button></h3>
-      <div className="row"><span>入口压力</span><strong>{(inlet.P_in_Pa/1000).toFixed(3)} kPa</strong></div>
+      <div className="row"><span>入口压力</span><strong title={inlet.P_in_Pa+' Pa'}>{pressure(inlet.P_in_Pa)}</strong></div>
     </>
   }
   return <>

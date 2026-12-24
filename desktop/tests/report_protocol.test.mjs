@@ -5,7 +5,7 @@ import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
-const {canSend,reference,checkFacts,verdict,project,currentCard}=await server.ssrLoadModule('/frontend/report/protocol.ts')
+const {adjustment,initialValue,canSend,reference,checkFacts,verdict,project,currentCard}=await server.ssrLoadModule('/frontend/report/protocol.ts')
 test('IME, Shift and non-Enter keys cannot send',()=>{
   const enter={key:'Enter',shiftKey:false,isComposing:false,keyCode:13}
   assert.ok(canSend(enter))
@@ -35,4 +35,15 @@ test('report references bind to the run, revision and physical unit',()=>{
   for(const change of [{number:1},{row_version:2},{job_id:'other'},{state:'failed'},{dimension:3}])
     assert.throws(()=>checkFacts(ref,{...facts,...change}))
   assert.deepEqual(['eligible','rejected','unverified','other'].map(verdict),['通过计算门槛','不可用于设计','未核实','未核实'])
+})
+
+test('edit quantities without duplicating units or accepting impossible absolute values',()=>{
+  const convert=(raw,unit)=>adjustment({raw,unit})
+  assert.deepEqual(initialValue(422.15,'K','149 ℃'),{raw:'149',unit:'℃'})
+  assert.deepEqual(initialValue(192362,'Pa'),{raw:'192.362',unit:'kPa'})
+  for(const text of ['160 ℃','160°C',' 160 ℃ '])assert.equal(convert(text,'K'),'160 ℃')
+  assert.equal(convert('-20','℃'),'-20 ℃')
+  assert.equal(convert('422.15 K','℃'),'422.15 K')
+  for(const unit of ['Pa','MPa','kPa'])assert.equal(convert('2.1'+unit,'kPa'),'2.1 '+unit)
+  for(const invalid of ['0','-1 K','-273.15 ℃','Infinity','1e400','123 ℃ K','10 mm',''])assert.throws(()=>convert(invalid,'K'))
 })

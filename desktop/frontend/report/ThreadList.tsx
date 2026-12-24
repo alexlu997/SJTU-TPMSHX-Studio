@@ -2,7 +2,7 @@ import {useLayoutEffect,useRef,useState} from 'react'
 import {Eye,EyeOff,Ellipsis,FileText,FileWarning,FolderOpen,Plus,Trash2,ArrowLeft,HardDrive,X} from 'lucide-react'
 import {healthText,healthy,menuPosition,visibleThreads,type Action,type Thread} from './state'
 
-type Props={items:Thread[];id?:string;busy:boolean;act:(action:Action|'create',item?:Thread)=>void;close?:()=>void}
+type Props={status:Map<string,string>;homeDraft:boolean;items:Thread[];id?:string;busy:boolean;act:(action:Action|'create'|'home',item?:Thread)=>void;close?:()=>void}
 
 function More({item,act,busy}:Pick<Props,'act'|'busy'>&{item:Thread}){
   const [open,toggle]=useState(false)
@@ -65,7 +65,7 @@ function More({item,act,busy}:Pick<Props,'act'|'busy'>&{item:Thread}){
   </>
 }
 
-export function ThreadList({items,id,act,busy,close}:Props){
+export function ThreadList({status,homeDraft,items,id,act,busy,close}:Props){
   const [hidden,setHidden]=useState(false)
   const shown=visibleThreads(items,hidden)
   return <div className="rp-rail" aria-label="本机报告" role="navigation">
@@ -73,13 +73,14 @@ export function ThreadList({items,id,act,busy,close}:Props){
       <button className="rp-new" data-create disabled={busy} onClick={()=>{setHidden(false);act('create')}}><Plus/>新建报告</button>
       {close&&<button aria-label="收起报告栏" onClick={close}><X/></button>}
     </div>
+    {homeDraft&&<button data-home-draft disabled={busy} onClick={()=>act('home')}>返回首页草稿</button>}
     <div className="rp-list-heading">{hidden?'已隐藏':'我的报告'}<span>{shown.length}</span></div>
     <div className="rp-threads">
       {!shown.length&&<div className="rp-empty"><FolderOpen/>{hidden?'没有隐藏的报告':'还没有报告'}<small>{hidden?'隐藏不会删除文件':'新建后自动保存在本机'}</small></div>}
       {shown.map(t=><div key={t.id} data-thread={t.id} data-health={t.health} className={id===t.id?'rp-selected':''}>
         <button className="rp-select" aria-current={id===t.id} disabled={busy||hidden} onClick={()=>act('open',t)}>
           {healthy(t)?<FileText/>:<FileWarning/>}<strong title={t.status==='active'?t.title:undefined}>{t.status==='active'?t.title:'未命名报告'}</strong>
-          <small>{healthy(t)?new Date(t.utc_ms).toLocaleString('zh-CN',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) + (t.status==='active'?' · 进行中':' · 空白'):healthText[t.health!]}</small>
+          <small title={new Date(t.utc_ms).toLocaleString("zh-CN")}>{healthy(t)?new Date(t.utc_ms).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})+' · '+(status.get(t.id)??(t.status==='active'?'已记录':'空白')):healthText[t.health!]}</small>
         </button>
         <More item={t} act={act} busy={busy}/>
       </div>)}

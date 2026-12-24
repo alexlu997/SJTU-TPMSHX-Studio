@@ -1,44 +1,81 @@
 import {useState} from 'react'
-import {Pencil} from 'lucide-react'
-import {fluidNames} from '../data'
+import {Pencil,X} from 'lucide-react'
+import {fluidNames,pressure} from '../data'
 import {Approval} from './Approval'
 import type {Flow} from './useReport'
-import type {ProposalData} from './protocol'
+import {type Adjustment,type ProposalData,adjustment,initialValue,unitsFor} from './protocol'
 
 type Props={data:ProposalData;flow:Flow;active:boolean;locked:boolean;last:boolean}
 export function Proposal({data,flow,active,locked,last}:Props){
-  const [form,change]=useState<{field:string;raw:string}>()
+  const [edits,set]=useState<Record<string,Adjustment>>({})
+  const [error,fail]=useState('')
   const {snapshot:{config:c,grid,parent,report},sources}=data
-  const rows:{field:string;name:string;unit:string;value:number;source:ProposalData['sources'][string]}[]=(['A','B'] as const).flatMap(side=>{
-    const path=('fluid_'+side) as 'fluid_A'|'fluid_B',f=c[path]
-    const label=side+' · '+fluidNames[f.type]
-    return ([
-      ['temperature','入口温度','T_in_K','K'],
-      f.mass_flow_kg_s===null?['velocity','入口速度','u_mps','m/s'] as const:['mass','质量流量','mass_flow_kg_s','kg/s'] as const,
-      ['pressure','绝对压力','P_in_Pa','Pa']
-    ] as const).map(([suffix,name,key,unit])=>({
-      field:side.toLowerCase()+'_'+suffix,name:label+name,unit,value:f[key]!,source:sources[path+'.'+key]
-    }))
-  })
   const g=c.geometry,{Nx,Ny,Nz}=c.solver
-  rows.push({field:'cell',name:'胞元尺寸',unit:'mm',value:g.L_cell_mm,source:sources['geometry.L_cell_mm']},
-    {field:'wall',name:'壁厚',unit:'mm',value:g.t_wall_mm,source:sources['geometry.t_wall_mm']})
   const shape=grid?.actual_shape??(Nz>1?[Nx,Ny,Nz]:[Nx,Ny])
   const title=(parent?'续算 #'+parent.number:({ 'shanghai-2d':'上海 2D','shanghai-3d':'上海 3D','air-2d':'空气 2D','air-3d':'空气 3D'}[data.preset]??'算例'))+' · '+g.tpms
+  const pending=Object.keys(edits).length
+  function change(field:string,next?:Adjustment){
+    const values={...edits}
+    if(next)values[field]=next
+    else delete values[field]
+    set(values)
+    fail('')
+  }
+  async function apply(){
+    if(!active||flow.busy||!pending)return
+    try{
+      const changes=Object.entries(edits).map(([field,value])=>({field,quote:adjustment(value)}))
+      const message=await flow.edit(changes)
+      if(message)fail(message)
+    }catch(e){fail((e as Error).message)}
+  }
+  function row(field:string,name:string,value:number,unit:string,path:string){
+    const source=sources[path],entry=active&&edits[field],units=unitsFor(unit)
+    const label=(field.startsWith('a_')?'A 侧':field.startsWith('b_')?'B 侧':'')+name
+    return <div data-field={field} data-origin={source?.origin} data-editing={!!entry}>
+      <span>{name}</span>
+      {entry?<div className="rp-adjust">
+        <input autoFocus aria-label={label} value={entry.raw} disabled={flow.busy}
+          onChange={e=>{
+            const raw=e.target.value
+            const pasted=/^([+-]?[\d.]+)\s*(℃|°C|K|MPa|kPa|Pa|mm|m\/s|kg\/s)$/.exec(raw.trim())
+            const suffix=pasted?.[2]==='°C'?'℃':pasted?.[2]
+            change(field,pasted&&suffix&&units.includes(suffix)?{raw:pasted[1],unit:suffix}:{...entry,raw})
+          }}
+          onKeyDown={e=>{
+            if(e.key==='Escape')change(field)
+            if(e.key==='Enter'&&!e.nativeEvent.isComposing)void apply()
+          }}/>
+        {units.length===1?unit:<select value={entry.unit} aria-label={label+'单位'} disabled={flow.busy}
+          onChange={e=>change(field,{raw:entry.raw.replace(/\s*(℃|°C|K|kPa|MPa|Pa)\s*$/,''),unit:e.target.value})}>
+          {units.map(u=><option key={u}>{u}</option>)}
+        </select>}
+        <button aria-label={'撤销'+label} disabled={flow.busy} onClick={()=>change(field)}><X/></button>
+      </div>:<>
+        <strong title={value+' '+unit}>{unit==='Pa'?pressure(value):Number(value.toPrecision(7))+' '+unit}</strong>
+        <small>{parent?'原参数':source?.quote?(source.origin==='你说的'?'你说 ':'你改的 · ')+source.quote:source?.origin}</small>
+        {active&&!parent&&<button data-adjust={field} aria-label={'修改'+label} disabled={flow.busy}
+          onClick={()=>change(field,initialValue(value,unit,source?.quote))}><Pencil/></button>}
+      </>}
+    </div>
+  }
   const body=<>
     <div className="rp-diff">
-      {rows.sort((a,b)=>Number(!!b.source?.quote)-Number(!!a.source?.quote)).map(({field,source,name,unit,value})=>
-        <div key={field} data-field={field} data-origin={source?.origin}>
-          <span>{name}</span>
-          {form?.field===field?<form onSubmit={e=>{e.preventDefault();flow.edit([{field,quote:form.raw.trim()+' '+unit}]);change(undefined)}}>
-            <input autoFocus aria-label={name} value={form.raw} onChange={e=>change({field,raw:e.target.value})} onKeyDown={e=>{if(e.key==='Escape')change(undefined)}}/>{unit}
-            <button type="submit" data-apply disabled={!form.raw.trim()}>应用</button><button type="button" onClick={()=>change(undefined)}>取消</button>
-          </form>:<>
-            <strong title={String(value)}>{Number(value.toPrecision(7))} {unit}</strong>
-            <small>{parent?'原参数':source?.quote?(source.origin==='你说的'?'你说 ':'你改的 · ')+source.quote:source?.origin}</small>
-            {active&&!parent&&<button data-adjust={field} aria-label={'修改'+name} disabled={flow.busy||!!form} onClick={()=>change({field,raw:String(value)})}><Pencil/></button>}
-          </>}
-        </div>)}
+      {(['A','B'] as const).map(side=>{
+        const group=side==='A'?'fluid_A':'fluid_B',f=c[group],prefix=side.toLowerCase()+'_'
+        return <div key={side} data-group={side}>
+          <h4>流体 {side} · {fluidNames[f.type]}</h4>
+          {row(prefix+'temperature','入口温度',f.T_in_K,'K',group+'.T_in_K')}
+          {f.mass_flow_kg_s===null?row(prefix+'velocity','入口速度',f.u_mps,'m/s',group+'.u_mps'):
+            row(prefix+'mass','质量流量',f.mass_flow_kg_s,'kg/s',group+'.mass_flow_kg_s')}
+          {row(prefix+'pressure','绝对压力',f.P_in_Pa,'Pa',group+'.P_in_Pa')}
+        </div>
+      })}
+      <div data-group="geometry">
+        <h4>几何结构 · {g.tpms} 拓扑</h4>
+        {row('cell','胞元尺寸',g.L_cell_mm,'mm','geometry.L_cell_mm')}
+        {row('wall','壁厚',g.t_wall_mm,'mm','geometry.t_wall_mm')}
+      </div>
     </div>
     <div className="rp-grid-summary">{parent?'原网格':'自动推荐网格'}　<strong>{shape.join(' × ')}</strong>
       <span>外域　{[g.L_dom_m,g.H_dom_m,...(Nz>1?[g.Lz_m!]:[])].map(n=>Number((1000*n).toFixed(5))).join(' × ')} mm</span>
@@ -47,8 +84,14 @@ export function Proposal({data,flow,active,locked,last}:Props){
   </>
   if(!last)return <details className="rp-old"><summary>{title} · 查看参数</summary>{body}</details>
   return <section data-proposal={data.proposal_hash}>
-    <div className="rp-heading"><h3>{title}</h3>{active&&<Approval locked={locked||flow.busy||!!form||!flow.card?.token} approve={flow.approve} resume={!!parent}/>}</div>
+    <div className="rp-heading"><h3>{title}</h3>
+      {active&&(pending>0?<><span className="rp-pending">{pending} 项待核验</span>
+        <button className="primary" data-apply onClick={apply} disabled={flow.busy}>更新并核验</button></>:
+        <Approval locked={locked||flow.busy||!flow.card?.token} approve={flow.approve} resume={!!parent}/>)}
+    </div>
+    {error&&<p role="alert">{error}</p>}
     {body}
+    {active&&!flow.card?.token&&!pending&&!flow.busy&&<p>请重新编辑参数并核验后再开始计算。</p>}
     {!active&&!flow.busy&&<p>此提案已失效，请重新发送计算条件。</p>}
   </section>
 }

@@ -108,6 +108,12 @@ def credentials(ui, report):
     ui.js("edit(q('[data-address]'),'127.0.0.1:7890')")
     shot(ui, report, '04-report-modal-custom-1300')
     ui.js("q('[aria-label=关闭]').click()")
+    ui.until("q('[data-discard]')")
+    ui.js("click('继续编辑')")
+    assert ui.js("q('[data-address]').value==='127.0.0.1:7890'")
+    ui.js("q('[aria-label=关闭]').click()")
+    ui.until("q('[data-discard]')")
+    ui.js("q('[data-discard]').click()")
     ui.until("!q('dialog')")
     audit(ui, report)
 
@@ -183,7 +189,7 @@ def home(ui, report):
             overflow:[body.scrollWidth-body.clientWidth,body.scrollHeight-body.clientHeight],
             fit:cards.every(e=>e.scrollWidth<=e.clientWidth&&e.lastChild.scrollWidth<=e.lastChild.clientWidth),
             cols:new Set(cards.map(e=>e.offsetLeft)).size,art:art.clientHeight,
-            input:q('.rp-composer textarea').offsetHeight,heading:getComputedStyle(q('.rp-welcome h2')).fontSize}
+            input:q('.rp-composer textarea').offsetHeight,heading:getComputedStyle(q('.rp-welcome h1')).fontSize}
         })()""")
         assert row['overflow'] == [0, 0] and row['fit'], row
         assert row['input'] >= (96 if width >= 1680 else 82)
@@ -386,7 +392,7 @@ def faults(app, lab, ids, report):
         ui.until("!q('dialog')")
         menu(ui, '[data-health=truncated]')
         assert ui.js("!q('[data-visibility],[data-clear]')&&text('.rp-menu').includes('只读')")
-        ui.js("q('.rp-welcome h2').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
+        ui.js("q('.rp-welcome h1').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
         ui.until("!q('.rp-menu')")
         create(ui, 4)
         menu(ui, '.rp-selected')

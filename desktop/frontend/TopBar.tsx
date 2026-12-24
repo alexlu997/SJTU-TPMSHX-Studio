@@ -18,7 +18,7 @@ export function TopBar({mode,change,rail,activity,children}:Props){
     <div className="app-identity">
       {rail&&<button className="history-trigger" aria-haspopup="dialog" onClick={rail.open}
         aria-label={(report?'我的报告':'算例和运行历史')+'，'+rail.count+' 条'}>
-        {report?<FileText/>:<History/>}<small>{rail.count}</small>
+        {report?<FileText/>:<History/>}{report?'报告':'历史'}<small>{rail.count}</small>
       </button>}
       <img className="brand" src={emblem} alt="SJTU"/><b>TM1</b>
     </div>

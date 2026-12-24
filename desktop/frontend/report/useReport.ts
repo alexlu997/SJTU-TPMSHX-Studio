@@ -3,9 +3,12 @@ import {listen} from '@tauri-apps/api/event'
 import {invoke} from '@tauri-apps/api/core'
 import {call,changeThread,settings,threadList} from '../bridge'
 import {type Service,healthy,selectedThread,threadAction,type Action,type Settings,type Thread} from './state'
+import {project} from './protocol'
 import type {Accepted,Answer,Card,Change,Document,Reference} from './protocol'
 
 type Reconciled={hash:string;next_seq:number|null;attempts:{result:{found:boolean}}[]}
+type Draft={text:string;references:Reference[];direct:boolean}
+const empty:Draft={text:'',references:[],direct:false}
 type Pending={text:string;delta:string;id:string}
 export function useReport(generation:number|undefined,accept:(job:Accepted['job'])=>void){
   const [items,list]=useState<Thread[]>([])
@@ -30,6 +33,27 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   const [busy,lock]=useState(false),[error,fail]=useState('')
   const count=useRef(0),active=useRef(false),request=useRef('')
   const current=selectedThread(items,selected)
+  const [drafts,setDrafts]=useState(()=>new Map<string,Draft>())
+  const [owners,setOwners]=useState(()=>new Map<string,string>())
+  const slot=selected??''
+  const draft=drafts.get(slot)??empty
+  function compose(patch:Partial<Draft>){
+    setDrafts(all=>{
+      const next=new Map(all)
+      const value={...(all.get(slot)??empty),...patch}
+      if(value.text||value.references.length||value.direct)next.set(slot,value)
+      else next.delete(slot)
+      return next
+    })
+  }
+  function discard(key:string,expected?:Draft){
+    setDrafts(all=>{
+      if(expected&&all.get(key)!==expected)return all
+      const next=new Map(all)
+      next.delete(key)
+      return next
+    })
+  }
   function begin(){
     active.current=true;lock(true);fail('');return ++count.current
   }
@@ -55,17 +79,22 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       next=await changeThread({kind:'open',id,hash}) as Document
     }
     if(n!==count.current)return
+    if(next){
+      const jobs=project(next.events).flatMap(b=>b.kind==='binding'?[b.binding.job_id]:[])
+      if(jobs.length)setOwners(all=>new Map([...all,...jobs.map(job=>[job,next!.id] as const)]))
+    }
     list(page.items);select(row?.id);open(next)
   }
-  async function act(kind:Action|'list'|'create',item?:Thread){
+  async function act(kind:Action|'list'|'create'|'home',item?:Thread){
     if(!generation||active.current)return
     const n=begin()
     try{
-      let id=item?.id??selected
+      let id=kind==='home'?undefined:item?.id??selected
       if(kind==='create')id=(await changeThread({kind}))?.id
       if(item&&(kind==='visibility'||kind==='clear')){
         await changeThread(threadAction(kind,item))
         offer(item.hash)
+        if(kind==='clear')discard(item.id)
         if(kind==='clear'||!item.hidden)id=id===selected?undefined:selected
       }
       await refresh(n,id,true)
@@ -96,7 +125,11 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       id=row.id
       const reply=await action(id,row.hash)
       if(n!==count.current)return
-      if('job' in reply)accept(reply.job)
+      if(pending)discard(slot,draft)
+      if('job' in reply){
+        setOwners(all=>new Map(all).set(reply.job.id,row.id))
+        accept(reply.job)
+      }
       await refresh(n,id)
       if(n===count.current&&'token' in reply)offer(reply.hash,reply)
     }catch(e){
@@ -138,10 +171,17 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     if(!card?.token||card.hash!==doc?.hash)return
     void perform((id,hash)=>call('report_approve',{id,hash,proposalHash:card.proposal.proposal_hash,token:card.token}))
   }
-  function edit(changes:Change[]){
-    if(!card||card.hash!==doc?.hash)return
-    void perform((id,hash)=>call('report_edit',{id,hash,proposalHash:card.proposal.proposal_hash,changes}))
+  async function edit(changes:Change[]){
+    if(!card||!doc||card.hash!==doc.hash||active.current||!generation)return '请重新核对当前提案。'
+    const n=begin()
+    offer(card.hash,{...card,token:''})
+    try{
+      const reply=await call<Card>('report_edit',{id:doc.id,hash:doc.hash,proposalHash:card.proposal.proposal_hash,changes})
+      await refresh(n,doc.id)
+      if(n===count.current)offer(reply.hash,reply)
+    }catch(e){return String(e)}
+    finally{finish(n)}
   }
-  return {items,doc,current,data,update,card,stream,busy,error,act,send,approve,edit,stop,choose}
+  return {draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,stream,busy,error,act,send,approve,edit,stop,choose}
 }
 export type Flow=ReturnType<typeof useReport>

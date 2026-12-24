@@ -59,7 +59,7 @@ export function Welcome({current,children,settings,cases,create,busy,openCase}:P
       <p>这份报告已设为只读，原始日志仍保存在本机。可新建报告或选择其他报告。</p>
       <div><button className="primary" disabled={busy} onClick={create}><Plus/>新建报告</button><button onClick={settings}>模型与密钥</button></div>
     </div>:<>
-      <h2>从一个算例开始</h2>
+      <h1>从一个算例开始</h1>
       <p>{current?'未命名报告 · 空白报告已保存在本机。':'发送时将向所选模型提供对话和引用数据。也可直接选择算例，离线计算。'}</p>
       {children}
     </>}

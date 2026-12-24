@@ -35,15 +35,27 @@ export function Shell({session,offline,reconnect,flow,rail,workbench,activity,na
     watcher.observe(el.firstElementChild!)
     return ()=>{watcher.disconnect();el.removeEventListener('scroll',scroll)}
   },[doc?.hash,!!stream,job?.state])
-  const sidebar=<ThreadList items={items} busy={busy||!session} id={current?.id} act={(kind,row)=>{
-    if(kind==='create'||kind==='open')showRail(false)
+  const status=new Map<string,string>()
+  for(const row of rail.list.items){
+    const owner=flow.owners.get(row.job_id)
+    if(owner&&row.state==='paused')status.set(owner,'已暂停')
+  }
+  const owner=job&&flow.owners.get(job.id)
+  if(owner&&job){
+    if(job.state==='paused')status.set(owner,'已暂停')
+    if(['submitted','running'].includes(job.state))status.set(owner,'计算中')
+  }
+  const sidebar=<ThreadList status={status} homeDraft={!!current&&flow.homeDraft} items={items} busy={busy||!session} id={current?.id} act={(kind,row)=>{
+    if(kind==='create'||kind==='open'||kind==='home')showRail(false)
     void act(kind,row)
   }} close={narrow?()=>showRail(false):undefined}/>
   const composer=<Composer key={current?.id} flow={flow} history={rail.list} home={home} locked={locked} offline={!session}
     more={()=>rail.refresh(rail.list.visibility,true)} settings={settings}/>
   return <div className="report-shell" data-report aria-busy={busy||!data}>
     <TopBar mode="report" change={workbench} activity={activity}
-      rail={narrow?{count:items.filter(t=>!t.hidden).length,open:()=>showRail(true)}:undefined}/>
+      rail={narrow?{count:items.filter(t=>!t.hidden).length,open:()=>showRail(true)}:undefined}>
+      {narrow&&<strong className="rp-title">{current?.status==='active'?current.title:current?'未命名报告':'我的报告'}</strong>}
+    </TopBar>
     {!narrow?sidebar:drawer&&<Drawer side="left" label="我的报告" close={()=>showRail(false)}>{sidebar}</Drawer>}
     <div className={home?'rp-body':'rp-body rp-reading'}>
       {(offline||error)&&<div className="rp-alert" role="alert">{offline||error}

@@ -18,7 +18,7 @@ export type Source = {kind:'history';number:number;label:string;baseline:Case} |
 export function fluids(c:Case){return fluidNames[c.fluid_A.type]+'–'+fluidNames[c.fluid_B.type]}
 export function counts({Nx,Ny,Nz}:Case['solver']){return Nz>1?[Nx,Ny,Nz]:[Nx,Ny]}
 export type Session = { workspace_mode:'test'|'user'; workspace_id:string; generation:number; cases:Template[]; hello:{ protocol:string; package_version:string; native_libraries:{name:string}[] } }
-export type Job = { id:string; state:string; resumeFailed?:boolean; warnings:{message:string}[]; progress:number|null; error?:string }
+export type Job = { started?:number; id:string; state:string; resumeFailed?:boolean; warnings:{message:string}[]; progress:number|null; error?:string }
 export type Metric = {value:number|null;unit:string;status:string}
 export type Field = {
   job_id:string; result_id:string; topology:Topology; grid:Preview; shape:number[]; limits:Limits; ranges:Limits[]; converged:boolean;
@@ -52,8 +52,12 @@ export function reading(f:Field,p:Probe,phase=p.phase!,scalar:Scalars=f){
   return p.vertex?.value??(p.smooth?interpolated(f,phase,p,scalar):scalar.values[phase][idx(f,p)])
 }
 export function pressure(pa:number|null){
-  if(pa===null)return '—'
-  return Math.abs(pa)>=100?`${(pa/1000).toFixed(2)} kPa`:`${+pa.toPrecision(4)} Pa`
+  if(pa==null)return '—'
+  const kpa=pa/1000
+  return (Math.abs(kpa)<0.001?+kpa.toPrecision(3):+kpa.toFixed(3))+' kPa'
+}
+export function heat(w:number|null){
+  return w==null?'—':w.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})
 }
 export function scalePoint(t:number,[lo,hi]:Limits){
   const outside=t>hi?'超上限':t<lo?'低于下限':''

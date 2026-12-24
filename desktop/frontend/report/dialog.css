@@ -1,5 +1,3 @@
-.rp-modal .rp-tabs button[aria-pressed] {border-inline-color:transparent;border-top-color:transparent;box-shadow:none;background:none}
-.rp-modal .rp-tabs button[aria-pressed=false] {border-bottom-color:transparent}
 @media (min-height:720px) {
   .rp-modal .rp-form:has([data-base]) {gap:7px;padding-block:9px}
   .rp-modal .rp-form:has([data-base]) :is(input:not([type=checkbox]),select) {height:30px}
@@ -10,7 +8,7 @@
 .rp-modal[open] {display:flex;flex-direction:column}
 .rp-modal .rp-scroll {overflow:auto;scrollbar-width:thin}
 .rp-providers {max-height:134px;overflow-y:auto;scrollbar-width:thin}
-.rp-providers>div,.rp-tabs,.rp-secret,.rp-model-row,.rp-model-actions,.rp-add-model>div {display:flex;align-items:center;gap:6px}
+.rp-providers>div,.rp-secret,.rp-model-row,.rp-model-actions,.rp-add-model>div {display:flex;align-items:center;gap:6px}
 .rp-providers>div {border-radius:7px;padding-inline:3px}
 .rp-providers .rp-picked {background:#ecf3ff}
 .rp-providers button[data-provider] {height:35px;flex:1;min-width:0;justify-content:start;gap:9px;color:var(--accent-focus)}
@@ -19,10 +17,6 @@
 .rp-providers [data-health-key] {display:flex;gap:6px;align-items:center;margin-left:auto;color:var(--text-secondary);font-size:12px}
 [data-health-key]::before {content:'';height:7px;width:7px;background:#94a3b8;border-radius:50%}
 [data-health-key=ok]::before {background:#13845e}
-.rp-tabs {border-bottom:1px solid var(--line);margin-bottom:3px}
-.rp-tabs button {border-radius:0;border-bottom:2px solid transparent}
-.rp-tabs button[aria-pressed=true] {color:var(--accent-focus);border-color:currentColor;font-weight:600}
-.rp-tabs button:last-child:not([aria-pressed]) {margin-left:auto}
 .rp-form {padding-block:14px;gap:10px}
 .rp-secret {position:relative}
 .rp-secret label,.rp-model-row label {flex:1;min-width:0}
@@ -43,3 +37,8 @@
 .rp-modal [role=alert] {color:var(--err);padding:4px 22px;font-size:13px}
 .rp-modal .rp-actions {flex:none}
 .rp-actions span {margin-right:auto;color:var(--text-muted);font-size:12px;line-height:1.6}
+
+.rp-new-service {align-self:flex-start;color:var(--accent-focus)}
+.rp-form .rp-new-service {height:28px;padding-inline:10px;margin-top:-5px}
+.rp-providers button[data-provider][aria-pressed] {background:none;box-shadow:none;border:none}
+.rp-modal .rp-actions[role=alert] {padding:12px 22px}

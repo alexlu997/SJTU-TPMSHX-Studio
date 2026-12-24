@@ -3,7 +3,7 @@ import {flushSync} from 'react-dom'
 import {createRoot} from 'react-dom/client'
 import {CircleAlert, PanelRight, PauseCircle, X} from 'lucide-react'
 import {benchmark, call, open} from './bridge'
-import {fluidNames, pressure, type AppMode, type Case, type Template, type Field, type Job, type Probe, type Session} from './data'
+import {fluidNames, heat, pressure, type AppMode, type Case, type Template, type Field, type Job, type Probe, type Session} from './data'
 import {Fields} from './Fields'
 import {gridErrorMessage, Plan} from './Plan'
 import {Header} from './workbench/Header'
@@ -25,7 +25,7 @@ import './theme.css'
 function Metrics({metrics,config}: Pick<Field,'metrics'>&{config:Case}) {
   const {Q} = metrics
   return <>
-    <div><small>换热量 Q</small><strong title={String(Q.value)}>{Q.value?.toLocaleString('en-US', {minimumFractionDigits: 1, maximumFractionDigits: 1}) ?? '—'}</strong> {Q.unit}</div>
+    <div><small>换热量 Q</small><strong data-q={Q.value} title={Q.value==null?undefined:Q.value+' '+Q.unit}>{heat(Q.value)}</strong> {Q.unit}</div>
     {['A','B'].map(side => {
       const t = metrics['T_out_'+side].value, pa = metrics['dP_'+side].value
       return <div key={side}><small>流体 {side} · {fluidNames[side==='A'?config.fluid_A.type:config.fluid_B.type]}</small>
@@ -72,13 +72,14 @@ function App() {
   const [choosing,setChoosing]=useState(false)
   const editor=useEditor(draft,session)
   const editing=!!editor.trial&&!!session
-  const shown=editing?editor.trial!.edit.config:c
-  const displayDraft=editing?editor.display:draft.display
-  const grid = editing?editor.current?.snapshot.grid:snapshot?.grid
-  const ready = !editing && !!grid?.axes && !grid.errors.length
+  const blocking=editing&&(editor.dirty||editor.saving)
+  const shown=blocking?editor.trial!.edit.config:c
+  const displayDraft=blocking?editor.display:draft.display
+  const grid = blocking?editor.current?.snapshot.grid:snapshot?.grid
+  const ready = !blocking && !!grid?.axes && !grid.errors.length
   const gridError = draft.gridError || grid?.errors.map(gridErrorMessage).join(' ') ||
     (grid && !grid.axes ? '网格无效，请检查参数。' : '')
-  const alert = offline || err || (!editing && !selection && !detail && gridError)
+  const alert = offline || err || (!blocking && !selection && !detail && gridError)
   const paused = job?.state === 'paused'
   const flow=useReport(benchmark||'__TM1_SELF_CHECK__' in window?undefined:session?.generation,job=>{void execute(undefined,job)})
   const occupied=busy || choosing || !!pending || !!flow.stream
@@ -252,7 +253,8 @@ function App() {
     setErr('')
   }
   async function select(row:Entry) {
-    if(occupied||editing)return
+    if(occupied||blocking)return
+    if(editing)editor.cancel(()=>{})
     setup()
     setErr('')
     if(row.state!=='completed'){
@@ -266,8 +268,9 @@ function App() {
     try {await display(row)} finally {if(current===epoch.current)setBusy(false)}
   }
   async function execute(row?:Entry,submitted?:Job) {
-    if(!session||!submitted&&(occupied||editing))return
+    if(!session||!submitted&&(occupied||blocking))return
     if(row&&paused&&job.id!==row.job_id)return
+    if(editing&&!blocking)editor.cancel(()=>{})
     const resumed=row??(paused?origin:undefined)
     if(!submitted&&!resumed&&(!ready||!snapshot||!source||!grid))return
     const current=epoch.current
@@ -283,9 +286,10 @@ function App() {
         resumed ? await call<Job>('history_resume',reference(resumed)) :
         await call<Job>('simulate', {config:snapshot!.config,revision:snapshot!.revision,
           source:submissionSource(source!,snapshot!.config)}))
+      const started=Date.now()
       while (['submitted','running'].includes(s.state)) {
         if(current!==epoch.current)return
-        setJob(s)
+        setJob({...s,started})
         setMsg(s.state === 'submitted' ? '正在启动…' : '计算中')
         await new Promise(resolve => setTimeout(resolve, 180))
         if (current !== epoch.current) return
@@ -336,7 +340,7 @@ function App() {
 
   const selected=selection?.run.job.id??detail?.row.job_id
   async function toggle(row:Entry){
-    if(occupied||editing||rail.loading)return
+    if(occupied||blocking||rail.loading)return
     const current=epoch.current
     setChoosing(true)
     setErr('')
@@ -351,7 +355,7 @@ function App() {
     finally {if(current===epoch.current)setChoosing(false)}
   }
   async function rebuild(){
-    if(locked||editing)return
+    if(locked||blocking)return
     const current=epoch.current
     setBusy(true)
     try{
@@ -369,7 +373,7 @@ function App() {
     requestAnimationFrame(()=>document.querySelector<HTMLElement>('[data-load-case]')?.focus())
   }
   async function loadParameters(row:Entry,confirm=false){
-    if(choosing||busy||paused||editing)return
+    if(choosing||busy||paused||blocking)return
     const current=epoch.current, revision=draft.currentRevision()
     setChoosing(true)
     setErr('')
@@ -404,7 +408,7 @@ function App() {
   }
   const report=(e:unknown)=>setErr(String(e))
   const history=<HistoryRail version={session?.hello.package_version} state={rail} selected={selected}
-    editing={editing} busy={occupied} paused={paused?job.id:undefined} setup={()=>{setup();setErr('')}}
+    editing={blocking} busy={occupied} paused={paused?job.id:undefined} setup={()=>{setup();setErr('')}}
     select={select} toggle={toggle} rebuild={rebuild} close={narrow?close:undefined}/>
   const target=selection?.run.entry??detail?.row
   const load=target&&!locked?()=>guard(()=>loadParameters(target)):undefined
@@ -437,13 +441,13 @@ function App() {
     </div>
   </>}</aside>
   if(mode==='report')return <Shell session={session} offline={offline} reconnect={connect} narrow={narrow}
-    flow={flow} rail={rail} locked={locked||editing} job={job}
+    flow={flow} rail={rail} locked={locked||blocking} job={job}
     control={action=>call('job',{action}).catch(report)}
-    view={occupied||editing?undefined:row=>{setMode('workbench');void select(row)}} workbench={()=>setMode('workbench')}
+    view={occupied||blocking?undefined:row=>{setMode('workbench');void select(row)}} workbench={()=>setMode('workbench')}
     openCase={locked||editor.saving?undefined:openExample} activity={busy?'running':paused?'paused':undefined}/>
   return <div className="app" onClick={() => setProject(false)}>
     <Header reports={()=>{close();setProject(false);setMode('report')}} session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>switchPreset(t))}
-      record={detail?.row} selection={selection} job={job} busy={occupied||editor.saving} ready={ready&&!detail&&!rail.error.includes('history.corrupt')} message={editing?'预览未应用':msg}
+      record={detail?.row} selection={selection} job={job} busy={occupied||editor.saving} ready={ready&&!detail&&!rail.error.includes('history.corrupt')} message={blocking?'预览未应用':editing&&ready?'就绪':msg}
       history={narrow ? {count:rail.list.total, open:() => setDrawer('left')} : undefined}
       panel={narrow ? (drawer === 'right' ? '检查器' : '') : panel} setPanel={narrow ? () => setDrawer('right') : name=>guard(()=>setPanel(name))}
       run={() => execute()} detach={returnToDraft} control={action => call('job', {action}).catch(report)}
@@ -467,15 +471,15 @@ function App() {
             <p>{pauseRow?(detail.resume?.allowed?'继续计算将沿用历史 #'+detail.row.number+' 的参数，不会替换当前草稿。':reason):
               detail.error?'原算例和其他运行记录不受影响。可恢复原文件后重试，也可从检查器载入参数重新计算。':'可从检查器载入原参数，开始一次新的计算。'}</p>
             {!detail.continuing&&<button disabled={occupied} onClick={back}>返回当前草稿</button>}
-          </div> : c ? <Plan p={displayDraft?.grid} input={displayDraft?.config} locked={busy||paused} invalid={editing?!!editor.problem:!!gridError}/> : <div className="grow"/>}
+          </div> : c ? <Plan p={displayDraft?.grid} input={displayDraft?.config} locked={busy||paused} invalid={blocking?!!editor.problem:!!gridError}/> : <div className="grow"/>}
         <footer className={selection ? 'metrics' : ''}>{selection ? <Metrics metrics={selection.field.metrics} config={selection.run.config}/> : detail ? <>
           <div><small>求解网格</small><strong>{detail.row.actual_shape?.join(' × ')}</strong></div>
           <div><small>拓扑</small><strong>{detail.row.topology}</strong></div>
           <div><small>工质 A / B</small><strong>{fluidNames[detail.row.fluid_A]} / {fluidNames[detail.row.fluid_B]}</strong></div>
         </> : shown && <>
           <div><small>求解网格</small><strong>{grid?.actual_shape?.join(' × ') ?? '—'}</strong></div>
-          <div><small>入口 A · {fluidNames[shown.fluid_A.type]}</small><strong>{editing?+shown.fluid_A.T_in_K.toFixed(2):form.ta ? +Number(form.ta).toFixed(2) : '—'}</strong> K</div>
-          <div><small>入口 B · {fluidNames[shown.fluid_B.type]}</small><strong>{editing?+shown.fluid_B.T_in_K.toFixed(2):form.tb ? +Number(form.tb).toFixed(2) : '—'}</strong> K</div>
+          <div><small>入口 A · {fluidNames[shown.fluid_A.type]}</small><strong>{blocking?+shown.fluid_A.T_in_K.toFixed(2):form.ta ? +Number(form.ta).toFixed(2) : '—'}</strong> K</div>
+          <div><small>入口 B · {fluidNames[shown.fluid_B.type]}</small><strong>{blocking?+shown.fluid_B.T_in_K.toFixed(2):form.tb ? +Number(form.tb).toFixed(2) : '—'}</strong> K</div>
         </>}</footer>
       </article>
       {!narrow && panel && inspector}

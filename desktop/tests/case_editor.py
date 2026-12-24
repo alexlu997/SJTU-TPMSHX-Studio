@@ -32,7 +32,7 @@ def field(ui, key, value):
 def entry(ui, page):
     press(ui, f'[data-edit={page}]')
     ui.until(APPLY)
-    assert not ui.js("!!button('开始计算')")
+    assert ui.js("!!button('开始计算')&&!text('.edit-title').includes('未应用')&&!text('.status').includes('未应用')")
 
 
 def preset(ui, name):
@@ -304,6 +304,8 @@ def layouts(ui, report):
     entry(ui, 'domain')
     field(ui, 'geometry.k_s_W_mK', '15.123456789')
     ui.until(APPLY)
+    assert ui.js("text('.edit-title').includes('未应用')&&text('.status')==='预览未应用'&&!button('开始计算')")
+    report['readOnlyThenDirty'] = True
     for width, scale in [(940, 1), (1024, 1.5), (1040, 1), (1041, 2), (1119, 1),
                          (1120, 1), (1161, 1), (1300, 2), (2560, 1)]:
         ui.js(dict(method='Emulation.setDeviceMetricsOverride', params=dict(
