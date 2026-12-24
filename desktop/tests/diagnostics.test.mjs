@@ -64,7 +64,7 @@ test('prioritize other causes and leave all original warnings available for copy
   const mixed=Object.freeze([raw,extrap,prop])
   assert.deepEqual(summarize(mixed),summarize([prop]))
   assert.match(summarize([raw,'unknown']).reason,/请展开/)
-  assert.match(summarize([raw],['applicability','model_scope']).reason,/超出模型适用域/)
+  assert.match(summarize([raw],['applicability','model_scope']).reason,/模型适用域未获确认/)
   assert.match(summarize([raw,raw.replace('snapshot=0','snapshot=1')]).reason,/非有限/)
   assert.deepEqual(displayGate(false,true,true,false,'rejected',mixed).lines,[raw,extrap,prop])
 })

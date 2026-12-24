@@ -58,12 +58,12 @@ function describe(line:string):Summary|undefined{
 }
 
 const blockers:Record<string,string>={
-  model_scope:'算例超出模型适用域',convergence:'求解未收敛',physical:'物理核查未通过',
+  model_scope:'模型适用域未获确认',convergence:'求解未收敛',physical:'物理核查未通过',
   metrics:'指标核查未通过',execution:'执行核查未通过',full_solve:'未完成完整求解',
 }
 export function summarize(lines:string[],reasons:string[]=[]):Summary{
   const cause=reasons.filter(r=>Object.hasOwn(blockers,r)).map(r=>blockers[r])
-  if(cause.length)return {reason:cause.join('、')+'。',advice:reasons.includes('model_scope')?'核对模型支持的工质和端口布置。':'检查求解设置、边界与运行记录。'}
+  if(cause.length)return {reason:cause.join('、')+'。',advice:reasons.includes('model_scope')?'核对工质、物性条件和端口布置。':'检查求解设置、边界与运行记录。'}
   const other=lines.filter(line=>!isNuRangeLine(line))
   // Keep the complete raw evidence available for mixed failures.
   if(other.length)lines=other

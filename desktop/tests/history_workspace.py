@@ -160,6 +160,12 @@ def reopen(ui, docs, report):
         assert_error(ui, "rpc('show_files',{jobId:'"+doc['job_id']+"'})", '本次会话')
         assert_error(ui, "rpc('history_open',"+json.dumps(dict(**ref(row), generation=ui.generation+1))+")", '断开')
         select(ui, doc['number'])
+        if 'sco2' in (row['fluid_A'], row['fluid_B']):
+            raw = read(output(ui, doc)/'metrics.json')['qualification']['design']
+            assert 'model_scope' in raw['reasons'] and raw['requirements']['model_scope'] is None
+            assert not row['nu_only_applicability'] and row['eligibility']['design'] == 'rejected'
+            assert ui.js("text('.verdict h3')==='不可用于设计'&&text('.verdict [data-summary]').includes('模型适用域未获确认')")
+            report.setdefault('scopeRejected', []).append(row['number'])
         opened = rpc(ui, 'history_open', **ref(row))
         assert opened['config'] == doc['config'] and opened['resolved'] == doc['resolved']
         assert opened['grid']['actual_shape'] == row['actual_shape'] and opened['grid']['ports']
