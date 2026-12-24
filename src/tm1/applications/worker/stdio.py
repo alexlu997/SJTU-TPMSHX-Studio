@@ -67,7 +67,10 @@ def main(argv):
     if (args.desktop_workspace is None) != (args.desktop_session is None):
         parser.error('--desktop-workspace and --desktop-session must be provided together')
     if args.desktop_workspace is not None:
+        import stat
+        from tm1.file_io.output_lock import LockBusy, hold_lock
         from .history_store import _ensure_local_subtree, _is_reparse_or_symlink, _require_session_id
+
         raw_root = args.desktop_workspace
         if _is_reparse_or_symlink(raw_root) or _is_reparse_or_symlink(args.job_store):
             parser.error('--desktop-workspace and --job-store cannot be symlinks or reparse points')
@@ -77,6 +80,38 @@ def main(argv):
         _ensure_local_subtree(root, expected_store, allow_missing_tail=True)
         if args.job_store.resolve() != expected_store:
             parser.error('--job-store must match <desktop-workspace>/v1/runs/<desktop-session>/jobs')
+
+        root.mkdir(parents=True, exist_ok=True)
+        lock_path = root / 'worker.lock'
+        if _is_reparse_or_symlink(lock_path):
+            parser.error('worker.lock cannot be a symlink or reparse point')
+        try:
+            lock_cm = hold_lock(lock_path)
+            lock_cm.__enter__()
+        except LockBusy:
+            sys.stderr.write('Another Worker holds this desktop workspace (worker.lock).\n')
+            return 3
+        try:
+            # Desktop mode requires an empty fresh session jobs directory before creating logs or JobStore.
+            if expected_store.exists() and any(expected_store.iterdir()):
+                sys.stderr.write('Desktop session jobs directory must be empty.\n')
+                return 3
+            log_path = expected_store / 'worker.log'
+            _ensure_local_subtree(root, log_path, allow_missing_tail=True)
+            if log_path.exists():
+                st = os.lstat(log_path)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    sys.stderr.write('worker.log must be a local unlinked regular file.\n')
+                    return 3
+            expected_store.mkdir(parents=True, exist_ok=True)
+            reader, writer = private_pipes(log_path)
+            args.desktop_lock_held = True
+            from .control import serve
+            with writer:
+                return serve(reader, writer, args)
+        finally:
+            lock_cm.__exit__(None, None, None)
+
     args.job_store.mkdir(parents=True, exist_ok=True)
     reader, writer = private_pipes(args.job_store / 'worker.log')
     from .control import serve

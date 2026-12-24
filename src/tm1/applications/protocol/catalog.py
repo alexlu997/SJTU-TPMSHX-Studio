@@ -100,6 +100,7 @@ class Catalog:
         ops = dict(_OPERATIONS)
         strict = dict(_STRICT_ALLOWED)
         if desktop_history:
+            ops.pop('job.submit', None)
             ops.update(_DESKTOP_OPERATIONS)
             strict.update(_DESKTOP_STRICT_ALLOWED)
         self.operations = sorted(ops)

@@ -71,7 +71,7 @@ def test_catalog_handlers_and_validation():
         'result.release_block',
     }
     desktop = Catalog(desktop_history=True)
-    assert set(desktop.operations) == set(catalog.operations) | {
+    assert set(desktop.operations) == (set(catalog.operations) - {'job.submit'}) | {
         'history.list', 'history.lookup', 'history.open', 'history.parameters',
         'history.rebuild', 'history.resume_check', 'history.set_hidden', 'history.submit',
     }

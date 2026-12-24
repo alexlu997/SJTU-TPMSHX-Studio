@@ -222,15 +222,20 @@ class Service:
         from .field_exchange import FieldExchange
         from .job_store import JobStore
         from .surface_mesh import GeometryCache
-        self.store = JobStore(args.job_store)
-        self.exchange = FieldExchange()
-        self.mesh_cache = GeometryCache()
         self.history = None
         self.build_fingerprint = None
         if getattr(args, 'desktop_workspace', None) is not None:
             from .history_store import HistoryStore, collect_build_fingerprint
             self.build_fingerprint = collect_build_fingerprint(args)
-            self.history = HistoryStore(args.desktop_workspace, args.desktop_session, self.build_fingerprint)
+            self.history = HistoryStore(
+                args.desktop_workspace,
+                args.desktop_session,
+                self.build_fingerprint,
+                lock_held=bool(getattr(args, 'desktop_lock_held', False)),
+            )
+        self.store = JobStore(args.job_store)
+        self.exchange = FieldExchange()
+        self.mesh_cache = GeometryCache()
         self.catalog = catalog
         self.incoming = incoming
         self.writer = writer
@@ -412,6 +417,8 @@ def check_worker_args(route, args):
                             path='params.args.output_dir')
 
 def submit(service, route, idempotency_key, cpu_limit, args=None, args_file=None):
+    if getattr(service, 'history', None) is not None:
+        raise ProtocolError(-32601, 'protocol.invalid_arguments', 'Use history.submit in desktop history mode.', path='method')
     if route not in service.catalog.routes:
         raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Unknown job route', path='params.route')
     if args_file is not None:

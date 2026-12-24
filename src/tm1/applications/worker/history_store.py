@@ -300,7 +300,14 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 class HistoryStore:
     """Single-writer SQLite + per-attempt JSON history store for desktop Worker sessions."""
 
-    def __init__(self, workspace_root: str | Path, session_id: str, build_fingerprint: dict[str, Any]):
+    def __init__(
+        self,
+        workspace_root: str | Path,
+        session_id: str,
+        build_fingerprint: dict[str, Any],
+        *,
+        lock_held: bool = False,
+    ):
         self.root = Path(workspace_root).resolve()
         self.session_id = _require_session_id(session_id, 'desktop_session')
         self.build_fingerprint = build_fingerprint
@@ -318,15 +325,16 @@ class HistoryStore:
         self.runs_dir.mkdir(exist_ok=True)
         _ensure_local_subtree(self.root, self.runs_dir)
 
-        lock_path = self.root / 'worker.lock'
-        if _is_reparse_or_symlink(lock_path):
-            raise ProtocolError(-32000, 'history.path_invalid', 'worker.lock cannot be a symlink.')
-        cm = hold_lock(lock_path)
-        try:
-            cm.__enter__()
-        except LockBusy as exc:
-            raise ProtocolError(-32000, 'history.busy', 'Another Worker holds this desktop workspace.') from exc
-        self._lock_cm = cm
+        if not lock_held:
+            lock_path = self.root / 'worker.lock'
+            if _is_reparse_or_symlink(lock_path):
+                raise ProtocolError(-32000, 'history.path_invalid', 'worker.lock cannot be a symlink.')
+            cm = hold_lock(lock_path)
+            try:
+                cm.__enter__()
+            except LockBusy as exc:
+                raise ProtocolError(-32000, 'history.busy', 'Another Worker holds this desktop workspace.') from exc
+            self._lock_cm = cm
         try:
             self._conn = self._open_db(self.db_path)
             self._replay_hidden_intents()
@@ -1101,6 +1109,8 @@ class HistoryStore:
     def open_result(self, *, job_id: str, row_version: int) -> dict[str, Any]:
         jid = _require_uuid(job_id, 'params.job_id')
         ver = _require_pos_int(row_version, 'params.row_version')
+        # Revoke any stale authorization for this job before re-validating.
+        self._authorized.pop(jid, None)
         conn = self._db()
         attempt = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (jid,)).fetchone()
         if attempt is None:
@@ -1115,9 +1125,25 @@ class HistoryStore:
         request_id = attempt['request_id']
         jdir = self.job_dir(session_id, jid)
         out_dir = self.run_output_dir(session_id, request_id)
-        rec = _read_bounded_json(self.root, jdir / 'history.json')
-        if not isinstance(rec, dict) or rec.get('job_id') != jid:
-            raise ProtocolError(-32000, 'history.invalid', 'History record identity mismatch.', job_id=jid)
+        try:
+            rec = _read_bounded_json(self.root, jdir / 'history.json')
+        except ProtocolError:
+            raise
+        except Exception as exc:
+            raise ProtocolError(-32000, 'history.invalid', 'Saved history record could not be parsed.', job_id=jid) from exc
+        if (not isinstance(rec, dict)
+                or rec.get('format') != RECORD_FORMAT
+                or rec.get('job_id') != jid
+                or not isinstance(rec.get('config'), dict)
+                or not isinstance(rec.get('resolved'), dict)
+                or not isinstance(rec.get('source'), dict)
+                or not isinstance(rec.get('inlets_k'), list)
+                or len(rec['inlets_k']) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0.0 for v in rec['inlets_k'])):
+            raise ProtocolError(-32000, 'history.invalid', 'Saved history record is missing required fields.', job_id=jid)
+        warnings_raw = rec.get('preflight_warnings', [])
+        if not isinstance(warnings_raw, list):
+            raise ProtocolError(-32000, 'history.invalid', 'Saved history preflight_warnings is invalid.', job_id=jid)
 
         res_path = _ensure_local_subtree(self.root, out_dir / 'results.h5')
         met_path = _ensure_local_subtree(self.root, out_dir / 'metrics.json')
@@ -1136,6 +1162,20 @@ class HistoryStore:
             if actual_sha != attempt['result_sha256']:
                 raise ProtocolError(-32000, 'result.invalid', 'Saved results.h5 digest disagrees with recorded archive.', job_id=jid)
 
+        response = {
+            'item': self._entry_summary(entry),
+            'job_id': jid,
+            'result_id': result_id,
+            'session_id': session_id,
+            'request_id': request_id,
+            'config': rec['config'],
+            'resolved': rec['resolved'],
+            'inlets_k': rec['inlets_k'],
+            'grid_summary': rec.get('grid_summary'),
+            'preflight_warnings': warnings_raw,
+            'source': rec['source'],
+        }
+        # Publish read-only authorization ONLY after every check and response build succeed.
         snapshot = {
             'job_id': jid,
             'route': attempt['route'],
@@ -1146,20 +1186,7 @@ class HistoryStore:
         self._authorized.move_to_end(jid)
         while len(self._authorized) > MAX_AUTHORIZED_SNAPSHOTS:
             self._authorized.popitem(last=False)
-
-        return {
-            'item': self._entry_summary(entry),
-            'job_id': jid,
-            'result_id': result_id,
-            'session_id': session_id,
-            'request_id': request_id,
-            'config': rec['config'],
-            'resolved': rec['resolved'],
-            'inlets_k': rec['inlets_k'],
-            'grid_summary': rec.get('grid_summary'),
-            'preflight_warnings': rec.get('preflight_warnings', []),
-            'source': rec['source'],
-        }
+        return response
 
     def authorized_snapshot(self, job_id: str) -> dict[str, Any] | None:
         hit = self._authorized.get(job_id)
@@ -1243,6 +1270,21 @@ class HistoryStore:
 
     def rebuild(self) -> dict[str, Any]:
         """Rebuild history.sqlite3 from per-attempt history.json and visibility.json records."""
+        prior_vis: dict[str, tuple[bool, int]] = {}
+        if self._conn is not None:
+            try:
+                for row in self._conn.execute('SELECT root_job_id, hidden, row_version FROM entries').fetchall():
+                    prior_vis[row['root_job_id']] = (bool(row['hidden']), int(row['row_version']))
+                for row in self._conn.execute(
+                    'SELECT root_job_id, target_hidden, target_row_version FROM hidden_intents',
+                ).fetchall():
+                    prev = prior_vis.get(row['root_job_id'])
+                    target_ver = int(row['target_row_version'])
+                    if prev is None or target_ver >= prev[1]:
+                        prior_vis[row['root_job_id']] = (bool(row['target_hidden']), target_ver)
+            except sqlite3.DatabaseError:
+                prior_vis.clear()
+
         records: list[dict[str, Any]] = []
         vis_map: dict[str, tuple[bool, int]] = {}
         skipped = 0
@@ -1267,13 +1309,33 @@ class HistoryStore:
                         except Exception:
                             skipped += 1
                     vpath = jdir / 'visibility.json'
-                    if vpath.is_file() and not _is_reparse_or_symlink(vpath):
+                    if _is_reparse_or_symlink(vpath):
+                        raise ProtocolError(
+                            -32000, 'history.visibility_corrupt',
+                            f'Visibility file is a symlink or reparse point for {jdir.name}.',
+                            root_job_id=jdir.name,
+                        )
+                    if vpath.is_file():
                         try:
                             vdoc = _read_bounded_json(self.root, vpath)
-                            if isinstance(vdoc, dict) and vdoc.get('format') == VISIBILITY_FORMAT and vdoc.get('root_job_id') == jdir.name:
-                                vis_map[jdir.name] = (bool(vdoc['hidden']), int(vdoc.get('row_version', 1)))
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            raise ProtocolError(
+                                -32000, 'history.visibility_corrupt',
+                                f'Corrupt visibility record for {jdir.name}; refusing to expose hidden entries.',
+                                root_job_id=jdir.name,
+                            ) from exc
+                        if (not isinstance(vdoc, dict)
+                                or vdoc.get('format') != VISIBILITY_FORMAT
+                                or vdoc.get('root_job_id') != jdir.name
+                                or type(vdoc.get('hidden')) is not bool
+                                or type(vdoc.get('row_version')) is not int
+                                or vdoc['row_version'] < 1):
+                            raise ProtocolError(
+                                -32000, 'history.visibility_corrupt',
+                                f'Invalid visibility record for {jdir.name}; refusing to expose hidden entries.',
+                                root_job_id=jdir.name,
+                            )
+                        vis_map[jdir.name] = (vdoc['hidden'], vdoc['row_version'])
 
         tmp_db = self.v1_dir / f'history.rebuild-{uuid4().hex[:8]}.sqlite3'
         new_conn = sqlite3.connect(str(tmp_db), isolation_level=None)
@@ -1293,7 +1355,16 @@ class HistoryStore:
             for num, group in sorted(by_num.items()):
                 root_rec = group[0]
                 root_id = root_rec['root_job_id']
-                hidden, rver = vis_map.get(root_id, (False, 1))
+                file_vis = vis_map.get(root_id)
+                prev_vis = prior_vis.get(root_id)
+                if file_vis is not None and prev_vis is not None:
+                    hidden, rver = file_vis if file_vis[1] >= prev_vis[1] else prev_vis
+                elif file_vis is not None:
+                    hidden, rver = file_vis
+                elif prev_vis is not None:
+                    hidden, rver = prev_vis
+                else:
+                    hidden, rver = (False, 1)
                 cfg = root_rec['config']
                 dim = 3 if int(cfg['solver']['Nz']) >= 2 else 2
                 shape = (root_rec.get('grid_summary') or {}).get('actual_shape')
@@ -1377,7 +1448,8 @@ class HistoryStore:
                 pass
             raise
 
-        # Preserve prior DB before atomic swap.
+        # Clear stale read-only authorizations and preserve prior DB before atomic swap.
+        self._authorized.clear()
         if self._conn is not None:
             self._conn.close()
             self._conn = None

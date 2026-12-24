@@ -376,3 +376,167 @@ def test_desktop_worker_cross_restart_dedup_open_hide_rebuild_and_tamper(tmp_pat
         assert client.call('history.list', {'visibility': 'visible'})['total'] == 2
 
         assert client.call('sys.shutdown', {}) == {}
+
+
+def test_c11_m1_m2_m3_m4_regressions(tmp_path: Path):
+    """Adversarial regressions for C1.1-M1 (job.submit), M2 (corrupt visibility), M3 (auth revoke), M4 (lock order)."""
+    ws = tmp_path / 'm1234 ws'
+    ws.mkdir()
+    cfg = _fast_2d_config()
+    req1 = str(uuid4())
+    source = {'kind': 'template', 'id': 'air-2d', 'label': '空气 2D'}
+    sid1 = f'{uuid4()}-5001'
+
+    with desktop_worker(ws, sid1) as (client, ex_root):
+        hello = client.call('protocol.hello', HELLO)
+        assert 'job.submit' not in hello['operations']
+
+        # M1: job.submit (full, resume, args_file) rejected cleanly on wire with zero files created.
+        for params in (
+            {'route': 'run.full', 'idempotency_key': 'run-17', 'cpu_limit': 1, 'args': {'config': cfg, 'output_dir': str(tmp_path / 'out')}},
+            {'route': 'run.resume', 'idempotency_key': 'run-18', 'cpu_limit': 1, 'args': {'checkpoint_file': 'x', 'output_dir': str(tmp_path / 'out2')}},
+            {'route': 'run.full', 'idempotency_key': 'run-19', 'cpu_limit': 1, 'args_file': 'inputs/run-19.json'},
+        ):
+            err = client.response(client.send('job.submit', params))['error']
+            assert (err['code'], err['data']['code']) == (-32601, 'protocol.invalid_arguments')
+        assert not (tmp_path / 'out').exists()
+        assert client.call('history.list', {'visibility': 'visible'})['total'] == 0
+
+        # Create one completed entry via history.submit.
+        sub = client.call('history.submit', {
+            'request_id': req1, 'kind': 'full', 'config': cfg, 'resolved': cfg, 'source': source,
+        })
+        jid1 = sub['job']['job_id']
+        assert client.wait_state(jid1, {'completed'})['state'] == 'completed'
+
+        # M4: Second Worker subprocess (same session AND different session) must fail BEFORE touching worker.log or jobs!
+        log1 = ws / 'v1' / 'runs' / sid1 / 'jobs' / 'worker.log'
+        log1_bytes_before = log1.read_bytes()
+        for sid_other in (sid1, f'{uuid4()}-5002'):
+            other_store = ws / 'v1' / 'runs' / sid_other / 'jobs'
+            p2 = subprocess.run(
+                [
+                    sys.executable, str(ROOT / 'main.py'), 'worker',
+                    '--job-store', str(other_store),
+                    '--desktop-workspace', str(ws),
+                    '--desktop-session', sid_other,
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            assert p2.returncode == 3
+            if sid_other != sid1:
+                assert not other_store.exists()
+        assert log1.read_bytes() == log1_bytes_before
+        assert client.call('sys.shutdown', {}) == {}
+
+    # M4: Reusing non-empty old session jobs dir after Worker 1 exits is ALSO rejected without modifying worker.log!
+    log1_after_exit = log1.read_bytes()
+    p_reuse = subprocess.run(
+        [
+            sys.executable, str(ROOT / 'main.py'), 'worker',
+            '--job-store', str(ws / 'v1' / 'runs' / sid1 / 'jobs'),
+            '--desktop-workspace', str(ws),
+            '--desktop-session', sid1,
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert p_reuse.returncode == 3
+    assert log1.read_bytes() == log1_after_exit
+
+    # M4: Symlink worker.log in fresh session is rejected before opening.
+    sid_sym = f'{uuid4()}-5003'
+    sym_jobs = ws / 'v1' / 'runs' / sid_sym / 'jobs'
+    sym_jobs.mkdir(parents=True)
+    sentinel = tmp_path / 'sentinel.log'
+    sentinel.write_text('keep', encoding='utf-8')
+    os.symlink(sentinel, sym_jobs / 'worker.log')
+    p_sym = subprocess.run(
+        [
+            sys.executable, str(ROOT / 'main.py'), 'worker',
+            '--job-store', str(sym_jobs),
+            '--desktop-workspace', str(ws),
+            '--desktop-session', sid_sym,
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert p_sym.returncode == 3
+    assert sentinel.read_text(encoding='utf-8') == 'keep'
+
+    # Session 2: verify M2 (corrupt visibility never unhides on rebuild) & M3 (failed open revokes all 3 export ops).
+    with desktop_worker(ws, f'{uuid4()}-5004') as (client, _ex_root):
+        client.call('protocol.hello', HELLO)
+        item = client.call('history.list', {'visibility': 'visible'})['items'][0]
+        ver = item['row_version']
+        opened = client.call('history.open', {'job_id': jid1, 'row_version': ver})
+        rid1 = opened['result_id']
+
+        # M3a: Rebuild clears prior authorization -> all 3 export ops must reject.
+        client.call('history.rebuild', {})
+        for method, params in (
+            ('result.export_field_block', {'job_id': jid1, 'expected_result_id': rid1}),
+            ('result.export_field_group', {'job_id': jid1, 'expected_result_id': rid1, 'group': 'pressure'}),
+            ('result.export_surface_mesh', {'job_id': jid1, 'expected_result_id': rid1, 'phase': 'S', 'field': 'Ts'}),
+        ):
+            e = client.response(client.send(method, params))['error']
+            assert e['data']['code'] == 'job.not_found'
+
+        # Authorize again, then tamper results.h5 -> reopen fails with result.invalid AND revokes authorization!
+        client.call('history.open', {'job_id': jid1, 'row_version': ver})
+        res_file = ws / 'v1' / 'runs' / sid1 / f'run-{req1}' / 'results.h5'
+        orig_res = res_file.read_bytes()
+        res_file.write_bytes(orig_res[:-1] + bytes([orig_res[-1] ^ 0x55]))
+        e_open = client.response(client.send('history.open', {'job_id': jid1, 'row_version': ver}))['error']
+        assert e_open['data']['code'] == 'result.invalid'
+        for method, params in (
+            ('result.export_field_block', {'job_id': jid1, 'expected_result_id': rid1}),
+            ('result.export_field_group', {'job_id': jid1, 'expected_result_id': rid1, 'group': 'pressure'}),
+            ('result.export_surface_mesh', {'job_id': jid1, 'expected_result_id': rid1, 'phase': 'S', 'field': 'Ts'}),
+        ):
+            e = client.response(client.send(method, params))['error']
+            assert e['data']['code'] == 'job.not_found'
+        res_file.write_bytes(orig_res)
+
+        # M3b: Missing required field in history.json -> history.invalid (never KeyError) and zero authorization.
+        hfile = ws / 'v1' / 'runs' / sid1 / 'jobs' / jid1 / 'history.json'
+        orig_h = hfile.read_bytes()
+        hdoc = json.loads(orig_h.decode('utf-8'))
+        del hdoc['inlets_k']
+        hfile.write_text(json.dumps(hdoc), encoding='utf-8')
+        e_h = client.response(client.send('history.open', {'job_id': jid1, 'row_version': ver}))['error']
+        assert e_h['data']['code'] == 'history.invalid'
+        e_exp = client.response(client.send('result.export_field_block', {'job_id': jid1}))['error']
+        assert e_exp['data']['code'] == 'job.not_found'
+        hfile.write_bytes(orig_h)
+
+        # M2: Hide entry, then test corrupt / invalid / wrong-id / symlink visibility.json -> rebuild MUST refuse and keep hidden!
+        h_resp = client.call('history.set_hidden', {'job_id': jid1, 'hidden': True, 'row_version': ver})
+        assert h_resp['item']['hidden'] is True
+        vfile = ws / 'v1' / 'runs' / sid1 / 'jobs' / jid1 / 'visibility.json'
+        orig_v = vfile.read_bytes()
+
+        for bad_payload in (
+            b'{truncated',
+            json.dumps({'format': 'tm1.history-visibility/1', 'root_job_id': str(uuid4()), 'hidden': False, 'row_version': 9}).encode(),
+            json.dumps({'format': 'tm1.history-visibility/1', 'root_job_id': jid1, 'hidden': 'false', 'row_version': 9}).encode(),
+            json.dumps({'format': 'tm1.history-visibility/1', 'root_job_id': jid1, 'hidden': False, 'row_version': 0}).encode(),
+        ):
+            vfile.write_bytes(bad_payload)
+            e_reb = client.response(client.send('history.rebuild', {}))['error']
+            assert e_reb['data']['code'] == 'history.visibility_corrupt'
+            assert client.call('history.list', {'visibility': 'visible'})['total'] == 0
+            assert client.call('history.list', {'visibility': 'hidden'})['total'] == 1
+
+        # Missing visibility.json while DB still knows entry is hidden -> rebuild preserves hidden=True!
+        vfile.unlink()
+        client.call('history.rebuild', {})
+        assert client.call('history.list', {'visibility': 'visible'})['total'] == 0
+        assert client.call('history.list', {'visibility': 'hidden'})['total'] == 1
+
+        # Symlink visibility.json -> rebuild refuses cleanly.
+        os.symlink(sentinel, vfile)
+        e_sym = client.response(client.send('history.rebuild', {}))['error']
+        assert e_sym['data']['code'] == 'history.visibility_corrupt'
+        vfile.unlink()
+        vfile.write_bytes(orig_v)
+
+        assert client.call('sys.shutdown', {}) == {}
