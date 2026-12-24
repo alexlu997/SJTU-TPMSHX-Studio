@@ -650,6 +650,7 @@ impl Worker {
                 "history.missing" => "归档文件或目录缺失",
                 "history.path_invalid" => "归档路径包含非法链接或无法访问",
                 "history.corrupt" => "历史索引损坏，请从本机记录重建",
+                "history.visibility_io" => "无法保存隐藏状态，原记录未改变",
                 "history.visibility_corrupt" => "隐藏状态文件异常，已停止重建",
                 "job.not_found" => "结果授权已失效，请重新打开历史",
                 "result.not_ready" => "此记录没有已完成的结果",
@@ -1044,13 +1045,24 @@ impl Worker {
         let pins = checked_output(&folder)?;
         let dir = pins.last().ok_or("历史目录无效")?;
         let _h5 = dir.result_file()?;
+        let _metrics = dir.metrics_file()?;
         if read_metrics(dir)?["source_result_id"] != result {
             return Err("指标与归档标识不一致".into());
         }
-        let warnings:Vec<_> = ["preflight_warnings","warnings"].iter()
-            .filter_map(|key| saved[*key].as_array()).flatten()
-            .filter_map(|w|w["message"].as_str())
-            .map(|s|json!({"message":if s.contains(":\\") || s.contains(":/") || s.contains("\\\\") {"计算服务报告文件警告，请检查结果目录。"} else {s}})).collect();
+        let warnings: Vec<_> = ["preflight_warnings", "warnings"]
+            .iter()
+            .filter_map(|key| saved[*key].as_array())
+            .flatten()
+            .filter_map(|w| w["message"].as_str())
+            .map(|s| {
+                let message = if s.contains(":\\") || s.contains(":/") || s.contains("\\\\") {
+                    "计算服务报告文件警告，请检查结果目录。"
+                } else {
+                    s
+                };
+                json!({"message":message})
+            })
+            .collect();
         self.register(
             id.clone(),
             CompletedRun {
@@ -1247,6 +1259,8 @@ impl Worker {
         let pins = checked_output(&run.output_dir)?;
         let folder = pins.last().ok_or("结果目录无效")?;
         let _h5 = folder.result_file()?;
+        // Keep both files stable until the Worker has verified the archive.
+        let _metrics = folder.metrics_file()?;
         let report = read_metrics(folder)?;
         let result = report["source_result_id"]
             .as_str()
@@ -1361,6 +1375,7 @@ impl Worker {
         let pins = checked_output(path)?;
         let dir = pins.last().ok_or("结果目录无效")?;
         let _h5 = dir.result_file()?;
+        let _metrics = dir.metrics_file()?;
         let report = read_metrics(dir)?;
         if self
             .completed_run(id)?

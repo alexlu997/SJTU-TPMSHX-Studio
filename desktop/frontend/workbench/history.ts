@@ -1,9 +1,9 @@
 import {benchmark, call, fieldTimings} from '../bridge'
-import {unpack, type Case, type Field, type Job, type Metric, type Report, type Topology} from '../data'
+import {unpack, type Case, type Field, type Job, type Report, type Topology} from '../data'
 import type {Preview} from '../Plan'
 import {sameEntry,type Entry} from './historyState'
 
-// Retain the preview and summary, never the field buffers or mesh handles.
+// Only the selected result holds a complete preview.
 export type Run = Readonly<{
   number: number
   label: string
@@ -13,7 +13,6 @@ export type Run = Readonly<{
   job: Job
   topology: Topology
   grid: Preview
-  summary?: {shape: number[]; q: Metric; converged: boolean; status: string; applicability: boolean}
 }>
 export type Selection = {run: Run; field: Field}
 
@@ -60,6 +59,5 @@ export async function loadRun(run: Run): Promise<Selection> {
     const sha256 = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
     Object.assign(window, {tm1Field: field, tm1Check: {...report, sha256}})
   }
-  const {shape, metrics: {Q: q}, converged, status, requirements: {applicability}} = field
-  return {field, run: {...run, summary: {shape, q, converged, status, applicability}}}
+  return {field,run}
 }

@@ -12,6 +12,7 @@ type Props = {
   project: boolean
   setProject: (value: boolean) => void
   reset: (t: Template) => void
+  record?: {number:number;label:string}
   selection?: Selection
   job?: Job
   busy: boolean
@@ -25,7 +26,7 @@ type Props = {
   files: (jobId: string) => void
 }
 
-export function Header({session, source, config, dirty, file, project, setProject, reset, selection, job, busy, ready,
+export function Header({session, source, config, dirty, file, project, setProject, reset, record, selection, job, busy, ready,
   message, history, panel, setPanel, run, control, files}: Props) {
   const paused = job?.state === 'paused'
   const running = busy && job && ['submitted','running'].includes(job.state)
@@ -39,8 +40,9 @@ export function Header({session, source, config, dirty, file, project, setProjec
   return <header>
     {history && <button className="history-trigger" aria-label={`算例和运行历史，${history.count} 条`} aria-haspopup="dialog" onClick={history.open}>
       <History/><small>{history.count}</small></button>}
-    <img className="brand" src={sjtuLogo} alt="SJTU"/><h1>{selection ? `计算结果 #${selection.run.number}` : '算例设置'}</h1><i/>
+    <img className="brand" src={sjtuLogo} alt="SJTU"/><h1>{selection ? `计算结果 #${selection.run.number}` : record?'运行记录 #'+record.number:'算例设置'}</h1><i/>
     {selection ? <strong className="case-name" title={selection.run.label}>{selection.run.label} · {selection.run.topology} · {fluids(selection.run.config)}</strong> :
+      record ? <strong className="case-name" title={record.label}>{record.label}</strong> :
       <div className="project" onClick={e => e.stopPropagation()}>
         <button disabled={!session || busy || paused} onClick={() => setProject(!project)} aria-expanded={project}>
           <FolderOpen/><strong title={source?.label}>{changed?'自定义 '+dimension:source?.label}</strong>{dirty && <b aria-label="未保存">*</b>}
@@ -69,7 +71,7 @@ export function Header({session, source, config, dirty, file, project, setProjec
       </span>}
     </div>
     {selection ? <button className="primary" disabled={busy} onClick={() => files(selection.run.job.id)}><FolderOpen/>结果目录</button> :
-      running ? <>
+      record ? null : running ? <>
         <button onClick={() => control('pause')}><Pause/>暂停</button>
         <button className="primary" onClick={() => control('cancel')}><Square/>取消</button>
       </> : <button className="primary" disabled={!ready || busy} onClick={run}><Play/>{paused ? '恢复计算' : '开始计算'}</button>}

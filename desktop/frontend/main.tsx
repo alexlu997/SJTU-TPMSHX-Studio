@@ -85,7 +85,7 @@ function App() {
   const ready = !editing && !!grid?.axes && !grid.errors.length
   const gridError = draft.gridError || grid?.errors.map(gridErrorMessage).join(' ') ||
     (grid && !grid.axes ? '网格无效，请检查参数。' : '')
-  const alert = offline || err || (!editing && !selection && gridError)
+  const alert = offline || err || (!editing && !selection && !detail && gridError)
   const paused = job?.state === 'paused'
   const occupied=busy || choosing || !!pending
   const locked = occupied || paused
@@ -221,6 +221,7 @@ function App() {
     if(row.state!=='completed'){
       if(row.job_id!==job?.id||!paused){
         setDetail({row})
+        setMsg(row.state==='paused'?'已暂停':'暂无结果')
         if(narrow)setDrawer('right')
       }
       return
@@ -366,7 +367,7 @@ function App() {
   </>}</aside>
   return <div className="app" onClick={() => setProject(false)}>
     <Header session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>switchPreset(t))}
-      selection={selection} job={job} busy={occupied||editor.saving} ready={ready&&!detail&&!rail.error.includes('history.corrupt')} message={editing?'预览未应用':msg}
+      record={detail?.row} selection={selection} job={job} busy={occupied||editor.saving} ready={ready&&!detail&&!rail.error.includes('history.corrupt')} message={editing?'预览未应用':msg}
       history={narrow ? {count:rail.list.total, open:() => setDrawer('left')} : undefined}
       panel={narrow ? (drawer === 'right' ? '检查器' : '') : panel} setPanel={narrow ? () => setDrawer('right') : name=>guard(()=>setPanel(name))}
       run={() => execute()} control={action => call('job', {action}).catch(report)}
@@ -384,8 +385,17 @@ function App() {
             err && <button aria-label="关闭提示" onClick={() => setErr('')}><X/></button>}
         </div>}
         {selection ? <div className="result-view" inert={choosing||!!pending}><Fields key={selection.run.job.id} f={selection.field} groups={groups!} probe={probe} onPick={setProbe}/></div> :
-          c ? <Plan p={displayDraft?.grid} input={displayDraft?.config} locked={busy||paused} invalid={editing?!!editor.problem:!!gridError}/> : <div className="grow"/>}
-        <footer className={selection ? 'metrics' : ''}>{selection ? <Metrics metrics={selection.field.metrics} config={selection.run.config}/> : shown && <>
+          detail ? <div className="history-empty">
+            <CircleAlert/>
+            <h3>{detail.error?'未能打开计算结果':detail.row.state==='paused'?'已保存暂停记录':'本次运行没有结果'}</h3>
+            <p>{detail.error?'原算例和其他运行记录不受影响。可恢复原文件后重试，也可从检查器载入参数重新计算。':'可从检查器载入原参数，开始一次新的计算。'}</p>
+            <button disabled={occupied} onClick={()=>setup()}>返回当前草稿</button>
+          </div> : c ? <Plan p={displayDraft?.grid} input={displayDraft?.config} locked={busy||paused} invalid={editing?!!editor.problem:!!gridError}/> : <div className="grow"/>}
+        <footer className={selection ? 'metrics' : ''}>{selection ? <Metrics metrics={selection.field.metrics} config={selection.run.config}/> : detail ? <>
+          <div><small>求解网格</small><strong>{detail.row.actual_shape?.join(' × ')}</strong></div>
+          <div><small>拓扑</small><strong>{detail.row.topology}</strong></div>
+          <div><small>工质 A / B</small><strong>{fluidNames[detail.row.fluid_A]} / {fluidNames[detail.row.fluid_B]}</strong></div>
+        </> : shown && <>
           <div><small>求解网格</small><strong>{grid?.actual_shape?.join(' × ') ?? '—'}</strong></div>
           <div><small>入口 A · {fluidNames[shown.fluid_A.type]}</small><strong>{editing?+shown.fluid_A.T_in_K.toFixed(2):form.ta ? +Number(form.ta).toFixed(2) : '—'}</strong> K</div>
           <div><small>入口 B · {fluidNames[shown.fluid_B.type]}</small><strong>{editing?+shown.fluid_B.T_in_K.toFixed(2):form.tb ? +Number(form.tb).toFixed(2) : '—'}</strong> K</div>

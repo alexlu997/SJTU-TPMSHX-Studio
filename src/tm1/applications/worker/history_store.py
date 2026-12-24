@@ -765,6 +765,8 @@ class HistoryStore:
         except sqlite3.DatabaseError as exc:
             if conn is not None:
                 conn.close()
+            if getattr(exc, 'sqlite_errorcode', 0) & 255 not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                raise ProtocolError(-32000, 'history.unavailable', 'Cannot open the history index.') from exc
             raise ProtocolError(-32000, 'history.corrupt', f'History database is corrupted: {exc}.') from exc
 
     def close(self) -> None:
@@ -1463,15 +1465,20 @@ class HistoryStore:
         )
         conn.execute('COMMIT')
 
-        if root_attempt is not None:
-            vis_path = self.job_dir(root_attempt['session_id'], root_id) / 'visibility.json'
-            if vis_path.parent.is_dir():
-                publish(vis_path, {
-                    'format': VISIBILITY_FORMAT,
-                    'root_job_id': root_id,
-                    'hidden': hidden,
-                    'row_version': next_ver,
-                })
+        try:
+            if root_attempt is not None:
+                vis_path = self.job_dir(root_attempt['session_id'], root_id) / 'visibility.json'
+                if vis_path.parent.is_dir():
+                    publish(vis_path, {
+                        'format': VISIBILITY_FORMAT,
+                        'root_job_id': root_id,
+                        'hidden': hidden,
+                        'row_version': next_ver,
+                    })
+        except (ProtocolError, OSError) as exc:
+            # A failed atomic publication must not replay after the user sees an error.
+            conn.execute('DELETE FROM hidden_intents WHERE root_job_id = ?', (root_id,))
+            raise ProtocolError(-32000, 'history.visibility_io', 'Cannot save visibility.json.', job_id=jid) from exc
 
         conn.execute('BEGIN IMMEDIATE')
         conn.execute(
@@ -1481,6 +1488,7 @@ class HistoryStore:
         conn.execute('DELETE FROM hidden_intents WHERE root_job_id = ?', (root_id,))
         rev = self._bump_revision(conn)
         conn.execute('COMMIT')
+        self.revoke_authorization(entry['current_job_id'])
         updated = conn.execute('SELECT * FROM entries WHERE root_job_id = ?', (root_id,)).fetchone()
         return {
             'item': self._entry_summary(updated),
@@ -1986,9 +1994,15 @@ class HistoryStore:
             self._conn.close()
             self._conn = None
         if self.db_path.exists():
+            _require_local_regular_file(self.root, self.db_path)
             stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
             backup = self.v1_dir / f'history.sqlite3.backup-{stamp}'
-            os.replace(self.db_path, backup)
+            # A copy keeps the original index in place until the atomic swap.
+            with backup.open('xb') as dst, self.db_path.open('rb') as src:
+                while block := src.read(1 << 20):
+                    dst.write(block)
+                dst.flush()
+                os.fsync(dst.fileno())
         os.replace(tmp_db, self.db_path)
         self._conn = self._open_db(self.db_path)
         return {'entries': len(by_num), 'attempts': len(records), 'skipped': skipped}
