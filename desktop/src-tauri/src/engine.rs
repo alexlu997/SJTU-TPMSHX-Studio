@@ -408,6 +408,9 @@ impl Worker {
         let record = self.replay.take().ok_or("未指定基准任务")?;
         let config = record["args"]["config"].clone();
         let temperatures = inlets(&config)?;
+        if config["solver"]["Nz"].as_u64().is_none_or(|n| n <= 1) {
+            return Err("旋转和晶格基准需要三维任务".into());
+        }
         let topology = config["geometry"]["tpms"].clone();
         let grid = self
             .rpc("case.preview_grid", json!({"config":config}))

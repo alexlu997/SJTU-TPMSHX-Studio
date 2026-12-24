@@ -135,8 +135,12 @@ def main():
                 ui.start()
                 reject_busy(ui, lab.app)
                 reject_busy(ui, other, dialog=index == 0)
+                ui.js("q('.project>button').click()")
+                ui.until("q('[data-template-id=air-3d]')")
+                ui.js("q('[data-template-id=air-3d]').click()")
+                ui.until("grid().join()==='17,17,17'&&button('开始计算')&&q('.plan svg')")
                 ui.js("click('开始计算')")
-                ui.until("q('.plot canvas')", 60)
+                ui.until("q('.scene[data-ready=true]')", 60)
                 job = ui.js("q('[data-run]').dataset.job")
                 record = ui.run/'jobs'/job/'history.json'
                 records.append(json.loads(record.read_text(encoding='utf8')))

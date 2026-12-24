@@ -121,7 +121,7 @@ Run these scripts separately after packaging. Give `tests/installed_checks.py --
 Use tests/installed_checks.py in a marked lab. The modes below require the launcher arguments and environment. Use a visible, unobstructed window for benchmarks. Do not combine `--benchmark` and `--self-check`. Benchmark mode requests a topmost window and writes `benchmark-<pid>.json`. It does not hash payloads or read back pixels. WebView focus does not prove keyboard foreground ownership. Record OS cache conditions separately.
 
 - `TM1.exe --benchmark`: measure startup through grid preview and focus, including the Worker handshake. Use a new profile for a cold run and the same profile for warm runs.
-- `TM1.exe --benchmark --job <job.json>`: select a completed full job in the same test workspace. Check the terminal event, copy the fixed result files and measure result export and transport. Do not count this as a solve.
+- `TM1.exe --benchmark --job <job.json>`: select a completed 3D full job in the same test workspace. Check the terminal event, copy the fixed result files and measure result export and transport. Do not count this as a solve.
 - `TM1.exe --benchmark --diamond`: solve Shanghai Diamond 3D and measure three levels of lattice detail.
 - `TM1.exe --benchmark --scene`: solve Shanghai 3D and alternate fields, phases, cuts and views for 30 rounds. Do not sum per-process working sets. They include shared memory and do not measure GPU memory.
 
