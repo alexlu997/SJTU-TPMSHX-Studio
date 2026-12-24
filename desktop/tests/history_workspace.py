@@ -172,7 +172,7 @@ def reopen(ui, docs, report):
         probe(ui, load_result(output(ui, doc)/'results.h5'), restored, [], False)
         setup(ui)
     ui.js("q('.history-row button:not([data-job])').click()")
-    ui.until("text('.history-detail').includes('跨重启继续计算尚未开放')&&button('载入参数到算例')")
+    ui.until("button('继续计算 #5')&&button('载入参数到算例')")
     assert not ui.js("!!button('恢复计算')")
     setup(ui)
 
@@ -478,7 +478,7 @@ def main():
             for path in files:
                 handles.enter_context(denied(path))
             # Keep the service live after the exclusive startup check.
-            second = Desktop(other)
+            second = Desktop(other, suite='history')
             try:
                 second.start()
                 second.until(IDLE+"&&document.querySelectorAll('[data-history-id]').length===5")

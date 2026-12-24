@@ -157,7 +157,7 @@ def measure(dest, name, args):
         for row in data['recolor']:
             print(name, row['detail'], {k: v for k, v in row.items() if k != 'intervals'}, flush=True)
             assert len(row['intervals']) == 20 and row['recolors'] == 21
-            assert sorted(row['intervals'])[18] == row['p95Ms'] < 300
+            assert sorted(row['intervals'])[18] == row['p95Ms'] < 100
             assert row['described'] == row['opened'] == row['consumed'] == row['rebuilds'] == 0
         if name == 'scene':
             assert len(data['soak']) == 30

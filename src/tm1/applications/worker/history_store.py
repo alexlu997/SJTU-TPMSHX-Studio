@@ -1866,7 +1866,8 @@ class HistoryStore:
             field = 'lifecycle.state'
             last = None
             with (folder / 'events.jsonl').open('rb') as events:
-                for seq, line in enumerate(events, 1):
+                frames = iter(lambda: events.readline(MAX_FRAME + 1), b'')
+                for seq, line in enumerate(frames, 1):
                     if len(line) > MAX_FRAME or not line.endswith(b'\n'):
                         return deny(field)
                     event = decode_json(line)

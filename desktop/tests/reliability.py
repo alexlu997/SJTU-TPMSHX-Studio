@@ -1,6 +1,8 @@
 """Inject faults only into an isolated installation and new test-owned runs."""
 from contextlib import contextmanager
 import argparse
+import hashlib
+import os
 import io
 import json
 from pathlib import Path
@@ -19,7 +21,8 @@ from verify_kit import copy_stage, sha
 
 
 class Desktop:
-    def __init__(self, dest):
+    def __init__(self, dest, *, suite=None):
+        self.suite = suite
         self.lab = Lab(dest)
         self.app_root = dest
         self.v1 = self.lab.v1
@@ -419,6 +422,133 @@ def pause_resume(ui):
                 resumed=job['id'], outputs=output, triangles=tri, inletsK=wire['inletsK'])
 
 
+def warm_faults(ui, result):
+    """Check cached exports after in-place changes. Restore each test file before the retry."""
+    job = result['resumed']
+    data, met = (Path(result['outputs'][k]) for k in ('result', 'metrics'))
+    assert ui.run.resolve().is_relative_to(ui.v1 / 'runs')
+    assert all(p.resolve().is_relative_to(ui.run.resolve()) and p.stat().st_nlink == 1 for p in (data, met))
+    raw = data.read_bytes()
+    meta = met.read_bytes()
+    with h5py.File(data, 'r') as h:
+        desc = h['descriptor'][()]
+        tree = json.loads(desc)['mapping']
+        id0 = tree['result_id']
+        assert id0 == json.loads(meta)['source_result_id']
+        p = tree['fields']['mapping']['P_report_A']['array']
+        x = tree['grid']['mapping']['x_edges']['array']
+        design = tree['metadata']['mapping']['design_fields']['mapping']['L_field_m']['array']
+    assert raw.count(desc) == raw.count(id0.encode()) == 1
+    other = ('1' if id0[0] != '1' else '2') + id0[1:]
+    rpc = {'temperature': "rpc('describe',{id:'" + job + "'})"}
+    for g in ('pressure', 'speed'):
+        rpc[g] = "rpc('describe_group',{id:'" + job + "',resultId:'" + id0 + "',group:'" + g + "'})"
+    keys = set()
+
+    def exported(g):
+        d = ui.js(rpc[g])
+        if g == 'temperature':
+            d = d['descriptor']
+        key = d['resource_id']
+        assert key not in keys and d['job_id'] == job and d['result_id'] == id0
+        keys.add(key)
+        f = session_dir(ui) / (key + '.bin')
+        digest = hashlib.sha256(f.read_bytes()).hexdigest()
+        cmd = 'fields' if g == 'temperature' else 'field_group'
+        arr = ui.js(
+            "rpc('"
+            + cmd
+            + "',{id:'"
+            + key
+            + "',discard:false}).then(async b=>[b.byteLength,Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b)),u=>u.toString(16).padStart(2,'0')).join('')])"
+        )
+        assert arr == [d['byte_length'], digest] and not list(session_dir(ui).glob('*.bin')), arr
+        return arr
+
+    matches = {g: exported(g) for g in rpc}
+    matrix = dict(digests=matches, job=job, result=id0, generation=ui.generation, cases=[])
+
+    def image(mode):
+        stream = io.BytesIO(raw)
+        with h5py.File(stream, 'r+') as h:
+            if mode == 'edge':
+                h[x][1] = -1.0
+            elif mode == 'id':
+                h[p][0, 0, 0] = 123456.0
+            elif mode == 'nan':
+                h[p][0, 0, 0] = float('nan')
+            else:
+                del h[design]
+                if mode == 'soft':
+                    h[design] = h5py.SoftLink('/missing')
+                if mode == 'external':
+                    h[design] = h5py.ExternalLink('unused.h5', '/unused')
+        v = stream.getvalue()
+        assert v.count(desc) == 1
+        if mode == 'id':
+            v = v.replace(id0.encode(), other.encode())
+            with h5py.File(io.BytesIO(v), 'r') as h:
+                assert (
+                    h[p][0, 0, 0] == 123456.0 and json.loads(h['descriptor'][()])['mapping']['result_id'] == other
+                )
+        return v
+
+    def fingerprint(f):
+        s = f.stat()
+        return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+
+    invalid = 'result.invalid'
+    mismatch = 'result.identity_mismatch'
+    for mode in ('id', 'json', 'edge', 'soft', 'external', 'removed', 'nan', 'metrics-json', 'metrics-id'):
+        file = met if mode.startswith('metrics') else data
+        orig_bytes = meta if file == met else raw
+        if mode == 'metrics-json':
+            bad = b'!' + meta[1:]
+        elif mode == 'metrics-id':
+            bad = meta.replace(id0.encode(), other.encode())
+        elif mode == 'json':
+            bad = raw.replace(desc, b'!' + desc[1:])
+        else:
+            bad = image(mode)
+        assert bad != orig_bytes
+        st = file.stat()
+        fp = fingerprint(file)
+
+        def put(v):
+            with file.open('r+b') as stream:
+                assert stream.write(v) == len(v)
+                stream.truncate()
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.utime(file, ns=(st.st_atime_ns, st.st_mtime_ns))
+            assert file.read_bytes() == v
+
+        row = dict(mode=mode, original=fp, faults={})
+        try:
+            put(bad)
+            now = fingerprint(file)
+            row.update(sameStat=fp == now, changed=now)
+            assert all(now[i] == fp[i] for i in (0, 1, 3, 4))
+            assert fp == now or mode in ('external', 'soft', 'removed')
+            for g in ('pressure',) if mode == 'nan' else rpc:
+                code = mismatch if mode in ('id', 'metrics-id') else invalid
+                if mode == 'metrics-json' and g == 'temperature':
+                    code = '指标文件无效'
+                row['faults'][g] = assert_error(ui, rpc[g], code)
+                assert not list(session_dir(ui).glob('*.bin'))
+        finally:
+            put(orig_bytes)
+            assert fingerprint(file) == fp and data.read_bytes() == raw and met.read_bytes() == meta
+        assert all(exported(g) == matches[g] for g in rpc)
+        assert ui.generation == ui.js("rpc('connect',{}).then(s=>s.generation)")
+        row.update(retry='3 digests match, fresh handles', liveFiles=len(list(session_dir(ui).glob('*.bin'))))
+        matrix['cases'].append(row)
+    matrix['freshHandles'] = len(keys)
+    assert len(keys) == 30
+    (REPORTS / 'warm-faults.json').write_text(json.dumps(matrix, ensure_ascii=False, indent=2), encoding='utf-8')
+    return len(matrix['cases'])
+
+
 def faults(ui, result):
     job = result['resumed']
     data = Path(result['outputs']['result'])
@@ -488,6 +618,7 @@ def matrix(dest):
         report['drawers'] = check_drawers(ui)
         report['dpi'] = probe_dpi(ui)
         report['faults'] = faults(ui, report['resume'])
+        report['warmCases'] = warm_faults(ui, report['resume'])
         print(report['faults'], flush=True)
         saved = Path(report['resume']['outputs']['result'])
         checksum = sha(saved)

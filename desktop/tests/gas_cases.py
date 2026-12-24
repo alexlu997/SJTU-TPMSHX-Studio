@@ -39,14 +39,14 @@ def phase_vectors():
                 saturated_liquid=[280., cp.PropsSI('P', 'T', 280., 'Q', 0., 'CO2')])
 
 
-def fixture(dim, pair, mass='', recommended=False):
+def fixture(dim, pair, mass='', recommended=False, *, full_face=False):
     index = PAIRS.index(pair)
     doc = read(Path(__file__).resolve().parents[1]/'fixtures/templates.json')[dim-2]['config']
     top = 'Diamond' if index in (2, 4, 6, 8, 10) else 'Gyroid'
     doc['geometry'].update(L_dom_m=.06, H_dom_m=.03, Lz_m=.03, L_cell_mm=7., t_wall_mm=.6, tpms=top)
     doc['solver'].update(Nx=8, Ny=6, Nz=3 if dim == 3 else 1, max_outer_ltne=100,
                          max_iter_simple=5000, outer_tol_K=.001)
-    doc['extrap']['allow'] = True
+    doc['extrap']['allow'] = not full_face
     for side, fluid in zip('AB', pair.split('-'), strict=True):
         p = {'air': 2e5, 'water': 2e6, 'sco2': 12e6, 'co2': 8e6 if side == 'A' else 5e6}[fluid]
         u = {'air': 8., 'water': .1, 'sco2': .3, 'co2': .35}[fluid]
@@ -56,9 +56,9 @@ def fixture(dim, pair, mass='', recommended=False):
         if partial and dim == 3:
             direction = (4 if index % 2 else 5) if side == 'A' else (1 if index % 2 else 2)
         span = .03 if direction < 2 else .06
-        width = span/2 if partial else span
+        width = span/2 if partial and not full_face else span
         port = dict(dir=direction, in_ctr=span/2, in_w=width, out_ctr=span/2, out_w=width)
-        if partial and dim == 3:
+        if partial and dim == 3 and not full_face:
             port.update(in_z_ctr=.015, in_z_w=.015, out_z_ctr=.015, out_z_w=.015)
         doc['bc_'+side] = port
     cfg = (suggest_grid_from_config if recommended else normalize_config)(doc)['config']

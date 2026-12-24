@@ -382,7 +382,7 @@ def reconnect(ui, report):
 
 
 def main():
-    ui = Desktop(copy_stage('免安装 编辑'))
+    ui = Desktop(copy_stage('免安装 编辑'), suite='editor')
     report = dict(passed=False, directions=[], layout=[], screenshots=[])
     REPORTS.mkdir(exist_ok=True)
     SAMPLES.mkdir(exist_ok=True)

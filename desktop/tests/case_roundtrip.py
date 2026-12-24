@@ -54,8 +54,8 @@ def dialog(ui, save=False, path=None):
 
 
 def capture(ui, name):
-    folder = OUTPUT / 'screenshots'
-    folder.mkdir(exist_ok=True)
+    folder = OUTPUT / 'screenshots' / ui.suite
+    folder.mkdir(parents=True, exist_ok=True)
     path = folder / (name + '.png')
     ui.until("document.visibilityState==='visible'")
     hwnd = win.window(ui.proc.pid)
@@ -195,7 +195,7 @@ def custom(ui, shots):
 
 
 def main():
-    ui = Desktop(copy_stage('免安装 算例往返'))
+    ui = Desktop(copy_stage('免安装 算例往返'), suite='roundtrip')
     report = dict(passed=False, cases=[], screenshots=[])
     REPORTS.mkdir(exist_ok=True)
     try:

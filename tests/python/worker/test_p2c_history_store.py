@@ -959,6 +959,47 @@ def test_c11_m3_r2_and_m5_3d_real_process_security(tmp_path: Path):
         assert client.call('sys.shutdown', {}) == {}
 
 
+def _verify_sealed_parent(client, ws, job, version, parent):
+    ref = {'job_id': job, 'row_version': version}
+
+    def rejected(key):
+        response = client.call('history.resume_check', ref)
+        assert not response['allowed'] and key in response['mismatches'], response
+        reply = client.response(client.send('history.submit', {
+            'request_id': str(uuid4()), 'kind': 'resume',
+            'parent_job_id': job, 'parent_row_version': version,
+        }))['error']['data']
+        assert reply['code'] == 'history.resume_rejected' and key in reply['details']['mismatches']
+
+    # Keep a second link in the fixture and restore the original bytes to a new file.
+    case = parent / 'case.h5'
+    held = ws / 'case-copy.h5'
+    held.hardlink_to(case)
+    rejected('path')
+    case.rename(ws / 'case-link.h5')
+    case.write_bytes(held.read_bytes())
+    # Change the run state and its index digest together to reach the state check.
+    run = parent / 'run.json'
+    original = run.read_bytes()
+    with sqlite3.connect(ws / 'v1' / 'history.sqlite3') as db:
+        old, = db.execute('SELECT checkpoint_meta_json FROM attempts WHERE job_id=?', (job,)).fetchone()
+        update = 'UPDATE attempts SET checkpoint_meta_json=? WHERE job_id=?'
+        meta = json.loads(old)
+        meta.pop('checkpoint_sha256')
+        db.execute(update, (compact(meta), job))
+        db.commit()
+        rejected('tampered.checkpoint_sha256')
+        run.write_bytes(compact({**json.loads(original), 'state': 'completed'}).encode())
+        meta = json.loads(old)
+        meta['run_sha256'] = hashlib.sha256(run.read_bytes()).hexdigest()
+        db.execute(update, (compact(meta), job))
+        db.commit()
+        rejected('run.state')
+        run.write_bytes(original)
+        db.execute(update, (old, job))
+    assert client.call('history.resume_check', ref)['allowed']
+
+
 def test_c11_m3_r3a_mass_flow_and_cross_restart_resume_binding(tmp_path: Path):
     """Verify legitimate mass-flow resolution (config != resolved) and cross-restart resume binding + tamper rejection."""
     ws = tmp_path / 'mass resume ws'
@@ -1016,12 +1057,19 @@ def test_c11_m3_r3a_mass_flow_and_cross_restart_resume_binding(tmp_path: Path):
         p_ver = items[jid_p]['row_version']
         chk = client.call('history.resume_check', {'job_id': jid_p, 'row_version': p_ver})
         assert chk['allowed'] is True, chk
+        parent = ws / 'v1' / 'runs' / sid1 / f'run-{req_3d}'
+        _verify_sealed_parent(client, ws, jid_p, p_ver, parent)
         res_sub = client.call('history.submit', {
             'request_id': str(uuid4()), 'kind': 'resume',
             'parent_job_id': jid_p, 'parent_row_version': p_ver,
         })
         assert res_sub['created'] is True and res_sub['number'] == items[jid_p]['number'] and res_sub['attempt_no'] == 2
         jid_r = res_sub['job']['job_id']
+        if os.name == 'nt':
+            # Keep the inputs read-only until the new attempt settles.
+            for name in ('run.json', 'checkpoint.h5', 'case.h5'):
+                with pytest.raises(PermissionError), (parent / name).open('r+b'):
+                    pass
         assert client.wait_state(jid_r, {'completed', 'failed', 'cancelled'}, timeout=120)['state'] == 'completed'
         assert not list((ex_root / token).glob('*.bin'))
         assert client.call('sys.shutdown', {}) == {}

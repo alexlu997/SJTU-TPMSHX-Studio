@@ -160,7 +160,7 @@ def positive(ui, report, dim, pair, mass='', auto=False, resume=False, photograp
     row = dict(name=name, dim=dim, pair=pair, mass=mass, auto=auto, resume=resume)
     report['rows'].append(row)
     print('Start', name, flush=True)
-    cfg = fixture(dim, pair, mass, auto)
+    cfg = fixture(dim, pair, mass, auto, full_face=suffix in ('-full-face', '-reference'))
     if suffix == '-liquid':
         cfg['fluid_B'].update(T_in_K=280., P_in_Pa=8e6)
     original = ui.files/(name+'.json')
@@ -211,7 +211,7 @@ def positive(ui, report, dim, pair, mass='', auto=False, resume=False, photograp
 def exercise(label, run):
     REPORTS.mkdir(exist_ok=True)
     SAMPLES.mkdir(exist_ok=True)
-    ui = Desktop(copy_stage('免安装 真气体 '+label))
+    ui = Desktop(copy_stage('免安装 真气体 '+label), suite=label)
     report = dict(rows=[], screenshots=[], env=ui.lab.env['PATH'])
     try:
         start = perf_counter()
@@ -251,5 +251,15 @@ def matrix(ui, report):
     positive(ui, report, 2, 'sco2-sco2', suffix='-repeat')
 
 
+def full_faces(ui, report):
+    for dim in (2, 3):
+        for i in (1, 2, 3, 4, 10):
+            positive(ui, report, dim, PAIRS[i], ('', 'A', 'B', 'AB')[i % 4], suffix='-full-face')
+            assert report['rows'][-1]['qualification']['applicability'] == 'passed'
+    positive(ui, report, 3, 'co2-water', auto=True, suffix='-reference')
+    assert report['rows'][-1]['qualification']['design'] == 'eligible'
+
+
 if __name__ == '__main__':
     exercise('gas-matrix', matrix)
+    exercise('gas-scope', full_faces)
