@@ -70,7 +70,8 @@ def reject_busy(ui, other, dialog=False):
                 hwnd = win.wait(lambda: win.window(proc.pid, 'TM1 工作区'), 6)
                 text = 'TM1 已在使用此工作区。请返回已打开的窗口，或待其关闭后重试。'
                 assert win.find(hwnd, None, 'Static', text) and not win.children(proc.pid)
-                assert win.post(hwnd, 0x111, 1, 0)
+                confirm = win.wait(lambda: win.find(hwnd, None, 'Button', None), 3)
+                assert win.post(confirm, 0xF5, 0, 0)
             assert proc.wait(timeout=6) == 3
         finally:
             if proc.poll() is None:

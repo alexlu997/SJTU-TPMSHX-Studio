@@ -57,7 +57,7 @@ pub fn import(session: &Path) -> Reply<Option<Value>> {
     };
     let runs = paths().v1.join("runs");
     let mut parts = path.strip_prefix(&runs).map_err(|_| "基准路径无效")?.iter();
-    let sid = parts.next().ok_or("缺少会话")?;
+    let sid = parts.next().and_then(|s| s.to_str()).ok_or("缺少会话")?;
     if parts.next().is_none_or(|s| s != "jobs") || parts.count() != 2 {
         return Err("基准路径无效".into());
     }
