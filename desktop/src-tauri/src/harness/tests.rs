@@ -42,11 +42,17 @@ fn tool(name: &str, params: &str) -> String {
     ) + "data: [DONE]\n\n"
 }
 fn service() -> crate::harness::profile::Entry {
+    use crate::harness::profile::Model;
     let mut entry = Settings::load(&paths().v1)
         .unwrap()
         .find("deepseek")
         .unwrap()
         .clone();
+    entry.service.models.push(Model {
+        id: "deepseek-reasoner".into(),
+        display_name: "deepseek-reasoner".into(),
+        reasoning: true,
+    });
     entry.service.model = "deepseek-reasoner".into();
     entry
 }
@@ -103,6 +109,11 @@ fn completion_and_thinking() {
         .unwrap()
         .service
         .clone();
+    other.models.push(crate::harness::profile::Model {
+        id: "gpt-4o".into(),
+        display_name: "gpt-4o".into(),
+        reasoning: false,
+    });
     other.model = "gpt-4o".into();
     let a = provider::turn(
         &Fake::new(vec![tool("list_presets", "{}")]),
@@ -295,7 +306,16 @@ fn settings_and_vault() {
     let root = paths().v1.join("profiles-test");
     std::fs::create_dir_all(&root).unwrap();
     let mut state = Settings::load(&root).unwrap();
+    // Fresh built-in services start with no hardcoded model list until fetched or added.
+    for builtin_id in ["openai", "deepseek"] {
+        let entry = state.find(builtin_id).unwrap();
+        assert!(entry.service.models.is_empty() && entry.service.model.is_empty());
+    }
     let mut service = state.find("openai").unwrap().service.clone();
+    // Saving a key before fetching models must succeed so GET /models can run immediately.
+    state
+        .update(&root, service.clone(), Some(secret()), false)
+        .unwrap();
     service.models.push(Model {
         id: "model/new-release".into(),
         display_name: "自选模型".into(),
@@ -923,7 +943,12 @@ fn chat_usage_parsing_for_deepseek_openai_and_custom() {
         .service
         .clone();
     s_oai.protocol = Protocol::OpenaiChatCompletions;
-    s_oai.model = s_oai.models[0].id.clone();
+    s_oai.models.push(crate::harness::profile::Model {
+        id: "gpt-test".into(),
+        display_name: "gpt-test".into(),
+        reasoning: false,
+    });
+    s_oai.model = "gpt-test".into();
     let oai_stream = chat(json!({"content": "ok"}), json!("stop"))
         + &format!(
             "data: {}\n\ndata: [DONE]\n\n",

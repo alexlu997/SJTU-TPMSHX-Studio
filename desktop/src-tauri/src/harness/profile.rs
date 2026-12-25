@@ -307,19 +307,9 @@ fn legacy_id(p: Provider) -> &'static str {
 }
 fn defaults() -> Settings {
     let mut services = Vec::new();
-    for (id, title, url, models) in [
-        (
-            "openai",
-            "OpenAI",
-            "https://api.openai.com/v1",
-            vec!["gpt-4o-mini", "gpt-4o", "gpt-4.1"],
-        ),
-        (
-            "deepseek",
-            "DeepSeek",
-            "https://api.deepseek.com",
-            vec!["deepseek-chat", "deepseek-reasoner"],
-        ),
+    for (id, title, url) in [
+        ("openai", "OpenAI", "https://api.openai.com/v1"),
+        ("deepseek", "DeepSeek", "https://api.deepseek.com"),
     ] {
         services.push(Entry {
             credential_id: None,
@@ -331,8 +321,8 @@ fn defaults() -> Settings {
                 proxy: Proxy::SystemAuto,
                 proxy_address: String::new(),
                 protocol: Protocol::OpenaiChatCompletions,
-                model: models[0].into(),
-                models: models.into_iter().map(Model::default_for).collect(),
+                model: String::new(),
+                models: Vec::new(),
             },
         });
     }

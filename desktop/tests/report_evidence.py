@@ -12,7 +12,7 @@ from gas_cases import fixture, write
 from gas_matrix import open_document
 from history_workspace import output, rows, rpc, setup, solve
 from report_flow import ROOM, frame, modal, prompt, select
-from report_shell import INPUT, password, start, switch
+from report_shell import INPUT, add_model, password, start, switch
 from verify_kit import REPORTS, copy_stage, sha
 
 
@@ -116,7 +116,8 @@ def respond(ui, streams, text):
 def chats(ui, runs, report):
     modal(ui)
     ui.js("q('[data-provider=deepseek]').click()")
-    ui.until("q('[data-model]').value==='deepseek-chat'")
+    ui.until("q('[data-model]').value===''")
+    add_model(ui, 'deepseek-chat')
     password(ui, INPUT)
     ui.until("!q('dialog')&&text('[data-settings=model]').includes('DeepSeek')")
     ui.js("q('[data-create]').click()")

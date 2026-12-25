@@ -88,11 +88,23 @@ def password(ui, key):
     assert ui.js("!q('[data-secret]')?.value")
 
 
+def add_model(ui, model_id, *, reasoning=False):
+    ui.js("q('[data-add-model]').click()")
+    ui.until("q('[data-model-id]')")
+    ui.js(f"edit(q('[data-model-id]'),{json.dumps(model_id)})")
+    if reasoning:
+        ui.js("if(!q('[data-thinking]').checked)q('[data-thinking]').click()")
+    ui.js("q('[data-add-ok]').click()")
+    ui.until(f"q('[data-model]').value==={json.dumps(model_id)}")
+
+
 def credentials(ui, report):
     ui.js("q('[data-settings=model]').click()")
     ui.until("q('dialog[open]')")
     ui.js("q('[data-provider=deepseek]').click()")
-    ui.until("q('[data-model]').value==='deepseek-chat'")
+    ui.until("q('[data-model]').value===''")
+    add_model(ui, 'deepseek-chat')
+    add_model(ui, 'deepseek-reasoner', reasoning=True)
     ui.js("q('[data-model]').value='deepseek-reasoner';q('[data-model]').dispatchEvent(new Event('change',{bubbles:true}))")
     password(ui, INPUT)
     ui.until("!q('dialog')&&text('[data-settings=model]').includes('DeepSeek')")

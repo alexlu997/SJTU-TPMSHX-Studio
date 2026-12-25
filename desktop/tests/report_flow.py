@@ -8,7 +8,7 @@ from uuid import uuid4
 import installed_checks as win
 from case_editor import resize
 from case_roundtrip import capture
-from report_shell import (INPUT, OTHER, audit, check_clean, environment,
+from report_shell import (INPUT, OTHER, add_model, audit, check_clean, environment,
                           history_state, password, start, switch)
 from verify_kit import HERE, REPORTS, SOURCE, copy_stage, inventory, sha
 from workspace_lab import Lab
@@ -122,7 +122,9 @@ def prompt(ui, text):
 def configure(ui, report):
     modal(ui)
     ui.js("q('[data-provider=deepseek]').click()")
-    ui.until("q('[data-model]').value==='deepseek-chat'")
+    ui.until("q('[data-model]').value===''")
+    add_model(ui, 'deepseek-chat')
+    add_model(ui, 'deepseek-reasoner', reasoning=True)
     select(ui, '[data-model]', 'deepseek-reasoner')
     ui.js("q('[aria-label=显示密钥]').click()")
     ui.until("q('[data-secret]').type==='text'")
@@ -142,12 +144,14 @@ def configure(ui, report):
     ui.js("click('继续编辑')")
     ui.until("q('[data-fetch]:enabled')")
     ui.js("window.settingsDialog=q('dialog');q('[data-fetch]').click()")
-    ui.until("q('.rp-fetched input')")
+    ui.until("q('.rp-fetched-list input')")
     assert ui.js("q('dialog[open]')===settingsDialog&&!q('[data-secret]').value")
     assert ui.js("text('[data-mask]')").endswith(OTHER[-4:])
     report['savedBeforeFetch'] = True
-    assert ui.js("document.querySelectorAll('.rp-fetched input').length===2&&q('[data-pick]').disabled")
-    ui.js("q('.rp-fetched input[value=test-pro]').click()")
+    assert ui.js("document.querySelectorAll('.rp-fetched-list input[type=checkbox]').length===2&&q('[data-pick]').disabled")
+    ui.js("edit(q('[data-model-filter]'),'pro')")
+    ui.until("document.querySelectorAll('.rp-fetched-list input[type=checkbox]').length===1")
+    ui.js("q('.rp-fetched-list input[value=test-pro]').click()")
     ui.js("q('[data-pick]').click()")
     ui.until("q('[data-model]').value==='deepseek-reasoner'&&q('[data-model] option[value=test-pro]')")
     ui.js("q('[data-save-service]').click()")
@@ -439,6 +443,7 @@ def check_policy(report):
 
     try:
         modal(ui)
+        add_model(ui, 'gpt-test')
         password(ui, OTHER)
         ui.until("!q('dialog')&&text('[data-settings=model]').includes('OpenAI')")
         modal(ui)

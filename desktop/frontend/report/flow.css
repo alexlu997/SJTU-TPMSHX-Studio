@@ -1,4 +1,4 @@
-.rp-composer:has(textarea:focus) {border-color:var(--accent-focus);box-shadow:0 0 0 2px #1d4ed822,0 6px 22px #23477a0a}
+.rp-composer:has(textarea:focus) {outline:2px solid var(--accent-focus);outline-offset:1px}
 .rp-composer textarea {color:var(--text-primary);outline:none}
 .rp-connect span,.rp-select strong {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .report-shell .rp-connect span {max-width:240px}

@@ -24,9 +24,25 @@
 .rp-secret button {position:absolute;right:3px;height:27px}
 .rp-key,.rp-model-actions,.rp-add-model,.rp-fetched {margin-left:84px}
 .rp-key {margin-top:-9px;height:26px;font-size:12px}
-.rp-model-actions button,.rp-model-row button,.rp-form [data-add-ok],.rp-form [data-pick] {height:26px;padding-inline:6px;color:var(--accent-focus)}
-.rp-form .rp-fetched label,.rp-add-model div label {display:flex;gap:6px;overflow-wrap:anywhere}
-.rp-fetched>div {max-height:122px;overflow-y:auto;line-height:1.9}
+.rp-model-actions button,.rp-model-row button,.rp-form [data-add-ok] {height:28px;padding-inline:8px;color:var(--accent-focus)}
+.rp-model-actions button.rp-fetch-primary {background:var(--accent-soft);color:var(--accent-focus);font-weight:600}
+.rp-model-actions button.rp-fetch-primary:hover:not(:disabled) {background:#d8e6fe}
+.rp-model-actions button.danger {color:#b42318;margin-left:auto}
+.rp-fetched {display:grid;gap:8px;padding:10px;border:1px solid var(--border-divider);border-radius:8px;background:var(--surface-panel)}
+.rp-fetched-tools {display:grid;gap:6px}
+.rp-search-box {position:relative;display:flex;align-items:center}
+.rp-search-box svg.lucide {position:absolute;left:9px;width:14px;height:14px;color:var(--text-muted);pointer-events:none}
+.rp-form .rp-search-box input[data-model-filter] {height:30px;padding-left:28px;font-size:12.5px}
+.rp-fetched-meta {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--text-muted)}
+.rp-form .rp-filter-toggle {display:inline-flex;align-items:center;gap:6px;min-height:24px;color:var(--text-secondary);font-size:12px;cursor:pointer}
+.rp-fetched-list {max-height:156px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--border-panel) transparent;display:grid;gap:2px}
+.rp-form .rp-fetched-list label,.rp-add-model div label {display:flex;align-items:center;gap:7px;min-height:28px;padding:2px 6px;border-radius:var(--radius-control);color:var(--text-primary);cursor:pointer;overflow-wrap:anywhere}
+.rp-form .rp-fetched-list label:hover {background:var(--bg-hover)}
+.rp-fetched-list span {font-family:var(--font-mono);font-size:12.5px}
+.rp-reasoning-tag {margin-left:auto;padding:1px 6px;border-radius:4px;background:var(--accent-soft);color:var(--accent-focus);font-size:11px;font-weight:500;flex:none}
+.rp-fetched-empty {margin:6px 4px;font-size:12px;color:var(--text-muted)}
+.rp-fetched-actions {display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:4px;border-top:1px solid var(--border-divider)}
+.rp-fetched-actions button {height:28px;padding-inline:10px}
 .rp-add-model {display:grid;gap:8px}
 .rp-add-model>div label {margin-right:auto}
 .rp-form .rp-add-model label {grid-template-columns:72px minmax(0,1fr)}

@@ -1,8 +1,8 @@
-import {useEffect,useRef,useState} from 'react'
-import {Check,Download,Eye,EyeOff,Plus,Settings2,X} from 'lucide-react'
+import {useEffect,useMemo,useRef,useState} from 'react'
+import {Check,Download,Eye,EyeOff,Plus,Search,Settings2,X} from 'lucide-react'
 import {invoke} from '@tauri-apps/api/core'
 import {settings} from '../bridge'
-import {addModels,builtin,credential,customService,type Model,type Service,type Settings as Data} from './state'
+import {addModels,builtin,credential,customService,guessReasoning,isNonChatModel,type Model,type Service,type Settings as Data} from './state'
 
 type Props={data:Data;update:(p:Data)=>void;close:()=>void}
 const blank:Model={id:'',display_name:'',reasoning:false}
@@ -13,7 +13,8 @@ export function Settings({data,update,close}:Props){
   const id=s.provider_id,custom=!builtin(id),saved=credential(s,data)
   const [reveal,expose]=useState(false),[busy,wait]=useState(false),[error,fail]=useState('')
   const [deleting,confirm]=useState(''),[editing,edit]=useState<Model>()
-  const [choices,show]=useState<string[]>(),[checked,mark]=useState<string[]>([])
+  const [choices,show]=useState<{total:number;items:string[]}>(),[checked,mark]=useState<string[]>([])
+  const [query,setQuery]=useState(''),[hideNonChat,setHideNonChat]=useState(true)
   const [leave,ask]=useState<{proceed:()=>void}>()
   const [removed,undo]=useState<Pick<Service,'models'|'model'>>()
   const current=data.services.find(p=>p.service.provider_id===id)
@@ -29,10 +30,10 @@ export function Settings({data,update,close}:Props){
   function patch(fields:Partial<Service>){
     if(fields.models||fields.model)undo(undefined)
     set({...s,...fields});fail('');confirm('')
-    if(fields.base_url!==undefined){clear();show(undefined)}
+    if(fields.base_url!==undefined){clear();show(undefined);setQuery('')}
   }
   function choose(value:Service){
-    clear();undo(undefined);set(value);edit(undefined);fail('');confirm('');show(undefined);mark([])
+    clear();undo(undefined);set(value);edit(undefined);fail('');confirm('');show(undefined);mark([]);setQuery('');setHideNonChat(true)
   }
   function cancel(){
     if(request.current)void invoke('report_abort',{requestId:request.current})
@@ -68,23 +69,42 @@ export function Settings({data,update,close}:Props){
     if(!saved?.mask&&!secret.current?.value){
       fail('请填写此服务的 API 密钥。');return
     }
-    wait(true);fail('');mark([])
+    wait(true);fail('');mark([]);setQuery('');setHideNonChat(true)
     try{
+      let activeModels=s.models
       if(changed||secret.current?.value){
         const pending=settings({kind:'save',service:s,delete_key:false},secret.current?.value||undefined)
         clear()
         const next=await pending
         update(next)
-        choose(next.services.find(p=>p.service.provider_id===id)!.service)
+        const savedService=next.services.find(p=>p.service.provider_id===id)!.service
+        activeModels=savedService.models
+        choose(savedService)
       }
       request.current=crypto.randomUUID()
       const result=await invoke<string[]>('fetch_models',{providerId:id,requestId:request.current})
-      show(result.filter(model=>!s.models.some(m=>m.id===model)))
+      const existing=new Set(activeModels.map(m=>m.id))
+      const items=result.filter(model=>!existing.has(model))
+      const hasChat=items.some(m=>!isNonChatModel(m))
+      setHideNonChat(hasChat&&items.some(isNonChatModel))
+      show({total:result.length,items})
     }catch(e){fail(String(e))}finally{request.current='';wait(false)}
   }
   function add(models:Model[]){
-    patch(addModels(s,models));edit(undefined);show(undefined);mark([])
+    patch(addModels(s,models));edit(undefined);show(undefined);mark([]);setQuery('')
   }
+  const fetched=useMemo(()=>{
+    if(!choices)return undefined
+    const needle=query.trim().toLowerCase()
+    const nonChatCount=choices.items.filter(isNonChatModel).length
+    const canHide=nonChatCount>0&&nonChatCount<choices.items.length
+    const effectiveHide=canHide&&hideNonChat&&!needle
+    const visible=choices.items.filter(m=>{
+      if(effectiveHide&&isNonChatModel(m))return false
+      return !needle||m.toLowerCase().includes(needle)
+    })
+    return {visible,nonChatCount,canHide,effectiveHide}
+  },[choices,query,hideNonChat])
   const invalid=busy||!!deleting||!!editing||!!choices||custom&&(!s.trusted||!s.display_name.trim()||!s.base_url)
   return <dialog className="rp-modal" ref={modal} aria-labelledby="settings-title" onCancel={e=>{e.preventDefault();cancel()}}>
     <div className="rp-modal-head"><Settings2/><h2 id="settings-title">模型与密钥</h2>
@@ -123,7 +143,7 @@ export function Settings({data,update,close}:Props){
           <button className="danger" data-delete-key disabled={!!editing||!!choices} onClick={()=>confirm('key')}>删除密钥</button></>}</div>}
         <div className="rp-model-row">
           <label>当前模型<select disabled={!!editing||!!choices} data-model value={s.model} onChange={e=>patch({model:e.target.value})}>
-            {!s.models.length&&<option value="">请添加模型</option>}
+            {!s.models.length&&<option value="">请先获取可用模型或手动添加</option>}
             {s.models.map(m=><option key={m.id} value={m.id}>{m.display_name}{m.reasoning?' · 推理':''}</option>)}
           </select></label>
           {s.model&&<button disabled={!!editing||!!choices} onClick={()=>{original.current=s.model;edit(s.models.find(m=>m.id===s.model))}}>编辑</button>}
@@ -132,7 +152,7 @@ export function Settings({data,update,close}:Props){
             patch({models,model:models[0]?.id??''});undo({models:s.models,model:s.model});edit(undefined)
           }}>移除</button>}
         </div>
-        {removed&&!editing&&<div role="status">已移除 {removed.model}<button data-undo-model onClick={()=>patch(removed)}>撤销</button></div>}
+        {removed&&!editing&&<div role="status">已移除 {removed.model||'原模型列表'}<button data-undo-model onClick={()=>patch(removed)}>撤销</button></div>}
         {editing?<div className="rp-add-model">
           <label>模型 ID<input data-model-id value={editing.id} onChange={e=>edit({...editing,id:e.target.value})}/></label>
           <label>模型别名<input data-model-name value={editing.display_name} placeholder="可选，默认使用模型 ID" onChange={e=>edit({...editing,display_name:e.target.value})}/></label>
@@ -144,14 +164,51 @@ export function Settings({data,update,close}:Props){
               const models=original.current?s.models.map(m=>m.id===original.current?model:m):[...s.models,model]
               patch({models,model:model.id});edit(undefined)
             }}>确定</button></div>
-        </div>:choices?<div className="rp-fetched">
-          <div>{!choices.length?'没有可新增的模型':choices.map(m=><label key={m}><input type="checkbox" value={m} checked={checked.includes(m)}
-            onChange={e=>mark(e.target.checked?[...checked,m]:checked.filter(v=>v!==m))}/>{m}</label>)}</div>
-          <button onClick={()=>{show(undefined);mark([])}}>返回</button>
-          <button data-pick disabled={!checked.length} onClick={()=>add(checked.map(id=>({id,display_name:id,reasoning:id==='deepseek-reasoner'})))}>添加所选（{checked.length}）</button>
+        </div>:choices&&fetched?<div className="rp-fetched">
+          {choices.items.length>0&&<div className="rp-fetched-tools">
+            <div className="rp-search-box">
+              <Search size={14}/>
+              <input data-model-filter type="search" autoFocus value={query}
+                placeholder="搜索模型 ID（如 gpt、deepseek、claude、o3…）"
+                onChange={e=>setQuery(e.target.value)}/>
+            </div>
+            <div className="rp-fetched-meta">
+              <span>{fetched.visible.length===choices.items.length
+                ?`共 ${choices.items.length} 个可添加模型`
+                :`显示 ${fetched.visible.length} / ${choices.items.length} 个`}</span>
+              {fetched.canHide&&<label className="rp-filter-toggle">
+                <input data-hide-nonchat type="checkbox" checked={hideNonChat}
+                  onChange={e=>setHideNonChat(e.target.checked)}/>
+                隐藏 {fetched.nonChatCount} 个非对话模型
+              </label>}
+            </div>
+          </div>}
+          <div className="rp-fetched-list">{!choices.items.length
+            ?<p className="rp-fetched-empty">{choices.total>0?`服务返回的 ${choices.total} 个模型均已在列表中`:'该服务未返回可用模型，请改用「手动添加」'}</p>
+            :!fetched.visible.length
+            ?<p className="rp-fetched-empty">未找到匹配「{query.trim()}」的模型</p>
+            :fetched.visible.map(m=><label key={m}>
+              <input type="checkbox" value={m} checked={checked.includes(m)}
+                onChange={e=>mark(e.target.checked?[...checked,m]:checked.filter(v=>v!==m))}/>
+              <span>{m}</span>
+              {guessReasoning(m)&&<small className="rp-reasoning-tag">推理</small>}
+            </label>)}</div>
+          <div className="rp-fetched-actions">
+            <button onClick={()=>{show(undefined);mark([]);setQuery('')}}>返回</button>
+            <button data-pick className={checked.length?'primary':undefined} disabled={!checked.length}
+              onClick={()=>add(checked.map(mid=>({id:mid,display_name:mid,reasoning:guessReasoning(mid)})))}>
+              {s.model?`添加所选（${checked.length}）`:`添加并选用（${checked.length}）`}
+            </button>
+          </div>
         </div>:<div className="rp-model-actions">
-          <button data-add-model onClick={()=>{original.current='';edit(blank)}}><Plus/>添加模型</button>
-          <button data-fetch disabled={invalid} title={changed?'先保存当前设置，再获取可用模型':'从当前服务获取模型列表'} onClick={fetchList}><Download/>{request.current?'正在获取…':'获取可用模型'}</button>
+          <button data-fetch className={!s.models.length?'rp-fetch-primary':undefined} disabled={invalid}
+            title={changed?'先保存当前设置，再从 API 获取可用模型':'从当前 API 服务查询可用模型列表'} onClick={fetchList}>
+            <Download/>{request.current?'正在获取…':'获取可用模型'}</button>
+          <button data-add-model onClick={()=>{original.current='';edit(blank)}}><Plus/>手动添加</button>
+          {s.models.length>1&&<button className="danger" data-clear-models onClick={()=>{
+            const prev={models:s.models,model:s.model}
+            patch({models:[],model:''});undo(prev)
+          }}>清空列表</button>}
         </div>}
         <details className="rp-advanced" key={id}><summary>高级设置</summary>
           <label>代理模式<select data-proxy value={s.proxy} onChange={e=>patch({proxy:e.target.value as Service['proxy'],proxy_address:''})}>
@@ -166,7 +223,7 @@ export function Settings({data,update,close}:Props){
       <span>设置尚未保存。放弃更改？</span>
       <button autoFocus onClick={()=>ask(undefined)}>继续编辑</button>
       <button data-discard className="danger" onClick={()=>{ask(undefined);leave.proceed()}}>放弃更改</button>
-    </div>:<div className="rp-actions"><span>{editing?'请先完成上方模型编辑':choices?'请添加所选模型或返回':deleting?'请先确认或取消删除':'密钥经当前 Windows 账户加密保存在本机，不会写入报告或传给求解进程。'}</span>
+    </div>:<div className="rp-actions"><span>{editing?'请先完成上方模型编辑':choices?'勾选需要使用的模型后点击添加':deleting?'请先确认或取消删除':!s.models.length?'填写密钥后点击「获取可用模型」从 API 拉取，或手动添加模型。':'密钥经当前 Windows 账户加密保存在本机，不会写入报告或传给求解进程。'}</span>
       <button onClick={cancel}>{request.current?'停止获取':'取消'}</button>
       <button className="primary" data-save-service disabled={invalid} onClick={()=>save()}><Check/>保存</button></div>}
   </dialog>

@@ -11,7 +11,7 @@ from history_workspace import rpc
 from reliability import Desktop, assert_error, check_bar
 from report_evidence import detect, pick, respond, seeds
 from report_flow import ROOM, frame, modal, prompt, select
-from report_shell import INPUT, READY, password, switch
+from report_shell import INPUT, READY, add_model, password, switch
 from verify_kit import REPORTS, copy_stage, sha
 
 WATCH = """
@@ -262,7 +262,8 @@ def single(ui, report, runs):
     # Only a test lab can use these tool replies. All referenced fields are real.
     modal(ui)
     ui.js("q('[data-provider=deepseek]').click()")
-    ui.until("q('[data-model]').value==='deepseek-chat'")
+    ui.until("q('[data-model]').value===''")
+    add_model(ui, 'deepseek-chat')
     password(ui, INPUT)
     ui.until("!q('dialog')&&text('[data-settings=model]').includes('DeepSeek')")
     for n in [1, 3]:

@@ -15,6 +15,14 @@ export function customService(id:string):Service{
     proxy:'system_auto',proxy_address:'',models:[],model:''}
 }
 export const builtin=(id:string)=>id==='openai'||id==='deepseek'
+const NON_CHAT_RE=/(?:^|[-_/:.])(text-embedding|embedding|tts|whisper|dall-e|moderation|davinci|babbage|curie|ada|sora|realtime|transcribe|gpt-image|rerank)(?:$|[-_.:0-9])/i
+const REASONING_RE=/(?:^|[-_/:.])(deepseek-reasoner|deepseek-r1|qwq|o1|o3|o4)(?:$|[-_.:])/i
+export function isNonChatModel(id:string){
+  return NON_CHAT_RE.test(id)
+}
+export function guessReasoning(id:string){
+  return id==='deepseek-reasoner'||REASONING_RE.test(id)
+}
 export function addModels(s:Service,models:Model[]):Service{
   const unique=new Map(s.models.map(m=>[m.id,m]))
   for(const m of models)if(!unique.has(m.id))unique.set(m.id,m)
