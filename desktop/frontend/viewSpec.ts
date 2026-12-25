@@ -9,8 +9,11 @@ export type ViewSpec=View&{format:'ViewSpec/v1';render_version:1;axes:string;z_m
 export type FigureRecord={seq:number;evidence_seq:number;fact_set_id:string;column:number;request_key:string;png_sha256:string
   view:ViewSpec;width:number;height:number;bytes:number}
 
-export function initialView(shape:number[]):View{
-  return {quantity:'temperature',phase:0,mode:shape.length===3?1:3,k:Math.floor((shape[2]??1)/2),
+export function mixedDimensions(dimensions:number[]):boolean{
+  return dimensions.length===2&&dimensions[0]!==dimensions[1]
+}
+export function initialView(shape:number[],slice=false):View{
+  return {quantity:'temperature',phase:0,mode:shape.length===3&&!slice?1:3,k:Math.floor((shape[2]??1)/2),
     camera:'iso',axis:1,fraction:.5}
 }
 export async function snapshot(f:Field,scalar:Scalars,v:View):Promise<ViewSpec>{

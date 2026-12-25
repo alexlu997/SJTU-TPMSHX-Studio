@@ -84,6 +84,7 @@ def make(ui, report):
     ui.js("q('[data-compare]').click()")
     ui.until(ROOM + "&&q('.comparison [data-inspect]:enabled')")
     folder = ui.v1 / 'threads' / ui.js("q('.rp-selected').dataset.thread")
+    assert ui.js(f"q('{SLOT[1]}[aria-label=场图视图]').value==='3'")
     generate(ui, report, 0)
     select(ui, SLOT[1] + '[aria-label=场图物理量]', 'pressure')
     select(ui, SLOT[1] + '[aria-label=场图采样相]', '1')

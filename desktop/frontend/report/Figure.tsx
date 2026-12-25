@@ -4,7 +4,7 @@ import {call} from '../bridge'
 import {quantities,type Quantity} from '../scalars'
 import {phases} from '../data'
 import {figures} from './figureCache'
-import {initialView,type FigureRecord,type View} from '../viewSpec'
+import {initialView,mixedDimensions,type FigureRecord,type View} from '../viewSpec'
 import type {FactSet} from './protocol'
 import type {Request} from './ViewportHost'
 
@@ -62,16 +62,21 @@ function Picture({item,set,channel}:{item:FigureRecord;set:FactSet;channel:Chann
   </>
 }
 
-function Slot({set,column,channel}:{set:FactSet;column:number;channel:Channel}){
+function Slot({set,column,channel,slice}:{set:FactSet;column:number;channel:Channel;slice:boolean}){
   const run=set.runs[column],dim3=run.dimension===3
   const items=channel.records.filter(f=>f.fact_set_id===set.id&&f.column===column)
   const [chosen,select]=useState<number>()
   const last=items.at(-1)
   const item=items.find(f=>f.seq===chosen)??last
-  const [view,update]=useState<View>(item?.view??initialView(run.actual_shape))
+  const [view,update]=useState<View>(()=>item?.view??initialView(run.actual_shape,slice))
+  const [custom,markCustom]=useState(false)
   const task=channel.queue.find(j=>j.set.id===set.id&&j.column===column)
+  useLayoutEffect(()=>{
+    if(!item&&!task&&!custom&&dim3)update(v=>v.mode===(slice?3:1)?v:{...v,mode:slice?3:1})
+  },[slice,dim3,item,task,custom])
   function change(patch:Partial<View>){
     if(task)channel.cancel(task.key)
+    if('mode' in patch)markCustom(true)
     update({...view,...patch})
   }
   const selected=view.quantity
@@ -106,10 +111,12 @@ export function Figures({set,target=1}:{set:FactSet;target?:number}){
   const [other,pick]=useState(target)
   useLayoutEffect(()=>pick(target),[target])
   if(!channel)return null
+  const columns=set.runs.length===1?[0]:[0,other]
+  const slice=mixedDimensions(columns.map(i=>set.runs[i].dimension))
   return <div className="figure-group">
     {set.runs.length>2&&<label>对照场图<select aria-label="对照场图工况" value={other}
       onChange={e=>pick(Number(e.target.value))}>{set.runs.slice(1).map((r,i)=><option key={r.job_id} value={i+1}>#{r.number}</option>)}</select></label>}
-    <div className="figure-pair">{(set.runs.length===1?[0]:[0,other]).map(i=>
-      <Slot key={i} channel={channel} set={set} column={i}/>)}</div>
+    <div className="figure-pair">{columns.map(i=>
+      <Slot key={i} channel={channel} set={set} column={i} slice={slice}/>)}</div>
   </div>
 }

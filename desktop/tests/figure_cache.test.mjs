@@ -5,7 +5,9 @@ import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
+globalThis.window??={addEventListener(){}}
 const {FigureCache,Lease}=await server.ssrLoadModule('/frontend/report/figureCache.ts')
+const {initialView,mixedDimensions}=await server.ssrLoadModule('/frontend/viewSpec.ts')
 const tick=()=>new Promise(r=>setImmediate(r))
 
 test('A cancelled decode retains its bytes but cannot update a new image',async()=>{
@@ -54,4 +56,14 @@ test('One active viewport. An old owner cannot release a later epoch',()=>{
   assert.ok(b.epoch>a.epoch&&!a.live()&&b.live())
   b.release()
   assert.ok(pool.acquire('workbench').live())
+})
+test('Mixed 2D and 3D comparisons default the 3D slot to a middle 2D slice',()=>{
+  assert.equal(mixedDimensions([2,3]),true)
+  assert.equal(mixedDimensions([3,2]),true)
+  assert.equal(mixedDimensions([3,3]),false)
+  assert.equal(mixedDimensions([2,2]),false)
+  assert.equal(mixedDimensions([3]),false)
+  assert.deepEqual(initialView([8,6,3]),{quantity:'temperature',phase:0,mode:1,k:1,camera:'iso',axis:1,fraction:.5})
+  assert.deepEqual(initialView([8,6,3],true),{quantity:'temperature',phase:0,mode:3,k:1,camera:'iso',axis:1,fraction:.5})
+  assert.deepEqual(initialView([132,31],false),{quantity:'temperature',phase:0,mode:3,k:0,camera:'iso',axis:1,fraction:.5})
 })

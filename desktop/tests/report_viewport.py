@@ -285,6 +285,8 @@ def single(ui, report, runs):
             f'查看 #{n} 的核验指标与场图',
         )
         ui.until(ROOM + '&&q(\'.comparison[data-columns="1"] [data-generate]:enabled\')')
+        if n == 3:
+            assert ui.js("q('[data-figure=\"0\"] [aria-label=场图视图]').value==='1'")
         generate(ui, report, 0)
         shot(ui, report, '07-single-2D' if n == 1 else '08-single-3D')
 
@@ -315,9 +317,11 @@ def main():
         ui.until(ROOM + "&&q('.comparison [data-inspect]:enabled')")
         assert not ui.js('transfers().length') and ui.js('contexts.size') == before
         folder = ui.v1 / 'threads' / ui.js("q('.rp-selected').dataset.thread")
+        assert ui.js(f"q('{SLOT[1]}[aria-label=场图视图]').value==='3'")
         generate(ui, report, 0)
         assert ui.js('contexts.size') == before
         shot(ui, report, '02-temperature')
+        select(ui, SLOT[1] + '[aria-label=场图视图]', '1')
         select(ui, SLOT[1] + '[aria-label=场图物理量]', 'pressure')
         select(ui, SLOT[1] + '[aria-label=场图采样相]', '1')
         generate(ui, report, 1)
