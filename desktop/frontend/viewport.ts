@@ -142,7 +142,19 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
     if(r.info.render.frame!==before+1||!r.info.render.triangles)throw Error('相机旋转未触发有效绘制')
     return r.info.render.triangles
   }
-  return {data,clip,render,orient,measure,guides(show:boolean,temperature:boolean){showPorts=show;helpers.update(show);labels.temperatures(temperature)},
+  function capture(){
+    if(!r||!w||!h||r.getContext().isContextLost())throw Error('三维画布不可用')
+    const image=document.createElement('canvas')
+    const scale=Math.min(2,2400/w,1800/h)
+    image.width=Math.round(w*scale);image.height=Math.round(h*scale)
+    const c=image.getContext('2d')!
+    c.scale(scale,scale)
+    render()
+    c.drawImage(canvas,0,0,w,h)
+    labels.draw(showPorts,camera,project,w,h,reserved,c)
+    return image
+  }
+  return {data,clip,render,orient,measure,capture,guides(show:boolean,temperature:boolean){showPorts=show;helpers.update(show);labels.temperatures(temperature)},
     mark(p?:number[]){point=p?new T.Vector3().fromArray(p).add(root.position):undefined;render()},
     dispose(){
       delete window.tm1Pixels

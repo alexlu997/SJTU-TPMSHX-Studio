@@ -2,7 +2,7 @@ import type {Case,Job,Metric} from '../data'
 import type {Entry} from '../workbench/historyState'
 import type {Thread} from './state'
 
-export type Reference=Pick<Entry,'number'|'job_id'|'row_version'>
+export type Reference=Pick<Entry,'number'|'job_id'|'row_version'>&{expected_result_id?:string;expected_sha256?:string}
 export const reference=({number,job_id,row_version}:Entry):Reference=>({number,job_id,row_version})
 export type Binding={job_id:string;request_id:string;number:number}
 export type ProposalData={
@@ -20,11 +20,35 @@ export type Facts=Reference&{
   converged:boolean|null;physics_ok:boolean|null;applicability_ok:boolean|null
   nu_only_applicability:boolean;reasons:string[];diagnostics:string[];actual_shape:number[];dimension:2|3
 }
+type Inlet={type:Case['fluid_A']['type'];T_in_K:number;u_mps:number;P_in_Pa:number;control:'mass'|'velocity';mass_flow_kg_s:number|null}
+export type EvidenceRun=Facts&{topology:string;inlets:Record<'A'|'B',Inlet>;metrics_sha256:string}
+export type FactRef={seq:number;fact_set_id:string;column:number;metric:string}
+type Segment={text:string}|{reference:FactRef}
+type Cell={delta:number|null;relative_pct:number|null;reason:string}
+type Comparison={format:'Comparison/v1';baseline:number;columns:{number:number;changed_factors:string[];display_passed:boolean}[];rows:{metric:string;cells:Cell[]}[]}
+export type FactSet={id:string;seq:number;format:'FactSet/v1';origin:string;thread_id:string;runs:EvidenceRun[];comparison:Comparison|null}
+export const sealed=(r:EvidenceRun):Reference=>({job_id:r.job_id,row_version:r.row_version,number:r.number,expected_result_id:r.result_id,expected_sha256:r.result_sha256})
+export function resolveFact(set:FactSet,ref:FactRef):Metric|undefined{
+  if(!Number.isSafeInteger(ref.column)||ref.column<0||set.seq!==ref.seq||set.id!==ref.fact_set_id)return
+  const r=set.runs[ref.column]
+  if(!r)return
+  const key=ref.metric
+  if(['Q','T_out_A','T_out_B','dP_A','dP_B','energy_imbalance_rel'].includes(key)){
+    const m=r.metrics[key]
+    if(m?.status==='available'&&Number.isFinite(m.value))return m
+  }
+  const match=/^(u|T_in|P_in)_([AB])$/.exec(key)
+  if(!match)return
+  const inlet=r.inlets[match[2] as 'A'|'B']
+  const [value,unit]=match[1]==='u'?[inlet.u_mps,'m/s']:match[1]==='T_in'?[inlet.T_in_K,'K']:[inlet.P_in_Pa,'Pa']
+  if(Number.isFinite(value))return {value,unit,status:'available'}
+}
 export type Change={field:string;quote:string}
 export type Event={seq:number;kind:string;payload?:string}
 export type Document=Thread&{events:Event[]}
 export type Block={seq:number}&(
-  {kind:'user'|'assistant'|'error'|'cancelled';text:string}
+  {kind:'user'|'assistant'|'error'|'cancelled';text:string;segments?:Segment[]}
+  |{kind:'evidence';set:FactSet}
   |{kind:'binding';binding:Binding}
   |{kind:'proposal';data:ProposalData}
 )
@@ -33,7 +57,8 @@ export function project(events:Event[]):Block[]{
   for(const {seq,kind,payload} of events){
     if(!payload)continue
     const data=JSON.parse(payload)
-    if(kind==='user'||kind==='assistant')blocks.push({seq,kind,text:String(data.text)})
+    if(kind==='user'||kind==='assistant')blocks.push({seq,kind,text:String(data.text),...(kind==='assistant'&&data.segments?{segments:data.segments}:{})})
+    if(kind==='evidence')blocks.push({seq,kind,set:data})
     if(kind==='error'||kind==='cancelled')blocks.push({seq,kind,text:String(data.message)})
     if(kind==='proposal'){
       if(blocks.at(-1)?.kind==='proposal')blocks.pop()

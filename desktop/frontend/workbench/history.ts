@@ -10,6 +10,7 @@ export type Run = Readonly<{
   config: Case
   resolved: Case
   entry?: Entry
+  resultId?:string
   job: Job
   topology: Topology
   grid: Preview
@@ -28,11 +29,13 @@ export async function parameters(row:Entry){
   return p
 }
 export async function archive(row:Entry):Promise<Run>{
-  const opened=await call<Pick<Run,'config'|'grid'|'resolved'>&{
-    item:Entry;job_id:string;warnings:Job['warnings']
-  }>('history_open',reference(row))
+  const opened=await call<Opened>('history_open',reference(row))
+  return fromOpened(row,opened)
+}
+export type Opened=Pick<Run,'config'|'grid'|'resolved'>&{item:Entry;job_id:string;result_id:string;warnings:Job['warnings']}
+export function fromOpened(row:Entry,opened:Opened):Run{
   if(!sameEntry(row,opened.item)||opened.job_id!==row.job_id)throw Error('历史条目已变更')
-  return {entry:row,number:row.number,label:row.label,topology:row.topology,grid:opened.grid,
+  return {entry:row,resultId:opened.result_id,number:row.number,label:row.label,topology:row.topology,grid:opened.grid,
     config:opened.config,resolved:opened.resolved,
     job:{id:row.job_id,state:row.state,progress:null,warnings:opened.warnings}}
 }
@@ -43,7 +46,7 @@ export async function loadRun(run: Run): Promise<Selection> {
   const report = await call<Report>('describe', {id})
   const d = report.descriptor
   if (benchmark) fieldTimings.described = performance.now()
-  if (d.job_id !== id) {
+  if (d.job_id !== id || run.resultId&&run.resultId!==d.result_id) {
     await call('fields', {id: d.resource_id, discard: true})
     throw Error('结果已失效')
   }

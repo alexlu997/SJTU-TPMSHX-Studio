@@ -56,7 +56,7 @@ export function Header({reports,session, source, config, dirty, file, project, s
             <Box/><span>{t.label}</span><span>{counts(t.config.solver).join(' × ')}</span>{source?.kind==='template'&&t.id===source.id&&<Check/>}
           </button>)}
           <button data-action="import" onClick={()=>file(false)}><FileInput/><span>导入 JSON…</span></button>
-          <button data-action="export" disabled={!ready} onClick={()=>file(true)}><Save/><span>另存 JSON…</span></button>
+          <button data-action="export" title="另存 JSON · Ctrl+S" aria-keyshortcuts="Control+S" disabled={!ready} onClick={()=>file(true)}><Save/><span>另存 JSON…</span></button>
         </div>}
       </div>}
     <div className="grow"/>
@@ -76,7 +76,7 @@ export function Header({reports,session, source, config, dirty, file, project, s
     {selection ? <button className="result-folder" disabled={busy} onClick={() => files(selection.run.job.id)}><FolderOpen/>结果目录</button> :
       running ? <StopCalculation key={job.id} control={control}/> : record ? null : <>
         {paused&&<button disabled={busy} onClick={detach} title="保留暂停点，解除草稿锁定">返回草稿</button>}
-        <button className="primary" disabled={!ready || busy} onClick={run}><Play/>{paused ? '恢复计算' : '开始计算'}</button></>}
+        <button className="primary" disabled={!ready || busy} title={paused?undefined:'开始计算 · Ctrl+Enter'} aria-keyshortcuts={paused?undefined:'Control+Enter'} onClick={run}><Play/>{paused ? '恢复计算' : '开始计算'}</button></>}
     <i/><button aria-haspopup={history ? 'dialog' : undefined} aria-pressed={!!panel} onClick={() => setPanel(panel ? '' : '检查器')}><PanelRight/>检查器</button>
   </TopBar>
 }

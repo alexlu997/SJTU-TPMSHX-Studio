@@ -61,3 +61,30 @@ test('opening and cancelling a rounded input cannot submit its display precision
   delete edit.a_pressure
   assert.equal(editsToChanges(edit).length,1)
 })
+
+test('check evidence identity, column, unit and availability',async()=>{
+  const {resolveFact,sealed}=await server.ssrLoadModule('/frontend/report/protocol.ts')
+  const Q={status:'available',value:-3,unit:'W'}
+  const r={number:5,job_id:'j',row_version:2,result_id:'r',result_sha256:'s',metrics:{Q},inlets:{B:{P_in_Pa:222222.2}}}
+  const set={id:'a',seq:5,runs:[r]}
+  const ref={fact_set_id:'a',seq:5,column:0,metric:'Q'}
+  assert.deepEqual(sealed(r),{number:5,job_id:'j',row_version:2,expected_result_id:'r',expected_sha256:'s'})
+  assert.deepEqual(resolveFact(set,ref),Q)
+  assert.equal(resolveFact(set,{...ref,metric:'P_in_B'}).value,222222.2)
+  for(const change of [{seq:6},{column:1},{metric:'P_in_S'},{metric:'Q:30'},{fact_set_id:'b'}])
+    assert.equal(resolveFact(set,{...ref,...change}),undefined)
+  Q.status='invalid'
+  assert.equal(resolveFact(set,ref),undefined)
+})
+
+test('workbench shortcuts exclude composition, repeats and editors',async()=>{
+  const {actionFor}=await server.ssrLoadModule('/frontend/hotkeys.ts')
+  for(const key of ['1','2','3','[',']','R','I']){
+    assert.equal(actionFor({key},false),key.toLowerCase())
+    assert.equal(actionFor({key},true),undefined)
+    for(const skip of [{keyCode:229},{repeat:true},{altKey:true},{ctrlKey:true},{isComposing:true},{shiftKey:true},{metaKey:true}])
+      assert.equal(actionFor({key,...skip},false),undefined)
+  }
+  assert.equal(actionFor({key:'Enter',ctrlKey:true},false),'run')
+  assert.equal(actionFor({key:'s',ctrlKey:true},false),'save')
+})

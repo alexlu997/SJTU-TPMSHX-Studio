@@ -6,6 +6,7 @@ import {defaultMap,type ColorMap} from './colormaps'
 import {digest,phaseCodes,testing,transfers,useMesh,type Source} from './mesh'
 import {codes,type Quantity,type Scalars} from './scalars'
 import {RotateCcw} from 'lucide-react'
+import {frameImage,type Capture} from './capture'
 import {viewport} from './viewport'
 import {benchmark,fieldTimings} from './bridge'
 import './surface.css'
@@ -16,7 +17,7 @@ function Options({items,index,select,name}:{items:string[];index:number;select:(
 }
 
 type Props=Source & {
-  mode?:number;display?:{phase:number;detail:number;ports:boolean};settingsOpen?:boolean;legend?:ReactNode
+  capture?:Capture;mode?:number;display?:{phase:number;detail:number;ports:boolean};settingsOpen?:boolean;legend?:ReactNode
   map?:ColorMap;independent?:boolean;quantity?:Quantity;scalar?:Scalars;probe?:Probe|null;onPick?:(p:Probe|null)=>void
 }
 export default function Surface(props:Props){
@@ -103,6 +104,16 @@ export default function Surface(props:Props){
     v.render()
     if(benchmark&&obj&&f&&mode===0&&fieldTimings.unpacked&&!fieldTimings.submitted)fieldTimings.submitted=performance.now()
   },[grid,mode,mesh,f,field,failed,axis,distance,map,limits,showPorts])
+  useLayoutEffect(()=>{
+    const {capture}=props,v=view.current
+    if(!capture||!v||!f||!limits||!ready||failed||!surface.current||hasMesh&&(!d?.vertex_count||error))return
+    capture.current=()=>{
+      const cut=clipping?' · '+'XYZ'[axis]+' = '+Number((distance*1000).toPrecision(6))+' mm':''
+      return frameImage(v.capture(),f.topology+' · '+f.shape.join('×')+' · '+code+' · '+['外表面','晶格','剖切'][mode]+
+        (hasMesh?' · '+labels[phase]+' 域':'')+cut,{map,independent:!!independent,quantity},limits)
+    }
+    return ()=>{capture.current=null}
+  })
   function change(set:(i:number)=>void,i:number){onPick?.(null);set(i)}
   function stop(e:React.SyntheticEvent){e.stopPropagation()}
   const status=error||(!d?'正在提取晶格…':!d.vertex_count?'此相为空，未生成网格':'')
@@ -122,8 +133,8 @@ export default function Surface(props:Props){
       </div>}
       <div className="gizmo" role="group" aria-label="视角" onPointerDown={stop} onPointerUp={stop} onClick={stop} onWheel={stop}>
         <div className="gizmo-dial"/>
-        <button title="切换到等轴视图" onClick={()=>view.current?.orient('iso')}>等轴</button>
-        <button title="复位视角和缩放" onClick={()=>view.current?.orient('reset')}><RotateCcw size={13} aria-hidden/>复位</button>
+        <button data-key="i" aria-keyshortcuts="I" title="切换到等轴视图 · I" onClick={()=>view.current?.orient('iso')}>等轴</button>
+        <button data-key="r" aria-keyshortcuts="R" title="复位视角和缩放 · R" onClick={()=>view.current?.orient('reset')}><RotateCcw size={13} aria-hidden/>复位</button>
       </div>
       {props.legend}
     </div>

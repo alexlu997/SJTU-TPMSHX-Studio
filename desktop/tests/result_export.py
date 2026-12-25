@@ -1,0 +1,254 @@
+"""Check image composition, exact CSV values, and the native save boundary."""
+import csv
+from io import StringIO
+import json
+from pathlib import Path
+import re
+from time import sleep
+
+import numpy as np
+from PIL import Image
+
+import installed_checks as win
+from case_roundtrip import MESSAGE, capture, filename_edit
+from gas_cases import fixture, write
+from gas_matrix import open_document
+from history_workspace import desktop, output, setup, solve
+from reliability import shortcut
+from report_evidence import detect, facts, offline_case
+from tm1.file_io.result_io import load_result
+from verify_kit import OUTPUT, REPORTS, copy_stage, sha
+
+SAMPLES = OUTPUT/'samples'
+SAVE = "q('[data-export-png]:enabled')"
+
+
+def save(ui, ext, path, *, multi=False, conflict=False, shortcut_key=False):
+    title = f'另存 {ext} · 请选择新文件名'
+    if shortcut_key:
+        shortcut(ui, 's', 83, ctrl=True)
+    else:
+        selector = '[data-csv-save]' if multi else f'[data-export-{ext.lower()}]'
+        ui.until(f"q('{selector}:enabled')")
+        ui.js(f"q('{selector}').click()")
+    hwnd = win.wait(lambda: win.window(ui.proc.pid, title) or
+                    (ui.js("text('[role=alert]')") if not shortcut_key else None))
+    assert isinstance(hwnd, int), hwnd
+    if path:
+        edit = win.wait(lambda: filename_edit(hwnd))
+        sleep(.2)
+        assert MESSAGE(edit, 12, 0, str(path.resolve()))
+    assert win.post(hwnd, 0x111, 1 if path else 2, 0)
+    win.wait(lambda: not win.window(ui.proc.pid, title))
+    if conflict:
+        ui.until("q('article [role=alert]')")
+        message = ui.js("text('article [role=alert]')")
+        ui.js("q('article [role=alert] button').click()")
+        return message
+    if path:
+        win.wait(lambda: path.is_file() or ui.js("text('[role=alert]')"))
+        assert path.is_file(), ui.js("text('[role=alert]')")
+        (SAMPLES/path.name).write_bytes(path.read_bytes())
+    if not shortcut_key:
+        ui.until(SAVE)
+    print('Saved', path and path.name, flush=True)
+
+
+def image(ui, name, report):
+    path = ui.files/(name+'.png')
+    save(ui, 'PNG', path)
+    with Image.open(path) as pic:
+        w, h = pic.size
+        assert w*h <= 8_000_000 and max(pic.size) <= 4096 and pic.format == 'PNG'
+        pixels = np.asarray(pic.convert('RGB'))
+    assert (pixels[:48] < 150).any()
+    legend = pixels[108:-60, -160:-30, :]
+    assert np.any(legend < 180)
+    assert len(np.unique(pixels[80:-60:4, 120:-215:4, 1])) > 8
+    report['png'][name] = dict(size=[w, h], sha256=sha(path))
+    return pixels
+
+
+def verify_pixels(ui, doc, pixels):
+    data = load_result(output(ui, doc)/'results.h5')
+    x, y = (data.grid[a+'_edges'] for a in 'xy')
+    assert any(np.ptp(np.diff(a)) > 1e-12 for a in [x, y])
+    ratio = np.ptp(x)/np.ptp(y)
+    h = int(min(1000, 1200/ratio))
+    w = round(h*ratio)
+    maps = (Path(__file__).parents[1]/'frontend/colormaps.ts').read_text(encoding='utf8')
+    stops = re.search("Turbo:'([^']+)'", maps)[1].split()
+    lut = np.array([list(bytes.fromhex(rgb)) for rgb in stops])
+    fields = [data.fields[k] for k in ('Ta', 'Tb', 'Ts')]
+    lo, hi = min(np.min(a) for a in fields), max(np.max(a) for a in fields)
+    for p, field in enumerate(fields):
+        for i in [0, len(x)//2, len(x)-2]:
+            for j in [0, len(y)//2, len(y)-2]:
+                u = int(((x[i]+x[i+1])/2-x[0])*w/np.ptp(x))
+                v = int((y[-1]-(y[j]+y[j+1])/2)*h/np.ptp(y))
+                t = round(255*(field[i, j]-lo)/(hi-lo))*(len(stops)-1)/255
+                rgb = np.round([np.interp(t, np.arange(len(c)), c) for c in lut.T])
+                assert np.array_equal(pixels[105+p*(h+112)+v, 104+u], rgb)
+    for i in [0, h//2, h-1]:
+        t = round(255*(1-i/(h-1)))*(len(stops)-1)/255
+        assert np.array_equal(pixels[105+i, 104+w+54], np.round(
+            [np.interp(t, np.arange(len(c)), c) for c in lut.T]))
+    assert np.any(np.all(pixels == [217, 83, 30], axis=2))
+    assert np.any(np.all(pixels == [11, 145, 210], axis=2))
+
+
+def check_table(path, runs):
+    raw = path.read_bytes()
+    assert raw.startswith(b'\xef\xbb\xbf') and b'\n' not in raw.replace(b'\r\n', b'')
+    assert b':\\' not in raw and b'sk-' not in raw
+    table = list(csv.reader(StringIO(raw.decode('utf-8-sig'))))
+    assert len(table) == 1+6*len(runs)
+    for j, row in enumerate(table[1:]):
+        run = runs[j//6]
+        assert len(row) == len(table[0]) == 33
+        assert row[1:6] == [str(run['number']), run['result_id'], str(run['dimension']), run['topology'],
+                            '×'.join(map(str, run['actual_shape']))]
+        for side, pos in [('A', 6), ('B', 12)]:
+            inlet = run['inlets'][side]
+            assert row[pos] == inlet['type'] and row[pos+4] == inlet['control']
+            for i, k in [(1, 'T_in_K'), (2, 'P_in_Pa'), (3, 'u_mps'), (5, 'mass_flow_kg_s')]:
+                assert (float(row[pos+i]) if row[pos+i] else None) == inlet[k]
+        key = row[18]
+        m, base = run['metrics'][key], runs[0]['metrics'][key]
+        assert row[20:22] == [m['unit'], m['status']]
+        assert (float(row[19]) if row[19] else None) == m['value']
+        assert row[23] == ('百分点' if key == 'energy_imbalance_rel' else m['unit'])
+        if j < 6 or m['unit'] != base['unit'] or None in (m['value'], base['value']):
+            assert not row[22] and not row[24]
+        else:
+            d = m['value']-base['value']
+            assert float(row[22]) == (d*100 if m['unit'] == '1' else d)
+            if base['value'] > 0:
+                assert float(row[24]) == d/base['value']*100
+            else:
+                assert not row[24] and row[25]
+        assert row[26:29] == [str(run[k]).lower() if run[k] is not None else ''
+                              for k in ('converged', 'physics_ok', 'applicability_ok')]
+        if len(runs) == 1:
+            assert not row[0] and not row[25] and not row[32]
+        elif j < 6:
+            assert row[25] == '基准'
+        elif m['unit'] != base['unit']:
+            assert row[25] == '单位不同'
+        elif base['value'] and base['value'] > 0 and m['value'] is not None:
+            assert not row[25]
+        assert row[29] == run['eligibility'] and row[30] == str(run['nu_only_applicability']).lower()
+        assert (row[31] == '通过计算门槛') == (run['eligibility'] == 'eligible' or run['nu_only_applicability'])
+        if len(runs) > 1:
+            assert row[0] == str(runs[0]['number']) and bool(row[32]) == (j >= 6)
+    return dict(rows=len(table)-1, columns=len(table[0]), sha256=sha(path))
+
+
+def two(ui, report):
+    save(ui, 'JSON', None, shortcut_key=True)
+    doc = solve(ui)
+    run = facts(ui)[1]
+    link = {k: run[k] for k in ['number', 'job_id', 'row_version']}
+    link['expected_result_id'] = run['result_id']
+    headers = {'x-tm1-generation': str(ui.generation), 'x-tm1-run': json.dumps(link)}
+    err = ui.js("window.__TAURI_INTERNALS__.invoke('export_png',new Uint8Array([1,2,3]),{headers:"
+                + json.dumps(headers)+"}).then(()=>'',String)")
+    assert '场图无效' in err, err
+    report['invalidPNG'] = err
+    save(ui, 'PNG', None)
+    pixels = image(ui, '01-原始单元', report)
+    verify_pixels(ui, doc, pixels)
+    report['pixelChecks'] = 30
+    path = ui.files/'01-原始单元.png'
+    assert '已存在' in save(ui, 'PNG', path, conflict=True)
+    assert sha(path) == report['png'][path.stem]['sha256']
+    assert save(ui, 'CSV', ui.v1/'禁止.csv', conflict=True) and not (ui.v1/'禁止.csv').exists()
+    path = ui.files/'单算例.csv'
+    save(ui, 'CSV', path)
+    report['single'] = check_table(path, [run])
+    ui.js("click('连续插值')")
+    smooth = image(ui, '02-插值', report)
+    assert np.count_nonzero(pixels[105:350, 104:1250] != smooth[105:350, 104:1250]) > 5000
+    ui.js("q('.palette>button').click()")
+    ui.js("click('各相统一温标')")
+    ui.js("q('.palette>button').click()")
+    ui.until("document.querySelectorAll('.plot .scale').length===3")
+    independent = image(ui, '03-独立温标', report)
+    assert not np.array_equal(smooth, independent)
+    ui.js("click('速度')")
+    ui.until("q('[data-quantity=speed]')")
+    ui.js("q('.palette>button').click()")
+    ui.js("click('速度方向箭头')")
+    ui.js("q('.palette>button').click()")
+    ui.until("document.querySelectorAll('.vectors path').length===2")
+    image(ui, '04-速度方向', report)
+    report['shots'].append(capture(ui, '03-export-2d'))
+    detect(ui, 'export')
+    return doc
+
+
+def three(ui, report):
+    setup(ui)
+    cfg = fixture(3, 'co2-sco2', 'AB')
+    write(ui.files/'三维.json', cfg)
+    open_document(ui, ui.files/'三维.json', cfg)
+    doc = solve(ui)
+    ui.js("click('流体 A');click('晶格')")
+    ui.until("q('.scene[data-ready=true][data-field=Ta]')&&+q('.scene').dataset.triangles>0")
+    base = image(ui, '05-晶格', report)
+    shortcut(ui, 'i', 73)
+    iso = image(ui, '06-等轴', report)
+    assert not np.array_equal(base[80:-30, :600], iso[80:-30, :600])
+    shortcut(ui, 'r', 82)
+    reset = image(ui, '07-复位', report)
+    assert np.array_equal(base, reset)
+    ui.js("q('.palette>button').click()")
+    ui.js("""q('[aria-label="晶格相"] button:nth-child(3)').click()""")
+    ui.js("q('.palette>button').click()")
+    ui.until("q('.scene[data-ready=true][data-phase=B][data-field=Ta]')")
+    cross = image(ui, '08-跨相', report)
+    assert not np.array_equal(base, cross)
+    ui.js("click('剖切')")
+    ui.until("q('.clip-controls')")
+    cut = image(ui, '09-剖切', report)
+    assert not np.array_equal(cross[80:-30], cut[80:-30])
+    ui.js("q('[data-csv-pick]').click()")
+    for n in [1, 2]:
+        ui.js(f"""q('[data-run="{n}"]').parentElement.querySelector('input').click()""")
+    ui.until("q('[data-csv-save]:enabled')")
+    report['shots'].append(capture(ui, '04-export-multi'))
+    detect(ui, 'multiselect')
+    path = ui.files/'多工况.csv'
+    save(ui, 'CSV', path, multi=True)
+    runs = facts(ui)
+    report['multiple'] = check_table(path, [runs[1], runs[2]])
+    ui.js("click('二维')")
+    ui.until("q('.plot canvas')")
+    ui.js("hit('.plot canvas',.25,.25)")
+    ui.until("q('.probe')")
+    for k, layer in [('[', 0), (']', 1)]:
+        shortcut(ui, k, ord(k)+128)
+        ui.until(f"q('[aria-label=切片位置]').value==='{layer}'&&!q('.probe')")
+    assert not list((ui.v1/'threads').glob('*/thread.jsonl'))
+    return doc
+
+
+def main():
+    REPORTS.mkdir(exist_ok=True, parents=True)
+    SAMPLES.mkdir(exist_ok=True)
+    report = dict(shots=[], png={}, boundaries=offline_case('export_boundary'))
+    with desktop(copy_stage('场图 指标导出')) as ui:
+        ui.suite = 'export'
+        try:
+            two(ui, report)
+            three(ui, report)
+            ui.stop()
+        except Exception:
+            print(ui.js("[text('article [role=alert]'),text('header'),text('.field-tools'),text('.scene-status')]"))
+            raise
+    write(REPORTS/'result-export.json', report)
+    print('PASS export')
+
+
+if __name__ == '__main__':
+    main()

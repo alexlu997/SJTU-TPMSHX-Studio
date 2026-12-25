@@ -2,7 +2,8 @@ import {lazy,Suspense,useLayoutEffect,useMemo,useRef,useState,type MouseEvent} f
 import {observeSize,relative} from './dpi'
 import {Settings,Crosshair} from 'lucide-react'
 import {bilinear,weights,cell,center,idx,phases,span,reading,scalePoint,type Field,type Probe} from './data'
-import {colorIndex,defaultMap,maps,tables,type ColorMap,type Limits} from './colormaps'
+import {bars,raster,sliceImage,type Capture} from './capture'
+import {defaultMap,maps,tables,type ColorMap,type Limits} from './colormaps'
 import {codes,displayed,quantities,rasterCells,tickLabels,units,type Quantity} from './scalars'
 import {phaseCodes} from './mesh'
 import type {Groups} from './fieldGroups'
@@ -78,7 +79,8 @@ function Scale({map,independent,limits,small=false,value,quantity,fieldPhase,dom
   </div>
 }
 
-function Vectors({f,groups,p,k,width}:{f:Field;groups:Groups;p:number;k:number;width:number}){
+type Paths=Map<number,{lines:string;width:number}>
+function Vectors({f,groups,p,k,width,paths}:{paths:Paths;f:Field;groups:Groups;p:number;k:number;width:number}){
   const height=width*span(f.axes[1])/span(f.axes[0])
   const [plane,setPlane]=useState<Float64Array[]>()
   useLayoutEffect(()=>{
@@ -89,48 +91,38 @@ function Vectors({f,groups,p,k,width}:{f:Field;groups:Groups;p:number;k:number;w
   },[f,groups,p,k])
   const lines=useMemo(()=>plane&&width?arrowLines(arrows(f,plane,width,height,groups.cache.speed!.ranges[p][1])):'',
     [f,groups,p,plane,width,height])
-  return width>0&&lines?<svg className="vectors" aria-hidden="true" viewBox={`0 0 ${width} ${height}`}>
+  useLayoutEffect(()=>{
+    if(plane)paths.set(p,{lines,width})
+    return ()=>{paths.delete(p)}
+  },[paths,p,lines,width,plane])
+  return width>0&&plane?<svg className="vectors" aria-hidden="true" viewBox={`0 0 ${width} ${height}`}>
     <path d={lines}/>
   </svg>:null
 }
 
 function PortBars({f,k}:{f:Field;k:number}){
-  const [x,y,z]=f.axes
-  return f.grid.ports.map(({face,physical_opening:{ranges_m:r},side,role})=>{
-    const depth=z?center(z,k)/1000:0
-    if(face.startsWith('z')||(r.z&&(depth<r.z[0]||depth>r.z[1])))return null
-    const vertical=face.startsWith('x'),axis=vertical?y:x,range=vertical?r.y:r.x
-    const start=100*(vertical?axis[axis.length-1]-range[1]:range[0]-axis[0])/span(axis)+'%'
-    const length=100*(range[1]-range[0])/span(axis)+'%'
+  return bars(f,k).map(({vertical,side,role,face,start:s,length:l})=>{
+    const start=100*s+'%',length=100*l+'%'
     return <i key={side+role} className={`port-bar ${side.toLowerCase()} ${face}`}
       style={vertical?{top:start,height:length}:{left:start,width:length}}/>
   })
 }
 
-type GridProps=Colors & {groups:Groups;vectors:boolean;smooth:boolean;f:Field;p:number;k:number;probe:Probe|null;onPick:(p:Probe)=>void;multi:boolean;width:number;ports:boolean}
-function Grid({f,p,k,probe,onPick,smooth,map,independent,multi,width,ports,quantity,groups,vectors}:GridProps){
+type GridProps=Colors & {paths:Paths;groups:Groups;vectors:boolean;smooth:boolean;f:Field;p:number;k:number;probe:Probe|null;onPick:(p:Probe)=>void;multi:boolean;width:number;ports:boolean}
+function Grid({paths,f,p,k,probe,onPick,smooth,map,independent,multi,width,ports,quantity,groups,vectors}:GridProps){
   const {scalar}=groups
   const canvas=useRef<HTMLCanvasElement>(null),hover=useRef<HTMLDivElement>(null)
   const [x,y]=f.axes,L=span(x),H=span(y),limits=independent?scalar.ranges[p]:scalar.limits
   const px=(v:number)=>(v-x[0])/L,py=(v:number)=>1-(v-y[0])/H
   useLayoutEffect(()=>{
-    const c=canvas.current!,ctx=c.getContext('2d')!,lut=new Uint32Array(tables[map].bytes.buffer)
+    const c=canvas.current!,ctx=c.getContext('2d')!
     hover.current!.hidden=true
     return observeSize(c,()=>{
       const b=c.getBoundingClientRect(),w=Math.round(b.width*devicePixelRatio),h=Math.round(b.height*devicePixelRatio)
       if(!w||!h)return
       if(c.width!==w)c.width=w
       if(c.height!==h)c.height=h
-      const image=ctx.createImageData(w,h),pixels=new Uint32Array(image.data.buffer)
-      if(smooth){
-        const xx=Array.from({length:w},(_,i)=>weights(x,x[0]+L*(i+.5)/w))
-        let offset=0
-        for(let j=0;j<h;j++){
-          const yy=weights(y,y[0]+H*(1-(j+.5)/h))
-          for(const xw of xx)pixels[offset++]=lut[colorIndex(bilinear(f,p,k,xw,yy,scalar),limits)]
-        }
-      }else rasterCells(f,k,scalar.values[p],limits,lut,pixels,w,h)
-      ctx.putImageData(image,0,0)
+      raster(ctx,f,p,k,scalar,smooth,map,limits,w,h)
     })
   },[f,p,k,smooth,map,limits,scalar])
   function locate(e:MouseEvent<HTMLCanvasElement>,lock:boolean){
@@ -148,7 +140,7 @@ function Grid({f,p,k,probe,onPick,smooth,map,independent,multi,width,ports,quant
     <div className="plot-title"><b>{phases[p]} · {codes[quantity][p]}</b><span>{tickLabels(quantity,scalar.ranges[p],1).reverse().join('–')} {units[quantity]}</span></div>
     <canvas aria-label={`${phases[p]}${quantities[quantity]}场`} ref={canvas} style={{aspectRatio:L/H}} onClick={e=>locate(e,true)}
       onMouseMove={e=>locate(e,false)} onMouseLeave={()=>{hover.current!.hidden=true}}/>
-    {vectors&&<Vectors f={f} groups={groups} p={p} k={k} width={width}/>}
+    {vectors&&<Vectors paths={paths} f={f} groups={groups} p={p} k={k} width={width}/>}
     {ports&&<PortBars f={f} k={k}/>}
     <div className="y-axis"><em>y / mm</em>{Array.from({length:ny+1},(_,i)=><span key={i} style={{bottom:100*i/ny+'%'}}>{+((y[0]+H*i/ny)*1000).toFixed(2)}</span>)}</div>
     {(!multi||p===scalar.values.length-1)&&<div className="x-axis"><em>x / mm</em>{Array.from({length:nx+1},(_,i)=><span key={i} style={{left:100*i/nx+'%'}}>{+((x[0]+L*i/nx)*1000).toFixed(2)}</span>)}</div>}
@@ -157,7 +149,8 @@ function Grid({f,p,k,probe,onPick,smooth,map,independent,multi,width,ports,quant
     {independent&&multi&&<Scale map={map} quantity={quantity} independent limits={limits} value={probe?reading(f,probe,p,scalar):undefined} small/>}
   </div>
 }
-export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:(p:Probe|null)=>void;groups:Groups}){
+export function Fields({f,probe,onPick,groups,capture}:{capture:Capture;f:Field;probe:Probe|null;onPick:(p:Probe|null)=>void;groups:Groups}){
+  const paths=useMemo(()=>new Map() as Paths,[f])
   const dim3=f.shape.length===3
   const {quantity,scalar,view:{phase,sel,independent}}=groups
   const sides=phases.slice(0,scalar.values.length),temp=quantity==='temperature'
@@ -176,16 +169,30 @@ export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:
     const obs=new ResizeObserver(([e])=>setW(Math.max(40,Math.min(e.contentRect.width-232,(e.contentRect.height-84-(n-1)*46)/n*ratio))))
     obs.observe(bounds.current);return ()=>obs.disconnect()
   },[surface,n,ratio])
+  useLayoutEffect(()=>{
+    if(!dim3||surface)return
+    const step=(e:Event)=>{
+      setK(Math.max(0,Math.min(f.shape[2]-1,k+(e as CustomEvent<number>).detail)))
+      onPick(null)
+    }
+    window.addEventListener('tm1-step',step)
+    return ()=>window.removeEventListener('tm1-step',step)
+  })
   const colors={map,independent,quantity},limits=independent?scalar.ranges[phase]:scalar.limits
   const vectors=!surface&&quantity==='speed'&&display.arrows
   const effectivePhase=display.phase===-1?phase:display.phase
   const dimensions=`${f.topology} · ${f.axes.map(a=>+(1000*span(a)).toFixed(3)).join('×')} mm`
+  useLayoutEffect(()=>{
+    if(surface)return
+    capture.current=()=>sliceImage(f,scalar,sel,k,smooth,colors,display.ports,vectors?paths:undefined)
+    return ()=>{capture.current=null}
+  })
   const value=probe?reading(f,probe,phase,scalar):undefined
   return <>
     {groups.warning&&<div className="error" role="status">{groups.warning}</div>}
     <div className="tools field-tools" data-quantity={quantity} aria-busy={groups.wanted!==quantity}>
-      <div className="seg" role="group" aria-label="物理量">{(Object.keys(quantities) as Quantity[]).map(q=>
-        <button key={q} aria-pressed={quantity===q} onClick={()=>groups.choose(q,(mode===1||mode===2)&&display.phase===-1)}>{quantities[q]}</button>)}</div>
+      <div className="seg" role="group" aria-label="物理量">{(Object.keys(quantities) as Quantity[]).map((q,i)=>
+        <button key={q} data-key={i+1} title={quantities[q]+' · '+(i+1)} aria-keyshortcuts={String(i+1)} aria-pressed={quantity===q} onClick={()=>groups.choose(q,(mode===1||mode===2)&&display.phase===-1)}>{quantities[q]}</button>)}</div>
       <div className="seg" role="group" aria-label="采样相">{!surface&&<button aria-pressed={sel===-1} onClick={()=>groups.set({sel:-1})}>{temp?'三相':'双相'}</button>}
         {sides.map((s,i)=><button key={i} aria-label={s} aria-pressed={(surface?phase:sel)===i} onClick={()=>groups.set({phase:i,sel:surface&&sel===-1?-1:i})}>{!surface&&i<2?'AB'[i]:s}</button>)}
       </div>
@@ -195,7 +202,7 @@ export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:
         <div className="seg">{['原始单元','连续插值'].map((s,i)=><button key={s} aria-pressed={smooth===!!i} onClick={()=>{
           setSmooth(!!i);if(probe)onPick(Object.assign([...probe] as Probe,probe,{smooth:!!i}))
         }}>{s}</button>)}</div>
-        {dim3&&<><label>z<input aria-label="切片位置" type="range" min={0} max={f.shape[2]-1} value={k} onChange={e=>{setK(+e.target.value);onPick(null)}}/>{center(f.axes[2],k).toFixed(2)} mm</label>
+        {dim3&&<><label title="切片步进 · [ / ]">z<input aria-keyshortcuts="[ ]"  aria-label="切片位置" type="range" min={0} max={f.shape[2]-1} value={k} onChange={e=>{setK(+e.target.value);onPick(null)}}/>{center(f.axes[2],k).toFixed(2)} mm</label>
           <button onClick={()=>{setMode(0);onPick(null)}}>三维</button></>}
       </>}
       <span className="field-head">{dimensions}</span>
@@ -204,12 +211,12 @@ export function Fields({f,probe,onPick,groups}:{f:Field;probe:Probe|null;onPick:
     </div>
     <div className="field-body" ref={bounds}>
       {surface?<Suspense fallback={<p>正在准备三维视图…</p>}>
-        <Surface grid={f.grid} f={f} scalar={scalar} field={phase} mode={mode} display={{...display,phase:effectivePhase}} settingsOpen={open} onPick={onPick} probe={probe} {...colors}
+        <Surface capture={capture} grid={f.grid} f={f} scalar={scalar} field={phase} mode={mode} display={{...display,phase:effectivePhase}} settingsOpen={open} onPick={onPick} probe={probe} {...colors}
           legend={<Scale {...colors} limits={limits} value={value}
             fieldPhase={phaseCodes[phase]} domainPhase={mode===0?undefined:phaseCodes[effectivePhase]}/>} />
       </Suspense>:
       <div className="plots" style={{width:w}}>
-        {sides.map((_,i)=>(sel===-1||sel===i)&&<Grid key={i} vectors={vectors} groups={groups} smooth={smooth} p={i} f={f} k={k} probe={probe} onPick={onPick} {...colors} multi={n>1} width={w} ports={display.ports}/>)}
+        {sides.map((_,i)=>(sel===-1||sel===i)&&<Grid paths={paths} key={i} vectors={vectors} groups={groups} smooth={smooth} p={i} f={f} k={k} probe={probe} onPick={onPick} {...colors} multi={n>1} width={w} ports={display.ports}/>)}
         {(!independent||n===1)&&<Scale {...colors} limits={limits} value={value}/>}
       </div>}
     </div>

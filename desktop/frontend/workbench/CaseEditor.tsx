@@ -271,7 +271,7 @@ export function CaseEditor({ui}:Props){
         aria-pressed={g===group} onClick={()=>ui.setPage({group:g,side})}>{shortcuts[g]}</button>)}
     </div>
     <div ref={body} className="editor-body" onKeyDown={ev=>{
-      if(!confirm&&ev.key==='Enter'&&ev.target instanceof HTMLInputElement&&!ev.nativeEvent.isComposing){
+      if(!confirm&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey&&!ev.shiftKey&&!ev.repeat&&ev.nativeEvent.keyCode!==229&&ev.key==='Enter'&&ev.target instanceof HTMLInputElement&&!ev.nativeEvent.isComposing){
         ev.preventDefault()
         if(problem)locate()
         else if(ui.dirty)void ui.apply()

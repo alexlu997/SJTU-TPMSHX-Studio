@@ -24,7 +24,9 @@ export function Composer({flow,settings,history,more,home,locked,offline}:Props)
   const noRefs=!rows.length&&!history.next_cursor
   return <>
     <div className="rp-composer">
-      {refs.length>0&&<div className="rp-chips">{refs.map(r=><button key={r.job_id} onClick={()=>pick(refs.filter(i=>i!==r))}>#{r.number} ×</button>)}</div>}
+      {refs.length>0&&<div className="rp-chips">{refs.map(r=><button key={r.job_id} onClick={()=>pick(refs.filter(i=>i!==r))}>#{r.number} ×</button>)}
+        {refs.length>=2&&<button data-compare disabled={refs.some(r=>history.items.some(v=>v.job_id===r.job_id&&v.state!=='completed'))||!!flow.card||busy||offline||locked||refs.length>4}
+          title="选择 2–4 个已完成运行，首项为基准，无需连接模型" onClick={()=>void flow.compare(refs)}>本地对比</button>}</div>}
       <textarea data-prompt value={text} aria-label="描述算例" maxLength={4000} placeholder={ready?'描述入口条件、工质和几何，或引用运行历史进行对比…':'连接模型后，输入工质、温度和流速等计算条件…'}
         onChange={e=>compose({text:e.target.value})} onKeyDown={e=>{if(canSend(e.nativeEvent)){e.preventDefault();submit()}}}/>
       <div>

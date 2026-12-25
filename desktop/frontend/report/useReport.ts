@@ -141,6 +141,17 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       }catch{/* Preserve the request error on disconnect. */}
     }finally{finish(n)}
   }
+  function compare(references:Reference[]){
+    if(card||references.length<2||references.length>4)return
+    return perform(async(id,hash)=>{
+      await call('report_pick',{id,hash,references})
+      return call('report_compare',{id,hash,references})
+    })
+  }
+  function seal(reference:Reference){
+    if(!doc||card||active.current)return
+    return perform((id,hash)=>call('report_seal',{id,hash,reference}))
+  }
   function send(text:string,references:Reference[],direct:boolean){
     const request_id=crypto.randomUUID()
     return perform(async(id,hash)=>{
@@ -182,6 +193,6 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     }catch(e){return String(e)}
     finally{finish(n)}
   }
-  return {draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,stream,busy,error,act,send,approve,edit,stop,choose}
+  return {draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,stream,busy,error,act,send,compare,seal,approve,edit,stop,choose}
 }
 export type Flow=ReturnType<typeof useReport>

@@ -664,6 +664,12 @@ def faults(ui, result):
     return outcomes
 
 
+def shortcut(ui, name, code, *, ctrl=False):
+    for event in ('keyDown', 'keyUp'):
+        ui.js(dict(method='Input.dispatchKeyEvent',
+                   params=dict(type=event, key=name, windowsVirtualKeyCode=code, modifiers=2 if ctrl else 0)))
+
+
 def matrix(dest):
     report = {'dest': str(dest), 'passed': False}
     ui = Desktop(dest)
@@ -672,8 +678,13 @@ def matrix(dest):
         report['resetDrawer'] = check_reset_drawer(ui)
         ui.js("q('[data-edit=solver]').click()")
         ui.until("q('[data-apply]:disabled:not(.primary)')&&button('开始计算')&&!text('.edit-title').includes('未应用')")
-        ui.js("click('开始计算')")
+        ui.js("q('[data-back]').focus()")
+        shortcut(ui, 'Enter', 13, ctrl=True)
         ui.until("q('.plot canvas')")
+        for i, q in enumerate(['pressure', 'speed', 'temperature']):
+            shortcut(ui, '231'[i], ord('231'[i]))
+            ui.until(f"q('[data-quantity={q}][aria-busy=false]')")
+        report['hotkeys'] = ['Ctrl+Enter', '2', '3', '1']
         first = ui.js("q('[data-run]').dataset.job")
         ui.js("click('算例')")
         ui.until("q('.plan svg')")

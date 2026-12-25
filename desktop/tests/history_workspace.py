@@ -494,7 +494,10 @@ def main():
             try:
                 second.start(report=True)
                 second.js("""window.badgeSamples=[]
+                  window.firstInlets=[]
                   window.observeBadges=new MutationObserver(()=>{
+                    const inlets=[...document.querySelectorAll('[data-run]')]
+                    if(inlets.length)firstInlets.push(inlets.map(b=>[...b.querySelectorAll('[data-inlet]')].map(x=>x.title)))
                     const badges=q('[data-run="1"] .run-badges')
                     if(badges)badgeSamples.push([badges.innerText,badges.querySelectorAll('.ok').length])
                   })
@@ -509,6 +512,18 @@ def main():
                 samples = second.js('observeBadges.disconnect();badgeSamples')
                 assert samples and all(n == 2 and '资格通过' in t and '已收敛' in t for t, n in samples), samples
                 report['startupNu'] = dict(samples=samples, eligibility=row['eligibility'], metricsSHA256=before)
+                samples = second.js('firstInlets')
+                assert samples and all(len(scan) == 4 and all(len(t) == 2 and all(t) for t in scan)
+                                       for scan in samples)
+                for item in rows(second)[1:]:
+                    doc = docs[item['number']-1]
+                    for side in 'AB':
+                        v = item['inlet_summary'][side]
+                        inlet = doc['resolved']['fluid_'+side]
+                        assert v['T_in_K'] == inlet['T_in_K'] and v['u_mps'] == inlet['u_mps']
+                        assert v['mass_flow_kg_s'] == doc['config']['fluid_'+side]['mass_flow_kg_s']
+                        assert v['control'] == ('mass' if v['mass_flow_kg_s'] is not None else 'velocity')
+                report['firstInlets'] = samples[0]
                 report['lockedOnStartup'] = len(files)
                 handles.close()
                 reopen(second, docs, report)

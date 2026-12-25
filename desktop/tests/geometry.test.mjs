@@ -8,6 +8,7 @@ import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
+const {legendStops,raster}=await server.ssrLoadModule('/frontend/capture.ts')
 const {arrows,arrowLines,velocityPlane}=await server.ssrLoadModule('/frontend/arrows.ts')
 const {rasterCells,tickLabels,unpackGroup}=await server.ssrLoadModule('/frontend/scalars.ts')
 const {maps,defaultMap,tables,colorIndex,extent}=await server.ssrLoadModule('/frontend/colormaps.ts')
@@ -381,4 +382,18 @@ test('indexed lattice probes interpolate vertex kelvin, not cell or palette valu
   assert.deepEqual(p.world,[.25,.125,.5]);assert.deepEqual(p.slice(),[1,0,0])
   assert.deepEqual(p.vertex,{field:'Ta',value:302,indices:[0,1,2],weights:[.625,.25,.125]});assert.equal(f.values[0][4],304)
   obj.geometry.dispose();obj.material.dispose()
+})
+
+test('PNG constant fields have a single tick and solid midpoint color at every sample',()=>{
+  const f={axes:[Float64Array.of(0,.2,1),Float64Array.of(0,1)],shape:[2,1]}
+  const values=[Float64Array.of(333,333)]
+  assert.deepEqual(legendStops('temperature',[333,333]),['333.0'])
+  for(const smooth of [false,true]){
+    let pixels
+    const ctx={createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),
+      putImageData:image=>{pixels=new Uint32Array(image.data.buffer)}}
+    raster(ctx,f,0,0,{values},smooth,'Turbo',[333,333],37,21)
+    assert.equal(pixels.length,37*21)
+    assert.ok(pixels.every(v=>v===new Uint32Array(tables.Turbo.bytes.buffer)[128]))
+  }
 })

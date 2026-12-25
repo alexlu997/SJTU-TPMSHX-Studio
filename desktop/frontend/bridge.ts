@@ -36,6 +36,15 @@ export async function call<T>(method:string,args:Record<string,unknown>={}):Prom
 }
 
 
+export async function saveImage(ref:object,blob:Blob){
+  const id=generation
+  const bytes=await blob.arrayBuffer()
+  if(!id||generation!==id)throw Error('会话已失效')
+  return invoke<{label:string}|null>('export_png',bytes,{headers:{
+    'x-tm1-generation':String(id),'x-tm1-run':JSON.stringify(ref)
+  }})
+}
+
 export type Validated = {
   grid: Preview
   config: Case

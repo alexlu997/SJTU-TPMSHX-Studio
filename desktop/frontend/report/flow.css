@@ -89,3 +89,26 @@
   .rp-log>[role=log] {gap:12px;padding-top:14px}
   .rp-diff [data-field] {min-height:35px}
 }
+
+.comparison {font-variant-numeric:tabular-nums}
+.comparison .rp-heading {gap:12px}
+.comparison [role=status], .comparison p, .comparison small {color:var(--text-muted);font-size:12px}
+.comparison .rp-heading h2 {margin:0 auto 0 0;font-size:17px}
+.comparison .diff-note {margin-left:12px;color:var(--text-muted);font-size:12px}
+.comparison[data-columns="2"] td small {display:inline-block;margin:0 0 0 12px}
+.comparison[data-columns="2"] td, .comparison[data-columns="2"] th {padding-block:5px}
+.comparison select {border:1px solid var(--border-panel);border-radius:var(--radius-control);padding:4px 6px;font:inherit}
+.comparison table {border-collapse:collapse;width:100%;table-layout:fixed;margin:8px 0}
+.comparison th,.comparison td {text-align:right;padding:7px 5px;border-bottom:1px solid var(--border-divider);overflow-wrap:anywhere}
+.comparison th:first-child {text-align:left;width:115px;font-weight:500;color:var(--text-secondary)}
+.comparison thead {background:var(--surface-muted)}
+.comparison thead span {font-weight:400;font-size:12px}
+.comparison td small {display:block;margin-top:2px}
+.comparison button,.fact-link button {height:auto;padding:3px 4px;color:var(--accent-focus);font-weight:500}
+.comparison [data-inspect] {color:var(--text-primary);font-weight:600;gap:2px}
+.comparison [data-base] {font-size:12px}
+.comparison td:focus {outline:2px solid var(--accent-focus);background:var(--accent-soft)}
+.comparison p {line-height:1.6;margin-top:4px}
+.fact-link {display:inline-flex;vertical-align:baseline;align-items:center;white-space:nowrap}
+.fact-link [data-fact] {text-decoration:underline;text-underline-offset:3px}
+.fact-link button {padding:0 2px}

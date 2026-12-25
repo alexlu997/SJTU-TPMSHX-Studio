@@ -99,7 +99,7 @@ export function portLeaders(helpers:ReturnType<typeof guides>,offset:T.Vector3,f
     const origin=center.clone().add(offset),end=origin.clone().addScaledVector(flow,offset.length()*.25)
     return {g,line,dot,text,title,temp,origin,end,inlet,flow,name,symbol:'',width:0,height:0,baseline:0}
   })
-  function draw(show:boolean,camera:T.Camera,project:(p:T.Vector3)=>number[],w:number,h:number,reserved:number[][]){
+  function draw(show:boolean,camera:T.Camera,project:(p:T.Vector3)=>number[],w:number,h:number,reserved:number[][],ctx?:CanvasRenderingContext2D){
     extra?.svg.toggleAttribute('hidden',!show)
     if(!show){for(const {g} of ports)g.toggleAttribute('hidden',true);return}
     const anchors=ports.map(item=>{
@@ -120,6 +120,15 @@ export function portLeaders(helpers:ReturnType<typeof guides>,offset:T.Vector3,f
       g.toggleAttribute('hidden',!slot)
       if(!slot)return
       const {x,y}=anchors[i],{k,e}=slot
+      if(ctx){
+        ctx.strokeStyle=item.name.startsWith('A')?'#b5411a':'#036794'
+        ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(k[0],k[1]);ctx.lineTo(e[0],e[1]);ctx.stroke()
+        ctx.beginPath();ctx.arc(x,y,3,0,2*Math.PI);ctx.fillStyle='#fff';ctx.fill();ctx.stroke()
+        ctx.textAlign=slot.align==='end'?'right':'left'
+        ctx.fillStyle=ctx.strokeStyle;ctx.font='600 12px "Microsoft YaHei UI"'
+        ctx.fillText(caption(item.name,item.symbol,item.inlet),slot.tx,k[1]+item.baseline)
+        if(item.temp.parentNode)ctx.fillText(item.temp.textContent??'',slot.tx,k[1]+item.baseline+16)
+      }
       dot.setAttribute('cx',String(x));dot.setAttribute('cy',String(y))
       line.setAttribute('points',`${x},${y} ${k} ${e}`)
       text.setAttribute('text-anchor',slot.align)
@@ -154,7 +163,7 @@ export function axisTarget(view:AxisView,depth:number):AxisView|undefined{
 export function gizmo(dial:HTMLElement,orient:(view:AxisView)=>void){
   const svg=document.createElementNS(ns,'svg')
   svg.setAttribute('viewBox','-44 -44 88 88');svg.setAttribute('aria-hidden','true');dial.append(svg)
-  const items=['#c23b3b','#2e8f43','#2b62b8'].map((color,i)=>{
+  const items=['#c23b3b','#207637','#2b62b8'].map((color,i)=>{
     const line=document.createElementNS(ns,'line'),axis=axes[i].toUpperCase(),plane=['YZ','XZ','XY'][i]
     line.setAttribute('stroke',color);svg.append(line)
     const ends=[1,-1].map(sign=>{

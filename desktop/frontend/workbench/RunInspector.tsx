@@ -58,7 +58,7 @@ function Readings({f, probe, groups}: {f: Field; probe: Probe; groups: Groups}) 
   </>
 }
 
-export function RunInspector({selection, groups, probe, onClear,load}: {load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
+export function RunInspector({selection, groups, probe, onClear,load,save}: {save?:(kind:'png'|'csv')=>void;load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
   const {field: f, run: {job: {warnings}}} = selection
   const energy = f.metrics.energy_imbalance_rel.value
   const {physical} = f.requirements
@@ -74,7 +74,11 @@ export function RunInspector({selection, groups, probe, onClear,load}: {load?:()
       <p>{ok ? '当前算例通过核查，不代表实验验证。' : failed.length ? failed.join('、')+'。' : rejected ? '设计资格未通过。' : '核查信息不完整，请核实后再使用。'}</p>
       <Diagnostics key={selection.run.job.id} lines={lines} ok={ok} reasons={reasons}/>
     </section>
-    {selection.run.entry && <button data-load-case disabled={!load} onClick={load}>载入参数到算例</button>}
+    {selection.run.entry&&<div className="result-save">
+      <button data-load-case disabled={!load} onClick={load}>载入参数到算例</button>
+      <button title="导出当前场图 PNG" aria-label="导出场图 PNG" data-export-png disabled={!save} onClick={()=>save?.('png')}>PNG</button>
+      <button title="导出指标 CSV" aria-label="导出指标 CSV" data-export-csv disabled={!save} onClick={()=>save?.('csv')}>CSV</button>
+    </div>}
     <section><h3>结果核查</h3>
       <Row name="收敛状态" value={f.converged ? '已收敛' : '未收敛'} cls={badge(f.converged)}/>
       <Row name="能量不平衡率" value={energy == null ? '—' : (energy*100).toFixed(4)+' %'}/>

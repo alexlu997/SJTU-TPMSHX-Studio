@@ -46,10 +46,10 @@ def option(ui, label, number):
     ui.js(f"""q('[aria-label="{label}"]').querySelectorAll('button')[{number}].click()""")
 
 
-def key(ui, name, shift=False):
+def key(ui, name, shift=False, ctrl=False):
     for event in ['keyDown', 'keyUp']:
         ui.js(dict(method='Input.dispatchKeyEvent', params=dict(
-            type=event, key=name, code=name, modifiers=8 if shift else 0,
+            type=event, key=name, code=name, modifiers=8 if shift else 2 if ctrl else 0,
             windowsVirtualKeyCode={'Escape': 27, 'Tab': 9, 'Enter': 13}[name])))
 
 
@@ -366,6 +366,8 @@ def layouts(ui, report):
     ui.until("q('[data-continue]')")
     press(ui, '[data-continue]')
     ui.js("""q('[data-field="geometry.L_dom_m"]').focus()""")
+    key(ui, 'Enter', ctrl=True)
+    assert ui.js("!!q('[data-apply]:enabled')&&!button('开始计算')")
     key(ui, 'Enter')
     ui.until(READY+"&&q('.project b')")
     assert ui.js("""q('[aria-label="A 侧入口温度"]').value""") == '611.375'

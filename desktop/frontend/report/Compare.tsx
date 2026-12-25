@@ -1,0 +1,64 @@
+import {useState,useLayoutEffect} from 'react'
+import {ArrowUpRight} from 'lucide-react'
+import {fluidNames} from '../data'
+import {displayGate} from '../diagnostics'
+import {formatMetric,metricName,type Inspect} from './FactLink'
+import {resolveFact,sealed,verdict,type FactSet,type FactRef,type Reference} from './protocol'
+
+type Props={set:FactSet;narrow:boolean;checked?:boolean;focus?:FactRef;inspect?:Inspect;retry:()=>void;compare?:(refs:Reference[])=>void}
+function signed(x:number){return (x>0?'+':'')+Number(x.toPrecision(5))}
+export function Compare({set,narrow,focus,checked,inspect,compare,retry}:Props){
+  const {comparison:diff,runs}=set
+  const [target,choose]=useState(1)
+  const [more,expand]=useState(false)
+  const cols=runs.map((_,i)=>i).filter(i=>!narrow||!i||i===target)
+  const keys=Object.keys(metricName)
+  useLayoutEffect(()=>{
+    if(!focus)return
+    if(focus.column)choose(focus.column)
+    if(keys.indexOf(focus.metric)>=6)expand(true)
+    const frame=requestAnimationFrame(()=>{
+      const el=document.getElementById('fact-'+set.seq+'-'+focus.column+'-'+focus.metric)
+      el?.focus({preventScroll:true})
+      el?.scrollIntoView({block:'center'})
+    })
+    return ()=>cancelAnimationFrame(frame)
+  },[focus])
+  const extra=diff?.columns.slice(1).flatMap((v,i)=>v.changed_factors.length?['#'+runs[i+1].number+'　'+v.changed_factors.join('、')]:[])??[]
+  return <section className="comparison" data-columns={cols.length} data-evidence={set.seq}>
+    <div className="rp-heading"><h2>{diff?'工况对比':'核验指标'}</h2>
+      <span role="status">{checked?'原件已核验':checked===false?'生成时快照 · 原件未核实':'生成时快照 · 正在核验'}</span>
+      {checked===false&&<button onClick={retry}>重新核验</button>}
+      {narrow&&runs.length>2&&<select aria-label="对比目标" value={target} onChange={e=>choose(Number(e.target.value))}>
+        {runs.slice(1).map((r,i)=><option key={r.job_id} value={i+1}>对比 #{r.number}</option>)}</select>}
+    </div>
+    <table><thead><tr><th scope="col">{diff?'指标 / 工况':'指标'}</th>{cols.map(i=>{
+      const r=runs[i]
+      return <th key={i} scope="col"><button data-inspect={i} disabled={!inspect||!checked} title="在工作台查看场图" onClick={()=>inspect?.(set,i)}>
+        #{r.number} · {r.dimension}D<ArrowUpRight size={14}/></button>
+        {diff&&(i===0?<span>基准</span>:<button data-base={i} disabled={!checked||!compare} onClick={()=>compare?.([r,...runs.filter(x=>x!==r)].map(sealed))}>设为基准</button>)}</th>
+    })}</tr></thead>
+    <tbody><tr><th scope="row">结构与工质</th>{cols.map(i=>{
+      const r=runs[i]
+      return <td key={i}>{r.topology} · {fluidNames[r.inlets.A.type]}–{fluidNames[r.inlets.B.type]}<small>{r.actual_shape.join(' × ')}</small></td>
+    })}</tr>
+    {keys.slice(0,more?keys.length:6).map(key=><tr key={key}><th scope="row">{metricName[key]}</th>{cols.map(i=>{
+      const m=resolveFact(set,{fact_set_id:set.id,seq:set.seq,column:i,metric:key})
+      const cell=diff?.rows.find(r=>r.metric===key)?.cells[i]
+      const unit=m?.unit
+      return <td key={i} tabIndex={-1} id={'fact-'+set.seq+'-'+i+'-'+key} data-value={m?.value} title={m&&m.value+' '+unit}>
+        {m?formatMetric(m):'未核实'}
+        {i>0&&cell&&<small data-delta={cell.delta} data-relative={cell.relative_pct}>
+          {cell.delta!==null&&<>Δ {signed(cell.delta/(unit==='Pa'?1000:1))} {unit==='Pa'?'kPa':unit==='1'?'百分点':unit} · </>}
+          {cell.reason||signed(cell.relative_pct!)+'%'}</small>}
+      </td>
+    })}</tr>)}
+    <tr><th scope="row">桌面核查</th>{cols.map(i=>{
+      const r=runs[i],gate=displayGate(r.nu_only_applicability,r.converged,r.physics_ok,r.applicability_ok,r.eligibility)
+      return <td key={i} className={gate.ok?'green':'warn'} title={gate.notice}>{verdict(gate.status)}{gate.notice&&<small>未计入 Nu 范围</small>}</td>
+    })}</tr></tbody></table>
+    <button className="fact-more" aria-expanded={more} onClick={()=>expand(!more)}>{more?'收起入口参数':'展开入口参数'}</button>
+    {diff&&<span className="diff-note">Δ 为各列减去基准 #{runs[0].number}。多项工况同时变化时，不能归因于单一因素。</span>}
+    {extra.map(v=><p key={v}>{v}</p>)}
+  </section>
+}

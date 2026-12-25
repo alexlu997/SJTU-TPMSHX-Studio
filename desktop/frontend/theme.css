@@ -546,8 +546,9 @@ aside {
 }
 .scale.compact {height: calc(100% + 26px); top: calc(50% - 13px); padding-block: 6px 11px;}
 .scale.compact > b {font-size: 12px;}
-.scale.compact > small {font-size: 10px; margin: 2px 0 10px;}
+.scale.compact > small {font-size: 11px; margin: 2px 0 10px;}
 .scale span {
+  background: var(--surface-input);
   position: absolute;
   left: 19px;
   transform: translateY(-50%);
@@ -560,7 +561,7 @@ aside {
   color: #0f172a;
 }
 .scale.physical {min-width: var(--physical-scale);}
-.scale.physical > small {font-size: 10px; word-spacing: -2px; letter-spacing: -.4px;}
+.scale.physical > small {font-size: 11px; word-spacing: -2px; letter-spacing: -.4px;}
 .scale span:before {
   content: '';
   position: absolute;
@@ -1260,3 +1261,12 @@ button.stop-action:hover {background:#fff2f0}
   .scroll:has(.verdict) .row {min-height:21px}
   .verdict .raw-lines {max-height:48px}
 }
+
+.history-row [data-inlet] {font-size:12px;color:var(--text-secondary);line-height:1.35}
+.history-export,.result-save {display:flex;align-items:center;gap:4px}
+.history-export button,.result-save button {flex:1;padding-inline:4px;height:29px;color:var(--accent-focus)}
+.result-save {margin:4px 10px}
+.result-save [data-load-case] {flex:2.4}
+.result-save button {border-color:var(--border-panel);background:var(--surface-input)}
+.history-row .pick-run {position:absolute;top:6px;right:6px;width:17px;height:17px;accent-color:var(--accent-focus)}
+nav [role=status] {overflow-wrap:anywhere}

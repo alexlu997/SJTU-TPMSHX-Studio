@@ -559,9 +559,12 @@ def recover(app, lab, tid, report):
     folder = lab.v1/'threads'/tid
     path = folder/'thread.jsonl'
     lines = path.read_bytes().splitlines(keepends=True)
-    assert json.loads(lines[-1])['event']['kind'] == 'binding'
+    last = json.loads(lines[-1])['event']
+    assert last['kind'] == 'evidence' and last['schema_version'] == 2
+    assert json.loads(last['payload'])['origin'] == 'binding'
+    assert json.loads(lines[-2])['event']['kind'] == 'binding'
     (lab.files/'complete.jsonl').write_bytes(b''.join(lines))
-    path.write_bytes(b''.join(lines[:-1]))
+    path.write_bytes(b''.join(lines[:-2]))
     broken = lab.v1/'threads'/str(uuid4())
     broken.mkdir()
     (broken/'thread.jsonl').write_bytes(b'broken\n')

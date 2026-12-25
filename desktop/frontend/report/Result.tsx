@@ -1,10 +1,10 @@
-import {useEffect,useState} from 'react'
+import {useEffect,useRef,useState} from 'react'
 import {heat,pressure} from '../data'
 import {ArrowUpRight,CircleCheck,TriangleAlert} from 'lucide-react'
 import {call} from '../bridge'
 import type {Job,Metric} from '../data'
 import type {Entry,Page} from '../workbench/historyState'
-import {checkFacts,reference,verdict,type Facts,type Binding} from './protocol'
+import {checkFacts,reference,verdict,sealed,type EvidenceRun,type Facts,type Binding} from './protocol'
 import {displayGate} from '../diagnostics'
 import {Diagnostics} from '../DiagnosticSummary'
 import {Progress} from './Progress'
@@ -26,7 +26,7 @@ async function findEntry(binding:Binding,live:()=>boolean){
     }while(cursor)
   }
 }
-export function Result({binding,job,view,control,entries}:RunProps&{binding:Binding}){
+export function Result({binding,job,view,control,entries,proof,seal}:RunProps&{binding:Binding;proof?:EvidenceRun;seal?:(r:ReturnType<typeof reference>)=>void}){
   const current=job?.id===binding.job_id?job:undefined
   const active=!!current&&['submitted','running'].includes(current.state)
   const [result,set]=useState<{row:Entry;facts?:Facts}>()
@@ -35,19 +35,29 @@ export function Result({binding,job,view,control,entries}:RunProps&{binding:Bind
   const known=entries.find(r=>r.job_id===binding.job_id)
   useEffect(()=>{
     let live=true
-    set(undefined);fail('')
+    set(prev=>prev?.facts&&proof&&prev.facts.job_id===proof.job_id&&prev.facts.row_version===proof.row_version&&
+      prev.facts.result_sha256===proof.result_sha256&&(prev.facts as EvidenceRun).metrics_sha256===proof.metrics_sha256?prev:undefined)
+    fail('')
     if(active)return
     async function load(){
       const row=known??await findEntry(binding,()=>live)
       if(!live)return
       if(!row||row.number!==binding.number)throw Error('本次运行已变更，请核对运行历史。')
-      const ref=reference(row)
+      const ref=proof?sealed(proof):reference(row)
       const facts=row.state==='completed'?checkFacts(ref,await call('report_facts',{reference:ref})):undefined
+      if(proof&&(!facts||proof.metrics_sha256!==(facts as EvidenceRun).metrics_sha256))throw Error('原始指标已变化')
       if(live)set({row,facts})
     }
-    void load().catch(e=>{if(live)fail(String(e))})
+    void load().catch(e=>{if(live){set(undefined);fail(String(e))}})
     return ()=>{live=false}
-  },[binding.job_id,known?.row_version,active,retry])
+  },[binding.job_id,known?.row_version,active,retry,proof?.result_sha256])
+  const sealing=useRef(false)
+  useEffect(()=>{
+    if(result?.facts&&!proof&&seal&&!sealing.current){
+      sealing.current=true
+      seal(reference(result.row))
+    }
+  },[result,!!proof,!!seal])
   if(active)return <Progress job={current} number={binding.number} control={control}/>
   const row=result?.row,f=result?.facts
   if(!f||!row)return <div className="rp-heading" data-job={binding.job_id}>

@@ -2,7 +2,9 @@ import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {flushSync} from 'react-dom'
 import {createRoot} from 'react-dom/client'
 import {CircleAlert, PanelRight, PauseCircle, X} from 'lucide-react'
-import {benchmark, call, open} from './bridge'
+import {png} from './capture'
+import {reference as reportRef} from './report/protocol'
+import {benchmark, call, open, saveImage} from './bridge'
 import {fluidNames, heat, pressure, type AppMode, type Case, type Template, type Field, type Job, type Probe, type Session} from './data'
 import {Fields} from './Fields'
 import {gridErrorMessage, Plan} from './Plan'
@@ -15,7 +17,9 @@ import {useEditor} from './workbench/useEditor'
 import {useDraft} from './workbench/useDraft'
 import {historySource, sameEntry, submissionSource, type Entry} from './workbench/historyState'
 import {useHistory} from './workbench/useHistory'
-import {archive,loadRun,parameters,reference,type Run,type Selection} from './workbench/history'
+import {workbenchKeys} from './hotkeys'
+import type {FactSet} from './report/protocol'
+import {archive,fromOpened,type Opened,loadRun,parameters,reference,type Run,type Selection} from './workbench/history'
 import {useReport} from './report/useReport'
 import {Shell} from './report/Shell'
 import {Drawer} from './Drawer'
@@ -406,6 +410,60 @@ function App() {
     setPending(undefined)
     if(pending?.row)restoreLoadFocus()
   }
+  const [issue,showIssue]=useState('')
+  const [jump,setJump]=useState<{field:Field;key:string}>()
+  useLayoutEffect(()=>{
+    if(!jump||!groups||selection?.field!==jump.field)return
+    const q=jump.key.startsWith('u_')?'speed':jump.key.includes('P_')?'pressure':'temperature'
+    if(groups.warning){setJump(undefined);return}
+    if(groups.quantity!==q){
+      if(groups.wanted!==q)groups.choose(q)
+      return
+    }
+    const side=jump.key.endsWith('_B')?1:0
+    groups.set({phase:side,sel:side})
+    setJump(undefined)
+  },[jump,groups,groups?.quantity,groups?.warning,selection])
+  async function inspect(set:FactSet,column:number,metric?:string){
+    const doc=flow.doc,run=set.runs[column]
+    if(!doc||doc.id!==set.thread_id||!run||blocking||occupied||flow.busy)return
+    const current=epoch.current,ticket=++read.current
+    setChoosing(true);showIssue('')
+    try{
+      const opened=await call<Opened>('report_verify',{id:doc.id,hash:doc.hash,seq:set.seq,column})
+      if(ticket!==read.current)return
+      if(opened.result_id!==run.result_id||opened.job_id!==run.job_id||opened.item.number!==run.number||
+        opened.item.row_version!==run.row_version)throw Error('封存记录已改变')
+      const result=await loadRun(fromOpened(opened.item,opened))
+      if(ticket!==read.current)return
+      if(editing)editor.cancel(()=>{})
+      setup();setErr('');setMode('workbench');setSelection(result);setMsg('计算完成')
+      setJump(metric?{field:result.field,key:metric}:undefined)
+    }catch(e){if(ticket===read.current)showIssue(String(e))}
+    finally{if(current===epoch.current)setChoosing(false)}
+  }
+  useLayoutEffect(()=>{
+    if(mode!=='workbench')return
+    const keys=workbenchKeys(!!session&&!selection&&!detail&&!locked&&ready&&!rail.error.includes('history.corrupt'),
+      ()=>void execute(),()=>guard(()=>void file(true)))
+    window.addEventListener('keydown',keys)
+    return ()=>window.removeEventListener('keydown',keys)
+  })
+  const capture=useRef<(()=>HTMLCanvasElement)|null>(null)
+  async function saveResult(kind:'csv'|'png'){
+    const entry=selection?.run.entry
+    if(!selection||!entry||occupied||!groups||groups.quantity!==groups.wanted)return
+    const ref={...reportRef(entry),expected_result_id:selection.field.result_id}
+    const current=epoch.current
+    setChoosing(true);setErr('')
+    try{
+      if(kind==='png'&&!capture.current)throw Error('场图尚未就绪，请稍后重试')
+      const saved=kind==='png'?await saveImage(ref,await png(capture.current!(),entry.number)):
+        await call<{label:string}|null>('export_metrics',{references:[ref]})
+      if(current===epoch.current&&saved)setMsg('已保存 '+saved.label)
+    }catch(e){if(current===epoch.current)setErr(String(e))}
+    finally{if(current===epoch.current)setChoosing(false)}
+  }
   const report=(e:unknown)=>setErr(String(e))
   const history=<HistoryRail version={session?.hello.package_version} state={rail} selected={selected}
     editing={blocking} busy={occupied} paused={paused?job.id:undefined} setup={()=>{setup();setErr('')}}
@@ -422,7 +480,7 @@ function App() {
     <div className="tools"><PanelRight/><strong>检查器</strong><div className="grow"/>
       <button aria-label="收起面板" onClick={narrow ? close : () => guard(()=>setPanel(''))}><X/></button>
     </div>
-    <div className="scroll">{selection ? <RunInspector selection={selection} groups={groups!} probe={probe} onClear={() => setProbe(null)} load={load}/> :
+    <div className="scroll">{selection ? <RunInspector save={occupied||groups?.quantity!==groups?.wanted?undefined:saveResult} selection={selection} groups={groups!} probe={probe} onClear={() => setProbe(null)} load={load}/> :
       detail?<section className="history-detail" tabIndex={-1}>
         <h3>历史 #{detail.row.number} · {detail.row.label}</h3>
         <p role={detail.error||detail.resume?.allowed===false?'alert':undefined}>{reason}</p>
@@ -440,7 +498,7 @@ function App() {
         paused={paused} warnings={snapshot?.report.warnings??[]} reset={resetCurrent} change={draft.change}/>}
     </div>
   </>}</aside>
-  if(mode==='report')return <Shell session={session} offline={offline} reconnect={connect} narrow={narrow}
+  if(mode==='report')return <Shell issue={issue} clearIssue={()=>showIssue('')} inspect={occupied||blocking||flow.busy?undefined:inspect} session={session} offline={offline} reconnect={connect} narrow={narrow}
     flow={flow} rail={rail} locked={locked||blocking} job={job}
     control={action=>call('job',{action}).catch(report)}
     view={occupied||blocking?undefined:row=>{setMode('workbench');void select(row)}} workbench={()=>setMode('workbench')}
@@ -464,7 +522,7 @@ function App() {
           {!session ? <button onClick={connect}>{form.tpms ? '重新连接' : '重试'}</button> :
             err && <button aria-label="关闭提示" onClick={() => setErr('')}><X/></button>}
         </div>}
-        {selection ? <div className="result-view" inert={choosing||!!pending}><Fields key={selection.run.job.id} f={selection.field} groups={groups!} probe={probe} onPick={setProbe}/></div> :
+        {selection ? <div className="result-view" inert={choosing||!!pending}><Fields capture={capture} key={selection.run.job.id} f={selection.field} groups={groups!} probe={probe} onPick={setProbe}/></div> :
           detail ? <div className="history-empty">
             {pauseRow?<PauseCircle/>:<CircleAlert/>}
             <h3>{pauseRow?pauseTitle:detail.error?'未能打开计算结果':'本次运行没有结果'}</h3>

@@ -86,7 +86,7 @@
   .rp-rail {padding-inline:8px}
   .rp-threads>[data-thread] {grid-template-columns:minmax(0,1fr) 22px;padding-right:2px}
   .rp-threads .rp-select {padding-left:5px}
-  .rp-select small {font-size:10.5px}
+  .rp-select small {font-size:12px}
   .rp-local {gap:4px;margin-inline:0;font-size:11px}
 }
 .rp-body {

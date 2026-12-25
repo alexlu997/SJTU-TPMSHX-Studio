@@ -1,3 +1,6 @@
+import {useEffect,useState} from 'react'
+import {call} from '../bridge'
+import {reference} from '../report/protocol'
 import {Box, Cpu, Eye, EyeOff, History, X} from 'lucide-react'
 import {fluidNames,heat} from '../data'
 import {displayGate} from '../diagnostics'
@@ -20,6 +23,17 @@ type Props = {
 }
 const states:Record<string,string>={paused:'已暂停',failed:'计算失败',cancelled:'已取消',interrupted:'已中断',submitted:'已提交',running:'计算中'}
 
+function Inlets({row}:{row:Entry}){
+  if(!row.inlet_summary)return <small data-inlet="">工况未核实</small>
+  const fmt=(v:number)=>String(+v.toPrecision(3)).length>6?v.toExponential(1):String(+v.toPrecision(3))
+  return (['A','B'] as const).map(side=>{
+    const r=row.inlet_summary![side],mass=r.control==='mass'
+    const v=mass?r.mass_flow_kg_s!:r.u_mps,u=mass?'kg/s':'m/s'
+    return <small key={side} data-inlet={side} title={side+' '+r.T_in_K+' K · '+v+' '+u+(mass?' · '+r.u_mps+' m/s':'')}>
+      {side} {fmt(r.T_in_K)} K · {fmt(v)} {u}
+    </small>
+  })
+}
 function Summary({row}:{row:Entry}){
   const {eligibility:s,converged,Q}=row
   const {ok:good,notice}=displayGate(row.nu_only_applicability,converged,s.physical==='passed',
@@ -28,6 +42,7 @@ function Summary({row}:{row:Entry}){
     <span className="run-title"><b>#{row.number}</b><strong>{row.label}</strong></span>
     <small>{row.topology} · {fluidNames[row.fluid_A]}–{fluidNames[row.fluid_B]}</small>
     <small>{row.dimension}D · {row.actual_shape?.join('×')}</small>
+    <Inlets row={row}/>
     {row.state==='completed'?<>
       <span className="quantity" data-q={Q.value} title={Q.value==null?undefined:Q.value+' '+Q.unit}>Q {heat(Q.value)} {Q.unit}</span>
       <span className="run-badges">
@@ -42,6 +57,19 @@ function Summary({row}:{row:Entry}){
 export function HistoryRail({version,state,selected,paused,busy,editing,setup,select,toggle,close,rebuild}:Props){
   const {list,loading,error,refresh,undo}=state
   const hidden=list.visibility==='hidden', disabled=busy||editing||!version
+  const [pick,setPick]=useState<Entry[]>()
+  const [notice,note]=useState('')
+  const [saving,save]=useState(false)
+  useEffect(()=>{setPick(undefined);note('')},[list.visibility,list.index_revision])
+  async function download(){
+    if(!pick||saving||pick.length<2)return
+    save(true);note('')
+    try{
+      const out=await call<{label:string}|null>('export_metrics',{references:pick.map(reference)})
+      if(out){note('已保存 '+out.label);setPick(undefined)}
+    }catch(e){note(String(e))}
+    finally{save(false)}
+  }
   const action=hidden?'取消隐藏':'隐藏'
   return <nav aria-label="算例导航">
     {close && <button className="close-history" aria-label="收起历史" onClick={close}><X/></button>}
@@ -51,6 +79,13 @@ export function HistoryRail({version,state,selected,paused,busy,editing,setup,se
     <h3><History/>{hidden?'已隐藏':'运行历史'} <small>{list.total}</small></h3>
     <button className="history-filter" disabled={disabled||loading}
       onClick={()=>refresh(hidden?'visible':'hidden')}>{hidden?<Eye/>:<EyeOff/>}{hidden?'返回运行历史':'显示已隐藏'} <small>{list.other}</small></button>
+    {list.total>1&&<div className="history-export">
+      {pick?<><button disabled={saving} onClick={()=>{setPick(undefined);note('')}}>取消</button>
+        <button data-csv-save disabled={disabled||saving||pick.length<2} onClick={download}>导出 CSV ({pick.length})</button></>:
+        <button data-csv-pick disabled={disabled||loading} onClick={()=>{setPick([]);note('')}}>对比导出 CSV</button>}
+    </div>}
+    {pick&&<small className="export-pick">{pick.length?'基准 #'+pick[0].number:'按顺序选 2–4 项，首项为基准'}</small>}
+    {notice&&<small role="status">{notice}</small>}
     {undo && <div className="history-undo" role="status"><span>#{undo.number} {undo.hidden?'已隐藏':'已恢复'}</span>
       <button disabled={disabled} onClick={()=>toggle(undo)}>撤销</button></div>}
     <div className="history" aria-busy={loading}>
@@ -65,8 +100,11 @@ export function HistoryRail({version,state,selected,paused,busy,editing,setup,se
             title={`#${row.number} ${row.label} · ${row.topology} · ${row.actual_shape?.join('×')}`}>
             <Summary row={row}/>
           </button>
-          <button className="visibility" disabled={disabled||paused===row.job_id} aria-label={action+' #'+row.number}
-            title={action+' · 不删除结果文件'} onClick={()=>toggle(row)}>{hidden?<Eye/>:<EyeOff/>}</button>
+          {pick?completed&&<input className="pick-run" type="checkbox" aria-label={'对比 #'+row.number}
+            checked={pick.includes(row)} disabled={disabled||saving||!pick.includes(row)&&pick.length>=4}
+            onChange={e=>setPick(e.target.checked?[...pick,row]:pick.filter(x=>x!==row))}/>:
+          <button className="visibility"  disabled={disabled||paused===row.job_id} aria-label={action+' #'+row.number}
+            title={action+' · 不删除结果文件'} onClick={()=>toggle(row)}>{hidden?<Eye/>:<EyeOff/>}</button>}
         </div>
       })}
       {list.next_cursor&&<button className="more" disabled={disabled||loading} onClick={()=>refresh(list.visibility,true)}>加载更多</button>}
