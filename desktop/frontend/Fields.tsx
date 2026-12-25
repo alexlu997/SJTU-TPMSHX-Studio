@@ -161,7 +161,17 @@ export function Fields({f,probe,onPick,groups,capture,initial,onIssue,remember}:
   const [open,setOpen]=useState(false)
   const surface=mode!==3
   const [k,setK]=useState(remember?.k??initial?.k??Math.floor((f.shape[2]??1)/2))
-  useLayoutEffect(()=>{if(remember)Object.assign(remember,{map,mode,k,display,smooth})},[remember,map,mode,k,display,smooth])
+  useLayoutEffect(()=>{
+    if(!remember)return
+    Object.assign(remember,{map,mode,k,display,smooth})
+    // Only a live 3D view can pass its camera to a report round trip.
+    if(mode===3){
+      delete remember.position
+      delete remember.zoom
+      delete remember.axis
+      delete remember.fraction
+    }
+  },[remember,map,mode,k,display,smooth])
   const bounds=useRef<HTMLDivElement>(null),[w,setW]=useState(0)
   // Keep the same cell scale for two and three panels, even at the height limit.
   const ratio=span(f.axes[0])/span(f.axes[1]),n=sel===-1?phases.length:1
