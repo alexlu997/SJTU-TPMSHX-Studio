@@ -91,7 +91,7 @@ def open_thread(ui, tid):
     selector = f"""q('[data-thread="{tid}"] .rp-select:enabled')"""
     ui.until(selector)
     ui.js(selector + '.click()')
-    ui.until(ROOM + "&&q('.comparison')")
+    ui.until(ROOM + "&&q('.comparison')&&q('.rp-selected').dataset.thread==='" + tid + "'")
 
 
 def events(folder):

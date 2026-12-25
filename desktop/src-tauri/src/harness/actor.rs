@@ -7,10 +7,11 @@ use crate::{engine::Reply, workspace::paths, Session};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::State;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 #[derive(Default)]
 pub struct HarnessActor {
+    foreground: Mutex<()>,
     threads: Mutex<Gate>,
     asset_reads: tokio::sync::RwLock<()>,
     pending_figure: Mutex<Option<PendingFigure>>,
@@ -44,7 +45,7 @@ pub async fn report_threads(
     session: State<'_, Session>,
     actor: State<'_, HarnessActor>,
 ) -> Reply<Value> {
-    let mut gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let (_slot, mut gate) = actor.command().await?;
     let root = paths().v1.join("threads");
     let mut worker = session.current(generation).await?;
     let row = match action {
@@ -190,6 +191,12 @@ impl Drop for Slot<'_> {
     }
 }
 impl HarnessActor {
+    // Wait for a snapshot read. Reject a second user command before it can queue.
+    async fn command(&self) -> Reply<(MutexGuard<'_, ()>, MutexGuard<'_, Gate>)> {
+        let slot = self.foreground.try_lock().map_err(|_| BUSY)?;
+        Ok((slot, self.threads.lock().await))
+    }
+
     fn begin(&self, id: String) -> Reply<Slot<'_>> {
         if !super::valid_id(&id) {
             return Err("请求编号无效".into());
@@ -416,7 +423,7 @@ pub async fn report_send(
     generation: u32,
     message: Message,
 ) -> Reply<Value> {
-    let mut gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let (_slot, mut gate) = actor.command().await?;
     let slot = actor.begin(message.request_id.clone())?;
     drop(session.current(generation).await?);
     let (entry, key) = actor.credentials(&message.provider_id).await?;
@@ -466,7 +473,7 @@ pub async fn report_edit(
     proposal_hash: String,
     changes: Vec<Change>,
 ) -> Reply<Value> {
-    let mut gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let (_slot, mut gate) = actor.command().await?;
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
     let prior = gate
@@ -489,7 +496,7 @@ pub async fn report_approve(
     proposal_hash: String,
     token: String,
 ) -> Reply<Value> {
-    let mut gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let (_slot, mut gate) = actor.command().await?;
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
     let intent = gate.consume(&row, generation, &proposal_hash, &token, false)?;
@@ -504,7 +511,7 @@ pub async fn report_reconcile(
     hash: String,
     after_seq: Option<u64>,
 ) -> Reply<Value> {
-    let _gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let (_slot, _gate) = actor.command().await?;
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
     let mut w = session.current(generation).await?;
@@ -529,7 +536,7 @@ pub async fn report_pick(
     hash: String,
     references: Vec<Reference>,
 ) -> Reply<()> {
-    let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let (_slot, gate) = actor.command().await?;
     let row = current(&paths().v1.join("threads"), &id, &hash)?;
     if gate.peek(&row, generation).is_some() {
         return Err("请先处理当前提案".into());
@@ -548,7 +555,7 @@ pub async fn report_compare(
     hash: String,
     references: Vec<Reference>,
 ) -> Reply<Value> {
-    let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let (_slot, gate) = actor.command().await?;
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
     if gate.peek(&row, generation).is_some() {
@@ -573,7 +580,7 @@ pub async fn report_seal(
     hash: String,
     reference: Reference,
 ) -> Reply<Value> {
-    let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let (_slot, gate) = actor.command().await?;
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
     if gate.peek(&row, generation).is_some() {
@@ -661,7 +668,7 @@ pub async fn report_prepare_figure(
     }
     let root = paths().v1.join("threads");
     let set = {
-        let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+        let gate = actor.threads.lock().await;
         let row = current(&root, &req.id, &req.hash)?;
         if gate.peek(&row, req.generation).is_some() {
             return Err(BUSY.into());
@@ -676,7 +683,7 @@ pub async fn report_prepare_figure(
     })
     .await
     .map_err(|_| super::IO)??;
-    let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let gate = actor.threads.lock().await;
     let row = current(&root, &req.id, &req.hash)?;
     if gate.peek(&row, req.generation).is_some() {
         return Err(BUSY.into());
@@ -700,7 +707,7 @@ pub async fn report_publish_figure(
     session: State<'_, Session>,
     actor: State<'_, HarnessActor>,
 ) -> Reply<Value> {
-    let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let (_slot, gate) = actor.command().await?;
     let mut pending = actor.pending_figure.lock().await;
     let entry = pending
         .take_if(|p| p.ticket == ticket && p.request.generation == generation)
@@ -746,4 +753,23 @@ pub async fn report_read_figure(
     drop(_readers);
     drop(session.current(generation).await?);
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tokio::test]
+async fn foreground_waits_for_a_snapshot_but_rejects_duplicate_commands() {
+    let actor = HarnessActor::default();
+    let read = actor.threads.lock().await;
+    let pending = actor.command();
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("snapshot still owns the journal"),
+        _ = tokio::task::yield_now() => {},
+    }
+    assert!(matches!(actor.command().await,Err(e) if e==BUSY));
+    drop(read);
+    let command = pending.await.unwrap();
+    assert!(matches!(actor.command().await,Err(e) if e==BUSY));
+    drop(command);
+    assert!(actor.command().await.is_ok());
 }
