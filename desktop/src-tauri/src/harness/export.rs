@@ -1,0 +1,900 @@
+//! Freeze a hash-checked prefix. Templates only receive typed blocks.
+use super::{
+    assets, claims, comparison, context,
+    document::{self, INVALID},
+    events::Kind,
+    html,
+    journal::{self, Summary},
+    markdown,
+};
+use crate::{engine::Reply, save::SaveKind, Session};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Format {
+    Html,
+    Markdown,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Options {
+    pub id: String,
+    pub hash: String,
+    through_seq: u64,
+    format: Format,
+    include_prompts: bool,
+    include_ai_notes: bool,
+    include_incomplete_appendix: bool,
+    embed_png: bool,
+}
+impl Options {
+    pub fn kind(&self) -> SaveKind {
+        match self.format {
+            Format::Html => SaveKind::ReportHtml,
+            Format::Markdown => SaveKind::ReportMarkdown {
+                embed_png: self.embed_png,
+            },
+        }
+    }
+}
+pub struct Picture {
+    pub caption: String,
+    pub digest: String,
+    pub encoded: Option<std::sync::Arc<str>>,
+}
+pub enum Block {
+    Chapter(String),
+    Heading(String),
+    Text(String),
+    Foot(String),
+    Table(Vec<&'static str>, Vec<Vec<String>>),
+    Pair(Vec<Picture>),
+}
+use Block::*;
+#[derive(Default)]
+pub struct ReportDocument {
+    pub blocks: Vec<Block>,
+    pub status: &'static str,
+    pub recorded: String,
+    chapters: usize,
+    figures: usize,
+    missing: usize,
+    withheld: usize,
+    excess: usize,
+}
+pub struct Output {
+    pub meta: Value,
+    pub bytes: Vec<u8>,
+}
+impl Output {
+    pub fn ready(&self) -> Reply<()> {
+        if self.meta["over_limit"] == true {
+            return Err("文件超限，请缩小记录范围或改用纯文本 Markdown".into());
+        }
+        if self.bytes.is_empty() {
+            return Err("没有可导出的章节，请选择需要的内容".into());
+        }
+        Ok(())
+    }
+}
+
+const HIDDEN: &str = "〔含敏感内容，已省略〕";
+const CHECKED: &str = "原件已复核";
+const ARCHIVED: &str = "历史快照，原件未复核";
+pub const READER: &str = "部分 Markdown 阅读器不显示内嵌图片。打印请使用 HTML 印刷版。";
+
+// Reject the entire passage when its boundaries are ambiguous.
+fn passage(s: &str) -> String {
+    let clean:String=s.chars().filter(|&c|!matches!(c,'\u{ad}'|'\u{61c}'|'\u{180e}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'|'\u{e0000}'..='\u{e007f}')).collect();
+    let text = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let low = text.to_lowercase();
+    let user = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
+    if !context::safe(&text)
+        || (!user.is_empty() && low.contains(&user))
+        || [
+            "www.",
+            "http:",
+            "https:",
+            "ftp:",
+            "api key",
+            "private key",
+            "access_key",
+            "reasoning content",
+            "panic at",
+            "panicked at",
+            "stacktrace",
+            "stack backtrace",
+            "localhost",
+            "developer message",
+            "javascript:",
+            "data:",
+            "mailto:",
+            "apikey",
+            "password",
+            "authorization",
+            "token",
+            "proxy",
+            "system prompt",
+            "system:",
+            "stack trace",
+            "traceback",
+            "tool_calls",
+            "onerror",
+            "<script",
+            "<iframe",
+            "<object",
+            "密钥",
+            "密码",
+            "系统提示",
+        ]
+        .iter()
+        .any(|s| low.contains(s))
+        || text.chars().any(|c| c.is_control())
+        || text.contains(['@', '\\', '<', '>'])
+        || text
+            .replace("m/s", "")
+            .replace("kg/s", "")
+            .replace("W/m", "")
+            .contains('/')
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+            .any(|s| s.len() >= 20)
+        || text
+            .split('.')
+            .skip(1)
+            .any(|p| p.starts_with(|c: char| c.is_ascii_alphabetic()))
+    {
+        return HIDDEN.into();
+    }
+    if text.starts_with(['=', '+', '-']) {
+        format!("’{text}")
+    } else {
+        text
+    }
+}
+fn quoted(msg: &Value, sets: &HashMap<u64, Value>) -> Reply<String> {
+    let Some(parts) = msg["segments"].as_array() else {
+        return Ok(passage(msg["text"].as_str().ok_or(INVALID)?));
+    };
+    let mut text = String::new();
+    for part in parts {
+        if let Some(s) = part["text"].as_str() {
+            text.push_str(s);
+            continue;
+        }
+        let r = &part["reference"];
+        let set = sets
+            .get(&r["seq"].as_u64().ok_or(INVALID)?)
+            .ok_or(INVALID)?;
+        if r["fact_set_id"] != set["id"] {
+            return Err(INVALID.into());
+        }
+        let run = set["runs"]
+            .get(r["column"].as_u64().ok_or(INVALID)? as usize)
+            .ok_or(INVALID)?;
+        let k = r["metric"].as_str().ok_or(INVALID)?;
+        let m = claims::metric(run, k).ok_or(INVALID)?;
+        text.push_str(&format!(
+            "〔#{} · {} {} {}〕",
+            run["number"],
+            k,
+            m["value"],
+            m["unit"].as_str().ok_or(INVALID)?
+        ));
+    }
+    Ok(passage(&text))
+}
+fn shape(v: &Value) -> Reply<String> {
+    let dims = v.as_array().ok_or(INVALID)?;
+    if !(2..=3).contains(&dims.len()) || !dims.iter().all(Value::is_u64) {
+        return Err(INVALID.into());
+    }
+    Ok(dims
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join(" × "))
+}
+fn num(v: &Value) -> Reply<String> {
+    v.as_number()
+        .map(ToString::to_string)
+        .ok_or_else(|| INVALID.into())
+}
+fn gate(v: &Value) -> &'static str {
+    match v.as_bool() {
+        Some(true) => "通过",
+        Some(false) => "未通过",
+        None => "未核实",
+    }
+}
+fn check_core(r: &Value) -> Reply<()> {
+    let flags = ["converged", "physics_ok", "applicability_ok"];
+    if !matches!(r["topology"].as_str(), Some("Gyroid" | "Diamond"))
+        || r["result_id"].as_str().is_none_or(|s| !super::valid_id(s))
+        || flags
+            .iter()
+            .any(|k| !r.get(*k).is_some_and(|v| v.is_boolean() || v.is_null()))
+        || !r["reasons"].is_array()
+        || r["eligibility"] == "eligible" && !comparison::eligible(r)
+        || !r["cell_count"].is_u64()
+        || !r["geometry"].is_object()
+        || !r["ports"].is_object()
+        || r["cell_count"].as_u64()
+            != r["actual_shape"]
+                .as_array()
+                .and_then(|arr| arr.iter().try_fold(1u64, |n, v| n.checked_mul(v.as_u64()?)))
+        || r["nu_only_applicability"] == true
+            && (r["eligibility"] != "rejected"
+                || r["applicability_ok"] != false
+                || !comparison::eligible(r))
+    {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
+const NAMES: [&str; 6] = [
+    "换热量 Q",
+    "A 出口温度",
+    "B 出口温度",
+    "A 压降",
+    "B 压降",
+    "能量不平衡率",
+];
+fn run_blocks(r: &Value, blocks: &mut Vec<Block>) -> Reply<()> {
+    let n = &r["number"];
+    let nu = r["nu_only_applicability"] == true;
+    let verdict = if comparison::eligible(r) {
+        "通过计算门槛"
+    } else if r["eligibility"] == "rejected" {
+        "不可用于设计"
+    } else {
+        "未核实"
+    };
+    blocks.push(Heading(format!(
+        "#{n} · {}D {}　{}",
+        r["dimension"],
+        r["topology"].as_str().ok_or(INVALID)?,
+        verdict
+    )));
+    let g = &r["geometry"];
+    let mut sizes = vec![num(&g["L_dom_m"])?, num(&g["H_dom_m"])?];
+    if r["dimension"] == 3 {
+        sizes.push(num(&g["Lz_m"])?)
+    }
+    blocks.push(Text(format!(
+        "外域 {} m　胞元 {} mm　壁厚 {} mm　导热系数 {} W/(m·K)",
+        sizes.join(" × "),
+        num(&g["L_cell_mm"])?,
+        num(&g["t_wall_mm"])?,
+        num(&g["k_s_W_mK"])?
+    )));
+    blocks.push(Text(format!(
+        "请求网格 {}　实际网格 {}（{} 单元）",
+        shape(&r["requested_shape"])?,
+        shape(&r["actual_shape"])?,
+        num(&r["cell_count"])?
+    )));
+    let mut input = vec![];
+    for side in ["A", "B"] {
+        let v = &r["inlets"][side];
+        let flow = match v["control"].as_str() {
+            Some("mass") => format!("质量流量 {} kg/s", num(&v["mass_flow_kg_s"])?),
+            Some("velocity") => "速度".into(),
+            _ => return Err(INVALID.into()),
+        };
+        let name = match v["type"].as_str() {
+            Some("air") => "空气",
+            Some("water") => "水",
+            Some("sco2") => "sCO₂",
+            Some("co2") => "CO₂",
+            _ => return Err(INVALID.into()),
+        };
+        input.push(vec![
+            format!("{side} · {name}"),
+            flow,
+            num(&v["T_in_K"])?,
+            num(&v["P_in_Pa"])?,
+            num(&v["u_mps"])?,
+            ["+X", "−X", "+Y", "−Y", "+Z", "−Z"]
+                .get(r["ports"][side]["dir"].as_u64().ok_or(INVALID)? as usize)
+                .ok_or(INVALID)?
+                .to_string(),
+        ]);
+    }
+    blocks.push(Table(
+        vec![
+            "工质",
+            "控制方式",
+            "入口温度 / K",
+            "压力 / Pa",
+            "速度 / m/s",
+            "流向",
+        ],
+        input,
+    ));
+    for side in ["A", "B"] {
+        let port = &r["ports"][side];
+        let mut widths = Vec::new();
+        for (key, name) in [
+            ("in_ctr", "入口中心"),
+            ("in_w", "入口宽"),
+            ("out_ctr", "出口中心"),
+            ("out_w", "出口宽"),
+            ("in_z_ctr", "入口第二轴中心"),
+            ("in_z_w", "入口第二轴宽"),
+            ("out_z_ctr", "出口第二轴中心"),
+            ("out_z_w", "出口第二轴宽"),
+        ] {
+            if port[key].is_number() {
+                widths.push(format!("{name} {}", num(&port[key])?))
+            }
+        }
+        if !widths.is_empty() {
+            blocks.push(Foot(format!("{side} 端口（m）　{}", widths.join("　"))))
+        }
+    }
+    let mut metrics = vec![];
+    for (k, name) in comparison::METRICS.into_iter().zip(NAMES) {
+        let m = &r["metrics"][k];
+        metrics.push(vec![
+            name.into(),
+            if m["value"].is_null() {
+                "不可用".into()
+            } else {
+                num(&m["value"])?
+            },
+            m["unit"].as_str().ok_or(INVALID)?.into(),
+        ]);
+    }
+    blocks.push(Table(vec!["求解指标", "原值", "单位"], metrics));
+    let orig = r["eligibility"].as_str().ok_or(INVALID)?;
+    blocks.push(Text(format!(
+        "收敛{}　物理{}　适用范围{}。计算核查不代表实验验证。",
+        gate(&r["converged"]),
+        gate(&r["physics_ok"]),
+        if nu {
+            "通过"
+        } else {
+            gate(&r["applicability_ok"])
+        }
+    )));
+    let reasons = r["reasons"]
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .map(|s| match s.as_str() {
+            Some("physical") => "物理",
+            Some("model_scope") => "模型适用域",
+            Some("applicability") => "适用范围",
+            Some("convergence") => "收敛",
+            Some("execution") => "执行",
+            _ => "其他核查",
+        })
+        .collect::<Vec<_>>()
+        .join("、");
+    blocks.push(Foot(format!(
+        "#{n} 原始资格 {orig} · 原始适用范围{}{}{}",
+        gate(&r["applicability_ok"]),
+        if reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" · {reasons}")
+        },
+        if nu {
+            "。桌面判定仅忽略 Nu 关联式范围超限。"
+        } else {
+            ""
+        }
+    )));
+    blocks.push(Foot(format!(
+        "尝试 {} · 构建 {} · 配置 {} · 求解设置 {}",
+        r["attempt_no"],
+        &r["build_sha256"].as_str().ok_or(INVALID)?[..12],
+        &r["config_sha256"].as_str().ok_or(INVALID)?[..12],
+        &r["settings_sha256"].as_str().ok_or(INVALID)?[..12]
+    )));
+    for (k, name) in [("result_sha256", "结果"), ("metrics_sha256", "指标")] {
+        blocks.push(Foot(format!(
+            "#{n} {name} SHA-256　{}",
+            r[k].as_str().ok_or(INVALID)?
+        )));
+    }
+    Ok(())
+}
+
+fn differences(set: &Value, blocks: &mut Vec<Block>) -> Reply<()> {
+    let d = &set["comparison"];
+    if d.is_null() {
+        return Ok(());
+    }
+    blocks.push(Heading(format!("派生对比 · 基准 #{}", d["baseline"])));
+    blocks.push(Text("差值为目标减基准，相对变化以基准为分母。能量不平衡率差值用百分点表示。多因素同时变化时，不可归因于单一因素。".into()));
+    for (i, col) in d["columns"]
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .enumerate()
+        .skip(1)
+    {
+        let changed = col["changed_factors"]
+            .as_array()
+            .ok_or(INVALID)?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("、");
+        blocks.push(Text(format!(
+            "#{}　差异项 · {}",
+            col["number"],
+            if changed.is_empty() {
+                "未发现"
+            } else {
+                &changed
+            }
+        )));
+        let mut rows = vec![];
+        for (key, name) in NAMES.into_iter().enumerate() {
+            let c = &d["rows"][key]["cells"][i];
+            let unit = if key == 5 {
+                "百分点"
+            } else {
+                set["runs"][i]["metrics"][comparison::METRICS[key]]["unit"]
+                    .as_str()
+                    .ok_or(INVALID)?
+            };
+            let reason = c["reason"].as_str().ok_or(INVALID)?;
+            let delta = if c["delta"].is_null() {
+                "—".into()
+            } else {
+                format!("{} {unit}", num(&c["delta"])?)
+            };
+            rows.push(vec![
+                name.into(),
+                delta,
+                if reason.is_empty() {
+                    format!("{} %", num(&c["relative_pct"])?)
+                } else {
+                    reason.into()
+                },
+            ]);
+        }
+        blocks.push(Table(vec!["指标", "差值", "相对变化 / 限制"], rows));
+    }
+    Ok(())
+}
+
+fn date(ms: u64) -> Reply<String> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FileTimeToSystemTime(file: *const FILETIME, system: *mut SYSTEMTIME) -> i32;
+    }
+    let ticks = ms
+        .checked_add(11644473600000)
+        .and_then(|t| t.checked_mul(10000))
+        .ok_or(INVALID)?;
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut d = SYSTEMTIME::default();
+    if unsafe { FileTimeToSystemTime(&file, &mut d) } == 0 {
+        return Err(INVALID.into());
+    }
+    Ok(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        d.wYear, d.wMonth, d.wDay, d.wHour, d.wMinute
+    ))
+}
+
+fn base64(png: &[u8]) -> Reply<String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptBinaryToStringA, CRYPT_STRING_BASE64, CRYPT_STRING_NOCRLF,
+    };
+    let mut buf = vec![0; png.len().div_ceil(3) * 4 + 1];
+    let mut n = buf.len() as u32;
+    if unsafe {
+        CryptBinaryToStringA(
+            png.as_ptr(),
+            png.len() as u32,
+            CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+            buf.as_mut_ptr(),
+            &mut n,
+        )
+    } == 0
+        || n as usize + 1 != buf.len()
+    {
+        return Err(assets::BAD.into());
+    }
+    buf.pop();
+    String::from_utf8(buf).map_err(|_| assets::BAD.into())
+}
+
+fn caption(seq: u64, v: &Value, r: &Value) -> Reply<String> {
+    let (quantity, unit) = match v["quantity"].as_str() {
+        Some("temperature") => ("温度", "K"),
+        Some("pressure") => ("压力", "Pa"),
+        Some("speed") => ("速度", "m/s"),
+        _ => return Err(assets::BAD.into()),
+    };
+    let phase = ["流体 A", "流体 B", "固体 S"][v["phase"].as_u64().ok_or(assets::BAD)? as usize];
+    let mode = if r["dimension"] == 2 {
+        "平面".into()
+    } else if v["mode"] == 3 {
+        format!("切片 z = {} m", num(&v["z_m"])?)
+    } else {
+        ["外表面", "晶格", "剖切"][v["mode"].as_u64().ok_or(assets::BAD)? as usize].to_string()
+    };
+    Ok(format!(
+        "图 {seq} · #{} {phase}{quantity} · {mode} · 独立量程 {} 至 {} {unit}",
+        r["number"],
+        num(&v["limits"][0])?,
+        num(&v["limits"][1])?
+    ))
+}
+
+fn origin(card: &Value) -> String {
+    let mut sources = vec![];
+    for (key, name) in [
+        ("fluid_A.T_in_K", "A 温度"),
+        ("fluid_A.P_in_Pa", "A 压力"),
+        ("fluid_A.u_mps", "A 速度"),
+        ("fluid_A.mass_flow_kg_s", "A 流量"),
+        ("fluid_B.T_in_K", "B 温度"),
+        ("fluid_B.P_in_Pa", "B 压力"),
+        ("fluid_B.u_mps", "B 速度"),
+        ("fluid_B.mass_flow_kg_s", "B 流量"),
+        ("geometry.L_cell_mm", "胞元"),
+        ("geometry.t_wall_mm", "壁厚"),
+        ("solver.Nx", "网格"),
+    ] {
+        if let Some(s @ ("你说的" | "你改的" | "自动推荐" | "预设补全")) =
+            card["sources"][key]["origin"].as_str()
+        {
+            sources.push(format!("{name} · {s}"))
+        }
+    }
+    sources.join("，")
+}
+fn compile(
+    root: &Path,
+    row: &Summary,
+    opts: &Options,
+    sets: HashMap<u64, Value>,
+    status: &'static str,
+) -> Reply<Output> {
+    let embed = matches!(opts.format, Format::Html) || opts.embed_png;
+    let cap = opts.kind().info().2;
+    let mut doc = ReportDocument {
+        status,
+        chapters: sets.len(),
+        ..Default::default()
+    };
+    let mut encoded = 0;
+    // Repeated events can name the same file. Verify each distinct image once per freeze.
+    let mut files: HashMap<(String, u64, u64, u64), Option<std::sync::Arc<str>>> = HashMap::new();
+    let mut images: HashMap<u64, Vec<Picture>> = HashMap::new();
+    let mut appendix = vec![];
+    let mut conversations = vec![];
+    let mut proposals = HashMap::new();
+    let mut approvals = HashMap::new();
+    let mut sources = HashMap::new();
+    let mut pending = HashSet::new();
+    let mut proposal_seq = None;
+    let finished: HashSet<_> = sets
+        .values()
+        .flat_map(|s| s["runs"].as_array().unwrap())
+        .map(|r| &r["job_id"])
+        .collect();
+    let mut unanswered = None;
+    let mut last = 0;
+    for event in row.events.iter().take(opts.through_seq as usize) {
+        let seq = event.seq;
+        last = event.utc_ms;
+        let e = || journal::data(event);
+        match event.kind {
+            Kind::User | Kind::Assistant => {
+                let user = event.kind == Kind::User;
+                unanswered = if user { Some(seq) } else { None };
+                if user && opts.include_prompts || !user && opts.include_ai_notes {
+                    let text = quoted(&e()?, &sets)?;
+                    doc.withheld += usize::from(text == HIDDEN);
+                    let name = if user {
+                        "用户提问引文"
+                    } else {
+                        "AI 解读（未核验）"
+                    };
+                    conversations.push(Heading(format!("{name} · 记录 {seq}")));
+                    conversations.push(Text(text));
+                }
+            }
+            Kind::Error | Kind::Cancelled => {
+                unanswered = None;
+                appendix.push((
+                    seq,
+                    if event.kind == Kind::Cancelled {
+                        "已取消"
+                    } else {
+                        "未完成，发生错误"
+                    },
+                ));
+            }
+            Kind::Proposal => {
+                unanswered = None;
+                let card = e()?;
+                if let Some(key) = card["proposal_hash"].as_str() {
+                    proposal_seq = Some(seq);
+                    proposals.insert(key.to_owned(), origin(&card));
+                }
+            }
+            Kind::Approved => {
+                proposal_seq = None;
+                pending.insert(seq);
+                let a = e()?;
+                let label = if a["automatic"] == true {
+                    "自动求解"
+                } else {
+                    "确认后求解"
+                };
+                let source = proposals
+                    .remove(a["proposal_hash"].as_str().ok_or(INVALID)?)
+                    .unwrap_or_default();
+                approvals.insert(
+                    a["request_id"].as_str().ok_or(INVALID)?.to_owned(),
+                    (seq, format!("{label}　{source}")),
+                );
+            }
+            Kind::Binding => {
+                let b = e()?;
+                if let Some((s, src)) = approvals.remove(b["request_id"].as_str().ok_or(INVALID)?) {
+                    pending.remove(&s);
+                    sources.insert(b["job_id"].as_str().ok_or(INVALID)?.to_owned(), src);
+                }
+                if !finished.contains(&b["job_id"]) {
+                    appendix.push((seq, "已提交，未封存完成结果"))
+                }
+            }
+            Kind::Evidence => unanswered = None,
+            Kind::Figure => {
+                let data = e()?;
+                let f = assets::parse(row, &data)?;
+                let set = sets.get(&f.evidence_seq).ok_or(INVALID)?;
+                let mut label = caption(seq, &data["view"], &set["runs"][f.column])?;
+                let digest = data["png_sha256"].as_str().ok_or(INVALID)?.to_owned();
+                let bytes = data["bytes"].as_u64().ok_or(INVALID)?;
+                let key = (
+                    digest.clone(),
+                    bytes,
+                    data["width"].as_u64().ok_or(INVALID)?,
+                    data["height"].as_u64().ok_or(INVALID)?,
+                );
+                let n = if embed {
+                    (bytes as usize).div_ceil(3) * 4
+                } else {
+                    0
+                };
+                let entry = match files.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(match assets::read(root, &row.id, &f) {
+                            Ok(bytes) if n > 0 && encoded + n <= cap => {
+                                Some(base64(&bytes)?.into())
+                            }
+                            Ok(_) => Some("".into()),
+                            Err(_) => None,
+                        })
+                    }
+                };
+                let png = if let Some(data) = entry {
+                    doc.figures += 1;
+                    encoded += n;
+                    if encoded > cap {
+                        doc.excess += n;
+                        None
+                    } else if embed {
+                        Some(data.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    doc.missing += 1;
+                    label.push_str(" · 图件缺失或损坏，未嵌入");
+                    None
+                };
+                images.entry(f.evidence_seq).or_default().push(Picture {
+                    caption: label,
+                    digest,
+                    encoded: png,
+                });
+            }
+            _ => {}
+        }
+    }
+    doc.recorded = format!("截至记录 {} · {}", opts.through_seq, date(last)?);
+    if matches!(opts.format, Format::Markdown) && embed {
+        doc.blocks.push(Foot(READER.into()))
+    }
+    for e in row
+        .events
+        .iter()
+        .take(opts.through_seq as usize)
+        .filter(|e| e.kind == Kind::Evidence)
+    {
+        let set = &sets[&e.seq];
+        doc.blocks
+            .push(Chapter(format!("求解器核验事实 · 记录 {}", e.seq)));
+        doc.blocks.push(Foot(format!(
+            "{} · 证据 SHA-256　{}",
+            date(e.utc_ms)?,
+            set["id"].as_str().ok_or(INVALID)?
+        )));
+        for r in set["runs"].as_array().ok_or(INVALID)? {
+            run_blocks(r, &mut doc.blocks)?;
+            if let Some(src) = sources.get(r["job_id"].as_str().ok_or(INVALID)?) {
+                doc.blocks.push(Foot(src.clone()))
+            }
+        }
+        differences(set, &mut doc.blocks)?;
+        if let Some(pics) = images.remove(&e.seq) {
+            doc.blocks.push(Heading("场图与图注".into()));
+            let mut iter = pics.into_iter();
+            loop {
+                let pair: Vec<_> = iter.by_ref().take(2).collect();
+                if pair.is_empty() {
+                    break;
+                }
+                doc.blocks.push(Pair(pair));
+            }
+        } else {
+            doc.blocks.push(Foot("此记录未生成场图。".into()))
+        }
+    }
+    if !conversations.is_empty() {
+        doc.chapters += 1;
+        doc.blocks.push(Chapter("对话摘录".into()));
+        doc.blocks.extend(conversations);
+    }
+    if opts.include_incomplete_appendix {
+        if let Some(s) = proposal_seq {
+            appendix.push((s, "提案未确认"))
+        }
+        appendix.extend(pending.into_iter().map(|s| (s, "提案或审批未完成")));
+        if let Some(s) = unanswered {
+            appendix.push((s, "尚未收到回复"))
+        }
+        if !appendix.is_empty() {
+            appendix.sort_unstable();
+            doc.chapters += 1;
+            doc.blocks.push(Chapter("附录 · 未完成或已取消记录".into()));
+            for (seq, s) in appendix {
+                doc.blocks.push(Text(format!("记录 {seq} · {s}")))
+            }
+        }
+    }
+    let data = if doc.chapters == 0 {
+        String::new()
+    } else {
+        match opts.format {
+            Format::Html => html::render(&doc),
+            Format::Markdown => markdown::render(&doc),
+        }
+    };
+    let size = data.len() + doc.excess;
+    Ok(Output {
+        meta: json!({"format":"ReportDocument/v1","status":status,"chapters":doc.chapters,"figures":doc.figures,"missing":doc.missing,"withheld":doc.withheld,"bytes":size,"limit":cap,"over_limit":size>cap}),
+        bytes: if size > cap {
+            vec![]
+        } else {
+            data.into_bytes()
+        },
+    })
+}
+
+pub async fn freeze(
+    root: &Path,
+    mut row: Summary,
+    opts: Options,
+    session: &Session,
+    generation: u32,
+) -> Reply<Output> {
+    if opts.through_seq == 0 || opts.through_seq > row.seq {
+        return Err("请选择有效的记录范围".into());
+    }
+    row.events.truncate(opts.through_seq as usize);
+    let mut sets = HashMap::new();
+    let mut status = "没有封存结果";
+    let mut checked = HashMap::new();
+    for e in row.events.iter().filter(|e| e.kind == Kind::Evidence) {
+        let set = journal::data(e)?;
+        if sets.is_empty() {
+            status = CHECKED
+        }
+        for r in set["runs"].as_array().ok_or(INVALID)? {
+            check_core(r)?;
+            let key = r["job_id"].as_str().ok_or(INVALID)?.to_owned();
+            if let Some(prev) = checked.get(&key) {
+                if prev != r {
+                    return Err(INVALID.into());
+                }
+                continue;
+            }
+            let mut w = session.current(generation).await?;
+            match document::reference(r)?.read(&mut w).await {
+                Ok(fresh) => {
+                    if document::snapshot(fresh) != *r {
+                        return Err(INVALID.into());
+                    }
+                }
+                Err(e)
+                    if e.ends_with("history.missing）") || e.ends_with("history.not_found）") =>
+                {
+                    status = ARCHIVED
+                }
+                _ => {
+                    return Err(format!(
+                        "#{} 原件身份、摘要或记录不一致，无法导出。请检查运行历史。",
+                        r["number"]
+                    ))
+                }
+            }
+            checked.insert(key, r.clone());
+        }
+        sets.insert(e.seq, set);
+    }
+    let root = root.to_owned();
+    tauri::async_runtime::spawn_blocking(move || compile(&root, &row, &opts, sets, status))
+        .await
+        .map_err(|_| INVALID)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_text_and_clock() {
+        for s in [
+            "E:\\users\\x",
+            "b\u{200b}earer xyz",
+            "javascript:alert(0)",
+            "/tmp/a",
+            "sk-\u{2066}test",
+            "proxy https://example.org",
+            "reasoning_content",
+            "x.example.org",
+            "<script>",
+            "Traceback",
+        ] {
+            assert_eq!(passage(s), HIDDEN)
+        }
+        assert_eq!(passage("入口 22 m/s\n水温 27 ℃"), "入口 22 m/s 水温 27 ℃");
+        assert_eq!(base64(b"1234").unwrap(), "MTIzNA==");
+        assert_eq!(date(0).unwrap(), "1970-01-01 00:00 UTC");
+    }
+    #[test]
+    fn sealed_reference_has_no_model_value() {
+        let set = json!({"id":"set","runs":[{"number":4,"metrics":{"Q":{"value":-1.25,"unit":"W","status":"available"}}}]});
+        let sets = HashMap::from([(3, set)]);
+        let mut message = json!({"text":"999 W","segments":[{"text":"结果 "},{"reference":{"seq":3,"column":0,"metric":"Q","fact_set_id":"set"}}]});
+        assert_eq!(quoted(&message, &sets).unwrap(), "结果 〔#4 · Q -1.25 W〕");
+        message["segments"][1]["reference"]["fact_set_id"] = json!("other");
+        assert!(quoted(&message, &sets).is_err());
+    }
+    #[test]
+    fn fixed_budgets() {
+        for (k, n) in [
+            (SaveKind::ReportHtml, 32),
+            (SaveKind::ReportMarkdown { embed_png: false }, 4),
+            (SaveKind::ReportMarkdown { embed_png: true }, 32),
+        ] {
+            assert_eq!(k.info().2, n << 20);
+        }
+        assert!(serde_json::from_value::<Options>(json!({"id":"x","hash":"y","through_seq":2,"format":"html","embed_png":false,"include_prompts":false,"include_ai_notes":false,"include_incomplete_appendix":false,"path":"x"})).is_err());
+    }
+}

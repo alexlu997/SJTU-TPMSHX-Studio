@@ -6,6 +6,7 @@ import type {HistoryState} from '../workbench/useHistory'
 import {ThreadList} from './ThreadList'
 import {Welcome} from './Welcome'
 import {Result,type RunProps} from './Result'
+import {Export} from './Export'
 import {Settings} from './Settings'
 import {Composer} from './Composer'
 import {Proposal} from './Proposal'
@@ -164,6 +165,8 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
     <TopBar mode="report" change={workbench} activity={activity}
       rail={narrow?{count:items.filter(t=>!t.hidden).length,open:()=>showRail(true)}:undefined}>
       {narrow&&<strong className="rp-title">{current?.status==='active'?current.title:current?'未命名报告':'我的报告'}</strong>}
+      {current&&<Export doc={doc} disabled={busy||!session||!doc||home||!!head||!!current.hidden||!!current.health&&current.health!=='ok'}
+        reason={current.health&&current.health!=='ok'?'报告日志异常，无法导出':home?'报告暂无内容':undefined}/>}
     </TopBar>
     {!narrow?sidebar:drawer&&<Drawer side="left" label="我的报告" close={()=>showRail(false)}>{sidebar}</Drawer>}
     <div className={home?'rp-body':'rp-body rp-reading'}>

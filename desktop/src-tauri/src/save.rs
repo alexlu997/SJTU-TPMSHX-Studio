@@ -18,12 +18,20 @@ pub enum SaveKind {
     CaseJson,
     ResultPng,
     MetricsCsv,
+    ReportHtml,
+    ReportMarkdown { embed_png: bool },
 }
 impl SaveKind {
-    fn info(self) -> (&'static str, &'static str, usize) {
+    pub(crate) fn info(self) -> (&'static str, &'static str, usize) {
         match self {
             Self::CaseJson => ("json", "算例 JSON", 1 << 20),
             Self::ResultPng => ("png", "场图 PNG", 16 << 20),
+            Self::ReportHtml => ("html", "报告 HTML", 32 << 20),
+            Self::ReportMarkdown { embed_png } => (
+                "md",
+                "报告 Markdown",
+                if embed_png { 32 << 20 } else { 4 << 20 },
+            ),
             Self::MetricsCsv => ("csv", "指标 CSV", 2 << 20),
         }
     }

@@ -147,3 +147,24 @@
 .figure-host.staging main {height:100%}
 .figure-host.inspecting .scroll {overflow:auto}
 .figure-host .result-save {display:none}
+
+.app-bar .rp-export {margin-left:auto;flex:none;border:1px solid var(--border-panel);font-weight:500}
+.rp-modal.export-dialog {width:min(484px,95vw);max-height:calc(100vh - 32px)}
+.export-dialog fieldset {border:0;padding:6px 22px 12px;margin:14px 0 0}
+.export-dialog fieldset+fieldset {margin-top:0}
+.export-dialog legend {padding:0;font-weight:600;color:var(--text-primary)}
+.export-dialog label {display:flex;align-items:center;gap:9px;min-height:30px;cursor:pointer}
+.export-dialog input {width:16px;height:16px;margin:0;accent-color:var(--accent-focus)}
+.export-dialog select {height:31px;background:white;border:1px solid var(--border-panel);border-radius:5px;color:inherit;font:inherit;padding:0 7px}
+.export-dialog label:has(select) {margin:0 0 5px}
+.export-dialog .export-images {margin-left:25px}
+.export-dialog p {margin:3px 0;color:var(--text-secondary);font-size:13px}
+.export-stats {background:#f2f6fb;color:var(--text-secondary);font-size:13px;padding:12px 22px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.export-stats strong {color:#874511;margin-right:12px}
+.export-stats strong[data-verified=true],.export-stats [data-export-done] {color:#056547}
+.export-dialog .rp-actions {justify-content:flex-end}
+@media(max-height:650px){
+  .export-dialog fieldset {padding-block:1px 6px;margin-top:8px}
+  .export-dialog label {min-height:26px}
+  .export-stats {padding-block:8px}
+}

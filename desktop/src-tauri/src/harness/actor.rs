@@ -755,6 +755,58 @@ pub async fn report_read_figure(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+async fn export_snapshot(
+    actor: &HarnessActor,
+    session: &Session,
+    generation: u32,
+    request: super::export::Options,
+) -> Reply<super::export::Output> {
+    drop(session.current(generation).await?);
+    let _gate = actor.threads.lock().await;
+    let root = paths().v1.join("threads");
+    let row = current(&root, &request.id, &request.hash)?;
+    let out = super::export::freeze(&root, row, request, session, generation).await?;
+    drop(session.current(generation).await?);
+    Ok(out)
+}
+#[tauri::command]
+pub async fn report_export_preview(
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+    generation: u32,
+    request: super::export::Options,
+) -> Reply<Value> {
+    Ok(export_snapshot(&actor, &session, generation, request)
+        .await?
+        .meta)
+}
+#[tauri::command]
+pub async fn report_export(
+    window: tauri::WebviewWindow,
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+    generation: u32,
+    request: super::export::Options,
+) -> Reply<Value> {
+    let _dialog = session
+        .dialog
+        .try_lock()
+        .map_err(|_| "请先关闭文件对话框")?;
+    drop(session.current(generation).await?);
+    let kind = request.kind();
+    let Some(path) = crate::save::choose(&window, true, kind).await? else {
+        return Ok(Value::Null);
+    };
+    let mut out = export_snapshot(&actor, &session, generation, request).await?;
+    out.ready()?;
+    crate::save::write(&path, kind, &out.bytes)?;
+    out.meta["label"] = json!(path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("文件名无效")?);
+    Ok(out.meta)
+}
+
 #[tokio::test]
 async fn foreground_waits_for_a_snapshot_but_rejects_duplicate_commands() {
     let actor = HarnessActor::default();

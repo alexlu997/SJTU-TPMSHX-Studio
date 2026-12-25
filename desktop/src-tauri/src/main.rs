@@ -454,6 +454,8 @@ fn main() {
             harness::actor::report_facts,
             harness::actor::report_pick,
             harness::actor::report_compare,
+            harness::actor::report_export_preview,
+            harness::actor::report_export,
             harness::actor::report_verify,
             harness::actor::report_prepare_figure,
             harness::actor::report_publish_figure,

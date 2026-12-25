@@ -10,7 +10,7 @@ use std::path::Path;
 
 pub const INVALID: &str = "报告证据已变化，请重新核对原始结果";
 
-fn snapshot(mut run: Value) -> Value {
+pub(super) fn snapshot(mut run: Value) -> Value {
     let obj = run.as_object_mut().unwrap();
     for k in ["label", "diagnostics"] {
         obj.remove(k);

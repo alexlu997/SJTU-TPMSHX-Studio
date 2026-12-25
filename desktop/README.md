@@ -8,9 +8,17 @@ Start in 报告. Select 工作台 for local calculation. The workbench uses no m
 
 - Select 连接模型. Choose OpenAI, DeepSeek or a trusted HTTPS service. Enter the key in the password field. The host saves it with Windows DPAPI for this account and endpoint. Use a separate key for each custom address. Deletion moves ciphertext to the Recycle Bin and does not revoke the key at the provider.
 - Save the service before you select 获取可用模型. Only this action and sending a message start provider requests. The provider can receive your text, report context and selected facts. Keep keys out of messages. AI text is unverified.
-- Check the proposed inputs before you select 开始计算. 直接算 applies only to small air or water cases with no preflight warnings. 停止生成 ends a model request. Use 停止计算 to cancel the solver.
+- Check the proposed inputs before you select 开始计算. 自动求解 applies only to small air or water cases with no preflight warnings. 停止生成 ends a model request. Use 停止计算 to cancel the solver.
 - Reports use plain UTF-8 event logs under `v1/threads/<uuid>/thread.jsonl`. Each event links to the previous SHA-256 digest. This detects damage. It does not authenticate edits by a local user. `v1/threads.sqlite3` indexes the logs separately from run history. Hide a report to keep it in the list of hidden reports. Clear it to move its folder to the Windows Recycle Bin. Neither action changes solver results.
 - Use the offline commands below. Run `"$PY" -B -m pytest ../tests/python/worker/test_thread_index.py` from desktop. After staging, run `"$PY" -B tests/report_flow.py` with the same kit tag and output directory. Use fake credentials in an isolated lab only.
+
+## Offline report export
+
+Select 导出报告 in the active report. No model key is necessary. Select the last record and check the evidence status. By default, the file excludes questions, unverified AI notes and incomplete records. Review any text before you share the file. A missing original permits a labeled snapshot only. A conflicting digest blocks export. Missing figures retain their captions and digests.
+
+- HTML includes verified PNG images. Use the browser print command to save an A4 PDF.
+- Markdown includes text and tables. Select 嵌入 PNG to include images. Some readers block these images.
+- Use a new local file name outside the application and workspace folders. The limit is 4 MiB for plain Markdown and 32 MiB for HTML or Markdown with images.
 
 ## Workbench
 
