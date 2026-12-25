@@ -31,8 +31,25 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
   const {items,current,doc,data,update,error,busy,act,stream}=flow
   const [drawer,showRail]=useState(false),[modal,show]=useState(false),[memoryModal,showMemory]=useState(false),[compactMenu,showCompactMenu]=useState(false)
   const log=useRef<HTMLDivElement>(null)
+  const compactWrap=useRef<HTMLDivElement>(null)
   useEffect(()=>{showRail(false)},[narrow])
   useEffect(()=>{showCompactMenu(false)},[doc?.id,busy])
+  useEffect(()=>{
+    if(!compactMenu)return
+    const onPointerDown=(e:PointerEvent)=>{
+      if(!compactWrap.current?.contains(e.target as Node))showCompactMenu(false)
+    }
+    const onKeyDown=(e:KeyboardEvent)=>{
+      if(e.key==='Escape'){
+        e.preventDefault()
+        showCompactMenu(false)
+        compactWrap.current?.querySelector<HTMLButtonElement>('[data-compact]')?.focus()
+      }
+    }
+    window.addEventListener('pointerdown',onPointerDown)
+    window.addEventListener('keydown',onKeyDown)
+    return ()=>{window.removeEventListener('pointerdown',onPointerDown);window.removeEventListener('keydown',onKeyDown)}
+  },[compactMenu])
   useEffect(()=>{
     if(flow.sweepTick>0)void rail.refresh(rail.list.visibility,false)
   },[flow.sweepTick])
@@ -180,7 +197,7 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
           {flow.contextStats.prompt_tokens&&flow.contextStats.cached_tokens!=null?<span className="rp-context-extra"> · 缓存 {Math.round(flow.contextStats.cached_tokens/flow.contextStats.prompt_tokens*100)}%</span>:null}
           {flow.contextStats.sealed_runs>0?<span className="rp-context-extra"> · 台账 {flow.contextStats.sealed_runs} 条</span>:null}</span>
         {flow.compacting?<button className="rp-compact danger" data-compact-stop onClick={flow.stop}>停止整理</button>:
-          <div className="rp-compact-wrap">
+          <div className="rp-compact-wrap" ref={compactWrap}>
             <button className="rp-compact" data-compact aria-expanded={compactMenu}
               disabled={busy||sweepOnCurrent||!session||!doc||!!head||!!flow.card||locked||!!current.hidden||!!current.health&&current.health!=='ok'||(!flow.contextStats.can_compact_local&&!flow.contextStats.can_compact)}
               title="选择本地零联网归档或显式联网生成摘要" onClick={()=>showCompactMenu(v=>!v)}>整理上下文</button>
@@ -188,13 +205,13 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
               const activeProfile=data?.services.find(p=>p.service.provider_id===data.active)
               const activeService=activeProfile?.service
               const llmReady=!!activeProfile?.mask&&!!activeService?.model
-              return <div className="rp-compact-menu" role="menu">
-                <button role="menuitem" data-compact-local disabled={!flow.contextStats.can_compact_local}
+              return <div className="rp-compact-menu" role="group" aria-label="整理上下文选项">
+                <button type="button" data-compact-local disabled={!flow.contextStats.can_compact_local}
                   onClick={()=>{showCompactMenu(false);void flow.compact(false)}}>
                   <strong>仅本地整理（零联网）</strong>
                   <small>仅归档已封存工况台账，不向外部模型发送任何数据</small>
                 </button>
-                <button role="menuitem" data-compact-llm disabled={!llmReady||!flow.contextStats.can_compact}
+                <button type="button" data-compact-llm disabled={!llmReady||!flow.contextStats.can_compact}
                   onClick={()=>{showCompactMenu(false);void flow.compact(true)}}>
                   <strong>联网生成摘要</strong>
                   <small>{llmReady&&activeService?`将发送本线程台账与待归档文本至 ${activeService.display_name} · ${activeService.model}（产生一次输入费用）`:'需先配置模型与密钥'}</small>

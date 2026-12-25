@@ -184,12 +184,15 @@
   width:100%;
   min-width:0;
   color:var(--text-primary);
-  padding:0 9px;
-  background:white;
+  padding:0 10px;
+  background:var(--surface-input);
   border:1px solid var(--border-panel);
-  border-radius:6px;
+  border-radius:var(--radius-control);
 }
-.rp-form .rp-trust {display:flex;align-items:center;margin-left:80px;font-size:12px;gap:5px}
+.rp-form input:not([type=checkbox]):hover:not(:disabled),.rp-form select:hover:not(:disabled) {border-color:#9db2cc}
+.rp-form select:disabled {background:var(--surface-muted);color:var(--text-muted);cursor:default}
+.rp-form input[type=checkbox] {accent-color:var(--accent-focus)}
+.rp-form .rp-trust {display:flex;align-items:center;margin-left:84px;min-height:24px;font-size:12px;gap:6px;cursor:pointer}
 .rp-key {height:34px;gap:4px;color:var(--text-secondary)}
 .rp-key>span:first-child {flex:1}
 .rp-key>span[data-mask] {flex:1;min-width:0;font-family:var(--font-mono)}

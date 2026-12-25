@@ -167,14 +167,18 @@ export function Sweep({proposed,approved,card,runtime,bindings,sets,entries,flow
             const gate=run?displayGate(run.nu_only_applicability,run.converged,run.physics_ok,run.applicability_ok,run.eligibility):undefined
             return <tr key={pt.index} data-sweep-row={pt.index} data-state={state}>
               {!approved&&<td className="rp-sweep-check">
-                <input type="checkbox" aria-label={`选择点位 ${pt.label}`} disabled={!card||flow.busy}
-                  checked={selected.includes(pt.index)} onChange={()=>togglePoint(pt.index)}/>
+                <label className="rp-sweep-check-hit">
+                  <input type="checkbox" aria-label={`选择点位 ${pt.label}`} disabled={!card||flow.busy}
+                    checked={selected.includes(pt.index)} onChange={()=>togglePoint(pt.index)}/>
+                </label>
               </td>}
               {approved&&completedRuns.length>=2&&!running&&<td className="rp-sweep-check">
-                {run?<input type="checkbox" aria-label={`选择 #${run.number} 参与对比`}
-                  checked={comparePick.includes(run.job_id)}
-                  disabled={!comparePick.includes(run.job_id)&&comparePick.length>=4}
-                  onChange={()=>toggleCompare(run.job_id)}/>:null}
+                {run?<label className="rp-sweep-check-hit">
+                  <input type="checkbox" aria-label={`选择 #${run.number} 参与对比`}
+                    checked={comparePick.includes(run.job_id)}
+                    disabled={!comparePick.includes(run.job_id)&&comparePick.length>=4}
+                    onChange={()=>toggleCompare(run.job_id)}/>
+                </label>:null}
               </td>}
               <td><strong>{pt.label}</strong></td>
               {!approved?<>

@@ -26,8 +26,15 @@
   --shadow-panel: 0 1px 2px #14203310, 0 4px 12px #14203307;
   --shadow-menu: 0 10px 30px #14203320, 0 1px 4px #0001;
 
+  color-scheme: light;
+  accent-color: var(--accent-main);
+  caret-color: var(--accent-main);
   font: 13px var(--font-sans);
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
   background: var(--bg-app);
+}
+::selection {
+  background: var(--accent-soft);
+  color: var(--text-primary);
 }

@@ -7,7 +7,7 @@
   aside .scroll .edit-links {margin:4px 10px 6px}
   aside .scroll:has(.edit-links) .notice {font-size:11px;margin-block:5px;padding:6px 9px}
 }
-h3.split .fluid-link {margin: 0; height: 20px;}
+h3.split .fluid-link {margin: -2px 0; height: 24px; min-height: 24px;}
 .edit-links button {flex-direction: column; height: 49px;}
 .scroll .edit-links {grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
 .scroll label.row > span {white-space:nowrap}
@@ -68,7 +68,7 @@ h3.split .fluid-link {margin: 0; height: 20px;}
 .conversion, .transition-summary {padding: 10px; background: var(--surface-muted); border-radius: var(--radius-control); margin-top: 10px;}
 .conversion {justify-content: space-between; font-size: 12px; flex-wrap: wrap; color: var(--text-secondary);}
 .conversion output {font-weight: 600; color: var(--accent-focus);}
-.transition-summary select {margin-top: 8px; font: inherit; padding: 4px; border: 1px solid var(--border-panel); border-radius: 4px;}
+.transition-summary select {margin-top: 8px; height: 28px; min-width: 96px; font: inherit; padding: 0 8px; border: 1px solid var(--border-panel); border-radius: var(--radius-control); background: var(--surface-input); color: var(--text-primary); cursor: pointer;}
 .check-line {margin: 12px 0 4px; cursor: pointer;}
 .check-line input {margin: 0; accent-color: var(--accent-main);}
 .port-window {padding: 6px 0; border-bottom: 1px solid var(--border-divider);}
