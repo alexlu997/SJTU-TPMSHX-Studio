@@ -111,11 +111,19 @@ export function frameImage(scene:HTMLCanvasElement,title:string,colors:Palette,l
   legend(c,scene.width+52,96,c.canvas.height-140,colors,limits)
   return c.canvas
 }
-export function png(canvas:HTMLCanvasElement,number:number){
+export function png(canvas:HTMLCanvasElement,number:number,figure?:number){
   const c=canvas.getContext('2d')!
   c.fillStyle='#142033'
   c.textAlign='right'
-  c.fillText('运行 #'+number,canvas.width-24,36,104)
+  c.fillText('运行 #'+number+(figure?' · 图 '+figure:''),canvas.width-24,36,figure?158:104)
+  // Keep three report images inside the 32 MiB decoded image limit.
+  if(figure&&canvas.width*canvas.height>2600000){
+    const s=Math.sqrt(2600000/(canvas.width*canvas.height))
+    const scaled=document.createElement('canvas')
+    scaled.width=Math.floor(canvas.width*s);scaled.height=Math.floor(canvas.height*s)
+    scaled.getContext('2d')!.drawImage(canvas,0,0,scaled.width,scaled.height)
+    canvas.width=canvas.height=0;canvas=scaled
+  }
   return new Promise<Blob>((ok,fail)=>canvas.toBlob(blob=>{
     canvas.width=canvas.height=0
     if(!blob||blob.size>16*1024*1024)fail(Error('图像无法编码或超出 16 MiB'))

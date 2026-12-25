@@ -17,10 +17,19 @@ function Options({items,index,select,name}:{items:string[];index:number;select:(
 }
 
 type Props=Source & {
-  capture?:Capture;mode?:number;display?:{phase:number;detail:number;ports:boolean};settingsOpen?:boolean;legend?:ReactNode
+  remember?:import("./viewport").Pose;initial?:import("./viewSpec").ViewSpec;onIssue?:(message:string)=>void;capture?:Capture;mode?:number;display?:{phase:number;detail:number;ports:boolean};settingsOpen?:boolean;legend?:ReactNode
   map?:ColorMap;independent?:boolean;quantity?:Quantity;scalar?:Scalars;probe?:Probe|null;onPick?:(p:Probe|null)=>void
 }
 export default function Surface(props:Props){
+  const [epoch,bump]=useState(0)
+  useLayoutEffect(()=>{
+    const restore=()=>bump(v=>v+1)
+    window.addEventListener('tm1-restore',restore)
+    return ()=>window.removeEventListener('tm1-restore',restore)
+  },[])
+  return <Scene key={epoch} {...props}/>
+}
+function Scene(props:Props){
   const {grid,f,field,onPick,probe,map=defaultMap,independent,quantity='temperature',scalar}=props
   const code=field===undefined?'':codes[quantity][field]
   const limits=scalar&&field!==undefined?(independent?scalar.ranges[field]:scalar.limits):undefined
@@ -29,7 +38,8 @@ export default function Surface(props:Props){
   const [failed,setFailed]=useState(false),mode=props.mode??1
   const [setupPhase,setPhase]=useState(2),[setupDetail,setDetail]=useState(0)
   const {phase,detail,ports:showPorts}=props.display??{phase:setupPhase,detail:setupDetail,ports}
-  const [axis,setAxis]=useState(1),[fraction,setFraction]=useState(.5)
+  const [axis,setAxis]=useState(props.remember?.axis??props.initial?.axis??1),[fraction,setFraction]=useState(props.remember?.fraction??props.initial?.fraction??.5)
+  useLayoutEffect(()=>{if(props.remember)Object.assign(props.remember,{axis,fraction})},[props.remember,axis,fraction])
   const distance=grid.domain_m[axis]*fraction,clipping=mode===2,hasMesh=mode!==0
   const {mesh,error}=useMesh(props,phase,detail,hasMesh&&!failed)
   const d=mesh?.descriptor
@@ -43,7 +53,7 @@ export default function Surface(props:Props){
     }
   },[f,field,code,onPick])
   useLayoutEffect(()=>{
-    const v=viewport(target.current!,grid,h=>hit.current(h),()=>setFailed(true),f,props.input)
+    const v=viewport(target.current!,grid,h=>hit.current(h),()=>setFailed(true),f,props.input,props.initial?.camera,props.remember)
     if(!v){setFailed(true);return}
     view.current=v
     return ()=>{v.dispose();view.current=undefined}
@@ -106,6 +116,7 @@ export default function Surface(props:Props){
   },[grid,mode,mesh,f,field,failed,axis,distance,map,limits,showPorts])
   useLayoutEffect(()=>{
     const {capture}=props,v=view.current
+    if(failed||error||hasMesh&&d&&!d.vertex_count)props.onIssue?.(error||(failed?'三维视口不可用，请重试':'所选相为空'))
     if(!capture||!v||!f||!limits||!ready||failed||!surface.current||hasMesh&&(!d?.vertex_count||error))return
     capture.current=()=>{
       const cut=clipping?' · '+'XYZ'[axis]+' = '+Number((distance*1000).toPrecision(6))+' mm':''
@@ -117,7 +128,7 @@ export default function Surface(props:Props){
   function change(set:(i:number)=>void,i:number){onPick?.(null);set(i)}
   function stop(e:React.SyntheticEvent){e.stopPropagation()}
   const status=error||(!d?'正在提取晶格…':!d.vertex_count?'此相为空，未生成网格':'')
-  return <div className="scene" data-triangles={d?.triangle_count} data-topology={d?.topology} data-mode={mode} data-ready={ready&&!failed} data-phase={phaseCodes[phase]} data-field={code}>
+  return <div className="scene" data-camera={props.initial?.camera} data-triangles={d?.triangle_count} data-topology={d?.topology} data-mode={mode} data-ready={ready&&!failed} data-phase={phaseCodes[phase]} data-field={code}>
     {!f&&<div className="scene-tools">
       <Options name="晶格相" items={labels} index={phase} select={i=>change(setPhase,i)}/>
       <Options name="精细度" items={['低','中','高']} index={detail} select={i=>change(setDetail,i)}/>

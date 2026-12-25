@@ -1,3 +1,5 @@
+import {Figures} from './Figure'
+import type {FactSet} from './protocol'
 import {useEffect,useRef,useState} from 'react'
 import {heat,pressure} from '../data'
 import {ArrowUpRight,CircleCheck,TriangleAlert} from 'lucide-react'
@@ -26,7 +28,7 @@ async function findEntry(binding:Binding,live:()=>boolean){
     }while(cursor)
   }
 }
-export function Result({binding,job,view,control,entries,proof,seal}:RunProps&{binding:Binding;proof?:EvidenceRun;seal?:(r:ReturnType<typeof reference>)=>void}){
+export function Result({binding,job,view,control,entries,proof,evidence,seal}:RunProps&{binding:Binding;proof?:EvidenceRun;evidence?:FactSet;seal?:(r:ReturnType<typeof reference>)=>void}){
   const current=job?.id===binding.job_id?job:undefined
   const active=!!current&&['submitted','running'].includes(current.state)
   const [result,set]=useState<{row:Entry;facts?:Facts}>()
@@ -86,5 +88,6 @@ export function Result({binding,job,view,control,entries,proof,seal}:RunProps&{b
     </div>
     <div className="rp-gate"><strong data-verdict={gate.status}>{verdict(gate.status)}</strong>{gate.notice??'由检查程序判定，不是 AI 写的'}</div>
     <Diagnostics key={f.result_id} lines={gate.lines} ok={gate.ok} reasons={f.reasons}/>
+    {evidence&&<Figures set={evidence}/>}
   </section>
 }

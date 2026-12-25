@@ -1,4 +1,4 @@
-import {useEffect,useLayoutEffect,useRef,useState} from 'react'
+import {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
 import type {Session,Template} from '../data'
 import {TopBar} from '../TopBar'
 import {Drawer} from '../Drawer'
@@ -14,6 +14,10 @@ import {call} from '../bridge'
 import type {FactSet,FactRef} from './protocol'
 import {Compare} from './Compare'
 import {FactLink,type Inspect} from './FactLink'
+import {FigureChannel} from './Figure'
+import {figures} from './figureCache'
+import {ViewportHost,type Request} from './ViewportHost'
+import type {FigureRecord} from '../viewSpec'
 import type {Flow} from './useReport'
 
 type Props=Omit<RunProps,'entries'>&{
@@ -25,7 +29,57 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
   const [drawer,showRail]=useState(false),[modal,show]=useState(false)
   const log=useRef<HTMLDivElement>(null)
   useEffect(()=>{showRail(false)},[narrow])
-  const blocks=project(doc?.events??[])
+  const blocks=useMemo(()=>project(doc?.events??[]),[doc])
+  const records=useMemo(()=>(doc?.events??[]).flatMap(e=>e.kind==='figure'&&e.payload?
+    [{...JSON.parse(e.payload),seq:e.seq} as FigureRecord]:[]),[doc])
+  const [queue,enqueue]=useState<Request[]>([])
+  const [warning,warn]=useState('')
+  const [inspecting,enter]=useState(false)
+  const following=useRef(true)
+  const serial=useRef(0)
+  const bookmark=useRef<{id:string;seq:number;y:number;top:number;follow:boolean}|undefined>(undefined)
+  const head=queue[0]
+  const task=head?.set.thread_id===doc?.id&&session?head:undefined
+  function cancel(k:number){
+    enqueue(q=>q.filter(j=>j.key!==k))
+  }
+  function request(j:Omit<Request,'key'>){
+    const el=log.current
+    if(!el||!doc||busy)return
+    warn('');clearIssue()
+    const job={...j,key:++serial.current}
+    if(j.inspect){
+      const button=el.querySelector<HTMLElement>('[data-picture="'+j.inspect.seq+'"]')!
+      bookmark.current={id:doc.id,seq:j.inspect.seq,y:button.getBoundingClientRect().top,top:el.scrollTop,follow:following.current}
+      following.current=false
+      enqueue([job])
+    }else enqueue(q=>[...q,job])
+  }
+  function done(message?:string){
+    if(!task)return
+    if(message)warn(message)
+    if(task.inspect)enter(false)
+    cancel(task.key)
+  }
+  useLayoutEffect(()=>{
+    const saved=bookmark.current,el=log.current
+    if(!saved||task?.inspect)return
+    bookmark.current=undefined
+    if(!el||doc?.id!==saved.id)return
+    const button=el.querySelector<HTMLElement>('[data-picture="'+saved.seq+'"]')
+    el.scrollTop=button?el.scrollTop+button.getBoundingClientRect().top-saved.y:saved.top
+    button?.focus({preventScroll:true})
+    following.current=saved.follow
+    if(saved.follow)el.scrollTop=el.scrollHeight
+  },[task?.key,doc?.id])
+  useLayoutEffect(()=>{enqueue([]);enter(false);warn('')},[doc?.id,session?.generation])
+  useLayoutEffect(()=>{
+    if(session?.workspace_mode!=='test')return
+    const el=log.current
+    if(el)Object.defineProperty(el,'decodeStatus',{configurable:true,get:()=>({
+      bytes:figures.bytes,slots:figures.size,peakBytes:figures.peakBytes,peakSlots:figures.peakSlots})})
+  })
+  const channel={records,queue,request,cancel,hash:doc?.hash??'',enabled:!!session&&!busy&&!flow.card&&!locked&&!head?.inspect,inspect:!!session&&!busy&&!locked}
   const sets=blocks.flatMap(b=>b.kind==='evidence'?[b.set]:[])
   const [checked,mark]=useState<Record<string,boolean>>({})
   const [retry,recheck]=useState(0)
@@ -43,24 +97,40 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
       }catch{/* Keep the snapshot visible without activating its links. */}
       if(alive)mark(old=>({...old,[set.id]:ok}))
     }
-    void (async()=>{for(const set of sets)await verify(set)})()
-    return ()=>{alive=false}
+    if(sets.length<=20||!log.current){
+      void (async()=>{for(const set of sets)await verify(set)})()
+      return ()=>{alive=false}
+    }
+    const bySeq=new Map(sets.map(s=>[String(s.seq),s]))
+    let chain=Promise.resolve()
+    const observer=new IntersectionObserver(entries=>{
+      for(const entry of entries)if(entry.isIntersecting){
+        observer.unobserve(entry.target)
+        const node=entry.target as HTMLElement
+        for(const key of (node.dataset.evidence??node.dataset.sources??'').split(' ')){
+          const set=bySeq.get(key)
+          if(set){bySeq.delete(key);chain=chain.then(()=>verify(set))}
+        }
+      }
+    },{root:log.current,rootMargin:'240px'})
+    for(const node of log.current.querySelectorAll('[data-evidence],[data-sources]'))observer.observe(node)
+    return ()=>{alive=false;observer.disconnect()}
   },[doc?.hash,busy,session,retry])
   const settings=()=>show(true)
   const home=!blocks.length&&!stream
   useLayoutEffect(()=>{
     const el=log.current
     if(!el)return
-    let follow=true
+    following.current=true
     let last=el.scrollTop
     const scroll=()=>{
       const top=el.scrollTop
-      if(el.scrollHeight-el.clientHeight-top<32)follow=true
-      else if(top<last)follow=false
+      if(el.scrollHeight-el.clientHeight-top<32)following.current=true
+      else if(top<last)following.current=false
       last=top
     }
     const settle=()=>{
-      if(!follow)return
+      if(!following.current||bookmark.current)return
       el.scrollTop=el.scrollHeight
       last=el.scrollTop
     }
@@ -83,23 +153,27 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
   }
   const sidebar=<ThreadList status={status} homeDraft={!!current&&flow.homeDraft} items={items} busy={busy||!session} id={current?.id} act={(kind,row)=>{
     if(kind==='create'||kind==='open'||kind==='home')showRail(false)
-    void act(kind,row)
+    enqueue([]);void act(kind,row)
   }} close={narrow?()=>showRail(false):undefined}/>
   const composer=<Composer key={current?.id} flow={flow} history={rail.list} home={home} locked={locked} offline={!session}
     more={()=>rail.refresh(rail.list.visibility,true)} settings={settings}/>
-  return <div className="report-shell" data-report aria-busy={busy||!data}>
+  return <FigureChannel.Provider value={channel}>
+    {task&&doc&&<ViewportHost key={task.key} job={task} visible={inspecting} onEnter={()=>enter(true)}
+      publish={flow.publish} seq={doc.seq} hash={doc.hash} done={done}/>}
+    <div className="report-shell" data-report aria-busy={busy||!data} inert={inspecting}>
     <TopBar mode="report" change={workbench} activity={activity}
       rail={narrow?{count:items.filter(t=>!t.hidden).length,open:()=>showRail(true)}:undefined}>
       {narrow&&<strong className="rp-title">{current?.status==='active'?current.title:current?'未命名报告':'我的报告'}</strong>}
     </TopBar>
     {!narrow?sidebar:drawer&&<Drawer side="left" label="我的报告" close={()=>showRail(false)}>{sidebar}</Drawer>}
     <div className={home?'rp-body':'rp-body rp-reading'}>
+      {warning&&<div className="rp-alert" role="alert">{warning}<button onClick={()=>warn('')}>关闭提示</button></div>}
       {issue&&<div className="rp-alert" role="alert">{issue}<button onClick={clearIssue}>关闭提示</button></div>}
       {(offline||error)&&<div className="rp-alert" role="alert">{offline||error}
         {offline?<button onClick={reconnect}>重新连接</button>:<button onClick={()=>act('list')}>刷新报告</button>}</div>}
       {home?<Welcome current={current} settings={settings} cases={session?.cases??[]}
         openCase={session?openCase:undefined} busy={busy||!session} create={()=>act('create')}>{composer}</Welcome>:<>
-        <div ref={log} className="rp-log"><div key={doc?.id} role="log">
+        <div ref={log} className="rp-log" data-long={blocks.length>30}><div key={doc?.id} role="log">
           {blocks.map((block,i)=>{
             const key=block.seq
             if(block.kind==='evidence'){
@@ -109,11 +183,13 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
                 compare={busy||locked||flow.card?undefined:flow.compare}/>
             }
             if(block.kind==='binding')return <Result key={doc?.id+':'+key}
+              evidence={sets.find(s=>s.origin==='binding'&&s.runs[0].job_id===block.binding.job_id)}
               proof={sets.find(s=>s.origin==='binding'&&s.runs[0].job_id===block.binding.job_id)?.runs[0]}
               seal={!busy&&!locked&&!flow.card&&(!current?.health||current.health==='ok')?flow.seal:undefined} binding={block.binding} entries={rail.list.items} job={job} view={view} control={control}/>
             if(block.kind==='proposal')return <Proposal key={key} flow={flow} locked={locked} data={block.data}
               active={!!currentCard(flow.card,doc,block)} last={i===blocks.length-1&&!stream}/>
-            return <div key={key} data-speech={block.kind}>{block.kind==='assistant'&&<small>AI 文本 · 未核验</small>}{block.segments?.map((part,j)=>{
+            const sources=block.segments?.flatMap(p=>'reference' in p?[p.reference.seq]:[]).join(' ')
+            return <div key={key} data-speech={block.kind} data-sources={sources||undefined}>{block.kind==='assistant'&&<small>AI 文本 · 未核验</small>}{block.segments?.map((part,j)=>{
               if('text' in part)return part.text
               const link=part.reference
               const set=sets.find(s=>s.seq===link.seq&&s.seq<key&&checked[s.id]&&!blocks.some(b=>b.kind==='user'&&b.seq>s.seq&&b.seq<key))
@@ -126,5 +202,5 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
       </>}
     </div>
     {modal&&data&&<Settings data={data} update={update} close={()=>show(false)}/>}
-  </div>
+  </div></FigureChannel.Provider>
 }

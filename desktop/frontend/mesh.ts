@@ -1,4 +1,4 @@
-import {call as invoke} from './bridge'
+import {call as invoke,connection} from './bridge'
 import {useEffectEvent, useLayoutEffect, useRef, useState} from 'react'
 import type {Field, Case} from './data'
 import type {Preview} from './Plan'
@@ -46,6 +46,7 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
   const cache=useRef(new Map<string,Cached>())
   useLayoutEffect(()=>()=>cache.current.clear(),[f,detail,enabled])
   useLayoutEffect(()=>{
+    const generation=connection()
     let active=true
     function show(entry:Cached){
       // Hashes identify the displayed wire block. Counters count only RPCs.
@@ -67,7 +68,7 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
         // Only the first field travels with a new result geometry.
         const initial=currentField()
         transfers.described++
-        const d=await invoke<Descriptor>('describe_mesh',{request:f?{...request,field:initial}:request,phase,detail})
+        const d=await invoke<Descriptor>('describe_mesh',{request:f?{...request,field:initial}:request,phase,detail},generation)
         const match=d.format==='tm1.surface-mesh/0'&&d.source===request.source&&d.phase===phase&&d.detail===detail&&
           d.topology===(f?.topology??input?.geometry.tpms)&&d.domain_m.every((v,i)=>Math.abs(v-grid.domain_m[i])<=1e-12)&&
           (!f||(d.result_id===f.result_id&&d.job_id===f.job_id&&d.field===initial))
@@ -76,7 +77,7 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
           transfers.opened++
           if(testing&&hold){const wait=hold;hold=undefined;await wait()}
           const discard=!active||!match
-          bytes=await invoke<ArrayBuffer>('mesh_bytes',{id:d.resource_id,discard})
+          bytes=await invoke<ArrayBuffer>('mesh_bytes',{id:d.resource_id,discard},generation)
           if(discard)transfers.discarded++;else transfers.consumed++
         }
         if(!active)return

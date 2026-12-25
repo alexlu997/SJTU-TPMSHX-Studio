@@ -1,6 +1,7 @@
-import {benchmark, call, fieldTimings} from '../bridge'
+import {benchmark, call, connection, fieldTimings} from '../bridge'
 import {unpack, type Case, type Field, type Job, type Report, type Topology} from '../data'
 import type {Preview} from '../Plan'
+import type {FactSet} from '../report/protocol'
 import {sameEntry,type Entry} from './historyState'
 
 // Only the selected result holds a complete preview.
@@ -40,17 +41,19 @@ export function fromOpened(row:Entry,opened:Opened):Run{
     job:{id:row.job_id,state:row.state,progress:null,warnings:opened.warnings}}
 }
 
-export async function loadRun(run: Run): Promise<Selection> {
+export async function loadRun(run: Run,live=()=>true): Promise<Selection> {
+  const generation=connection()
   const {job: {id}, topology, grid} = run
   if (benchmark) fieldTimings.start = performance.now()
-  const report = await call<Report>('describe', {id})
+  const report = await call<Report>('describe', {id},generation)
   const d = report.descriptor
   if (benchmark) fieldTimings.described = performance.now()
-  if (d.job_id !== id || run.resultId&&run.resultId!==d.result_id) {
-    await call('fields', {id: d.resource_id, discard: true})
+  if (!live()||d.job_id !== id || run.resultId&&run.resultId!==d.result_id) {
+    await call('fields', {id: d.resource_id, discard: true},generation)
     throw Error('结果已失效')
   }
-  const raw = await call<ArrayBuffer>('fields', {id: d.resource_id, discard: false})
+  const raw = await call<ArrayBuffer>('fields', {id: d.resource_id, discard: false},generation)
+  if(!live())throw Error("结果已失效")
   if (benchmark) {
     fieldTimings.received = performance.now()
     fieldTimings.bytes = raw.byteLength
@@ -63,4 +66,19 @@ export async function loadRun(run: Run): Promise<Selection> {
     Object.assign(window, {tm1Field: field, tm1Check: {...report, sha256}})
   }
   return {field,run}
+}
+
+export async function openEvidence(hash:string,set:FactSet,column:number,live:()=>boolean){
+  const run=set.runs[column]
+  const opened=await call<Opened>('report_verify',{id:set.thread_id,hash,seq:set.seq,column})
+  if(!live()||opened.result_id!==run.result_id||opened.job_id!==run.job_id||opened.item.number!==run.number||
+    opened.item.row_version!==run.row_version)throw Error('封存记录已改变')
+  const result=await loadRun(fromOpened(opened.item,opened),live)
+  const f=result.field
+  if(!live()||f.axes.length!==run.dimension||f.axes.some((axis,i)=>{
+    const edges=f.grid.axes?.['xyz'[i]]?.edges
+    return !edges||edges.length!==axis.length||axis.length!==run.actual_shape[i]+1||
+      axis.some((u,j)=>!Number.isFinite(u)||!Number.isFinite(edges[j])||Math.abs(u-edges[j])>1e-12)
+  }))throw Error('实际网格与封存记录不一致')
+  return result
 }

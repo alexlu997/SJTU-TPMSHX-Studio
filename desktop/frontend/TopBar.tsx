@@ -20,7 +20,7 @@ export function TopBar({mode,change,rail,activity,children}:Props){
         aria-label={report?'打开报告列表（'+rail.count+' 条）':'算例和运行历史，'+rail.count+' 条'}>
         {report?<FileText/>:<History/>}{report?'列表':'历史'}<small>{rail.count}</small>
       </button>}
-      <img className="brand" src={emblem} alt="SJTU"/><b>TM1</b>
+      <img className="brand" src={emblem} alt="SJTU"/><b>SJTU-TPMSHX</b>
     </div>
     <div className="mode-switch" role="group" aria-label="工作模式">
       <button data-mode="report" aria-pressed={report} onClick={()=>{if(!report)change()}}><FileText/>报告</button>

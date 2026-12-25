@@ -22,8 +22,16 @@ export async function open(){
   generation=session.generation
   return session
 }
-export async function call<T>(method:string,args:Record<string,unknown>={}):Promise<T>{
+export const connection=()=>generation
+export async function prepareFigure(meta:object,blob:Blob,live:()=>boolean){
   const id=generation
+  const bytes=await blob.arrayBuffer()
+  if(!id||generation!==id||!live())throw Error('已停止生成')
+  return invoke<string>('report_prepare_figure',bytes,{headers:{
+    'x-tm1-figure':JSON.stringify({...meta,generation:id})
+  }})
+}
+export async function call<T>(method:string,args:Record<string,unknown>={},id=generation):Promise<T>{
   if(!id)throw Error('计算服务未连接')
   try{
     const value=await invoke<T>(method,{...args,generation:id})

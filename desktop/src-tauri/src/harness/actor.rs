@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 pub struct HarnessActor {
     threads: Mutex<Gate>,
-    asset_reads: Mutex<()>,
+    asset_reads: tokio::sync::RwLock<()>,
     pending_figure: Mutex<Option<PendingFigure>>,
     current: std::sync::Mutex<Option<(String, Abort)>>,
     profiles: Mutex<()>,
@@ -60,7 +60,7 @@ pub async fn report_threads(
             actor.pending_figure.lock().await.take();
             gate.forget(&id);
             drop(worker);
-            let _readers = actor.asset_reads.lock().await;
+            let _readers = actor.asset_reads.write().await;
             tauri::async_runtime::spawn_blocking(move || journal::clear(&root, &id, &hash))
                 .await
                 .map_err(|_| super::IO)??;
@@ -610,7 +610,7 @@ pub async fn report_verify(
     column: Option<usize>,
 ) -> Reply<Value> {
     let set = {
-        let _gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+        let _gate = actor.threads.lock().await;
         let row = journal::access(&paths().v1.join("threads"), &id, &hash, None)?;
         document::lookup(&row, seq)?
     };
@@ -729,7 +729,7 @@ pub async fn report_read_figure(
     drop(session.current(generation).await?);
     let root = paths().v1.join("threads");
     let guard = actor.threads.lock().await;
-    let _readers = actor.asset_reads.lock().await;
+    let _readers = actor.asset_reads.read().await;
     let f = {
         let row = current(&root, &id, &hash)?;
         let event = row

@@ -1,3 +1,4 @@
+import {Lease} from './report/figureCache'
 import * as T from 'three'
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js'
 import type {Case,Field} from './data'
@@ -8,12 +9,19 @@ import {observeSize,relative} from './dpi'
 import {gizmo,guides,portLeaders,type AxisView} from './guides'
 import {contactShadow,visibleHit} from './geometry'
 
+const lease=new Lease()
+const canvas=document.createElement('canvas')
 let renderer:T.WebGLRenderer|undefined
+canvas.addEventListener('webglcontextlost',e=>{
+  e.preventDefault()
+  renderer?.dispose()
+  renderer=undefined
+})
+canvas.addEventListener('webglcontextrestored',()=>window.dispatchEvent(new Event('tm1-restore')))
 function sharedRenderer(){
   if(renderer)return renderer
-  const canvas=document.createElement('canvas')
   const context=canvas.getContext('webgl2',{antialias:true,alpha:true})
-  if(!context)return
+  if(!context||context.isContextLost())return
   renderer=new T.WebGLRenderer({canvas,context,alpha:true,antialias:true})
   return renderer
 }
@@ -43,10 +51,13 @@ function pixels(r:T.WebGLRenderer){
 }
 declare global {interface Window {tm1Rotate?:()=>number;tm1Pixels?:()=>ReturnType<typeof pixels>;tm1GPU?:()=>{geometries:number;textures:number}}}
 
-export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Intersection)=>void,onLost:()=>void,f?:Field,setup?:Case){
+export type Pose={axis?:number;fraction?:number;position?:number[];zoom?:number}
+export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Intersection)=>void,onLost:()=>void,f?:Field,setup?:Case,initial?:"iso"|"reset",remember?:Pose){
   const r=sharedRenderer()
   if(!r||r.getContext().isContextLost())return
-  const canvas=r.domElement
+  const owner=target.closest('[data-lease]')?.getAttribute('data-lease')||'workbench'
+  const ticket=lease.acquire(owner)
+  canvas.dataset.owner=owner;canvas.dataset.epoch=String(ticket.epoch)
   target.prepend(canvas)
   const scene=new T.Scene(),root=new T.Group(),data=new T.Group(),camera=new T.OrthographicCamera()
   const diag=Math.hypot(...grid.domain_m),helpers=guides(grid)
@@ -70,6 +81,7 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
   // Cache the floating controls in canvas CSS pixels, outside the rotation loop.
   let reserved:number[][]=[]
   function render(){
+    if(!ticket.live()||r!==renderer)return
     shadow.visible=data.children.length>0
     r!.render(scene,camera)
     axes.draw(camera)
@@ -129,13 +141,16 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
   controls.addEventListener('change',render)
   canvas.addEventListener('pointerdown',start,true);canvas.addEventListener('click',click)
   canvas.addEventListener('webglcontextlost',onLost)
-  orient('reset');resize()
+  if(remember?.position){
+    camera.position.fromArray(remember.position);camera.zoom=remember.zoom??1;controls.update()
+  }else orient(initial??'reset')
+  resize()
   if(testing)window.tm1Pixels=()=>{
     // Select a probe pixel on the data alone, never on a guide.
     helpers.lines.visible=shadow.visible=false
     try{r.render(scene,camera);return pixels(r)}finally{helpers.lines.visible=true;render()}
   }
-  if(testing||benchmark)window.tm1GPU=()=>({...r.info.memory})
+  if(testing||benchmark||document.documentElement.dataset.workspaceMode==='test')window.tm1GPU=()=>({...r.info.memory})
   if(benchmark)window.tm1Rotate=()=>{
     const before=r.info.render.frame
     controls.autoRotate=true;controls.update(1/60);controls.autoRotate=false
@@ -143,7 +158,7 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
     return r.info.render.triangles
   }
   function capture(){
-    if(!r||!w||!h||r.getContext().isContextLost())throw Error('三维画布不可用')
+    if(!r||!ticket.live()||r!==renderer||!w||!h||r.getContext().isContextLost())throw Error('三维画布不可用')
     const image=document.createElement('canvas')
     const scale=Math.min(2,2400/w,1800/h)
     image.width=Math.round(w*scale);image.height=Math.round(h*scale)
@@ -157,12 +172,13 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
   return {data,clip,render,orient,measure,capture,guides(show:boolean,temperature:boolean){showPorts=show;helpers.update(show);labels.temperatures(temperature)},
     mark(p?:number[]){point=p?new T.Vector3().fromArray(p).add(root.position):undefined;render()},
     dispose(){
+      if(remember)Object.assign(remember,{position:camera.position.toArray(),zoom:camera.zoom})
       delete window.tm1Pixels
       delete window.tm1Rotate;layout.disconnect();unobserve();controls.removeEventListener('change',render);controls.dispose()
       canvas.removeEventListener('pointerdown',start,true);canvas.removeEventListener('click',click)
       shadow.geometry.dispose();shadow.material.dispose()
       canvas.removeEventListener('webglcontextlost',onLost)
       labels.guide?.remove();labels.svg.remove()
-      axes.dispose();helpers.dispose();marker.remove();canvas.remove();scene.clear();data.clear();r.renderLists.dispose()
+      axes.dispose();helpers.dispose();marker.remove();canvas.remove();scene.clear();data.clear();r.renderLists.dispose();ticket.release()
     }}
 }

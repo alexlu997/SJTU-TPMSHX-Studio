@@ -1,5 +1,5 @@
 import {useLayoutEffect,useMemo,useReducer} from 'react'
-import {call} from './bridge'
+import {call,connection} from './bridge'
 import {digest,testing} from './mesh'
 import type {Field} from './data'
 import {scalarPair,unpackGroup,type Descriptor,type Group,type Quantity} from './scalars'
@@ -10,6 +10,7 @@ let gate:Promise<void>|undefined
 export function holdGroup(latch:Promise<void>){gate=latch}
 // There is only one group handle per Worker, even across view replacement.
 function createGroups(f:Field,refresh:()=>void){
+  const generation=connection()
   const cache={temperature:f,pressure:undefined as ReturnType<typeof scalarPair>|undefined,speed:undefined as ReturnType<typeof scalarPair>|undefined}
   const vectors=new Map<Group,Float64Array[]>()
   const views={temperature:{phase:2,sel:-1,independent:false},pressure:{phase:0,sel:-1,independent:true},speed:{phase:0,sel:-1,independent:true}}
@@ -45,11 +46,11 @@ function createGroups(f:Field,refresh:()=>void){
         if(f.shape.length===3&&other&&other[0].buffer.byteLength>16*1024*1024)vectors.clear()
       }
       const start=performance.now()
-      const d=await call<Descriptor>('describe_group',{id:f.job_id,resultId:f.result_id,group})
+      const d=await call<Descriptor>('describe_group',{id:f.job_id,resultId:f.result_id,group},generation)
       groupTransfers.described++
       if(testing&&gate){const latch=gate;gate=undefined;await latch}
       const discard=!state.live||d.job_id!==f.job_id||d.result_id!==f.result_id||d.group!==group
-      const raw=await call<ArrayBuffer>('field_group',{id:d.resource_id,discard})
+      const raw=await call<ArrayBuffer>('field_group',{id:d.resource_id,discard},generation)
       if(discard){groupTransfers.discarded++;if(state.live)throw Error('物理场身份不匹配');return}
       groupTransfers.consumed++
       if(!state.live)return
@@ -75,13 +76,14 @@ function createGroups(f:Field,refresh:()=>void){
   return state
 }
 export type Groups=ReturnType<typeof createGroups>
-export function useFieldGroups(f?:Field){
+export function useFieldGroups(f?:Field,active=true){
   const [,refresh]=useReducer(v=>v+1,0)
   const groups=useMemo(()=>f&&createGroups(f,refresh),[f])
   useLayoutEffect(()=>{
     if(!groups)return
-    groups.live=true
+    groups.live=active
+    if(!active)groups.wanted=groups.quantity
     return ()=>{groups.live=false}
-  },[groups])
+  },[groups,active])
   return groups
 }

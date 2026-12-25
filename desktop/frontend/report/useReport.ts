@@ -148,6 +148,14 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       return call('report_compare',{id,hash,references})
     })
   }
+  async function publish(ticket:string){
+    if(!doc||card||active.current||!generation)throw Error('报告已变更，请重新生成')
+    const n=begin()
+    try{
+      await call('report_publish_figure',{ticket})
+      if(count.current===n)await refresh(n,doc.id)
+    }finally{finish(n)}
+  }
   function seal(reference:Reference){
     if(!doc||card||active.current)return
     return perform((id,hash)=>call('report_seal',{id,hash,reference}))
@@ -193,6 +201,6 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     }catch(e){return String(e)}
     finally{finish(n)}
   }
-  return {draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,stream,busy,error,act,send,compare,seal,approve,edit,stop,choose}
+  return {draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,stream,busy,error,act,send,compare,seal,publish,approve,edit,stop,choose}
 }
 export type Flow=ReturnType<typeof useReport>

@@ -251,7 +251,8 @@ def solve(ui, report):
     assert ui.js("""q('[data-prompt]').dispatchEvent(new KeyboardEvent('keydown',
       {key:'Enter',bubbles:true,cancelable:true,isComposing:true}))""")
     assert ui.js("q('[data-prompt]').value") == QUESTION
-    assert ui.js("q('[data-policy]').value==='ask'")
+    assert ui.js("q('[data-policy]').value==='ask'&&q('[data-policy]').ariaLabel==='求解确认策略'"
+                 "&&text('[data-policy]')==='求解前确认自动求解'")
     ui.js("q('[data-prompt]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))")
     ui.until("text('[data-stream]').includes('入口条件')", 5)
     ui.until("q('[data-approve]:enabled')")

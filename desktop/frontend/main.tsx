@@ -1,4 +1,4 @@
-import {useEffect, useLayoutEffect, useRef, useState} from 'react'
+import {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {flushSync} from 'react-dom'
 import {createRoot} from 'react-dom/client'
 import {CircleAlert, PanelRight, PauseCircle, X} from 'lucide-react'
@@ -19,7 +19,7 @@ import {historySource, sameEntry, submissionSource, type Entry} from './workbenc
 import {useHistory} from './workbench/useHistory'
 import {workbenchKeys} from './hotkeys'
 import type {FactSet} from './report/protocol'
-import {archive,fromOpened,type Opened,loadRun,parameters,reference,type Run,type Selection} from './workbench/history'
+import {archive,openEvidence,loadRun,parameters,reference,type Run,type Selection} from './workbench/history'
 import {useReport} from './report/useReport'
 import {Shell} from './report/Shell'
 import {Drawer} from './Drawer'
@@ -68,7 +68,8 @@ function App() {
   const read=useRef(0)
   const [selection, setSelection] = useState<Selection>()
   const [probe, setProbe] = useState<Probe | null>(null)
-  const groups = useFieldGroups(mode==='workbench'?selection?.field:undefined)
+  const remembered=useMemo(()=>({}),[selection?.field])
+  const groups = useFieldGroups(selection?.field,mode==='workbench')
   const epoch = useRef(0), connecting = useRef(false)
   const draft = useDraft(session, () => {setErr(''); setMsg('参数已更改')})
   const {source, form, c, snapshot} = draft
@@ -430,11 +431,7 @@ function App() {
     const current=epoch.current,ticket=++read.current
     setChoosing(true);showIssue('')
     try{
-      const opened=await call<Opened>('report_verify',{id:doc.id,hash:doc.hash,seq:set.seq,column})
-      if(ticket!==read.current)return
-      if(opened.result_id!==run.result_id||opened.job_id!==run.job_id||opened.item.number!==run.number||
-        opened.item.row_version!==run.row_version)throw Error('封存记录已改变')
-      const result=await loadRun(fromOpened(opened.item,opened))
+      const result=await openEvidence(doc.hash,set,column,()=>ticket===read.current)
       if(ticket!==read.current)return
       if(editing)editor.cancel(()=>{})
       setup();setErr('');setMode('workbench');setSelection(result);setMsg('计算完成')
@@ -522,7 +519,7 @@ function App() {
           {!session ? <button onClick={connect}>{form.tpms ? '重新连接' : '重试'}</button> :
             err && <button aria-label="关闭提示" onClick={() => setErr('')}><X/></button>}
         </div>}
-        {selection ? <div className="result-view" inert={choosing||!!pending}><Fields capture={capture} key={selection.run.job.id} f={selection.field} groups={groups!} probe={probe} onPick={setProbe}/></div> :
+        {selection ? <div className="result-view" inert={choosing||!!pending}><Fields remember={remembered} capture={capture} key={selection.run.job.id} f={selection.field} groups={groups!} probe={probe} onPick={setProbe}/></div> :
           detail ? <div className="history-empty">
             {pauseRow?<PauseCircle/>:<CircleAlert/>}
             <h3>{pauseRow?pauseTitle:detail.error?'未能打开计算结果':'本次运行没有结果'}</h3>

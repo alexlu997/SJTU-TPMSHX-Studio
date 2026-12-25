@@ -1,3 +1,4 @@
+import {Figures} from './Figure'
 import {useState,useLayoutEffect} from 'react'
 import {ArrowUpRight} from 'lucide-react'
 import {fluidNames} from '../data'
@@ -60,5 +61,6 @@ export function Compare({set,narrow,focus,checked,inspect,compare,retry}:Props){
     <button className="fact-more" aria-expanded={more} onClick={()=>expand(!more)}>{more?'收起入口参数':'展开入口参数'}</button>
     {diff&&<span className="diff-note">Δ 为各列减去基准 #{runs[0].number}。多项工况同时变化时，不能归因于单一因素。</span>}
     {extra.map(v=><p key={v}>{v}</p>)}
+    <Figures set={set} target={target}/>
   </section>
 }

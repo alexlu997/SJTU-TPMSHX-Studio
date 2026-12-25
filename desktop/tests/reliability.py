@@ -313,6 +313,10 @@ def check_bar(ui):
     row = ui.js("""(()=>{
       const bar=q('header'), height=innerWidth<1120?46:48
       const rect=e=>{const b=e.getBoundingClientRect();return [b.x,b.y,b.width,b.height]}
+      const logo=q('.app-identity b'), brand=logo.getBoundingClientRect()
+      if(logo.textContent!=='SJTU-TPMSHX'||logo.getClientRects().length!==1||
+         brand.right>q('.mode-switch').getBoundingClientRect().left+.1||brand.height>30||
+         logo.scrollWidth>logo.clientWidth+1)throw Error('Brand does not fit')
       const items=[...bar.children].filter(e=>e.offsetWidth>0)
       const bad=items.filter((e,i)=>{
         const r=e.getBoundingClientRect()

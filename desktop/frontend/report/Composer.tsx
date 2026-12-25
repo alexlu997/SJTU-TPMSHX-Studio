@@ -55,8 +55,8 @@ export function Composer({flow,settings,history,more,home,locked,offline}:Props)
           {history.next_cursor&&<option value="more">加载更多…</option>}
         </select></label>
         <div className="grow"/>
-        <select data-policy aria-label="计算审批" value={direct&&!locked?'auto':'ask'} disabled={busy||locked} onChange={e=>compose({direct:e.target.value==='auto'})}>
-          <option value="ask">算之前先问我</option><option value="auto">直接算</option>
+        <select data-policy aria-label="求解确认策略" value={direct&&!locked?'auto':'ask'} disabled={busy||locked} onChange={e=>compose({direct:e.target.value==='auto'})}>
+          <option value="ask">求解前确认</option><option value="auto">自动求解</option>
         </select>
         {stream?<button className="danger" data-abort onClick={flow.stop}><Square/>停止生成</button>:
           <button className="primary" data-send aria-label="发送" onClick={submit} disabled={disabled}><ArrowUp/></button>}

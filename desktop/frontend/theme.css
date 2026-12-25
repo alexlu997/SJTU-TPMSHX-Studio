@@ -93,7 +93,7 @@ header, .tools, .row, h3, .number, .seg, footer, .field-head, .hint, .notice, .s
   white-space:nowrap;
 }
 .app-identity,.mode-switch {display:flex;align-items:center;flex:none}
-.app-identity {width:calc(var(--rail) - 5px);padding-left:18px;gap:9px;font-size:18px;letter-spacing:-.35px}
+.app-identity {width:calc(var(--rail) - 5px);padding-left:13px;gap:7px;font-size:15px;letter-spacing:-.25px}
 .brand {width:28px;height:28px;display:block;flex:none}
 .mode-switch {padding:3px;border-radius:9px;gap:2px;background:#eef2f8}
 .mode-switch button {position:relative;width:83px;height:28px;padding:0;gap:6px}
@@ -804,7 +804,7 @@ details p {
 @media (width < 1120px) {
   :root {--bar:46px}
   .app-bar {padding-right:8px;font-size:12px}
-  .app-bar .app-identity {padding-left:7px;width:172px;gap:6px}
+  .app-bar .app-identity {padding-left:7px;width:230px;gap:5px;font-size:14px}
   .app-bar .history-trigger {margin:0;width:81px;gap:4px;padding-inline:3px}
   .app-bar .history-trigger small {max-width:29px;overflow:hidden;text-overflow:ellipsis}
   .app-bar .mode-switch button {width:68px;height:26px}

@@ -1,4 +1,5 @@
 """Measure visible history reads, including the IPC wait for each component."""
+import json
 import math
 
 import installed_checks as win
@@ -88,6 +89,12 @@ def main():
         for i, label in enumerate(['pressure','speed','temperature']):
             stats[label] = summary([r['ms'] for c in cycles for r in c['rows'][4+i::3]])
         stats['warm'] = summary([r['ms'] for c in cycles for r in c['rows'][4:]])
+        snapshot = REPORTS/'report-viewport.json'
+        if snapshot.is_file():
+            evidence = json.loads(snapshot.read_text(encoding='utf-8'))
+            if evidence['passed'] and evidence['revision'] == (ui.app_root/'engine-commit.txt').read_text().strip():
+                stats.update({name: summary(samples) for name, samples in evidence['timingMs'].items() if samples})
+                report['peakDecode'] = evidence['peakDecode']
         report.update(stats=stats, passed=True)
         print(stats)
     finally:
