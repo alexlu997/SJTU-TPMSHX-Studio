@@ -8,6 +8,25 @@
 .rp-refer {position:relative;display:flex;gap:6px;align-items:center;line-height:30px;padding:0 8px;border-radius:6px}
 .rp-refer select {position:absolute;inset:0;width:100%;opacity:0}
 .rp-refer:hover,.rp-refer:focus-within {background:var(--bg-hover)}
+.rp-memory-btn {display:flex;gap:5px;align-items:center;height:30px;padding:0 8px;border:none;border-radius:6px;background:transparent;color:var(--text-secondary);font:13px var(--font-sans)}
+.rp-memory-btn:hover:enabled {background:var(--bg-hover);color:var(--text-primary)}
+.rp-memory-btn:disabled {color:var(--text-muted);opacity:.6}
+.rp-modal.memory-dialog {width:min(560px,95vw);max-height:calc(100vh - 32px)}
+.memory-body {display:grid;gap:10px;padding:14px 22px}
+.memory-toggle {display:flex;align-items:center;gap:8px;font-weight:600;color:var(--text-primary);cursor:pointer}
+.memory-toggle input {width:16px;height:16px;margin:0;accent-color:var(--accent-focus)}
+.memory-hint {margin:0;font-size:12px;line-height:1.55;color:var(--text-secondary)}
+.memory-toolbar {display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.memory-toolbar button {display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 9px;border:1px solid var(--border-panel);border-radius:6px;font-size:12px;color:var(--text-primary);background:var(--surface-panel)}
+.memory-toolbar button:hover:enabled {background:var(--bg-hover)}
+.memory-bytes {margin-left:auto;font-size:12px;color:var(--text-muted);font-variant-numeric:tabular-nums}
+.memory-bytes.over {color:var(--err);font-weight:600}
+.memory-body textarea {width:100%;min-height:220px;box-sizing:border-box;padding:10px 12px;border:1px solid var(--border-panel);border-radius:6px;font:13px/1.6 var(--font-sans);color:var(--text-primary);background:white;resize:vertical}
+.memory-body textarea:focus {outline:2px solid var(--accent-focus);outline-offset:1px}
+.memory-confirm {display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--border-panel);border-radius:6px;background:#fff8ec;font-size:12px;color:var(--text-primary)}
+.memory-confirm span {margin-right:auto}
+.memory-warn,.memory-err {margin:0;font-size:12px;color:var(--err)}
+.memory-ok {margin:0;font-size:12px;color:#056547}
 .rp-model-select {display:flex;align-items:center;border-radius:7px}
 .rp-model-select:has(select) {background:#f0f4f9}
 .rp-model-select label {display:flex;align-items:center;padding-right:7px;position:relative;height:31px}

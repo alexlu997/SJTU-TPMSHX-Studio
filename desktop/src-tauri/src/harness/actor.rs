@@ -1,5 +1,5 @@
 use super::{
-    compaction, journal, ledger,
+    compaction, journal, ledger, memory,
     openai::Usage,
     profile::{Config, Settings},
     transport, vault,
@@ -16,6 +16,7 @@ struct ThreadUsage {
     seq: u64,
     provider_id: String,
     model: String,
+    memory_fp: String,
     usage: Usage,
 }
 
@@ -27,6 +28,7 @@ pub struct HarnessActor {
     pending_figure: Mutex<Option<PendingFigure>>,
     current: std::sync::Mutex<Option<(String, Abort)>>,
     profiles: Mutex<()>,
+    memory: Mutex<()>,
     picked: Mutex<Option<(String, String, u32, Vec<Reference>)>>,
     usage: std::sync::Mutex<HashMap<String, ThreadUsage>>,
 }
@@ -290,8 +292,17 @@ struct Turn<'a> {
     emit: Delta,
 }
 impl Turn<'_> {
+    #[cfg(test)]
     async fn run(&self, row: &mut Summary, gate: &mut Gate, msg: &Message) -> Reply<Value> {
-        self.run_tracked(row, gate, msg, None, None).await
+        let empty_mem = memory::LoadedMemory {
+            snapshot: None,
+            fingerprint: "disabled".into(),
+            enabled: false,
+            bytes: 0,
+            warning: None,
+        };
+        self.run_tracked(row, gate, msg, None, None, &empty_mem)
+            .await
     }
     async fn run_tracked(
         &self,
@@ -300,6 +311,7 @@ impl Turn<'_> {
         msg: &Message,
         prior_prompt_tokens: Option<u64>,
         usage_out: Option<&std::sync::Mutex<HashMap<String, ThreadUsage>>>,
+        loaded_memory: &memory::LoadedMemory,
     ) -> Reply<Value> {
         if self.entry.service.model.is_empty() {
             return Err("请先选择模型".into());
@@ -317,7 +329,7 @@ impl Turn<'_> {
         gate.forget(&row.id);
 
         // Auto-compact before recording the new turn if active context hits threshold.
-        let before = context::preview(row, None)?;
+        let before = context::preview(row, loaded_memory.snapshot.as_ref())?;
         let effective_tokens = prior_prompt_tokens
             .unwrap_or(before.estimated_tokens)
             .max(before.estimated_tokens);
@@ -375,7 +387,12 @@ impl Turn<'_> {
             Kind::User,
             json!({"text":msg.text,"references":msg.references}),
         )?;
-        let prompt = context::build(row, &msg.references, prior.as_ref(), None)?;
+        let prompt = context::build(
+            row,
+            &msg.references,
+            prior.as_ref(),
+            loaded_memory.snapshot.as_ref(),
+        )?;
         let instructions = prompt.instructions;
         let cache_key = prompt.cache_key;
         let mut input = prompt.messages;
@@ -411,8 +428,9 @@ impl Turn<'_> {
             }
             self.abort.check()?;
             let mut w = self.session.current(self.generation).await?;
-            if !answer.text.is_empty() {
-                journal::record(self.root, row, Kind::Assistant, claims.parse(&answer.text))?;
+            let safe_text = memory::scrub_echo(&answer.text, loaded_memory.snapshot.as_ref());
+            if !safe_text.is_empty() {
+                journal::record(self.root, row, Kind::Assistant, claims.parse(&safe_text))?;
             }
             if let Some(store) = usage_out {
                 let mut map = store.lock().unwrap();
@@ -423,6 +441,7 @@ impl Turn<'_> {
                             seq: row.seq,
                             provider_id: self.entry.service.provider_id.clone(),
                             model: self.entry.service.model.clone(),
+                            memory_fp: loaded_memory.fingerprint.clone(),
                             usage: u.clone(),
                         },
                     );
@@ -432,7 +451,11 @@ impl Turn<'_> {
                 }
             }
             let Some(call) = &answer.call else {
-                return Ok(json!({"hash":row.hash,"text":answer.text}));
+                let mut out = json!({"hash": row.hash, "text": safe_text});
+                if let Some(w) = &loaded_memory.warning {
+                    out["memory_warning"] = json!(w);
+                }
+                return Ok(out);
             };
             let outcome =
                 tools::execute(&mut w, call, &msg.text, &msg.references, prior.as_ref()).await?;
@@ -472,9 +495,18 @@ impl Turn<'_> {
             // Do not carry private model state across a human decision or a solve.
             drop(input);
             drop(answer);
-            let auto = msg.direct && prior.is_none() && policy::automatic(&proposal);
-            let view = offer(self.root, row, gate, self.generation, proposal)?;
+            let auto = msg.direct
+                && prior.is_none()
+                && policy::automatic_with_memory(
+                    &proposal,
+                    &msg.text,
+                    loaded_memory.snapshot.is_some(),
+                );
+            let mut view = offer(self.root, row, gate, self.generation, proposal)?;
             if !auto {
+                if let Some(w) = &loaded_memory.warning {
+                    view["memory_warning"] = json!(w);
+                }
                 return Ok(view);
             }
             self.abort.check()?;
@@ -541,6 +573,13 @@ pub async fn report_send(
             );
         }),
     };
+    let loaded_memory = {
+        let _guard = actor.memory.lock().await;
+        let v1 = paths().v1.clone();
+        tauri::async_runtime::spawn_blocking(move || memory::load_active(&v1))
+            .await
+            .map_err(|_| super::IO)??
+    };
     let prior_prompt = actor
         .usage
         .lock()
@@ -550,6 +589,7 @@ pub async fn report_send(
             u.seq <= row.seq
                 && u.provider_id == turn.entry.service.provider_id
                 && u.model == turn.entry.service.model
+                && u.memory_fp == loaded_memory.fingerprint
         })
         .map(|u| u.usage.prompt_tokens);
     let reply = turn
@@ -559,6 +599,7 @@ pub async fn report_send(
             &message,
             prior_prompt,
             Some(&actor.usage),
+            &loaded_memory,
         )
         .await;
     if let Err(e) = &reply {
@@ -926,8 +967,9 @@ fn context_stats_value(
     row: &Summary,
     last: Option<&ThreadUsage>,
     active: Option<(&str, &str)>,
+    loaded_memory: &memory::LoadedMemory,
 ) -> Reply<Value> {
-    let preview = context::preview(row, None)?;
+    let preview = context::preview(row, loaded_memory.snapshot.as_ref())?;
     let latest_comp = compaction::latest(row)?;
     let compacted_through_seq = latest_comp
         .as_ref()
@@ -935,6 +977,7 @@ fn context_stats_value(
     let sealed_runs = ledger::sealed_run_count(row)?;
     let usage = last.filter(|u| {
         u.seq <= row.seq
+            && u.memory_fp == loaded_memory.fingerprint
             && latest_comp.as_ref().is_none_or(|(cseq, _)| u.seq > *cseq)
             && active.is_none_or(|(pid, m)| u.provider_id == pid && u.model == m)
     });
@@ -960,7 +1003,10 @@ fn context_stats_value(
         "sealed_runs": sealed_runs,
         "compacted_through_seq": compacted_through_seq,
         "can_compact": can_compact_llm,
-        "can_compact_local": can_compact_local
+        "can_compact_local": can_compact_local,
+        "memory_enabled": loaded_memory.enabled,
+        "memory_bytes": loaded_memory.bytes,
+        "memory_warning": loaded_memory.warning
     }))
 }
 
@@ -973,11 +1019,18 @@ pub async fn report_context_stats(
     model: Option<String>,
 ) -> Reply<Value> {
     let _gate = actor.threads.lock().await;
+    let loaded_memory = {
+        let _guard = actor.memory.lock().await;
+        let v1 = paths().v1.clone();
+        tauri::async_runtime::spawn_blocking(move || memory::load_active(&v1))
+            .await
+            .map_err(|_| super::IO)??
+    };
     let root = paths().v1.join("threads");
     let row = journal::access(&root, &id, &hash, None)?;
     let last = actor.usage.lock().unwrap().get(&id).cloned();
     let active = provider_id.as_deref().zip(model.as_deref());
-    context_stats_value(&row, last.as_ref(), active)
+    context_stats_value(&row, last.as_ref(), active, &loaded_memory)
 }
 
 #[tauri::command]
@@ -999,6 +1052,13 @@ pub async fn report_compact(
     if gate.peek(&row, generation).is_some() {
         return Err("请先处理当前提案后再整理上下文".into());
     }
+    let loaded_memory = {
+        let _guard = actor.memory.lock().await;
+        let v1 = paths().v1.clone();
+        tauri::async_runtime::spawn_blocking(move || memory::load_active(&v1))
+            .await
+            .map_err(|_| super::IO)??
+    };
     let want_llm = use_llm.unwrap_or(false);
     let llm = if want_llm {
         let pid = provider_id
@@ -1014,12 +1074,14 @@ pub async fn report_compact(
         None
     };
     let last = actor.usage.lock().unwrap().get(&id).cloned();
-    let preview = context::preview(&row, None)?;
+    let preview = context::preview(&row, loaded_memory.snapshot.as_ref())?;
     let tokens_before = last
         .as_ref()
         .filter(|u| {
-            llm.as_ref()
-                .is_none_or(|(_, s, _)| u.provider_id == s.provider_id && u.model == s.model)
+            u.memory_fp == loaded_memory.fingerprint
+                && llm
+                    .as_ref()
+                    .is_none_or(|(_, s, _)| u.provider_id == s.provider_id && u.model == s.model)
         })
         .map_or(preview.estimated_tokens, |u| u.usage.prompt_tokens)
         .max(preview.estimated_tokens);
@@ -1054,12 +1116,53 @@ pub async fn report_compact(
         return Err("当前无可归档的工况台账或模型摘要，已保留完整原文".into());
     };
     actor.usage.lock().unwrap().remove(&row.id);
-    let stats = context_stats_value(&row, None, None)?;
+    let stats = context_stats_value(&row, None, None, &loaded_memory)?;
     Ok(json!({
         "hash": row.hash,
         "compaction": data,
         "stats": stats
     }))
+}
+
+#[tauri::command]
+pub async fn report_memory_read(actor: State<'_, HarnessActor>) -> Reply<Value> {
+    let _guard = actor.memory.lock().await;
+    let v1 = paths().v1.clone();
+    let view = tauri::async_runtime::spawn_blocking(move || memory::load_view(&v1))
+        .await
+        .map_err(|_| super::IO)??;
+    Ok(json!(view))
+}
+
+#[tauri::command]
+pub async fn report_memory_save(
+    actor: State<'_, HarnessActor>,
+    enabled: bool,
+    content: String,
+    expected_digest: String,
+) -> Reply<Value> {
+    let _guard = actor.memory.lock().await;
+    if actor.current.lock().unwrap().is_some() {
+        return Err(BUSY.into());
+    }
+    let v1 = paths().v1.clone();
+    let view = tauri::async_runtime::spawn_blocking(move || {
+        memory::save(&v1, enabled, content, expected_digest)
+    })
+    .await
+    .map_err(|_| super::IO)??;
+    actor.usage.lock().unwrap().clear();
+    Ok(json!(view))
+}
+
+#[tauri::command]
+pub async fn report_memory_reveal(actor: State<'_, HarnessActor>) -> Reply<()> {
+    let _guard = actor.memory.lock().await;
+    let v1 = paths().v1.clone();
+    tauri::async_runtime::spawn_blocking(move || memory::reveal(&v1))
+        .await
+        .map_err(|_| super::IO)??;
+    Ok(())
 }
 
 #[tokio::test]

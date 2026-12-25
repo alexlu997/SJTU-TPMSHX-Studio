@@ -119,6 +119,9 @@ impl Pinned {
     pub(crate) fn check_leaf(&self, name: &str) -> Reply<()> {
         self.child(name, false, false).map(drop)
     }
+    pub(crate) fn open_leaf(&self, name: &str) -> Reply<File> {
+        self.child(name, false, false)
+    }
     pub fn read_bounded(&self, name: &str) -> Reply<Vec<u8>> {
         let mut buf = Vec::new();
         let max = 16 * 1024 * 1024;

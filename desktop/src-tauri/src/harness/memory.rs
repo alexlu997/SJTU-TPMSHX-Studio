@@ -1,0 +1,534 @@
+//! User-editable explicit engineering preferences (v1/harness/memory.md + memory.json).
+use super::{
+    context::{self, MemorySnapshot},
+    events::sha256,
+    wide, IO,
+};
+use crate::{
+    block::Pinned,
+    engine::Reply,
+    workspace::{directory, uuid},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs::OpenOptions,
+    io::{Read, Write},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_GENERIC_WRITE,
+};
+
+pub const MAX_BYTES: usize = 4096;
+const MAX_HASH_SCAN_BYTES: usize = 1024 * 1024;
+const FILE_MD: &str = "memory.md";
+const FILE_META: &str = "memory.json";
+const CONFLICT: &str = "工程偏好文件已在外部修改，请先刷新后再保存";
+
+pub const TEMPLATE: &str = "## 常用单位与表达\n\
+- 温度优先同时标注 ℃ 与 K，压降优先以 kPa 表示。\n\
+- 对比多工况时优先列出相对基准的百分比变化。\n\n\
+## 分析关注重点\n\
+- 重点关注换热量与压降之间的权衡，并在能量不平衡率偏高时提醒复核。\n\n\
+## 解读与汇报风格\n\
+- 结论先行、分点陈述，不展开通用教科书定义。\n";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Meta {
+    version: u32,
+    enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MemoryView {
+    pub enabled: bool,
+    pub content: String,
+    pub bytes: usize,
+    pub max_bytes: usize,
+    pub digest: String,
+    pub health: &'static str,
+    pub warning: Option<String>,
+    pub template: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedMemory {
+    pub snapshot: Option<MemorySnapshot>,
+    pub fingerprint: String,
+    pub enabled: bool,
+    pub bytes: usize,
+    pub warning: Option<String>,
+}
+
+enum RawFile {
+    Missing {
+        fp: String,
+    },
+    Ok {
+        text: String,
+        raw: Vec<u8>,
+        fp: String,
+    },
+    Unsafe {
+        text: String,
+        raw: Vec<u8>,
+        fp: String,
+        warn: String,
+    },
+    Invalid {
+        fp: String,
+        warn: String,
+    },
+}
+
+struct MetaState {
+    enabled: bool,
+    fp: String,
+    warning: Option<String>,
+}
+
+fn hex_sha256(bytes: &[u8]) -> Reply<String> {
+    Ok(sha256(bytes)?.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn combined_digest(md_fp: &str, meta_fp: &str) -> Reply<String> {
+    let payload = json!({"md": md_fp, "meta": meta_fp}).to_string();
+    hex_sha256(payload.as_bytes())
+}
+
+fn handle_fingerprint(file: &mut std::fs::File, total_len: u64) -> Reply<String> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let meta_tag = if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0 {
+        format!(
+            "{}:{}:{}:{}:{}:{}",
+            total_len,
+            info.ftLastWriteTime.dwHighDateTime,
+            info.ftLastWriteTime.dwLowDateTime,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+            info.dwVolumeSerialNumber
+        )
+    } else {
+        format!("len:{total_len}")
+    };
+    let mut sample = Vec::new();
+    file.take(MAX_HASH_SCAN_BYTES as u64)
+        .read_to_end(&mut sample)
+        .map_err(|_| IO)?;
+    let content_hash = hex_sha256(&sample)?;
+    hex_sha256(format!("{meta_tag}:{content_hash}").as_bytes())
+}
+
+fn read_meta_pinned(pin: &Pinned, dir: &Path) -> Reply<MetaState> {
+    let path = dir.join(FILE_META);
+    let stat = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MetaState {
+                enabled: false,
+                fp: "missing".into(),
+                warning: None,
+            });
+        }
+        Err(_) => {
+            return Ok(MetaState {
+                enabled: false,
+                fp: "corrupt:stat".into(),
+                warning: Some("工程偏好开关配置不可读，已暂时停用".into()),
+            });
+        }
+        Ok(m) => m,
+    };
+    if stat.file_type().is_symlink() || !stat.is_file() {
+        return Ok(MetaState {
+            enabled: false,
+            fp: "corrupt:type".into(),
+            warning: Some("工程偏好开关配置不是本地普通文件，已暂时停用".into()),
+        });
+    }
+    let Ok(mut file) = pin.open_leaf(FILE_META) else {
+        return Ok(MetaState {
+            enabled: false,
+            fp: "corrupt:link".into(),
+            warning: Some("工程偏好开关配置不可读或为非法链接，已暂时停用".into()),
+        });
+    };
+    let len = stat.len();
+    if len > 4096 {
+        let fp = handle_fingerprint(&mut file, len)?;
+        return Ok(MetaState {
+            enabled: false,
+            fp: format!("oversize:{fp}"),
+            warning: Some("工程偏好开关配置损坏，已暂时停用".into()),
+        });
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    if file.read_to_end(&mut bytes).is_err() {
+        return Ok(MetaState {
+            enabled: false,
+            fp: "corrupt:read".into(),
+            warning: Some("工程偏好开关配置不可读，已暂时停用".into()),
+        });
+    }
+    let fp = hex_sha256(&bytes)?;
+    // Require a strict JSON object with no duplicate keys (reject arrays like [1, true]).
+    let parsed: Option<Meta> = crate::case_file::decode(&bytes)
+        .ok()
+        .filter(Value::is_object)
+        .and_then(|v| serde_json::from_value(v).ok());
+    match parsed {
+        Some(meta) if meta.version == 1 => Ok(MetaState {
+            enabled: meta.enabled,
+            fp,
+            warning: None,
+        }),
+        _ => Ok(MetaState {
+            enabled: false,
+            fp,
+            warning: Some("工程偏好开关配置损坏，已暂时停用".into()),
+        }),
+    }
+}
+
+fn read_md_pinned(pin: &Pinned, dir: &Path) -> Reply<RawFile> {
+    let path = dir.join(FILE_MD);
+    let stat = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RawFile::Missing {
+                fp: "missing".into(),
+            });
+        }
+        Err(_) => {
+            return Ok(RawFile::Invalid {
+                fp: "corrupt:stat".into(),
+                warn: "工程偏好文件不可读，已跳过注入".into(),
+            });
+        }
+        Ok(m) => m,
+    };
+    if stat.file_type().is_symlink() || !stat.is_file() {
+        return Ok(RawFile::Invalid {
+            fp: "corrupt:type".into(),
+            warn: "工程偏好文件不是本地普通文件，已跳过注入".into(),
+        });
+    }
+    let Ok(mut file) = pin.open_leaf(FILE_MD) else {
+        return Ok(RawFile::Invalid {
+            fp: "corrupt:link".into(),
+            warn: "工程偏好文件不可读或为非法链接，已跳过注入".into(),
+        });
+    };
+    let len = stat.len();
+    if len > MAX_BYTES as u64 {
+        // Hash actual content/metadata so two distinct 4097-byte edits never share a digest.
+        let fp = handle_fingerprint(&mut file, len)?;
+        return Ok(RawFile::Invalid {
+            fp: format!("oversize:{fp}"),
+            warn: "工程偏好文件超过 4 KiB 上限，已跳过注入".into(),
+        });
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    if file.read_to_end(&mut bytes).is_err() {
+        return Ok(RawFile::Invalid {
+            fp: "corrupt:read".into(),
+            warn: "工程偏好文件不可读，已跳过注入".into(),
+        });
+    }
+    let fp = hex_sha256(&bytes)?;
+    let Ok(text) = String::from_utf8(bytes.clone()) else {
+        return Ok(RawFile::Invalid {
+            fp,
+            warn: "工程偏好文件不是有效 UTF-8 编码，已跳过注入".into(),
+        });
+    };
+    if !text.trim().is_empty() && (!context::safe(&text) || context::has_internal_id(&text)) {
+        return Ok(RawFile::Unsafe {
+            text,
+            raw: bytes,
+            fp,
+            warn: "工程偏好包含疑似密钥、本机路径或内部标识，已整份跳过注入".into(),
+        });
+    }
+    Ok(RawFile::Ok {
+        text,
+        raw: bytes,
+        fp,
+    })
+}
+
+/// Safe atomic replacement inside an already-pinned harness directory.
+/// Unlike harness::publish, this allows overwriting an arbitrarily large (>64 KiB) plain file
+/// so users can recover or clear an oversized external memory.md.
+fn atomic_replace_pinned(pin: &Pinned, dir: &Path, name: &str, bytes: &[u8]) -> Reply<()> {
+    let target = dir.join(name);
+    match target.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+            pin.check_leaf(name)
+                .map_err(|_| "工程偏好文件不是安全的本地普通文件")?;
+        }
+        _ => return Err("工程偏好文件不是安全的本地普通文件".into()),
+    }
+    let tmp = dir.join(format!("{}.tmp", uuid()?));
+    let mut out = OpenOptions::new()
+        .access_mode(FILE_GENERIC_WRITE | DELETE)
+        .create_new(true)
+        .share_mode(0)
+        .open(&tmp)
+        .map_err(|_| IO)?;
+    out.write_all(bytes)
+        .and_then(|_| out.sync_all())
+        .map_err(|_| IO)?;
+    crate::save::publish(&out, &target, true).map_err(|_| IO.to_string())
+}
+
+fn raw_fp(raw: &RawFile) -> &str {
+    match raw {
+        RawFile::Missing { fp }
+        | RawFile::Ok { fp, .. }
+        | RawFile::Unsafe { fp, .. }
+        | RawFile::Invalid { fp, .. } => fp,
+    }
+}
+
+pub fn load_view(root: &Path) -> Reply<MemoryView> {
+    let dir = root.join("harness");
+    let pin = directory(&dir)?;
+    let meta = read_meta_pinned(&pin, &dir)?;
+    let raw = read_md_pinned(&pin, &dir)?;
+    let digest = combined_digest(raw_fp(&raw), &meta.fp)?;
+    let (content, bytes, file_warn) = match raw {
+        RawFile::Missing { .. } => (String::new(), 0, None),
+        RawFile::Ok { text, .. } => {
+            let n = text.len();
+            (text, n, None)
+        }
+        RawFile::Unsafe { text, warn, .. } => {
+            let n = text.len();
+            (text, n, Some(warn))
+        }
+        RawFile::Invalid { warn, .. } => (String::new(), 0, Some(warn)),
+    };
+    let warning = file_warn.or(meta.warning);
+    Ok(MemoryView {
+        enabled: meta.enabled,
+        content,
+        bytes,
+        max_bytes: MAX_BYTES,
+        digest,
+        health: if warning.is_some() { "invalid" } else { "ok" },
+        warning,
+        template: TEMPLATE,
+    })
+}
+
+pub fn load_active(root: &Path) -> Reply<LoadedMemory> {
+    let dir = root.join("harness");
+    let pin = directory(&dir)?;
+    let meta = read_meta_pinned(&pin, &dir)?;
+    let raw = read_md_pinned(&pin, &dir)?;
+    let digest = combined_digest(raw_fp(&raw), &meta.fp)?;
+    if !meta.enabled {
+        return Ok(LoadedMemory {
+            snapshot: None,
+            fingerprint: format!("disabled:{digest}"),
+            enabled: false,
+            bytes: 0,
+            warning: meta.warning,
+        });
+    }
+    match raw {
+        RawFile::Missing { .. } => Ok(LoadedMemory {
+            snapshot: None,
+            fingerprint: format!("empty:{digest}"),
+            enabled: true,
+            bytes: 0,
+            warning: None,
+        }),
+        RawFile::Ok { text, .. } => {
+            let bytes = text.len();
+            if text.trim().is_empty() {
+                Ok(LoadedMemory {
+                    snapshot: None,
+                    fingerprint: format!("empty:{digest}"),
+                    enabled: true,
+                    bytes,
+                    warning: None,
+                })
+            } else {
+                Ok(LoadedMemory {
+                    snapshot: Some(MemorySnapshot { content: text }),
+                    fingerprint: format!("on:{digest}"),
+                    enabled: true,
+                    bytes,
+                    warning: None,
+                })
+            }
+        }
+        RawFile::Unsafe { warn, .. } | RawFile::Invalid { warn, .. } => Ok(LoadedMemory {
+            snapshot: None,
+            fingerprint: format!("invalid:{digest}"),
+            enabled: true,
+            bytes: 0,
+            warning: Some(warn),
+        }),
+    }
+}
+
+pub fn save(
+    root: &Path,
+    enabled: bool,
+    content: String,
+    expected_digest: String,
+) -> Reply<MemoryView> {
+    if content.len() > MAX_BYTES {
+        return Err("工程偏好不能超过 4 KiB（4096 字节）".into());
+    }
+    if !content.trim().is_empty()
+        && (!context::safe(&content) || context::has_internal_id(&content))
+    {
+        return Err("工程偏好包含疑似密钥、本机路径或内部标识，请移除后再保存".into());
+    }
+    let dir = root.join("harness");
+    let pin = directory(&dir)?;
+    let old_meta = read_meta_pinned(&pin, &dir)?;
+    let old_raw = read_md_pinned(&pin, &dir)?;
+    let current_digest = combined_digest(raw_fp(&old_raw), &old_meta.fp)?;
+    if current_digest != expected_digest {
+        return Err(CONFLICT.into());
+    }
+
+    let meta_bytes = serde_json::to_vec(&Meta {
+        version: 1,
+        enabled,
+    })
+    .map_err(|_| IO)?;
+    let disable_bytes = serde_json::to_vec(&Meta {
+        version: 1,
+        enabled: false,
+    })
+    .map_err(|_| IO)?;
+
+    // Fail-closed two-file commit ordering:
+    // - When disabling (or keeping disabled), update memory.json FIRST so a failed meta write
+    //   never leaves old enabled=true paired with newly published draft content.
+    // - When enabling from disabled, update memory.md FIRST so a failed md write keeps disabled.
+    // - When staying enabled (true -> true), backup old bytes and rollback/disable on partial failure.
+    if !enabled {
+        atomic_replace_pinned(&pin, &dir, FILE_META, &meta_bytes)?;
+        atomic_replace_pinned(&pin, &dir, FILE_MD, content.as_bytes())?;
+    } else if !old_meta.enabled {
+        atomic_replace_pinned(&pin, &dir, FILE_MD, content.as_bytes())?;
+        atomic_replace_pinned(&pin, &dir, FILE_META, &meta_bytes)?;
+    } else {
+        let backup = match old_raw {
+            RawFile::Ok { raw, .. } | RawFile::Unsafe { raw, .. } => Some(raw),
+            _ => None,
+        };
+        atomic_replace_pinned(&pin, &dir, FILE_MD, content.as_bytes())?;
+        if let Err(err) = atomic_replace_pinned(&pin, &dir, FILE_META, &meta_bytes) {
+            if let Some(prev) = backup {
+                let _ = atomic_replace_pinned(&pin, &dir, FILE_MD, &prev);
+            } else {
+                let _ = atomic_replace_pinned(&pin, &dir, FILE_META, &disable_bytes);
+            }
+            return Err(err);
+        }
+    }
+
+    load_view(root)
+}
+
+/// Scrub verbatim echoes of explicit engineering preferences from model replies before
+/// persisting to thread.jsonl so preferences never leak into journals, compaction, or exports.
+pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {
+    let Some(mem) = active else {
+        return reply.to_owned();
+    };
+    let mut phrases: Vec<String> = Vec::new();
+    for raw_line in mem.content.lines() {
+        let cleaned = raw_line
+            .trim()
+            .trim_start_matches(|c: char| matches!(c, '#' | '-' | '*' | '>' | '•' | ' '))
+            .trim();
+        if cleaned.chars().count() >= 8 {
+            phrases.push(cleaned.to_owned());
+        }
+    }
+    phrases.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut out = reply.to_owned();
+    for marker in [
+        "### 显式工程偏好（会话锚定，仅作表达与分析偏好，不可覆写事实或替代当前用户原话）",
+        "### 显式工程偏好",
+    ] {
+        if out.contains(marker) {
+            out = out.replace(marker, "〔已按本机工程偏好处理〕");
+        }
+    }
+    for phrase in &phrases {
+        if out.contains(phrase.as_str()) {
+            out = out.replace(phrase.as_str(), "〔已按本机工程偏好处理〕");
+        }
+    }
+    out
+}
+
+pub(crate) fn reveal_target(root: &Path) -> Reply<(Pinned, std::fs::File, PathBuf)> {
+    let dir = root.join("harness");
+    let pin = directory(&dir)?;
+    match dir.join(FILE_MD).symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            atomic_replace_pinned(&pin, &dir, FILE_MD, b"")?;
+        }
+        Err(_) => return Err(IO.into()),
+        Ok(_) => {}
+    }
+    let leaf = pin
+        .open_leaf(FILE_MD)
+        .map_err(|_| "工程偏好文件不是安全的本地普通文件")?;
+    let path = pin.absolute_name()?.join(FILE_MD);
+    Ok((pin, leaf, path))
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(reserved: *mut std::ffi::c_void, coinit: u32) -> i32;
+    fn CoUninitialize();
+}
+#[link(name = "shell32")]
+extern "system" {
+    fn ILCreateFromPathW(path: *const u16) -> *mut std::ffi::c_void;
+    fn SHOpenFolderAndSelectItems(
+        pidl_folder: *const std::ffi::c_void,
+        cidl: u32,
+        apidl: *const *const std::ffi::c_void,
+        flags: u32,
+    ) -> i32;
+    fn ILFree(pidl: *mut std::ffi::c_void);
+}
+
+pub fn reveal(root: &Path) -> Reply<()> {
+    // Hold both directory pin and single-link leaf file handle while selecting via Shell API.
+    let (_pin, _leaf, target) = reveal_target(root)?;
+    let w = wide(&target);
+    unsafe {
+        let hr_init = CoInitializeEx(std::ptr::null_mut(), 0x2); // COINIT_APARTMENTTHREADED
+        let pidl = ILCreateFromPathW(w.as_ptr());
+        let ok = if pidl.is_null() {
+            false
+        } else {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            ILFree(pidl);
+            hr >= 0
+        };
+        if hr_init >= 0 {
+            CoUninitialize();
+        }
+        if !ok {
+            return Err("无法在资源管理器中定位工程偏好文件".into());
+        }
+    }
+    Ok(())
+}

@@ -1339,3 +1339,243 @@ fn scoped_edits_and_tool_schema() {
         }
     }
 }
+
+#[test]
+fn memory_lifecycle_guards_and_auto_solve_policy() {
+    use crate::harness::{memory, proposal::Proposal};
+    let root = paths().v1.join("memory-test");
+    std::fs::create_dir_all(root.join("harness")).unwrap();
+
+    // 1) Initial defaults: disabled, empty, zero overhead.
+    let v0 = memory::load_view(&root).unwrap();
+    assert!(!v0.enabled && v0.content.is_empty() && v0.health == "ok");
+    let a0 = memory::load_active(&root).unwrap();
+    assert!(
+        a0.snapshot.is_none() && a0.warning.is_none() && a0.fingerprint.starts_with("disabled:")
+    );
+
+    // 2) Save valid template with enabled=true -> immediately active and enters L1 only.
+    let v1 = memory::save(&root, true, memory::TEMPLATE.into(), v0.digest.clone()).unwrap();
+    assert!(v1.enabled && v1.health == "ok" && v1.bytes == memory::TEMPLATE.len());
+    let a1 = memory::load_active(&root).unwrap();
+    assert!(a1.snapshot.is_some() && a1.warning.is_none());
+
+    // Build prompt with active memory: L0 static instructions stay unchanged, L1 receives memory.
+    let threads_root = root.join("threads");
+    let mut row = journal::create(&threads_root).unwrap();
+    journal::record(
+        &threads_root,
+        &mut row,
+        Kind::User,
+        json!({"text": "对比 #1"}),
+    )
+    .unwrap();
+    let p_off = context::build(&row, &[], None, None).unwrap();
+    let p_on = context::build(&row, &[], None, a1.snapshot.as_ref()).unwrap();
+    assert_eq!(p_off.instructions, p_on.instructions);
+    assert_eq!(p_off.cache_key, p_on.cache_key);
+    assert!(p_on.messages[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("显式工程偏好"));
+    // Journal on disk never embeds memory.md text.
+    let disk = std::fs::read_to_string(threads_root.join(&row.id).join("thread.jsonl")).unwrap();
+    assert!(!disk.contains("常用单位与表达"));
+
+    // 3) Toggle disabled keeps content intact on disk and stops injection immediately.
+    let v2 = memory::save(&root, false, v1.content.clone(), v1.digest.clone()).unwrap();
+    assert!(!v2.enabled && v2.content == memory::TEMPLATE);
+    assert!(memory::load_active(&root).unwrap().snapshot.is_none());
+    let v3 = memory::save(&root, true, v2.content.clone(), v2.digest.clone()).unwrap();
+
+    // 4) Size cap (4 KiB) and privacy/ID filters reject unsafe saves (including prefixed IDs and tabs).
+    assert!(memory::save(
+        &root,
+        true,
+        "a".repeat(memory::MAX_BYTES + 1),
+        v3.digest.clone()
+    )
+    .is_err());
+    for bad in [
+        "不要泄露 sk-secret-123",
+        "文件在 ../private/a.txt",
+        "Bearer\tsecret-token",
+        "Basic\tdXNlcjpwYXNz",
+        "参考 id-00000000-0000-4000-8000-000000000001",
+        &format!("sha256-{}", "a".repeat(64)),
+    ] {
+        assert!(
+            memory::save(&root, true, bad.into(), v3.digest.clone()).is_err(),
+            "should reject unsafe memory: {bad}"
+        );
+    }
+
+    // 5) External edit conflict protection covers BOTH memory.md and memory.json,
+    //    and distinguishes equal-length oversized files.
+    let md_path = root.join("harness/memory.md");
+    let meta_path = root.join("harness/memory.json");
+    std::fs::write(&meta_path, r#"{"version":1,"enabled":false}"#).unwrap();
+    assert!(
+        memory::save(&root, true, v3.content.clone(), v3.digest.clone())
+            .unwrap_err()
+            .contains("外部修改")
+    );
+    let after_meta_off = memory::load_view(&root).unwrap();
+    assert!(!after_meta_off.enabled);
+    let reenabled = memory::save(
+        &root,
+        true,
+        after_meta_off.content.clone(),
+        after_meta_off.digest.clone(),
+    )
+    .unwrap();
+    assert!(reenabled.enabled);
+
+    std::fs::write(&md_path, "外部记事本改过的内容\n").unwrap();
+    assert!(
+        memory::save(&root, true, "界面旧草稿".into(), reenabled.digest.clone())
+            .unwrap_err()
+            .contains("外部修改")
+    );
+    let refreshed = memory::load_view(&root).unwrap();
+    assert_eq!(refreshed.content, "外部记事本改过的内容\n");
+
+    // 6) Corrupt / unsafe / array-JSON / >64 KiB external edits degrade safely and remain recoverable.
+    std::fs::write(&meta_path, "[1,true]").unwrap();
+    let bad_meta = memory::load_active(&root).unwrap();
+    assert!(!bad_meta.enabled && bad_meta.snapshot.is_none() && bad_meta.warning.is_some());
+    std::fs::write(&meta_path, r#"{"version":1,"enabled":true}"#).unwrap();
+
+    std::fs::write(&md_path, "外部写入 sk-leaked-token\n").unwrap();
+    let unsafe_active = memory::load_active(&root).unwrap();
+    assert!(unsafe_active.snapshot.is_none() && unsafe_active.warning.is_some());
+    let unsafe_view = memory::load_view(&root).unwrap();
+    assert_eq!(unsafe_view.health, "invalid");
+    assert!(unsafe_view.content.contains("sk-leaked-token"));
+
+    std::fs::write(&md_path, [0xffu8, 0xfe, 0x00]).unwrap();
+    let bad_utf8 = memory::load_active(&root).unwrap();
+    assert!(bad_utf8.snapshot.is_none() && bad_utf8.warning.is_some());
+
+    // Equal-length oversized files (4097 B) must yield distinct digests so external edits are caught.
+    std::fs::write(&md_path, "a".repeat(memory::MAX_BYTES + 1)).unwrap();
+    let over_a = memory::load_view(&root).unwrap();
+    std::fs::write(&md_path, "b".repeat(memory::MAX_BYTES + 1)).unwrap();
+    let over_b = memory::load_view(&root).unwrap();
+    assert_ne!(over_a.digest, over_b.digest);
+
+    // A >64 KiB plain file (65537 B) must still be clearable/recoverable via save().
+    std::fs::write(&md_path, "x".repeat(65537)).unwrap();
+    let huge_view = memory::load_view(&root).unwrap();
+    assert_eq!(huge_view.health, "invalid");
+    let clean = memory::save(&root, true, "压降优先用 kPa\n".into(), huge_view.digest).unwrap();
+    assert_eq!(clean.health, "ok");
+    assert!(memory::load_active(&root).unwrap().snapshot.is_some());
+
+    // 7) Fail-closed disabling: if memory.json is locked while disabling, memory.md stays untouched.
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only: blocks replace/delete
+            .open(&meta_path)
+            .unwrap();
+        let before_fail = memory::load_view(&root).unwrap();
+        assert!(memory::save(
+            &root,
+            false,
+            "不应被激活的新草稿\n".into(),
+            before_fail.digest
+        )
+        .is_err());
+    }
+    assert_eq!(
+        std::fs::read_to_string(&md_path).unwrap(),
+        "压降优先用 kPa\n"
+    );
+
+    // 8) Safe reveal target holds single-link handle and rejects hardlinks.
+    {
+        let (_pin, _leaf, revealed) = memory::reveal_target(&root).unwrap();
+        assert!(revealed.ends_with("memory.md"));
+    }
+    let alias = root.join("harness/memory-hardlink.md");
+    std::fs::hard_link(&md_path, &alias).unwrap();
+    assert!(memory::reveal_target(&root).is_err());
+    assert!(memory::load_active(&root).unwrap().snapshot.is_none());
+    std::fs::remove_file(&alias).unwrap();
+    assert!(memory::reveal_target(&root).is_ok());
+
+    // 9) Echo scrubbing prevents active preferences from leaking into journal/exports.
+    let active_snap = context::MemorySnapshot {
+        content: "## 分析关注重点\n- 空气水工况压降控制在 2.5 kPa 以内\n".into(),
+    };
+    let echoed = "按你的要求：空气水工况压降控制在 2.5 kPa 以内，建议调整速度。";
+    let scrubbed = memory::scrub_echo(echoed, Some(&active_snap));
+    assert!(!scrubbed.contains("空气水工况压降控制在 2.5 kPa 以内"));
+    assert!(scrubbed.contains("建议调整速度"));
+
+    // 10) Auto-solve preset drift guard: requires unique positive preset + user-quoted change.
+    let mut card = Proposal {
+        preset: "shanghai-2d".into(),
+        sources: Default::default(),
+        snapshot: json!({
+            "config": {"fluid_A": {"type": "air"}, "fluid_B": {"type": "water"}},
+            "grid": {"cell_count": 4000},
+            "report": {"warnings": []}
+        }),
+        proposal_hash: "d".repeat(64),
+    };
+    assert!(policy::automatic_with_memory(
+        &card,
+        "跑一个默认算例",
+        false
+    ));
+    // Empty changes (no "你说的") must fall back to confirmation card when memory is active.
+    assert!(!policy::automatic_with_memory(
+        &card,
+        "用上海 2D 算一下",
+        true
+    ));
+    card.sources.insert(
+        "fluid_A.u_mps".into(),
+        json!({"origin": "你说的", "quote": "22 m/s"}),
+    );
+    assert!(!policy::automatic_with_memory(
+        &card,
+        "跑一个默认算例",
+        true
+    ));
+    assert!(!policy::automatic_with_memory(
+        &card,
+        "不要用 shanghai-2d，换一个",
+        true
+    ));
+    assert!(!policy::automatic_with_memory(&card, "不要用 AIR-2D", true));
+    assert!(policy::automatic_with_memory(
+        &card,
+        "用上海 2D 算一下 22 m/s",
+        true
+    ));
+    assert!(policy::automatic_with_memory(
+        &card,
+        "用 shanghai-2d 算空气和水 22 m/s",
+        true
+    ));
+    assert!(policy::automatic_with_memory(
+        &card,
+        "用上海 2D 算空气和水 22 m/s",
+        true
+    ));
+    assert!(!policy::automatic_with_memory(
+        &card,
+        "用上海 3D 算一下 22 m/s",
+        true
+    ));
+    // Ambiguous dual-preset prompt must require confirmation.
+    assert!(!policy::automatic_with_memory(
+        &card,
+        "用 shanghai-2d 或 air-2d 算 22 m/s",
+        true
+    ));
+}

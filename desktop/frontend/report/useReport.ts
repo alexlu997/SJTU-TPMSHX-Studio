@@ -4,7 +4,7 @@ import {invoke} from '@tauri-apps/api/core'
 import {call,changeThread,settings,threadList} from '../bridge'
 import {type Service,healthy,selectedThread,threadAction,type Action,type Settings,type Thread} from './state'
 import {project} from './protocol'
-import type {Accepted,Answer,Card,Change,ContextStats,Document,Reference} from './protocol'
+import type {Accepted,Answer,Card,Change,ContextStats,Document,MemoryView,Reference} from './protocol'
 
 type Reconciled={hash:string;next_seq:number|null;attempts:{result:{found:boolean}}[]}
 type Draft={text:string;references:Reference[];direct:boolean}
@@ -37,6 +37,8 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   const [drafts,setDrafts]=useState(()=>new Map<string,Draft>())
   const [owners,setOwners]=useState(()=>new Map<string,string>())
   const [contextStats,setContextStats]=useState<ContextStats>()
+  const [memory,setMemory]=useState<MemoryView>()
+  const [memoryWarning,setMemoryWarning]=useState('')
   const slot=selected??''
   const draft=drafts.get(slot)??empty
   function compose(patch:Partial<Draft>){
@@ -93,7 +95,10 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       try{
         const svc=overrideService??data?.services.find(p=>p.service.provider_id===data.active)?.service
         const stats=await loadStats(next,svc)
-        if(n===count.current)setContextStats(stats)
+        if(n===count.current){
+          setContextStats(stats)
+          setMemoryWarning(stats.memory_warning??'')
+        }
       }catch{if(n===count.current)setContextStats(undefined)}
     }else setContextStats(undefined)
     if(n!==count.current)return
@@ -118,12 +123,16 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   useEffect(()=>{
     if(generation){
       void settings().then(update).catch(e=>fail(String(e)))
+      void invoke<MemoryView>('report_memory_read').then(v=>{
+        setMemory(v)
+        if(v.enabled&&v.warning)setMemoryWarning(v.warning)
+      }).catch(()=>{})
       void act('list')
     }
     return ()=>{
       ++count.current;active.current=false
       if(request.current)void invoke('report_abort',{requestId:request.current})
-      request.current='';cache(new Map());lock(false);show(undefined);open(undefined);setContextStats(undefined)
+      request.current='';cache(new Map());lock(false);show(undefined);open(undefined);setContextStats(undefined);setMemory(undefined);setMemoryWarning('')
     }
   },[generation])
 
@@ -144,6 +153,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
         setOwners(all=>new Map(all).set(reply.job.id,row.id))
         accept(reply.job)
       }
+      if('memory_warning' in reply&&reply.memory_warning)setMemoryWarning(reply.memory_warning)
       await refresh(n,id)
       if(n===count.current&&'token' in reply)offer(reply.hash,reply)
     }catch(e){
@@ -232,6 +242,18 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       useLlm
     }))
   }
-  return {draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,stream,compacting,busy,error,contextStats,act,send,compact,compare,seal,publish,approve,edit,stop,choose}
+  async function syncMemory(view:MemoryView){
+    setMemory(view)
+    setMemoryWarning(view.enabled&&view.warning?view.warning:'')
+    if(doc){
+      try{
+        const svc=data?.services.find(p=>p.service.provider_id===data.active)?.service
+        const stats=await loadStats(doc,svc)
+        setContextStats(stats)
+        setMemoryWarning(stats.memory_warning??'')
+      }catch{}
+    }
+  }
+  return {draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,stream,compacting,busy,error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,edit,stop,choose}
 }
 export type Flow=ReturnType<typeof useReport>

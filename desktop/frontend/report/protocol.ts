@@ -11,9 +11,13 @@ export type ProposalData={
     report?:{warnings:{message:string}[]};parent?:Reference}
   sources:Record<string,{origin:string;quote?:string}>
 }
-export type Card={proposal:ProposalData;token:string;hash:string}
+export type MemoryView={
+  enabled:boolean;content:string;bytes:number;max_bytes:number;digest:string
+  health:'ok'|'invalid';warning:string|null;template:string
+}
+export type Card={proposal:ProposalData;token:string;hash:string;memory_warning?:string}
 export type Accepted={job:Job&{number:number};request_id:string;hash:string;proposal_hash:string}
-export type Answer=Card|Accepted|{text:string;hash:string}|{hash:string;compaction:CompactionData;stats:ContextStats}
+export type Answer=Card|Accepted|{text:string;hash:string;memory_warning?:string}|{hash:string;compaction:CompactionData;stats:ContextStats}
 export type Facts=Reference&{
   format:'RunFacts/v1';result_id:string;result_sha256:string;state:'completed'
   metrics:Record<string,Metric>;eligibility:'eligible'|'rejected'|'unverified'
@@ -51,6 +55,7 @@ export type CompactionData={
 export type ContextStats={
   estimated_tokens:number;prompt_tokens:number|null;cached_tokens:number|null
   threshold:number;sealed_runs:number;compacted_through_seq:number|null;can_compact:boolean;can_compact_local:boolean
+  memory_enabled:boolean;memory_bytes:number;memory_warning:string|null
 }
 export type Event={seq:number;kind:string;payload?:string}
 export type Document=Thread&{events:Event[]}

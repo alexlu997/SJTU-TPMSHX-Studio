@@ -24,10 +24,10 @@ _UNSAFE_TOKENS = ('sk-', 'bearer ', 'basic ', 'api_key', 'api-key', 'apikey', 'a
 
 
 def _safe_text(text):
-    lower = text.lower()
-    if any(token in lower for token in _UNSAFE_TOKENS):
+    if any((ord(c) < 32 or 127 <= ord(c) <= 159) and c not in '\t\n\r' for c in text):
         return False
-    return not any((ord(c) < 32 or 127 <= ord(c) <= 159) and c not in '\t\n\r' for c in text)
+    normalized = ' '.join(text.lower().split())
+    return not any(token in normalized for token in _UNSAFE_TOKENS)
 
 
 def _check_compaction(payload, current_seq, prev_kept, evidence_seqs):

@@ -7,6 +7,7 @@ import {ThreadList} from './ThreadList'
 import {Welcome} from './Welcome'
 import {Result,type RunProps} from './Result'
 import {Export} from './Export'
+import {Memory} from './Memory'
 import {Settings} from './Settings'
 import {Composer} from './Composer'
 import {Proposal} from './Proposal'
@@ -27,7 +28,7 @@ type Props=Omit<RunProps,'entries'>&{
 }
 export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,rail,workbench,activity,narrow,openCase,locked,job,view,control}:Props){
   const {items,current,doc,data,update,error,busy,act,stream}=flow
-  const [drawer,showRail]=useState(false),[modal,show]=useState(false),[compactMenu,showCompactMenu]=useState(false)
+  const [drawer,showRail]=useState(false),[modal,show]=useState(false),[memoryModal,showMemory]=useState(false),[compactMenu,showCompactMenu]=useState(false)
   const log=useRef<HTMLDivElement>(null)
   useEffect(()=>{showRail(false)},[narrow])
   useEffect(()=>{showCompactMenu(false)},[doc?.id,busy])
@@ -158,7 +159,7 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
     enqueue([]);void act(kind,row)
   }} close={narrow?()=>showRail(false):undefined}/>
   const composer=<Composer key={current?.id} flow={flow} history={rail.list} home={home} locked={locked} offline={!session}
-    more={()=>rail.refresh(rail.list.visibility,true)} settings={settings}/>
+    more={()=>rail.refresh(rail.list.visibility,true)} settings={settings} openMemory={()=>showMemory(true)}/>
   return <FigureChannel.Provider value={channel}>
     {task&&doc&&<ViewportHost key={task.key} job={task} visible={inspecting} onEnter={()=>enter(true)}
       publish={flow.publish} seq={doc.seq} hash={doc.hash} done={done}/>}
@@ -200,6 +201,9 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
     {!narrow?sidebar:drawer&&<Drawer side="left" label="我的报告" close={()=>showRail(false)}>{sidebar}</Drawer>}
     <div className={home?'rp-body':'rp-body rp-reading'}>
       {warning&&<div className="rp-alert" role="alert">{warning}<button onClick={()=>warn('')}>关闭提示</button></div>}
+      {flow.memoryWarning&&<div className="rp-alert" role="alert">{flow.memoryWarning}
+        <button onClick={()=>showMemory(true)}>检查偏好</button>
+        <button onClick={flow.clearMemoryWarning}>关闭提示</button></div>}
       {issue&&<div className="rp-alert" role="alert">{issue}<button onClick={clearIssue}>关闭提示</button></div>}
       {(offline||error)&&<div className="rp-alert" role="alert">{offline||error}
         {offline?<button onClick={reconnect}>重新连接</button>:<button onClick={()=>act('list')}>刷新报告</button>}</div>}
@@ -245,5 +249,6 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
       </>}
     </div>
     {modal&&data&&<Settings data={data} update={update} close={()=>show(false)}/>}
+    {memoryModal&&<Memory initial={flow.memory} busy={busy} onSaved={flow.syncMemory} close={()=>showMemory(false)}/>}
   </div></FigureChannel.Provider>
 }

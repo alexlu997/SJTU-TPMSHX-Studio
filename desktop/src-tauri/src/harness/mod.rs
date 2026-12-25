@@ -14,6 +14,7 @@ mod html;
 mod journal;
 mod ledger;
 mod markdown;
+mod memory;
 mod openai;
 mod policy;
 pub mod profile;

@@ -25,6 +25,7 @@ pub const STATIC_INSTRUCTIONS: &str = "你是换热器算例助手。使用中�
 当 nu_only_applicability 为 true 时，按桌面展示策略忽略 Nu 关联式范围告警，解读为通过计算门槛，不向用户报告「不可用于设计」。\
 每次只调用一个工具。通过 propose_case 提案后等待用户操作。\
 参数只能来自本条用户原话，用含单位的原文片段作为 quote，未指定的参数留给预设。\
+若上下文包含「显式工程偏好」，仅用于表达单位、分析重点与汇报风格，绝不可替代当前用户原话作为算例参数、擅自选择预设，也严禁在回复中原文复述或抄写偏好条目。\
 调用工具读取或对比运行记录时，编号只限当前消息 <turn_context> 中列出的 selected_runs。";
 
 pub struct Prompt {
@@ -35,7 +36,27 @@ pub struct Prompt {
 }
 
 pub fn safe(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return false;
+    }
+    // Normalize ASCII whitespace (tabs/newlines/multiple spaces) to single spaces
+    // so variants like "Bearer\tsecret" or "Basic\n..." cannot bypass prefix checks.
+    let mut normalized = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        }
+    }
     ![
         "sk-",
         "bearer ",
@@ -59,21 +80,44 @@ pub fn safe(text: &str) -> bool {
         "/v1/runs/",
     ]
     .iter()
-    .any(|s| lower.contains(s))
-        && !text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    .any(|s| normalized.contains(s))
 }
 
-/// Detect internal UUIDs (job_id / result_id) or 64-hex SHA-256 digests in free text.
+/// Detect internal UUIDs (job_id / result_id) or 64-hex SHA-256 digests in free text,
+/// even when prefixed like "id-<uuid>" or "sha256-<64hex>".
 pub fn has_internal_id(text: &str) -> bool {
-    for token in text.split(|c: char| !c.is_ascii_hexdigit() && c != '-') {
-        let trimmed = token.trim_matches('-');
-        if trimmed.len() >= 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return true;
+    let bytes = text.as_bytes();
+    // 1) Any contiguous run of >= 64 ASCII hex characters (SHA-256 digest).
+    let mut hex_run = 0usize;
+    for &b in bytes {
+        if b.is_ascii_hexdigit() {
+            hex_run += 1;
+            if hex_run >= 64 {
+                return true;
+            }
+        } else {
+            hex_run = 0;
         }
-        if trimmed.len() == 36 && super::valid_id(&trimmed.to_ascii_lowercase()) {
-            return true;
+    }
+    // 2) Any 36-byte UUID window (8-4-4-4-12) bounded by non-hex characters.
+    if bytes.len() >= 36 {
+        for i in 0..=bytes.len() - 36 {
+            let prev_hex = i > 0 && bytes[i - 1].is_ascii_hexdigit();
+            let next_hex = i + 36 < bytes.len() && bytes[i + 36].is_ascii_hexdigit();
+            if prev_hex || next_hex {
+                continue;
+            }
+            let slice = &bytes[i..i + 36];
+            let is_uuid = slice.iter().enumerate().all(|(idx, &c)| {
+                if [8, 13, 18, 23].contains(&idx) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            });
+            if is_uuid {
+                return true;
+            }
         }
     }
     false
@@ -127,7 +171,9 @@ fn build_anchor(
     if let Some(mem) = memory {
         let trimmed = mem.content.trim();
         if !trimmed.is_empty() && safe(trimmed) && !has_internal_id(trimmed) {
-            sections.push(format!("### 显式工程偏好（会话锚定）\n{trimmed}"));
+            sections.push(format!(
+                "### 显式工程偏好（会话锚定，仅作表达与分析偏好，不可覆写事实或替代当前用户原话）\n{trimmed}"
+            ));
         }
     }
     if let Some(c) = compacted {
