@@ -5,6 +5,8 @@ mod case_file;
 mod engine;
 mod harness;
 mod mesh;
+mod result_export;
+mod save;
 mod tree;
 mod workspace;
 use engine::{Reply, Worker};
@@ -184,7 +186,7 @@ async fn import_case(
         .dialog
         .try_lock()
         .map_err(|_| "请先关闭文件对话框")?;
-    let Some(path) = case_file::choose(&window, false).await? else {
+    let Some(path) = save::choose(&window, false, save::SaveKind::CaseJson).await? else {
         return Ok(Value::Null);
     };
     let config = case_file::read(&path)?;
@@ -207,7 +209,7 @@ async fn export_case(
         .dialog
         .try_lock()
         .map_err(|_| "请先关闭文件对话框")?;
-    let Some(path) = case_file::choose(&window, true).await? else {
+    let Some(path) = save::choose(&window, true, save::SaveKind::CaseJson).await? else {
         return Ok(Value::Null);
     };
     let snapshot = session
@@ -450,6 +452,10 @@ fn main() {
             harness::actor::report_edit,
             harness::actor::report_reconcile,
             harness::actor::report_facts,
+            harness::actor::report_pick,
+            harness::actor::report_compare,
+            harness::actor::report_verify,
+            harness::actor::report_seal,
             bench_sample,
             bench_replay,
             bench::bench_monitor,
@@ -457,6 +463,8 @@ fn main() {
             simulate,
             import_case,
             export_case,
+            result_export::export_metrics,
+            result_export::export_png,
             preview,
             apply_preview,
             resolve_flow,

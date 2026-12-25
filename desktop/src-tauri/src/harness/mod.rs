@@ -1,9 +1,12 @@
 //! Own report data under the locked desktop workspace.
 pub mod actor;
+mod claims;
+pub(crate) mod comparison;
 mod context;
 mod deepseek;
+pub(crate) mod document;
 mod events;
-mod facts;
+pub(crate) mod facts;
 mod journal;
 mod openai;
 mod policy;
@@ -73,7 +76,7 @@ fn publish(root: &Path, name: &str, bytes: &[u8], replace: bool) -> Reply<()> {
     out.write_all(bytes)
         .and_then(|_| out.sync_all())
         .map_err(|_| IO)?;
-    crate::case_file::publish(&out, &target, replace).map_err(|_| IO.to_string())
+    crate::save::publish(&out, &target, replace).map_err(|_| IO.to_string())
 }
 
 // Ask the Shell to recycle only an explicitly selected local object.

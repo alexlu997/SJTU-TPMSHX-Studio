@@ -43,7 +43,7 @@ def _scan(file, ident):
         record = json.loads(line)
         event = record['event']
         version = event['schema_version']
-        if type(version) is int and version > 1:
+        if type(version) is int and version > 1 and not (version == 2 and event.get('kind') == 'evidence'):
             return 'newer', None
         kind = event['kind']
         fields = _FIELDS
@@ -53,7 +53,7 @@ def _scan(file, ident):
         else:
             fields += ('payload',)
             if not seq or hidden or kind not in ('user', 'assistant', 'proposal', 'approved', 'tool',
-                                                 'binding', 'error', 'cancelled', 'title'):
+                                                 'binding', 'error', 'cancelled', 'title', 'evidence'):
                 raise ValueError
             payload = json.loads(event['payload'], object_pairs_hook=_payload_fields)
             _compact(payload)
@@ -64,7 +64,7 @@ def _scan(file, ident):
                 if type(title) is not str or not 0 < len(title) <= 36 or any(
                         ord(c) < 32 or 127 <= ord(c) <= 159 for c in title):
                     raise ValueError
-        if (type(version) is not int or version != 1 or tuple(record) != ('event', 'hash')
+        if (type(version) is not int or version != (2 if kind == 'evidence' else 1) or tuple(record) != ('event', 'hash')
                 or tuple(event) != fields or event['thread_id'] != ident
                 or type(event['seq']) is not int or event['seq'] != seq + 1
                 or type(event['utc_ms']) is not int or not stamp <= event['utc_ms'] <= 8_640_000_000_000_000

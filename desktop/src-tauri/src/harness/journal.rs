@@ -49,14 +49,45 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
         hash: "0".repeat(64),
         events: Vec::new(),
     };
+    let mut aliases = super::claims::Claims::default();
     for line in bytes[..bytes.len() - 1].split(|b| *b == b'\n') {
         if line.len() > 512 * 1024 {
             return Err(BAD.into());
         }
+        let header: Value = serde_json::from_slice(line).map_err(|_| BAD)?;
+        let event = &header["event"];
+        if event["schema_version"]
+            .as_u64()
+            .is_some_and(|v| v > 1 && !(v == 2 && event["kind"] == "evidence"))
+        {
+            return Err(NEW.into());
+        }
         let parsed: Record = serde_json::from_slice(line).map_err(|_| BAD)?;
         let e = &parsed.event;
-        if e.schema_version > 1 {
-            return Err(NEW.into());
+        if e.kind == Kind::Evidence {
+            let set = data(e)?;
+            super::document::validate(id, e.seq, &set)?;
+            if set["origin"] != "local" && set["origin"] != "binding" {
+                for i in 0..set["runs"].as_array().ok_or(BAD)?.len() {
+                    aliases.grant(&set, i);
+                }
+            }
+        } else if e.kind == Kind::Assistant {
+            let msg = data(e)?;
+            if let Some(parts) = msg.get("segments") {
+                for part in parts.as_array().filter(|v| v.len() <= 258).ok_or(BAD)? {
+                    if !part.as_object().is_some_and(|o| o.len() == 1)
+                        || !(part["text"].is_string() || aliases.contains(&part["reference"]))
+                    {
+                        return Err(BAD.into());
+                    }
+                }
+            }
+        } else if matches!(
+            e.kind,
+            Kind::User | Kind::Error | Kind::Cancelled | Kind::Proposal | Kind::Binding
+        ) {
+            aliases = super::claims::Claims::default();
         }
         let legal = match e.kind {
             Kind::Created => row.seq == 0 && e.payload.is_none(),
@@ -70,7 +101,7 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
                     })
             }
         };
-        if e.schema_version != 1
+        if e.schema_version != (if e.kind == Kind::Evidence { 2 } else { 1 })
             || e.thread_id != id
             || e.seq != row.seq + 1
             || !legal
@@ -111,7 +142,7 @@ fn append(
         .map_err(|_| IO)?
         .as_millis() as u64;
     let event = Event {
-        schema_version: 1,
+        schema_version: if kind == Kind::Evidence { 2 } else { 1 },
         thread_id: id.into(),
         seq: old.map_or(1, |r| r.seq + 1),
         utc_ms: utc.max(old.map_or(0, |r| r.utc_ms)),

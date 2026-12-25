@@ -142,11 +142,11 @@ fn options(args: impl Iterator<Item = OsString>) -> Reply<Options> {
     Ok(opts)
 }
 fn local(path: &Path) -> Reply<()> {
-    crate::case_file::local_path(path).map_err(|_| INVALID)?;
+    crate::save::local_path(path).map_err(|_| INVALID)?;
     for c in path.components() {
         if let Component::Normal(part) = c {
             let part = part.to_str().ok_or(INVALID)?;
-            if part.ends_with([' ', '.']) || crate::case_file::device_name(part) {
+            if part.ends_with([' ', '.']) || crate::save::device_name(part) {
                 return Err(INVALID.into());
             }
         }

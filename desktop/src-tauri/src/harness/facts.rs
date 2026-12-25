@@ -5,7 +5,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Reference {
     pub number: u64,
@@ -48,6 +48,7 @@ impl Reference {
         {
             return Err(INVALID.into());
         }
+        check(&facts)?;
         Ok(facts)
     }
 }
@@ -82,16 +83,71 @@ pub fn projection(row: &Value) -> Value {
     }
     out
 }
-pub fn compare(a: &Value, b: &Value) -> Reply<Value> {
-    if a["job_id"] == b["job_id"]
-        || a["dimension"] != b["dimension"]
-        || a["metrics"]["Q"]["unit"] != b["metrics"]["Q"]["unit"]
+pub fn check(r: &Value) -> Reply<()> {
+    let dim = r["dimension"].as_u64().ok_or(INVALID)?;
+    if !matches!(dim, 2 | 3)
+        || r["format"] != "RunFacts/v1"
+        || r["state"] != "completed"
+        || !r["inlets"].is_object()
+        || !r["metrics"].is_object()
+        || !r["nu_only_applicability"].is_boolean()
+        || !super::document::reference(r)?.valid()
+        || [
+            "config_sha256",
+            "axes_sha256",
+            "result_sha256",
+            "metrics_sha256",
+            "build_sha256",
+            "settings_sha256",
+        ]
+        .iter()
+        .any(|&k| {
+            !r[k]
+                .as_str()
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        })
     {
-        return Err("请选择不同记录，换热量单位和维度须一致".into());
+        return Err(INVALID.into());
     }
-    Ok(
-        json!({"runs":[projection(a),projection(b)],"design_eligible":a["eligibility"]=="eligible"&&b["eligibility"]=="eligible"}),
-    )
+    if !r["actual_shape"].as_array().is_some_and(|v| {
+        v.len() == dim as usize && v.iter().all(|n| n.as_u64().is_some_and(|n| n > 0))
+    }) || !r["topology"].is_string()
+        || !r["attempt_no"].as_u64().is_some_and(|n| n > 0)
+        || !r["root_job_id"].as_str().is_some_and(valid_id)
+        || !matches!(
+            r["eligibility"].as_str(),
+            Some("eligible" | "rejected" | "unverified")
+        )
+        || ["A", "B"].iter().any(|s| {
+            let v = &r["inlets"][*s];
+            !matches!(v["type"].as_str(), Some("air" | "water" | "sco2" | "co2"))
+                || !["T_in_K", "P_in_Pa", "u_mps"]
+                    .iter()
+                    .all(|k| v[*k].as_f64().is_some_and(f64::is_finite))
+        })
+    {
+        return Err(INVALID.into());
+    }
+    for k in super::comparison::METRICS {
+        let unit = match k {
+            "Q" if dim == 2 => "W/m",
+            "Q" => "W",
+            "T_out_A" | "T_out_B" => "K",
+            "dP_A" | "dP_B" => "Pa",
+            _ => "1",
+        };
+        let m = &r["metrics"][k];
+        if m["unit"] != unit
+            || !match m["status"].as_str() {
+                Some("available") => super::comparison::value(m).is_some(),
+                Some("unsupported" | "insufficient_data" | "invalid") => m["value"].is_null(),
+                _ => false,
+            }
+        {
+            return Err(INVALID.into());
+        }
+    }
+    Ok(())
 }
 impl Reference {
     pub fn valid(&self) -> bool {

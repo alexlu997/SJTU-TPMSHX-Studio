@@ -373,6 +373,7 @@ fn public_row(row: &mut Value) -> Reply<()> {
                 | "converged"
                 | "eligibility"
                 | "nu_only_applicability"
+                | "inlet_summary"
                 | "state"
                 | "hidden"
                 | "row_version"
@@ -380,6 +381,23 @@ fn public_row(row: &mut Value) -> Reply<()> {
                 | "attempt_no"
         )
     });
+    if !row["inlet_summary"].is_null() {
+        let v = &row["inlet_summary"];
+        if v.as_object().map(|o| o.len()) != Some(2)
+            || !["A", "B"].iter().all(|&side| {
+                let r = &v[side];
+                r.as_object().map(|o| o.len()) == Some(4)
+                    && ["T_in_K", "u_mps"]
+                        .iter()
+                        .all(|&k| r[k].as_f64().is_some_and(|n| n.is_finite() && n > 0.))
+                    && ((r["control"] == "velocity" && r["mass_flow_kg_s"].is_null())
+                        || (r["control"] == "mass"
+                            && r["mass_flow_kg_s"].as_f64().is_some_and(|n| n > 0.)))
+            })
+        {
+            row["inlet_summary"] = Value::Null
+        }
+    }
     if row["label"]
         .as_str()
         .is_some_and(|s| s.contains(['\\', '/', ':']))
@@ -1254,9 +1272,24 @@ impl Worker {
         )
     }
     pub async fn history_open(&mut self, id: String, version: u64) -> Reply<Value> {
+        self.open_bound(id, version, None).await
+    }
+    pub async fn open_bound(
+        &mut self,
+        id: String,
+        version: u64,
+        expected: Option<&Value>,
+    ) -> Reply<Value> {
         self.history_idle()?;
         self.completed.remove(&id);
         let mut saved = self.rpc("history.open", history_key(&id, version)?).await?;
+        if expected.is_some_and(|r| {
+            ["result_id", "result_sha256", "metrics_sha256"]
+                .iter()
+                .any(|&k| r[k].is_null() || saved[k] != r[k])
+        }) {
+            return Err("封存证据与当前结果不符".into());
+        }
         let folder = archive_path(&saved)?;
         let item = &mut saved["item"];
         public_row(item)?;

@@ -44,6 +44,11 @@ def test_facts(tmp_path, index, gas):
         sealed = hashlib.sha256((output/'results.h5').read_bytes()).hexdigest()
         result = client.call(method, dict(key, expected_result_id=metrics['source_result_id'], expected_sha256=sealed))
         assert result['format'] == 'RunFacts/v1' and result['result_sha256'] == sealed
+        assert result['root_job_id'] == jid and result['attempt_no'] == 1
+        assert result['metrics_sha256'] == hashlib.sha256((output/'metrics.json').read_bytes()).hexdigest()
+        assert result['ports']['A'] == config['bc_A']
+        for side in 'AB':
+            assert item['inlet_summary'][side].items() <= result['inlets'][side].items()
         assert result['inlets']['A']['type'] == config['fluid_A']['type']
         assert result['eligibility'] == metrics['qualification']['design']['status']
         assert result['converged'] == job['summary']['converged']

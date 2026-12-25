@@ -522,6 +522,16 @@ def _pin_members(stack: ExitStack, root: Path, final: str, folder: Path, names) 
             stack.enter_context(path.open('rb'))
 
 
+def inlet_summary(config, resolved):
+    summary = {}
+    for side in 'AB':
+        fluid = resolved['fluid_'+side]
+        target = config['fluid_'+side]['mass_flow_kg_s']
+        summary[side] = dict(T_in_K=fluid['T_in_K'], u_mps=fluid['u_mps'],
+                             mass_flow_kg_s=target, control='velocity' if target is None else 'mass')
+    return summary
+
+
 def _digest(value):
     return hashlib.sha256(compact(value).encode('utf-8')).hexdigest()
 
@@ -1173,40 +1183,46 @@ class HistoryStore:
         ][:256]
         self._settle_from_files(dict(row), snap)
 
-    def _listed_nu_only(self, row: sqlite3.Row) -> bool:
-        """Verify candidate rows without opening a field archive or granting access."""
-        if not (row['state'] == 'completed' and row['converged'] == 1
-                and row['physical_status'] == 'passed' and row['applicability_status'] == 'failed'
-                and row['design_status'] == 'rejected'):
-            return False
-        db = self._db()
+    def _listed_evidence(self, row, attempt):
+        """Read one pinned submission. Only Nu candidates need the sealed metrics."""
         jid = row['current_job_id']
-        attempt = db.execute('SELECT * FROM attempts WHERE job_id=?', (jid,)).fetchone()
-        if not attempt or attempt['state'] != 'completed' or not attempt['result_sha256']:
-            return False
+        if not attempt or attempt['job_id'] != jid:
+            return None, False
+        inlets = None
         try:
             sid = attempt['session_id']
             folder = self.job_dir(sid, jid)
             with ExitStack() as pins:
                 _pin_members(pins, self.root, self._root_final_path, folder, ('history.json',))
                 rec = _read_bounded_json(self.root, folder / 'history.json')
-                self._verify_record_binding(db, row, attempt, rec, jid=jid)
+                cfg, res, _, _ = self._verify_record_binding(self._db(), row, attempt, rec, jid=jid)
+                inlets = inlet_summary(cfg, res)
+                if not (row['state'] == attempt['state'] == 'completed' and attempt['result_sha256']
+                        and row['converged'] == 1 and row['physical_status'] == 'passed'
+                        and row['applicability_status'] == 'failed' and row['design_status'] == 'rejected'):
+                    return inlets, False
                 terminal = rec['terminal_summary']
                 if (terminal.get('nu_only_applicability', True) is not True
                         or terminal['state'] != 'completed' or terminal['converged'] is not True
                         or any(terminal[k] != attempt[k] for k in ('result_id', 'result_sha256', 'case_id'))):
-                    return False
+                    return inlets, False
                 # The summary flag is not a seal. Check the same evidence for old and new runs.
                 out = self.run_output_dir(sid, attempt['request_id'])
                 _pin_members(pins, self.root, self._root_final_path, out, ('metrics.json',))
                 metrics = _read_bounded_json(self.root, out / 'metrics.json')
-                return (metrics['source_result_id'] == attempt['result_id']
+                return inlets, (metrics['source_result_id'] == attempt['result_id']
                         and _sha256_file(self.root, out / 'metrics.json') == terminal['metrics_sha256']
                         and is_nu_only_applicability(metrics['qualification'], terminal['converged']))
         except (ProtocolError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
-            return False
+            return inlets, False
 
-    def _entry_summary(self, row: sqlite3.Row, *, qualification=None) -> dict[str, Any]:
+    def _entry_summary(self, row: sqlite3.Row, *, qualification=None, attempt=None, inlets=None) -> dict[str, Any]:
+        if qualification is None:
+            if attempt is None:
+                attempt = self._db().execute('SELECT * FROM attempts WHERE job_id=?', (row['current_job_id'],)).fetchone()
+            inlets, nu = self._listed_evidence(row, attempt)
+        else:
+            nu = is_nu_only_applicability(qualification, row['converged'] == 1)
         shape = json.loads(row['actual_shape_json']) if row['actual_shape_json'] else None
         saved_fp = json.loads(row['build_fingerprint_json'])
         mismatches = compare_build_fingerprints(saved_fp, self.build_fingerprint)
@@ -1228,8 +1244,8 @@ class HistoryStore:
             'actual_shape': shape,
             'Q': {'value': row['q_value'], 'unit': row['q_unit'], 'status': row['q_status']},
             'converged': None if row['converged'] is None else bool(row['converged']),
-            'nu_only_applicability': (self._listed_nu_only(row) if qualification is None else
-                                      is_nu_only_applicability(qualification, row['converged'] == 1)),
+            'nu_only_applicability': nu,
+            'inlet_summary': inlets,
             'eligibility': {
                 'physical': row['physical_status'],
                 'applicability': row['applicability_status'],
@@ -1544,8 +1560,12 @@ class HistoryStore:
         has_more = len(rows) > page_limit
         page_rows = rows[:page_limit]
         next_cursor = f'{visibility}:{int(page_rows[-1]["number"])}' if has_more and page_rows else None
+        ids = [r['current_job_id'] for r in page_rows]
+        placeholders = ','.join('?' for _ in ids)
+        attempts = {a['job_id']: a for a in conn.execute(
+            f'SELECT * FROM attempts WHERE job_id IN ({placeholders})', ids)} if ids else {}
         return {
-            'items': [self._entry_summary(r) for r in page_rows],
+            'items': [self._entry_summary(r, attempt=attempts.get(r['current_job_id'], {})) for r in page_rows],
             'next_cursor': next_cursor,
             'total': total,
             'index_revision': rev,
@@ -1800,7 +1820,10 @@ class HistoryStore:
             raise ProtocolError(-32000, 'result.invalid', 'Unverified results.h5 archive.', job_id=jid)
 
         response = {
-            'item': self._entry_summary(entry, qualification=metrics.get('qualification')),
+            'item': self._entry_summary(entry, qualification=metrics.get('qualification'),
+                                        inlets=inlet_summary(canon_cfg, canon_res)),
+            'result_sha256': actual_sha,
+            'metrics_sha256': summary.get('metrics_sha256'),
             'job_id': jid,
             'result_id': result_id,
             'session_id': session_id,

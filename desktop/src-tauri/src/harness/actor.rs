@@ -14,6 +14,7 @@ pub struct HarnessActor {
     threads: Mutex<Gate>,
     current: std::sync::Mutex<Option<(String, Abort)>>,
     profiles: Mutex<()>,
+    picked: Mutex<Option<(String, String, u32, Vec<Reference>)>>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -119,8 +120,10 @@ pub async fn report_profiles(
 }
 
 use super::{
-    context,
+    claims::Claims,
+    context, document,
     events::Kind,
+    facts,
     facts::Reference,
     journal::Summary,
     policy::{self, Gate},
@@ -296,6 +299,7 @@ impl Turn<'_> {
         if let Some(p) = &prior {
             input.insert(1,json!({"role":"system","content":format!("上次提案哈希 {}。再次提交仍须用户确认。",p.proposal_hash)}));
         }
+        let mut claims = Claims::default();
         for _ in 0..policy::MAX_ROUNDS {
             self.abort.check()?;
             let (net, key, abort, service, emit) = (
@@ -317,12 +321,7 @@ impl Turn<'_> {
             self.abort.check()?;
             let mut w = self.session.current(self.generation).await?;
             if !answer.text.is_empty() {
-                journal::record(
-                    self.root,
-                    row,
-                    Kind::Assistant,
-                    json!({"text":answer.text,"verified":false}),
-                )?;
+                journal::record(self.root, row, Kind::Assistant, claims.parse(&answer.text))?;
             }
             let Some(call) = &answer.call else {
                 return Ok(json!({"hash":row.hash,"text":answer.text}));
@@ -333,6 +332,28 @@ impl Turn<'_> {
             self.abort.check()?;
             journal::record(self.root, row, Kind::Tool, json!({"name":call.name}))?;
             let proposal = match outcome {
+                Outcome::Evidence(refs) => {
+                    let runs = document::read(self.session, self.generation, &refs).await?;
+                    self.abort.check()?;
+                    let mut out: Vec<_> = runs.iter().map(facts::projection).collect();
+                    if call.name == "explain_diagnostics" {
+                        out[0]["diagnostic_count"] =
+                            json!(runs[0]["diagnostics"].as_array().map(Vec::len));
+                    }
+                    let set = document::record(self.root, row, runs, &call.name)?;
+                    for (i, r) in out.iter_mut().enumerate() {
+                        r["alias"] = json!(claims.grant(&set, i));
+                    }
+                    let result = if out.len() == 1 {
+                        out.remove(0)
+                    } else {
+                        let mut diff = set["comparison"].clone();
+                        diff["runs"] = json!(out);
+                        diff
+                    };
+                    answer.follow(&mut input, &self.entry.service, &result)?;
+                    continue;
+                }
                 Outcome::Read(result) => {
                     answer.follow(&mut input, &self.entry.service, &result)?;
                     continue;
@@ -492,4 +513,108 @@ pub async fn report_facts(
 ) -> Reply<Value> {
     let mut w = session.current(generation).await?;
     reference.read(&mut w).await
+}
+
+#[tauri::command]
+pub async fn report_pick(
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+    generation: u32,
+    id: String,
+    hash: String,
+    references: Vec<Reference>,
+) -> Reply<()> {
+    let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let row = current(&paths().v1.join("threads"), &id, &hash)?;
+    if gate.peek(&row, generation).is_some() {
+        return Err("请先处理当前提案".into());
+    }
+    document::check_refs(&references, 2)?;
+    drop(session.current(generation).await?);
+    *actor.picked.lock().await = Some((id, hash, generation, references));
+    Ok(())
+}
+#[tauri::command]
+pub async fn report_compare(
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+    generation: u32,
+    id: String,
+    hash: String,
+    references: Vec<Reference>,
+) -> Reply<Value> {
+    let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let root = paths().v1.join("threads");
+    let mut row = current(&root, &id, &hash)?;
+    if gate.peek(&row, generation).is_some() {
+        return Err("请先处理当前提案".into());
+    }
+    document::check_refs(&references, 2)?;
+    let selection = actor.picked.lock().await.take();
+    if selection != Some((id, hash, generation, references.clone())) {
+        return Err(facts::INVALID.into());
+    }
+    let runs = document::read(&session, generation, &references).await?;
+    document::record(&root, &mut row, runs, "local")?;
+    Ok(json!({"hash":row.hash,"text":""}))
+}
+
+#[tauri::command]
+pub async fn report_seal(
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+    generation: u32,
+    id: String,
+    hash: String,
+    reference: Reference,
+) -> Reply<Value> {
+    let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let root = paths().v1.join("threads");
+    let mut row = current(&root, &id, &hash)?;
+    if gate.peek(&row, generation).is_some() {
+        return Err(BUSY.into());
+    }
+    let mut found = false;
+    for e in &row.events {
+        if e.kind == Kind::Binding {
+            let b = journal::data(e)?;
+            found |= b["job_id"] == reference.job_id && b["number"] == reference.number;
+        } else if e.kind == Kind::Evidence {
+            let set = journal::data(e)?;
+            if set["origin"] == "binding" && set["runs"][0]["job_id"] == reference.job_id {
+                return Ok(json!({"hash":row.hash}));
+            }
+        }
+    }
+    if !found {
+        return Err(facts::INVALID.into());
+    }
+    let runs = document::read(&session, generation, &[reference]).await?;
+    document::record(&root, &mut row, runs, "binding")?;
+    Ok(json!({"hash":row.hash}))
+}
+
+#[tauri::command]
+pub async fn report_verify(
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+    generation: u32,
+    id: String,
+    hash: String,
+    seq: u64,
+    column: Option<usize>,
+) -> Reply<Value> {
+    let set = {
+        let _gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+        let row = journal::access(&paths().v1.join("threads"), &id, &hash, None)?;
+        document::lookup(&row, seq)?
+    };
+    document::verify(&session, generation, &set).await?;
+    if let Some(i) = column {
+        let run = set["runs"].get(i).ok_or(document::INVALID)?;
+        let r = document::reference(run)?;
+        let mut w = session.current(generation).await?;
+        return w.open_bound(r.job_id, r.row_version, Some(run)).await;
+    }
+    Ok(set)
 }

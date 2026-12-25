@@ -1,11 +1,12 @@
 """Read a sealed desktop result without granting field access."""
 from contextlib import ExitStack
+import json
 import math
 import re
 
 from tm1.applications.protocol.framing import ProtocolError
 from .history_store import (
-    _pin_members, _read_bounded_json, _require_pos_int, _require_uuid,
+    _digest, _pin_members, inlet_summary, _read_bounded_json, _require_pos_int, _require_uuid,
     open_verified_archive_outputs,
 )
 
@@ -20,19 +21,19 @@ def _tri(value):
     return value
 
 
-def _facts(item, config, resolved, attempt, header, perf):
+def _facts(item, config, resolved, attempt, header, perf, metrics_sha):
     _require(header.result_id == perf.source_result_id == attempt['result_id']
              and header.case_id == attempt['case_id'])
     shape = [len(header.grid['d'+a]) for a in header.grid['axis_order']]
     dim = len(shape)
     _require(dim == item['dimension'] and dim in (2, 3))
     requested = [config['solver']['N'+a] for a in 'xyz'[:dim]]
-    inlets = {}
-    for side in 'AB':
-        fluid = resolved['fluid_'+side]
-        target = config['fluid_'+side]['mass_flow_kg_s']
-        inlets[side] = {k: fluid[k] for k in ('type', 'T_in_K', 'P_in_Pa', 'u_mps')}
-        inlets[side].update(control='velocity' if target is None else 'mass', mass_flow_kg_s=target)
+    inlets = inlet_summary(config, resolved)
+    for side, data in inlets.items():
+        data.update({k: resolved['fluid_'+side][k] for k in ('type', 'P_in_Pa')})
+    build = json.loads(attempt['build_fingerprint_json'])['digest']
+    _require(isinstance(build, str) and re.fullmatch('[a-f0-9]{64}', build))
+    axes = [list(map(float, header.grid['d'+axis])) for axis in header.grid['axis_order']]
     metrics = {}
     for name, unit in {'Q': 'W/m' if dim == 2 else 'W', 'dP_A': 'Pa', 'dP_B': 'Pa',
                        'T_out_A': 'K', 'T_out_B': 'K', 'energy_imbalance_rel': '1'}.items():
@@ -56,6 +57,11 @@ def _facts(item, config, resolved, attempt, header, perf):
     diagnostics = list(header.metadata['diagnostics']['warnings_list'])
     _require(all(type(s) is str for s in diagnostics))
     return dict(format='RunFacts/v1', job_id=attempt['job_id'], result_id=header.result_id, case_id=header.case_id,
+                root_job_id=attempt['root_job_id'], attempt_no=attempt['attempt_no'], metrics_sha256=metrics_sha,
+                build_sha256=build, config_sha256=_digest(config), axes_sha256=_digest(axes),
+                geometry=config['geometry'], ports={side: config['bc_'+side] for side in 'AB'},
+                settings_sha256=_digest({k: v for k, v in config.items()
+                                         if k not in ('geometry', 'bc_A', 'bc_B', 'fluid_A', 'fluid_B')}),
                 result_sha256=attempt['result_sha256'], number=item['number'], label=item['label'],
                 row_version=item['row_version'], state='completed', topology=config['geometry']['tpms'],
                 dimension=dim, actual_shape=shape, requested_shape=requested, cell_count=math.prod(shape),
@@ -103,8 +109,8 @@ def report_facts(service, *, job_id, row_version, expected_result_id=None, expec
             with open_verified_archive_outputs(dict(job_id=jid, _archive=arc)) as (result, metrics):
                 header = load_result_header(result, include_model_parameters=False)
                 perf = load_metrics(metrics)
-                item = store._entry_summary(entry, qualification=perf.qualification)
-                return _facts(item, config, resolved, attempt, header, perf)
+                item = store._entry_summary(entry, qualification=perf.qualification, inlets=inlet_summary(config, resolved))
+                return _facts(item, config, resolved, attempt, header, perf, terminal['metrics_sha256'])
     except ProtocolError:
         raise
     except (ValueError, KeyError, TypeError, OSError, AttributeError, OverflowError) as exc:

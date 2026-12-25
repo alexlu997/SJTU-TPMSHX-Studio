@@ -33,7 +33,7 @@ pub fn schemas(responses: bool) -> Vec<Value> {
                 })
             ),
             "submit_run"=>("请求提交当前提案。仅宿主可批准，不能传入配置或授权。",json!({"proposal_hash":{"type":"string"}})),
-            "compare_runs"=>("对比两条已选择的记录",json!({"number":number,"other":number})),
+            "compare_runs"=>("按选择顺序对比 2–4 条记录，第一条为基准",json!({"numbers":{"type":"array","items":number,"minItems":2,"maxItems":4,"uniqueItems":true}})),
             "resume_run"=>("请求继续用户选中的暂停记录，须确认",json!({"number":number})),
             "explain_diagnostics"=>("读取指定记录的核查原因",json!({"number":number})),
             _=>("读取用户选定的已完成记录",json!({"number":number}))
@@ -58,9 +58,8 @@ struct One {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Two {
-    number: u64,
-    other: u64,
+struct Selection {
+    numbers: Vec<u64>,
 }
 fn selected(refs: &[Reference], n: u64) -> Reply<&Reference> {
     refs.iter()
@@ -69,6 +68,7 @@ fn selected(refs: &[Reference], n: u64) -> Reply<&Reference> {
 }
 pub enum Outcome {
     Read(Value),
+    Evidence(Vec<Reference>),
     Card(Proposal),
     Submit,
 }
@@ -112,21 +112,17 @@ pub async fn execute(
             if c.name == "resume_run" {
                 return Ok(Outcome::Card(Proposal::resume(w, r).await?));
             }
-            let facts = r.read(w).await?;
-            let mut out = facts::projection(&facts);
-            if c.name == "explain_diagnostics" {
-                out["diagnostic_count"] = json!(facts["diagnostics"].as_array().map(Vec::len));
-            }
-            Ok(Outcome::Read(out))
+            Ok(Outcome::Evidence(vec![r.clone()]))
         }
         "compare_runs" => {
-            let pair = serde_json::from_value::<Two>(args).map_err(|_| DENY)?;
-            let a = selected(refs, pair.number)?;
-            let b = selected(refs, pair.other)?;
-            Ok(Outcome::Read(facts::compare(
-                &a.read(w).await?,
-                &b.read(w).await?,
-            )?))
+            let args = serde_json::from_value::<Selection>(args).map_err(|_| DENY)?;
+            let picked = args
+                .numbers
+                .into_iter()
+                .map(|n| selected(refs, n).cloned())
+                .collect::<Reply<Vec<_>>>()?;
+            super::document::check_refs(&picked, 2)?;
+            Ok(Outcome::Evidence(picked))
         }
         _ => Err(DENY.into()),
     }

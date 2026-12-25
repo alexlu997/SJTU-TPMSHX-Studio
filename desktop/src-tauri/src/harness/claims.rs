@@ -1,0 +1,103 @@
+//! Only a prior tool result in this turn can supply a metric.
+use super::comparison::{value, METRICS};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+#[derive(Default)]
+pub struct Claims(HashMap<String, Value>);
+pub fn metric(run: &Value, key: &str) -> Option<Value> {
+    if METRICS.contains(&key) {
+        let m = &run["metrics"][key];
+        value(m)?;
+        return Some(m.clone());
+    }
+    let (field, unit) = match key {
+        "u_A" | "u_B" => ("u_mps", "m/s"),
+        "T_in_A" | "T_in_B" => ("T_in_K", "K"),
+        "P_in_A" | "P_in_B" => ("P_in_Pa", "Pa"),
+        _ => return None,
+    };
+    let n = run["inlets"][&key[key.len() - 1..]][field].as_f64()?;
+    Some(json!({"value":n,"unit":unit,"status":"available"}))
+}
+impl Claims {
+    pub fn grant(&mut self, set: &Value, i: usize) -> String {
+        let alias = format!("r{}c{}", set["seq"], i + 1);
+        let run = &set["runs"][i];
+        for k in METRICS
+            .into_iter()
+            .chain(["u_A", "u_B", "T_in_A", "T_in_B", "P_in_A", "P_in_B"])
+        {
+            if metric(run, k).is_some() {
+                self.0.insert(
+                    format!("{alias}:{k}"),
+                    json!({"seq":set["seq"],"fact_set_id":set["id"],"column":i,"metric":k}),
+                );
+            }
+        }
+        alias
+    }
+    pub fn contains(&self, r: &Value) -> bool {
+        self.0.values().any(|v| v == r)
+    }
+    pub fn parse(&self, mut s: &str) -> Value {
+        let mut segments = vec![];
+        let mut text = String::new();
+        while let Some(p) = s.find("[[fact") {
+            text.push_str(&s[..p]);
+            segments.push(json!({"text":&s[..p]}));
+            s = &s[p + 6..];
+            let Some((raw, tail)) = s.split_once("]]") else {
+                text.push_str("引用未核验");
+                segments.push(json!({"text":"引用未核验"}));
+                s = "";
+                break;
+            };
+            if let Some(r) = raw
+                .strip_prefix(':')
+                .filter(|k| k.len() <= 64)
+                .and_then(|k| self.0.get(k))
+                .filter(|_| segments.len() < 129)
+            {
+                segments.push(json!({"reference":r}));
+                text.push_str("〔核验指标〕")
+            } else {
+                segments.push(json!({"text":"引用未核验"}));
+                text.push_str("引用未核验")
+            }
+            s = tail;
+            if segments.len() >= 256 {
+                text.push_str("引用未核验");
+                segments.push(json!({"text":"引用未核验"}));
+                s = "";
+                break;
+            }
+        }
+        text.push_str(s);
+        segments.push(json!({"text":s}));
+        json!({"text":text,"segments":segments,"verified":false})
+    }
+}
+#[test]
+fn scope_and_syntax() {
+    let mut c = Claims::default();
+    let set = json!({"id":"one","seq":5,"runs":[{"metrics":{"Q":{"unit":"W","status":"available","value":3}}}]});
+    let good = "[[fact:r5c1:Q]]";
+    assert_eq!(c.parse(good)["text"], "引用未核验");
+    c.grant(&set, 0);
+    assert_eq!(c.parse(good)["segments"][1]["reference"]["metric"], "Q");
+    for k in [
+        "r5c1:Q:8",
+        "r5c1:Q W",
+        "r5c1:Q<script>",
+        "r5c1:Q/../",
+        "r5c1:dP_A",
+        "r５c1:Q",
+        "r5c2:Q",
+        "r4c1:Q",
+        "r5c1:八",
+    ] {
+        assert_eq!(c.parse(&format!("[[fact:{k}]]"))["text"], "引用未核验");
+    }
+    assert_eq!(c.parse("[[fact:x")["text"], "引用未核验");
+    assert_eq!(Claims::default().parse(good)["text"], "引用未核验");
+}

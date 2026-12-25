@@ -455,7 +455,7 @@ pub(crate) async fn real_report(worker: Worker) {
         ),
         ("system", json!({"path":"other"})),
         ("get_run_result", json!({"number":1})),
-        ("compare_runs", json!({"number":1,"other":2})),
+        ("compare_runs", json!({"numbers":[1,2]})),
         ("explain_diagnostics", json!({"number":99})),
     ] {
         turn.abort = Abort::new();
@@ -535,7 +535,7 @@ pub(crate) async fn real_report(worker: Worker) {
         tool("get_run_result", &json!({"number":r.number}).to_string()),
         tool(
             "compare_runs",
-            &json!({"number":r.number,"other":second.number}).to_string(),
+            &json!({"numbers":[r.number,second.number]}).to_string(),
         ),
         tool(
             "explain_diagnostics",
