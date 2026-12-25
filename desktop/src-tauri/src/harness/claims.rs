@@ -1,9 +1,17 @@
-//! Only a prior tool result in this turn can supply a metric.
-use super::comparison::{value, METRICS};
+//! Sealed FactSet/v1 records in this thread supply verifiable metric claims.
+use super::{
+    comparison::{value, METRICS},
+    events::Kind,
+    journal::{self, Summary},
+};
+use crate::engine::Reply;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 #[derive(Default)]
 pub struct Claims(HashMap<String, Value>);
+pub fn alias_for(seq: u64, column: usize) -> String {
+    format!("r{seq}c{}", column + 1)
+}
 pub fn metric(run: &Value, key: &str) -> Option<Value> {
     if METRICS.contains(&key) {
         let m = &run["metrics"][key];
@@ -20,8 +28,21 @@ pub fn metric(run: &Value, key: &str) -> Option<Value> {
     Some(json!({"value":n,"unit":unit,"status":"available"}))
 }
 impl Claims {
+    pub fn from_thread(row: &Summary) -> Reply<Self> {
+        let mut claims = Self::default();
+        for event in &row.events {
+            if event.kind == Kind::Evidence {
+                let set = journal::data(event)?;
+                let len = set["runs"].as_array().map_or(0, Vec::len);
+                for i in 0..len {
+                    claims.grant(&set, i);
+                }
+            }
+        }
+        Ok(claims)
+    }
     pub fn grant(&mut self, set: &Value, i: usize) -> String {
-        let alias = format!("r{}c{}", set["seq"], i + 1);
+        let alias = alias_for(set["seq"].as_u64().unwrap_or(0), i);
         let run = &set["runs"][i];
         for k in METRICS
             .into_iter()

@@ -141,15 +141,15 @@ def chats(ui, runs, report):
     ui.until("q('[data-quantity=pressure]')&&q('[aria-label=采样相] button:last-child[aria-pressed=true]')")
     assert ui.js("q('[data-run][aria-pressed=true]').dataset.run") == '2'
     switch(ui, 'report')
-    invalid = ' '.join('[[fact:'+key+']]' for key in ('r5c1:Q', 'r5c1:Q:88', 'r５c1:Q', 'r5c1:dP_S',
-                                                       'r5c1:Q W', 'r99c1:Q'))+' [[fact:x'
-    respond(ui, [frame(dict(content=invalid))+frame({}, 'stop')+done], '再说明未核验标记')
-    ui.until("text('[data-speech]:last-child').includes('引用未核验')")
-    assert ui.js("!q('[data-speech]:last-child button')&&text('[data-speech]:last-child').split('引用未核验').length===8")
+    # Cross-turn reference to sealed r5c1:Q verifies cleanly, while malformed/unsealed refs are rejected.
+    mixed = '[[fact:r5c1:Q]] ' + ' '.join('[[fact:'+key+']]' for key in ('r5c1:Q:88', 'r５c1:Q', 'r5c1:dP_S',
+                                                                          'r5c1:Q W', 'r99c1:Q')) + ' [[fact:x'
+    respond(ui, [frame(dict(content=mixed))+frame({}, 'stop')+done], '再说明跨轮与未核验标记')
+    ui.until("q('[data-speech]:last-child [data-fact=Q]')&&text('[data-speech]:last-child').split('引用未核验').length===7")
     respond(ui, [frame(dict(content='[[fact:r5c1:Q]]'))], '截断回答')
     ui.until("q('[role=alert]')||q('[data-speech=error]')")
-    assert ui.js("document.querySelectorAll('[data-fact]').length<=2")
-    report.update(invalid=7, truncated=True, pressureJump=True, fieldTransfersBeforeJump=0)
+    assert ui.js("document.querySelectorAll('[data-fact]').length<=3")
+    report.update(invalid=6, crossTurnVerified=True, truncated=True, pressureJump=True, fieldTransfersBeforeJump=0)
 
 
 def main():

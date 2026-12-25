@@ -13,7 +13,7 @@ export type ProposalData={
 }
 export type Card={proposal:ProposalData;token:string;hash:string}
 export type Accepted={job:Job&{number:number};request_id:string;hash:string;proposal_hash:string}
-export type Answer=Card|Accepted|{text:string;hash:string}
+export type Answer=Card|Accepted|{text:string;hash:string}|{hash:string;compaction:CompactionData;stats:ContextStats}
 export type Facts=Reference&{
   format:'RunFacts/v1';result_id:string;result_sha256:string;state:'completed'
   metrics:Record<string,Metric>;eligibility:'eligible'|'rejected'|'unverified'
@@ -44,6 +44,14 @@ export function resolveFact(set:FactSet,ref:FactRef):Metric|undefined{
   if(Number.isFinite(value))return {value,unit,status:'available'}
 }
 export type Change={field:string;quote:string}
+export type CompactionData={
+  format:'Compaction/v1';first_kept_seq:number;evidence_seqs:number[];summary:string
+  tokens_before:number;trigger:'auto'|'manual';mode:'llm_summary'|'deterministic_only'
+}
+export type ContextStats={
+  estimated_tokens:number;prompt_tokens:number|null;cached_tokens:number|null
+  threshold:number;sealed_runs:number;compacted_through_seq:number|null;can_compact:boolean;can_compact_local:boolean
+}
 export type Event={seq:number;kind:string;payload?:string}
 export type Document=Thread&{events:Event[]}
 export type Block={seq:number}&(
@@ -51,6 +59,7 @@ export type Block={seq:number}&(
   |{kind:'evidence';set:FactSet}
   |{kind:'binding';binding:Binding}
   |{kind:'proposal';data:ProposalData}
+  |{kind:'compaction';data:CompactionData}
 )
 export function project(events:Event[]):Block[]{
   const blocks:Block[]=[]
@@ -65,6 +74,7 @@ export function project(events:Event[]):Block[]{
       blocks.push({seq,kind,data})
     }
     if(kind==='binding')blocks.push({seq,kind,binding:data})
+    if(kind==='compaction')blocks.push({seq,kind,data})
   }
   return blocks
 }

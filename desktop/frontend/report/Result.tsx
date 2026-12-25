@@ -1,6 +1,6 @@
 import {Figures} from './Figure'
-import type {FactSet} from './protocol'
-import {useEffect,useRef,useState} from 'react'
+import type {FactRef,FactSet} from './protocol'
+import {useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {heat,pressure} from '../data'
 import {ArrowUpRight,CircleCheck,TriangleAlert} from 'lucide-react'
 import {call} from '../bridge'
@@ -28,12 +28,13 @@ async function findEntry(binding:Binding,live:()=>boolean){
     }while(cursor)
   }
 }
-export function Result({binding,job,view,control,entries,proof,evidence,seal}:RunProps&{binding:Binding;proof?:EvidenceRun;evidence?:FactSet;seal?:(r:ReturnType<typeof reference>)=>void}){
+export function Result({binding,job,view,control,entries,proof,evidence,focus,seal}:RunProps&{binding:Binding;proof?:EvidenceRun;evidence?:FactSet;focus?:FactRef;seal?:(r:ReturnType<typeof reference>)=>void}){
   const current=job?.id===binding.job_id?job:undefined
   const active=!!current&&['submitted','running'].includes(current.state)
   const [result,set]=useState<{row:Entry;facts?:Facts}>()
   const [error,fail]=useState('')
   const [retry,refresh]=useState(0)
+  const [more,expand]=useState(false)
   const known=entries.find(r=>r.job_id===binding.job_id)
   useEffect(()=>{
     let live=true
@@ -60,6 +61,19 @@ export function Result({binding,job,view,control,entries,proof,evidence,seal}:Ru
       seal(reference(result.row))
     }
   },[result,!!proof,!!seal])
+  useLayoutEffect(()=>{
+    if(!focus||!evidence||focus.fact_set_id!==evidence.id||!result?.facts)return
+    if(/^(u|T_in|P_in)_[AB]$/.test(focus.metric)&&!more){
+      expand(true)
+      return
+    }
+    const frame=requestAnimationFrame(()=>{
+      const el=document.getElementById('fact-'+evidence.seq+'-0-'+focus.metric)
+      el?.focus({preventScroll:true})
+      el?.scrollIntoView({block:'center'})
+    })
+    return ()=>cancelAnimationFrame(frame)
+  },[focus,evidence?.id,evidence?.seq,Boolean(result?.facts),more])
   if(active)return <Progress job={current} number={binding.number} control={control}/>
   const row=result?.row,f=result?.facts
   if(!f||!row)return <div className="rp-heading" data-job={binding.job_id}>
@@ -74,13 +88,24 @@ export function Result({binding,job,view,control,entries,proof,evidence,seal}:Ru
       <button data-view disabled={!view} onClick={()=>view?.(row)}>在工作台查看场图<ArrowUpRight/></button>
     </div>
     <div className="rp-facts">
-      <div><span>换热量 Q</span><strong data-q={m.Q.value} title={m.Q.value==null?undefined:m.Q.value+" "+m.Q.unit}>{heat(m.Q.value)} {m.Q.unit}</strong></div>
-      <div><span>A 侧出口温度</span><strong>{metric(m.T_out_A)}</strong></div>
-      <div><span>B 侧出口温度</span><strong>{metric(m.T_out_B)}</strong></div>
-      <div><span>能量不平衡率</span><strong>{metric(m.energy_imbalance_rel)}</strong></div>
-      <div><span>A 侧压降</span><strong title={m.dP_A.value==null?undefined:m.dP_A.value+" Pa"}>{pressure(m.dP_A.value)}</strong></div>
-      <div><span>B 侧压降</span><strong title={m.dP_B.value==null?undefined:m.dP_B.value+" Pa"}>{pressure(m.dP_B.value)}</strong></div>
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-Q':undefined}><span>换热量 Q</span><strong data-q={m.Q.value} title={m.Q.value==null?undefined:m.Q.value+" "+m.Q.unit}>{heat(m.Q.value)} {m.Q.unit}</strong></div>
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-T_out_A':undefined}><span>A 侧出口温度</span><strong>{metric(m.T_out_A)}</strong></div>
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-T_out_B':undefined}><span>B 侧出口温度</span><strong>{metric(m.T_out_B)}</strong></div>
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-energy_imbalance_rel':undefined}><span>能量不平衡率</span><strong>{metric(m.energy_imbalance_rel)}</strong></div>
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-dP_A':undefined}><span>A 侧压降</span><strong title={m.dP_A.value==null?undefined:m.dP_A.value+" Pa"}>{pressure(m.dP_A.value)}</strong></div>
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-dP_B':undefined}><span>B 侧压降</span><strong title={m.dP_B.value==null?undefined:m.dP_B.value+" Pa"}>{pressure(m.dP_B.value)}</strong></div>
     </div>
+    {proof&&<>
+      <button className="fact-more" aria-expanded={more} onClick={()=>expand(!more)}>{more?'收起入口参数':'展开入口参数'}</button>
+      {more&&<div className="rp-facts rp-inlets">
+        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-u_A':undefined}><span>A 入口速度</span><strong>{proof.inlets.A.u_mps} m/s</strong></div>
+        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-u_B':undefined}><span>B 入口速度</span><strong>{proof.inlets.B.u_mps} m/s</strong></div>
+        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-T_in_A':undefined}><span>A 入口温度</span><strong>{proof.inlets.A.T_in_K} K</strong></div>
+        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-T_in_B':undefined}><span>B 入口温度</span><strong>{proof.inlets.B.T_in_K} K</strong></div>
+        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-P_in_A':undefined}><span>A 入口压力</span><strong>{pressure(proof.inlets.A.P_in_Pa)}</strong></div>
+        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-P_in_B':undefined}><span>B 入口压力</span><strong>{pressure(proof.inlets.B.P_in_Pa)}</strong></div>
+      </div>}
+    </>}
     <div className="rp-grid-summary">实际网格　<strong>{f.actual_shape.join(' × ')}</strong>
       <span className="rp-checks">{([['收敛',f.converged],['物理',f.physics_ok],['适用范围',gate.applicability]] as const)
         .map(([name,v])=><span key={name} className={v?'badge green':'badge warn'}>

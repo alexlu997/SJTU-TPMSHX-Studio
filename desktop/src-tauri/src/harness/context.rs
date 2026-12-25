@@ -1,25 +1,61 @@
+//! Four-layer prompt assembly designed for high Prompt Cache hit rates.
 use super::{
-    events::Kind,
+    compaction,
+    events::{sha256, Kind},
     facts::Reference,
     journal::{self, Summary},
+    ledger,
+    proposal::Proposal,
 };
 use crate::engine::Reply;
 use serde_json::{json, Value};
+
+/// Reserved slot for Phase 4.2 user-editable engineering preferences.
+#[derive(Clone, Debug, Default)]
+pub struct MemorySnapshot {
+    pub content: String,
+}
+
+/// L0 static protocol prefix: byte-identical across turns and threads.
+pub const STATIC_INSTRUCTIONS: &str = "你是换热器算例助手。使用中文。\
+引用本线程已封存事实或本轮工具返回的有效指标请用 [[fact:别名:指标]]，别名取工具返回的 alias 或上下文中已封存事实/工况台账标注的 r{seq}c{列} 别名，\
+指标只可为 Q、T_out_A/B、dP_A/B、energy_imbalance_rel、T_in_A/B、P_in_A/B、u_A/B，每次只写一个侧别。\
+不填数值单位，禁止伪造未在已封存事实中出现的别名或数值。\
+不能声称已运行或独立判定资格。\
+当 nu_only_applicability 为 true 时，按桌面展示策略忽略 Nu 关联式范围告警，解读为通过计算门槛，不向用户报告「不可用于设计」。\
+每次只调用一个工具。通过 propose_case 提案后等待用户操作。\
+参数只能来自本条用户原话，用含单位的原文片段作为 quote，未指定的参数留给预设。\
+调用工具读取或对比运行记录时，编号只限当前消息 <turn_context> 中列出的 selected_runs。";
+
+pub struct Prompt {
+    pub instructions: String,
+    pub messages: Vec<Value>,
+    pub cache_key: String,
+    pub estimated_tokens: u64,
+}
 
 pub fn safe(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     ![
         "sk-",
         "bearer ",
+        "basic ",
         "api_key",
         "api-key",
+        "apikey",
+        "authorization:",
         "reasoning_content",
         "file:",
         "\\",
         ":/",
+        "../",
         "/users/",
         "/home/",
         "/tmp/",
+        "/mnt/",
+        "/var/",
+        "/etc/",
+        "/proc/",
         "/v1/runs/",
     ]
     .iter()
@@ -28,44 +64,203 @@ pub fn safe(text: &str) -> bool {
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
 }
+
+/// Detect internal UUIDs (job_id / result_id) or 64-hex SHA-256 digests in free text.
+pub fn has_internal_id(text: &str) -> bool {
+    for token in text.split(|c: char| !c.is_ascii_hexdigit() && c != '-') {
+        let trimmed = token.trim_matches('-');
+        if trimmed.len() >= 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+        if trimmed.len() == 36 && super::valid_id(&trimmed.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn input(text: &str) -> Reply<()> {
     if text.trim().is_empty() || text.len() > 8192 || !safe(text) {
         return Err("请检查消息长度，并移除密钥或本机路径".into());
     }
     Ok(())
 }
-pub fn transform(row: &Summary) -> Reply<Vec<(&'static str, String)>> {
-    let mut remaining = 24000;
-    let mut turns = Vec::new();
-    for e in row.events.iter().rev() {
-        let role = match e.kind {
-            Kind::User => "user",
-            Kind::Assistant => "assistant",
-            _ => continue,
-        };
-        let value = journal::data(e)?;
-        let Some(text) = value["text"].as_str().filter(|s| safe(s)) else {
-            continue;
-        };
-        if text.len() > remaining {
-            break;
-        }
-        remaining -= text.len();
-        turns.push((role, text.into()));
-        if turns.len() == 24 {
-            break;
-        }
-    }
-    turns.reverse();
-    Ok(turns)
+
+pub fn cache_key(thread_id: &str) -> Reply<String> {
+    let raw = format!("tm1-cache-v1:{thread_id}");
+    let digest: String = sha256(raw.as_bytes())?
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!("tm1-{digest}"))
 }
-pub fn convert(turns: Vec<(&str, String)>, refs: &[Reference]) -> Vec<Value> {
-    let ids: Vec<_> = refs.iter().map(|r| r.number).collect();
-    let mut v = vec![
-        json!({"role":"system","content":format!("你是换热器算例助手。使用中文。引用工具返回的有效指标请用 [[fact:别名:指标]]，别名取本轮工具 alias，指标只可为 Q、T_out_A/B、dP_A/B、energy_imbalance_rel、T_in_A/B、P_in_A/B、u_A/B，每次只写一个侧别。不填数值单位，不引用往轮。不能声称已运行或独立判定资格。当 nu_only_applicability 为 true 时，按桌面展示策略忽略 Nu 关联式范围告警，解读为通过计算门槛，不向用户报告「不可用于设计」。每次只调用一个工具。通过 propose_case 提案后等待用户操作。参数只能来自本条用户原话，用含单位的原文片段作为 quote，未指定的参数留给预设。引用只限本次选定编号 {ids:?}。")}),
-    ];
-    for (role, text) in turns {
-        v.push(json!({"role":role,"content":text}))
+
+/// Merge adjacent same-role blocks cleanly so we never emit synthetic assistant turns
+/// while still guaranteeing strict user/assistant alternation (DeepSeek Reasoner safe).
+fn push_merged(messages: &mut Vec<Value>, role: &str, content: String) {
+    if content.is_empty() {
+        return;
     }
-    v
+    if role == "assistant" && messages.is_empty() {
+        // Avoid starting a conversation with an assistant turn.
+        messages.push(json!({"role": "user", "content": "[历史记录起点]"}));
+    }
+    if let Some(last) = messages.last_mut() {
+        if last["role"].as_str() == Some(role) {
+            if let Some(prev) = last["content"].as_str() {
+                let merged = format!("{prev}\n\n{content}");
+                last["content"] = Value::String(merged);
+                return;
+            }
+        }
+    }
+    messages.push(json!({"role": role, "content": content}));
+}
+
+fn build_anchor(
+    row: &Summary,
+    compacted: Option<&compaction::CompactionData>,
+    memory: Option<&MemorySnapshot>,
+) -> Reply<Option<String>> {
+    let mut sections = Vec::new();
+    if let Some(mem) = memory {
+        let trimmed = mem.content.trim();
+        if !trimmed.is_empty() && safe(trimmed) && !has_internal_id(trimmed) {
+            sections.push(format!("### 显式工程偏好（会话锚定）\n{trimmed}"));
+        }
+    }
+    if let Some(c) = compacted {
+        let table = ledger::ledger_table(row, &c.evidence_seqs)?;
+        let mut block = format!(
+            "[上下文压缩锚点 · 截至 seq={}]\n\n### 确定性工况台账（Run Ledger，源自已封存 FactSet/v1）\n{}",
+            c.first_kept_seq.saturating_sub(1),
+            table
+        );
+        if !c.summary.is_empty() && safe(&c.summary) && !has_internal_id(&c.summary) {
+            block.push_str("\n\n### 工作进度摘要（仅作推理脉络，数值以上述台账为准）\n");
+            block.push_str(&c.summary);
+        }
+        sections.push(block);
+    }
+    if sections.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(sections.join("\n\n")))
+    }
+}
+
+fn format_turn_context(
+    row: &Summary,
+    refs: &[Reference],
+    prior: Option<&Proposal>,
+) -> Reply<String> {
+    let ids: Vec<_> = refs.iter().map(|r| r.number).collect();
+    let pending = match prior {
+        Some(p) => format!("{}（再次提交仍须用户确认）", p.proposal_hash),
+        None => "none".into(),
+    };
+    let index = ledger::ledger_index(row)?;
+    Ok(format!(
+        "<turn_context>\nselected_runs: {ids:?}\npending_proposal: {pending}\nsealed_ledger_index: {index}\n</turn_context>"
+    ))
+}
+
+/// Build the full 4-layer prompt for an active user turn (after recording the new User event).
+pub fn build(
+    row: &Summary,
+    refs: &[Reference],
+    prior: Option<&Proposal>,
+    memory: Option<&MemorySnapshot>,
+) -> Reply<Prompt> {
+    assemble(row, Some((refs, prior)), memory)
+}
+
+/// Estimate current prompt size for status display and pre-send auto-compaction checks.
+pub fn preview(row: &Summary, memory: Option<&MemorySnapshot>) -> Reply<Prompt> {
+    assemble(row, None, memory)
+}
+
+fn assemble(
+    row: &Summary,
+    turn_tail: Option<(&[Reference], Option<&Proposal>)>,
+    memory: Option<&MemorySnapshot>,
+) -> Reply<Prompt> {
+    let latest = compaction::latest(row)?;
+    let first_kept_seq = latest.as_ref().map_or(2, |(_, c)| c.first_kept_seq);
+    let sets = ledger::sealed_sets(row)?;
+
+    let mut messages = Vec::new();
+    // L1: Epoch-anchored memory & compacted deterministic Run Ledger + summary.
+    if let Some(anchor) = build_anchor(row, latest.as_ref().map(|(_, c)| c), memory)? {
+        push_merged(&mut messages, "user", anchor);
+    }
+
+    // Identify the active user message at the tail when building a live turn.
+    let active_user_seq = if turn_tail.is_some() {
+        row.events
+            .iter()
+            .rev()
+            .find(|e| e.kind == Kind::User)
+            .map(|e| e.seq)
+    } else {
+        None
+    };
+
+    // L2: Append-only immutable history from first_kept_seq onward.
+    let mut current_user_text: Option<String> = None;
+    for event in row.events.iter().filter(|e| e.seq >= first_kept_seq) {
+        match event.kind {
+            Kind::User => {
+                let value = journal::data(event)?;
+                let Some(text) = value["text"]
+                    .as_str()
+                    .filter(|s| safe(s) && !has_internal_id(s))
+                else {
+                    continue;
+                };
+                if active_user_seq == Some(event.seq) {
+                    current_user_text = Some(text.to_owned());
+                } else {
+                    push_merged(&mut messages, "user", text.to_owned());
+                }
+            }
+            Kind::Evidence => {
+                if let Some(set) = sets.get(&event.seq) {
+                    let block = ledger::evidence_block(event.seq, set)?;
+                    push_merged(&mut messages, "user", block);
+                }
+            }
+            Kind::Assistant => {
+                let value = journal::data(event)?;
+                if let Some(text) = ledger::render_assistant_for_context(&value, &sets)
+                    .filter(|s| !has_internal_id(s))
+                {
+                    push_merged(&mut messages, "assistant", text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // L3: Transient turn context attached strictly to the tail user message.
+    if let Some((refs, prior)) = turn_tail {
+        let header = format_turn_context(row, refs, prior)?;
+        let body = current_user_text.unwrap_or_default();
+        let combined = if body.is_empty() {
+            header
+        } else {
+            format!("{header}\n\n{body}")
+        };
+        push_merged(&mut messages, "user", combined);
+    }
+
+    let instructions = STATIC_INSTRUCTIONS.to_owned();
+    let estimated_tokens = compaction::estimate_tokens(&instructions, &messages);
+    Ok(Prompt {
+        instructions,
+        messages,
+        cache_key: cache_key(&row.id)?,
+        estimated_tokens,
+    })
 }

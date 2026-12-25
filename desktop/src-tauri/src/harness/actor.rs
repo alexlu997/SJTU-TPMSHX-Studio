@@ -1,13 +1,23 @@
 use super::{
-    journal,
+    compaction, journal, ledger,
+    openai::Usage,
     profile::{Config, Settings},
     transport, vault,
 };
 use crate::{engine::Reply, workspace::paths, Session};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use tauri::State;
 use tokio::sync::{Mutex, MutexGuard};
+
+#[derive(Clone, Debug)]
+struct ThreadUsage {
+    seq: u64,
+    provider_id: String,
+    model: String,
+    usage: Usage,
+}
 
 #[derive(Default)]
 pub struct HarnessActor {
@@ -18,6 +28,7 @@ pub struct HarnessActor {
     current: std::sync::Mutex<Option<(String, Abort)>>,
     profiles: Mutex<()>,
     picked: Mutex<Option<(String, String, u32, Vec<Reference>)>>,
+    usage: std::sync::Mutex<HashMap<String, ThreadUsage>>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -55,11 +66,15 @@ pub async fn report_threads(
         ThreadAction::Visibility { id, hash, hidden } => {
             actor.pending_figure.lock().await.take();
             gate.forget(&id);
+            if hidden {
+                actor.usage.lock().unwrap().remove(&id);
+            }
             journal::access(&root, &id, &hash, Some(hidden))?
         }
         ThreadAction::Clear { id, hash } => {
             actor.pending_figure.lock().await.take();
             gate.forget(&id);
+            actor.usage.lock().unwrap().remove(&id);
             drop(worker);
             let _readers = actor.asset_reads.write().await;
             tauri::async_runtime::spawn_blocking(move || journal::clear(&root, &id, &hash))
@@ -276,6 +291,16 @@ struct Turn<'a> {
 }
 impl Turn<'_> {
     async fn run(&self, row: &mut Summary, gate: &mut Gate, msg: &Message) -> Reply<Value> {
+        self.run_tracked(row, gate, msg, None, None).await
+    }
+    async fn run_tracked(
+        &self,
+        row: &mut Summary,
+        gate: &mut Gate,
+        msg: &Message,
+        prior_prompt_tokens: Option<u64>,
+        usage_out: Option<&std::sync::Mutex<HashMap<String, ThreadUsage>>>,
+    ) -> Reply<Value> {
         if self.entry.service.model.is_empty() {
             return Err("请先选择模型".into());
         }
@@ -290,6 +315,49 @@ impl Turn<'_> {
         }
         let prior = gate.peek(row, self.generation).cloned();
         gate.forget(&row.id);
+
+        // Auto-compact before recording the new turn if active context hits threshold.
+        let before = context::preview(row, None)?;
+        let effective_tokens = prior_prompt_tokens
+            .unwrap_or(before.estimated_tokens)
+            .max(before.estimated_tokens);
+        if effective_tokens >= compaction::AUTO_COMPACT_TOKENS {
+            if let Some(plan) = compaction::plan(
+                row,
+                effective_tokens,
+                compaction::KEEP_RECENT_TOKENS,
+                compaction::MIN_KEPT_USER_TURNS,
+                false,
+            )? {
+                self.abort.check()?;
+                let table = ledger::ledger_table(row, &plan.evidence_seqs)?;
+                let (net, key, abort, service, plan_clone) = (
+                    self.net.clone(),
+                    self.key.clone(),
+                    self.abort.clone(),
+                    self.entry.service.clone(),
+                    plan.clone(),
+                );
+                let summary_abort = abort.bounded(compaction::AUTO_SUMMARY_TIMEOUT);
+                let (summary, mode) = tauri::async_runtime::spawn_blocking(move || {
+                    compaction::summarize_only(
+                        &table,
+                        &plan_clone,
+                        Some((&*net, &service, &key, &summary_abort)),
+                        &abort,
+                    )
+                })
+                .await
+                .map_err(|_| super::IO)??;
+                self.abort.check()?;
+                if compaction::commit(self.root, row, &plan, "auto", summary, mode)?.is_some() {
+                    if let Some(store) = usage_out {
+                        store.lock().unwrap().remove(&row.id);
+                    }
+                }
+            }
+        }
+
         if !row.events.iter().any(|e| e.kind == Kind::Title) {
             let title: String = msg
                 .text
@@ -307,33 +375,61 @@ impl Turn<'_> {
             Kind::User,
             json!({"text":msg.text,"references":msg.references}),
         )?;
-        let mut input = context::convert(context::transform(row)?, &msg.references);
-        if let Some(p) = &prior {
-            input.insert(1,json!({"role":"system","content":format!("上次提案哈希 {}。再次提交仍须用户确认。",p.proposal_hash)}));
-        }
-        let mut claims = Claims::default();
+        let prompt = context::build(row, &msg.references, prior.as_ref(), None)?;
+        let instructions = prompt.instructions;
+        let cache_key = prompt.cache_key;
+        let mut input = prompt.messages;
+        let mut claims = Claims::from_thread(row)?;
+        let mut latest_usage: Option<Usage> = None;
         for _ in 0..policy::MAX_ROUNDS {
             self.abort.check()?;
-            let (net, key, abort, service, emit) = (
+            let (net, key, abort, service, emit, inst, ckey) = (
                 self.net.clone(),
                 self.key.clone(),
                 self.abort.clone(),
                 self.entry.service.clone(),
                 self.emit.clone(),
+                instructions.clone(),
+                cache_key.clone(),
             );
             let (reply, returned) = tauri::async_runtime::spawn_blocking(move || {
-                let result =
-                    provider::turn(&*net, &service, &key, &abort, &input, &mut |s| emit(s));
+                let req = provider::TurnRequest {
+                    instructions: &inst,
+                    messages: &input,
+                    tools_enabled: true,
+                    cache_key: Some(&ckey),
+                };
+                let result = provider::turn(&*net, &service, &key, &abort, &req, &mut |s| emit(s));
                 (result, input)
             })
             .await
             .map_err(|_| super::IO)?;
             input = returned;
             let answer = reply?;
+            if let Some(u) = answer.usage.clone() {
+                latest_usage = Some(u);
+            }
             self.abort.check()?;
             let mut w = self.session.current(self.generation).await?;
             if !answer.text.is_empty() {
                 journal::record(self.root, row, Kind::Assistant, claims.parse(&answer.text))?;
+            }
+            if let Some(store) = usage_out {
+                let mut map = store.lock().unwrap();
+                if let Some(u) = latest_usage.as_ref() {
+                    map.insert(
+                        row.id.clone(),
+                        ThreadUsage {
+                            seq: row.seq,
+                            provider_id: self.entry.service.provider_id.clone(),
+                            model: self.entry.service.model.clone(),
+                            usage: u.clone(),
+                        },
+                    );
+                } else {
+                    // Clear stale usage from an earlier provider/model when this response had none.
+                    map.remove(&row.id);
+                }
             }
             let Some(call) = &answer.call else {
                 return Ok(json!({"hash":row.hash,"text":answer.text}));
@@ -445,7 +541,26 @@ pub async fn report_send(
             );
         }),
     };
-    let reply = turn.run(&mut row, &mut gate, &message).await;
+    let prior_prompt = actor
+        .usage
+        .lock()
+        .unwrap()
+        .get(&row.id)
+        .filter(|u| {
+            u.seq <= row.seq
+                && u.provider_id == turn.entry.service.provider_id
+                && u.model == turn.entry.service.model
+        })
+        .map(|u| u.usage.prompt_tokens);
+    let reply = turn
+        .run_tracked(
+            &mut row,
+            &mut gate,
+            &message,
+            prior_prompt,
+            Some(&actor.usage),
+        )
+        .await;
     if let Err(e) = &reply {
         let kind = if e == transport::CANCEL {
             Kind::Cancelled
@@ -805,6 +920,146 @@ pub async fn report_export(
         .and_then(|n| n.to_str())
         .ok_or("文件名无效")?);
     Ok(out.meta)
+}
+
+fn context_stats_value(
+    row: &Summary,
+    last: Option<&ThreadUsage>,
+    active: Option<(&str, &str)>,
+) -> Reply<Value> {
+    let preview = context::preview(row, None)?;
+    let latest_comp = compaction::latest(row)?;
+    let compacted_through_seq = latest_comp
+        .as_ref()
+        .map(|(_, c)| c.first_kept_seq.saturating_sub(1));
+    let sealed_runs = ledger::sealed_run_count(row)?;
+    let usage = last.filter(|u| {
+        u.seq <= row.seq
+            && latest_comp.as_ref().is_none_or(|(cseq, _)| u.seq > *cseq)
+            && active.is_none_or(|(pid, m)| u.provider_id == pid && u.model == m)
+    });
+    let tokens_for_plan = usage
+        .map_or(preview.estimated_tokens, |u| u.usage.prompt_tokens)
+        .max(preview.estimated_tokens);
+    let plan = compaction::plan(
+        row,
+        tokens_for_plan,
+        compaction::KEEP_RECENT_TOKENS,
+        compaction::MIN_KEPT_USER_TURNS,
+        true,
+    )?;
+    let can_compact_local = plan
+        .as_ref()
+        .is_some_and(|p| !p.evidence_seqs.is_empty() || !p.previous_summary.is_empty());
+    let can_compact_llm = plan.is_some();
+    Ok(json!({
+        "estimated_tokens": preview.estimated_tokens,
+        "prompt_tokens": usage.map(|u| u.usage.prompt_tokens),
+        "cached_tokens": usage.map(|u| u.usage.cached_tokens),
+        "threshold": compaction::AUTO_COMPACT_TOKENS,
+        "sealed_runs": sealed_runs,
+        "compacted_through_seq": compacted_through_seq,
+        "can_compact": can_compact_llm,
+        "can_compact_local": can_compact_local
+    }))
+}
+
+#[tauri::command]
+pub async fn report_context_stats(
+    actor: State<'_, HarnessActor>,
+    id: String,
+    hash: String,
+    provider_id: Option<String>,
+    model: Option<String>,
+) -> Reply<Value> {
+    let _gate = actor.threads.lock().await;
+    let root = paths().v1.join("threads");
+    let row = journal::access(&root, &id, &hash, None)?;
+    let last = actor.usage.lock().unwrap().get(&id).cloned();
+    let active = provider_id.as_deref().zip(model.as_deref());
+    context_stats_value(&row, last.as_ref(), active)
+}
+
+#[tauri::command]
+pub async fn report_compact(
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+    generation: u32,
+    id: String,
+    hash: String,
+    request_id: String,
+    provider_id: Option<String>,
+    use_llm: Option<bool>,
+) -> Reply<Value> {
+    let (_slot, gate) = actor.command().await?;
+    let slot = actor.begin(request_id)?;
+    drop(session.current(generation).await?);
+    let root = paths().v1.join("threads");
+    let mut row = current(&root, &id, &hash)?;
+    if gate.peek(&row, generation).is_some() {
+        return Err("请先处理当前提案后再整理上下文".into());
+    }
+    let want_llm = use_llm.unwrap_or(false);
+    let llm = if want_llm {
+        let pid = provider_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or("请先在模型设置中选择服务与模型")?;
+        let (entry, key) = actor.credentials(pid).await?;
+        if entry.service.model.is_empty() {
+            return Err("请先选择模型".into());
+        }
+        Some((transport::select()?, entry.service, key))
+    } else {
+        None
+    };
+    let last = actor.usage.lock().unwrap().get(&id).cloned();
+    let preview = context::preview(&row, None)?;
+    let tokens_before = last
+        .as_ref()
+        .filter(|u| {
+            llm.as_ref()
+                .is_none_or(|(_, s, _)| u.provider_id == s.provider_id && u.model == s.model)
+        })
+        .map_or(preview.estimated_tokens, |u| u.usage.prompt_tokens)
+        .max(preview.estimated_tokens);
+    let Some(plan) = compaction::plan(
+        &row,
+        tokens_before,
+        compaction::KEEP_RECENT_TOKENS,
+        compaction::MIN_KEPT_USER_TURNS,
+        true,
+    )?
+    else {
+        return Err("当前上下文已很紧凑，无需整理".into());
+    };
+    let abort = slot.1.clone();
+    abort.check()?;
+    let table = ledger::ledger_table(&row, &plan.evidence_seqs)?;
+    let plan_clone = plan.clone();
+    let (summary, mode) = tauri::async_runtime::spawn_blocking(move || match &llm {
+        Some((net, service, key)) => compaction::summarize_only(
+            &table,
+            &plan_clone,
+            Some((&**net, service, key, &abort)),
+            &abort,
+        ),
+        None => compaction::summarize_only(&table, &plan_clone, None, &abort),
+    })
+    .await
+    .map_err(|_| super::IO)??;
+    slot.1.check()?;
+    drop(session.current(generation).await?);
+    let Some(data) = compaction::commit(&root, &mut row, &plan, "manual", summary, mode)? else {
+        return Err("当前无可归档的工况台账或模型摘要，已保留完整原文".into());
+    };
+    actor.usage.lock().unwrap().remove(&row.id);
+    let stats = context_stats_value(&row, None, None)?;
+    Ok(json!({
+        "hash": row.hash,
+        "compaction": data,
+        "stats": stats
+    }))
 }
 
 #[tokio::test]

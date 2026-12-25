@@ -110,11 +110,22 @@ def test_local_comparison_is_not_blank(tmp_path):
 
 def test_title_and_event_hash(tmp_path):
     path, data, digest = _fixture(tmp_path)
+    valid_compaction = {
+        'format': 'Compaction/v1',
+        'first_kept_seq': 8,
+        'evidence_seqs': [7],
+        'summary': '已归档早期工况分析',
+        'tokens_before': 36000,
+        'trigger': 'auto',
+        'mode': 'llm_summary',
+    }
     for i, (kind, payload) in enumerate([('user', {'text': '测试'}), ('title', {'text': '上海双流体'}),
                                          ('proposal', {'u': .00000000004}), ('approved', {}), ('binding', {}),
                                          ('evidence', {'format': 'FactSet/v1'}),
-                                         ('figure', {'format': 'Figure/v1'})], 2):
-        event = dict(schema_version=2 if kind in ("evidence", "figure") else 1, thread_id=path.parent.name, seq=i, utc_ms=124, kind=kind,
+                                         ('figure', {'format': 'Figure/v1'}),
+                                         ('compaction', valid_compaction)], 2):
+        version = 3 if kind == 'compaction' else 2 if kind in ('evidence', 'figure') else 1
+        event = dict(schema_version=version, thread_id=path.parent.name, seq=i, utc_ms=124, kind=kind,
                      prev_hash=digest, payload=json.dumps(payload, ensure_ascii=False))
 
         def encode(obj):
@@ -124,7 +135,74 @@ def test_title_and_event_hash(tmp_path):
         data += encode(dict(event=event, hash=digest)) + b'\n'
     path.write_bytes(data)
     row, = _list(tmp_path)['items']
-    assert row['title'] == '上海双流体' and row['seq'] == 8 and row['status'] == 'active'
+    assert row['title'] == '上海双流体' and row['seq'] == 9 and row['status'] == 'active'
     path.write_bytes(data.replace(b'approved', b'proposal'))
     bad, = _list(tmp_path)['items']
     assert bad['health'] == 'corrupt' and bad['title'] != row['title']
+
+
+def test_compaction_schema_version_guards(tmp_path):
+    path, data, digest = _fixture(tmp_path)
+
+    def encode(obj):
+        return json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode()
+
+    base_payload = {
+        'format': 'Compaction/v1',
+        'first_kept_seq': 2,
+        'evidence_seqs': [],
+        'summary': 'ok',
+        'tokens_before': 100,
+        'trigger': 'manual',
+        'mode': 'llm_summary',
+    }
+    for version, expected in [(1, 'corrupt'), (2, 'corrupt'), (4, 'newer')]:
+        event = dict(schema_version=version, thread_id=path.parent.name, seq=2, utc_ms=124, kind='compaction',
+                     prev_hash=digest, payload=json.dumps(base_payload, ensure_ascii=False))
+        line = encode(dict(event=event, hash=hashlib.sha256(encode(event)).hexdigest())) + b'\n'
+        path.write_bytes(data + line)
+        row, = _list(tmp_path)['items']
+        assert row['health'] == expected
+
+
+@pytest.mark.parametrize('bad_payload', [
+    {'format': 'Compaction/v1', 'first_kept_seq': 4},  # missing fields
+    {'format': 'Compaction/v1', 'first_kept_seq': 2, 'evidence_seqs': [], 'summary': 'ok',
+     'tokens_before': 100, 'trigger': 'manual', 'mode': 'llm_summary'},  # regresses before previous kept=4
+    {'format': 'Compaction/v1', 'first_kept_seq': 99, 'evidence_seqs': [3], 'summary': 'ok',
+     'tokens_before': 100, 'trigger': 'manual', 'mode': 'llm_summary'},  # first_kept_seq > current seq
+    {'format': 'Compaction/v1', 'first_kept_seq': 5, 'evidence_seqs': [2], 'summary': 'ok',
+     'tokens_before': 100, 'trigger': 'manual', 'mode': 'llm_summary'},  # seq 2 is user, not evidence
+    {'format': 'Compaction/v1', 'first_kept_seq': 5, 'evidence_seqs': [3, 3], 'summary': 'ok',
+     'tokens_before': 100, 'trigger': 'manual', 'mode': 'llm_summary'},  # duplicate evidence seq
+    {'format': 'Compaction/v1', 'first_kept_seq': 5, 'evidence_seqs': [3], 'summary': 'leak sk-secret',
+     'tokens_before': 100, 'trigger': 'manual', 'mode': 'llm_summary'},  # unsafe summary token
+    {'format': 'Compaction/v1', 'first_kept_seq': 5, 'evidence_seqs': [3], 'summary': 'a' * 16385,
+     'tokens_before': 100, 'trigger': 'manual', 'mode': 'llm_summary'},  # summary > 16 KiB
+])
+def test_compaction_invalid_payloads_match_rust(tmp_path, bad_payload):
+    path, data, digest = _fixture(tmp_path)
+
+    def encode(obj):
+        return json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode()
+
+    # Build seq 2 (user), seq 3 (evidence), seq 4 (valid compaction with first_kept_seq=4).
+    seed = [
+        (1, 'user', {'text': '问'}),
+        (2, 'evidence', {'format': 'FactSet/v1'}),
+        (3, 'compaction', {
+            'format': 'Compaction/v1', 'first_kept_seq': 4, 'evidence_seqs': [3],
+            'summary': '第一次归档', 'tokens_before': 500, 'trigger': 'auto', 'mode': 'llm_summary',
+        }),
+    ]
+    for seq_no, (ver, kind, payload) in enumerate(seed, 2):
+        ev = dict(schema_version=ver, thread_id=path.parent.name, seq=seq_no, utc_ms=124, kind=kind,
+                  prev_hash=digest, payload=json.dumps(payload, ensure_ascii=False))
+        digest = hashlib.sha256(encode(ev)).hexdigest()
+        data += encode(dict(event=ev, hash=digest)) + b'\n'
+    bad_ev = dict(schema_version=3, thread_id=path.parent.name, seq=5, utc_ms=125, kind='compaction',
+                  prev_hash=digest, payload=json.dumps(bad_payload, ensure_ascii=False))
+    bad_line = encode(dict(event=bad_ev, hash=hashlib.sha256(encode(bad_ev)).hexdigest())) + b'\n'
+    path.write_bytes(data + bad_line)
+    row, = _list(tmp_path)['items']
+    assert row['health'] == 'corrupt'

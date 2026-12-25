@@ -158,7 +158,7 @@ fn passage(s: &str) -> String {
         text
     }
 }
-fn quoted(msg: &Value, sets: &HashMap<u64, Value>) -> Reply<String> {
+fn quoted(msg: &Value, sets: &HashMap<u64, Value>, event_seq: u64) -> Reply<String> {
     let Some(parts) = msg["segments"].as_array() else {
         return Ok(passage(msg["text"].as_str().ok_or(INVALID)?));
     };
@@ -169,9 +169,11 @@ fn quoted(msg: &Value, sets: &HashMap<u64, Value>) -> Reply<String> {
             continue;
         }
         let r = &part["reference"];
-        let set = sets
-            .get(&r["seq"].as_u64().ok_or(INVALID)?)
-            .ok_or(INVALID)?;
+        let ref_seq = r["seq"].as_u64().ok_or(INVALID)?;
+        if ref_seq >= event_seq {
+            return Err(INVALID.into());
+        }
+        let set = sets.get(&ref_seq).ok_or(INVALID)?;
         if r["fact_set_id"] != set["id"] {
             return Err(INVALID.into());
         }
@@ -604,7 +606,12 @@ fn compile(
                 let user = event.kind == Kind::User;
                 unanswered = if user { Some(seq) } else { None };
                 if user && opts.include_prompts || !user && opts.include_ai_notes {
-                    let text = quoted(&e()?, &sets)?;
+                    let msg = e()?;
+                    let text = if user {
+                        passage(msg["text"].as_str().ok_or(INVALID)?)
+                    } else {
+                        quoted(&msg, &sets, seq)?
+                    };
                     doc.withheld += usize::from(text == HIDDEN);
                     let name = if user {
                         "用户提问引文"
@@ -882,9 +889,13 @@ mod tests {
         let set = json!({"id":"set","runs":[{"number":4,"metrics":{"Q":{"value":-1.25,"unit":"W","status":"available"}}}]});
         let sets = HashMap::from([(3, set)]);
         let mut message = json!({"text":"999 W","segments":[{"text":"结果 "},{"reference":{"seq":3,"column":0,"metric":"Q","fact_set_id":"set"}}]});
-        assert_eq!(quoted(&message, &sets).unwrap(), "结果 〔#4 · Q -1.25 W〕");
+        assert_eq!(
+            quoted(&message, &sets, 4).unwrap(),
+            "结果 〔#4 · Q -1.25 W〕"
+        );
+        assert!(quoted(&message, &sets, 3).is_err());
         message["segments"][1]["reference"]["fact_set_id"] = json!("other");
-        assert!(quoted(&message, &sets).is_err());
+        assert!(quoted(&message, &sets, 4).is_err());
     }
     #[test]
     fn fixed_budgets() {

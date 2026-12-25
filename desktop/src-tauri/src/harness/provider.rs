@@ -44,25 +44,52 @@ pub fn models(t: &dyn Transport, s: &Service, key: &Secret, abort: &Abort) -> Re
     Ok(ids)
 }
 
+pub struct TurnRequest<'a> {
+    pub instructions: &'a str,
+    pub messages: &'a [Value],
+    pub tools_enabled: bool,
+    pub cache_key: Option<&'a str>,
+}
+
 pub fn turn(
     t: &dyn Transport,
     s: &Service,
     key: &Secret,
     abort: &Abort,
-    input: &[Value],
+    req: &TurnRequest<'_>,
     emit: &mut dyn FnMut(&str),
 ) -> Reply<Answer> {
     let responses = s.protocol == Protocol::OpenaiResponses;
-    let mut payload = json!({"model":s.model,"stream":true,"tools":tools::schemas(responses)});
+    let mut payload = json!({"model": s.model, "stream": true});
+    if req.tools_enabled {
+        payload["tools"] = json!(tools::schemas(responses));
+    }
     let endpoint = if responses {
+        let mut input = Vec::with_capacity(req.messages.len() + 1);
+        if !req.instructions.is_empty() {
+            // Keep L0 static instructions inside input[0] so GPT-6.2+ prompt caching covers it.
+            input.push(json!({"role": "system", "content": req.instructions}));
+        }
+        input.extend(req.messages.iter().cloned());
         payload["input"] = json!(input);
         payload["store"] = json!(false);
-        if s.reasoning() {
+        if let Some(cache_key) = req.cache_key {
+            payload["prompt_cache_key"] = json!(cache_key);
+        }
+        if s.reasoning() && req.tools_enabled {
             payload["include"] = json!(["reasoning.encrypted_content"])
         }
         Endpoint::Responses
     } else {
-        payload["messages"] = json!(input);
+        let mut messages = Vec::with_capacity(req.messages.len() + 1);
+        if !req.instructions.is_empty() {
+            messages.push(json!({"role": "system", "content": req.instructions}));
+        }
+        messages.extend(req.messages.iter().cloned());
+        payload["messages"] = json!(messages);
+        if matches!(s.provider_id.as_str(), "openai" | "deepseek") {
+            payload["stream_options"] = json!({"include_usage": true});
+        }
         Endpoint::Chat
     };
     let body = serde_json::to_vec(&payload).map_err(|_| INVALID)?;

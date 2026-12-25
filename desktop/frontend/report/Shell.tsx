@@ -27,9 +27,10 @@ type Props=Omit<RunProps,'entries'>&{
 }
 export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,rail,workbench,activity,narrow,openCase,locked,job,view,control}:Props){
   const {items,current,doc,data,update,error,busy,act,stream}=flow
-  const [drawer,showRail]=useState(false),[modal,show]=useState(false)
+  const [drawer,showRail]=useState(false),[modal,show]=useState(false),[compactMenu,showCompactMenu]=useState(false)
   const log=useRef<HTMLDivElement>(null)
   useEffect(()=>{showRail(false)},[narrow])
+  useEffect(()=>{showCompactMenu(false)},[doc?.id,busy])
   const blocks=useMemo(()=>project(doc?.events??[]),[doc])
   const records=useMemo(()=>(doc?.events??[]).flatMap(e=>e.kind==='figure'&&e.payload?
     [{...JSON.parse(e.payload),seq:e.seq} as FigureRecord]:[]),[doc])
@@ -90,7 +91,7 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
     let alive=true
     mark({})
     async function verify(set:FactSet){
-      if(!alive||set.origin==='binding')return
+      if(!alive)return
       let ok=false
       try{
         const result=await call<FactSet>('report_verify',{id:doc!.id,hash:doc!.hash,seq:set.seq})
@@ -165,6 +166,34 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
     <TopBar mode="report" change={workbench} activity={activity}
       rail={narrow?{count:items.filter(t=>!t.hidden).length,open:()=>showRail(true)}:undefined}>
       {narrow&&<strong className="rp-title">{current?.status==='active'?current.title:current?'未命名报告':'我的报告'}</strong>}
+      {current&&!home&&flow.contextStats&&<div className="rp-context-bar" data-context-stats>
+        <span>上下文 {flow.contextStats.prompt_tokens!=null?`${(flow.contextStats.prompt_tokens/1000).toFixed(1)}k`:`~${(flow.contextStats.estimated_tokens/1000).toFixed(1)}k`} / {(flow.contextStats.threshold/1000).toFixed(0)}k
+          {flow.contextStats.prompt_tokens&&flow.contextStats.cached_tokens!=null?<span className="rp-context-extra"> · 缓存 {Math.round(flow.contextStats.cached_tokens/flow.contextStats.prompt_tokens*100)}%</span>:null}
+          {flow.contextStats.sealed_runs>0?<span className="rp-context-extra"> · 台账 {flow.contextStats.sealed_runs} 条</span>:null}</span>
+        {flow.compacting?<button className="rp-compact danger" data-compact-stop onClick={flow.stop}>停止整理</button>:
+          <div className="rp-compact-wrap">
+            <button className="rp-compact" data-compact aria-expanded={compactMenu}
+              disabled={busy||!session||!doc||!!head||!!flow.card||locked||!!current.hidden||!!current.health&&current.health!=='ok'||(!flow.contextStats.can_compact_local&&!flow.contextStats.can_compact)}
+              title="选择本地零联网归档或显式联网生成摘要" onClick={()=>showCompactMenu(v=>!v)}>整理上下文</button>
+            {compactMenu&&(()=>{
+              const activeProfile=data?.services.find(p=>p.service.provider_id===data.active)
+              const activeService=activeProfile?.service
+              const llmReady=!!activeProfile?.mask&&!!activeService?.model
+              return <div className="rp-compact-menu" role="menu">
+                <button role="menuitem" data-compact-local disabled={!flow.contextStats.can_compact_local}
+                  onClick={()=>{showCompactMenu(false);void flow.compact(false)}}>
+                  <strong>仅本地整理（零联网）</strong>
+                  <small>仅归档已封存工况台账，不向外部模型发送任何数据</small>
+                </button>
+                <button role="menuitem" data-compact-llm disabled={!llmReady||!flow.contextStats.can_compact}
+                  onClick={()=>{showCompactMenu(false);void flow.compact(true)}}>
+                  <strong>联网生成摘要</strong>
+                  <small>{llmReady&&activeService?`将发送本线程台账与待归档文本至 ${activeService.display_name} · ${activeService.model}（产生一次输入费用）`:'需先配置模型与密钥'}</small>
+                </button>
+              </div>
+            })()}
+          </div>}
+      </div>}
       {current&&<Export doc={doc} disabled={busy||!session||!doc||home||!!head||!!current.hidden||!!current.health&&current.health!=='ok'}
         reason={current.health&&current.health!=='ok'?'报告日志异常，无法导出':home?'报告暂无内容':undefined}/>}
     </TopBar>
@@ -185,17 +214,28 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
                 focus={focus?.fact_set_id===set.id?focus:undefined} inspect={inspect} retry={()=>recheck(n=>n+1)}
                 compare={busy||locked||flow.card?undefined:flow.compare}/>
             }
-            if(block.kind==='binding')return <Result key={doc?.id+':'+key}
-              evidence={sets.find(s=>s.origin==='binding'&&s.runs[0].job_id===block.binding.job_id)}
-              proof={sets.find(s=>s.origin==='binding'&&s.runs[0].job_id===block.binding.job_id)?.runs[0]}
-              seal={!busy&&!locked&&!flow.card&&(!current?.health||current.health==='ok')?flow.seal:undefined} binding={block.binding} entries={rail.list.items} job={job} view={view} control={control}/>
+            if(block.kind==='binding'){
+              const bindingSet=sets.find(s=>s.origin==='binding'&&s.runs[0].job_id===block.binding.job_id)
+              return <Result key={doc?.id+':'+key}
+                evidence={bindingSet}
+                proof={bindingSet?.runs[0]}
+                focus={bindingSet&&focus?.fact_set_id===bindingSet.id?focus:undefined}
+                seal={!busy&&!locked&&!flow.card&&(!current?.health||current.health==='ok')?flow.seal:undefined} binding={block.binding} entries={rail.list.items} job={job} view={view} control={control}/>
+            }
+            if(block.kind==='compaction'){
+              const c=block.data
+              return <details key={key} className="rp-compaction" data-compaction={key}>
+                <summary>已整理上下文 · 归档截至记录 #{c.first_kept_seq-1} · 已关联 {c.evidence_seqs.length} 条封存事实（{c.trigger==='auto'?'自动':'手动'}{c.mode==='deterministic_only'?' · 确定性台账':''}）</summary>
+                {c.summary?<div className="rp-compaction-body">{c.summary}</div>:<p>已按确定性工况台账归档早期记录，数值严格源自已封存 FactSet/v1。</p>}
+              </details>
+            }
             if(block.kind==='proposal')return <Proposal key={key} flow={flow} locked={locked} data={block.data}
               active={!!currentCard(flow.card,doc,block)} last={i===blocks.length-1&&!stream}/>
             const sources=block.segments?.flatMap(p=>'reference' in p?[p.reference.seq]:[]).join(' ')
             return <div key={key} data-speech={block.kind} data-sources={sources||undefined}>{block.kind==='assistant'&&<small>AI 文本 · 未核验</small>}{block.segments?.map((part,j)=>{
               if('text' in part)return part.text
               const link=part.reference
-              const set=sets.find(s=>s.seq===link.seq&&s.seq<key&&checked[s.id]&&!blocks.some(b=>b.kind==='user'&&b.seq>s.seq&&b.seq<key))
+              const set=sets.find(s=>s.seq===link.seq&&s.seq<key&&checked[s.id])
               return <FactLink key={j} link={link} set={set} locate={v=>locate({...v})} inspect={inspect}/>
             })??block.text}</div>
           })}

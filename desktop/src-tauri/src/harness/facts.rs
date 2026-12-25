@@ -111,7 +111,7 @@ pub fn check(r: &Value) -> Reply<()> {
     }
     if !r["actual_shape"].as_array().is_some_and(|v| {
         v.len() == dim as usize && v.iter().all(|n| n.as_u64().is_some_and(|n| n > 0))
-    }) || !r["topology"].is_string()
+    }) || !matches!(r["topology"].as_str(), Some("Gyroid" | "Diamond"))
         || !r["attempt_no"].as_u64().is_some_and(|n| n > 0)
         || !r["root_job_id"].as_str().is_some_and(valid_id)
         || !matches!(
@@ -168,9 +168,6 @@ fn projection_preserves_recorded_qualification_and_display_policy() {
     let mut row = raw.clone();
     row["diagnostics"] = json!(["local warning"]);
     assert_eq!(projection(&row), raw);
-    let context = super::context::convert(vec![], &[]);
-    assert!(context[0]["content"]
-        .as_str()
-        .unwrap()
-        .contains("nu_only_applicability 为 true"));
+    let prompt = super::context::STATIC_INSTRUCTIONS;
+    assert!(prompt.contains("nu_only_applicability 为 true"));
 }

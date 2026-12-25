@@ -149,6 +149,25 @@
 .figure-host .result-save {display:none}
 
 .app-bar .rp-export {margin-left:auto;flex:none;border:1px solid var(--border-panel);font-weight:500}
+.app-bar .rp-context-bar {margin-left:auto;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-secondary);font-variant-numeric:tabular-nums;flex-shrink:0}
+.app-bar .rp-context-bar + .rp-export {margin-left:6px}
+.app-bar .rp-compact-wrap {position:relative}
+.app-bar .rp-compact {flex:none;height:28px;padding:0 10px;border:1px solid var(--border-panel);font-size:12px;color:var(--text-primary)}
+.app-bar .rp-compact:disabled {color:var(--text-muted);opacity:.6}
+.rp-compact-menu {position:absolute;right:0;top:calc(100% + 4px);z-index:30;width:296px;padding:6px;border:1px solid var(--border-panel);border-radius:8px;background:var(--surface-panel);box-shadow:0 8px 24px rgba(15,23,42,.12);display:grid;gap:4px}
+.rp-compact-menu button {display:grid;gap:2px;text-align:left;height:auto;padding:8px 10px;border:1px solid transparent;border-radius:6px;background:transparent}
+.rp-compact-menu button:hover:enabled {background:var(--bg-hover);border-color:var(--border-divider)}
+.rp-compact-menu button:disabled {opacity:.5}
+.rp-compact-menu strong {font-size:13px;font-weight:600;color:var(--text-primary)}
+.rp-compact-menu small {font-size:11px;line-height:1.4;color:var(--text-secondary);white-space:normal}
+.rp-compaction {border:1px dashed var(--border-panel);border-radius:8px;padding:8px 12px;background:#f7f9fc}
+.rp-compaction summary {cursor:pointer;font-size:12px;color:var(--text-secondary);font-weight:500}
+.rp-compaction-body {margin-top:8px;white-space:pre-wrap;font-size:13px;line-height:1.55;color:var(--text-primary)}
+.rp-facts > div:focus {outline:2px solid var(--accent-focus);background:var(--accent-soft);border-radius:4px}
+.rp-inlets {border-top:0;padding-top:8px}
+@media (width < 1120px) {
+  .app-bar .rp-context-extra {display:none}
+}
 .rp-modal.export-dialog {width:min(484px,95vw);max-height:calc(100vh - 32px)}
 .export-dialog fieldset {border:0;padding:6px 22px 12px;margin:14px 0 0}
 .export-dialog fieldset+fieldset {margin-top:0}

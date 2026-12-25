@@ -447,6 +447,8 @@ fn main() {
             harness::actor::report_settings,
             harness::actor::fetch_models,
             harness::actor::report_send,
+            harness::actor::report_compact,
+            harness::actor::report_context_stats,
             harness::actor::report_abort,
             harness::actor::report_approve,
             harness::actor::report_edit,

@@ -2,6 +2,7 @@
 pub mod actor;
 mod assets;
 mod claims;
+mod compaction;
 pub(crate) mod comparison;
 mod context;
 mod deepseek;
@@ -11,6 +12,7 @@ mod export;
 pub(crate) mod facts;
 mod html;
 mod journal;
+mod ledger;
 mod markdown;
 mod openai;
 mod policy;

@@ -17,6 +17,7 @@ pub enum Kind {
     Evidence,
     Figure,
     Binding,
+    Compaction,
     Error,
     Cancelled,
     Title,

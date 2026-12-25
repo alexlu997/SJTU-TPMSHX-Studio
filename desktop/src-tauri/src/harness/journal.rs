@@ -33,6 +33,13 @@ pub struct Summary {
     pub hash: String,
     pub events: Vec<Event>,
 }
+fn schema_version(kind: Kind) -> u32 {
+    match kind {
+        Kind::Evidence | Kind::Figure => 2,
+        Kind::Compaction => 3,
+        _ => 1,
+    }
+}
 fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
     if !bytes.ends_with(b"\n") {
         return Err(END.into());
@@ -56,9 +63,19 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
         }
         let header: Value = serde_json::from_slice(line).map_err(|_| BAD)?;
         let event = &header["event"];
-        if event["schema_version"].as_u64().is_some_and(|v| {
-            v > 1 && !(v == 2 && matches!(event["kind"].as_str(), Some("evidence" | "figure")))
-        }) {
+        let expected_v = match event["kind"].as_str() {
+            Some("evidence" | "figure") => Some(2u64),
+            Some("compaction") => Some(3u64),
+            Some(
+                "created" | "hidden" | "restored" | "user" | "assistant" | "proposal" | "approved"
+                | "tool" | "binding" | "error" | "cancelled" | "title",
+            ) => Some(1u64),
+            _ => None,
+        };
+        if event["schema_version"]
+            .as_u64()
+            .is_some_and(|v| v > expected_v.unwrap_or(1))
+        {
             return Err(NEW.into());
         }
         let parsed: Record = serde_json::from_slice(line).map_err(|_| BAD)?;
@@ -66,13 +83,13 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
         if e.kind == Kind::Evidence {
             let set = data(e)?;
             super::document::validate(id, e.seq, &set)?;
-            if set["origin"] != "local" && set["origin"] != "binding" {
-                for i in 0..set["runs"].as_array().ok_or(BAD)?.len() {
-                    aliases.grant(&set, i);
-                }
+            for i in 0..set["runs"].as_array().ok_or(BAD)?.len() {
+                aliases.grant(&set, i);
             }
         } else if e.kind == Kind::Figure {
             super::assets::parse(&row, &data(e)?)?;
+        } else if e.kind == Kind::Compaction {
+            super::compaction::validate(&row, e.seq, &data(e)?)?;
         } else if e.kind == Kind::Assistant {
             let msg = data(e)?;
             if let Some(parts) = msg.get("segments") {
@@ -84,11 +101,6 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
                     }
                 }
             }
-        } else if matches!(
-            e.kind,
-            Kind::User | Kind::Error | Kind::Cancelled | Kind::Proposal | Kind::Binding
-        ) {
-            aliases = super::claims::Claims::default();
         }
         let legal = match e.kind {
             Kind::Created => row.seq == 0 && e.payload.is_none(),
@@ -102,12 +114,7 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
                     })
             }
         };
-        if e.schema_version
-            != (if matches!(e.kind, Kind::Evidence | Kind::Figure) {
-                2
-            } else {
-                1
-            })
+        if e.schema_version != schema_version(e.kind)
             || e.thread_id != id
             || e.seq != row.seq + 1
             || !legal
@@ -148,11 +155,7 @@ fn append(
         .map_err(|_| IO)?
         .as_millis() as u64;
     let event = Event {
-        schema_version: if matches!(kind, Kind::Evidence | Kind::Figure) {
-            2
-        } else {
-            1
-        },
+        schema_version: schema_version(kind),
         thread_id: id.into(),
         seq: old.map_or(1, |r| r.seq + 1),
         utc_ms: utc.max(old.map_or(0, |r| r.utc_ms)),

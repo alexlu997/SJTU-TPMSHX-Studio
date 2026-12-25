@@ -5,8 +5,15 @@ use super::{
     transport::{INVALID, LIMIT},
 };
 use crate::engine::Reply;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+}
 pub struct Call {
     pub name: String,
     pub args: Value,
@@ -16,6 +23,7 @@ pub struct Answer {
     pub text: String,
     pub call: Option<Call>,
     pub replay: Vec<Value>,
+    pub usage: Option<Usage>,
 }
 impl Answer {
     pub fn follow(&self, input: &mut Vec<Value>, service: &Service, result: &Value) -> Reply<()> {
@@ -43,6 +51,8 @@ pub struct Decoder {
     item_id: Option<String>,
     arg_end: bool,
     response_id: Option<String>,
+    usage: Option<Usage>,
+    usage_tail: bool,
 }
 fn string(v: &Value) -> Reply<&str> {
     v.as_str().ok_or_else(|| INVALID.into())
@@ -81,7 +91,17 @@ impl Decoder {
             self.responses(&v)
         } else {
             let choices = v["choices"].as_array().ok_or(INVALID)?;
+            if let Some(id) = v["id"].as_str() {
+                if self.response_id.get_or_insert_with(|| id.into()) != id {
+                    return Err(INVALID.into());
+                }
+            }
             if choices.is_empty() && v["usage"].is_object() {
+                if !self.finish || self.usage_tail {
+                    return Err(INVALID.into());
+                }
+                self.usage_tail = true;
+                self.extract_chat_usage(&v);
                 return Ok(());
             }
             if self.finish
@@ -89,11 +109,6 @@ impl Decoder {
                 || (!choices[0]["index"].is_null() && choices[0]["index"] != 0)
             {
                 return Err(INVALID.into());
-            }
-            if let Some(id) = v["id"].as_str() {
-                if self.response_id.get_or_insert_with(|| id.into()) != id {
-                    return Err(INVALID.into());
-                }
             }
             let d = &choices[0]["delta"];
             if !d.is_object()
@@ -142,8 +157,53 @@ impl Decoder {
                     return Err(INVALID.into());
                 }
                 self.finish = true;
+                if v["usage"].is_object() {
+                    self.extract_chat_usage(&v);
+                }
             }
             Ok(())
+        }
+    }
+    fn extract_chat_usage(&mut self, v: &Value) {
+        let Some(u) = v["usage"].as_object() else {
+            return;
+        };
+        let prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let completion_tokens = u
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cached_tokens = u
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| u.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+            .unwrap_or(0);
+        if prompt_tokens > 0 || completion_tokens > 0 || cached_tokens > 0 {
+            self.usage = Some(Usage {
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+            });
+        }
+    }
+    fn extract_responses_usage(&mut self, r: &Value) {
+        let Some(u) = r["usage"].as_object() else {
+            return;
+        };
+        let prompt_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let completion_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let cached_tokens = u
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if prompt_tokens > 0 || completion_tokens > 0 || cached_tokens > 0 {
+            self.usage = Some(Usage {
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+            });
         }
     }
     fn responses(&mut self, v: &Value) -> Reply<()> {
@@ -195,6 +255,7 @@ impl Decoder {
                 {
                     return Err(INVALID.into());
                 }
+                self.extract_responses_usage(r);
                 let output = r["output"].as_array().ok_or(INVALID)?;
                 let mut count = 0;
                 let mut text = String::new();
@@ -274,6 +335,7 @@ impl Decoder {
             text: self.text,
             call,
             replay: self.items,
+            usage: self.usage,
         })
     }
 }

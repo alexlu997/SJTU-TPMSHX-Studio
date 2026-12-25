@@ -1,11 +1,12 @@
 use super::{Message, Turn};
 use crate::harness::{
-    context,
+    claims::Claims,
+    compaction, context, document,
     events::Kind,
-    journal,
+    journal, ledger,
     policy::{self, Gate},
     profile::{Protocol, Settings},
-    provider::{self, Fake},
+    provider::{self, Fake, TurnRequest},
     submission,
     transport::{status, Abort},
     vault::Secret,
@@ -62,13 +63,21 @@ fn completion_and_thinking() {
     ]);
     let mut input = vec![];
     let mut emit = String::new();
-    let a = provider::turn(&net, &s, &secret(), &token, &input, &mut |s| {
+    fn req(messages: &[Value]) -> TurnRequest<'_> {
+        TurnRequest {
+            instructions: "",
+            messages,
+            tools_enabled: true,
+            cache_key: None,
+        }
+    }
+    let a = provider::turn(&net, &s, &secret(), &token, &req(&input), &mut |s| {
         emit.push_str(s)
     })
     .unwrap();
     a.follow(&mut input, &s, &json!([])).unwrap();
     assert_eq!(input[0]["reasoning_content"], PRIVATE);
-    let b = provider::turn(&net, &s, &secret(), &token, &input, &mut |s| {
+    let b = provider::turn(&net, &s, &secret(), &token, &req(&input), &mut |s| {
         emit.push_str(s)
     })
     .unwrap();
@@ -76,6 +85,7 @@ fn completion_and_thinking() {
     assert_eq!(b.text, emit);
     let log = net.1.lock().unwrap();
     assert_eq!(log[1]["messages"][0]["reasoning_content"], PRIVATE);
+    assert_eq!(log[0]["stream_options"], json!({"include_usage": true}));
     for request in &*log {
         assert_eq!(request["tools"].as_array().unwrap().len(), 7);
         for k in [
@@ -99,7 +109,7 @@ fn completion_and_thinking() {
         &other,
         &secret(),
         &token,
-        &[],
+        &req(&[]),
         &mut |_| {},
     )
     .unwrap();
@@ -129,7 +139,12 @@ fn bad_chat() {
             &s,
             &secret(),
             &Abort::new(),
-            &[],
+            &TurnRequest {
+                instructions: "",
+                messages: &[],
+                tools_enabled: true,
+                cache_key: None,
+            },
             &mut |s| sent.push_str(s),
         );
         assert!(result.is_err() && !sent.contains(KEY));
@@ -145,7 +160,12 @@ fn bad_chat() {
         &s,
         &key,
         &Abort::new(),
-        &[],
+        &TurnRequest {
+            instructions: "",
+            messages: &[],
+            tools_enabled: true,
+            cache_key: None,
+        },
         &mut |v| sent.push_str(v)
     )
     .is_err());
@@ -160,7 +180,12 @@ fn bad_chat() {
         &s,
         &secret(),
         &abort,
-        &[],
+        &TurnRequest {
+            instructions: "",
+            messages: &[],
+            tools_enabled: true,
+            cache_key: None,
+        },
         &mut |_| panic!()
     )
     .is_err())
@@ -187,15 +212,33 @@ fn responses_and_models() {
     })
     .collect::<String>();
     let mut next = vec![];
+    fn req(messages: &[Value]) -> TurnRequest<'_> {
+        TurnRequest {
+            instructions: "静态指令",
+            messages,
+            tools_enabled: true,
+            cache_key: Some("tm1-0123456789abcdef0123456789abcdef"),
+        }
+    }
+    let fake_first = Fake::new(vec![stream.clone()]);
     let a = provider::turn(
-        &Fake::new(vec![stream.clone()]),
+        &fake_first,
         &s,
         &secret(),
         &Abort::new(),
-        &[],
+        &req(&[]),
         &mut |_| {},
     )
     .unwrap();
+    {
+        let sent = &fake_first.1.lock().unwrap()[0];
+        assert_eq!(sent["input"][0]["role"], "system");
+        assert_eq!(sent["input"][0]["content"], "静态指令");
+        assert_eq!(
+            sent["prompt_cache_key"],
+            "tm1-0123456789abcdef0123456789abcdef"
+        );
+    }
     a.follow(&mut next, &s, &json!([])).unwrap();
     assert_eq!(next[1]["type"], "function_call_output");
     assert!(provider::turn(
@@ -205,23 +248,28 @@ fn responses_and_models() {
         &s,
         &secret(),
         &Abort::new(),
-        &[],
+        &req(&[]),
         &mut |_| {}
     )
     .is_err());
-    let text="data: {\"type\":\"response.output_text.delta\",\"delta\":\"好\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"好\"}]}]}}\n\n";
+    let text="data: {\"type\":\"response.output_text.delta\",\"delta\":\"好\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":80,\"input_tokens_details\":{\"cached_tokens\":900}},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"好\"}]}]}}\n\n";
+    let done = provider::turn(
+        &Fake::new(vec![text.into()]),
+        &s,
+        &secret(),
+        &Abort::new(),
+        &req(&next),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(done.text, "好");
     assert_eq!(
-        provider::turn(
-            &Fake::new(vec![text.into()]),
-            &s,
-            &secret(),
-            &Abort::new(),
-            &next,
-            &mut |_| {}
-        )
-        .unwrap()
-        .text,
-        "好"
+        done.usage,
+        Some(crate::harness::openai::Usage {
+            prompt_tokens: 1200,
+            completion_tokens: 80,
+            cached_tokens: 900,
+        })
     );
     let response = json!({"data":[{"id":"model-2"},{"id":"vendor/model-1"},{"id":"model-2"},{"id":"../bad"},{"id":KEY},{"id":"<alert>"},{"id":"a b"}]});
     assert_eq!(
@@ -443,8 +491,9 @@ pub(crate) async fn real_report(worker: Worker) {
     ] {
         assert!(!disk.contains(omitted))
     }
-    let ctx = context::convert(context::transform(&row).unwrap(), &[]);
-    assert_eq!(ctx.len(), 3);
+    let ctx = context::build(&row, &[], None, None).unwrap();
+    assert!(!ctx.instructions.is_empty());
+    assert!(ctx.messages.len() >= 2);
     drop(w);
     for (name, params) in [
         ("submit_run", json!({"approved":true})),
@@ -657,9 +706,581 @@ fn journal_projection() {
     .unwrap();
     journal::record(&root, &mut row, Kind::Proposal, json!({"config":"local"})).unwrap();
     journal::record(&root, &mut row, Kind::Assistant, json!({"text":"C:/local"})).unwrap();
-    let projected = context::convert(context::transform(&row).unwrap(), &[]);
-    assert_eq!(projected.len(), 2);
-    assert_eq!(projected[1], json!({"role":"user","content":"正常消息"}))
+    let projected = context::preview(&row, None).unwrap();
+    assert_eq!(projected.messages.len(), 1);
+    assert_eq!(
+        projected.messages[0],
+        json!({"role":"user","content":"正常消息"})
+    )
+}
+
+fn sample_run(number: u64, q: f64, dp_a: f64, nu_only: bool) -> Value {
+    let hex = format!("{:064x}", number);
+    let job_id = format!("00000000-0000-4000-8000-{:012x}", number);
+    let result_id = format!("11111111-1111-4111-8111-{:012x}", number);
+    json!({
+        "format": "RunFacts/v1",
+        "state": "completed",
+        "number": number,
+        "job_id": job_id,
+        "root_job_id": job_id,
+        "row_version": 1,
+        "attempt_no": 1,
+        "result_id": result_id,
+        "config_sha256": hex,
+        "axes_sha256": hex,
+        "result_sha256": hex,
+        "metrics_sha256": hex,
+        "build_sha256": hex,
+        "settings_sha256": hex,
+        "dimension": 2,
+        "topology": "Gyroid",
+        "actual_shape": [132, 31],
+        "requested_shape": [132, 31],
+        "cell_count": 4092,
+        "geometry": {"L_dom_m": 0.1, "H_dom_m": 0.03, "L_cell_mm": 6.0, "t_wall_mm": 0.6, "k_s_W_mK": 16.0},
+        "ports": {"A": {"dir": 0}, "B": {"dir": 3}},
+        "inlets": {
+            "A": {"type": "air", "T_in_K": 422.15, "P_in_Pa": 101325.0, "u_mps": 22.0, "control": "velocity", "mass_flow_kg_s": null},
+            "B": {"type": "water", "T_in_K": 300.15, "P_in_Pa": 101325.0, "u_mps": 0.5, "control": "velocity", "mass_flow_kg_s": null}
+        },
+        "metrics": {
+            "Q": {"value": q, "unit": "W/m", "status": "available"},
+            "T_out_A": {"value": 358.2, "unit": "K", "status": "available"},
+            "T_out_B": {"value": 311.4, "unit": "K", "status": "available"},
+            "dP_A": {"value": dp_a, "unit": "Pa", "status": "available"},
+            "dP_B": {"value": 420.0, "unit": "Pa", "status": "available"},
+            "energy_imbalance_rel": {"value": 0.0018, "unit": "1", "status": "available"}
+        },
+        "converged": true,
+        "physics_ok": true,
+        "applicability_ok": !nu_only,
+        "nu_only_applicability": nu_only,
+        "eligibility": if nu_only { "rejected" } else { "eligible" },
+        "reasons": if nu_only { json!(["applicability"]) } else { json!([]) },
+        "label": "绝密本地标签",
+        "diagnostics": ["内部本地警告"]
+    })
+}
+
+#[test]
+fn context_prefix_stability_and_alternation() {
+    use crate::harness::{facts::Reference, proposal::Proposal};
+    let root = paths().v1.join("context-prefix-test");
+    let mut row = journal::create(&root).unwrap();
+    journal::record(&root, &mut row, Kind::User, json!({"text": "查看 #3"})).unwrap();
+    let set = document::record(
+        &root,
+        &mut row,
+        vec![sample_run(3, 12450.0, 1840.0, true)],
+        "get_run_result",
+    )
+    .unwrap();
+    let claims = Claims::from_thread(&row).unwrap();
+    let alias = format!("r{}c1", set["seq"]);
+    let reply_val = claims.parse(&format!(
+        "换热量为 [[fact:{alias}:Q]]，压降 [[fact:{alias}:dP_A]]。"
+    ));
+    journal::record(&root, &mut row, Kind::Assistant, reply_val).unwrap();
+    // Next user turn, plus another consecutive user turn (simulating a failed turn).
+    journal::record(
+        &root,
+        &mut row,
+        Kind::User,
+        json!({"text": "临时中断的提问"}),
+    )
+    .unwrap();
+    journal::record(&root, &mut row, Kind::User, json!({"text": "解释 #3 压降"})).unwrap();
+
+    let ref3 = Reference {
+        number: 3,
+        job_id: "00000000-0000-4000-8000-000000000003".into(),
+        row_version: 1,
+        expected_result_id: None,
+        expected_sha256: None,
+    };
+    let ref5 = Reference {
+        number: 5,
+        job_id: "00000000-0000-4000-8000-000000000005".into(),
+        row_version: 1,
+        expected_result_id: None,
+        expected_sha256: None,
+    };
+    let prior = Proposal {
+        preset: "shanghai-2d".into(),
+        proposal_hash: "c".repeat(64),
+        snapshot: json!({}),
+        sources: Default::default(),
+    };
+    let p1 = context::build(&row, &[], None, None).unwrap();
+    let p2 = context::build(&row, &[ref3.clone(), ref5], Some(&prior), None).unwrap();
+
+    // L0 static prefix is byte-identical and contains neither selected_runs nor proposal hash.
+    assert_eq!(p1.instructions, p2.instructions);
+    assert!(!p1.instructions.contains("selected_runs: ["));
+    assert!(!p2.instructions.contains(&prior.proposal_hash));
+    // All history messages prior to the tail user turn are byte-identical (Prompt Cache safe).
+    assert_eq!(p1.messages.len(), p2.messages.len());
+    assert_eq!(
+        p1.messages[..p1.messages.len() - 1],
+        p2.messages[..p2.messages.len() - 1]
+    );
+    // Strict user/assistant alternation without synthetic assistant filler turns.
+    for (i, msg) in p2.messages.iter().enumerate() {
+        let expected = if i % 2 == 0 { "user" } else { "assistant" };
+        assert_eq!(
+            msg["role"], expected,
+            "role mismatch at {i}: {:?}",
+            p2.messages
+        );
+        assert_ne!(msg["content"], "已记录。");
+    }
+    // Restored numeric values replace 〔核验指标〕 and leak no private fields.
+    let serialized = serde_json::to_string(&p2.messages).unwrap();
+    assert!(serialized.contains("12450 W/m"));
+    assert!(serialized.contains("1840 Pa"));
+    assert!(serialized.contains("通过(桌面忽略Nu超限)"));
+    assert!(!serialized.contains("〔核验指标〕"));
+    assert!(!serialized.contains("绝密本地标签"));
+    assert!(!serialized.contains("内部本地警告"));
+    assert!(!serialized.contains("00000000-0000-4000-8000-000000000003"));
+    assert!(!p2.cache_key.contains(&row.id));
+
+    // Phase 4.2 MemorySnapshot slot anchors cleanly into L1 without touching L0.
+    let mem = context::MemorySnapshot {
+        content: "默认使用 SI 单位，优先关注压降 <= 2500 Pa。".into(),
+    };
+    let p3 = context::build(&row, &[ref3], None, Some(&mem)).unwrap();
+    assert_eq!(p3.instructions, p1.instructions);
+    assert!(p3.messages[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("显式工程偏好"));
+    assert_eq!(p3.messages[0]["role"], "user");
+    assert_eq!(p3.messages[1]["role"], "assistant");
+
+    // Verify enhanced privacy filters catch relative paths, mounts, basic auth, and internal IDs.
+    for unsafe_text in [
+        "../client/private.txt",
+        "/mnt/e/private",
+        "Basic dXNlcjpwYXNz",
+        "apikey=123",
+    ] {
+        assert!(!context::safe(unsafe_text), "should reject {unsafe_text}");
+    }
+    assert!(context::has_internal_id(
+        "泄露了 00000000-0000-4000-8000-000000000003 标识"
+    ));
+    assert!(context::has_internal_id(&format!(
+        "hash {}",
+        "a".repeat(64)
+    )));
+    assert!(!context::has_internal_id("正常中文与 12450.5 W/m"));
+}
+
+#[test]
+fn chat_usage_parsing_for_deepseek_openai_and_custom() {
+    let s_ds = service().service;
+    let ds_stream = chat(json!({"content": "结论"}), json!("stop"))
+        + &format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [], "usage": {"prompt_tokens": 5000, "completion_tokens": 120, "prompt_cache_hit_tokens": 4200}})
+        );
+    let fake_ds = Fake::new(vec![ds_stream]);
+    let ans = provider::turn(
+        &fake_ds,
+        &s_ds,
+        &secret(),
+        &Abort::new(),
+        &TurnRequest {
+            instructions: "sys",
+            messages: &[json!({"role": "user", "content": "hi"})],
+            tools_enabled: false,
+            cache_key: None,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        ans.usage,
+        Some(crate::harness::openai::Usage {
+            prompt_tokens: 5000,
+            completion_tokens: 120,
+            cached_tokens: 4200,
+        })
+    );
+    assert_eq!(
+        fake_ds.1.lock().unwrap()[0]["stream_options"],
+        json!({"include_usage": true})
+    );
+    assert!(fake_ds.1.lock().unwrap()[0].get("tools").is_none());
+
+    // OpenAI Chat Completions nested prompt_tokens_details.cached_tokens.
+    let mut s_oai = Settings::load(&paths().v1)
+        .unwrap()
+        .find("openai")
+        .unwrap()
+        .service
+        .clone();
+    s_oai.protocol = Protocol::OpenaiChatCompletions;
+    s_oai.model = s_oai.models[0].id.clone();
+    let oai_stream = chat(json!({"content": "ok"}), json!("stop"))
+        + &format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [], "usage": {"prompt_tokens": 3000, "completion_tokens": 50, "prompt_tokens_details": {"cached_tokens": 2560}}})
+        );
+    let ans_oai = provider::turn(
+        &Fake::new(vec![oai_stream]),
+        &s_oai,
+        &secret(),
+        &Abort::new(),
+        &TurnRequest {
+            instructions: "sys",
+            messages: &[],
+            tools_enabled: false,
+            cache_key: None,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(ans_oai.usage.unwrap().cached_tokens, 2560);
+
+    // Custom provider does not force stream_options and tolerates missing usage.
+    let mut s_custom = s_ds;
+    s_custom.provider_id = "custom".into();
+    s_custom.base_url = "https://models.example.org/v1".into();
+    s_custom.trusted = true;
+    let fake_custom = Fake::new(vec![
+        chat(json!({"content": "ok"}), json!("stop")) + "data: [DONE]\n\n",
+    ]);
+    let ans_custom = provider::turn(
+        &fake_custom,
+        &s_custom,
+        &secret(),
+        &Abort::new(),
+        &TurnRequest {
+            instructions: "sys",
+            messages: &[],
+            tools_enabled: false,
+            cache_key: None,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(ans_custom.usage.is_none());
+    assert!(fake_custom.1.lock().unwrap()[0]
+        .get("stream_options")
+        .is_none());
+
+    // Reject usage frames with mismatched response id or duplicate empty-choices tails.
+    let mismatch_id = chat(json!({"content": "a"}), json!("stop"))
+        + &format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"id": "other-id", "choices": [], "usage": {"prompt_tokens": 999}})
+        );
+    assert!(provider::turn(
+        &Fake::new(vec![mismatch_id]),
+        &s_oai,
+        &secret(),
+        &Abort::new(),
+        &TurnRequest {
+            instructions: "",
+            messages: &[],
+            tools_enabled: false,
+            cache_key: None,
+        },
+        &mut |_| {},
+    )
+    .is_err());
+
+    let duplicate_tail = chat(json!({"content": "a"}), json!("stop"))
+        + &format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"id": "abc", "choices": [], "usage": {"prompt_tokens": 10}}),
+            json!({"id": "abc", "choices": [], "usage": {"prompt_tokens": 20}})
+        );
+    assert!(provider::turn(
+        &Fake::new(vec![duplicate_tail]),
+        &s_oai,
+        &secret(),
+        &Abort::new(),
+        &TurnRequest {
+            instructions: "",
+            messages: &[],
+            tools_enabled: false,
+            cache_key: None,
+        },
+        &mut |_| {},
+    )
+    .is_err());
+
+    // Even if a DeepSeek reasoning model was imported without the reasoning flag,
+    // any non-empty reasoning_content received in the same tool turn is replayed.
+    let mut unlabeled = service().service;
+    unlabeled.models[0].reasoning = false;
+    unlabeled.model = unlabeled.models[0].id.clone();
+    let ans_r = provider::turn(
+        &Fake::new(vec![tool("list_presets", "{}")]),
+        &unlabeled,
+        &secret(),
+        &Abort::new(),
+        &TurnRequest {
+            instructions: "",
+            messages: &[],
+            tools_enabled: true,
+            cache_key: None,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(ans_r.replay[0]["reasoning_content"], PRIVATE);
+}
+
+#[test]
+fn compaction_dual_track_cross_turn_claims_and_validation() {
+    let root = paths().v1.join("compaction-test");
+    let mut row = journal::create(&root).unwrap();
+    journal::record(
+        &root,
+        &mut row,
+        Kind::User,
+        json!({"text": "第一轮：分析 #3"}),
+    )
+    .unwrap();
+    let ev1 = document::record(
+        &root,
+        &mut row,
+        vec![sample_run(3, 12450.0, 1840.0, true)],
+        "binding",
+    )
+    .unwrap();
+    let ev1_seq = ev1["seq"].as_u64().unwrap();
+    journal::record(
+        &root,
+        &mut row,
+        Kind::Assistant,
+        json!({"text": "已记录 #3"}),
+    )
+    .unwrap();
+
+    journal::record(
+        &root,
+        &mut row,
+        Kind::User,
+        json!({"text": "第二轮：分析 #5"}),
+    )
+    .unwrap();
+    let ev2 = document::record(
+        &root,
+        &mut row,
+        vec![sample_run(5, 15120.0, 3390.0, false)],
+        "get_run_result",
+    )
+    .unwrap();
+    let ev2_seq = ev2["seq"].as_u64().unwrap();
+    journal::record(
+        &root,
+        &mut row,
+        Kind::Assistant,
+        json!({"text": "已记录 #5"}),
+    )
+    .unwrap();
+
+    // Cross-turn verifiable claim referencing earlier binding FactSet ev1 across user turns.
+    journal::record(
+        &root,
+        &mut row,
+        Kind::User,
+        json!({"text": "第三轮：复述 #3 换热量"}),
+    )
+    .unwrap();
+    let claims = Claims::from_thread(&row).unwrap();
+    let parsed = claims.parse(&format!("回溯 #3 换热量为 [[fact:r{ev1_seq}c1:Q]]，#5 为 [[fact:r{ev2_seq}c1:Q]]，伪造 [[fact:r99c1:Q]]。"));
+    assert_eq!(parsed["segments"][1]["reference"]["seq"], ev1_seq);
+    assert_eq!(parsed["segments"][3]["reference"]["seq"], ev2_seq);
+    assert!(parsed["text"].as_str().unwrap().contains("引用未核验"));
+    journal::record(&root, &mut row, Kind::Assistant, parsed).unwrap();
+
+    journal::record(
+        &root,
+        &mut row,
+        Kind::User,
+        json!({"text": "第四轮：准备调参"}),
+    )
+    .unwrap();
+    journal::record(&root, &mut row, Kind::Assistant, json!({"text": "收到"})).unwrap();
+
+    // Verify full replay succeeds with cross-turn claims.
+    let reloaded = journal::access(&root, &row.id, &row.hash, None).unwrap();
+    assert_eq!(reloaded.seq, row.seq);
+    assert_eq!(ledger::sealed_run_count(&reloaded).unwrap(), 2);
+
+    // 1) LLM-assisted compaction.
+    let plan = compaction::plan(&row, 40_000, 1, 1, false)
+        .unwrap()
+        .unwrap();
+    assert!(plan.evidence_seqs.contains(&ev1_seq));
+    assert!(plan.evidence_seqs.contains(&ev2_seq));
+    let summary_stream = chat(
+        json!({"content": "## 工程目标\n控制压降同时提升换热量\n## 下一步待办\n评估 Diamond 拓扑"}),
+        json!("stop"),
+    ) + "data: [DONE]\n\n";
+    let net = Fake::new(vec![summary_stream]);
+    let c1 = compaction::run(
+        &root,
+        &mut row,
+        &plan,
+        "auto",
+        Some((&net, &service().service, &secret(), &Abort::new())),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(c1.mode, "llm_summary");
+    assert_eq!(c1.trigger, "auto");
+    let after_c1 = journal::access(&root, &row.id, &row.hash, None).unwrap();
+    let built = context::preview(&after_c1, None).unwrap();
+    let anchor = built.messages[0]["content"].as_str().unwrap();
+    assert!(anchor.contains("确定性工况台账"));
+    assert!(anchor.contains("#3"));
+    assert!(anchor.contains("#5"));
+    assert!(anchor.contains("12450 W/m"));
+    assert!(anchor.contains("15120 W/m"));
+    assert!(anchor.contains("控制压降同时提升换热量"));
+    assert!(!anchor.contains("绝密本地标签"));
+
+    // 2) Add another turn + multi-run local comparison Evidence and verify fallback to deterministic_only on LLM error.
+    journal::record(
+        &root,
+        &mut row,
+        Kind::User,
+        json!({"text": "第五轮：对比 #5 与 #7"}),
+    )
+    .unwrap();
+    let ev3 = document::record(
+        &root,
+        &mut row,
+        vec![
+            sample_run(5, 15120.0, 3390.0, false),
+            sample_run(7, 16000.0, 2100.0, false),
+        ],
+        "local",
+    )
+    .unwrap();
+    let ev3_seq = ev3["seq"].as_u64().unwrap();
+    let ev3_block = ledger::evidence_block(ev3_seq, &ev3).unwrap();
+    assert!(ev3_block.contains("百分点"));
+    journal::record(
+        &root,
+        &mut row,
+        Kind::Assistant,
+        json!({"text": "已查看 #7"}),
+    )
+    .unwrap();
+    journal::record(
+        &root,
+        &mut row,
+        Kind::User,
+        json!({"text": "第六轮：确认方案"}),
+    )
+    .unwrap();
+    journal::record(&root, &mut row, Kind::Assistant, json!({"text": "确认"})).unwrap();
+
+    let plan2 = compaction::plan(&row, 42_000, 1, 1, true).unwrap().unwrap();
+    assert_eq!(plan2.evidence_seqs, vec![ev1_seq, ev2_seq, ev3_seq]);
+    let bad_net = Fake::new(vec!["data: {\"error\":{\"message\":\"boom\"}}\n\n".into()]);
+    let c2 = compaction::run(
+        &root,
+        &mut row,
+        &plan2,
+        "manual",
+        Some((&bad_net, &service().service, &secret(), &Abort::new())),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(c2.mode, "deterministic_only");
+    assert_eq!(c2.evidence_seqs, vec![ev1_seq, ev2_seq, ev3_seq]);
+    // Reload validates schema_version 3 compaction chain end-to-end.
+    let reloaded2 = journal::access(&root, &row.id, &row.hash, None).unwrap();
+    let built2 = context::preview(&reloaded2, None).unwrap();
+    let anchor2 = built2.messages[0]["content"].as_str().unwrap();
+    assert!(anchor2.contains("#3") && anchor2.contains("#5") && anchor2.contains("#7"));
+
+    // 3) Tampered compaction payloads are rejected by compaction::validate.
+    let bad_seq = json!({
+        "format": "Compaction/v1",
+        "first_kept_seq": 2,
+        "evidence_seqs": [ev1_seq],
+        "summary": "ok",
+        "tokens_before": 100,
+        "trigger": "manual",
+        "mode": "deterministic_only"
+    });
+    assert!(compaction::validate(&reloaded2, reloaded2.seq + 1, &bad_seq).is_err());
+    let bad_secret = json!({
+        "format": "Compaction/v1",
+        "first_kept_seq": reloaded2.seq + 1,
+        "evidence_seqs": [ev1_seq],
+        "summary": "leak sk-123456",
+        "tokens_before": 100,
+        "trigger": "manual",
+        "mode": "llm_summary"
+    });
+    assert!(compaction::validate(&reloaded2, reloaded2.seq + 1, &bad_secret).is_err());
+
+    // 4) Pure-text thread without evidence refuses empty deterministic wipe,
+    //    and huge first turn + short follow-ups still makes forward progress.
+    let mut text_only = journal::create(&root).unwrap();
+    journal::record(
+        &root,
+        &mut text_only,
+        Kind::User,
+        json!({"text": "第一轮短问"}),
+    )
+    .unwrap();
+    journal::record(
+        &root,
+        &mut text_only,
+        Kind::Assistant,
+        json!({"text": "大段说明".repeat(4500)}),
+    )
+    .unwrap();
+    for i in 2..=4 {
+        journal::record(
+            &root,
+            &mut text_only,
+            Kind::User,
+            json!({"text": format!("追问 {i}")}),
+        )
+        .unwrap();
+        journal::record(
+            &root,
+            &mut text_only,
+            Kind::Assistant,
+            json!({"text": "简答"}),
+        )
+        .unwrap();
+    }
+    let big_plan = compaction::plan(
+        &text_only,
+        compaction::AUTO_COMPACT_TOKENS + 100,
+        compaction::KEEP_RECENT_TOKENS,
+        compaction::MIN_KEPT_USER_TURNS,
+        false,
+    )
+    .unwrap()
+    .expect("huge first reply must still advance cut point");
+    assert!(big_plan.first_kept_seq > 2);
+    // Offline deterministic compaction with zero evidence and no summary refuses to wipe text.
+    let skipped = compaction::run(&root, &mut text_only, &big_plan, "manual", None).unwrap();
+    assert!(skipped.is_none());
+
+    // 5) Ledger index distinguishes unverified vs rejected vs eligible vs nu_only.
+    let mut gate_row = journal::create(&root).unwrap();
+    let mut unverified_run = sample_run(9, 1000.0, 50.0, false);
+    unverified_run["eligibility"] = json!("unverified");
+    unverified_run["converged"] = Value::Null;
+    document::record(&root, &mut gate_row, vec![unverified_run], "binding").unwrap();
+    assert!(ledger::ledger_index(&gate_row).unwrap().contains("未核实"));
 }
 
 #[test]

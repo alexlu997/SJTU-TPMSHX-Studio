@@ -16,6 +16,45 @@ _COLUMNS = ('id', 'title', 'utc_ms', 'status', 'hidden', 'seq', 'health', 'hash'
 _SCHEMA = ('CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,utc_ms INTEGER,status TEXT,'
            'hidden INTEGER,seq INTEGER,health TEXT,hash TEXT)')
 _LIMIT = 16 * 1024 * 1024
+_COMPACTION_KEYS = frozenset(('format', 'first_kept_seq', 'evidence_seqs', 'summary',
+                              'tokens_before', 'trigger', 'mode'))
+_UNSAFE_TOKENS = ('sk-', 'bearer ', 'basic ', 'api_key', 'api-key', 'apikey', 'authorization:',
+                  'reasoning_content', 'file:', '\\', ':/', '../', '/users/', '/home/',
+                  '/tmp/', '/mnt/', '/var/', '/etc/', '/proc/', '/v1/runs/')
+
+
+def _safe_text(text):
+    lower = text.lower()
+    if any(token in lower for token in _UNSAFE_TOKENS):
+        return False
+    return not any((ord(c) < 32 or 127 <= ord(c) <= 159) and c not in '\t\n\r' for c in text)
+
+
+def _check_compaction(payload, current_seq, prev_kept, evidence_seqs):
+    if frozenset(payload) != _COMPACTION_KEYS:
+        raise ValueError
+    if payload['format'] != 'Compaction/v1':
+        raise ValueError
+    first_kept = payload['first_kept_seq']
+    if type(first_kept) is not int or not prev_kept <= first_kept <= current_seq:
+        raise ValueError
+    tokens_before = payload['tokens_before']
+    if type(tokens_before) is not int or tokens_before < 0:
+        raise ValueError
+    if payload['trigger'] not in ('auto', 'manual') or payload['mode'] not in ('llm_summary', 'deterministic_only'):
+        raise ValueError
+    summary = payload['summary']
+    if type(summary) is not str or len(summary.encode('utf-8')) > 16384 or (summary and not _safe_text(summary)):
+        raise ValueError
+    ev_list = payload['evidence_seqs']
+    if type(ev_list) is not list:
+        raise ValueError
+    prev_ev = 0
+    for item in ev_list:
+        if type(item) is not int or item <= prev_ev or item >= first_kept or item not in evidence_seqs:
+            raise ValueError
+        prev_ev = item
+    return first_kept
 
 
 def _compact(value):
@@ -34,6 +73,8 @@ def _scan(file, ident):
     seq = stamp = size = 0
     hidden = False
     title = None
+    evidence_seqs = set()
+    prev_kept = 2
     while line := file.readline(524290):
         size += len(line)
         if size > _LIMIT or len(line) > 524289:
@@ -43,9 +84,14 @@ def _scan(file, ident):
         record = json.loads(line)
         event = record['event']
         version = event['schema_version']
-        if type(version) is int and version > 1 and not (version == 2 and event.get('kind') in ('evidence', 'figure')):
-            return 'newer', None
         kind = event['kind']
+        known_version = (3 if kind == 'compaction'
+                         else 2 if kind in ('evidence', 'figure')
+                         else 1 if kind in ('created', 'hidden', 'restored', 'user', 'assistant', 'proposal',
+                                            'approved', 'tool', 'binding', 'error', 'cancelled', 'title')
+                         else None)
+        if type(version) is int and version > (known_version or 1):
+            return 'newer', None
         fields = _FIELDS
         if kind in ('created', 'hidden', 'restored'):
             if kind != ('created' if not seq else 'restored' if hidden else 'hidden'):
@@ -53,20 +99,26 @@ def _scan(file, ident):
         else:
             fields += ('payload',)
             if not seq or hidden or kind not in ('user', 'assistant', 'proposal', 'approved', 'tool',
-                                                 'binding', 'error', 'cancelled', 'title', 'evidence', 'figure'):
+                                                 'binding', 'compaction', 'error', 'cancelled', 'title', 'evidence',
+                                                 'figure'):
                 raise ValueError
             payload = json.loads(event['payload'], object_pairs_hook=_payload_fields)
             _compact(payload)
             if not isinstance(payload, dict):
                 raise ValueError
-            if kind == 'evidence' and not title and payload.get('origin') == 'local':
-                title = '工况对比'
-            if kind == 'title':
+            if kind == 'evidence':
+                evidence_seqs.add(seq + 1)
+                if not title and payload.get('origin') == 'local':
+                    title = '工况对比'
+            elif kind == 'compaction':
+                prev_kept = _check_compaction(payload, seq + 1, prev_kept, evidence_seqs)
+            elif kind == 'title':
                 title = payload['text']
                 if type(title) is not str or not 0 < len(title) <= 36 or any(
                         ord(c) < 32 or 127 <= ord(c) <= 159 for c in title):
                     raise ValueError
-        if (type(version) is not int or version != (2 if kind in ('evidence', 'figure') else 1) or tuple(record) != ('event', 'hash')
+        expected_version = 3 if kind == 'compaction' else 2 if kind in ('evidence', 'figure') else 1
+        if (type(version) is not int or version != expected_version or tuple(record) != ('event', 'hash')
                 or tuple(event) != fields or event['thread_id'] != ident
                 or type(event['seq']) is not int or event['seq'] != seq + 1
                 or type(event['utc_ms']) is not int or not stamp <= event['utc_ms'] <= 8_640_000_000_000_000

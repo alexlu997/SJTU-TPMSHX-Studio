@@ -4,7 +4,7 @@ import {invoke} from '@tauri-apps/api/core'
 import {call,changeThread,settings,threadList} from '../bridge'
 import {type Service,healthy,selectedThread,threadAction,type Action,type Settings,type Thread} from './state'
 import {project} from './protocol'
-import type {Accepted,Answer,Card,Change,Document,Reference} from './protocol'
+import type {Accepted,Answer,Card,Change,ContextStats,Document,Reference} from './protocol'
 
 type Reconciled={hash:string;next_seq:number|null;attempts:{result:{found:boolean}}[]}
 type Draft={text:string;references:Reference[];direct:boolean}
@@ -30,11 +30,13 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     })
   }
   const [stream,show]=useState<Pending>()
+  const [compacting,setCompacting]=useState(false)
   const [busy,lock]=useState(false),[error,fail]=useState('')
   const count=useRef(0),active=useRef(false),request=useRef('')
   const current=selectedThread(items,selected)
   const [drafts,setDrafts]=useState(()=>new Map<string,Draft>())
   const [owners,setOwners]=useState(()=>new Map<string,string>())
+  const [contextStats,setContextStats]=useState<ContextStats>()
   const slot=selected??''
   const draft=drafts.get(slot)??empty
   function compose(patch:Partial<Draft>){
@@ -58,9 +60,15 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     active.current=true;lock(true);fail('');return ++count.current
   }
   function finish(n:number){
-    if(n===count.current){active.current=false;lock(false);request.current='';show(undefined)}
+    if(n===count.current){active.current=false;lock(false);setCompacting(false);request.current='';show(undefined)}
   }
-  async function refresh(n:number,id?:string,reconcile=false){
+  async function loadStats(target:Document,svc?:Service){
+    return invoke<ContextStats>('report_context_stats',{
+      id:target.id,hash:target.hash,
+      providerId:svc?.provider_id??null,model:svc?.model??null
+    })
+  }
+  async function refresh(n:number,id?:string,reconcile=false,overrideService?:Service){
     let page=await threadList()
     const row=selectedThread(page.items,id)
     let next:Document|undefined
@@ -82,7 +90,13 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     if(next){
       const jobs=project(next.events).flatMap(b=>b.kind==='binding'?[b.binding.job_id]:[])
       if(jobs.length)setOwners(all=>new Map([...all,...jobs.map(job=>[job,next!.id] as const)]))
-    }
+      try{
+        const svc=overrideService??data?.services.find(p=>p.service.provider_id===data.active)?.service
+        const stats=await loadStats(next,svc)
+        if(n===count.current)setContextStats(stats)
+      }catch{if(n===count.current)setContextStats(undefined)}
+    }else setContextStats(undefined)
+    if(n!==count.current)return
     list(page.items);select(row?.id);open(next)
   }
   async function act(kind:Action|'list'|'create'|'home',item?:Thread){
@@ -109,7 +123,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     return ()=>{
       ++count.current;active.current=false
       if(request.current)void invoke('report_abort',{requestId:request.current})
-      request.current='';cache(new Map());lock(false);show(undefined);open(undefined)
+      request.current='';cache(new Map());lock(false);show(undefined);open(undefined);setContextStats(undefined)
     }
   },[generation])
 
@@ -178,7 +192,13 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     const n=begin()
     try{
       const next=await settings({kind:'save',service,delete_key:false})
-      if(n===count.current)update(next)
+      if(n===count.current){
+        update(next)
+        if(doc){
+          try{setContextStats(await loadStats(doc,service))}
+          catch{setContextStats(undefined)}
+        }
+      }
     }catch(e){if(n===count.current)fail(String(e))}finally{finish(n)}
   }
   function stop(){
@@ -201,6 +221,17 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     }catch(e){return String(e)}
     finally{finish(n)}
   }
-  return {draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,stream,busy,error,act,send,compare,seal,publish,approve,edit,stop,choose}
+  function compact(useLlm=false){
+    if(!doc||card||active.current||!generation)return
+    const request_id=crypto.randomUUID()
+    request.current=request_id
+    setCompacting(true)
+    return perform(async(id,hash)=>call('report_compact',{
+      id,hash,requestId:request_id,
+      providerId:useLlm?data?.active??null:null,
+      useLlm
+    }))
+  }
+  return {draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,stream,compacting,busy,error,contextStats,act,send,compact,compare,seal,publish,approve,edit,stop,choose}
 }
 export type Flow=ReturnType<typeof useReport>
