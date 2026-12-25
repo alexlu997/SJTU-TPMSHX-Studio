@@ -37,6 +37,7 @@ fn schema_version(kind: Kind) -> u32 {
     match kind {
         Kind::Evidence | Kind::Figure => 2,
         Kind::Compaction => 3,
+        Kind::Sweep => 4,
         _ => 1,
     }
 }
@@ -66,6 +67,7 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
         let expected_v = match event["kind"].as_str() {
             Some("evidence" | "figure") => Some(2u64),
             Some("compaction") => Some(3u64),
+            Some("sweep") => Some(4u64),
             Some(
                 "created" | "hidden" | "restored" | "user" | "assistant" | "proposal" | "approved"
                 | "tool" | "binding" | "error" | "cancelled" | "title",
@@ -90,6 +92,10 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
             super::assets::parse(&row, &data(e)?)?;
         } else if e.kind == Kind::Compaction {
             super::compaction::validate(&row, e.seq, &data(e)?)?;
+        } else if e.kind == Kind::Sweep {
+            super::sweep::validate_event(&row, &data(e)?)?;
+        } else if e.kind == Kind::Approved {
+            super::sweep::validate_point_approved(&row, &data(e)?)?;
         } else if e.kind == Kind::Assistant {
             let msg = data(e)?;
             if let Some(parts) = msg.get("segments") {
@@ -195,6 +201,19 @@ pub fn create(root: &Path) -> Reply<Summary> {
     let mut f = fs::File::create_new(folder.join(LOG)).map_err(|_| IO)?;
     append(&mut f, &id, None, Kind::Created, None)
 }
+pub fn open_latest(root: &Path, id: &str) -> Reply<Summary> {
+    if !valid_id(id) {
+        return Err(IO.into());
+    }
+    let _parent = directory(root)?;
+    let pin = Pinned::new(root.join(id))?;
+    let mut file = pin.journal().map_err(|_| IO)?;
+    let row = read_row(&mut file, id)?;
+    if row.hidden {
+        return Err("请先恢复报告".into());
+    }
+    Ok(row)
+}
 pub fn access(root: &Path, id: &str, hash: &str, hidden: Option<bool>) -> Reply<Summary> {
     if !valid_id(id) {
         return Err(IO.into());
@@ -294,6 +313,11 @@ pub fn record(root: &Path, row: &mut Summary, kind: Kind, value: Value) -> Reply
     let last = read_row(&mut file, &row.id)?;
     if last.hash != row.hash || last.hidden {
         return Err(STALE.into());
+    }
+    if kind == Kind::Sweep {
+        super::sweep::validate_event(&last, &value)?;
+    } else if kind == Kind::Approved {
+        super::sweep::validate_point_approved(&last, &value)?;
     }
     *row = append(&mut file, &last.id, Some(&last), kind, Some(payload))?;
     Ok(())

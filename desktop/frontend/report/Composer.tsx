@@ -15,7 +15,8 @@ export function Composer({flow,settings,openMemory,history,more,home,locked,offl
   const current=data?.services.find(p=>p.service.provider_id===data.active)
   const service=current?.service
   const ready=!!current?.mask&&!!service?.model
-  const disabled=offline||busy||!ready||!text.trim()
+  const sweepLock=flow.sweepBusy&&flow.sweepRuntime?.thread_id===flow.doc?.id
+  const disabled=offline||busy||sweepLock||!ready||!text.trim()
   function submit(){
     if(disabled)return
     void flow.send(text.trim(),refs,direct&&!locked)
@@ -27,7 +28,8 @@ export function Composer({flow,settings,openMemory,history,more,home,locked,offl
       {refs.length>0&&<div className="rp-chips">{refs.map(r=><button key={r.job_id} onClick={()=>pick(refs.filter(i=>i!==r))}>#{r.number} ×</button>)}
         {refs.length>=2&&<button data-compare disabled={refs.some(r=>history.items.some(v=>v.job_id===r.job_id&&v.state!=='completed'))||!!flow.card||busy||offline||locked||refs.length>4}
           title="选择 2–4 个已完成运行，首项为基准，无需连接模型" onClick={()=>void flow.compare(refs)}>本地对比</button>}</div>}
-      <textarea data-prompt value={text} aria-label="描述算例" maxLength={4000} placeholder={ready?'描述入口条件、工质和几何，或引用运行历史进行对比…':'连接模型后，输入工质、温度和流速等计算条件…'}
+      <textarea data-prompt value={text} aria-label="描述算例" maxLength={4000} disabled={sweepLock}
+        placeholder={sweepLock?'当前报告正在执行参数扫描，请等待完成或点击「停止扫描」…':ready?'描述入口条件、工质和几何，或引用运行历史进行对比与参数扫描…':'连接模型后，输入工质、温度和流速等计算条件…'}
         onChange={e=>compose({text:e.target.value})} onKeyDown={e=>{if(canSend(e.nativeEvent)){e.preventDefault();submit()}}}/>
       <div>
         <div className="rp-model-select">

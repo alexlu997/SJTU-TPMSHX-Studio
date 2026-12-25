@@ -28,10 +28,32 @@ struct Session {
     worker: Mutex<Option<Worker>>,
     dialog: Mutex<()>,
     watch: tree::Watch,
-    // Keep the last known state available while a read-only RPC holds the async mutex.
-    prompt: std::sync::Mutex<Option<&'static str>>,
+    // Keep (generation, prompt) under one mutex so stale-generation cleanup never clears a newer prompt.
+    prompt: std::sync::Mutex<(u32, Option<&'static str>)>,
+    // Track the live worker generation so stale-generation cleanup never touches a newer worker.
+    active_generation: std::sync::atomic::AtomicU32,
+    // Session-level active parameter sweep lease (forbids concurrent solves & freezes close gaps).
+    sweep: std::sync::Arc<std::sync::Mutex<harness::sweep::SweepLease>>,
 }
 impl Session {
+    fn set_prompt(&self, generation: u32, text: Option<&'static str>) {
+        let mut guard = self.prompt.lock().unwrap();
+        let active = self
+            .active_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if generation == 0 || active == 0 || active == generation {
+            *guard = (generation, text);
+        }
+    }
+    fn clear_prompt_generation(&self, generation: u32) {
+        let mut guard = self.prompt.lock().unwrap();
+        if guard.0 == generation {
+            *guard = (0, None);
+        }
+    }
+    fn prompt_text(&self) -> Option<&'static str> {
+        self.prompt.lock().unwrap().1
+    }
     async fn current(&self, generation: u32) -> Reply<MappedMutexGuard<'_, Worker>> {
         let guard = self.worker.lock().await;
         MutexGuard::try_map(guard, |slot| {
@@ -61,6 +83,47 @@ impl Session {
             })
             .await;
         }
+        self.set_prompt(0, None);
+    }
+    async fn force_terminate_generation(&self, generation: u32) {
+        use std::sync::atomic::Ordering;
+        let done = timeout(Duration::from_secs(1), async {
+            let mut slot = self.worker.lock().await;
+            if slot.as_ref().is_some_and(|w| w.generation == generation) {
+                if let Some(mut worker) = slot.take() {
+                    worker.shutdown().await;
+                }
+                let _ = self.active_generation.compare_exchange(
+                    generation,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                self.clear_prompt_generation(generation);
+            }
+        })
+        .await;
+        if done.is_err() {
+            // Atomically check generation AND take the pinned Tree inside the single Watch lock,
+            // so even if a newer generation rebinds concurrently we never terminate its tree.
+            let _ = self.watch.stop_generation(generation);
+            let _ = timeout(Duration::from_secs(2), async {
+                let mut slot = self.worker.lock().await;
+                if slot.as_ref().is_some_and(|w| w.generation == generation) {
+                    drop(slot.take());
+                }
+            })
+            .await;
+            // Always clean up generation-matched metadata even if the worker's last Arc<Tree>
+            // was already dropped when shutdown() timed out.
+            let _ = self.active_generation.compare_exchange(
+                generation,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            self.clear_prompt_generation(generation);
+        }
     }
 }
 // Check idle Workers even if WebView2 throttles background timers. An in-flight RPC handles EOF itself.
@@ -77,6 +140,12 @@ async fn monitor(app: tauri::AppHandle, generation: u32) {
         }
         if !w.alive() {
             slot.take();
+            let _ = session.active_generation.compare_exchange(
+                generation,
+                0,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
             drop(slot);
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.eval(format!(
@@ -101,8 +170,14 @@ async fn connect(app: tauri::AppHandle, session: State<'_, Session>) -> Reply<Va
     let mut service = session.worker.lock().await;
     if !service.as_mut().is_some_and(Worker::alive) {
         service.take();
-        *session.prompt.lock().unwrap() = None;
+        session
+            .active_generation
+            .store(0, std::sync::atomic::Ordering::Release);
+        session.set_prompt(0, None);
         let worker = Worker::start(&session.watch).await?;
+        session
+            .active_generation
+            .store(worker.generation, std::sync::atomic::Ordering::Release);
         tauri::async_runtime::spawn(monitor(app, worker.generation));
         *service = Some(worker);
     }
@@ -120,16 +195,19 @@ async fn simulate(
     session: State<'_, Session>,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
-    *session.prompt.lock().unwrap() = Some(engine::RUNNING_CLOSE);
+    if session.sweep.lock().unwrap().is_active() {
+        return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
+    }
+    session.set_prompt(generation, Some(engine::RUNNING_CLOSE));
     let result = worker.start_run_from(revision, config, source).await;
-    *session.prompt.lock().unwrap() = worker.close_prompt();
+    session.set_prompt(generation, worker.close_prompt());
     result
 }
 #[tauri::command]
 async fn job(action: String, generation: u32, session: State<'_, Session>) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
     let result = worker.control(&action).await;
-    *session.prompt.lock().unwrap() = worker.close_prompt();
+    session.set_prompt(generation, worker.close_prompt());
     result
 }
 #[tauri::command]
@@ -342,9 +420,12 @@ async fn history_resume(
     row_version: u64,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
-    *session.prompt.lock().unwrap() = Some(engine::RUNNING_CLOSE);
+    if session.sweep.lock().unwrap().is_active() {
+        return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
+    }
+    session.set_prompt(generation, Some(engine::RUNNING_CLOSE));
     let result = worker.history_resume(job_id, row_version).await;
-    *session.prompt.lock().unwrap() = worker.close_prompt();
+    session.set_prompt(generation, worker.close_prompt());
     result
 }
 #[tauri::command]
@@ -454,6 +535,9 @@ fn main() {
             harness::actor::report_memory_reveal,
             harness::actor::report_abort,
             harness::actor::report_approve,
+            harness::actor::report_sweep_approve,
+            harness::actor::report_sweep_stop,
+            harness::actor::report_sweep_status,
             harness::actor::report_edit,
             harness::actor::report_reconcile,
             harness::actor::report_facts,
@@ -532,10 +616,14 @@ fn main() {
                 event: tauri::WindowEvent::CloseRequested { api, .. },
                 ..
             } => {
-                let prompt = session.worker.try_lock().map_or_else(
-                    |_| *session.prompt.lock().unwrap(),
-                    |slot| slot.as_ref().and_then(Worker::close_prompt),
-                );
+                // Freeze sweep point dispatch BEFORE prompting so no next point can fire in the gap.
+                let sweep_prompt = session.sweep.lock().unwrap().freeze_for_close();
+                let prompt = sweep_prompt.or_else(|| {
+                    session.worker.try_lock().map_or_else(
+                        |_| session.prompt_text(),
+                        |slot| slot.as_ref().and_then(Worker::close_prompt),
+                    )
+                });
                 if let Some(text) = prompt.filter(|_| !self_check()) {
                     let message = format!("{text}\0").encode_utf16().collect::<Vec<_>>();
                     let owner = app
@@ -551,8 +639,15 @@ fn main() {
                         )
                     } != IDYES
                     {
+                        if sweep_prompt.is_some() {
+                            session.sweep.lock().unwrap().unfreeze_after_cancel_close();
+                        }
                         api.prevent_close()
+                    } else if sweep_prompt.is_some() {
+                        session.sweep.lock().unwrap().request_stop(None);
                     }
+                } else if sweep_prompt.is_some() {
+                    session.sweep.lock().unwrap().request_stop(None);
                 }
             }
             tauri::RunEvent::Exit => {

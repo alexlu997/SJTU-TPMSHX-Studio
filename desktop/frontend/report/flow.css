@@ -184,6 +184,27 @@
 .rp-compaction-body {margin-top:8px;white-space:pre-wrap;font-size:13px;line-height:1.55;color:var(--text-primary)}
 .rp-facts > div:focus {outline:2px solid var(--accent-focus);background:var(--accent-soft);border-radius:4px}
 .rp-inlets {border-top:0;padding-top:8px}
+.rp-sweep {border:1px solid var(--border-panel);border-radius:10px;padding:12px 14px;background:var(--surface-panel);display:grid;gap:10px}
+.rp-sweep .rp-heading {margin-bottom:0}
+.rp-sweep-meta {font-size:12px;color:var(--text-secondary)}
+.rp-sweep-controls {display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;font-size:12px;color:var(--text-secondary)}
+.rp-sweep-controls label {display:inline-flex;align-items:center;gap:6px}
+.rp-sweep-controls select {height:28px;border:1px solid var(--border-panel);border-radius:5px;padding:0 6px;background:white;color:var(--text-primary);font:inherit}
+.rp-sweep-controls small {margin-left:auto;color:var(--text-muted)}
+.rp-sweep-warn {color:#9a4700;font-style:normal;margin-left:4px}
+.rp-sweep-note {margin:0;font-size:12px;color:var(--text-secondary)}
+.rp-sweep-err {display:block;color:var(--err);font-size:11px}
+.rp-sweep-table-wrap {overflow-x:auto}
+.rp-sweep-table {width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+.rp-sweep-table th,.rp-sweep-table td {padding:6px 8px;border-bottom:1px solid var(--border-divider);text-align:left;vertical-align:top}
+.rp-sweep-table thead {background:var(--surface-muted);color:var(--text-secondary);font-size:12px}
+.rp-sweep-table .rp-sweep-check {width:34px;text-align:center}
+.rp-sweep-table td.green {color:#116844;font-weight:500}
+.rp-sweep-table td.warn {color:#9a4700;font-weight:500}
+.rp-sweep-actions {display:flex;gap:8px;flex-wrap:wrap;padding-top:2px}
+.rp-sweep-actions button {display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 10px;border:1px solid var(--border-panel);border-radius:6px;font-size:12px;color:var(--text-primary);background:white}
+.rp-sweep-actions button:hover:enabled {background:var(--bg-hover)}
+.rp-sweep-actions button:disabled {opacity:.5}
 @media (width < 1120px) {
   .app-bar .rp-context-extra {display:none}
 }

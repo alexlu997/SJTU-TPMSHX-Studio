@@ -22,6 +22,7 @@ mod proposal;
 mod provider;
 mod sse;
 mod submission;
+pub(crate) mod sweep;
 mod tools;
 pub(crate) use transport::Abort;
 mod transport;

@@ -87,7 +87,7 @@ fn completion_and_thinking() {
     assert_eq!(log[1]["messages"][0]["reasoning_content"], PRIVATE);
     assert_eq!(log[0]["stream_options"], json!({"include_usage": true}));
     for request in &*log {
-        assert_eq!(request["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(request["tools"].as_array().unwrap().len(), 8);
         for k in [
             "temperature",
             "top_p",
@@ -1331,11 +1331,17 @@ fn scoped_edits_and_tool_schema() {
     assert!(serde_json::from_value::<Message>(json!({"id":"x","hash":"x","request_id":"x","provider_id":"x","text":"question","mock":true})).is_err());
     for mode in [false, true] {
         let defs = tools::schemas(mode);
-        assert_eq!(defs.len(), 7);
+        assert_eq!(defs.len(), 8);
         for (d, k) in defs.iter().zip(tools::NAMES) {
             let f = if mode { d } else { &d["function"] };
             assert_eq!(f["name"], k);
-            assert_eq!(f["parameters"]["additionalProperties"], false)
+            assert_eq!(f["parameters"]["additionalProperties"], false);
+            if k == "propose_sweep" {
+                assert_eq!(
+                    f["parameters"]["required"],
+                    json!(["base_kind", "parameter", "mode"])
+                );
+            }
         }
     }
 }
@@ -1578,4 +1584,556 @@ fn memory_lifecycle_guards_and_auto_solve_policy() {
         "用 shanghai-2d 或 air-2d 算 22 m/s",
         true
     ));
+}
+
+#[test]
+fn sweep_linspace_gate_journal_lease_and_guards() {
+    use crate::harness::{
+        proposal::{self, Change, Proposal},
+        sweep::{self, SweepGate, SweepLease, SweepPointPlan, SweepPointView, SweepProposal},
+    };
+
+    // 1) Fixed-point decimal linspace produces exact strings without IEEE-754 tail drift.
+    let pts = sweep::generate_linspace_quotes("0.4 mm", "0.8 mm", Some(3), None).unwrap();
+    assert_eq!(pts, vec!["0.4 mm", "0.6 mm", "0.8 mm"]);
+    let by_step =
+        sweep::generate_linspace_quotes("0.4 mm", "0.8 mm", None, Some("0.2 mm")).unwrap();
+    assert_eq!(by_step, vec!["0.4 mm", "0.6 mm", "0.8 mm"]);
+    let desc = sweep::generate_linspace_quotes("30 m/s", "15 m/s", Some(4), None).unwrap();
+    assert_eq!(desc, vec!["30 m/s", "25 m/s", "20 m/s", "15 m/s"]);
+    assert!(sweep::generate_linspace_quotes("10 m/s", "10 m/s", Some(2), None).is_err());
+    assert!(sweep::generate_linspace_quotes("10 m/s", "20 m/s", Some(9), None).is_err());
+    assert!(sweep::generate_linspace_quotes("10 m/s", "20 K", Some(3), None).is_err());
+    assert!(sweep::generate_linspace_quotes("0.4 mm", "0.8 mm", None, Some("0.3 mm")).is_err());
+
+    // 2) Guard against downgrading multi-value shared-unit sweeps into a single propose_case.
+    let mut cfg = crate::engine::fixture("shanghai-2d");
+    let mut src = std::collections::BTreeMap::new();
+    for prompt in [
+        "用上海 2D 把速度按 15、20、25 m/s 扫一下",
+        "扫 15～25 m/s",
+        "用上海 2D 算 15—25 m/s",
+        "用上海 2D 分别计算 15、20 以及 25 m/s",
+        "计算速度 15 20 25 m/s",
+        "用上海 2D 算 15 TO 25 m/s",
+        "速度 15 或取 25 m/s",
+    ] {
+        let multi_err = proposal::assign(
+            &mut cfg,
+            &mut src,
+            &[Change {
+                field: "a_velocity".into(),
+                quote: "25 m/s".into(),
+            }],
+            Some(prompt),
+        )
+        .unwrap_err();
+        assert!(
+            multi_err.contains("propose_sweep"),
+            "expected downgrade rejection for: {prompt}"
+        );
+    }
+    let auto_card = Proposal {
+        preset: "shanghai-2d".into(),
+        sources: std::collections::BTreeMap::from([(
+            "fluid_A.u_mps".into(),
+            json!({"origin": "你说的", "quote": "25 m/s"}),
+        )]),
+        snapshot: json!({
+            "config": {"fluid_A": {"type": "air"}, "fluid_B": {"type": "water"}},
+            "grid": {"cell_count": 4000},
+            "report": {"warnings": []}
+        }),
+        proposal_hash: "e".repeat(64),
+    };
+    assert!(!sweep::allow_single_auto(
+        &auto_card,
+        "用上海 2D 扫一下 25 m/s",
+        false
+    ));
+    assert!(!sweep::allow_single_auto(
+        &auto_card,
+        "扫 15～25 m/s",
+        false
+    ));
+    assert!(!sweep::allow_single_auto(
+        &auto_card,
+        "用上海 2D 算 15～25 m/s",
+        false
+    ));
+    assert!(!sweep::allow_single_auto(
+        &auto_card,
+        "用上海 2D 分别计算 15、20 以及 25 m/s",
+        false
+    ));
+    assert!(!sweep::allow_single_auto(
+        &auto_card,
+        "计算速度 15 20 25 m/s",
+        false
+    ));
+    assert!(!sweep::allow_single_auto(
+        &auto_card,
+        "用上海 2D 算 15 TO 25 m/s",
+        false
+    ));
+    assert!(!sweep::allow_single_auto(
+        &auto_card,
+        "速度 15 或取 25 m/s",
+        false
+    ));
+    assert!(sweep::allow_single_auto(
+        &auto_card,
+        "用上海 2D 计算 25 m/s",
+        false
+    ));
+
+    // 2b) Local-group unit matching, compact "20m/s" unconsumed check, clause side affinity,
+    //     count boundary & Chinese numeral checks, NBSP/Unicode-case/trailing-space parity, and large-step guard.
+    assert!(!context::safe("Bearer\u{00A0}secret-token"));
+    assert!(!context::safe("s\u{212A}-secret"));
+    assert!(context::safe("Bearer "));
+    let mut rem = "温度 25 ℃，速度 15、20 m/s".to_owned();
+    assert!(
+        sweep::consume_quote_or_shared(&mut rem, "温度 25 ℃，速度 15、20 m/s", "25 m/s").is_err()
+    );
+    assert!(
+        sweep::consume_quote_or_shared(&mut rem, "温度 25 ℃，速度 15、20 m/s", "15 ℃").is_err()
+    );
+    assert!(
+        sweep::consume_quote_or_shared(&mut rem, "温度 25 ℃，速度 15、20 m/s", "15 m/s").is_ok()
+    );
+    assert!(
+        sweep::consume_quote_or_shared(&mut rem, "温度 25 ℃，速度 15、20 m/s", "20 m/s").is_ok()
+    );
+    assert!(sweep::ensure_no_unconsumed_quantities(&rem, "温度 25 ℃，速度 15、20 m/s").is_err());
+    assert!(sweep::consume_quote_or_shared(&mut rem, "温度 25 ℃，速度 15、20 m/s", "25 ℃").is_ok());
+    assert!(sweep::ensure_no_unconsumed_quantities(&rem, "温度 25 ℃，速度 15、20 m/s").is_ok());
+
+    // Compact unit without space ("20m/s") must not be skipped!
+    let compact_src = "用上海 2D 扫 15m/s、20m/s、25m/s";
+    let mut compact_rem = compact_src.to_owned();
+    assert!(sweep::consume_quote_or_shared(&mut compact_rem, compact_src, "15 m/s").is_ok());
+    assert!(sweep::consume_quote_or_shared(&mut compact_rem, compact_src, "25 m/s").is_ok());
+    assert!(sweep::ensure_no_unconsumed_quantities(&compact_rem, compact_src).is_err());
+
+    // Clause-level side affinity rejects sweeping B-side as a_velocity.
+    let b_side_prompt = "用上海 2D 把 B 侧速度按 15、20 m/s 扫一下";
+    let mut b_rem = b_side_prompt.to_owned();
+    let span_15 = sweep::consume_quote_or_shared(&mut b_rem, b_side_prompt, "15 m/s").unwrap();
+    let mut links = Vec::new();
+    assert!(sweep::check_local_affinity(b_side_prompt, span_15, "a_velocity", &mut links).is_err());
+    assert!(sweep::check_local_affinity(b_side_prompt, span_15, "b_velocity", &mut links).is_ok());
+
+    // Dropped middle item "20" in "15、20、25 m/s" must be caught.
+    let orig_list = "用上海 2D 扫速度 15、20、25 m/s";
+    let mut rem_list = orig_list.to_owned();
+    assert!(sweep::consume_quote_or_shared(&mut rem_list, orig_list, "15 m/s").is_ok());
+    assert!(sweep::consume_quote_or_shared(&mut rem_list, orig_list, "25 m/s").is_ok());
+    assert!(sweep::ensure_no_unconsumed_quantities(&rem_list, orig_list).is_err());
+
+    // Explicit counts (Arabic + Chinese, including >8 & "共十二"), while ignoring ordinals ("第一点做基准").
+    assert_eq!(
+        sweep::extract_explicit_counts("扫 15～25 m/s，12 个点"),
+        vec![12]
+    );
+    assert_eq!(
+        sweep::extract_explicit_counts("扫 15～25 m/s，十二点"),
+        vec![12]
+    );
+    assert_eq!(
+        sweep::extract_explicit_counts("扫 15～25 m/s，共十二"),
+        vec![12]
+    );
+    assert_eq!(
+        sweep::extract_explicit_counts("用第一点做基准把速度按 15、20 m/s 扫一下"),
+        Vec::<usize>::new()
+    );
+    assert!(sweep::verify_count_in_text("扫 15～25 m/s，12 个点", 2).is_err());
+    assert!(sweep::verify_count_in_text("扫 15～25 m/s，共十二", 2).is_err());
+    assert!(sweep::verify_count_in_text("扫 15～25 m/s，共 25 组", 2).is_err());
+    assert!(sweep::verify_count_in_text("扫 15～25 m/s，共 5 个点", 5).is_ok());
+    assert!(sweep::generate_linspace_quotes(
+        "0.000001 mm",
+        "1000000 mm",
+        None,
+        Some("0.000001 mm")
+    )
+    .is_err());
+    let resp_tools = crate::harness::tools::schemas(true);
+    let sweep_schema = resp_tools
+        .iter()
+        .find(|t| t["name"] == "propose_sweep")
+        .unwrap();
+    assert_eq!(sweep_schema["strict"], false);
+
+    // 3) Kind::Sweep v4 journal chain + SweepGate single-use approval + replay rejection.
+    let root = paths().v1.join("sweep-test");
+    let mut row = journal::create(&root).unwrap();
+    let sweep_id = uuid().unwrap();
+    let p0_hash = "1".repeat(64);
+    let p1_hash = "2".repeat(64);
+    let p2_hash = "3".repeat(64);
+    let sweep_hash = "4".repeat(64);
+    let plan = SweepProposal {
+        sweep_id: sweep_id.clone(),
+        sweep_hash: sweep_hash.clone(),
+        base_kind: "preset".into(),
+        base_label: "上海 2D".into(),
+        base_preset: Some("shanghai-2d".into()),
+        base_run: None,
+        base_changes: vec![],
+        auto_grid: true,
+        parameter: "a_velocity".into(),
+        parameter_label: "A 入口速度".into(),
+        mode: "values".into(),
+        points: vec![
+            SweepPointPlan {
+                view: SweepPointView {
+                    index: 0,
+                    label: "15 m/s".into(),
+                    proposal_hash: p0_hash,
+                    actual_shape: vec![132, 31],
+                    cell_count: 4092,
+                    warning_count: 0,
+                    warnings: vec![],
+                },
+                snapshot: json!({"config": {}}),
+            },
+            SweepPointPlan {
+                view: SweepPointView {
+                    index: 1,
+                    label: "20 m/s".into(),
+                    proposal_hash: p1_hash,
+                    actual_shape: vec![132, 31],
+                    cell_count: 4092,
+                    warning_count: 0,
+                    warnings: vec![],
+                },
+                snapshot: json!({"config": {}}),
+            },
+            SweepPointPlan {
+                view: SweepPointView {
+                    index: 2,
+                    label: "25 m/s".into(),
+                    proposal_hash: p2_hash,
+                    actual_shape: vec![132, 31],
+                    cell_count: 4092,
+                    warning_count: 0,
+                    warnings: vec![],
+                },
+                snapshot: json!({"config": {}}),
+            },
+        ],
+        total_cells: 12276,
+    };
+    journal::record(&root, &mut row, Kind::Sweep, plan.event_payload()).unwrap();
+    let mut gate = SweepGate::default();
+    let offer = gate.offer(&row, 1, plan).unwrap();
+    let token = offer["sweep_token"].as_str().unwrap().to_owned();
+    assert!(gate.peek(&row, 1).is_some());
+    // Reject wrong token, < 2 points, unsorted indices, invalid failure policy.
+    assert!(gate
+        .consume(
+            &row,
+            1,
+            &sweep_id,
+            &sweep_hash,
+            "bad-token",
+            vec![0, 1],
+            "stop_on_error".into()
+        )
+        .is_err());
+    assert!(gate
+        .consume(
+            &row,
+            1,
+            &sweep_id,
+            &sweep_hash,
+            &token,
+            vec![0],
+            "stop_on_error".into()
+        )
+        .is_err());
+    assert!(gate
+        .consume(
+            &row,
+            1,
+            &sweep_id,
+            &sweep_hash,
+            &token,
+            vec![2, 0],
+            "stop_on_error".into()
+        )
+        .is_err());
+    let approved = gate
+        .consume(
+            &row,
+            1,
+            &sweep_id,
+            &sweep_hash,
+            &token,
+            vec![0, 2],
+            "continue_on_error".into(),
+        )
+        .unwrap();
+    // Single-use token: second consume must fail.
+    assert!(gate
+        .consume(
+            &row,
+            1,
+            &sweep_id,
+            &sweep_hash,
+            &token,
+            vec![0, 2],
+            "stop_on_error".into()
+        )
+        .is_err());
+    journal::record(
+        &root,
+        &mut row,
+        Kind::Sweep,
+        json!({
+            "format": "Sweep/v1",
+            "phase": "approved",
+            "sweep_id": approved.plan.sweep_id,
+            "sweep_hash": approved.plan.sweep_hash,
+            "selected_indices": approved.selected_indices,
+            "failure_policy": approved.failure_policy,
+            "point_requests": approved.point_requests,
+        }),
+    )
+    .unwrap();
+    // Full journal reload via open_latest validates v4 Sweep chain and exact approved point slot.
+    let reloaded = journal::open_latest(&root, &row.id).unwrap();
+    assert_eq!(reloaded.seq, row.seq);
+    let p0_hash_chk = "1".repeat(64);
+    assert!(sweep::verify_approved_point(
+        &reloaded,
+        &sweep_id,
+        &sweep_hash,
+        0,
+        0,
+        &p0_hash_chk,
+        &approved.point_requests[0]
+    )
+    .is_ok());
+    assert!(sweep::verify_approved_point(
+        &reloaded,
+        &sweep_id,
+        &sweep_hash,
+        1,
+        2,
+        &"3".repeat(64),
+        &approved.point_requests[0]
+    )
+    .is_err());
+    assert!(sweep::verify_approved_point(
+        &reloaded,
+        &sweep_id,
+        &"f".repeat(64),
+        0,
+        0,
+        &p0_hash_chk,
+        &approved.point_requests[0]
+    )
+    .is_err());
+    assert!(sweep::verify_approved_point(
+        &reloaded,
+        &sweep_id,
+        &sweep_hash,
+        0,
+        0,
+        &p0_hash_chk,
+        &uuid().unwrap()
+    )
+    .is_err());
+    // Duplicate approval and malformed payloads (strict parity with Python thread_index.py).
+    assert!(sweep::validate_event(
+        &reloaded,
+        &json!({
+            "format": "Sweep/v1",
+            "phase": "approved",
+            "sweep_id": approved.plan.sweep_id,
+            "sweep_hash": approved.plan.sweep_hash,
+            "selected_indices": [0, 1],
+            "failure_policy": "stop_on_error",
+            "point_requests": [uuid().unwrap(), uuid().unwrap()],
+        })
+    )
+    .is_err());
+    let dup_req = uuid().unwrap();
+    let fresh_sid = uuid().unwrap();
+    let base_prop = json!({
+        "format": "Sweep/v1",
+        "phase": "proposed",
+        "sweep_id": fresh_sid,
+        "sweep_hash": "5".repeat(64),
+        "base_kind": "preset",
+        "base_label": "上海 2D",
+        "base_preset": "shanghai-2d",
+        "base_run": null,
+        "base_changes": [],
+        "auto_grid": true,
+        "parameter": "a_velocity",
+        "parameter_label": "A 入口速度",
+        "mode": "values",
+        "points": [
+            {"index": 0, "label": "15 m/s", "proposal_hash": "6".repeat(64), "actual_shape": [10, 10], "cell_count": 100, "warning_count": 0, "warnings": []},
+            {"index": 1, "label": "20 m/s", "proposal_hash": "7".repeat(64), "actual_shape": [10, 10], "cell_count": 100, "warning_count": 0, "warnings": []}
+        ],
+        "total_cells": 200
+    });
+    assert!(sweep::validate_event(&reloaded, &base_prop).is_ok());
+    // Missing actual_shape
+    let mut bad = base_prop.clone();
+    bad["points"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("actual_shape");
+    assert!(sweep::validate_event(&reloaded, &bad).is_err());
+    // Out-of-order point index
+    let mut bad = base_prop.clone();
+    bad["points"][0]["index"] = json!(1);
+    bad["points"][1]["index"] = json!(0);
+    assert!(sweep::validate_event(&reloaded, &bad).is_err());
+    // Contradictory preset base
+    let mut bad = base_prop.clone();
+    bad["auto_grid"] = json!(false);
+    assert!(sweep::validate_event(&reloaded, &bad).is_err());
+    // Unsafe label (sk- and NBSP Bearer) + 11 CJK chars (33 UTF-8 bytes > 32 limit)
+    let mut bad = base_prop.clone();
+    bad["points"][0]["label"] = json!("sk-leaked-secret");
+    assert!(sweep::validate_event(&reloaded, &bad).is_err());
+    let mut bad = base_prop.clone();
+    bad["points"][0]["label"] = json!("Bearer\u{00A0}secret");
+    assert!(sweep::validate_event(&reloaded, &bad).is_err());
+    let mut bad = base_prop.clone();
+    bad["parameter_label"] = json!("温".repeat(11));
+    assert!(sweep::validate_event(&reloaded, &bad).is_err());
+    // Extra field in base_run must be rejected.
+    let mut bad = base_prop.clone();
+    bad["base_kind"] = json!("run");
+    bad["base_preset"] = Value::Null;
+    bad["auto_grid"] = json!(false);
+    bad["base_run"] = json!({
+        "number": 1,
+        "job_id": uuid().unwrap(),
+        "row_version": 1,
+        "expected_result_id": null,
+        "expected_sha256": null,
+        "extra": "not-allowed"
+    });
+    assert!(sweep::validate_event(&reloaded, &bad).is_err());
+    // Product mismatch
+    let mut bad = base_prop.clone();
+    bad["points"][0]["cell_count"] = json!(101);
+    bad["total_cells"] = json!(201);
+    assert!(sweep::validate_event(&reloaded, &bad).is_err());
+    // Duplicate point_requests in approved AND cross-sweep reused request_id must be rejected.
+    let mut temp_row = journal::create(&root).unwrap();
+    journal::record(&root, &mut temp_row, Kind::Sweep, base_prop.clone()).unwrap();
+    assert!(sweep::validate_event(
+        &temp_row,
+        &json!({
+            "format": "Sweep/v1",
+            "phase": "approved",
+            "sweep_id": fresh_sid,
+            "sweep_hash": "5".repeat(64),
+            "selected_indices": [0, 1],
+            "failure_policy": "stop_on_error",
+            "point_requests": [dup_req, dup_req],
+        })
+    )
+    .is_err());
+    journal::record(&root, &mut row, Kind::Sweep, base_prop).unwrap();
+    assert!(sweep::validate_event(
+        &row,
+        &json!({
+            "format": "Sweep/v1",
+            "phase": "approved",
+            "sweep_id": fresh_sid,
+            "sweep_hash": "5".repeat(64),
+            "selected_indices": [0, 1],
+            "failure_policy": "stop_on_error",
+            "point_requests": [approved.point_requests[0], uuid().unwrap()],
+        })
+    )
+    .is_err());
+
+    // Sweep point Kind::Approved validation: mismatched slot hash, automatic=true, and duplicate slot are rejected.
+    assert!(sweep::validate_point_approved(
+        &reloaded,
+        &json!({
+            "proposal_hash": "2".repeat(64),
+            "request_id": approved.point_requests[0],
+            "automatic": false
+        })
+    )
+    .is_err());
+    assert!(sweep::validate_point_approved(
+        &reloaded,
+        &json!({
+            "proposal_hash": p0_hash_chk,
+            "request_id": approved.point_requests[0],
+            "automatic": true
+        })
+    )
+    .is_err());
+    journal::record(
+        &root,
+        &mut row,
+        Kind::Approved,
+        json!({
+            "proposal_hash": p0_hash_chk,
+            "request_id": approved.point_requests[0],
+            "automatic": false
+        }),
+    )
+    .unwrap();
+    // Second Kind::Approved for the same sweep point slot must be rejected by both record() and validate_point_approved().
+    assert!(journal::record(
+        &root,
+        &mut row,
+        Kind::Approved,
+        json!({
+            "proposal_hash": p0_hash_chk,
+            "request_id": approved.point_requests[0],
+            "automatic": false
+        }),
+    )
+    .is_err());
+
+    // 4) Session-level SweepLease mutex, close-gap freeze/unfreeze, monotonic seq, and targeted stop.
+    let mut lease = SweepLease::default();
+    assert!(!lease.is_active());
+    let snap = lease.try_begin(&approved).unwrap();
+    assert_eq!(snap.total, 2);
+    assert!(snap.seq >= 1);
+    assert!(lease.is_active());
+    assert!(lease.try_begin(&approved).is_err());
+    assert!(lease.freeze_for_close().is_some());
+    assert!(lease.frozen_for_close);
+    lease.unfreeze_after_cancel_close();
+    assert!(!lease.frozen_for_close);
+    assert!(lease.request_stop(Some(("other-id", 1))).is_none());
+    assert!(lease.request_stop(Some((&sweep_id, 99))).is_none());
+    let (stop_snap, _, was_submitting, stop_dl) = lease.request_stop(Some((&sweep_id, 1))).unwrap();
+    assert!(!was_submitting);
+    assert_eq!(lease.stop_deadline, Some(stop_dl));
+    assert!(stop_snap.seq > snap.seq);
+    assert_eq!(stop_snap.state, "stopping");
+    assert!(lease.stop_requested);
+
+    // 5) Ledger includes cell, wall, and mass-flow axes so sweeps never lose independent variable.
+    let mut run_mass = sample_run(8, 9800.0, 1100.0, false);
+    run_mass["inlets"]["A"]["control"] = json!("mass");
+    run_mass["inlets"]["A"]["mass_flow_kg_s"] = json!(0.025);
+    let ev = document::record(&root, &mut row, vec![run_mass], "binding").unwrap();
+    let ev_seq = ev["seq"].as_u64().unwrap();
+    let block = ledger::evidence_block(ev_seq, &ev).unwrap();
+    assert!(block.contains("cell=6mm wall=0.6mm"));
+    assert!(block.contains("m=0.025kg/s"));
+    let table = ledger::ledger_table(&row, &[ev_seq]).unwrap();
+    assert!(table.contains("cell=6mm wall=0.6mm"));
+    assert!(table.contains("m=0.025kg/s"));
 }

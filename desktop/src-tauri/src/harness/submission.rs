@@ -39,6 +39,9 @@ pub async fn submit(
     abort: Option<&Abort>,
 ) -> Reply<Value> {
     let mut w = session.current(generation).await?;
+    if session.sweep.lock().unwrap().is_active() {
+        return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
+    }
     if w.close_prompt().is_some() {
         return Err("请先处理当前计算任务".into());
     }
@@ -46,7 +49,7 @@ pub async fn submit(
         cancel.check()?
     }
     prepare(root, row, &intent)?;
-    *session.prompt.lock().unwrap() = Some(RUNNING_CLOSE);
+    session.set_prompt(generation, Some(RUNNING_CLOSE));
     let result = w
         .report_submit(
             &intent.request,
@@ -55,7 +58,7 @@ pub async fn submit(
             abort,
         )
         .await;
-    *session.prompt.lock().unwrap() = w.close_prompt();
+    session.set_prompt(generation, w.close_prompt());
     let job = result?;
     receipt(root, row, &intent.request, &job["id"], &job["number"])?;
     Ok(
@@ -89,13 +92,77 @@ pub async fn reconcile(w: &mut Worker, root: &Path, row: &mut Summary, after: u6
     // Use an event sequence cursor. Missing requests must not starve later receipts.
     let next_seq = (pending.len() > 32).then(|| pending[31].0);
     for (_, id) in pending.into_iter().take(32) {
+        let already_bound = row.events.iter().any(|e| {
+            e.kind == Kind::Binding && journal::data(e).ok().is_some_and(|b| b["request_id"] == id)
+        });
+        if already_bound {
+            continue;
+        }
         let hit = w.report_lookup(&id).await?;
         if hit["found"] == true {
             receipt(root, row, &id, &hit["job_id"], &hit["number"])?;
         }
         status.push(json!({"request_id":id,"result":hit}));
     }
-    Ok(json!({"hash":row.hash,"attempts":status,"next_seq":next_seq}))
+    // Also seal completed bindings that still lack a sealed FactSet/v1 (e.g., interrupted sweep).
+    // Filter for actually completed runs before applying the per-call cap so cancelled/failed points
+    // never starve later completed runs, and paginate if more than 8 completed bindings remain.
+    let mut final_next_seq = next_seq;
+    if final_next_seq.is_none() {
+        let mut sealed_jobs = std::collections::HashSet::new();
+        let mut bound = Vec::new();
+        for event in &row.events {
+            if event.kind == Kind::Evidence {
+                if let Ok(set) = journal::data(event) {
+                    if set["origin"] == "binding" {
+                        if let Some(jid) = set["runs"][0]["job_id"].as_str() {
+                            sealed_jobs.insert(jid.to_owned());
+                        }
+                    }
+                }
+            } else if event.kind == Kind::Binding {
+                if let Ok(b) = journal::data(event) {
+                    if let (Some(req), Some(jid), Some(num)) = (
+                        b["request_id"].as_str(),
+                        b["job_id"].as_str(),
+                        b["number"].as_u64(),
+                    ) {
+                        bound.push((req.to_owned(), jid.to_owned(), num));
+                    }
+                }
+            }
+        }
+        let mut sealed_count = 0usize;
+        for (req_id, jid, num) in bound {
+            if sealed_jobs.contains(&jid) {
+                continue;
+            }
+            if sealed_count >= 8 {
+                final_next_seq = Some(row.seq);
+                break;
+            }
+            if let Ok(hit) = w.report_lookup(&req_id).await {
+                if hit["found"] == true && hit["job_id"] == jid && hit["state"] == "completed" {
+                    if let Some(ver) = hit["row_version"].as_u64() {
+                        let r = super::facts::Reference {
+                            number: num,
+                            job_id: jid.clone(),
+                            row_version: ver,
+                            expected_result_id: None,
+                            expected_sha256: None,
+                        };
+                        if let Ok(facts) = r.read(w).await {
+                            if super::document::record(root, row, vec![facts], "binding").is_ok() {
+                                sealed_jobs.insert(jid);
+                                sealed_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({"hash":row.hash,"attempts":status,"next_seq":final_next_seq}))
 }
 
 #[cfg(test)]

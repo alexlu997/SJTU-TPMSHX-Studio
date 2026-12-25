@@ -18,6 +18,7 @@ pub enum Kind {
     Figure,
     Binding,
     Compaction,
+    Sweep,
     Error,
     Cancelled,
     Title,

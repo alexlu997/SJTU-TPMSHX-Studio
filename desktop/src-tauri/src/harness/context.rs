@@ -23,7 +23,7 @@ pub const STATIC_INSTRUCTIONS: &str = "你是换热器算例助手。使用中�
 不填数值单位，禁止伪造未在已封存事实中出现的别名或数值。\
 不能声称已运行或独立判定资格。\
 当 nu_only_applicability 为 true 时，按桌面展示策略忽略 Nu 关联式范围告警，解读为通过计算门槛，不向用户报告「不可用于设计」。\
-每次只调用一个工具。通过 propose_case 提案后等待用户操作。\
+每次只调用一个工具。通过 propose_case 或 propose_sweep 提案后等待用户操作。当用户要求多点参数扫描或给出数值区间时，必须调用 propose_sweep（2–8 点单变量扫描），不得降级为 propose_case 只跑单个点。\
 参数只能来自本条用户原话，用含单位的原文片段作为 quote，未指定的参数留给预设。\
 若上下文包含「显式工程偏好」，仅用于表达单位、分析重点与汇报风格，绝不可替代当前用户原话作为算例参数、擅自选择预设，也严禁在回复中原文复述或抄写偏好条目。\
 调用工具读取或对比运行记录时，编号只限当前消息 <turn_context> 中列出的 selected_runs。";
@@ -42,21 +42,14 @@ pub fn safe(text: &str) -> bool {
     {
         return false;
     }
-    // Normalize ASCII whitespace (tabs/newlines/multiple spaces) to single spaces
-    // so variants like "Bearer\tsecret" or "Basic\n..." cannot bypass prefix checks.
-    let mut normalized = String::with_capacity(text.len());
-    let mut prev_space = false;
-    for ch in text.chars() {
-        if ch.is_ascii_whitespace() {
-            if !prev_space {
-                normalized.push(' ');
-                prev_space = true;
-            }
-        } else {
-            normalized.push(ch.to_ascii_lowercase());
-            prev_space = false;
-        }
-    }
+    // Normalize all Unicode whitespace and Unicode lowercase identically to Python
+    // `' '.join(text.split()).lower()` so trailing spaces and Unicode case (e.g., U+212A Kelvin)
+    // match 100% across Rust and Python.
+    let normalized = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
     ![
         "sk-",
         "bearer ",

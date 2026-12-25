@@ -44,7 +44,7 @@ pub fn digest(v: &Value) -> Reply<String> {
         .map(|b| format!("{b:02x}"))
         .collect())
 }
-fn units(q: &str) -> Reply<(f64, &str)> {
+pub(crate) fn units(q: &str) -> Reply<(f64, &str)> {
     let i = q
         .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+'))
         .ok_or(BAD)?;
@@ -54,7 +54,7 @@ fn units(q: &str) -> Reply<(f64, &str)> {
     }
     Ok((n, q[i..].trim_start()))
 }
-fn assign(
+pub(crate) fn assign(
     config: &mut Value,
     src: &mut BTreeMap<String, Value>,
     changes: &[Change],
@@ -128,6 +128,76 @@ fn assign(
                     {
                         links.push((side, fluid))
                     }
+                }
+            }
+            // Guard against shared-unit multi-value sweeps being downgraded into a single propose_case
+            // (e.g., "15、20、25 m/s", "15 TO 25 m/s", "15 20 25 m/s", or "分别计算 15、20 以及 25 m/s"
+            // where only "25 m/s" was quoted).
+            let before_raw = original[..pos].trim_end();
+            let before_lower = before_raw.to_ascii_lowercase();
+            let multi_err =
+                "检测到多个候选数值或扫描区间，请改用参数扫描工具 propose_sweep 或明确指定单一数值";
+            for sep in [
+                "或者取",
+                "或者选",
+                "或者用",
+                "或取",
+                "或选",
+                "或用",
+                "还是",
+                "以及",
+                "或者",
+                "and",
+                "or",
+                "to",
+                "、",
+                ",",
+                "，",
+                "/",
+                "和",
+                "与",
+                "及",
+                "或",
+                "到",
+                "至",
+                "~",
+                "～",
+                "-",
+                "—",
+                "–",
+            ] {
+                if let Some(prefix) = before_lower.strip_suffix(sep) {
+                    let prev_trimmed = prefix.trim_end();
+                    let word_ok = !sep.bytes().all(|b| b.is_ascii_alphabetic())
+                        || !prev_trimmed
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphabetic());
+                    if word_ok
+                        && prev_trimmed
+                            .chars()
+                            .next_back()
+                            .is_some_and(|ch| ch.is_ascii_digit())
+                    {
+                        return Err(multi_err.into());
+                    }
+                }
+            }
+            // Also catch whitespace-separated bare numbers immediately preceding this value
+            // (e.g., "计算速度 15 20 25 m/s"), while ignoring run references like "#1 25 m/s".
+            if before_raw
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_digit())
+            {
+                let num_start = before_raw
+                    .rfind(|c: char| !c.is_ascii_digit() && c != '.')
+                    .map_or(0, |idx| {
+                        idx + before_raw[idx..].chars().next().map_or(1, char::len_utf8)
+                    });
+                let before_num = before_raw[..num_start].chars().next_back();
+                if !before_num.is_some_and(|c| c == '#' || c.is_ascii_alphabetic()) {
+                    return Err(multi_err.into());
                 }
             }
             // Preserve byte offsets for subsequent source checks.

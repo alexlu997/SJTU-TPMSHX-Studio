@@ -4,7 +4,7 @@ import {invoke} from '@tauri-apps/api/core'
 import {call,changeThread,settings,threadList} from '../bridge'
 import {type Service,healthy,selectedThread,threadAction,type Action,type Settings,type Thread} from './state'
 import {project} from './protocol'
-import type {Accepted,Answer,Card,Change,ContextStats,Document,MemoryView,Reference} from './protocol'
+import type {Accepted,Answer,Card,Change,ContextStats,Document,MemoryView,Reference,SweepCard,SweepRuntimeSnapshot} from './protocol'
 
 type Reconciled={hash:string;next_seq:number|null;attempts:{result:{found:boolean}}[]}
 type Draft={text:string;references:Reference[];direct:boolean}
@@ -17,13 +17,41 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   const [data,update]=useState<Settings>()
   // Tokens stay in this connection. A different journal head invalidates them.
   const [cards,cache]=useState(()=>new Map<string,Card>())
+  const [sweepCards,cacheSweep]=useState(()=>new Map<string,SweepCard>())
+  const [sweepRuntime,setSweepRuntime]=useState<SweepRuntimeSnapshot>()
+  const [sweepTick,setSweepTick]=useState(0)
+  const pendingSweepRefresh=useRef<string|undefined>(undefined)
+  const docIdRef=useRef<string|undefined>(undefined)
+  const targetDocIdRef=useRef<string|undefined>(undefined)
+  const sweepSeqRef=useRef<{generation:number;seq:number}|undefined>(undefined)
+  function applySweep(next:SweepRuntimeSnapshot|null|undefined):boolean{
+    if(!next||!generation||next.generation!==generation)return false
+    const prev=sweepSeqRef.current
+    if(prev&&prev.generation===next.generation&&next.seq<=prev.seq)return false
+    sweepSeqRef.current={generation:next.generation,seq:next.seq}
+    setSweepRuntime(next)
+    return true
+  }
   const card=doc?cards.get(doc.hash):undefined
+  const sweepCard=doc?sweepCards.get(doc.hash):undefined
+  const sweepBusy=!!sweepRuntime&&['running','stopping'].includes(sweepRuntime.state)
   function offer(hash:string,value?:Card){
     cache(prev=>{
       const next=new Map(prev)
       next.delete(hash)
       if(value){
         if(next.size>=64)next.delete(next.keys().next().value!)
+        next.set(hash,value)
+      }
+      return next
+    })
+  }
+  function offerSweep(hash:string,value?:SweepCard){
+    cacheSweep(prev=>{
+      const next=new Map(prev)
+      next.delete(hash)
+      if(value){
+        if(next.size>=32)next.delete(next.keys().next().value!)
         next.set(hash,value)
       }
       return next
@@ -62,7 +90,17 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     active.current=true;lock(true);fail('');return ++count.current
   }
   function finish(n:number){
-    if(n===count.current){active.current=false;lock(false);setCompacting(false);request.current='';show(undefined)}
+    if(n===count.current){
+      active.current=false;lock(false);setCompacting(false);request.current='';show(undefined)
+      const deferredId=pendingSweepRefresh.current
+      if(deferredId&&targetDocIdRef.current===deferredId&&docIdRef.current===deferredId){
+        pendingSweepRefresh.current=undefined
+        const nextN=++count.current
+        void refresh(nextN,deferredId,false).catch(()=>{})
+      }else if(deferredId&&targetDocIdRef.current!==deferredId){
+        pendingSweepRefresh.current=undefined
+      }
+    }
   }
   async function loadStats(target:Document,svc?:Service){
     return invoke<ContextStats>('report_context_stats',{
@@ -71,6 +109,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     })
   }
   async function refresh(n:number,id?:string,reconcile=false,overrideService?:Service){
+    targetDocIdRef.current=id
     let page=await threadList()
     const row=selectedThread(page.items,id)
     let next:Document|undefined
@@ -102,6 +141,8 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       }catch{if(n===count.current)setContextStats(undefined)}
     }else setContextStats(undefined)
     if(n!==count.current)return
+    docIdRef.current=next?.id
+    targetDocIdRef.current=row?.id
     list(page.items);select(row?.id);open(next)
   }
   async function act(kind:Action|'list'|'create'|'home',item?:Thread){
@@ -109,17 +150,55 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     const n=begin()
     try{
       let id=kind==='home'?undefined:item?.id??selected
-      if(kind==='create')id=(await changeThread({kind}))?.id
+      if(kind==='create'){
+        targetDocIdRef.current=undefined
+        pendingSweepRefresh.current=undefined
+        id=(await changeThread({kind}))?.id
+      }
       if(item&&(kind==='visibility'||kind==='clear')){
         await changeThread(threadAction(kind,item))
         offer(item.hash)
         if(kind==='clear')discard(item.id)
         if(kind==='clear'||!item.hidden)id=id===selected?undefined:selected
       }
+      targetDocIdRef.current=id
+      if(pendingSweepRefresh.current&&pendingSweepRefresh.current!==id)pendingSweepRefresh.current=undefined
       await refresh(n,id,true)
     }catch(e){if(n===count.current)fail(String(e))}
     finally{finish(n)}
   }
+  docIdRef.current=doc?.id
+  useEffect(()=>{
+    if(!generation)return
+    let alive=true
+    let unlisten:(()=>void)|undefined
+    void (async()=>{
+      // Subscribe BEFORE fetching initial status so no terminal event is missed or overwritten.
+      const off=await listen<SweepRuntimeSnapshot>('sweep-progress',({payload})=>{
+        if(!alive||!applySweep(payload))return
+        const done=!['running','stopping'].includes(payload.state)
+        const hasCompleted=payload.points.some(p=>p.state==='completed')
+        if(done||hasCompleted){
+          setSweepTick(t=>t+1)
+          if(targetDocIdRef.current===payload.thread_id){
+            if(active.current){
+              pendingSweepRefresh.current=payload.thread_id
+            }else{
+              const n=++count.current
+              void refresh(n,payload.thread_id,false).catch(()=>{})
+            }
+          }
+        }
+      })
+      if(!alive){off();return}
+      unlisten=off
+      try{
+        const s=await invoke<SweepRuntimeSnapshot|null>('report_sweep_status')
+        if(alive&&s&&s.generation===generation)applySweep(s)
+      }catch{}
+    })()
+    return ()=>{alive=false;unlisten?.()}
+  },[generation])
   useEffect(()=>{
     if(generation){
       void settings().then(update).catch(e=>fail(String(e)))
@@ -130,9 +209,9 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       void act('list')
     }
     return ()=>{
-      ++count.current;active.current=false
+      ++count.current;active.current=false;pendingSweepRefresh.current=undefined;docIdRef.current=undefined;targetDocIdRef.current=undefined;sweepSeqRef.current=undefined
       if(request.current)void invoke('report_abort',{requestId:request.current})
-      request.current='';cache(new Map());lock(false);show(undefined);open(undefined);setContextStats(undefined);setMemory(undefined);setMemoryWarning('')
+      request.current='';cache(new Map());cacheSweep(new Map());setSweepRuntime(undefined);setSweepTick(0);lock(false);show(undefined);open(undefined);setContextStats(undefined);setMemory(undefined);setMemoryWarning('')
     }
   },[generation])
 
@@ -143,9 +222,11 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     if(pending){show(pending);request.current=pending.id}
     if(doc)offer(doc.hash)
     try{
+      if(doc){offer(doc.hash);offerSweep(doc.hash)}
       const row=doc??await changeThread({kind:'create'})
       if(!row||count.current!==n)return
       id=row.id
+      targetDocIdRef.current=id
       const reply=await action(id,row.hash)
       if(n!==count.current)return
       if(pending)discard(slot,draft)
@@ -153,9 +234,11 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
         setOwners(all=>new Map(all).set(reply.job.id,row.id))
         accept(reply.job)
       }
+      if('runtime' in reply)applySweep(reply.runtime)
       if('memory_warning' in reply&&reply.memory_warning)setMemoryWarning(reply.memory_warning)
       await refresh(n,id)
       if(n===count.current&&'token' in reply)offer(reply.hash,reply)
+      if(n===count.current&&'sweep_token' in reply)offerSweep(reply.hash,reply)
     }catch(e){
       if(n!==count.current)return
       fail(String(e))
@@ -254,6 +337,17 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       }catch{}
     }
   }
-  return {draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,stream,compacting,busy,error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,edit,stop,choose}
+  function approveSweep(sweepId:string,sweepHash:string,token:string,selectedIndices:number[],failurePolicy:string){
+    if(!doc||active.current||!generation)return Promise.resolve()
+    return perform((id,hash)=>call('report_sweep_approve',{
+      id,hash,sweepId,sweepHash,token,selectedIndices,failurePolicy
+    }))
+  }
+  async function stopSweep(sweepId:string){
+    if(!generation)return
+    try{await call('report_sweep_stop',{sweepId})}
+    catch(e){fail(String(e))}
+  }
+  return {draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,sweepCard,sweepRuntime,sweepBusy,sweepTick,stream,compacting,busy,error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,approveSweep,stopSweep,edit,stop,choose}
 }
 export type Flow=ReturnType<typeof useReport>

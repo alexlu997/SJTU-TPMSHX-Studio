@@ -206,3 +206,220 @@ def test_compaction_invalid_payloads_match_rust(tmp_path, bad_payload):
     path.write_bytes(data + bad_line)
     row, = _list(tmp_path)['items']
     assert row['health'] == 'corrupt'
+
+
+def _sweep_proposed(sweep_id, sweep_hash):
+    return {
+        'format': 'Sweep/v1',
+        'phase': 'proposed',
+        'sweep_id': sweep_id,
+        'sweep_hash': sweep_hash,
+        'base_kind': 'preset',
+        'base_label': '上海 2D',
+        'base_preset': 'shanghai-2d',
+        'base_run': None,
+        'base_changes': [],
+        'auto_grid': True,
+        'parameter': 'a_velocity',
+        'parameter_label': 'A 入口速度',
+        'mode': 'values',
+        'points': [
+            {'index': 0, 'label': '15 m/s', 'proposal_hash': '1' * 64,
+             'actual_shape': [132, 31], 'cell_count': 4092, 'warning_count': 0, 'warnings': []},
+            {'index': 1, 'label': '25 m/s', 'proposal_hash': '2' * 64,
+             'actual_shape': [132, 31], 'cell_count': 4092, 'warning_count': 0, 'warnings': []},
+        ],
+        'total_cells': 8184,
+    }
+
+
+def test_sweep_v4_valid_and_version_guards(tmp_path):
+    path, data, digest = _fixture(tmp_path)
+    sid = str(uuid4())
+    shash = 'a' * 64
+
+    def encode(obj):
+        return json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode()
+
+    proposed = _sweep_proposed(sid, shash)
+    approved = {
+        'format': 'Sweep/v1',
+        'phase': 'approved',
+        'sweep_id': sid,
+        'sweep_hash': shash,
+        'selected_indices': [0, 1],
+        'failure_policy': 'stop_on_error',
+        'point_requests': [str(uuid4()), str(uuid4())],
+    }
+    buf = data
+    prev = digest
+    for seq_no, payload in [(2, proposed), (3, approved)]:
+        ev = dict(schema_version=4, thread_id=path.parent.name, seq=seq_no, utc_ms=125, kind='sweep',
+                  prev_hash=prev, payload=json.dumps(payload, ensure_ascii=False))
+        prev = hashlib.sha256(encode(ev)).hexdigest()
+        buf += encode(dict(event=ev, hash=prev)) + b'\n'
+    path.write_bytes(buf)
+    row, = _list(tmp_path)['items']
+    assert row['health'] == 'ok' and row['seq'] == 3
+
+    # Wrong versions: 3 -> corrupt, 5 -> newer.
+    for ver, expected in [(3, 'corrupt'), (5, 'newer')]:
+        ev = dict(schema_version=ver, thread_id=path.parent.name, seq=2, utc_ms=125, kind='sweep',
+                  prev_hash=digest, payload=json.dumps(proposed, ensure_ascii=False))
+        line = encode(dict(event=ev, hash=hashlib.sha256(encode(ev)).hexdigest())) + b'\n'
+        path.write_bytes(data + line)
+        row, = _list(tmp_path)['items']
+        assert row['health'] == expected
+
+
+@pytest.mark.parametrize('bad_kind', [
+    'approved_without_proposed',
+    'duplicate_approved',
+    'hash_mismatch',
+    'single_point_only',
+    'out_of_order_indices',
+    'bad_policy',
+    'missing_actual_shape',
+    'out_of_order_point_index',
+    'duplicate_point_requests',
+    'cross_sweep_reused_request',
+    'contradictory_preset_base',
+    'base_run_extra_field',
+    'unsafe_point_label',
+    'unsafe_nbsp_bearer',
+    'unsafe_kelvin_sk',
+    'utf8_label_over_32_bytes',
+    'shape_product_mismatch',
+    'over_max_safe_int',
+    'point_approved_wrong_slot_hash',
+    'point_approved_automatic_true',
+    'point_approved_duplicate_slot',
+])
+def test_sweep_invalid_payloads_rejected(tmp_path, bad_kind):
+    path, data, digest = _fixture(tmp_path)
+    sid = str(uuid4())
+    shash = 'b' * 64
+
+    def encode(obj):
+        return json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode()
+
+    def append_ev(buf, prev, seq_no, payload, kind='sweep', ver=4):
+        ev = dict(schema_version=ver, thread_id=path.parent.name, seq=seq_no, utc_ms=125, kind=kind,
+                  prev_hash=prev, payload=json.dumps(payload, ensure_ascii=False))
+        h = hashlib.sha256(encode(ev)).hexdigest()
+        return buf + encode(dict(event=ev, hash=h)) + b'\n', h
+
+    proposed = _sweep_proposed(sid, shash)
+    approved = {
+        'format': 'Sweep/v1', 'phase': 'approved', 'sweep_id': sid, 'sweep_hash': shash,
+        'selected_indices': [0, 1], 'failure_policy': 'stop_on_error',
+        'point_requests': [str(uuid4()), str(uuid4())],
+    }
+    if bad_kind == 'approved_without_proposed':
+        buf, _ = append_ev(data, digest, 2, approved)
+    elif bad_kind == 'duplicate_approved':
+        buf, prev = append_ev(data, digest, 2, proposed)
+        buf, prev = append_ev(buf, prev, 3, approved)
+        buf, _ = append_ev(buf, prev, 4, approved)
+    elif bad_kind == 'hash_mismatch':
+        buf, prev = append_ev(data, digest, 2, proposed)
+        buf, _ = append_ev(buf, prev, 3, {**approved, 'sweep_hash': 'c' * 64})
+    elif bad_kind == 'single_point_only':
+        bad_prop = {**proposed, 'points': proposed['points'][:1]}
+        buf, _ = append_ev(data, digest, 2, bad_prop)
+    elif bad_kind == 'out_of_order_indices':
+        buf, prev = append_ev(data, digest, 2, proposed)
+        buf, _ = append_ev(buf, prev, 3, {**approved, 'selected_indices': [1, 0]})
+    elif bad_kind == 'missing_actual_shape':
+        pt0 = {k: v for k, v in proposed['points'][0].items() if k != 'actual_shape'}
+        bad_prop = {**proposed, 'points': [pt0, proposed['points'][1]]}
+        buf, _ = append_ev(data, digest, 2, bad_prop)
+    elif bad_kind == 'out_of_order_point_index':
+        pt0 = {**proposed['points'][0], 'index': 1}
+        pt1 = {**proposed['points'][1], 'index': 0}
+        bad_prop = {**proposed, 'points': [pt0, pt1]}
+        buf, _ = append_ev(data, digest, 2, bad_prop)
+    elif bad_kind == 'duplicate_point_requests':
+        dup = str(uuid4())
+        buf, prev = append_ev(data, digest, 2, proposed)
+        buf, _ = append_ev(buf, prev, 3, {**approved, 'point_requests': [dup, dup]})
+    elif bad_kind == 'cross_sweep_reused_request':
+        sid2 = str(uuid4())
+        shash2 = 'd' * 64
+        proposed2 = _sweep_proposed(sid2, shash2)
+        approved2 = {
+            'format': 'Sweep/v1', 'phase': 'approved', 'sweep_id': sid2, 'sweep_hash': shash2,
+            'selected_indices': [0, 1], 'failure_policy': 'stop_on_error',
+            'point_requests': [approved['point_requests'][0], str(uuid4())],
+        }
+        buf, prev = append_ev(data, digest, 2, proposed)
+        buf, prev = append_ev(buf, prev, 3, approved)
+        buf, prev = append_ev(buf, prev, 4, proposed2)
+        buf, _ = append_ev(buf, prev, 5, approved2)
+    elif bad_kind == 'contradictory_preset_base':
+        bad_prop = {**proposed, 'auto_grid': False}
+        buf, _ = append_ev(data, digest, 2, bad_prop)
+    elif bad_kind == 'base_run_extra_field':
+        bad_prop = {
+            **proposed,
+            'base_kind': 'run',
+            'base_preset': None,
+            'auto_grid': False,
+            'base_run': {
+                'number': 1, 'job_id': str(uuid4()), 'row_version': 1,
+                'expected_result_id': None, 'expected_sha256': None, 'extra': 'bad',
+            },
+        }
+        buf, _ = append_ev(data, digest, 2, bad_prop)
+    elif bad_kind == 'unsafe_point_label':
+        pt0 = {**proposed['points'][0], 'label': 'sk-secret-value'}
+        bad_prop = {**proposed, 'points': [pt0, proposed['points'][1]]}
+        buf, _ = append_ev(data, digest, 2, bad_prop)
+    elif bad_kind == 'unsafe_nbsp_bearer':
+        pt0 = {**proposed['points'][0], 'label': 'Bearer\u00a0secret'}
+        bad_prop = {**proposed, 'points': [pt0, proposed['points'][1]]}
+        buf, _ = append_ev(data, digest, 2, bad_prop)
+    elif bad_kind == 'unsafe_kelvin_sk':
+        pt0 = {**proposed['points'][0], 'label': 's\u212a-secret'}
+        bad_prop = {**proposed, 'points': [pt0, proposed['points'][1]]}
+        buf, _ = append_ev(data, digest, 2, bad_prop)
+    elif bad_kind == 'utf8_label_over_32_bytes':
+        bad_prop = {**proposed, 'parameter_label': '温' * 11}
+        buf, _ = append_ev(data, digest, 2, bad_prop)
+    elif bad_kind == 'shape_product_mismatch':
+        pt0 = {**proposed['points'][0], 'cell_count': 4093}
+        bad_prop = {**proposed, 'points': [pt0, proposed['points'][1]], 'total_cells': 8185}
+        buf, _ = append_ev(data, digest, 2, bad_prop)
+    elif bad_kind == 'over_max_safe_int':
+        big = 1 << 53
+        pt0 = {**proposed['points'][0], 'actual_shape': [big, 1], 'cell_count': big}
+        bad_prop = {**proposed, 'points': [pt0, proposed['points'][1]], 'total_cells': big + 4092}
+        buf, _ = append_ev(data, digest, 2, bad_prop)
+    elif bad_kind == 'point_approved_wrong_slot_hash':
+        buf, prev = append_ev(data, digest, 2, proposed)
+        buf, prev = append_ev(buf, prev, 3, approved)
+        buf, _ = append_ev(
+            buf, prev, 4,
+            {'proposal_hash': '2' * 64, 'request_id': approved['point_requests'][0], 'automatic': False},
+            kind='approved', ver=1,
+        )
+    elif bad_kind == 'point_approved_automatic_true':
+        buf, prev = append_ev(data, digest, 2, proposed)
+        buf, prev = append_ev(buf, prev, 3, approved)
+        buf, _ = append_ev(
+            buf, prev, 4,
+            {'proposal_hash': '1' * 64, 'request_id': approved['point_requests'][0], 'automatic': True},
+            kind='approved', ver=1,
+        )
+    elif bad_kind == 'point_approved_duplicate_slot':
+        buf, prev = append_ev(data, digest, 2, proposed)
+        buf, prev = append_ev(buf, prev, 3, approved)
+        pt_app = {'proposal_hash': '1' * 64, 'request_id': approved['point_requests'][0], 'automatic': False}
+        buf, prev = append_ev(buf, prev, 4, pt_app, kind='approved', ver=1)
+        buf, _ = append_ev(buf, prev, 5, pt_app, kind='approved', ver=1)
+    else:
+        buf, prev = append_ev(data, digest, 2, proposed)
+        buf, _ = append_ev(buf, prev, 3, {**approved, 'failure_policy': 'ignore'})
+    path.write_bytes(buf)
+    row, = _list(tmp_path)['items']
+    assert row['health'] == 'corrupt'

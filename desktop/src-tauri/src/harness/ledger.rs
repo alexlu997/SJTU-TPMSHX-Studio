@@ -100,7 +100,27 @@ fn inlet_summary(run: &Value, side: &str) -> String {
     let t = &inlet["T_in_K"];
     let p = &inlet["P_in_Pa"];
     let u = &inlet["u_mps"];
+    if inlet["control"].as_str() == Some("mass") {
+        if let Some(m) = inlet["mass_flow_kg_s"].as_f64().filter(|v| v.is_finite()) {
+            return format!("{fluid} T={t}K P={p}Pa m={m}kg/s(u={u}m/s)");
+        }
+    }
     format!("{fluid} T={t}K P={p}Pa u={u}m/s")
+}
+
+fn geom_summary(raw_run: &Value) -> String {
+    let cell = raw_run["geometry"]["L_cell_mm"]
+        .as_f64()
+        .filter(|v| v.is_finite());
+    let wall = raw_run["geometry"]["t_wall_mm"]
+        .as_f64()
+        .filter(|v| v.is_finite());
+    match (cell, wall) {
+        (Some(c), Some(w)) => format!(" cell={c}mm wall={w}mm"),
+        (Some(c), None) => format!(" cell={c}mm"),
+        (None, Some(w)) => format!(" wall={w}mm"),
+        (None, None) => String::new(),
+    }
 }
 
 fn run_line(seq: u64, col: usize, raw_run: &Value) -> String {
@@ -111,8 +131,9 @@ fn run_line(seq: u64, col: usize, raw_run: &Value) -> String {
     let topo = topology_label(&run);
     let alias = alias_for(seq, col);
     format!(
-        "- #{num} (alias={alias}) | {dim}D {topo} {} | A:{} | B:{} | Q={}, T_out_A={}, T_out_B={}, dP_A={}, dP_B={}, imbal={} | 门槛:{}",
+        "- #{num} (alias={alias}) | {dim}D {topo} {}{} | A:{} | B:{} | Q={}, T_out_A={}, T_out_B={}, dP_A={}, dP_B={}, imbal={} | 门槛:{}",
         shape_text(&run),
+        geom_summary(raw_run),
         inlet_summary(&run, "A"),
         inlet_summary(&run, "B"),
         metric_pair(&run, "Q"),
@@ -202,7 +223,17 @@ fn latest_runs_by_number(
         let set = journal::data(event)?;
         let runs = set["runs"].as_array().ok_or(super::document::INVALID)?;
         for (col, run) in runs.iter().enumerate() {
-            let safe_run = facts::projection(run);
+            let mut safe_run = facts::projection(run);
+            if let (Some(c), Some(w)) = (
+                run["geometry"]["L_cell_mm"]
+                    .as_f64()
+                    .filter(|v| v.is_finite()),
+                run["geometry"]["t_wall_mm"]
+                    .as_f64()
+                    .filter(|v| v.is_finite()),
+            ) {
+                safe_run["geometry"] = serde_json::json!({"L_cell_mm": c, "t_wall_mm": w});
+            }
             if let Some(num) = safe_run["number"].as_u64() {
                 by_num.insert(num, (event.seq, col, safe_run));
             }
@@ -224,8 +255,9 @@ pub fn ledger_table(row: &Summary, evidence_seqs: &[u64]) -> Reply<String> {
         let dim = run["dimension"].as_u64().unwrap_or(0);
         let topo = topology_label(&run);
         lines.push(format!(
-            "| #{num} | {alias} | {dim}D {topo} {} | {} | {} | {} | {} / {} | {} / {} | {} | {} |",
+            "| #{num} | {alias} | {dim}D {topo} {}{} | {} | {} | {} | {} / {} | {} / {} | {} | {} |",
             shape_text(&run),
+            geom_summary(&run),
             inlet_summary(&run, "A"),
             inlet_summary(&run, "B"),
             metric_pair(&run, "Q"),

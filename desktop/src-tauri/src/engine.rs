@@ -582,11 +582,14 @@ impl Worker {
         Ok(service)
     }
     fn attach(child: Child, watch: &Watch, session: PathBuf, pinned: Pinned) -> Reply<Self> {
-        let tree = watch.bind(&child).map_err(io_error)?;
+        let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        let tree = watch
+            .bind_generation(generation, &child)
+            .map_err(io_error)?;
         Ok(Self {
             child,
             tree,
-            generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+            generation,
             deadline: Duration::from_secs(60),
             replay: None,
             resume_origin: None,
@@ -1004,13 +1007,57 @@ impl Worker {
         Ok(facts)
     }
     pub async fn report_preview(&mut self, input: Value) -> Reply<Value> {
+        self.report_preview_mode(input, true).await
+    }
+    pub async fn report_preview_mode(&mut self, input: Value, auto_grid: bool) -> Reply<Value> {
         let normalized = self.normalize(input, false).await?;
-        let mut snap = self.preview(normalized, true).await?;
+        let mut snap = self.preview(normalized, auto_grid).await?;
         let flows = self.inlet_flows(&snap["config"], false).await?;
         snap["grid"] = json!({"actual_shape":snap["grid"]["actual_shape"],"cell_count":snap["grid"]["cell_count"]});
         snap["flows"] = flows;
         snap["report"] = json!({"warnings":snap["report"]["warnings"]});
         Ok(snap)
+    }
+    pub fn job_id(&self) -> Option<&str> {
+        self.job["job_id"].as_str()
+    }
+    pub async fn cancel_job(&mut self, expected_job_id: &str) -> Reply<Option<Value>> {
+        if self.job["job_id"].as_str() != Some(expected_job_id) {
+            return Ok(None);
+        }
+        self.control("cancel").await.map(Some)
+    }
+    pub async fn prepare_sweep_point(&mut self, snapshot: &Value, auto_grid: bool) -> Reply<()> {
+        if self.close_prompt().is_some() {
+            return Err("请先处理当前计算任务".into());
+        }
+        if self
+            .report_preview_mode(snapshot["config"].clone(), auto_grid)
+            .await?
+            != *snapshot
+        {
+            return Err("预检结果发生变化，已终止扫描".into());
+        }
+        self.discard_all().await
+    }
+    pub async fn submit_sweep_prepared(
+        &mut self,
+        key: &str,
+        thread: &str,
+        snapshot: &Value,
+    ) -> Reply<Value> {
+        if self.close_prompt().is_some() {
+            return Err("请先处理当前计算任务".into());
+        }
+        self.report = snapshot["report"].clone();
+        self.submit_key(
+            json!({"kind":"full","config":snapshot["config"],"resolved":snapshot["resolved"],
+            "source":{"kind":"report","id":thread,"label":"报告算例"},"grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},
+            "preflight_warnings":self.report["warnings"]}),
+            None,
+            key.into(),
+        )
+        .await
     }
     pub async fn report_submit(
         &mut self,
@@ -1018,6 +1065,18 @@ impl Worker {
         thread: &str,
         snapshot: &Value,
         abort: Option<&crate::harness::Abort>,
+    ) -> Reply<Value> {
+        self.report_submit_mode(key, thread, snapshot, true, abort, None)
+            .await
+    }
+    pub async fn report_submit_mode(
+        &mut self,
+        key: &str,
+        thread: &str,
+        snapshot: &Value,
+        auto_grid: bool,
+        abort: Option<&crate::harness::Abort>,
+        sweep_gate: Option<&std::sync::Mutex<crate::harness::sweep::SweepLease>>,
     ) -> Reply<Value> {
         if self.close_prompt().is_some() {
             return Err("请先处理当前计算任务".into());
@@ -1041,12 +1100,27 @@ impl Worker {
                 )
                 .await;
         }
-        if self.report_preview(snapshot["config"].clone()).await? != *snapshot {
+        if self
+            .report_preview_mode(snapshot["config"].clone(), auto_grid)
+            .await?
+            != *snapshot
+        {
             return Err("预检结果发生变化，请重新确认".into());
         }
         self.discard_all().await?;
         if let Some(cancel) = abort {
             cancel.check()?
+        }
+        // Re-check freeze and stop atomically right before sending history.submit so
+        // CloseRequested or Stop arriving during preview/discard never dispatches a point.
+        if let Some(gate) = sweep_gate {
+            let lease = gate.lock().unwrap();
+            if lease.stop_requested {
+                return Err(crate::harness::sweep::SWEEP_STOPPED_BEFORE_SUBMIT.into());
+            }
+            if lease.frozen_for_close {
+                return Err(crate::harness::sweep::SWEEP_FROZEN_RETRY.into());
+            }
         }
         self.report = snapshot["report"].clone();
         self.submit_key(json!({"kind":"full","config":snapshot["config"],"resolved":snapshot["resolved"],

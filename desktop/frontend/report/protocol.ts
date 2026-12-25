@@ -15,9 +15,30 @@ export type MemoryView={
   enabled:boolean;content:string;bytes:number;max_bytes:number;digest:string
   health:'ok'|'invalid';warning:string|null;template:string
 }
+export type SweepChangeView={field:string;field_label:string;quote:string}
+export type SweepPointView={
+  index:number;label:string;proposal_hash:string;actual_shape:number[];cell_count:number;warning_count:number;warnings:string[]
+}
+export type SweepProposed={
+  format:'Sweep/v1';phase:'proposed';sweep_id:string;sweep_hash:string
+  base_kind:'preset'|'run';base_label:string;base_preset:string|null;base_run:Reference|null;base_changes?:SweepChangeView[];auto_grid:boolean
+  parameter:string;parameter_label:string;mode:'values'|'linspace';points:SweepPointView[];total_cells:number
+}
+export type SweepApproved={
+  format:'Sweep/v1';phase:'approved';sweep_id:string;sweep_hash:string
+  selected_indices:number[];failure_policy:'stop_on_error'|'continue_on_error';point_requests:string[]
+}
+export type SweepCard={sweep:SweepProposed;sweep_token:string;hash:string;memory_warning?:string}
+export type PointRuntime={
+  index:number;label:string;request_id:string;state:string;job_id:string|null;number:number|null;error:string|null
+}
+export type SweepRuntimeSnapshot={
+  seq:number;sweep_id:string;thread_id:string;generation:number;state:'running'|'stopping'|'completed'|'stopped'|'failed'
+  current_pos:number;total:number;active_job_id:string|null;failure_policy:string;points:PointRuntime[];message:string|null
+}
 export type Card={proposal:ProposalData;token:string;hash:string;memory_warning?:string}
 export type Accepted={job:Job&{number:number};request_id:string;hash:string;proposal_hash:string}
-export type Answer=Card|Accepted|{text:string;hash:string;memory_warning?:string}|{hash:string;compaction:CompactionData;stats:ContextStats}
+export type Answer=Card|SweepCard|Accepted|{text:string;hash:string;memory_warning?:string}|{hash:string;compaction:CompactionData;stats:ContextStats}|{hash:string;runtime:SweepRuntimeSnapshot}
 export type Facts=Reference&{
   format:'RunFacts/v1';result_id:string;result_sha256:string;state:'completed'
   metrics:Record<string,Metric>;eligibility:'eligible'|'rejected'|'unverified'
@@ -64,6 +85,7 @@ export type Block={seq:number}&(
   |{kind:'evidence';set:FactSet}
   |{kind:'binding';binding:Binding}
   |{kind:'proposal';data:ProposalData}
+  |{kind:'sweep';data:SweepProposed;approved?:SweepApproved}
   |{kind:'compaction';data:CompactionData}
 )
 export function project(events:Event[]):Block[]{
@@ -77,6 +99,14 @@ export function project(events:Event[]):Block[]{
     if(kind==='proposal'){
       if(blocks.at(-1)?.kind==='proposal')blocks.pop()
       blocks.push({seq,kind,data})
+    }
+    if(kind==='sweep'){
+      if(data.phase==='proposed'){
+        blocks.push({seq,kind,data})
+      }else if(data.phase==='approved'){
+        const target=[...blocks].reverse().find((b):b is Extract<Block,{kind:'sweep'}>=>b.kind==='sweep'&&b.data.sweep_id===data.sweep_id)
+        if(target)target.approved=data
+      }
     }
     if(kind==='binding')blocks.push({seq,kind,binding:data})
     if(kind==='compaction')blocks.push({seq,kind,data})

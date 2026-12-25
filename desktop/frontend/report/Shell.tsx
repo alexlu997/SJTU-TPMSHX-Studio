@@ -9,6 +9,7 @@ import {Result,type RunProps} from './Result'
 import {Export} from './Export'
 import {Memory} from './Memory'
 import {Settings} from './Settings'
+import {Sweep} from './Sweep'
 import {Composer} from './Composer'
 import {Proposal} from './Proposal'
 import {currentCard,project} from './protocol'
@@ -32,6 +33,9 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
   const log=useRef<HTMLDivElement>(null)
   useEffect(()=>{showRail(false)},[narrow])
   useEffect(()=>{showCompactMenu(false)},[doc?.id,busy])
+  useEffect(()=>{
+    if(flow.sweepTick>0)void rail.refresh(rail.list.visibility,false)
+  },[flow.sweepTick])
   const blocks=useMemo(()=>project(doc?.events??[]),[doc])
   const records=useMemo(()=>(doc?.events??[]).flatMap(e=>e.kind==='figure'&&e.payload?
     [{...JSON.parse(e.payload),seq:e.seq} as FigureRecord]:[]),[doc])
@@ -82,8 +86,12 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
     if(el)Object.defineProperty(el,'decodeStatus',{configurable:true,get:()=>({
       bytes:figures.bytes,slots:figures.size,peakBytes:figures.peakBytes,peakSlots:figures.peakSlots})})
   })
-  const channel={records,queue,request,cancel,hash:doc?.hash??'',enabled:!!session&&!busy&&!flow.card&&!locked&&!head?.inspect,inspect:!!session&&!busy&&!locked}
+  const channel={records,queue,request,cancel,hash:doc?.hash??'',enabled:!!session&&!busy&&!flow.card&&!flow.sweepBusy&&!locked&&!head?.inspect,inspect:!!session&&!busy&&!locked}
   const sets=blocks.flatMap(b=>b.kind==='evidence'?[b.set]:[])
+  const allBindings=blocks.flatMap(b=>b.kind==='binding'?[b.binding]:[])
+  const sweepOnCurrent=flow.sweepBusy&&flow.sweepRuntime?.thread_id===doc?.id
+  const activeProfile=data?.services.find(p=>p.service.provider_id===data.active)
+  const canChat=!!session&&!!activeProfile?.mask&&!!activeProfile.service.model&&!sweepOnCurrent
   const [checked,mark]=useState<Record<string,boolean>>({})
   const [retry,recheck]=useState(0)
   const [focus,locate]=useState<FactRef>()
@@ -174,7 +182,7 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
         {flow.compacting?<button className="rp-compact danger" data-compact-stop onClick={flow.stop}>停止整理</button>:
           <div className="rp-compact-wrap">
             <button className="rp-compact" data-compact aria-expanded={compactMenu}
-              disabled={busy||!session||!doc||!!head||!!flow.card||locked||!!current.hidden||!!current.health&&current.health!=='ok'||(!flow.contextStats.can_compact_local&&!flow.contextStats.can_compact)}
+              disabled={busy||sweepOnCurrent||!session||!doc||!!head||!!flow.card||locked||!!current.hidden||!!current.health&&current.health!=='ok'||(!flow.contextStats.can_compact_local&&!flow.contextStats.can_compact)}
               title="选择本地零联网归档或显式联网生成摘要" onClick={()=>showCompactMenu(v=>!v)}>整理上下文</button>
             {compactMenu&&(()=>{
               const activeProfile=data?.services.find(p=>p.service.provider_id===data.active)
@@ -224,7 +232,12 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
                 evidence={bindingSet}
                 proof={bindingSet?.runs[0]}
                 focus={bindingSet&&focus?.fact_set_id===bindingSet.id?focus:undefined}
-                seal={!busy&&!locked&&!flow.card&&(!current?.health||current.health==='ok')?flow.seal:undefined} binding={block.binding} entries={rail.list.items} job={job} view={view} control={control}/>
+                seal={!busy&&!sweepOnCurrent&&!locked&&!flow.card&&(!current?.health||current.health==='ok')?flow.seal:undefined} binding={block.binding} entries={rail.list.items} job={job} view={view} control={control}/>
+            }
+            if(block.kind==='sweep'){
+              const activeSweepCard=flow.sweepCard&&doc&&flow.sweepCard.hash===doc.hash&&flow.sweepCard.sweep.sweep_id===block.data.sweep_id?flow.sweepCard:undefined
+              return <Sweep key={key} proposed={block.data} approved={block.approved} card={activeSweepCard}
+                runtime={flow.sweepRuntime} bindings={allBindings} sets={sets} entries={rail.list.items} flow={flow} locked={locked} canChat={canChat}/>
             }
             if(block.kind==='compaction'){
               const c=block.data

@@ -11,9 +11,9 @@ use windows_sys::Win32::System::JobObjects::*;
 // Only the desktop owns this handle. The solver can still join its inner job.
 pub struct Tree(OwnedHandle);
 #[derive(Default)]
-pub struct Watch(Mutex<Weak<Tree>>);
+pub struct Watch(Mutex<(u32, Weak<Tree>)>);
 impl Watch {
-    pub fn bind(&self, child: &Child) -> io::Result<Arc<Tree>> {
+    pub fn bind_generation(&self, generation: u32, child: &Child) -> io::Result<Arc<Tree>> {
         let process = child.raw_handle().ok_or(io::ErrorKind::BrokenPipe)?;
         unsafe {
             let handle = CreateJobObjectW(null(), null());
@@ -33,14 +33,31 @@ impl Watch {
             {
                 return Err(io::Error::last_os_error());
             }
-            *self.0.lock().unwrap() = Arc::downgrade(&tree);
+            *self.0.lock().unwrap() = (generation, Arc::downgrade(&tree));
             Ok(tree)
         }
     }
     // Do not wait for the RPC mutex on the timeout path.
     pub fn stop(&self) {
-        if let Some(tree) = self.0.lock().unwrap().upgrade() {
+        if let Some(tree) = self.0.lock().unwrap().1.upgrade() {
             tree.stop()
+        }
+    }
+    /// Atomically verify generation and upgrade the pinned Tree inside the Watch lock so
+    /// stale-generation cleanup can never terminate a newer generation's worker tree.
+    pub fn stop_generation(&self, expected: u32) -> bool {
+        let tree = {
+            let guard = self.0.lock().unwrap();
+            if guard.0 != expected {
+                return false;
+            }
+            guard.1.upgrade()
+        };
+        if let Some(tree) = tree {
+            tree.stop();
+            true
+        } else {
+            false
         }
     }
 }
@@ -103,8 +120,8 @@ mod tests {
         };
         let (mut a, mut b) = (spawn(), spawn());
         let watch = Watch::default();
-        let first = watch.bind(&a).unwrap();
-        let second = Watch::default().bind(&b).unwrap();
+        let first = watch.bind_generation(1, &a).unwrap();
+        let second = Watch::default().bind_generation(2, &b).unwrap();
         a.stdin
             .as_mut()
             .unwrap()
@@ -118,7 +135,10 @@ mod tests {
             }
         };
         timeout(Duration::from_secs(3), wait_for(2)).await.unwrap();
-        watch.stop();
+        // Wrong generation must never stop the active tree.
+        assert!(!watch.stop_generation(2));
+        assert_eq!(active(group), 2);
+        assert!(watch.stop_generation(1));
         timeout(Duration::from_secs(3), a.wait())
             .await
             .unwrap()

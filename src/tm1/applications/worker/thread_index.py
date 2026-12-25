@@ -18,15 +18,177 @@ _SCHEMA = ('CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,utc_ms INTEGER,s
 _LIMIT = 16 * 1024 * 1024
 _COMPACTION_KEYS = frozenset(('format', 'first_kept_seq', 'evidence_seqs', 'summary',
                               'tokens_before', 'trigger', 'mode'))
+_SWEEP_PROPOSED_KEYS = frozenset(('format', 'phase', 'sweep_id', 'sweep_hash', 'base_kind',
+                                  'base_label', 'base_preset', 'base_run', 'base_changes',
+                                  'auto_grid', 'parameter', 'parameter_label', 'mode',
+                                  'points', 'total_cells'))
+_SWEEP_APPROVED_KEYS = frozenset(('format', 'phase', 'sweep_id', 'sweep_hash',
+                                  'selected_indices', 'failure_policy', 'point_requests'))
+_SWEEP_POINT_KEYS = frozenset(('index', 'label', 'proposal_hash', 'actual_shape',
+                               'cell_count', 'warning_count', 'warnings'))
+_SWEEP_CHANGE_KEYS = frozenset(('field', 'field_label', 'quote'))
+_SWEEP_BASE_RUN_KEYS = frozenset(('number', 'job_id', 'row_version', 'expected_result_id', 'expected_sha256'))
+_SWEEP_POINT_APPROVED_KEYS = frozenset(('proposal_hash', 'request_id', 'automatic'))
+_SWEEP_PRESETS = frozenset(('air-2d', 'air-3d', 'shanghai-2d', 'shanghai-3d'))
+_SWEEP_FIELDS = frozenset(('a_temperature', 'b_temperature', 'a_velocity', 'b_velocity',
+                           'a_mass', 'b_mass', 'a_pressure', 'b_pressure', 'a_fluid',
+                           'b_fluid', 'cell', 'wall', 'topology'))
+_MAX_SAFE_INT = (1 << 53) - 1
 _UNSAFE_TOKENS = ('sk-', 'bearer ', 'basic ', 'api_key', 'api-key', 'apikey', 'authorization:',
                   'reasoning_content', 'file:', '\\', ':/', '../', '/users/', '/home/',
                   '/tmp/', '/mnt/', '/var/', '/etc/', '/proc/', '/v1/runs/')
 
 
+def _is_hex64(value):
+    return type(value) is str and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+
+def _is_safe_pos_int(value):
+    return type(value) is int and 1 <= value <= _MAX_SAFE_INT
+
+
+def _utf8_len(value):
+    return len(value.encode('utf-8'))
+
+
+def _check_sweep_base_run(ref):
+    if not isinstance(ref, dict) or frozenset(ref) != _SWEEP_BASE_RUN_KEYS:
+        raise ValueError
+    if not _is_safe_pos_int(ref['number']) or not _is_safe_pos_int(ref['row_version']):
+        raise ValueError
+    jid = ref['job_id']
+    if type(jid) is not str or not _UUID_RE.fullmatch(jid):
+        raise ValueError
+    exp_id = ref['expected_result_id']
+    if exp_id is not None and (type(exp_id) is not str or not _UUID_RE.fullmatch(exp_id)):
+        raise ValueError
+    exp_sha = ref['expected_sha256']
+    if exp_sha is not None and not _is_hex64(exp_sha):
+        raise ValueError
+
+
+def _check_sweep(payload, proposed_sweeps, approved_sweeps, used_reqs, sweep_point_slots):
+    if payload.get('format') != 'Sweep/v1':
+        raise ValueError
+    phase = payload.get('phase')
+    sweep_id = payload.get('sweep_id')
+    sweep_hash = payload.get('sweep_hash')
+    if type(sweep_id) is not str or not _UUID_RE.fullmatch(sweep_id) or not _is_hex64(sweep_hash):
+        raise ValueError
+    if phase == 'proposed':
+        if frozenset(payload) != _SWEEP_PROPOSED_KEYS or sweep_id in proposed_sweeps:
+            raise ValueError
+        base_kind = payload['base_kind']
+        base_preset = payload['base_preset']
+        base_run = payload['base_run']
+        if base_kind == 'preset':
+            if base_preset not in _SWEEP_PRESETS or base_run is not None or payload['auto_grid'] is not True:
+                raise ValueError
+        elif base_kind == 'run':
+            if base_preset is not None or payload['auto_grid'] is not False:
+                raise ValueError
+            _check_sweep_base_run(base_run)
+        else:
+            raise ValueError
+        if (type(payload['base_label']) is not str or not 0 < _utf8_len(payload['base_label']) <= 64
+                or not _safe_text(payload['base_label'])
+                or payload['parameter'] not in _SWEEP_FIELDS
+                or type(payload['parameter_label']) is not str
+                or not 0 < _utf8_len(payload['parameter_label']) <= 32
+                or not _safe_text(payload['parameter_label'])
+                or payload['mode'] not in ('values', 'linspace')
+                or not _is_safe_pos_int(payload['total_cells'])):
+            raise ValueError
+        base_changes = payload['base_changes']
+        if type(base_changes) is not list or len(base_changes) > len(_SWEEP_FIELDS):
+            raise ValueError
+        seen_change_fields = set()
+        for ch in base_changes:
+            if not isinstance(ch, dict) or frozenset(ch) != _SWEEP_CHANGE_KEYS:
+                raise ValueError
+            if (ch['field'] not in _SWEEP_FIELDS
+                    or ch['field'] == payload['parameter']
+                    or ch['field'] in seen_change_fields
+                    or type(ch['field_label']) is not str or not 0 < _utf8_len(ch['field_label']) <= 32
+                    or not _safe_text(ch['field_label'])
+                    or type(ch['quote']) is not str or not 0 < _utf8_len(ch['quote']) <= 64
+                    or not _safe_text(ch['quote'])):
+                raise ValueError
+            seen_change_fields.add(ch['field'])
+        points = payload['points']
+        if type(points) is not list or not 2 <= len(points) <= 8:
+            raise ValueError
+        seen_hashes = set()
+        point_hashes = []
+        cell_sum = 0
+        for expected_idx, pt in enumerate(points):
+            if not isinstance(pt, dict) or frozenset(pt) != _SWEEP_POINT_KEYS:
+                raise ValueError
+            ph = pt['proposal_hash']
+            label = pt['label']
+            shape = pt['actual_shape']
+            cells = pt['cell_count']
+            warnings = pt['warnings']
+            wcount = pt['warning_count']
+            if (type(pt['index']) is not int or pt['index'] != expected_idx
+                    or not _is_hex64(ph) or ph in seen_hashes
+                    or type(label) is not str or not 0 < _utf8_len(label) <= 64 or not _safe_text(label)
+                    or type(shape) is not list or len(shape) not in (2, 3)
+                    or not all(_is_safe_pos_int(d) for d in shape)
+                    or not _is_safe_pos_int(cells)
+                    or type(warnings) is not list or type(wcount) is not int or wcount != len(warnings)
+                    or any(type(w) is not str or _utf8_len(w) > 512 or not _safe_text(w) for w in warnings)):
+                raise ValueError
+            prod = 1
+            for d in shape:
+                prod *= d
+            if prod != cells:
+                raise ValueError
+            cell_sum += cells
+            seen_hashes.add(ph)
+            point_hashes.append(ph)
+        if cell_sum != payload['total_cells']:
+            raise ValueError
+        proposed_sweeps[sweep_id] = (sweep_hash, point_hashes)
+    elif phase == 'approved':
+        if frozenset(payload) != _SWEEP_APPROVED_KEYS or sweep_id in approved_sweeps:
+            raise ValueError
+        if sweep_id not in proposed_sweeps:
+            raise ValueError
+        expected_hash, point_hashes = proposed_sweeps[sweep_id]
+        point_count = len(point_hashes)
+        if sweep_hash != expected_hash:
+            raise ValueError
+        if payload['failure_policy'] not in ('stop_on_error', 'continue_on_error'):
+            raise ValueError
+        indices = payload['selected_indices']
+        reqs = payload['point_requests']
+        if type(indices) is not list or not 2 <= len(indices) <= point_count:
+            raise ValueError
+        if type(reqs) is not list or len(reqs) != len(indices):
+            raise ValueError
+        prev = -1
+        seen_reqs = set()
+        for idx, req_id in zip(indices, reqs):
+            if type(idx) is not int or idx <= prev or idx >= point_count:
+                raise ValueError
+            if (type(req_id) is not str or not _UUID_RE.fullmatch(req_id)
+                    or req_id in seen_reqs or req_id in used_reqs):
+                raise ValueError
+            seen_reqs.add(req_id)
+            prev = idx
+        for idx, req_id in zip(indices, reqs):
+            sweep_point_slots[req_id] = point_hashes[idx]
+        used_reqs.update(seen_reqs)
+        approved_sweeps.add(sweep_id)
+    else:
+        raise ValueError
+
+
 def _safe_text(text):
     if any((ord(c) < 32 or 127 <= ord(c) <= 159) and c not in '\t\n\r' for c in text):
         return False
-    normalized = ' '.join(text.lower().split())
+    normalized = ' '.join(text.split()).lower()
     return not any(token in normalized for token in _UNSAFE_TOKENS)
 
 
@@ -75,6 +237,11 @@ def _scan(file, ident):
     title = None
     evidence_seqs = set()
     prev_kept = 2
+    proposed_sweeps = {}
+    approved_sweeps = set()
+    used_sweep_reqs = set()
+    sweep_point_slots = {}
+    seen_sweep_approved_reqs = set()
     while line := file.readline(524290):
         size += len(line)
         if size > _LIMIT or len(line) > 524289:
@@ -85,7 +252,8 @@ def _scan(file, ident):
         event = record['event']
         version = event['schema_version']
         kind = event['kind']
-        known_version = (3 if kind == 'compaction'
+        known_version = (4 if kind == 'sweep'
+                         else 3 if kind == 'compaction'
                          else 2 if kind in ('evidence', 'figure')
                          else 1 if kind in ('created', 'hidden', 'restored', 'user', 'assistant', 'proposal',
                                             'approved', 'tool', 'binding', 'error', 'cancelled', 'title')
@@ -99,8 +267,8 @@ def _scan(file, ident):
         else:
             fields += ('payload',)
             if not seq or hidden or kind not in ('user', 'assistant', 'proposal', 'approved', 'tool',
-                                                 'binding', 'compaction', 'error', 'cancelled', 'title', 'evidence',
-                                                 'figure'):
+                                                 'binding', 'compaction', 'sweep', 'error', 'cancelled',
+                                                 'title', 'evidence', 'figure'):
                 raise ValueError
             payload = json.loads(event['payload'], object_pairs_hook=_payload_fields)
             _compact(payload)
@@ -112,12 +280,28 @@ def _scan(file, ident):
                     title = '工况对比'
             elif kind == 'compaction':
                 prev_kept = _check_compaction(payload, seq + 1, prev_kept, evidence_seqs)
+            elif kind == 'approved':
+                req_id = payload.get('request_id')
+                if type(req_id) is str:
+                    if req_id in sweep_point_slots:
+                        if (frozenset(payload) != _SWEEP_POINT_APPROVED_KEYS
+                                or payload['proposal_hash'] != sweep_point_slots[req_id]
+                                or payload['automatic'] is not False
+                                or req_id in seen_sweep_approved_reqs):
+                            raise ValueError
+                        seen_sweep_approved_reqs.add(req_id)
+                    used_sweep_reqs.add(req_id)
+            elif kind == 'sweep':
+                _check_sweep(payload, proposed_sweeps, approved_sweeps, used_sweep_reqs, sweep_point_slots)
             elif kind == 'title':
                 title = payload['text']
                 if type(title) is not str or not 0 < len(title) <= 36 or any(
                         ord(c) < 32 or 127 <= ord(c) <= 159 for c in title):
                     raise ValueError
-        expected_version = 3 if kind == 'compaction' else 2 if kind in ('evidence', 'figure') else 1
+        expected_version = (4 if kind == 'sweep'
+                            else 3 if kind == 'compaction'
+                            else 2 if kind in ('evidence', 'figure')
+                            else 1)
         if (type(version) is not int or version != expected_version or tuple(record) != ('event', 'hash')
                 or tuple(event) != fields or event['thread_id'] != ident
                 or type(event['seq']) is not int or event['seq'] != seq + 1

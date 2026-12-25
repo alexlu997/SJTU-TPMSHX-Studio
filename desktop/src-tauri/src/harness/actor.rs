@@ -2,14 +2,17 @@ use super::{
     compaction, journal, ledger, memory,
     openai::Usage,
     profile::{Config, Settings},
+    sweep::{self, ApprovedSweep, SweepGate},
     transport, vault,
 };
 use crate::{engine::Reply, workspace::paths, Session};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use tauri::State;
+use tauri::{Manager, State};
 use tokio::sync::{Mutex, MutexGuard};
+
+const SWEEP_BUSY: &str = "当前报告正在执行参数扫描，请等待完成或先停止扫描";
 
 #[derive(Clone, Debug)]
 struct ThreadUsage {
@@ -24,6 +27,7 @@ struct ThreadUsage {
 pub struct HarnessActor {
     foreground: Mutex<()>,
     threads: Mutex<Gate>,
+    sweeps: Mutex<SweepGate>,
     asset_reads: tokio::sync::RwLock<()>,
     pending_figure: Mutex<Option<PendingFigure>>,
     current: std::sync::Mutex<Option<(String, Abort)>>,
@@ -66,16 +70,24 @@ pub async fn report_threads(
         ThreadAction::Create => journal::create(&root)?,
         ThreadAction::Open { id, hash } => journal::access(&root, &id, &hash, None)?,
         ThreadAction::Visibility { id, hash, hidden } => {
+            if session.sweep.lock().unwrap().active_thread() == Some(id.as_str()) {
+                return Err(SWEEP_BUSY.into());
+            }
             actor.pending_figure.lock().await.take();
             gate.forget(&id);
+            actor.sweeps.lock().await.forget(&id);
             if hidden {
                 actor.usage.lock().unwrap().remove(&id);
             }
             journal::access(&root, &id, &hash, Some(hidden))?
         }
         ThreadAction::Clear { id, hash } => {
+            if session.sweep.lock().unwrap().active_thread() == Some(id.as_str()) {
+                return Err(SWEEP_BUSY.into());
+            }
             actor.pending_figure.lock().await.take();
             gate.forget(&id);
+            actor.sweeps.lock().await.forget(&id);
             actor.usage.lock().unwrap().remove(&id);
             drop(worker);
             let _readers = actor.asset_reads.write().await;
@@ -301,13 +313,14 @@ impl Turn<'_> {
             bytes: 0,
             warning: None,
         };
-        self.run_tracked(row, gate, msg, None, None, &empty_mem)
+        self.run_tracked(row, gate, None, msg, None, None, &empty_mem)
             .await
     }
     async fn run_tracked(
         &self,
         row: &mut Summary,
         gate: &mut Gate,
+        sweeps: Option<&Mutex<SweepGate>>,
         msg: &Message,
         prior_prompt_tokens: Option<u64>,
         usage_out: Option<&std::sync::Mutex<HashMap<String, ThreadUsage>>>,
@@ -327,6 +340,9 @@ impl Turn<'_> {
         }
         let prior = gate.peek(row, self.generation).cloned();
         gate.forget(&row.id);
+        if let Some(sg) = sweeps {
+            sg.lock().await.forget(&row.id);
+        }
 
         // Auto-compact before recording the new turn if active context hits threshold.
         let before = context::preview(row, loaded_memory.snapshot.as_ref())?;
@@ -489,6 +505,18 @@ impl Turn<'_> {
                     answer.follow(&mut input, &self.entry.service, &result)?;
                     continue;
                 }
+                Outcome::SweepCard(plan) => {
+                    // Sweeps ALWAYS require explicit human approval; never auto-submit.
+                    drop(input);
+                    drop(answer);
+                    let sg = sweeps.ok_or(super::IO)?;
+                    journal::record(self.root, row, Kind::Sweep, plan.event_payload())?;
+                    let mut view = sg.lock().await.offer(row, self.generation, plan)?;
+                    if let Some(w) = &loaded_memory.warning {
+                        view["memory_warning"] = json!(w);
+                    }
+                    return Ok(view);
+                }
                 Outcome::Card(p) => p,
                 Outcome::Submit => prior.clone().ok_or(policy::DENIED)?,
             };
@@ -497,11 +525,8 @@ impl Turn<'_> {
             drop(answer);
             let auto = msg.direct
                 && prior.is_none()
-                && policy::automatic_with_memory(
-                    &proposal,
-                    &msg.text,
-                    loaded_memory.snapshot.is_some(),
-                );
+                && !self.session.sweep.lock().unwrap().is_active()
+                && sweep::allow_single_auto(&proposal, &msg.text, loaded_memory.snapshot.is_some());
             let mut view = offer(self.root, row, gate, self.generation, proposal)?;
             if !auto {
                 if let Some(w) = &loaded_memory.warning {
@@ -552,6 +577,9 @@ pub async fn report_send(
     message: Message,
 ) -> Reply<Value> {
     let (_slot, mut gate) = actor.command().await?;
+    if session.sweep.lock().unwrap().active_thread() == Some(message.id.as_str()) {
+        return Err(SWEEP_BUSY.into());
+    }
     let slot = actor.begin(message.request_id.clone())?;
     drop(session.current(generation).await?);
     let (entry, key) = actor.credentials(&message.provider_id).await?;
@@ -596,6 +624,7 @@ pub async fn report_send(
         .run_tracked(
             &mut row,
             &mut gate,
+            Some(&actor.sweeps),
             &message,
             prior_prompt,
             Some(&actor.usage),
@@ -630,6 +659,9 @@ pub async fn report_edit(
     changes: Vec<Change>,
 ) -> Reply<Value> {
     let (_slot, mut gate) = actor.command().await?;
+    if session.sweep.lock().unwrap().active_thread() == Some(id.as_str()) {
+        return Err(SWEEP_BUSY.into());
+    }
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
     let prior = gate
@@ -653,10 +685,970 @@ pub async fn report_approve(
     token: String,
 ) -> Reply<Value> {
     let (_slot, mut gate) = actor.command().await?;
+    if session.sweep.lock().unwrap().is_active() {
+        return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
+    }
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
     let intent = gate.consume(&row, generation, &proposal_hash, &token, false)?;
     submission::submit(&session, generation, &root, &mut row, intent, None).await
+}
+
+fn emit_sweep_progress(app: &tauri::AppHandle, snap: &sweep::SweepRuntimeSnapshot) {
+    let _ = app.emit("sweep-progress", json!(snap));
+}
+
+async fn wait_if_frozen(session: &Session) -> bool {
+    loop {
+        let (frozen, stop) = {
+            let lease = session.sweep.lock().unwrap();
+            (lease.frozen_for_close, lease.stop_requested)
+        };
+        if stop {
+            return true;
+        }
+        if !frozen {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+struct SubmittingGuard<'a>(&'a std::sync::Mutex<sweep::SweepLease>);
+impl Drop for SubmittingGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut lease) = self.0.lock() {
+            lease.submitting = false;
+        }
+    }
+}
+
+/// Cancel a worker job under an absolute tokio Instant deadline covering lock acquisition,
+/// cancel/status RPCs, and backoff sleep; on expiry, terminate the worker process and clear prompt.
+async fn settle_cancelled_worker(
+    session: &Session,
+    generation: u32,
+    expected_job_id: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    loop {
+        let step = tokio::time::timeout_at(deadline, async {
+            match session.current(generation).await {
+                Ok(mut w) => {
+                    if w.close_prompt().is_none() {
+                        session.clear_prompt_generation(generation);
+                        return true;
+                    }
+                    let cancel_res = match expected_job_id {
+                        Some(jid) => w.cancel_job(jid).await,
+                        None => w.control("cancel").await.map(Some),
+                    };
+                    session.set_prompt(generation, w.close_prompt());
+                    if let Ok(Some(st)) = cancel_res {
+                        let st_name = st["state"].as_str().unwrap_or("");
+                        if !matches!(st_name, "submitted" | "running") {
+                            return true;
+                        }
+                    }
+                    if !w.alive() || w.close_prompt().is_none() {
+                        session.set_prompt(generation, w.close_prompt());
+                        return true;
+                    }
+                    false
+                }
+                Err(_) => {
+                    session.clear_prompt_generation(generation);
+                    true
+                }
+            }
+        })
+        .await;
+        match step {
+            Ok(true) => return true,
+            Ok(false) => {
+                if tokio::time::timeout_at(
+                    deadline,
+                    tokio::time::sleep(std::time::Duration::from_millis(250)),
+                )
+                .await
+                .is_err()
+                {
+                    session.force_terminate_generation(generation).await;
+                    return false;
+                }
+            }
+            Err(_) => {
+                session.force_terminate_generation(generation).await;
+                return false;
+            }
+        }
+    }
+}
+
+async fn run_sweep_background(app: tauri::AppHandle, approved: ApprovedSweep) {
+    let session = app.state::<Session>();
+    let actor = app.state::<HarnessActor>();
+    let root = paths().v1.join("threads");
+    let thread_id = approved.thread_id.clone();
+    let generation = approved.generation;
+    let auto_grid = approved.plan.auto_grid;
+    let continue_on_err = approved.failure_policy == "continue_on_error";
+    let stop_notify = session.sweep.lock().unwrap().stop_notify.clone();
+
+    let mut final_state = "completed";
+    let mut final_msg: Option<String> = None;
+
+    enum SubmitStep {
+        Submitted(
+            String,
+            u64,
+            bool,
+            Option<tokio::time::Instant>,
+            Option<String>,
+        ),
+        Stopped,
+        Failed(String),
+    }
+
+    for (pos, (&pt_idx, req_id)) in approved
+        .selected_indices
+        .iter()
+        .zip(approved.point_requests.iter())
+        .enumerate()
+    {
+        if wait_if_frozen(&session).await {
+            final_state = "stopped";
+            break;
+        }
+
+        let point = &approved.plan.points[pt_idx];
+        {
+            let snap = {
+                let mut lease = session.sweep.lock().unwrap();
+                if let Some(a) = lease.active.as_mut() {
+                    a.current_pos = pos;
+                    a.active_job_id = None;
+                    a.points[pos].state = "running".into();
+                }
+                lease.bump()
+            };
+            if let Some(s) = snap {
+                emit_sweep_progress(&app, &s);
+            }
+        }
+
+        // Step 1-3 combined in one short critical section (canonical lock order:
+        // actor.threads -> session.worker -> session.sweep, NEVER held while polling/sleeping):
+        //   1) prepare_sweep_point (re-preview + discard stale draft)
+        //   2) read-only journal::open_latest + verify_approved_point
+        //   3) atomically check stop/freeze AFTER all read checks and enter explicit `submitting` state
+        //      so stop/freeze during preview or journal reads NEVER writes Approved or submits
+        //   4) write per-point Kind::Approved (validated strictly per slot) -> submit_sweep_prepared
+        //   5) clear `submitting`, publish active_job_id, cancel immediately if stopped (with latched deadline),
+        //      drop w, write Binding.
+        let submit_step = loop {
+            if wait_if_frozen(&session).await {
+                break SubmitStep::Stopped;
+            }
+            let _gate = actor.threads.lock().await;
+            let mut w = match session.current(generation).await {
+                Ok(w) => w,
+                Err(e) => break SubmitStep::Failed(e),
+            };
+            if let Err(e) = w.prepare_sweep_point(&point.snapshot, auto_grid).await {
+                drop(w);
+                break SubmitStep::Failed(e);
+            }
+            let mut row = match journal::open_latest(&root, &thread_id) {
+                Ok(r) => r,
+                Err(e) => {
+                    drop(w);
+                    break SubmitStep::Failed(e);
+                }
+            };
+            if let Err(e) = sweep::verify_approved_point(
+                &row,
+                &approved.plan.sweep_id,
+                &approved.plan.sweep_hash,
+                pos,
+                pt_idx,
+                &point.view.proposal_hash,
+                req_id,
+            ) {
+                drop(w);
+                break SubmitStep::Failed(e);
+            }
+            // Mutual exclusion gate AFTER preview and journal verification, BEFORE writing Approved or submitting.
+            let (stop_now, frozen_now) = {
+                let mut lease = session.sweep.lock().unwrap();
+                if lease.stop_requested {
+                    (true, false)
+                } else if lease.frozen_for_close {
+                    (false, true)
+                } else {
+                    lease.submitting = true;
+                    (false, false)
+                }
+            };
+            if stop_now {
+                drop(w);
+                break SubmitStep::Stopped;
+            }
+            if frozen_now {
+                drop(w);
+                drop(_gate);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            let submitting_guard = SubmittingGuard(&session.sweep);
+            if let Err(e) = journal::record(
+                &root,
+                &mut row,
+                Kind::Approved,
+                json!({
+                    "proposal_hash": point.view.proposal_hash,
+                    "request_id": req_id,
+                    "automatic": false
+                }),
+            ) {
+                drop(submitting_guard);
+                drop(w);
+                break SubmitStep::Failed(e);
+            }
+            session.set_prompt(generation, Some(crate::engine::RUNNING_CLOSE));
+            // Bound submit_sweep_prepared by the stop_deadline latched in request_stop so a slow
+            // submit RPC cannot overshoot the cancel deadline, and keep the pinned future in an
+            // inner scope so it drops (releasing `w` cleanly) before any force_terminate_generation.
+            let submit_outcome = {
+                let stop_sub = stop_notify.notified();
+                tokio::pin!(stop_sub);
+                stop_sub.as_mut().enable();
+                let pre_dl = session.sweep.lock().unwrap().stop_deadline;
+                let sub_fut = w.submit_sweep_prepared(req_id, &thread_id, &point.snapshot);
+                tokio::pin!(sub_fut);
+                if let Some(dl) = pre_dl {
+                    tokio::time::timeout_at(dl, &mut sub_fut).await
+                } else {
+                    tokio::select! {
+                        r = &mut sub_fut => Ok(r),
+                        _ = &mut stop_sub => {
+                            let dl = session
+                                .sweep
+                                .lock()
+                                .unwrap()
+                                .stop_deadline
+                                .unwrap_or_else(|| {
+                                    tokio::time::Instant::now() + std::time::Duration::from_secs(10)
+                                });
+                            tokio::time::timeout_at(dl, &mut sub_fut).await
+                        }
+                    }
+                }
+            };
+            let res = match submit_outcome {
+                Ok(r) => {
+                    session.set_prompt(generation, w.close_prompt());
+                    r
+                }
+                Err(_) => {
+                    let msg = "取消任务超时，已终止后台求解进程".to_string();
+                    session.sweep.lock().unwrap().stop_error = Some(msg.clone());
+                    drop(submitting_guard);
+                    drop(w);
+                    drop(_gate);
+                    session.force_terminate_generation(generation).await;
+                    break SubmitStep::Failed(msg);
+                }
+            };
+            match res {
+                Ok(job) => {
+                    let job_id = job["id"].as_str().unwrap_or("").to_owned();
+                    let number = job["number"].as_u64().unwrap_or(0);
+                    if !super::valid_id(&job_id) || number == 0 {
+                        let dl = session
+                            .sweep
+                            .lock()
+                            .unwrap()
+                            .stop_deadline
+                            .unwrap_or_else(|| {
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(10)
+                            });
+                        drop(submitting_guard);
+                        drop(w);
+                        drop(_gate);
+                        // Enforce strict 10s absolute deadline covering lock + cancel RPCs + sleep.
+                        if !settle_cancelled_worker(&session, generation, None, dl).await {
+                            session.sweep.lock().unwrap().stop_error =
+                                Some("取消任务超时，已终止后台求解进程".into());
+                        }
+                        break SubmitStep::Failed("任务回执异常".into());
+                    }
+                    let (snap, need_cancel, existing_dl) = {
+                        let mut lease = session.sweep.lock().unwrap();
+                        lease.submitting = false;
+                        let need_cancel = lease.stop_requested;
+                        let existing_dl = lease.stop_deadline;
+                        if let Some(a) = lease.active.as_mut() {
+                            a.active_job_id = Some(job_id.clone());
+                            a.points[pos].job_id = Some(job_id.clone());
+                            a.points[pos].number = Some(number);
+                        }
+                        (lease.bump(), need_cancel, existing_dl)
+                    };
+                    drop(submitting_guard);
+                    if let Some(s) = snap {
+                        emit_sweep_progress(&app, &s);
+                    }
+                    let mut cancelled_now = false;
+                    let mut latched_deadline: Option<tokio::time::Instant> = existing_dl;
+                    if need_cancel {
+                        cancelled_now = true;
+                        let dl = *latched_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(10)
+                        });
+                        match tokio::time::timeout_at(dl, w.cancel_job(&job_id)).await {
+                            Ok(_) => {
+                                session.set_prompt(generation, w.close_prompt());
+                            }
+                            Err(_) => {
+                                let msg = "取消任务超时，已终止后台求解进程".to_string();
+                                session.sweep.lock().unwrap().stop_error = Some(msg.clone());
+                                drop(w);
+                                drop(_gate);
+                                session.force_terminate_generation(generation).await;
+                                break SubmitStep::Failed(msg);
+                            }
+                        }
+                    }
+                    // Release worker BEFORE writing Binding so report_sweep_stop can cancel immediately.
+                    drop(w);
+                    let binding_err = {
+                        let already_bound = row.events.iter().any(|e| {
+                            e.kind == Kind::Binding
+                                && journal::data(e)
+                                    .ok()
+                                    .is_some_and(|b| b["request_id"] == *req_id)
+                        });
+                        if already_bound {
+                            None
+                        } else {
+                            journal::record(
+                                &root,
+                                &mut row,
+                                Kind::Binding,
+                                json!({"request_id": req_id, "job_id": job_id, "number": number}),
+                            )
+                            .err()
+                        }
+                    };
+                    break SubmitStep::Submitted(
+                        job_id,
+                        number,
+                        cancelled_now,
+                        latched_deadline,
+                        binding_err,
+                    );
+                }
+                Err(e) => {
+                    drop(submitting_guard);
+                    drop(w);
+                    break SubmitStep::Failed(e);
+                }
+            }
+        };
+
+        let (job_id, number, mut cancel_sent, mut cancel_deadline, binding_failed) =
+            match submit_step {
+                SubmitStep::Submitted(jid, num, c, dl, berr) => (jid, num, c, dl, berr),
+                SubmitStep::Stopped => {
+                    final_state = "stopped";
+                    break;
+                }
+                SubmitStep::Failed(err) => {
+                    let snap = {
+                        let mut lease = session.sweep.lock().unwrap();
+                        if let Some(a) = lease.active.as_mut() {
+                            a.points[pos].state = "failed".into();
+                            a.points[pos].error = Some(err.clone());
+                        }
+                        lease.bump()
+                    };
+                    if let Some(s) = snap {
+                        emit_sweep_progress(&app, &s);
+                    }
+                    final_state = "failed";
+                    final_msg = Some(err);
+                    break;
+                }
+            };
+
+        // Step 4: Poll until confirmed terminal state or worker disconnect. Once cancellation starts
+        // (user stop, binding write error, or poll error), latch ONE absolute 10s deadline and wrap
+        // lock acquisition, sleep, cancel, and status RPCs in `tokio::time::timeout_at(dl, ...)` so
+        // even a slow 60s RPC can never exceed the cancel deadline.
+        let mut poll_err: Option<String> = None;
+        let terminal_state: Result<String, String> = loop {
+            let (stop_now, lease_dl) = {
+                let lease = session.sweep.lock().unwrap();
+                (lease.stop_requested, lease.stop_deadline)
+            };
+            if let Some(dl) = lease_dl {
+                cancel_deadline.get_or_insert(dl);
+            }
+            if binding_failed.is_some() || poll_err.is_some() || stop_now {
+                let dl = *cancel_deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(10)
+                });
+                if !cancel_sent {
+                    cancel_sent = true;
+                    let cancel_step = tokio::time::timeout_at(dl, async {
+                        match session.current(generation).await {
+                            Ok(mut w) => {
+                                let res = w.cancel_job(&job_id).await;
+                                session.set_prompt(generation, w.close_prompt());
+                                Ok(res)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    })
+                    .await;
+                    match cancel_step {
+                        Ok(Ok(Ok(Some(st)))) => {
+                            let st_name = st["state"].as_str().unwrap_or("");
+                            if !matches!(st_name, "submitted" | "running") {
+                                break match poll_err {
+                                    Some(e) => Err(e),
+                                    None => Ok(st_name.to_owned()),
+                                };
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            session.clear_prompt_generation(generation);
+                            break Err(poll_err.unwrap_or(e));
+                        }
+                        Err(_) => {
+                            let msg = poll_err
+                                .unwrap_or_else(|| "取消任务超时，已终止后台求解进程".into());
+                            session.sweep.lock().unwrap().stop_error = Some(msg.clone());
+                            session.force_terminate_generation(generation).await;
+                            break Err(msg);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Backoff sleep bounded by cancel_deadline (or woken immediately by stop_notify).
+            if let Some(dl) = cancel_deadline {
+                if tokio::time::timeout_at(
+                    dl,
+                    tokio::time::sleep(std::time::Duration::from_millis(250)),
+                )
+                .await
+                .is_err()
+                {
+                    let msg = poll_err.unwrap_or_else(|| "取消任务超时，已终止后台求解进程".into());
+                    session.sweep.lock().unwrap().stop_error = Some(msg.clone());
+                    session.force_terminate_generation(generation).await;
+                    break Err(msg);
+                }
+            } else {
+                let sleep_wake = stop_notify.notified();
+                tokio::pin!(sleep_wake);
+                sleep_wake.as_mut().enable();
+                if session.sweep.lock().unwrap().stop_requested {
+                    continue;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    _ = &mut sleep_wake => { continue; }
+                }
+            }
+
+            // Construct, pin, and await `status_fut` INSIDE an inner block so that on timeout
+            // `status_fut` (and its `session.worker` MutexGuard!) is guaranteed dropped BEFORE
+            // `force_terminate_generation` runs.
+            let status_outcome = {
+                let stop_mid = stop_notify.notified();
+                tokio::pin!(stop_mid);
+                stop_mid.as_mut().enable();
+                if cancel_deadline.is_none() {
+                    let lease = session.sweep.lock().unwrap();
+                    if lease.stop_requested {
+                        cancel_deadline = Some(lease.stop_deadline.unwrap_or_else(|| {
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(10)
+                        }));
+                    }
+                }
+                let status_fut = async {
+                    match session.current(generation).await {
+                        Ok(mut w) => {
+                            if w.job_id() != Some(job_id.as_str()) && w.close_prompt().is_none() {
+                                session.clear_prompt_generation(generation);
+                                return (false, Err("任务状态异常中断".to_string()));
+                            }
+                            let res = w.control("status").await;
+                            let busy = w.close_prompt().is_some();
+                            session.set_prompt(generation, w.close_prompt());
+                            (busy, res)
+                        }
+                        Err(e) => {
+                            session.clear_prompt_generation(generation);
+                            (false, Err(e))
+                        }
+                    }
+                };
+                tokio::pin!(status_fut);
+                if let Some(dl) = cancel_deadline {
+                    tokio::time::timeout_at(dl, &mut status_fut).await
+                } else {
+                    tokio::select! {
+                        out = &mut status_fut => Ok(out),
+                        _ = &mut stop_mid => {
+                            let lease_dl = session.sweep.lock().unwrap().stop_deadline;
+                            let dl = *cancel_deadline.get_or_insert_with(|| {
+                                lease_dl.unwrap_or_else(|| {
+                                    tokio::time::Instant::now() + std::time::Duration::from_secs(10)
+                                })
+                            });
+                            tokio::time::timeout_at(dl, &mut status_fut).await
+                        }
+                    }
+                }
+            };
+
+            match status_outcome {
+                Err(_) => {
+                    let msg = poll_err.unwrap_or_else(|| "取消任务超时，已终止后台求解进程".into());
+                    session.sweep.lock().unwrap().stop_error = Some(msg.clone());
+                    session.force_terminate_generation(generation).await;
+                    break Err(msg);
+                }
+                Ok((_, Ok(st))) => {
+                    let st_name = st["state"].as_str().unwrap_or("");
+                    if !matches!(st_name, "submitted" | "running") {
+                        break match poll_err {
+                            Some(e) => Err(e),
+                            None => Ok(st_name.to_owned()),
+                        };
+                    }
+                    if let Some(dl) = cancel_deadline {
+                        if tokio::time::Instant::now() >= dl {
+                            let msg = poll_err
+                                .unwrap_or_else(|| "取消任务超时，已终止后台求解进程".into());
+                            session.sweep.lock().unwrap().stop_error = Some(msg.clone());
+                            session.force_terminate_generation(generation).await;
+                            break Err(msg);
+                        }
+                    }
+                }
+                Ok((still_busy, Err(e))) => {
+                    if poll_err.is_none() {
+                        poll_err = Some(e.clone());
+                    }
+                    if !still_busy {
+                        session.clear_prompt_generation(generation);
+                        break Err(poll_err.unwrap_or(e));
+                    }
+                    let dl = *cancel_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(10)
+                    });
+                    if !settle_cancelled_worker(&session, generation, Some(&job_id), dl).await {
+                        session.sweep.lock().unwrap().stop_error =
+                            Some("取消任务超时，已终止后台求解进程".into());
+                    }
+                    break Err(poll_err.unwrap_or(e));
+                }
+            }
+        };
+
+        if let Some(bind_err) = binding_failed {
+            let snap = {
+                let mut lease = session.sweep.lock().unwrap();
+                if let Some(a) = lease.active.as_mut() {
+                    a.active_job_id = None;
+                    a.points[pos].state = "failed".into();
+                    a.points[pos].error = Some(bind_err.clone());
+                }
+                lease.bump()
+            };
+            if let Some(s) = snap {
+                emit_sweep_progress(&app, &s);
+            }
+            final_state = "failed";
+            final_msg = Some(bind_err);
+            break;
+        }
+
+        let term = match terminal_state {
+            Ok(s) => s,
+            Err(err) => {
+                let snap = {
+                    let mut lease = session.sweep.lock().unwrap();
+                    if let Some(a) = lease.active.as_mut() {
+                        a.active_job_id = None;
+                        a.points[pos].state = "failed".into();
+                        a.points[pos].error = Some(err.clone());
+                    }
+                    lease.bump()
+                };
+                if let Some(s) = snap {
+                    emit_sweep_progress(&app, &s);
+                }
+                final_state = "failed";
+                final_msg = Some(err);
+                break;
+            }
+        };
+
+        match term.as_str() {
+            "completed" => {
+                // Seal FactSet/v1 (origin="binding") and verify write succeeds before marking completed.
+                let facts_res = match session.current(generation).await {
+                    Ok(mut w) => match w.report_lookup(req_id).await {
+                        Ok(hit) if hit["found"] == true => {
+                            let ver = hit["row_version"].as_u64().unwrap_or(0);
+                            let r = Reference {
+                                number,
+                                job_id: job_id.clone(),
+                                row_version: ver,
+                                expected_result_id: None,
+                                expected_sha256: None,
+                            };
+                            r.read(&mut w).await
+                        }
+                        Ok(_) => Err("未查到已完成任务记录".into()),
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+                let seal_res = match facts_res {
+                    Ok(facts_val) => {
+                        let _gate = actor.threads.lock().await;
+                        match journal::open_latest(&root, &thread_id) {
+                            Ok(mut row) => {
+                                if let Err(e) = sweep::verify_approved_point(
+                                    &row,
+                                    &approved.plan.sweep_id,
+                                    &approved.plan.sweep_hash,
+                                    pos,
+                                    pt_idx,
+                                    &point.view.proposal_hash,
+                                    req_id,
+                                ) {
+                                    Err(e)
+                                } else {
+                                    let already_sealed = row.events.iter().any(|e| {
+                                        e.kind == Kind::Evidence
+                                            && journal::data(e).ok().is_some_and(|set| {
+                                                set["origin"] == "binding"
+                                                    && set["runs"][0]["job_id"] == job_id
+                                            })
+                                    });
+                                    if already_sealed {
+                                        Ok(())
+                                    } else {
+                                        document::record(
+                                            &root,
+                                            &mut row,
+                                            vec![facts_val],
+                                            "binding",
+                                        )
+                                        .map(|_| ())
+                                    }
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                match seal_res {
+                    Ok(()) => {
+                        let snap = {
+                            let mut lease = session.sweep.lock().unwrap();
+                            if let Some(a) = lease.active.as_mut() {
+                                a.active_job_id = None;
+                                a.points[pos].state = "completed".into();
+                            }
+                            lease.bump()
+                        };
+                        if let Some(s) = snap {
+                            emit_sweep_progress(&app, &s);
+                        }
+                    }
+                    Err(err) => {
+                        let snap = {
+                            let mut lease = session.sweep.lock().unwrap();
+                            if let Some(a) = lease.active.as_mut() {
+                                a.active_job_id = None;
+                                a.points[pos].state = "failed".into();
+                                a.points[pos].error = Some(err.clone());
+                            }
+                            lease.bump()
+                        };
+                        if let Some(s) = snap {
+                            emit_sweep_progress(&app, &s);
+                        }
+                        if !continue_on_err {
+                            final_state = "failed";
+                            final_msg = Some(err);
+                            break;
+                        }
+                    }
+                }
+            }
+            "paused" => {
+                // Preserve checkpoint and terminate the remaining sweep queue cleanly.
+                let snap = {
+                    let mut lease = session.sweep.lock().unwrap();
+                    if let Some(a) = lease.active.as_mut() {
+                        a.active_job_id = None;
+                        a.points[pos].state = "paused".into();
+                    }
+                    lease.bump()
+                };
+                if let Some(s) = snap {
+                    emit_sweep_progress(&app, &s);
+                }
+                final_state = "stopped";
+                final_msg = Some("当前算例已暂停，已保留检查点并结束后续扫描点".into());
+                break;
+            }
+            "cancelled" => {
+                let snap = {
+                    let mut lease = session.sweep.lock().unwrap();
+                    if let Some(a) = lease.active.as_mut() {
+                        a.active_job_id = None;
+                        a.points[pos].state = "cancelled".into();
+                    }
+                    lease.bump()
+                };
+                if let Some(s) = snap {
+                    emit_sweep_progress(&app, &s);
+                }
+                final_state = "stopped";
+                break;
+            }
+            _ => {
+                let msg = format!("第 {} 点求解未完成（状态：{term}）", pos + 1);
+                let snap = {
+                    let mut lease = session.sweep.lock().unwrap();
+                    if let Some(a) = lease.active.as_mut() {
+                        a.active_job_id = None;
+                        a.points[pos].state = "failed".into();
+                        a.points[pos].error = Some(msg.clone());
+                    }
+                    lease.bump()
+                };
+                if let Some(s) = snap {
+                    emit_sweep_progress(&app, &s);
+                }
+                if !continue_on_err {
+                    final_state = "failed";
+                    final_msg = Some(msg);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Mark remaining queued points as cancelled and publish final sweep state with bumped seq.
+    let final_snap = {
+        let mut lease = session.sweep.lock().unwrap();
+        lease.frozen_for_close = false;
+        lease.stop_requested = false;
+        lease.submitting = false;
+        lease.stop_deadline = None;
+        if let Some(a) = lease.active.as_mut() {
+            a.active_job_id = None;
+            for pt in &mut a.points {
+                if pt.state == "queued" || pt.state == "running" {
+                    pt.state = "cancelled".into();
+                }
+            }
+            let any_failed = a.points.iter().any(|p| p.state == "failed");
+            let any_completed = a.points.iter().any(|p| p.state == "completed");
+            a.state = if final_state == "completed" && any_failed && !any_completed {
+                "failed".into()
+            } else {
+                final_state.into()
+            };
+            a.message = final_msg.or_else(|| {
+                (final_state == "completed" && any_failed)
+                    .then(|| "扫描结束，存在未成功点位，请核对表格状态".into())
+            });
+        }
+        lease.bump()
+    };
+    if let Some(snap) = final_snap {
+        emit_sweep_progress(&app, &snap);
+    }
+}
+
+#[tauri::command]
+pub async fn report_sweep_approve(
+    app: tauri::AppHandle,
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+    generation: u32,
+    id: String,
+    hash: String,
+    sweep_id: String,
+    sweep_hash: String,
+    token: String,
+    selected_indices: Vec<usize>,
+    failure_policy: String,
+) -> Reply<Value> {
+    let (_slot, _gate) = actor.command().await?;
+    let root = paths().v1.join("threads");
+    let mut row = current(&root, &id, &hash)?;
+    // Atomically verify idle worker and claim Session SweepLease under the worker lock so no
+    // concurrent simulate / history_resume / single-case auto-solve can enter the gap.
+    let (approved, snap) = {
+        let w = session.current(generation).await?;
+        if w.close_prompt().is_some() {
+            return Err("请先处理当前计算任务".into());
+        }
+        if session.sweep.lock().unwrap().is_active() {
+            return Err("当前已有正在进行的参数扫描，请先等待完成或停止扫描".into());
+        }
+        let approved = actor.sweeps.lock().await.consume(
+            &row,
+            generation,
+            &sweep_id,
+            &sweep_hash,
+            &token,
+            selected_indices,
+            failure_policy,
+        )?;
+        let snap = session.sweep.lock().unwrap().try_begin(&approved)?;
+        (approved, snap)
+    };
+    let write_res = journal::record(
+        &root,
+        &mut row,
+        Kind::Sweep,
+        json!({
+            "format": "Sweep/v1",
+            "phase": "approved",
+            "sweep_id": approved.plan.sweep_id,
+            "sweep_hash": approved.plan.sweep_hash,
+            "selected_indices": approved.selected_indices,
+            "failure_policy": approved.failure_policy,
+            "point_requests": approved.point_requests,
+        }),
+    );
+    if let Err(err) = write_res {
+        session.sweep.lock().unwrap().active = None;
+        return Err(err);
+    }
+    emit_sweep_progress(&app, &snap);
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        run_sweep_background(app_bg, approved).await;
+    });
+    Ok(json!({"hash": row.hash, "runtime": snap}))
+}
+
+#[tauri::command]
+pub async fn report_sweep_stop(
+    app: tauri::AppHandle,
+    session: State<'_, Session>,
+    generation: u32,
+    sweep_id: String,
+) -> Reply<bool> {
+    // Bypass actor.foreground so stop always reaches the active sweep immediately,
+    // using the single absolute deadline latched in request_stop.
+    let requested = session
+        .sweep
+        .lock()
+        .unwrap()
+        .request_stop(Some((&sweep_id, generation)));
+    let Some((snap, active_job, was_submitting, dl)) = requested else {
+        return Ok(false);
+    };
+    emit_sweep_progress(&app, &snap);
+    let stop_res: Result<Reply<()>, tokio::time::error::Elapsed> =
+        if let Some(target_job_id) = active_job {
+            tokio::time::timeout_at(dl, async {
+                let mut w = session.current(generation).await?;
+                // Verify target job_id inside worker lock so a late stop from Sweep A never cancels Sweep B.
+                let res = w.cancel_job(&target_job_id).await;
+                session.set_prompt(generation, w.close_prompt());
+                res.map(|_| ())
+            })
+            .await
+        } else if was_submitting {
+            // Synchronize with the in-flight submit holding the worker lock under the shared deadline.
+            tokio::time::timeout_at(dl, async {
+                let mut w = session.current(generation).await?;
+                let latest_job = {
+                    let lease = session.sweep.lock().unwrap();
+                    lease
+                        .active
+                        .as_ref()
+                        .filter(|a| a.sweep_id == sweep_id && a.generation == generation)
+                        .and_then(|a| a.active_job_id.clone())
+                };
+                if let Some(jid) = latest_job {
+                    let res = w.cancel_job(&jid).await;
+                    session.set_prompt(generation, w.close_prompt());
+                    res.map(|_| ())
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+        } else {
+            Ok(Ok(()))
+        };
+
+    // Inspect and record stop_error atomically in a single SweepLease lock scoped to (sweep_id, generation).
+    // Worker force-termination belongs exclusively to `run_sweep_background` while it still owns the
+    // SweepLease, so a late stop call from Sweep A can never terminate a same-generation successor Sweep B.
+    let mut lease = session.sweep.lock().unwrap();
+    let is_target = lease
+        .active
+        .as_ref()
+        .is_some_and(|a| a.sweep_id == sweep_id && a.generation == generation);
+    let still_active = is_target
+        && lease
+            .active
+            .as_ref()
+            .is_some_and(|a| matches!(a.state.as_str(), "running" | "stopping"));
+    let shared_err = if is_target {
+        lease.stop_error.clone()
+    } else {
+        None
+    };
+    match stop_res {
+        Err(_) => {
+            let msg = shared_err.unwrap_or_else(|| "停止扫描超时，请核对运行状态".into());
+            if still_active {
+                lease.stop_error.get_or_insert_with(|| msg.clone());
+            }
+            Err(msg)
+        }
+        Ok(Err(e)) => Err(shared_err.unwrap_or(e)),
+        Ok(Ok(())) => {
+            if let Some(err) = shared_err {
+                Err(err)
+            } else if still_active && tokio::time::Instant::now() >= dl {
+                let msg = "停止扫描超时，请核对运行状态".to_string();
+                lease.stop_error.get_or_insert_with(|| msg.clone());
+                Err(msg)
+            } else {
+                Ok(true)
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn report_sweep_status(session: State<'_, Session>) -> Reply<Value> {
+    let snap = session.sweep.lock().unwrap().active.clone();
+    Ok(json!(snap))
 }
 #[tauri::command]
 pub async fn report_reconcile(
@@ -669,6 +1661,10 @@ pub async fn report_reconcile(
 ) -> Reply<Value> {
     let (_slot, _gate) = actor.command().await?;
     let root = paths().v1.join("threads");
+    if session.sweep.lock().unwrap().active_thread() == Some(id.as_str()) {
+        let latest = journal::open_latest(&root, &id)?;
+        return Ok(json!({"hash": latest.hash, "attempts": [], "next_seq": null}));
+    }
     let mut row = current(&root, &id, &hash)?;
     let mut w = session.current(generation).await?;
     submission::reconcile(&mut w, &root, &mut row, after_seq.unwrap_or_default()).await
@@ -712,6 +1708,9 @@ pub async fn report_compare(
     references: Vec<Reference>,
 ) -> Reply<Value> {
     let (_slot, gate) = actor.command().await?;
+    if session.sweep.lock().unwrap().active_thread() == Some(id.as_str()) {
+        return Err(SWEEP_BUSY.into());
+    }
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
     if gate.peek(&row, generation).is_some() {
@@ -737,6 +1736,9 @@ pub async fn report_seal(
     reference: Reference,
 ) -> Reply<Value> {
     let (_slot, gate) = actor.command().await?;
+    if session.sweep.lock().unwrap().active_thread() == Some(id.as_str()) {
+        return Err(SWEEP_BUSY.into());
+    }
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
     if gate.peek(&row, generation).is_some() {
@@ -868,6 +1870,9 @@ pub async fn report_publish_figure(
     let entry = pending
         .take_if(|p| p.ticket == ticket && p.request.generation == generation)
         .ok_or(journal::STALE)?;
+    if session.sweep.lock().unwrap().active_thread() == Some(entry.request.id.as_str()) {
+        return Err(SWEEP_BUSY.into());
+    }
     let root = paths().v1.join("threads");
     let mut row = current(&root, &entry.request.id, &entry.request.hash)?;
     if gate.peek(&row, generation).is_some() {
@@ -1045,6 +2050,9 @@ pub async fn report_compact(
     use_llm: Option<bool>,
 ) -> Reply<Value> {
     let (_slot, gate) = actor.command().await?;
+    if session.sweep.lock().unwrap().active_thread() == Some(id.as_str()) {
+        return Err(SWEEP_BUSY.into());
+    }
     let slot = actor.begin(request_id)?;
     drop(session.current(generation).await?);
     let root = paths().v1.join("threads");

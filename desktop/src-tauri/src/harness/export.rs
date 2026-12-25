@@ -641,6 +641,22 @@ fn compile(
                     proposals.insert(key.to_owned(), origin(&card));
                 }
             }
+            Kind::Sweep => {
+                unanswered = None;
+                let card = e()?;
+                if card["phase"] == "proposed" {
+                    let param = passage(card["parameter_label"].as_str().unwrap_or("参数"));
+                    if let Some(points) = card["points"].as_array() {
+                        for pt in points {
+                            if let Some(key) = pt["proposal_hash"].as_str() {
+                                let label = passage(pt["label"].as_str().unwrap_or(""));
+                                proposals
+                                    .insert(key.to_owned(), format!("参数扫描 · {param} {label}"));
+                            }
+                        }
+                    }
+                }
+            }
             Kind::Approved => {
                 proposal_seq = None;
                 pending.insert(seq);
@@ -651,7 +667,8 @@ fn compile(
                     "确认后求解"
                 };
                 let source = proposals
-                    .remove(a["proposal_hash"].as_str().ok_or(INVALID)?)
+                    .get(a["proposal_hash"].as_str().ok_or(INVALID)?)
+                    .cloned()
                     .unwrap_or_default();
                 approvals.insert(
                     a["request_id"].as_str().ok_or(INVALID)?.to_owned(),
