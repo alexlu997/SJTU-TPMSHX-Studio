@@ -15,6 +15,7 @@ pub enum Kind {
     Approved,
     Tool,
     Evidence,
+    Figure,
     Binding,
     Error,
     Cancelled,

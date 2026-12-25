@@ -1,5 +1,6 @@
 //! Own report data under the locked desktop workspace.
 pub mod actor;
+mod assets;
 mod claims;
 pub(crate) mod comparison;
 mod context;

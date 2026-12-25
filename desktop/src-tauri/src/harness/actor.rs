@@ -12,6 +12,8 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 pub struct HarnessActor {
     threads: Mutex<Gate>,
+    asset_reads: Mutex<()>,
+    pending_figure: Mutex<Option<PendingFigure>>,
     current: std::sync::Mutex<Option<(String, Abort)>>,
     profiles: Mutex<()>,
     picked: Mutex<Option<(String, String, u32, Vec<Reference>)>>,
@@ -50,12 +52,15 @@ pub async fn report_threads(
         ThreadAction::Create => journal::create(&root)?,
         ThreadAction::Open { id, hash } => journal::access(&root, &id, &hash, None)?,
         ThreadAction::Visibility { id, hash, hidden } => {
+            actor.pending_figure.lock().await.take();
             gate.forget(&id);
             journal::access(&root, &id, &hash, Some(hidden))?
         }
         ThreadAction::Clear { id, hash } => {
+            actor.pending_figure.lock().await.take();
             gate.forget(&id);
             drop(worker);
+            let _readers = actor.asset_reads.lock().await;
             tauri::async_runtime::spawn_blocking(move || journal::clear(&root, &id, &hash))
                 .await
                 .map_err(|_| super::IO)??;
@@ -617,4 +622,128 @@ pub async fn report_verify(
         return w.open_bound(r.job_id, r.row_version, Some(run)).await;
     }
     Ok(set)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FigureRequest {
+    generation: u32,
+    id: String,
+    hash: String,
+    seq: u64,
+    column: usize,
+    view: Value,
+}
+struct PendingFigure {
+    ticket: String,
+    request: FigureRequest,
+    event: Value,
+}
+
+#[tauri::command]
+pub async fn report_prepare_figure(
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+    request: tauri::ipc::Request<'_>,
+) -> Reply<String> {
+    let meta = request
+        .headers()
+        .get("x-tm1-figure")
+        .and_then(|h| h.to_str().ok())
+        .filter(|s| s.len() < 4096)
+        .ok_or(super::assets::BAD)?;
+    let req: FigureRequest = serde_json::from_str(meta).map_err(|_| super::assets::BAD)?;
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(super::assets::BAD.into());
+    };
+    if bytes.len() > 16 << 20 {
+        return Err(super::assets::BAD.into());
+    }
+    let root = paths().v1.join("threads");
+    let set = {
+        let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+        let row = current(&root, &req.id, &req.hash)?;
+        if gate.peek(&row, req.generation).is_some() {
+            return Err(BUSY.into());
+        }
+        document::lookup(&row, req.seq)?
+    };
+    document::verify(&session, req.generation, &set).await?;
+    let raw = bytes.clone();
+    let view = req.view.clone();
+    let event = tauri::async_runtime::spawn_blocking(move || {
+        super::assets::prepare(&set, req.column, view, &raw)
+    })
+    .await
+    .map_err(|_| super::IO)??;
+    let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let row = current(&root, &req.id, &req.hash)?;
+    if gate.peek(&row, req.generation).is_some() {
+        return Err(BUSY.into());
+    }
+    let _worker = session.current(req.generation).await?;
+    let f = super::assets::parse(&row, &event)?;
+    super::assets::install(&root, &req.id, &f, bytes)?;
+    let ticket = crate::workspace::uuid()?;
+    *actor.pending_figure.lock().await = Some(PendingFigure {
+        ticket: ticket.clone(),
+        request: req,
+        event,
+    });
+    Ok(ticket)
+}
+
+#[tauri::command]
+pub async fn report_publish_figure(
+    generation: u32,
+    ticket: String,
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+) -> Reply<Value> {
+    let gate = actor.threads.try_lock().map_err(|_| BUSY)?;
+    let mut pending = actor.pending_figure.lock().await;
+    let entry = pending
+        .take_if(|p| p.ticket == ticket && p.request.generation == generation)
+        .ok_or(journal::STALE)?;
+    let root = paths().v1.join("threads");
+    let mut row = current(&root, &entry.request.id, &entry.request.hash)?;
+    if gate.peek(&row, generation).is_some() {
+        return Err(BUSY.into());
+    }
+    let _worker = session.current(generation).await?;
+    let f = super::assets::parse(&row, &entry.event)?;
+    super::assets::read(&root, &row.id, &f)?;
+    journal::record(&root, &mut row, Kind::Figure, entry.event)?;
+    Ok(json!({"seq":row.seq,"hash":row.hash}))
+}
+
+#[tauri::command]
+pub async fn report_read_figure(
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+    generation: u32,
+    id: String,
+    hash: String,
+    seq: u64,
+) -> Reply<tauri::ipc::Response> {
+    drop(session.current(generation).await?);
+    let root = paths().v1.join("threads");
+    let guard = actor.threads.lock().await;
+    let _readers = actor.asset_reads.lock().await;
+    let f = {
+        let row = current(&root, &id, &hash)?;
+        let event = row
+            .events
+            .iter()
+            .find(|e| e.seq == seq && e.kind == Kind::Figure)
+            .ok_or(super::assets::BAD)?;
+        super::assets::parse(&row, &journal::data(event)?)?
+    };
+    drop(guard);
+    let bytes = tauri::async_runtime::spawn_blocking(move || super::assets::read(&root, &id, &f))
+        .await
+        .map_err(|_| super::IO)??;
+    drop(_readers);
+    drop(session.current(generation).await?);
+    Ok(tauri::ipc::Response::new(bytes))
 }

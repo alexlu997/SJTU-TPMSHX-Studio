@@ -116,6 +116,9 @@ impl Pinned {
         self.child("results.h5", false, false)
             .map_err(|_| "结果文件缺失或为非法链接（results.h5）".into())
     }
+    pub(crate) fn check_leaf(&self, name: &str) -> Reply<()> {
+        self.child(name, false, false).map(drop)
+    }
     pub fn read_bounded(&self, name: &str) -> Reply<Vec<u8>> {
         let mut buf = Vec::new();
         let max = 16 * 1024 * 1024;

@@ -151,7 +151,7 @@ fn word(bytes: &[u8]) -> u32 {
 }
 #[path = "png_stream.rs"]
 mod png_stream;
-fn png(bytes: &[u8]) -> Reply<()> {
+pub(crate) fn png(bytes: &[u8]) -> Reply<()> {
     if bytes.len() > 16 << 20 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(BAD.into());
     }

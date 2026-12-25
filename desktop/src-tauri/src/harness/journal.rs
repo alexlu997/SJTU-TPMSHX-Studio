@@ -56,10 +56,9 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
         }
         let header: Value = serde_json::from_slice(line).map_err(|_| BAD)?;
         let event = &header["event"];
-        if event["schema_version"]
-            .as_u64()
-            .is_some_and(|v| v > 1 && !(v == 2 && event["kind"] == "evidence"))
-        {
+        if event["schema_version"].as_u64().is_some_and(|v| {
+            v > 1 && !(v == 2 && matches!(event["kind"].as_str(), Some("evidence" | "figure")))
+        }) {
             return Err(NEW.into());
         }
         let parsed: Record = serde_json::from_slice(line).map_err(|_| BAD)?;
@@ -72,6 +71,8 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
                     aliases.grant(&set, i);
                 }
             }
+        } else if e.kind == Kind::Figure {
+            super::assets::parse(&row, &data(e)?)?;
         } else if e.kind == Kind::Assistant {
             let msg = data(e)?;
             if let Some(parts) = msg.get("segments") {
@@ -101,7 +102,12 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
                     })
             }
         };
-        if e.schema_version != (if e.kind == Kind::Evidence { 2 } else { 1 })
+        if e.schema_version
+            != (if matches!(e.kind, Kind::Evidence | Kind::Figure) {
+                2
+            } else {
+                1
+            })
             || e.thread_id != id
             || e.seq != row.seq + 1
             || !legal
@@ -142,7 +148,11 @@ fn append(
         .map_err(|_| IO)?
         .as_millis() as u64;
     let event = Event {
-        schema_version: if kind == Kind::Evidence { 2 } else { 1 },
+        schema_version: if matches!(kind, Kind::Evidence | Kind::Figure) {
+            2
+        } else {
+            1
+        },
         thread_id: id.into(),
         seq: old.map_or(1, |r| r.seq + 1),
         utc_ms: utc.max(old.map_or(0, |r| r.utc_ms)),
@@ -208,15 +218,17 @@ pub fn clear(root: &Path, id: &str, hash: &str) -> Reply<()> {
     let _parent = directory(root)?;
     access(root, id, hash, None)?;
     let folder = root.join(id);
-    let mut files = fs::read_dir(&folder).map_err(|_| IO)?;
-    if !files
-        .next()
-        .is_some_and(|f| f.is_ok_and(|f| f.file_name() == LOG))
-        || files.next().is_some()
     {
-        return Err(IO.into());
+        let _chain = crate::workspace::pin_chain(&folder)?;
+        for f in fs::read_dir(&folder).map_err(|_| IO)? {
+            let item = f.map_err(|_| IO)?;
+            match item.file_name().to_str() {
+                Some(LOG) => (),
+                Some("assets") => super::assets::check_tree(&item.path())?,
+                _ => return Err(IO.into()),
+            }
+        }
     }
-    drop(files);
     recycle(&folder)
 }
 

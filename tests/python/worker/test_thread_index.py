@@ -112,8 +112,9 @@ def test_title_and_event_hash(tmp_path):
     path, data, digest = _fixture(tmp_path)
     for i, (kind, payload) in enumerate([('user', {'text': '测试'}), ('title', {'text': '上海双流体'}),
                                          ('proposal', {'u': .00000000004}), ('approved', {}), ('binding', {}),
-                                         ('evidence', {'format': 'FactSet/v1'})], 2):
-        event = dict(schema_version=2 if kind == "evidence" else 1, thread_id=path.parent.name, seq=i, utc_ms=124, kind=kind,
+                                         ('evidence', {'format': 'FactSet/v1'}),
+                                         ('figure', {'format': 'Figure/v1'})], 2):
+        event = dict(schema_version=2 if kind in ("evidence", "figure") else 1, thread_id=path.parent.name, seq=i, utc_ms=124, kind=kind,
                      prev_hash=digest, payload=json.dumps(payload, ensure_ascii=False))
 
         def encode(obj):
@@ -123,7 +124,7 @@ def test_title_and_event_hash(tmp_path):
         data += encode(dict(event=event, hash=digest)) + b'\n'
     path.write_bytes(data)
     row, = _list(tmp_path)['items']
-    assert row['title'] == '上海双流体' and row['seq'] == 7 and row['status'] == 'active'
+    assert row['title'] == '上海双流体' and row['seq'] == 8 and row['status'] == 'active'
     path.write_bytes(data.replace(b'approved', b'proposal'))
     bad, = _list(tmp_path)['items']
     assert bad['health'] == 'corrupt' and bad['title'] != row['title']
