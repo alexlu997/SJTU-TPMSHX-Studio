@@ -48,11 +48,42 @@ def start(ui):
     ui.js(WATCH)
 
 
+def check_figure_alignment(ui):
+    issue = ui.js("""(()=>{
+        for(const pair of document.querySelectorAll('.figure-pair')){
+            const pics=[...pair.querySelectorAll('button.figure-image')]
+            if(pics.length===2){
+                const [a,b]=pics.map(e=>e.getBoundingClientRect())
+                if(Math.abs(a.left-b.left)>20){
+                    if(Math.abs(a.top-b.top)>1||Math.abs(a.bottom-b.bottom)>1||
+                       Math.abs(a.height-b.height)>1||Math.abs(a.width-b.width)>1)
+                        return {kind:'frame-mismatch',a:{t:a.top,b:a.bottom,w:a.width,h:a.height},b:{t:b.top,b:b.bottom,w:b.width,h:b.height}}
+                    const caps=[...pair.querySelectorAll('figcaption')].map(e=>e.getBoundingClientRect())
+                    if(caps.length===2&&Math.abs(caps[0].top-caps[1].top)>1)
+                        return {kind:'caption-mismatch',caps:caps.map(c=>c.top)}
+                }
+                for(const pic of pics){
+                    const box=pic.getBoundingClientRect(),c=pic.querySelector('canvas'),cr=c.getBoundingClientRect()
+                    if(cr.width<=0||cr.height<=0||cr.left<box.left-1||cr.right>box.right+1||cr.top<box.top-1||cr.bottom>box.bottom+1)
+                        return {kind:'canvas-bounds',box:{l:box.left,r:box.right,t:box.top,b:box.bottom},cr:{l:cr.left,r:cr.right,t:cr.top,b:cr.bottom}}
+                    if(getComputedStyle(c).objectFit!=='contain')return {kind:'object-fit',fit:getComputedStyle(c).objectFit}
+                }
+            }else if(pics.length===1&&pair.querySelectorAll('figure').length===1){
+                const g=pair.getBoundingClientRect(),a=pics[0].getBoundingClientRect()
+                if(a.width<g.width-2)return {kind:'single-narrow',frame:a.width,group:g.width}
+            }
+        }
+        return null
+    })()""")
+    assert not issue, f'figure alignment regression: {issue}'
+
+
 def shot(ui, report, name, audit=False):
     if audit:
         detect(ui, name)
     assert not ui.js("""[...document.querySelectorAll('.figure-group,.figure-options,.app-bar,.rp-log,main')]
        .filter(e=>e.scrollWidth>e.clientWidth+1).map(e=>e.className)""")
+    check_figure_alignment(ui)
     report['shots'].append(capture(ui, name))
     print(name, flush=True)
 
