@@ -149,13 +149,16 @@ fn crc(input: &[u8]) -> u32 {
 fn word(bytes: &[u8]) -> u32 {
     u32::from_be_bytes(bytes[..4].try_into().unwrap())
 }
+#[path = "png_stream.rs"]
+mod png_stream;
 fn png(bytes: &[u8]) -> Reply<()> {
     if bytes.len() > 16 << 20 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(BAD.into());
     }
     let mut rest = &bytes[8..];
     let mut dims = None;
-    let mut data = false;
+    let mut data = Vec::new();
+    let mut row = 0;
     while rest.len() >= 12 {
         let n = word(rest) as usize;
         if n > rest.len() - 12 || crc(&rest[4..8 + n]) != word(&rest[8 + n..]) {
@@ -176,15 +179,18 @@ fn png(bytes: &[u8]) -> Reply<()> {
                 {
                     return Err(BAD.into());
                 }
+                row = w as usize * if part[9] == 2 { 3 } else { 4 } + 1;
                 dims = Some((w, h))
             }
-            b"IDAT" if dims.is_some() => data = true,
-            b"sRGB" if !data && dims.is_some() && n == 1 => {}
-            b"pHYs" if !data && dims.is_some() && n == 9 => {}
-            b"gAMA" if !data && dims.is_some() && n == 4 => {}
-            b"cHRM" if !data && dims.is_some() && n == 32 => {}
-            b"IEND" if data && n == 0 && rest.len() == 12 => {
-                return decode(bytes, dims.ok_or(BAD)?)
+            b"IDAT" if dims.is_some() => data.extend_from_slice(part),
+            b"sRGB" if data.is_empty() && dims.is_some() && n == 1 => {}
+            b"pHYs" if data.is_empty() && dims.is_some() && n == 9 => {}
+            b"gAMA" if data.is_empty() && dims.is_some() && n == 4 => {}
+            b"cHRM" if data.is_empty() && dims.is_some() && n == 32 => {}
+            b"IEND" if !data.is_empty() && n == 0 && rest.len() == 12 => {
+                let dims = dims.ok_or(BAD)?;
+                png_stream::validate(&data, row, dims.1 as usize).ok_or(BAD)?;
+                return decode(bytes, dims);
             }
             _ => return Err(BAD.into()),
         }
@@ -257,6 +263,26 @@ fn decode(b: &[u8], dims: (u32, u32)) -> Reply<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn decode_all_pixels() {
+    let good = [120, 156, 99, 96, 0, 2, 0, 0, 5, 0, 1];
+    for idat in [good.as_slice(), b"abc", b"\x78\x9cxxxxxxxxxxxxxxxx"] {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (name, part) in [
+            (b"IHDR", b"\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0".as_slice()),
+            (b"IDAT", idat),
+            (b"IEND", b""),
+        ] {
+            bytes.extend((part.len() as u32).to_be_bytes());
+            let offset = bytes.len();
+            bytes.extend(name);
+            bytes.extend(part);
+            bytes.extend(crc(&bytes[offset..]).to_be_bytes());
+        }
+        assert_eq!(png(&bytes).is_ok(), idat == good, "{idat:?}");
+    }
 }
 
 #[tauri::command]

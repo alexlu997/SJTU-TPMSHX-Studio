@@ -97,6 +97,17 @@ def test_newer_index(tmp_path):
     assert database.read_bytes() == before
 
 
+def test_local_comparison_is_not_blank(tmp_path):
+    path, data, digest = _fixture(tmp_path)
+    event = dict(schema_version=2, thread_id=path.parent.name, seq=2, utc_ms=124, kind='evidence',
+                 prev_hash=digest, payload=json.dumps({'format': 'FactSet/v1', 'origin': 'local'}))
+    encoded = json.dumps(event, separators=(',', ':')).encode()
+    record = dict(event=event, hash=hashlib.sha256(encoded).hexdigest())
+    path.write_bytes(data + json.dumps(record, separators=(',', ':')).encode() + b'\n')
+    item, = _list(tmp_path)['items']
+    assert item['status'] == 'active' and item['title'] == '工况对比'
+
+
 def test_title_and_event_hash(tmp_path):
     path, data, digest = _fixture(tmp_path)
     for i, (kind, payload) in enumerate([('user', {'text': '测试'}), ('title', {'text': '上海双流体'}),

@@ -59,6 +59,8 @@ def _scan(file, ident):
             _compact(payload)
             if not isinstance(payload, dict):
                 raise ValueError
+            if kind == 'evidence' and not title and payload.get('origin') == 'local':
+                title = '工况对比'
             if kind == 'title':
                 title = payload['text']
                 if type(title) is not str or not 0 < len(title) <= 36 or any(

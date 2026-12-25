@@ -4,7 +4,9 @@ from io import StringIO
 import json
 from pathlib import Path
 import re
+from struct import pack
 from time import sleep
+import zlib
 
 import numpy as np
 from PIL import Image
@@ -23,7 +25,7 @@ SAMPLES = OUTPUT/'samples'
 SAVE = "q('[data-export-png]:enabled')"
 
 
-def save(ui, ext, path, *, multi=False, conflict=False, shortcut_key=False):
+def save(ui, ext, path, *, multi=False, conflict=False, shortcut_key=False, sample=True):
     title = f'另存 {ext} · 请选择新文件名'
     if shortcut_key:
         shortcut(ui, 's', 83, ctrl=True)
@@ -48,7 +50,8 @@ def save(ui, ext, path, *, multi=False, conflict=False, shortcut_key=False):
     if path:
         win.wait(lambda: path.is_file() or ui.js("text('[role=alert]')"))
         assert path.is_file(), ui.js("text('[role=alert]')")
-        (SAMPLES/path.name).write_bytes(path.read_bytes())
+        if sample:
+            (SAMPLES/path.name).write_bytes(path.read_bytes())
     if not shortcut_key:
         ui.until(SAVE)
     print('Saved', path and path.name, flush=True)
@@ -146,15 +149,26 @@ def check_table(path, runs):
 
 def two(ui, report):
     save(ui, 'JSON', None, shortcut_key=True)
+    ui.until("button('开始计算')")
     doc = solve(ui)
     run = facts(ui)[1]
     link = {k: run[k] for k in ['number', 'job_id', 'row_version']}
     link['expected_result_id'] = run['result_id']
     headers = {'x-tm1-generation': str(ui.generation), 'x-tm1-run': json.dumps(link)}
-    err = ui.js("window.__TAURI_INTERNALS__.invoke('export_png',new Uint8Array([1,2,3]),{headers:"
-                + json.dumps(headers)+"}).then(()=>'',String)")
-    assert '场图无效' in err, err
-    report['invalidPNG'] = err
+    def chunk(tag, data):
+        return pack('>I', len(data)) + tag + data + pack('>I', zlib.crc32(tag+data))
+
+    header = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0))
+    compressed = zlib.compress(bytes(5))
+    rejected = {}
+    for reason, data in [('zlib', b'abc'), ('checksum', compressed[:-1]+b'\x00'),
+                         ('rows', zlib.compress(bytes(10))), ('filter', zlib.compress(b'\x05'+bytes(4)))]:
+        bad = header + chunk(b'IDAT', data) + chunk(b'IEND', b'')
+        err = ui.js("window.__TAURI_INTERNALS__.invoke('export_png',new Uint8Array("
+                    + json.dumps(list(bad))+"),{headers:" + json.dumps(headers)+"}).then(()=>'',String)")
+        assert '场图无效' in err, err
+        rejected[reason] = err
+    report['invalidPNG'] = rejected
     save(ui, 'PNG', None)
     pixels = image(ui, '01-原始单元', report)
     verify_pixels(ui, doc, pixels)
@@ -233,6 +247,32 @@ def three(ui, report):
     return doc
 
 
+def constant_field(ui, report):
+    # Substitute a constant plane in the isolated renderer only. Keep the solver archive intact.
+    setup(ui)
+    ui.js('''window.originalFetch=window.fetch
+    window.fetch=async function(url,...args){
+      const response=await originalFetch.call(this,url,...args)
+      if(!String(url).endsWith('/fields'))return response
+      const b=await response.clone().arrayBuffer()
+      if(b.byteLength!==(133+32+132*31*3)*8)return response
+      new Float64Array(b,8*(133+32)).fill(333)
+      window.regressionRaster=true
+      return new Response(b,{headers:response.headers})}
+    q('[data-run="1"]').click()''')
+    ui.until("q('.scale span')&&window.regressionRaster")
+    ui.js("window.fetch=originalFetch")
+    assert ui.js("q('.scale span').textContent==='333.0'&&q('.scale').querySelectorAll('span').length===1")
+    path = ui.files/'测试常量.png'
+    save(ui, 'PNG', path, sample=False)
+    with Image.open(path) as pic:
+        px = np.asarray(pic.convert('RGB'))
+    assert (px[105:350, 104:1250] == px[110, 109]).all()
+    assert (px[105:350, 1358] == px[110, 109]).all()
+    assert list(px[110, 109]) == [165, 252, 60]
+    report['constantFixture'] = dict(ticks=1, rgb=px[110, 109].tolist())
+
+
 def main():
     REPORTS.mkdir(exist_ok=True, parents=True)
     SAMPLES.mkdir(exist_ok=True)
@@ -242,6 +282,7 @@ def main():
         try:
             two(ui, report)
             three(ui, report)
+            constant_field(ui, report)
             ui.stop()
         except Exception:
             print(ui.js("[text('article [role=alert]'),text('header'),text('.field-tools'),text('.scene-status')]"))

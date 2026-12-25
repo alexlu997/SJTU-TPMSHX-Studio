@@ -561,7 +561,7 @@ aside {
   color: #0f172a;
 }
 .scale.physical {min-width: var(--physical-scale);}
-.scale.physical > small {font-size: 11px; word-spacing: -2px; letter-spacing: -.4px;}
+.scale.physical > small {font-size: 11px; word-spacing: -2px; letter-spacing: -1.2px;}
 .scale span:before {
   content: '';
   position: absolute;

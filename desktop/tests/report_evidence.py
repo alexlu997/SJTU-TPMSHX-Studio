@@ -172,6 +172,7 @@ def main():
         ui.js("q('.comparison:last-of-type [data-base=\"1\"]').click()")
         read_set(ui, [2, 1, 3, 4], runs)
         assert not ui.js('transfersSeen.length')
+        ui.until("text('.rp-selected').includes('工况对比')&&text('.rp-selected').includes('已记录')")
         ui.js("q('.comparison:last-of-type').scrollIntoView()")
         report['shots'].append(capture(ui, '03-four-runs-1300'))
         resize(ui, 940, 610)
