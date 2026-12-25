@@ -97,7 +97,7 @@ export function ViewportHost(props:Props){
   return createPortal(<div className={'app figure-host'+(visible?' inspecting':' staging')} inert={!visible} data-lease={owner}
     data-run-number={run.number} data-axes={spec.axes} data-z={spec.z_m}>
     {visible&&<TopBar mode="workbench" change={()=>done()}>
-      <h1>#{run.number} · 场图巡检</h1><span className="grow"/>
+      <h2>#{run.number} · 场图巡检</h2><span className="grow"/>
       <button ref={leave} onClick={()=>done()}><ArrowLeft size={16}/>返回报告</button>
     </TopBar>}
     <main><article>
