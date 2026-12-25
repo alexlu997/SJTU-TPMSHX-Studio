@@ -17,9 +17,14 @@ function Picture({item,set,channel}:{item:FigureRecord;set:FactSet;channel:Chann
   const [status,show]=useState('正在读取场图…')
   useLayoutEffect(()=>{
     const c=ref.current!
-    let stop:(()=>void)|undefined,version=0
+    let stop:(()=>void)|undefined,version=0,active=true
+    show('正在读取场图…')
     const observer=new IntersectionObserver(([entry])=>{
-      if(!entry.isIntersecting){stop?.();stop=undefined;return}
+      if(!active)return
+      if(!entry.isIntersecting){
+        if(stop){stop();stop=undefined;show('正在读取场图…')}
+        return
+      }
       if(stop)return
       const tick=++version
       show('正在读取场图…')
@@ -42,7 +47,7 @@ function Picture({item,set,channel}:{item:FigureRecord;set:FactSet;channel:Chann
       },()=>{if(tick===version)c.width=c.height=0})
     },{root:c.closest('.rp-log')})
     observer.observe(c)
-    return ()=>{observer.disconnect();stop?.()}
+    return ()=>{active=false;observer.disconnect();stop?.()}
   },[item.seq,set.id,channel.hash])
   const v=item.view
   const label=phases[v.phase]+' · '+quantities[v.quantity]
@@ -88,7 +93,7 @@ function Slot({set,column,channel}:{set:FactSet;column:number;channel:Channel}){
         <button data-generate disabled={!channel.enabled} onClick={()=>{select(undefined);channel.request({set,column,view})}}>
           {item?<RotateCcw size={14}/>:<ImagePlus size={15}/>}{item?'重新生成':'生成场图'}</button>}
     </div>
-    {item&&<Picture item={item} set={set} channel={channel}/>}
+    {item&&<Picture key={item.seq} item={item} set={set} channel={channel}/>}
     {items.length>1&&<select aria-label="场图记录" value={item?.seq} onChange={e=>{
       const record=items.find(f=>f.seq===+e.target.value)!
       select(record.seq);change(record.view)
