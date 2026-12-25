@@ -32,7 +32,7 @@ jobs:
       - run: python scripts/make_icons.py
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
-      - run: node --test tests/geometry.test.mjs
+      - run: node --test tests/*.test.mjs
       - run: cargo fmt --check
         working-directory: desktop/src-tauri
       - run: cargo test --locked

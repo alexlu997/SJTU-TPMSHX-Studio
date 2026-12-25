@@ -1,6 +1,6 @@
-# SJTU-TPMSHX-TM1
+# SJTU-TPMSHX-Studio
 
-TM1 calculates flow, heat transfer, and pressure drop in TPMS heat exchangers. It supports full 2D and 3D cases, Quick Design, and Bayesian optimization. C++ performs the numerical calculations; Python provides the GUI, CLI, and application APIs.
+SJTU-TPMSHX-Studio combines the TM1 C++/Python TPMS heat exchanger solver with the Tauri desktop workbench and deterministic AI report harness (`desktop/`). C++ performs the numerical calculations; Python provides the worker, CLI, and application APIs; Rust and React provide the desktop studio.
 
 ## Computation layout
 
@@ -16,6 +16,7 @@ Start with `src/tm1/compute.py` to trace the three-stage call order, or `src/tm1
 
 ```text
 ├── main.py                      # Unified CLI / GUI / worker entry point
+├── desktop/                     # Tauri + React studio workbench, AI report harness & packaging
 ├── src/tm1/                     # Python package (`tm1`)
 │   ├── api.py, compute.py       # Stateless JSON API & three-stage runner
 │   ├── preprocess/              # 2D/3D/Quick preparation & preflight
@@ -51,6 +52,7 @@ python main.py optimize ...     # Multi-condition / parametric BO
 
 ## Documentation
 
+- [Desktop studio & harness](desktop/README.md) · [Desktop contracts](docs/desktop-contracts/)
 - [First run & build](docs/first-run.md) · [GUI guide](docs/gui-guide.md)
 - [Architecture](docs/architecture.md) · [Native stages](docs/native-stages.md) · [Unified solver](docs/unified-solver.md)
 - [API contracts](docs/api-contracts.md) · [Numerical contracts](docs/numerical-contracts.md)

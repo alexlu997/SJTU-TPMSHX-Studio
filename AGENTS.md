@@ -1,6 +1,6 @@
-# SJTU-TPMSHX-TM1 agent instructions
+# SJTU-TPMSHX-Studio agent instructions
 
-Keep TM1 concise, physically accurate, and directly testable.
+Keep SJTU-TPMSHX-Studio (TM1 solver core and `desktop/` studio/harness) concise, physically accurate, and directly testable.
 
 ## Core rules
 
