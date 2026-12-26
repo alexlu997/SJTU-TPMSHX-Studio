@@ -83,8 +83,8 @@ function QuickTable({view,study,loadingRows}:{view:View;study:Study;loadingRows?
           <th>尺寸 / mm</th><th>状态与原因</th>
         </tr></thead>
         <tbody>{rows.map(r=><tr key={r.key.index} aria-selected={!!selected&&sameKey(selected,r.key)}
-          onClick={()=>void study.select(r.key)}>
-          <th><button title={r.label_zh} onClick={e=>{e.stopPropagation();void study.select(r.key)}}>{r.label_zh} · #{r.key.index}</button>
+          onClick={()=>{if(!study.state.opening)void study.select(r.key)}}>
+          <th><button disabled={study.state.opening} title={r.label_zh} onClick={e=>{e.stopPropagation();if(!study.state.opening)void study.select(r.key)}}>{r.label_zh} · #{r.key.index}</button>
             {!view.partial&&<Tags row={r}/>}</th>
           {(Object.keys(columns) as Sort[]).map(k=><td key={k}>{measure(r,k)}</td>)}
           <td>{r.domain_mm?.map(x=>format(x)).join(' × ')??'无有效值'}</td>
@@ -103,7 +103,7 @@ function OptimizationResults({view,study,loadingRows}:{view:View;study:Study;loa
   const rows=new Map(view.rows.items.map(r=>[r.key.index,r]))
   const keys=new Map(view.points.map(p=>[p.key.index,p.key]))
   const selected=study.reading.selected?.index
-  const select=(index:number)=>{const k=keys.get(index);if(k)void study.select(k,layer)}
+  const select=(index:number)=>{if(study.state.opening)return;const k=keys.get(index);if(k)void study.select(k,layer)}
   const order=frontOrder(view,layer)
   return <>
     <div className="st-line st-padded">
@@ -127,7 +127,7 @@ function OptimizationResults({view,study,loadingRows}:{view:View;study:Study;loa
         <tbody>{points.map(p=>{
           const row=rows.get(p.index)
           return <tr key={p.index} aria-selected={p.index===selected} onClick={()=>select(p.index)}>
-            <th><button onClick={e=>{e.stopPropagation();select(p.index)}}>方案 {p.index}</button></th>
+            <th><button disabled={study.state.opening} onClick={e=>{e.stopPropagation();select(p.index)}}>方案 {p.index}</button></th>
             {axes&&<><td title={String(p.xy?.x??'')}>{format(p.xy?.x,7)}</td><td title={String(p.xy?.y??'')}>{format(p.xy?.y,7)}</td></>}
             <td>{pointLabel(p)}{row?.reason_zh&&<p>{row.reason_zh}</p>}</td>
           </tr>

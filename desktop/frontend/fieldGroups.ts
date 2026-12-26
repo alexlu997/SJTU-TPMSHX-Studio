@@ -13,11 +13,12 @@ export function createGroups(f:Field,refresh:()=>void){
   const generation=connection()
   const cache={temperature:f,pressure:undefined as (ReturnType<typeof scalarPair>&{fields:string[]})|undefined,speed:undefined as (ReturnType<typeof scalarPair>&{fields:string[]})|undefined}
   const vectors=new Map<Group,Float64Array[]>()
+  let vectorEpoch=0
   const views={temperature:{phase:2,sel:-1,independent:false},pressure:{phase:0,sel:-1,independent:true},speed:{phase:0,sel:-1,independent:true}}
   const state={live:true,cache,vectors,quantity:'temperature' as Quantity,wanted:'temperature' as Quantity,warning:'',
     get scalar(){return cache[state.quantity]!},get view(){return views[state.quantity]},
     set(patch:Partial<typeof views.temperature>){Object.assign(state.view,patch);refresh()},
-    releaseVectors(){if(vectors.size)vectors.clear()},
+    releaseVectors(){vectorEpoch++;vectors.clear()},
     choose(q:Quantity,followFluid=false){
       state.wanted=q;state.warning=''
       // Keep the current fluid on a channel. Preserve a previous solid temperature selection.
@@ -25,7 +26,7 @@ export function createGroups(f:Field,refresh:()=>void){
         views[q].phase=state.view.phase
         if(views[q].sel!==-1)views[q].sel=state.view.phase
       }
-      if(q!=='speed'&&f.shape.length===3)vectors.clear()
+      if(q!=='speed'&&f.shape.length===3)state.releaseVectors()
       if(cache[q])state.quantity=q
       else if(q!=='temperature')request(q,undefined,false)
       refresh()
@@ -36,6 +37,7 @@ export function createGroups(f:Field,refresh:()=>void){
     },
   }
   function request(group:Group,sample?:(values:Float64Array[])=>void,keepWhenSuperseded=true){
+    const reqVectorEpoch=vectorEpoch
     flight=flight.then(async()=>{
       if(!state.live)return
       const pair=group==='pressure'||group==='speed'
@@ -67,7 +69,7 @@ export function createGroups(f:Field,refresh:()=>void){
         if(state.wanted===group)state.quantity=group
         refresh()
       }else{
-        vectors.set(group,block.values)
+        if(reqVectorEpoch===vectorEpoch)vectors.set(group,block.values)
         sample?.(block.values)
       }
     }).catch(e=>{

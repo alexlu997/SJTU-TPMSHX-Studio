@@ -23,25 +23,55 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   generationRef.current=generation
   const docRef=useRef<Document|undefined>(undefined)
   docRef.current=doc
+  const selectedRef=useRef<string|undefined>(undefined)
+  selectedRef.current=selected
   const activeProviderRef=useRef<string|undefined>(undefined)
   const chooseSeq=useRef(0)
+  const choiceState=useRef<{seq:number;status:'ok'|'pending'|'failed'}>({seq:0,status:'ok'})
   const chooseFlight=useRef<Promise<boolean>>(Promise.resolve(true))
   const chooseInFlight=useRef<Promise<boolean>|null>(null)
-  const effortFlushRef=useRef<(()=>Promise<boolean>|undefined)|undefined>(undefined)
+  const flushingChoice=useRef(false)
+  const effortHandleRef=useRef<{flush:()=>Promise<boolean>|undefined;pending:()=>boolean}|undefined>(undefined)
   function update(next?:Settings){
     confirmedSettings.current=next
+    choiceState.current={seq:++chooseSeq.current,status:'ok'}
     activeProviderRef.current=next?.active
     serviceRef.current=next?.services.find(p=>p.service.provider_id===next.active)?.service
     setData(next)
   }
-  function registerEffortFlush(fn?:()=>Promise<boolean>|undefined){
-    effortFlushRef.current=fn
+  function confirmChoice(){
+    if(choiceState.current.status==='failed'){
+      choiceState.current={seq:chooseSeq.current,status:'ok'}
+      fail('')
+    }
   }
-  async function flushModelChoices(){
-    const flushed=effortFlushRef.current?.()
-    if(flushed)return await flushed
-    if(chooseInFlight.current)return await chooseInFlight.current
-    return true
+  function registerEffortFlush(handle?:{flush:()=>Promise<boolean>|undefined;pending:()=>boolean}){
+    effortHandleRef.current=handle
+  }
+  function hasPendingChoice(){
+    return !!effortHandleRef.current?.pending()||!!chooseInFlight.current
+  }
+  async function flushModelChoices():Promise<boolean>{
+    const gen=generationRef.current
+    while(true){
+      flushingChoice.current=true
+      let flushed:Promise<boolean>|undefined
+      try{flushed=effortHandleRef.current?.flush()}
+      finally{flushingChoice.current=false}
+      if(flushed){
+        await flushed
+        if(gen!==generationRef.current)return false
+        continue
+      }
+      const inflight=chooseInFlight.current
+      if(inflight){
+        await inflight
+        if(gen!==generationRef.current)return false
+        continue
+      }
+      break
+    }
+    return choiceState.current.status==='ok'
   }
   // Tokens stay in this connection. A different journal head invalidates them.
   const [cards,cache]=useState(()=>new Map<string,Card>())
@@ -144,8 +174,8 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       }
     }
   }
-  function begin(){
-    active.current=true;lock(true);fail('');return ++count.current
+  function begin(clearError=true){
+    active.current=true;lock(true);if(clearError)fail('');return ++count.current
   }
   function finish(n:number){
     if(n===count.current){
@@ -280,28 +310,28 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     }
     return ()=>{
       live=false;update(undefined)
-      chooseSeq.current++;chooseInFlight.current=null;effortFlushRef.current=undefined
+      chooseSeq.current++;choiceState.current={seq:chooseSeq.current,status:'ok'};chooseInFlight.current=null;effortHandleRef.current=undefined;flushingChoice.current=false
       ++count.current;active.current=false;pendingSweepRefresh.current=undefined;sweepRefreshing.current=false;docIdRef.current=undefined;targetDocIdRef.current=undefined;sweepSeqRef.current=undefined
       if(request.current)void invoke('report_abort',{requestId:request.current})
       revision.current='';setTrace(undefined);request.current='';cache(new Map());cacheSweep(new Map());setSweepRuntime(undefined);setSweepTick(0);lock(false);show(undefined);open(undefined);setContextStats(undefined);setMemory(undefined);setMemoryWarning('')
     }
   },[generation])
 
-  async function perform(action:(id:string,hash:string)=>Promise<Answer>,pending?:Pending){
-    if(!generation||active.current||sweepBusy)return
-    const n=begin()
-    const submitted=drafts.get(slot)
-    let id=doc?.id
+  async function executeLocked(
+    n:number,targetDoc:Document|undefined,targetSlot:string,submitted:Draft|undefined,
+    action:(id:string,hash:string)=>Promise<Answer>,pending?:Pending
+  ){
+    let id=targetDoc?.id
     if(pending){setTrace(undefined);show(pending);request.current=pending.id}
     try{
-      if(doc)offer(doc.hash)
-      const row=doc??await changeThread({kind:'create'})
+      if(targetDoc)offer(targetDoc.hash)
+      const row=targetDoc??await changeThread({kind:'create'})
       if(!row||count.current!==n)return
       id=row.id
       targetDocIdRef.current=id
       const reply=await action(id,row.hash)
       if(n!==count.current)return
-      if(pending&&!pending.analysis)discard(slot,submitted??empty)
+      if(pending&&!pending.analysis)discard(targetSlot,submitted??empty)
       if('job' in reply){
         setOwners(all=>new Map(all).set(reply.job.id,row.id))
         accept(reply.job)
@@ -320,6 +350,11 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
         if(!pending&&card&&n===count.current)offer(card.hash,{...card,token:''})
       }catch{/* Preserve the request error on disconnect. */}
     }finally{finish(n)}
+  }
+  async function perform(action:(id:string,hash:string)=>Promise<Answer>,pending?:Pending){
+    if(!generation||active.current||sweepBusy)return
+    const n=begin()
+    return executeLocked(n,doc,slot,drafts.get(slot),action,pending)
   }
   function compare(references:Reference[]){
     if(card||sweepCard||sweepBusy||references.length<2||references.length>4)return
@@ -352,34 +387,47 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     return generate('让 AI 分析本次扫描',[],false,view)
   }
   async function generate(text:string,references:Reference[],direct:boolean,view?:SweepView){
-    if(!generation)return
-    const flushed=await flushModelChoices()
-    if(!flushed||generation!==generationRef.current)return
-    const request_id=crypto.randomUUID(),reply=replyBuffer()
-    return perform(async(id,hash)=>{
-      setTrace({generation,thread:id,id:request_id,after:doc?.seq??0,seq:0,open:false,steps:[]})
-      const steps=await watchSteps(event=>{
-        if(request.current===request_id)setTrace(prev=>prev&&addStep(prev,event))
-      })
-      let off:(()=>void)|undefined
-      try{
-        off=await listen<{request_id:string;text:string}>('report-delta',({payload})=>{
-          if(payload.request_id===request_id&&request.current===request_id)
-            reply.append(payload.text)
+    if(!generation||active.current||sweepBusy)return
+    if(!hasPendingChoice()&&choiceState.current.status==='failed')return
+    const gen=generation,targetDoc=doc,targetSelected=selected,targetSlot=slot,submitted=drafts.get(targetSlot)
+    const n=begin(false)
+    let handoff=false
+    try{
+      const flushed=await flushModelChoices()
+      if(!flushed||n!==count.current||gen!==generationRef.current||
+        docRef.current?.id!==targetDoc?.id||docRef.current?.hash!==targetDoc?.hash||
+        selectedRef.current!==targetSelected)return
+      fail('')
+      const request_id=crypto.randomUUID(),reply=replyBuffer()
+      handoff=true
+      return await executeLocked(n,targetDoc,targetSlot,submitted,async(id,hash)=>{
+        setTrace({generation:gen,thread:id,id:request_id,after:targetDoc?.seq??0,seq:0,open:false,steps:[]})
+        const steps=await watchSteps(event=>{
+          if(request.current===request_id)setTrace(prev=>prev&&addStep(prev,event))
         })
-        if(request.current!==request_id)throw Error('生成已停止')
-        const provider_id=activeProviderRef.current??data?.active
-        if(view)return await call<Answer>('report_sweep_analyze',{request:{
-          key:view.key,view_digest:view.view_digest,request_id,provider_id:provider_id!
-        }})
-        return await call('report_send',{message:{id,hash,text,references,direct,request_id,provider_id}})
-      }finally{steps();off?.();reply.flush()}
-    },{text,reply,id:request_id,analysis:!!view})
+        let off:(()=>void)|undefined
+        try{
+          off=await listen<{request_id:string;text:string}>('report-delta',({payload})=>{
+            if(payload.request_id===request_id&&request.current===request_id)
+              reply.append(payload.text)
+          })
+          if(request.current!==request_id)throw Error('生成已停止')
+          const provider_id=activeProviderRef.current??data?.active
+          if(view)return await call<Answer>('report_sweep_analyze',{request:{
+            key:view.key,view_digest:view.view_digest,request_id,provider_id:provider_id!
+          }})
+          return await call('report_send',{message:{id,hash,text,references,direct,request_id,provider_id}})
+        }finally{steps();off?.();reply.flush()}
+      },{text,reply,id:request_id,analysis:!!view})
+    }finally{
+      if(!handoff)finish(n)
+    }
   }
   function choose(service:Service):Promise<boolean>{
-    if(active.current||!generation)return Promise.resolve(false)
+    if((active.current&&!flushingChoice.current)||!generation)return Promise.resolve(false)
     fail('')
     const seq=++chooseSeq.current,gen=generation
+    choiceState.current={seq,status:'pending'}
     serviceRef.current=service
     activeProviderRef.current=service.provider_id
     setData(prev=>applyOptimisticService(prev,service))
@@ -390,6 +438,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
         if(gen!==generationRef.current)return false
         confirmedSettings.current=next
         if(seq===chooseSeq.current){
+          choiceState.current={seq,status:'ok'}
           activeProviderRef.current=next.active
           serviceRef.current=next.services.find(p=>p.service.provider_id===next.active)?.service
           setData(next)
@@ -406,6 +455,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
         return seq===chooseSeq.current
       }catch(e){
         if(gen===generationRef.current&&seq===chooseSeq.current){
+          choiceState.current={seq,status:'failed'}
           const rollback=confirmedSettings.current
           if(rollback){
             activeProviderRef.current=rollback.active
@@ -488,6 +538,6 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     finally{finish(n)}
   }
   const [toggleTrace]=useState(()=>()=>setTrace(prev=>prev&&{...prev,open:!prev.open}))
-  return {trace,toggleTrace,analyze,dismissSweep,draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,sweepCard,sweepRuntime,sweepBusy,sweepTick,stream,compacting,busy,error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,approveSweep,stopSweep,edit,stop,choose,registerEffortFlush}
+  return {trace,toggleTrace,analyze,dismissSweep,draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,sweepCard,sweepRuntime,sweepBusy,sweepTick,stream,compacting,busy,error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,approveSweep,stopSweep,edit,stop,choose,confirmChoice,registerEffortFlush}
 }
 export type Flow=ReturnType<typeof useReport>

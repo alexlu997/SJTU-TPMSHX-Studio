@@ -128,6 +128,7 @@ export function buildIndex(positions:Float32Array,indices:Uint32Array){
     const ray=new Ray(start.clone(),new Vector3().fromArray(direction)).applyMatrix4(local)
     const ox=ray.origin.x,oy=ray.origin.y,oz=ray.origin.z
     const vx=ray.direction.x,vy=ray.direction.y,vz=ray.direction.z
+    if(!Number.isFinite(ox+oy+oz+vx+vy+vz)||(vx===0&&vy===0&&vz===0))return undefined
 
     // Clip the ray to the padded mesh bounding box before starting DDA.
     let tEnter=0,tLeave=Infinity
@@ -182,17 +183,19 @@ export function buildIndex(positions:Float32Array,indices:Uint32Array){
     if(ny>1){iy=Math.floor((py-lowY)*invY); if(iy<0)iy=0; else if(iy>=ny)iy=ny-1}
     if(nz>1){iz=Math.floor((pz-lowZ)*invZ); if(iz<0)iz=0; else if(iz>=nz)iz=nz-1}
 
-    let stepX=0,tMaxX=Infinity,tDeltaX=Infinity
-    if(vx>0&&nx>1){stepX=1; tMaxX=(lowX+(ix+1)*cellX-ox)/vx; tDeltaX=cellX/vx}
-    else if(vx<0&&nx>1){stepX=-1; tMaxX=(lowX+ix*cellX-ox)/vx; tDeltaX=-cellX/vx}
+    // Step only across internal grid planes (1..n-1); outer exit stays bounded by exact tLeave.
+    const nextT=(plane:number,o:number,v:number)=>{
+      const t=(plane-o)/v
+      return t===-Infinity?tEnter:t
+    }
+    const stepX=nx>1?(vx>0?1:vx<0?-1:0):0
+    let tMaxX=stepX>0?(ix<nx-1?nextT(lowX+(ix+1)*cellX,ox,vx):Infinity):stepX<0?(ix>0?nextT(lowX+ix*cellX,ox,vx):Infinity):Infinity
 
-    let stepY=0,tMaxY=Infinity,tDeltaY=Infinity
-    if(vy>0&&ny>1){stepY=1; tMaxY=(lowY+(iy+1)*cellY-oy)/vy; tDeltaY=cellY/vy}
-    else if(vy<0&&ny>1){stepY=-1; tMaxY=(lowY+iy*cellY-oy)/vy; tDeltaY=-cellY/vy}
+    const stepY=ny>1?(vy>0?1:vy<0?-1:0):0
+    let tMaxY=stepY>0?(iy<ny-1?nextT(lowY+(iy+1)*cellY,oy,vy):Infinity):stepY<0?(iy>0?nextT(lowY+iy*cellY,oy,vy):Infinity):Infinity
 
-    let stepZ=0,tMaxZ=Infinity,tDeltaZ=Infinity
-    if(vz>0&&nz>1){stepZ=1; tMaxZ=(lowZ+(iz+1)*cellZ-oz)/vz; tDeltaZ=cellZ/vz}
-    else if(vz<0&&nz>1){stepZ=-1; tMaxZ=(lowZ+iz*cellZ-oz)/vz; tDeltaZ=-cellZ/vz}
+    const stepZ=nz>1?(vz>0?1:vz<0?-1:0):0
+    let tMaxZ=stepZ>0?(iz<nz-1?nextT(lowZ+(iz+1)*cellZ,oz,vz):Infinity):stepZ<0?(iz>0?nextT(lowZ+iz*cellZ,oz,vz):Infinity):Infinity
 
     // Step across grid cells along the ray in non-decreasing t order (Amanatides-Woo 3D DDA).
     while(true){
@@ -200,20 +203,17 @@ export function buildIndex(positions:Float32Array,indices:Uint32Array){
       for(let j=offsets[id],end=offsets[id+1];j<end;j++)testFace(faces[j])
       const stop=best?Math.min(tLeave,bestT*(1+1e-5)+1e-6):tLeave
       if(tMaxX<=tMaxY&&tMaxX<=tMaxZ){
-        if(tMaxX>stop)break
+        if(!Number.isFinite(tMaxX)||tMaxX>stop)break
         ix+=stepX
-        if(ix<0||ix>=nx)break
-        tMaxX+=tDeltaX
+        tMaxX=stepX>0?(ix<nx-1?nextT(lowX+(ix+1)*cellX,ox,vx):Infinity):(ix>0?nextT(lowX+ix*cellX,ox,vx):Infinity)
       }else if(tMaxY<=tMaxZ){
-        if(tMaxY>stop)break
+        if(!Number.isFinite(tMaxY)||tMaxY>stop)break
         iy+=stepY
-        if(iy<0||iy>=ny)break
-        tMaxY+=tDeltaY
+        tMaxY=stepY>0?(iy<ny-1?nextT(lowY+(iy+1)*cellY,oy,vy):Infinity):(iy>0?nextT(lowY+iy*cellY,oy,vy):Infinity)
       }else{
-        if(tMaxZ>stop)break
+        if(!Number.isFinite(tMaxZ)||tMaxZ>stop)break
         iz+=stepZ
-        if(iz<0||iz>=nz)break
-        tMaxZ+=tDeltaZ
+        tMaxZ=stepZ>0?(iz<nz-1?nextT(lowZ+(iz+1)*cellZ,oz,vz):Infinity):(iz>0?nextT(lowZ+iz*cellZ,oz,vz):Infinity)
       }
     }
     return best

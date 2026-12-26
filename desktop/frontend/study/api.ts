@@ -263,10 +263,13 @@ export async function readView(
       requireValue(!indices.has(row.key.index)&&sameRef(row.key.ref,projection),'研究证据')
       indices.add(row.key.index)
     }
-    if(!view){view=page;attempt_id=view.attempt_id}
-    else{
+    if(!view){
+      view=page;attempt_id=view.attempt_id
+      if(view.item.integrity==='invalid')return view
+    }else{
       requireValue(sameRef(view.projection_ref,projection)&&!!view.ref===!!page.ref&&
-        view.attempt_state===page.attempt_state&&view.partial===page.partial,'研究分页版本')
+        view.attempt_state===page.attempt_state&&view.partial===page.partial&&
+        page.item.integrity===view.item.integrity&&page.item.integrity==='valid','研究分页版本')
       view.rows.items.push(...page.rows.items)
     }
     cursor=page.rows.next_cursor

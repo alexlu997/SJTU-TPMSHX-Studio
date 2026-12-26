@@ -141,7 +141,20 @@ function Grid({paths,f,p,k,probe,onPick,smooth,map,independent,multi,width,ports
     rectRef.current=null
     const invalidate=()=>{rectRef.current=null}
     window.addEventListener('scroll',invalidate,{capture:true,passive:true})
-    return ()=>window.removeEventListener('scroll',invalidate,{capture:true})
+    window.addEventListener('resize',invalidate)
+    const obs=typeof ResizeObserver==='undefined'?undefined:new ResizeObserver(invalidate)
+    const el=canvas.current
+    if(obs&&el){
+      const body=el.closest('.field-body')
+      if(body)obs.observe(body)
+      if(el.parentElement)obs.observe(el.parentElement)
+      if(el.parentElement?.parentElement&&el.parentElement.parentElement!==body)obs.observe(el.parentElement.parentElement)
+    }
+    return ()=>{
+      obs?.disconnect()
+      window.removeEventListener('scroll',invalidate,{capture:true})
+      window.removeEventListener('resize',invalidate)
+    }
   },[f,p,width,multi,independent])
   useLayoutEffect(()=>{
     hover.current!.hidden=true

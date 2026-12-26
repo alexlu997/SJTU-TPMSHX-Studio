@@ -6,7 +6,7 @@ import * as T from 'three'
 import {createServer} from 'vite'
 
 const root=fileURLToPath(new URL('../',import.meta.url))
-const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
+const server=await createServer({root,configFile:false,esbuild:{jsx:'automatic'},server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
 const {legendStops,raster}=await server.ssrLoadModule('/frontend/capture.ts')
 const {arrows,arrowLines,velocityPlane}=await server.ssrLoadModule('/frontend/arrows.ts')
@@ -574,17 +574,204 @@ test('lattice releases CPU normal reference on WebGL upload while keeping positi
 })
 
 test('fieldGroups releases inactive 3D vector blocks on quantity switch or tab leave while keeping temperature hot',async()=>{
-  const {createGroups}=await server.ssrLoadModule('/frontend/fieldGroups.ts')
-  let refreshes=0
-  const groups=createGroups(f,()=>{refreshes++})
-  groups.vectors.set('velocity_A',[new Float64Array(12),new Float64Array(12),new Float64Array(12)])
-  assert.equal(groups.vectors.size,1)
-  groups.choose('temperature')
-  assert.equal(groups.vectors.size,0)
-  assert.equal(groups.cache.temperature,f)
-  groups.vectors.set('velocity_B',[new Float64Array(12),new Float64Array(12),new Float64Array(12)])
-  groups.releaseVectors()
-  assert.equal(groups.vectors.size,0)
-  assert.equal(groups.cache.temperature,f)
-  assert.ok(refreshes>=1)
+  const prevWin=Object.getOwnPropertyDescriptor(globalThis,'window')
+  const prevDoc=Object.getOwnPropertyDescriptor(globalThis,'document')
+  const win=new EventTarget()
+  win.__TM1_WORKSPACE__='groups-test'
+  const doc={documentElement:{dataset:{}}}
+  const nCells=12
+  const edgeBytes=axes.reduce((s,a)=>s+a.byteLength,0)
+  const rawBuf=new ArrayBuffer(edgeBytes+3*8*nCells)
+  const rawView=new Uint8Array(rawBuf)
+  const edges=[]
+  let off=0
+  for(const [i,a] of axes.entries()){
+    edges.push({axis:'xyz'[i],offset_bytes:off})
+    rawView.set(new Uint8Array(a.buffer,a.byteOffset,a.byteLength),off)
+    off+=a.byteLength
+  }
+  const vecFields=['ucA','vcA','wcA'].map((name,i)=>{
+    const at=off+8*i*nCells
+    new Float64Array(rawBuf,at,nCells).fill(i+1)
+    return {name,offset_bytes:at,provenance:'solver'}
+  })
+  let holdFieldGroup=null
+  win.__TAURI_INTERNALS__={
+    invoke:async(method,args)=>{
+      if(method==='connect')return {workspace_id:'groups-test',generation:9,workspace_mode:'test'}
+      if(method==='describe_group')return {
+        format:'tm1.field-block/1',resource_id:'res-1',job_id:args.id,result_id:args.resultId,group:args.group,
+        cell_shape:[3,2,2],edges,fields:vecFields,byte_length:rawBuf.byteLength
+      }
+      if(method==='field_group'){
+        if(holdFieldGroup)await holdFieldGroup
+        return rawBuf.slice(0)
+      }
+      return null
+    }
+  }
+  Object.assign(globalThis,{window:win,document:doc})
+  try{
+    const bridge=await server.ssrLoadModule('/frontend/bridge.ts')
+    await bridge.open()
+    const {createGroups}=await server.ssrLoadModule('/frontend/fieldGroups.ts')
+    const field3d={...f,job_id:'job-1',result_id:'res-1'}
+    let refreshes=0
+    const groups=createGroups(field3d,()=>{refreshes++})
+    groups.vectors.set('velocity_A',[new Float64Array(12),new Float64Array(12),new Float64Array(12)])
+    assert.equal(groups.vectors.size,1)
+    groups.choose('temperature')
+    assert.equal(groups.vectors.size,0)
+    assert.equal(groups.cache.temperature,field3d)
+    groups.vectors.set('velocity_B',[new Float64Array(12),new Float64Array(12),new Float64Array(12)])
+    groups.releaseVectors()
+    assert.equal(groups.vectors.size,0)
+    assert.equal(groups.cache.temperature,field3d)
+    assert.ok(refreshes>=1)
+
+    // P7-FE-08: in-flight velocity reply after switching back to temperature must not repopulate vectors cache,
+    // while still delivering values to an active probe callback.
+    let release
+    holdFieldGroup=new Promise(r=>{release=r})
+    let sampled=null
+    groups.vector(0,values=>{sampled=values})
+    await new Promise(r=>setTimeout(r,15))
+    groups.choose('temperature')
+    assert.equal(groups.vectors.size,0)
+    release()
+    await new Promise(r=>setTimeout(r,20))
+    assert.equal(groups.vectors.size,0,'late velocity reply must not repopulate released vectors cache')
+    assert.ok(sampled&&sampled.length===3,'active probe callback still receives unpacked velocity components')
+    assert.equal(sampled[0][0],1)
+  }finally{
+    if(prevWin)Object.defineProperty(globalThis,'window',prevWin)
+    else delete globalThis.window
+    if(prevDoc)Object.defineProperty(globalThis,'document',prevDoc)
+    else delete globalThis.document
+  }
+})
+
+test('Fields 2D slice invalidates cached DOMRect on pure translation without canvas size or DPR change',async()=>{
+  const React=await import('react')
+  const {createRoot}=await import('react-dom/client')
+
+  const prevKeys=['IS_REACT_ACT_ENVIRONMENT','window','document','HTMLElement','Element','Node','HTMLIFrameElement','ResizeObserver','devicePixelRatio','matchMedia']
+  const saved=Object.fromEntries(prevKeys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]))
+  globalThis.IS_REACT_ACT_ENVIRONMENT=true
+
+  const observers=[]
+  class FakeRO{
+    constructor(cb){this.cb=cb;this.targets=new Set();observers.push(this)}
+    observe(t){this.targets.add(t)}
+    disconnect(){this.targets.clear()}
+    fire(target,rect){if(this.targets.has(target))this.cb([{target,contentRect:rect}])}
+  }
+  let rectTop=100
+  const ctx2d={createImageData:(w,h)=>({data:new Uint8ClampedArray(4*w*h)}),putImageData(){}}
+  class FakeNode{
+    constructor(tag){
+      this.tagName=tag;this.nodeType=1;this.childNodes=[];this.attrs=new Map()
+      this.dataset={};this.listeners=new Map();this.ownerDocument=null;this.parentNode=null
+      this.className='';this.hidden=false;this.width=0;this.height=0;this.textContent=''
+      this.style={props:new Map(),setProperty(k,v){this.props.set(k,String(v))}}
+    }
+    get parentElement(){return this.parentNode}
+    get firstElementChild(){return this.childNodes.find(n=>n.nodeType===1)??null}
+    appendChild(c){c.parentNode=this;this.childNodes.push(c);return c}
+    removeChild(c){const i=this.childNodes.indexOf(c);if(i>=0)this.childNodes.splice(i,1);c.parentNode=null;return c}
+    insertBefore(c,ref){c.parentNode=this;const i=this.childNodes.indexOf(ref);if(i<0)this.childNodes.push(c);else this.childNodes.splice(i,0,c);return c}
+    setAttribute(k,v){this.attrs.set(k,String(v));if(k==='class')this.className=String(v)}
+    removeAttribute(k){this.attrs.delete(k)}
+    getAttribute(k){return this.attrs.get(k)??null}
+    closest(sel){
+      const cls=sel.startsWith('.')?sel.slice(1):''
+      for(let x=this;x;x=x.parentNode)if(cls&&x.className.split(/\s+/).includes(cls))return x
+      return null
+    }
+    getContext(){return ctx2d}
+    getBoundingClientRect(){return {left:100,top:rectTop,width:100,height:100,right:200,bottom:rectTop+100}}
+    addEventListener(t,fn){(this.listeners.get(t)??this.listeners.set(t,new Set()).get(t)).add(fn)}
+    removeEventListener(t,fn){this.listeners.get(t)?.delete(fn)}
+    dispatchEvent(e){
+      if(!e.target)e.target=this
+      e.currentTarget=this
+      for(const fn of this.listeners.get(e.type)??[])fn(e)
+    }
+  }
+  const win=new EventTarget()
+  win.setInterval=()=>1;win.clearInterval=()=>{}
+  const doc={nodeType:9,defaultView:win,documentElement:null,activeElement:null,
+    createElement:t=>Object.assign(new FakeNode(t.toUpperCase()),{ownerDocument:doc}),
+    createElementNS:(_ns,t)=>Object.assign(new FakeNode(t.toUpperCase()),{ownerDocument:doc}),
+    createTextNode:s=>({nodeType:3,nodeValue:s,ownerDocument:doc}),
+    addEventListener(){},removeEventListener(){}}
+  doc.documentElement=doc.createElement('html')
+  win.document=doc;win.HTMLElement=FakeNode;win.Element=FakeNode;win.Node=FakeNode;win.HTMLIFrameElement=class extends FakeNode{}
+  Object.assign(globalThis,{
+    window:win,document:doc,HTMLElement:FakeNode,Element:FakeNode,Node:FakeNode,
+    HTMLIFrameElement:win.HTMLIFrameElement,ResizeObserver:FakeRO,devicePixelRatio:1,
+    matchMedia:()=>({matches:false,addEventListener(){},removeEventListener(){}})
+  })
+
+  const {Fields}=await server.ssrLoadModule('/frontend/Fields.tsx')
+  // 2x2 2D field: y=0 -> 10 K, y=1 -> 20 K.
+  const field2d={
+    topology:'Gyroid',shape:[2,2],grid:{mesh_risk:{},ports:[]},
+    axes:[Float64Array.of(0,.5,1),Float64Array.of(0,.5,1)],
+    values:[Float64Array.of(10,20,10,20)],limits:[10,20],ranges:[[10,20]]
+  }
+  const groups={
+    quantity:'temperature',wanted:'temperature',warning:'',
+    scalar:field2d,view:{phase:0,sel:0,independent:false},
+    set(){},choose(){},vector(){}
+  }
+  let picked=null
+  const capture={current:null}
+  const container=doc.createElement('div')
+  const root=createRoot(container)
+  const findTag=(node,tag)=>{
+    if(node.tagName===tag)return node
+    for(const c of node.childNodes||[]){const hit=findTag(c,tag);if(hit)return hit}
+  }
+  const findClass=(node,cls)=>{
+    if(node.className&&node.className.split(/\s+/).includes(cls))return node
+    for(const c of node.childNodes||[]){const hit=findClass(c,cls);if(hit)return hit}
+  }
+  const reactProps=node=>Object.entries(node).find(([k])=>k.startsWith('__reactProps$'))?.[1]
+
+  try{
+    await React.act(async()=>{
+      root.render(React.createElement(Fields,{
+        f:field2d,probe:null,onPick:p=>{picked=p},groups,capture
+      }))
+    })
+    const canvas=findTag(container,'CANVAS')
+    const cursor=findClass(container,'cursor')
+    const body=findClass(container,'field-body')
+    assert.ok(canvas&&cursor&&body)
+
+    // Initial hover at clientY=160 with top=100 -> ry=0.4 -> y=0 -> 10 K.
+    reactProps(canvas).onMouseMove({clientX:120,clientY:160,currentTarget:canvas})
+    assert.equal(cursor.firstElementChild.textContent,'10.0000 K')
+
+    // Shift layout down by 25 px (same 100x100 canvas size, same DPR=1) and fire window resize.
+    rectTop=125
+    win.dispatchEvent(new Event('resize'))
+    reactProps(canvas).onMouseMove({clientX:120,clientY:160,currentTarget:canvas})
+    assert.equal(cursor.firstElementChild.textContent,'20.0000 K','window resize must invalidate cached DOMRect on pure translation')
+    reactProps(canvas).onClick({clientX:120,clientY:160,currentTarget:canvas})
+    assert.equal(picked[1],1,'click reading matches hover cell after pure translation')
+
+    // Shift layout back up by 25 px via ancestor .field-body ResizeObserver (no window resize).
+    rectTop=100
+    for(const ro of observers)ro.fire(body,{width:400,height:300})
+    reactProps(canvas).onMouseMove({clientX:120,clientY:160,currentTarget:canvas})
+    assert.equal(cursor.firstElementChild.textContent,'10.0000 K','ancestor ResizeObserver must invalidate cached DOMRect on pure translation')
+  }finally{
+    await React.act(async()=>{root.unmount()})
+    for(const [k,desc] of Object.entries(saved)){
+      if(desc)Object.defineProperty(globalThis,k,desc)
+      else delete globalThis[k]
+    }
+  }
 })

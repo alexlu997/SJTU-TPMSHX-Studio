@@ -177,17 +177,20 @@ test('history keeps a damaged label out of the React tree',async()=>{
 })
 
 test('study caps never storm on externalBusy flips, coalesces in-flight per generation, and normalizes method names',async()=>{
-  // Initial startup refreshes once; model switch or history open (externalBusy flips while hidden) adds 0 calls.
-  assert.deepEqual(S.decideCapsRefresh({gen:0,visible:false,externalBusy:false},{gen:4,visible:false,externalBusy:false}),{refresh:true,recover:true})
-  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:false},{gen:4,visible:false,externalBusy:true},'idle'),{refresh:false,recover:false})
-  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:true},{gen:4,visible:false,externalBusy:false},'idle'),{refresh:false,recover:false})
-  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:true,externalBusy:false},{gen:4,visible:false,externalBusy:false},'idle'),{refresh:false,recover:false})
-  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:false},{gen:4,visible:true,externalBusy:false},'idle'),{refresh:true,recover:true})
-  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:true,externalBusy:true},{gen:4,visible:true,externalBusy:false},'idle'),{refresh:false,recover:false})
-  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:true,externalBusy:true},{gen:4,visible:true,externalBusy:false},'run'),{refresh:true,recover:false})
-  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:false},{gen:5,visible:false,externalBusy:false},'idle'),{refresh:true,recover:true})
+  // Initial startup refreshes once; model switch or history open (externalBusy flips while idle) adds 0 calls.
+  assert.deepEqual(S.decideCapsRefresh({gen:0,visible:false,externalBusy:false},{gen:4,visible:false,externalBusy:false}),{refresh:true,recover:true,force:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:false},{gen:4,visible:false,externalBusy:true},'idle'),{refresh:false,recover:false,force:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:true},{gen:4,visible:false,externalBusy:false},'idle'),{refresh:false,recover:false,force:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:true,externalBusy:false},{gen:4,visible:false,externalBusy:false},'idle'),{refresh:false,recover:false,force:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:false},{gen:4,visible:true,externalBusy:false},'idle'),{refresh:true,recover:true,force:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:true,externalBusy:true},{gen:4,visible:true,externalBusy:false},'idle'),{refresh:false,recover:false,force:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:true,externalBusy:true},{gen:4,visible:true,externalBusy:false},'run'),{refresh:true,recover:false,force:false})
+  // Hidden study with non-idle owner or in-flight caps across busy->idle still refreshes so Workbench nTop unlocks.
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:true},{gen:4,visible:false,externalBusy:false},'run'),{refresh:true,recover:false,force:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:true},{gen:4,visible:false,externalBusy:false},undefined,true),{refresh:true,recover:false,force:true})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:false},{gen:5,visible:false,externalBusy:false},'idle'),{refresh:true,recover:true,force:false})
 
-  // Coalescer merges concurrent same-generation caps calls and upgrades recover flag.
+  // Coalescer merges concurrent same-generation caps calls, upgrades recover flag, and inherits recover on force.
   const coalescer=S.createCapsCoalescer()
   let rpcCount=0,release,recovered=false
   const p1=coalescer.run(4,false,false,async(_,shouldRecover)=>{
@@ -196,12 +199,18 @@ test('study caps never storm on externalBusy flips, coalesces in-flight per gene
     recovered=shouldRecover()
     return 'ok'
   })
+  assert.equal(coalescer.pending(4),true)
   const p2=coalescer.run(4,true,false,async()=>{rpcCount++;return 'dup'})
   assert.equal(p1,p2)
   assert.equal(rpcCount,1)
+  let forcedRecover=false
+  const p3=coalescer.run(4,false,true,async(_,shouldRecover)=>{forcedRecover=shouldRecover();return 'forced'})
+  assert.equal(await p3,'forced')
+  assert.equal(forcedRecover,true)
   release()
   assert.equal(await p1,'ok')
   assert.equal(recovered,true)
+  assert.equal(coalescer.pending(4),false)
 
   // Adaptive poll delay tightens fast ephemeral preview/seed/load polls and keeps backoff fallback.
   assert.deepEqual([0,1,2,3,4].map(n=>S.pollDelayMs('preview',true,n)),[40,80,150,300,300])
@@ -212,12 +221,218 @@ test('study caps never storm on externalBusy flips, coalesces in-flight per gene
   assert.deepEqual([P.methods.qlognehvi,P.methods.qlognei,P.methods.sobol],['qLogNEHVI','qLogNEI','Sobol 采样'])
 
   // Progressive pagination preserves selection on continuation pages and clears it on a fresh open.
-  const first=S.reducer({...S.initial,generation:9},{type:'view',generation:9,tab:'optimization',view,loadingRows:true,continuation:false})
+  const first=S.reducer({...S.initial,generation:9},{type:'view',generation:9,tab:'optimization',openSeq:1,view,loadingRows:true,continuation:false})
   assert.equal(first.optimization.loadingRows,true)
-  const withSelection=S.reducer(first,{type:'patch',generation:9,value:{optimization:{...first.optimization,selected:rows[0].key}}})
-  const done=S.reducer(withSelection,{type:'view',generation:9,tab:'optimization',view,loadingRows:false,continuation:true})
+  const withSelection=S.reducer(first,{type:'select',generation:9,tab:'optimization',openSeq:1,ref:view.projection_ref,key:rows[0].key})
+  const done=S.reducer(withSelection,{type:'view',generation:9,tab:'optimization',openSeq:1,view,loadingRows:false,continuation:true})
   assert.equal(done.optimization.loadingRows,false)
   assert.equal(done.optimization.selected,rows[0].key)
-  const reopened=S.reducer(done,{type:'view',generation:9,tab:'optimization',view,loadingRows:false,continuation:false})
+  const reopened=S.reducer(done,{type:'view',generation:9,tab:'optimization',openSeq:2,view,loadingRows:false,continuation:false})
   assert.equal(reopened.optimization.selected,undefined)
+})
+
+test('useStudy merges detail on current reading without reverting pages, blocks stale attempt clicks, and refreshes hidden non-idle caps',async()=>{
+  const React=await import('react')
+  const {createRoot}=await import('react-dom/client')
+  const {connect}=await import('./fixtures/study_v1/server.mjs')
+  const {fixtures}=await import('./fixtures/study_v1/mock.mjs')
+  const fx=fixtures()
+  const ok=data=>({v:1,ok:true,data})
+  const err=(code,message_zh,current_revision=null)=>({v:1,ok:false,error:{code,message_zh,field:null,retryable:false,current_revision}})
+
+  // Minimal DOM environment for React 19 hook mounting.
+  const prevGlobals={
+    IS_REACT_ACT_ENVIRONMENT:globalThis.IS_REACT_ACT_ENVIRONMENT,
+    HTMLElement:globalThis.HTMLElement,Element:globalThis.Element,Node:globalThis.Node,
+    HTMLIFrameElement:globalThis.HTMLIFrameElement,sessionStorage:globalThis.sessionStorage
+  }
+  const prevDoc=globalThis.document
+  globalThis.IS_REACT_ACT_ENVIRONMENT=true
+  class FakeNode{
+    constructor(tag){this.tagName=tag;this.nodeType=1;this.childNodes=[];this.style={setProperty(){}};this.dataset={};this.attrs=new Map();this.ownerDocument=null;this.parentNode=null}
+    get parentElement(){return this.parentNode}
+    appendChild(c){c.parentNode=this;this.childNodes.push(c);return c}
+    removeChild(c){const i=this.childNodes.indexOf(c);if(i>=0)this.childNodes.splice(i,1);c.parentNode=null;return c}
+    insertBefore(c,ref){c.parentNode=this;const i=this.childNodes.indexOf(ref);if(i<0)this.childNodes.push(c);else this.childNodes.splice(i,0,c);return c}
+    setAttribute(k,v){this.attrs.set(k,String(v))}
+    removeAttribute(k){this.attrs.delete(k)}
+    addEventListener(){}
+    removeEventListener(){}
+  }
+  const doc={nodeType:9,defaultView:globalThis,documentElement:null,activeElement:null,
+    createElement:t=>Object.assign(new FakeNode(t.toUpperCase()),{ownerDocument:doc}),
+    createTextNode:s=>({nodeType:3,nodeValue:s,ownerDocument:doc}),addEventListener(){},removeEventListener(){}}
+  doc.documentElement=doc.createElement('html')
+  const store=new Map()
+  globalThis.document=doc
+  globalThis.HTMLElement=FakeNode;globalThis.Element=FakeNode;globalThis.Node=FakeNode;globalThis.HTMLIFrameElement=class extends FakeNode{}
+  globalThis.sessionStorage={getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}
+
+  const makeRows=(ref,n)=>Array.from({length:n},(_,i)=>({...fx.rows[0],key:{...fx.rows[0].key,ref,index:i},label_zh:'构型 '+i}))
+  const ref4444={...fx.ref,attempt_id:'44444444-4444-4444-8444-444444444444'}
+  const ref5555={...fx.ref,attempt_id:'55555555-5555-4555-8555-555555555555'}
+  const rows4444=makeRows(ref4444,60),rows5555=makeRows(ref5555,10)
+  const pageView=(ref,items,next_cursor,total=60)=>({
+    ...fx.view,attempt_id:ref.attempt_id,ref,projection_ref:ref,
+    item:{...fx.view.item,head:ref,last_attempt_id:ref.attempt_id},
+    points:[],counts:{...fx.view.counts,total},rows:{items,next_cursor}
+  })
+
+  const deferred=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return {promise,resolve,reject}}
+  let handler
+  await connect((method,args)=>handler(method,args),31)
+
+  let apiRef
+  function Harness({visible,externalBusy}){
+    apiRef=S.useStudy({workspace_id:'study-test',generation:31},visible,externalBusy)
+    return null
+  }
+  const container=doc.createElement('div')
+  const root=createRoot(container)
+
+  try{
+    // 1. Page 2 arrives BEFORE detail, then detail arrives -> keeps 60 rows & loadingRows=false.
+    let capsOwner='idle',detailCalls=0
+    let p2Gate=deferred(),detailGate=deferred()
+    const cursor='e'.repeat(64)
+    handler=async(_m,{request:r})=>{
+      if(r.op==='caps')return ok({...fx.caps,owner:capsOwner})
+      if(r.op==='list')return ok({items:[],next_cursor:null})
+      if(r.op==='open'&&!r.cursor)return ok(pageView(ref4444,rows4444.slice(0,50),cursor,60))
+      if(r.op==='open'&&r.cursor)return p2Gate.promise
+      if(r.op==='detail'){detailCalls++;return detailGate.promise}
+      return ok(null)
+    }
+    await React.act(async()=>{root.render(React.createElement(Harness,{visible:true,externalBusy:false}))})
+    let openP
+    await React.act(async()=>{openP=apiRef.open(fx.view.item,ref4444.attempt_id)})
+    assert.equal(apiRef.reading.view.rows.items.length,50)
+    assert.equal(apiRef.reading.loadingRows,true)
+
+    let selP
+    await React.act(async()=>{selP=apiRef.select(rows4444[7].key)})
+    assert.equal(apiRef.reading.selected.index,7)
+    await React.act(async()=>{p2Gate.resolve(ok(pageView(ref4444,rows4444.slice(50,60),null,60)));await openP})
+    assert.equal(apiRef.reading.view.rows.items.length,60)
+    assert.equal(apiRef.reading.loadingRows,false)
+    await React.act(async()=>{detailGate.resolve(ok({...fx.detail,row:rows4444[7]}));await selP})
+    assert.equal(apiRef.reading.view.rows.items.length,60,'late detail must not revert view to 50 rows')
+    assert.equal(apiRef.reading.loadingRows,false,'late detail must not restore loadingRows=true')
+    assert.equal(apiRef.reading.detail.row.key.index,7)
+
+    // 2. Detail arrives BEFORE page 2 -> both detail and 60 rows preserved.
+    p2Gate=deferred();detailGate=deferred()
+    await React.act(async()=>{openP=apiRef.open(fx.view.item,ref4444.attempt_id)})
+    await React.act(async()=>{selP=apiRef.select(rows4444[7].key)})
+    await React.act(async()=>{detailGate.resolve(ok({...fx.detail,row:rows4444[7]}));await selP})
+    assert.equal(apiRef.reading.detail.row.key.index,7)
+    assert.equal(apiRef.reading.loadingRows,true)
+    await React.act(async()=>{p2Gate.resolve(ok(pageView(ref4444,rows4444.slice(50,60),null,60)));await openP})
+    assert.equal(apiRef.reading.view.rows.items.length,60)
+    assert.equal(apiRef.reading.loadingRows,false)
+    assert.equal(apiRef.reading.detail.row.key.index,7)
+
+    // 3. Detail FAILS after page 2 arrives -> keeps 60 rows & loadingRows=false.
+    p2Gate=deferred();detailGate=deferred()
+    await React.act(async()=>{openP=apiRef.open(fx.view.item,ref4444.attempt_id)})
+    await React.act(async()=>{selP=apiRef.select(rows4444[7].key)})
+    await React.act(async()=>{p2Gate.resolve(ok(pageView(ref4444,rows4444.slice(50,60),null,60)));await openP})
+    await React.act(async()=>{detailGate.resolve(err('io','详情读取失败'));await selP})
+    assert.equal(apiRef.reading.view.rows.items.length,60)
+    assert.equal(apiRef.reading.loadingRows,false)
+    assert.equal(apiRef.reading.selected,undefined)
+    assert.match(apiRef.state.error,/详情读取失败/)
+
+    // 4. Page 2 fails with evidence_invalid, then detail also returns evidence_invalid (or resolves) -> view stays cleared!
+    p2Gate=deferred();detailGate=deferred()
+    await React.act(async()=>{openP=apiRef.open(fx.view.item,ref4444.attempt_id)})
+    await React.act(async()=>{selP=apiRef.select(rows4444[7].key)})
+    await React.act(async()=>{p2Gate.resolve(err('evidence_invalid','证据已损坏'));await openP})
+    assert.equal(apiRef.reading.view,undefined,'evidence_invalid must clear partial view')
+    await React.act(async()=>{detailGate.resolve(err('evidence_invalid','详情证据已损坏'));await selP})
+    assert.equal(apiRef.reading.view,undefined,'late detail error must never restore cleared view')
+
+    // 5. Attempt switch 4444 -> 5555: clicking old 4444 row during open is blocked, and prior in-flight 4444 detail is dropped.
+    const open5555Gate=deferred()
+    detailGate=deferred()
+    handler=async(_m,{request:r})=>{
+      if(r.op==='caps')return ok({...fx.caps,owner:capsOwner})
+      if(r.op==='open'&&r.attempt_id===ref4444.attempt_id)return ok(pageView(ref4444,rows4444.slice(0,10),null,10))
+      if(r.op==='open'&&r.attempt_id===ref5555.attempt_id)return open5555Gate.promise
+      if(r.op==='detail'){detailCalls++;return detailGate.promise}
+      return ok(null)
+    }
+    await React.act(async()=>{await apiRef.open(fx.view.item,ref4444.attempt_id)})
+    assert.equal(apiRef.reading.view.attempt_id,ref4444.attempt_id)
+    const beforeCalls=detailCalls
+    await React.act(async()=>{selP=apiRef.select(rows4444[2].key)})
+    assert.equal(detailCalls,beforeCalls+1)
+    let open5555P
+    await React.act(async()=>{open5555P=apiRef.open(fx.view.item,ref5555.attempt_id)})
+    assert.equal(apiRef.state.opening,true)
+    // Clicking old 4444 row while 5555 is opening must be ignored and must not emit a detail RPC.
+    await React.act(async()=>{await apiRef.select(rows4444[3].key)})
+    assert.equal(detailCalls,beforeCalls+1,'clicks during opening must not request old-attempt detail')
+    await React.act(async()=>{open5555Gate.resolve(ok(pageView(ref5555,rows5555,null,10)));await open5555P})
+    assert.equal(apiRef.reading.view.attempt_id,ref5555.attempt_id)
+    await React.act(async()=>{detailGate.resolve(ok({...fx.detail,row:rows4444[2]}));await selP})
+    assert.equal(apiRef.reading.view.attempt_id,ref5555.attempt_id,'late 4444 detail must not overwrite 5555')
+    assert.equal(apiRef.reading.detail,undefined)
+
+    // 6. P7-FE-06: switching tab during partial load clears zombie loadingRows, and stale_revision retry failure clears partial view.
+    p2Gate=deferred()
+    handler=async(_m,{request:r})=>{
+      if(r.op==='caps')return ok({...fx.caps,owner:capsOwner})
+      if(r.op==='open'&&!r.cursor)return ok(pageView(ref4444,rows4444.slice(0,50),cursor,60))
+      if(r.op==='open'&&r.cursor)return p2Gate.promise
+      return ok(null)
+    }
+    await React.act(async()=>{openP=apiRef.open(fx.view.item,ref4444.attempt_id)})
+    assert.equal(apiRef.reading.loadingRows,true)
+    await React.act(async()=>{apiRef.switchTab('quick')})
+    await React.act(async()=>{apiRef.switchTab('optimization')})
+    assert.equal(apiRef.reading.view,undefined,'cancelled partial load must clear zombie loadingRows')
+    assert.equal(apiRef.reading.loadingRows,undefined)
+    p2Gate.resolve(ok(pageView(ref4444,rows4444.slice(50,60),null,60)))
+    await openP
+
+    // stale_revision on page 2 followed by page 1 failure on rev 5 must leave no zombie loadingRows.
+    handler=async(_m,{request:r})=>{
+      if(r.op==='caps')return ok({...fx.caps,owner:capsOwner})
+      if(r.op==='open'&&r.revision===4&&!r.cursor)return ok(pageView(ref4444,rows4444.slice(0,50),cursor,60))
+      if(r.op==='open'&&r.revision===4&&r.cursor)return err('stale_revision','版本已更新',5)
+      if(r.op==='open'&&r.revision===5)return err('io','新版读取失败')
+      return ok(null)
+    }
+    await React.act(async()=>{await apiRef.open(fx.view.item,ref4444.attempt_id)})
+    assert.equal(apiRef.reading.view,undefined)
+    assert.equal(apiRef.reading.loadingRows,undefined)
+    assert.match(apiRef.state.error,/新版读取失败/)
+
+    // 7. P7-FE-05: hidden study with owner='run' refreshes caps on externalBusy true->false so blocked unlocks.
+    capsOwner='run'
+    let capsCalls=0
+    handler=async(_m,{request:r})=>{
+      if(r.op==='caps'){capsCalls++;return ok({...fx.caps,owner:capsOwner})}
+      return ok({items:[],next_cursor:null})
+    }
+    await React.act(async()=>{root.render(React.createElement(Harness,{visible:false,externalBusy:true}))})
+    await React.act(async()=>{root.render(React.createElement(Harness,{visible:true,externalBusy:true}))})
+    assert.equal(apiRef.state.caps.owner,'run')
+    assert.equal(apiRef.blocked,true)
+    await React.act(async()=>{root.render(React.createElement(Harness,{visible:false,externalBusy:true}))})
+    capsOwner='idle'
+    const beforeCaps=capsCalls
+    await React.act(async()=>{root.render(React.createElement(Harness,{visible:false,externalBusy:false}))})
+    assert.equal(capsCalls,beforeCaps+1,'hidden non-idle study must refresh caps when workbench becomes idle')
+    assert.equal(apiRef.state.caps.owner,'idle')
+    assert.equal(apiRef.blocked,false)
+  }finally{
+    await React.act(async()=>{root.unmount()})
+    globalThis.document=prevDoc
+    for(const [k,v] of Object.entries(prevGlobals)){
+      if(v===undefined)delete globalThis[k]
+      else globalThis[k]=v
+    }
+  }
 })

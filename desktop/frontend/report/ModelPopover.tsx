@@ -12,10 +12,11 @@ type Props={
   docId?:string
   settings:()=>void
   choose:(service:Service)=>Promise<boolean>
-  registerFlush?:(fn?:()=>Promise<boolean>|undefined)=>void
+  confirmChoice?:()=>void
+  registerFlush?:(handle?:{flush:()=>Promise<boolean>|undefined;pending:()=>boolean})=>void
 }
 
-export function ModelPopover({data,busy,docId,settings,choose,registerFlush}:Props){
+export function ModelPopover({data,busy,docId,settings,choose,confirmChoice,registerFlush}:Props){
   const current=data?.services.find(p=>p.service.provider_id===data.active)
   const service=current?.service
   const ready=!!current?.mask&&!!service?.model
@@ -51,7 +52,7 @@ export function ModelPopover({data,busy,docId,settings,choose,registerFlush}:Pro
     if(focusTrigger)triggerRef.current?.focus()
   }
   useLayoutEffect(()=>{
-    registerFlush?.(()=>commit.flush())
+    registerFlush?.({flush:()=>commit.flush(),pending:()=>commit.pending()})
     return ()=>registerFlush?.(undefined)
   },[registerFlush,commit])
   useLayoutEffect(()=>{
@@ -128,7 +129,7 @@ export function ModelPopover({data,busy,docId,settings,choose,registerFlush}:Pro
     const stop=profile.stops[idx]
     if(!stop)return
     const changed=activeModel?.reasoning_effort!==stop.value||!resolved?.specified
-    if(!changed)return
+    if(!changed){confirmChoice?.();return}
     const models=service.models.map(m=>m.id===service.model?{...m,reasoning:true,reasoning_effort:stop.value as ReasoningEffort}:m)
     void commit.submit(()=>choose({...service,models}),rollback,immediate)
   }
@@ -224,7 +225,8 @@ export function ModelPopover({data,busy,docId,settings,choose,registerFlush}:Pro
                 aria-current={active?'true':undefined}
                 onClick={()=>{
                   setOpen(false)
-                  if(!active)void choose({...s,model:m.id})
+                  if(active)confirmChoice?.()
+                  else void choose({...s,model:m.id})
                 }}>
                 <span className="rp-model-option-name">{m.display_name}</span>
                 {isModelReasoning(s,m)&&<em className="rp-model-option-tag">推理</em>}
