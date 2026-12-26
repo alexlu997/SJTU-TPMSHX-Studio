@@ -90,8 +90,8 @@ export function ParetoChart({points,axes,order,selected,choose,layerLabel='实�
       {current&&plot&&!overlap&&<div className="st-tooltip" role="tooltip" style={tooltipPosition(current,plot.dots,width,height)}>
         <b>方案 {current.index}{current.group.length>1?' · 重合 '+current.group.length+' 项':''}</b>
         <span>{pointLabel(current)}</span>
-        <span>x　{format(current.xy.x,7)} {axes[0].unit}</span>
-        <span>y　{format(current.xy.y,7)} {axes[1].unit}</span>
+        <span>x　{format(current.xy.x,7)}{axes[0].unit==='1'?'':' '+axes[0].unit}</span>
+        <span>y　{format(current.xy.y,7)}{axes[1].unit==='1'?'':' '+axes[1].unit}</span>
       </div>}
       {overlap&&plot&&<div className="st-overlap" role="group" aria-label="同坐标方案">
         <div className="st-line"><b>同坐标 · {overlap.length} 项</b><button onClick={dismiss}>关闭</button></div>

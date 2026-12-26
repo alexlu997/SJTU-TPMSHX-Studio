@@ -264,7 +264,7 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
         {!choice&&<option value={-1} disabled>此层无证据，请明确选择</option>}
         {d.choices.map((c,i)=><option key={i} value={i}>{choiceLabel(c.pick)}</option>)}
       </select></label>
-      {choice&&<><small>{qualification(d,pick)} {evidence?.shape?.join(' × ')}</small>
+      {choice&&<><small>{qualification(d,pick)}{evidence?.shape&&<> · <span className="st-nowrap">{evidence.shape.join(' × ')}</span></>}</small>
       <button disabled={!ready||!choice.load.enabled} onClick={async()=>{
         wait(true);fail('')
         try{await load(pick,d)}catch(e){fail(message(e))}finally{wait(false)}

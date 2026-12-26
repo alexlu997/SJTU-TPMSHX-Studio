@@ -57,10 +57,11 @@ function Summary({p}:{p:Preview}){
     </dl>
     <PortTable ports={p.ports}/>
     <details><summary>来源校验摘要</summary>
-      <p>来源 SHA-256　{stamp.source_sha256}</p><p>配置 SHA-256　{stamp.config_sha256}</p>
-      {stamp.result_id&&<p>结果　{stamp.result_id} · {stamp.result_sha256}</p>}
-      {stamp.metrics_sha256&&<p>指标　{stamp.metrics_sha256}</p>}
-      <p>采样计划　{p.plan_sha256}</p>
+      <p>来源 SHA-256　<code className="st-hash">{stamp.source_sha256}</code></p>
+      <p>配置 SHA-256　<code className="st-hash">{stamp.config_sha256}</code></p>
+      {stamp.result_id&&<p>结果　{stamp.result_id} · <code className="st-hash">{stamp.result_sha256}</code></p>}
+      {stamp.metrics_sha256&&<p>指标　<code className="st-hash">{stamp.metrics_sha256}</code></p>}
+      <p>采样计划　<code className="st-hash">{p.plan_sha256}</code></p>
     </details>
   </div>
 }
@@ -69,7 +70,7 @@ export function SavedPackage({receipt,generation}:{receipt:Receipt;generation:nu
   return <div className="st-summary">
     <h3>已发布七个文件</h3><p>{receipt.folder_label}</p>
     <ul>{receipt.files.map(f=><li key={f.name} title={'SHA-256 '+f.sha256}>{f.name} · {f.bytes.toLocaleString('zh-CN')} 字节</li>)}</ul>
-    <p>来源记录摘要　{receipt.provenance_sha256}</p>
+    <p>来源记录摘要　<code className="st-hash">{receipt.provenance_sha256}</code></p>
     {receipt.warnings_zh.map((w,i)=><p className="st-warn" key={i}>{w}</p>)}
     {receipt.reveal_token?<button onClick={()=>{fail('');void reveal(generation,receipt.reveal_token!).catch(e=>fail(message(e)))}}>
       <FolderOpen/>在文件夹中显示</button>:<p>请在本次选择的父文件夹内查看。</p>}

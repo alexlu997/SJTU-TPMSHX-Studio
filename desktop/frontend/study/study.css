@@ -95,9 +95,28 @@
 .st-group {padding-top:12px;margin-top:12px;border-top:1px solid var(--border-divider)}
 .st-form fieldset>.st-group:first-child {padding-top:0;margin-top:0;border-top:0}
 .st-stack {display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
-.st-stack button:not(.primary),.st-record>button,.st-actions button:not(.primary),.st-summary button {
+.st-stack button:not(.primary),.st-actions button:not(.primary),.st-summary button {
   border:1px solid var(--border-panel);
   color:var(--accent-focus);
+}
+.st-record>button {
+  border:1px solid var(--border-panel);
+  background:var(--surface-input);
+  color:var(--text-primary);
+}
+.st-record>button[aria-pressed=true] {
+  border-color:var(--accent-focus);
+  background:var(--accent-soft);
+  color:var(--accent-focus);
+}
+.st-nowrap {white-space:nowrap}
+.st-hash {
+  font:11.5px/1.45 var(--font-mono,ui-monospace,Consolas,monospace);
+  font-variant-numeric:tabular-nums;
+  background:var(--surface-muted);
+  border-radius:4px;
+  padding:1px 5px;
+  word-break:break-all;
 }
 .st-submit,.st-actions {border-bottom:0;border-top:1px solid var(--border-divider)}
 .st-submit button {width:100%}
@@ -109,12 +128,12 @@
 .st-empty dd {margin:0;font-weight:600}
 .st-results-head {max-height:32%;overflow:auto}
 .st-results-head select[aria-label] {width:auto;max-width:60%;flex:none;font-size:12px}
-.st-results-head p {font-size:12px;margin:3px 0}
+.st-results-head p {font-size:12px;margin:3px 0;font-variant-numeric:tabular-nums}
 .st-results>.st-line {flex:none;flex-wrap:wrap;padding-block:7px}
 .st-layer {gap:2px}
 .st-layer button {font-size:12px;padding:0 8px}
 .st-table-wrap table {width:100%;border-spacing:0;text-align:left;font-size:12px;color:var(--text-secondary)}
-.st-table-wrap :is(td,th) {padding:8px;min-width:68px;border-bottom:1px solid var(--border-divider);vertical-align:middle}
+.st-table-wrap :is(td,th) {padding:8px;min-width:68px;border-bottom:1px solid var(--border-divider);vertical-align:middle;font-variant-numeric:tabular-nums}
 .st-table-wrap thead th {position:sticky;top:0;z-index:1;background:var(--surface-muted);white-space:nowrap;font-weight:600}
 .st-table-wrap caption {font-weight:600;text-align:left;padding:10px 0}
 .st-table-wrap th button {color:var(--accent-focus);height:auto;min-height:27px;padding-inline:3px;white-space:normal;text-align:left;overflow-wrap:anywhere}
@@ -133,7 +152,7 @@
 .st-metrics {margin:5px 0}
 .st-metrics>div {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px;padding:6px 0;border-bottom:1px solid var(--border-divider);font-size:12px}
 .st-metrics dt {color:var(--text-secondary)}
-.st-metrics dd {margin:0;max-width:144px;text-align:right;font-weight:600}
+.st-metrics dd {margin:0;max-width:144px;text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
 .st-metrics small {grid-column:1/-1}
 .st-plot-area {flex:1}
 .st-chart {padding:0 12px 10px}
@@ -150,10 +169,12 @@
 .st-tooltip,.st-overlap {
   position:absolute;
   background:var(--surface-input);
+  border:1px solid var(--border-panel);
   border-radius:var(--radius-control);
   box-shadow:var(--shadow-menu);
   padding:7px 10px;
   font-size:12px;
+  font-variant-numeric:tabular-nums;
 }
 .st-tooltip {pointer-events:none;display:grid;max-height:104px;line-height:1.4}
 .st-overlap {top:5px;right:8px;max-height:calc(100% - 10px);overflow:auto;display:grid;gap:3px;max-width:95%}
@@ -191,7 +212,7 @@
 .st-checks span {display:inline-flex;gap:4px;align-items:center}
 .st-summary dl {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;padding:12px;background:var(--surface-muted);margin:8px 0}
 .st-summary dt {color:var(--text-secondary);font-size:12px}
-.st-summary dd {margin:0;font-weight:600}
+.st-summary dd {margin:0;font-weight:600;font-variant-numeric:tabular-nums}
 .st-locked-body,.st-output>.st-summary {width:min(960px,100%);padding:22px;margin:0 auto;background:var(--surface-input);overflow:auto;max-height:100%}
 .st-locked .app-bar h2 {margin-left:16px}
 .study-origin {overflow-wrap:anywhere;color:var(--text-secondary);line-height:1.55}
