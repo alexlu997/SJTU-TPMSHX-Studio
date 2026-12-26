@@ -1,5 +1,5 @@
 use super::{
-    compaction, journal, ledger, memory,
+    compaction, export, journal, ledger, memory,
     openai::Usage,
     profile::{Config, Settings},
     sweep::{self, ApprovedSweep, SweepGate},
@@ -27,6 +27,7 @@ struct ThreadUsage {
 #[derive(Default)]
 pub struct HarnessActor {
     foreground: Mutex<()>,
+    previews: ExportPreviews,
     threads: Mutex<Gate>,
     sweeps: Mutex<SweepGate>,
     asset_reads: tokio::sync::RwLock<()>,
@@ -44,7 +45,8 @@ pub enum ThreadAction {
     Create,
     Open {
         id: String,
-        hash: String,
+        #[serde(alias = "hash")]
+        expected_hash: Option<String>,
     },
     Visibility {
         id: String,
@@ -69,7 +71,17 @@ pub async fn report_threads(
     let row = match action {
         ThreadAction::List => return worker.thread_list().await,
         ThreadAction::Create => journal::create(&root)?,
-        ThreadAction::Open { id, hash } => journal::access(&root, &id, &hash, None)?,
+        ThreadAction::Open { id, expected_hash } => {
+            let hash = worker.thread_hash(&id, expected_hash.as_deref()).await?;
+            drop(worker);
+            let row = tauri::async_runtime::spawn_blocking(move || {
+                journal::access(&root, &id, &hash, None)
+            })
+            .await
+            .map_err(|_| super::IO)??;
+            drop(session.current(generation).await?);
+            row
+        }
         ThreadAction::Visibility { id, hash, hidden } => {
             if session.sweep.lock().unwrap().active_thread() == Some(id.as_str()) {
                 return Err(SWEEP_BUSY.into());
@@ -169,7 +181,10 @@ use super::{
     tools::{self, Outcome},
     transport::{Abort, Transport},
 };
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Weak},
+};
 use tauri::Emitter;
 
 #[cfg(test)]
@@ -328,9 +343,6 @@ impl Turn<'_> {
         usage_out: Option<&std::sync::Mutex<HashMap<String, ThreadUsage>>>,
         loaded_memory: &memory::LoadedMemory,
     ) -> Reply<Value> {
-        if self.entry.service.model.is_empty() {
-            return Err("请先选择模型".into());
-        }
         self.entry.service.check_turn_protocol()?;
         context::input(&msg.text)?;
         if msg.references.len() > 8
@@ -842,7 +854,7 @@ async fn settle_cancelled_worker(
                     }
                     let cancel_res = match expected_job_id {
                         Some(jid) => w.cancel_job(jid).await,
-                        None => w.control("cancel").await.map(Some),
+                        None => w.control("cancel", None).await.map(Some),
                     };
                     session.set_prompt(generation, w.close_prompt());
                     if let Ok(Some(st)) = cancel_res {
@@ -1301,7 +1313,7 @@ async fn run_sweep_background(
                                 session.clear_prompt_generation(generation);
                                 return (false, Err("任务状态异常中断".to_string()));
                             }
-                            let res = w.control("status").await;
+                            let res = w.control("status", None).await;
                             let busy = w.close_prompt().is_some();
                             session.set_prompt(generation, w.close_prompt());
                             (busy, res)
@@ -2297,37 +2309,120 @@ pub async fn report_sweep_analyze(
     result
 }
 
+struct Preview {
+    generation: u32,
+    options: export::Options,
+    stop: tokio::sync::watch::Sender<bool>,
+    result: tokio::sync::OnceCell<Reply<Value>>,
+}
+
+#[derive(Default)]
+struct ExportPreviews {
+    latest: std::sync::Mutex<Weak<Preview>>,
+    running: Mutex<()>,
+}
+
+impl ExportPreviews {
+    fn request(&self, generation: u32, options: export::Options) -> Arc<Preview> {
+        let mut latest = self.latest.lock().unwrap();
+        if let Some(previous) = latest.upgrade() {
+            if generation == previous.generation && options == previous.options {
+                return previous;
+            }
+            previous.stop.send_replace(true);
+        }
+        let next = Arc::new(Preview {
+            generation,
+            options,
+            stop: tokio::sync::watch::channel(false).0,
+            result: tokio::sync::OnceCell::new(),
+        });
+        *latest = Arc::downgrade(&next);
+        next
+    }
+
+    async fn run<F: std::future::Future<Output = Reply<Value>>>(
+        &self,
+        preview: &Preview,
+        work: impl FnOnce(export::Options, export::PreviewStop) -> F,
+    ) -> Reply<Value> {
+        preview
+            .result
+            .get_or_init(|| async {
+                let mut signal = preview.stop.subscribe();
+                // Only cancel the wait for the slot. Drain each Worker RPC before stopping.
+                let _slot = tokio::select! {
+                    biased;
+                    _ = signal.wait_for(|stop| *stop) => return Err(export::SUPERSEDED.into()),
+                    guard = self.running.lock() => guard,
+                };
+                let stop = export::PreviewStop(Some(signal));
+                stop.check()?;
+                let result = work(preview.options.clone(), stop.clone()).await;
+                let mut latest = self.latest.lock().unwrap();
+                stop.check()?;
+                // Detach the result before another request can join it.
+                *latest = Weak::new();
+                result
+            })
+            .await
+            .clone()
+    }
+}
+
 async fn export_snapshot(
     actor: &HarnessActor,
     session: &Session,
     generation: u32,
-    request: super::export::Options,
-) -> Reply<super::export::Output> {
+    request: export::Options,
+    stop: export::PreviewStop,
+) -> Reply<export::Output> {
     drop(session.current(generation).await?);
     stable(session)?;
     let root = paths().v1.join("threads");
     let row = {
         let _gate = actor.threads.lock().await;
+        stop.check()?;
         current(&root, &request.id, &request.hash)?
     };
     let (id, hash) = (row.id.clone(), row.hash.clone());
-    let out = super::export::freeze(&root, row, request, session, generation).await?;
+    let out = export::freeze(&root, row, request, session, generation, stop.clone()).await?;
+    stop.check()?;
     stable(session)?;
     drop(session.current(generation).await?);
     let _gate = actor.threads.lock().await;
+    stop.check()?;
     current(&root, &id, &hash)?;
     Ok(out)
+}
+async fn preview_export(
+    session: &Session,
+    actor: &HarnessActor,
+    generation: u32,
+    request: export::Options,
+) -> Reply<Value> {
+    let preview = {
+        // A delayed request from an old generation must not stop the new preview.
+        let _worker = session.current(generation).await?;
+        actor.previews.request(generation, request)
+    };
+    actor
+        .previews
+        .run(&preview, |options, stop| async {
+            Ok(export_snapshot(actor, session, generation, options, stop)
+                .await?
+                .meta)
+        })
+        .await
 }
 #[tauri::command]
 pub async fn report_export_preview(
     session: State<'_, Session>,
     actor: State<'_, HarnessActor>,
     generation: u32,
-    request: super::export::Options,
+    request: export::Options,
 ) -> Reply<Value> {
-    Ok(export_snapshot(&actor, &session, generation, request)
-        .await?
-        .meta)
+    preview_export(&session, &actor, generation, request).await
 }
 #[tauri::command]
 pub async fn report_export(
@@ -2335,7 +2430,7 @@ pub async fn report_export(
     session: State<'_, Session>,
     actor: State<'_, HarnessActor>,
     generation: u32,
-    request: super::export::Options,
+    request: export::Options,
 ) -> Reply<Value> {
     let _dialog = session
         .dialog
@@ -2348,7 +2443,8 @@ pub async fn report_export(
         return Ok(Value::Null);
     };
     let _slot = actor.foreground.try_lock().map_err(|_| BUSY)?;
-    let mut out = export_snapshot(&actor, &session, generation, request).await?;
+    let mut out =
+        export_snapshot(&actor, &session, generation, request, Default::default()).await?;
     out.ready()?;
     crate::save::write(&path, kind, &out.bytes)?;
     out.meta["label"] = json!(path

@@ -422,6 +422,9 @@ class Service:
         job = self.store.get(job_id)
         if action not in job.values['supported_actions']:
             raise ProtocolError(-32000, 'job.action_unsupported', 'The route does not support this action', action=action)
+        if self.history is not None and job.state == 'completed':
+            # The job can finish while a desktop control request waits for the service.
+            return job.snapshot()
         if job.state == 'lost' or job.state in TERMINAL:
             if action == 'pause':
                 raise ProtocolError(-32000, 'job.state_conflict', 'The job cannot pause in this state', state=job.state)

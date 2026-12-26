@@ -204,9 +204,14 @@ async fn simulate(
     result
 }
 #[tauri::command]
-async fn job(action: String, generation: u32, session: State<'_, Session>) -> Reply<Value> {
+async fn job(
+    action: String,
+    generation: u32,
+    expected_job_id: Option<String>,
+    session: State<'_, Session>,
+) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
-    let result = worker.control(&action).await;
+    let result = worker.control(&action, expected_job_id).await;
     session.set_prompt(generation, worker.close_prompt());
     result
 }
@@ -237,22 +242,11 @@ async fn preview(
     generation: u32,
     session: State<'_, Session>,
 ) -> Reply<Value> {
-    let mut worker = session.current(generation).await?;
-    let trial = temporary.unwrap_or(false);
-    if trial {
-        worker.trial = None;
-    } else {
-        worker.validated = None;
-    }
-    let mut snapshot = worker.preview(config, auto_grid).await?;
-    let slot = if trial {
-        &mut worker.trial
-    } else {
-        &mut worker.validated
-    };
-    *slot = Some((revision, snapshot.clone()));
-    snapshot["revision"] = json!(revision);
-    Ok(snapshot)
+    session
+        .current(generation)
+        .await?
+        .preview_revision(config, auto_grid, revision, temporary.unwrap_or(false))
+        .await
 }
 #[tauri::command]
 async fn import_case(
@@ -385,6 +379,27 @@ async fn compute_settings(
         .current(generation)
         .await?
         .compute_settings(request)
+        .await
+}
+#[tauri::command]
+async fn history_find(
+    generation: u64,
+    job_id: String,
+    session: State<'_, Session>,
+) -> Reply<Value> {
+    let mut rows = history_batch(generation, vec![job_id.clone()], session).await?;
+    Ok(rows.get_mut(job_id).map(Value::take).unwrap_or(Value::Null))
+}
+#[tauri::command]
+async fn history_batch(
+    generation: u64,
+    job_ids: Vec<String>,
+    session: State<'_, Session>,
+) -> Reply<Value> {
+    session
+        .current(generation.try_into().map_err(|_| engine::OFFLINE)?)
+        .await?
+        .history_batch(job_ids)
         .await
 }
 #[tauri::command]
@@ -591,6 +606,8 @@ fn main() {
             describe_mesh,
             mesh_bytes,
             history_list,
+            history_find,
+            history_batch,
             history_open,
             history_parameters,
             history_resume_check,
@@ -699,7 +716,7 @@ mod tests {
     pub(crate) async fn terminal(worker: &mut Worker) -> Value {
         for _ in 0..450 {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let s = worker.control("status").await.unwrap();
+            let s = worker.control("status", None).await.unwrap();
             if !matches!(s["state"].as_str(), Some("submitted" | "running")) {
                 return s;
             }
@@ -774,6 +791,17 @@ mod tests {
     #[ignore = "requires a configured Python interpreter and published native libraries"]
     async fn real_engine() {
         let mut service = Worker::start(&tree::Watch::default()).await.unwrap();
+        let settings = service
+            .compute_settings(json!({"action":"read"}))
+            .await
+            .unwrap();
+        let threads = service
+            .compute_settings(json!({"action":"preview","cell_count":500000,"dimension":3}))
+            .await
+            .unwrap();
+        assert_eq!(threads["mode"], settings["choice"]["mode"]);
+        assert_eq!(threads["max_threads"], settings["max_threads"]);
+        assert_eq!(threads["effective_threads"], settings["cpu_limit"]);
         for (i, [nx, ny, nz]) in [[121, 28, 1], [17, 17, 17], [132, 31, 1], [53, 24, 24]]
             .into_iter()
             .enumerate()
@@ -872,11 +900,16 @@ mod tests {
                     json!(counts[index])
                 );
                 let snapshot = service.preview(gas.clone(), false).await.unwrap();
+                let edit = service
+                    .preview_revision(gas.clone(), false, 5, true)
+                    .await
+                    .unwrap();
                 let flows = service
                     .resolve_flow(snapshot["config"].clone(), 5, true)
                     .await
                     .unwrap();
                 assert!(flows["mass_flow_A_kg_s"].as_f64().unwrap() > 0.);
+                assert_eq!(edit["flows"], flows);
                 if id == "air-3d" && a == "sco2" {
                     run_case(&mut service, snapshot["config"].clone())
                         .await
@@ -889,10 +922,16 @@ mod tests {
         let mut mass = engine::fixture("shanghai-2d");
         mass["fluid_B"]["mass_flow_kg_s"] = json!(0.025);
         mass["fluid_B"]["u_mps"] = json!(0.);
-        let preview = service.preview(mass.clone(), false).await.unwrap();
+        let preview = service
+            .preview_revision(mass.clone(), false, 7, true)
+            .await
+            .unwrap();
         assert_eq!(preview["config"], mass);
         assert!(preview["resolved"]["fluid_B"]["u_mps"].as_f64().unwrap() > 0.);
-        service.trial = Some((7, preview));
+        assert_eq!(
+            preview["flows"],
+            service.resolve_flow(mass.clone(), 7, true).await.unwrap()
+        );
         assert!(service.apply_preview(6).is_err());
         service.apply_preview(7).unwrap();
         assert!(service.checked(7, mass.clone()).await.is_ok());
@@ -931,7 +970,7 @@ mod tests {
             .start_run(1, engine::fixture("air-3d"))
             .await
             .is_err());
-        service.control("cancel").await.unwrap();
+        service.control("cancel", None).await.unwrap();
         assert_eq!(terminal(&mut service).await["state"], "cancelled");
         for dir in [4, 5] {
             let mut z = engine::fixture("air-3d");
@@ -954,10 +993,10 @@ mod tests {
             .await
             .unwrap();
             if dim == 2 {
-                service.control("pause").await.unwrap();
+                service.control("pause", None).await.unwrap();
                 let paused = terminal(&mut service).await;
                 assert_eq!(paused["state"], "paused", "{paused}");
-                service.control("resume").await.unwrap();
+                service.control("resume", None).await.unwrap();
             }
             let s = terminal(&mut service).await;
             assert_eq!(s["state"], "completed", "{s}");
@@ -1036,6 +1075,12 @@ mod tests {
             .find(|r| r["job_id"] == *id)
             .unwrap();
         let version = row["row_version"].as_u64().unwrap();
+        let batch = service
+            .history_batch(vec![id.clone(), id.clone(), workspace::uuid().unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(batch.as_object().unwrap().len(), 1);
+        assert_eq!(&batch[id], row);
         let validated = service.validated.clone();
         let trial = service.trial.clone();
         let candidate = service
@@ -1074,6 +1119,9 @@ mod tests {
             .history_set_hidden(id.clone(), version, true)
             .await
             .unwrap();
+        let batch = service.history_batch(vec![id.clone()]).await.unwrap();
+        assert_eq!(batch[id]["hidden"], true);
+        assert_eq!(batch[id]["row_version"], hidden["row_version"]);
         assert!(service.describe(id).await.is_err());
         assert!(service.history_open(id.clone(), version).await.is_err());
         assert!(service

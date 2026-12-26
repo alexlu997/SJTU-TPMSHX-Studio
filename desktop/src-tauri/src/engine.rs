@@ -282,6 +282,44 @@ fn history_key(id: &str, version: u64) -> Reply<Value> {
     }
     Ok(json!({"job_id":id,"row_version":version}))
 }
+fn mesh_limit_message(details: &Value) -> String {
+    let reason = if details["limit_sample_points"].is_u64() || details["sample_points"].is_u64() {
+        " · sampling"
+    } else if ["max_vertices", "max_triangles", "limit_bytes"]
+        .iter()
+        .any(|k| details[*k].is_u64())
+    {
+        " · geometry"
+    } else {
+        ""
+    };
+    format!("晶格网格超过上限，请降低精细度（mesh.too_large{reason}）")
+}
+
+fn history_ids(mut ids: Vec<String>) -> Reply<Vec<String>> {
+    if ids.len() > 64 || !ids.iter().all(|id| guid(id)) {
+        return Err("历史记录标识无效或超过单批上限 64 项".into());
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn public_entries(mut rows: Value, ids: &[String]) -> Reply<Value> {
+    for (id, row) in rows.as_object_mut().ok_or("历史摘要无效")? {
+        if !ids.contains(id)
+            || row["job_id"] != *id
+            || !guid(row["root_job_id"].as_str().unwrap_or(""))
+            || !row["row_version"].as_u64().is_some_and(|v| v > 0)
+            || !row["attempt_no"].as_u64().is_some_and(|n| n > 0)
+            || !row["hidden"].is_boolean()
+        {
+            return Err("历史记录身份不匹配".into());
+        }
+        public_row(row)?;
+    }
+    Ok(rows)
+}
 // Keep this display rule in sync with worker/nu_policy.py. Never change the archived gates.
 fn nu_only_applicability(q: &Value, converged: bool) -> bool {
     let design = &q["design"];
@@ -470,6 +508,7 @@ pub struct Worker {
     pub validated: Option<(u32, Value)>,
     pub trial: Option<(u32, Value)>,
     job: Value,
+    job_updated: Instant,
     report: Value,
     out: PathBuf,
     connected: bool,
@@ -549,6 +588,8 @@ impl Worker {
                 "history.submit",
                 "history.compute_settings",
                 "history.list",
+                "history.batch",
+                "history.thread_open",
                 "history.lookup",
                 "history.open",
                 "history.report_facts",
@@ -608,6 +649,7 @@ impl Worker {
             validated: None,
             trial: None,
             job: Value::Null,
+            job_updated: Instant::now(),
             report: Value::Null,
             out: PathBuf::new(),
             connected: true,
@@ -697,6 +739,19 @@ impl Worker {
     }
     pub async fn thread_list(&mut self) -> Reply<Value> {
         self.rpc("history.thread_list", json!({})).await
+    }
+    pub async fn thread_hash(&mut self, id: &str, expected_hash: Option<&str>) -> Reply<String> {
+        let row = self
+            .rpc(
+                "history.thread_open",
+                json!({"id":id,"expected_hash":expected_hash}),
+            )
+            .await?;
+        let hash = row["hash"].as_str().ok_or("报告摘要无效")?;
+        if row["id"] != id || row["health"] != "ok" || expected_hash.is_some_and(|h| h != hash) {
+            return Err("报告已变更，请刷新后重试".into());
+        }
+        Ok(hash.to_owned())
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Reply<Value> {
         self.reap_direct().await?;
@@ -816,13 +871,18 @@ impl Worker {
                 "result.identity_mismatch" => "结果与指标不匹配",
                 "history.resume_rejected" => detail,
                 "history.conflict" => "任务状态已改变，请重新核对",
+                "history.cpu_unavailable" => "当前可用线程不足，请检查计算设置或原任务线程数",
+                "thread.stale" => "报告已变更，请刷新后重试",
+                "thread.newer" => "报告来自更高版本，请升级后打开",
+                "thread.unavailable" => "无法访问报告日志",
+                "thread.corrupt" | "thread.truncated" => "报告日志损坏或不完整，原件已保留",
                 "history.invalid" => "历史记录无效，请检查保存的文件",
                 "block.io" => "交换文件读写失败",
                 "block.busy" => "交换空间不足，请稍后重试",
                 "geometry.not_3d" => "二维算例没有三维晶格",
                 "geometry.graded_l_unsupported" => "梯度胞元尺寸的晶格相规则尚未确定",
                 "geometry.invalid" => "请核查拓扑、胞元和壁厚，壁厚须小于半个胞元",
-                "mesh.too_large" => "晶格网格超过上限，请降低精细度",
+                "mesh.too_large" => return Err(mesh_limit_message(&error["data"]["details"])),
                 _ => "计算服务未能完成请求",
             };
             if let Some(role) = [
@@ -913,6 +973,50 @@ impl Worker {
     }
 
     pub async fn preview(&mut self, input: Value, auto_grid: bool) -> Reply<Value> {
+        Ok(self.preview_parts(input, auto_grid, false).await?.0)
+    }
+    pub async fn preview_revision(
+        &mut self,
+        input: Value,
+        auto_grid: bool,
+        revision: u32,
+        trial: bool,
+    ) -> Reply<Value> {
+        if trial {
+            self.trial = None;
+        } else {
+            self.validated = None;
+        }
+        let (snapshot, flows) = self.preview_parts(input, auto_grid, true).await?;
+        Ok(self.store_preview(snapshot, flows, revision, trial))
+    }
+    fn store_preview(
+        &mut self,
+        mut snapshot: Value,
+        flows: Option<Value>,
+        revision: u32,
+        trial: bool,
+    ) -> Value {
+        let slot = if trial {
+            &mut self.trial
+        } else {
+            &mut self.validated
+        };
+        // Keep display fields out of the snapshot that submission checks.
+        *slot = Some((revision, snapshot.clone()));
+        snapshot["revision"] = json!(revision);
+        if let Some(mut flows) = flows {
+            flows["revision"] = json!(revision);
+            snapshot["flows"] = flows;
+        }
+        snapshot
+    }
+    async fn preview_parts(
+        &mut self,
+        input: Value,
+        auto_grid: bool,
+        display_flows: bool,
+    ) -> Reply<(Value, Option<Value>)> {
         let config = self.normalize(input, auto_grid).await?;
         let grid = self
             .rpc("case.preview_grid", json!({"config":config}))
@@ -960,26 +1064,31 @@ impl Worker {
         }
         let mut resolved = config.clone();
         let sides = [("fluid_A", "u_A_mps"), ("fluid_B", "u_B_mps")];
-        if sides
+        let mass_control = sides
             .iter()
-            .any(|(side, _)| !config[*side]["mass_flow_kg_s"].is_null())
-        {
-            let flows = self.inlet_flows(&config, false).await?;
+            .any(|(side, _)| !config[*side]["mass_flow_kg_s"].is_null());
+        let depth = config["geometry"]["Lz_m"].is_number();
+        // Check velocity-controlled real-gas states before accepting a file.
+        let include_mass = depth && (display_flows || (!mass_control && real_gas(&config)));
+        let flows = if mass_control || include_mass {
+            let flows = self.inlet_flows(&config, include_mass).await?;
             for (side, key) in sides {
                 if !config[side]["mass_flow_kg_s"].is_null() {
                     resolved[side]["u_mps"] = flows[key].clone();
                 }
             }
-        }
-        // Check velocity-controlled real-gas states before accepting a file.
-        else if real_gas(&config) && config["geometry"]["Lz_m"].is_number() {
-            self.inlet_flows(&config, true).await?;
-        }
+            Some(flows)
+        } else {
+            None
+        };
         let report = self
             .rpc("case.preflight", json!({"config":resolved}))
             .await?;
         check_errors(&report, "预检失败，请核查网格与入口条件")?;
-        Ok(json!({"grid":grid,"config":config,"resolved":resolved,"report":report}))
+        Ok((
+            json!({"grid":grid,"config":config,"resolved":resolved,"report":report}),
+            flows,
+        ))
     }
     pub async fn checked(&mut self, revision: u32, config: Value) -> Reply<Value> {
         let snapshot = self.preview(config, false).await?;
@@ -1016,7 +1125,12 @@ impl Worker {
         self.submit_key(args, archived, uuid()?, None).await
     }
     pub async fn compute_settings(&mut self, request: Value) -> Reply<Value> {
-        self.rpc("history.compute_settings", request).await
+        let preview = request["action"] == "preview";
+        let view = self.rpc("history.compute_settings", request).await?;
+        if preview {
+            return compute::preview(view);
+        }
+        Ok(view)
     }
     pub async fn freeze_compute(&mut self) -> Reply<Value> {
         let view = self.compute_settings(json!({"action":"read"})).await?;
@@ -1040,8 +1154,11 @@ impl Worker {
     }
     pub async fn report_preview_mode(&mut self, input: Value, auto_grid: bool) -> Reply<Value> {
         let normalized = self.normalize(input, false).await?;
-        let mut snap = self.preview(normalized, auto_grid).await?;
-        let flows = self.inlet_flows(&snap["config"], false).await?;
+        let (mut snap, flows) = self.preview_parts(normalized, auto_grid, false).await?;
+        let flows = match flows {
+            Some(f) => json!({"u_A_mps":f["u_A_mps"],"u_B_mps":f["u_B_mps"]}),
+            None => self.inlet_flows(&snap["config"], false).await?,
+        };
         snap["grid"] = json!({"actual_shape":snap["grid"]["actual_shape"],"cell_count":snap["grid"]["cell_count"]});
         snap["flows"] = flows;
         snap["report"] = json!({"warnings":snap["report"]["warnings"]});
@@ -1054,7 +1171,9 @@ impl Worker {
         if self.job["job_id"].as_str() != Some(expected_job_id) {
             return Ok(None);
         }
-        self.control("cancel").await.map(Some)
+        self.control("cancel", Some(expected_job_id.to_owned()))
+            .await
+            .map(Some)
     }
     pub async fn prepare_sweep_point(&mut self, snapshot: &Value, auto_grid: bool) -> Reply<()> {
         if self.close_prompt().is_some() {
@@ -1217,14 +1336,24 @@ impl Worker {
         } else {
             resume.then(|| self.job.take())
         };
-        self.job = submitted["job"].take();
+        self.receive_job(submitted["job"].take());
         self.inlets_k = Some(temperatures);
         self.out = out;
         let mut status = self.status();
         status["number"] = submitted["number"].take();
         Ok(status)
     }
+    fn receive_job(&mut self, job: Value) {
+        // Samples advance without a lifecycle sequence change. Ignore identical polls.
+        if job != self.job {
+            self.job_updated = Instant::now();
+        }
+        self.job = job;
+    }
     fn status(&mut self) -> Value {
+        self.project_status(true)
+    }
+    fn project_status(&mut self, consume_ready: bool) -> Value {
         if !self.active() {
             if let Some(mut paused) = self.resume_origin.take() {
                 if matches!(
@@ -1244,6 +1373,7 @@ impl Worker {
                             self.out = dir.to_owned();
                         }
                         self.job = paused;
+                        self.job_updated = Instant::now();
                     }
                 }
             }
@@ -1265,16 +1395,21 @@ impl Worker {
             }
         }
         let mut status = json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"].is_object().then(||diagnostic(&self.job["error"],true)),"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"]});
-        if let Some(runtime) = job_runtime(&self.job) {
-            status["runtime"] = runtime;
-            // A cached terminal snapshot has no fresh Worker response time.
-            if let Some(r) = self.job["runtime"].as_object_mut() {
-                r.remove("ready_age_ms");
+        if let Some(mut runtime) = job_runtime(&self.job) {
+            runtime["worker_updated_ms"] = json!(self.job_updated.elapsed().as_millis() as u64);
+            if consume_ready && self.job["state"] == "completed" {
+                if let Some(cached) = self.job["runtime"].as_object_mut() {
+                    cached.remove("ready_age_ms");
+                }
             }
+            status["runtime"] = runtime;
         }
         status
     }
-    pub async fn control(&mut self, action: &str) -> Reply<Value> {
+    pub async fn control(&mut self, action: &str, expected_job_id: Option<String>) -> Reply<Value> {
+        if expected_job_id.is_some() && expected_job_id.as_deref() != self.job_id() {
+            return Err("任务标识冲突，当前任务已改变，请刷新后重试".into());
+        }
         if self.job.is_null() {
             return Err("尚无任务".into());
         }
@@ -1302,15 +1437,28 @@ impl Worker {
         if !matches!(action, "status" | "pause" | "cancel") {
             return Err("无效的任务操作".into());
         }
-        if self.active() {
-            self.job = self
+        let cached = !self.active();
+        if !cached {
+            let job = self
                 .rpc(
                     &format!("job.{action}"),
                     json!({"job_id":self.job["job_id"]}),
                 )
                 .await?;
+            if job["job_id"] != self.job["job_id"] {
+                return Err("计算服务返回的任务标识不匹配".into());
+            }
+            self.receive_job(job);
         }
-        Ok(self.status())
+        let mut status = self.project_status(action == "status");
+        if cached {
+            // A control reply can precede the first terminal poll. Include the wait in its age.
+            if let Some(ready) = status["runtime"]["ready_age_ms"].as_f64() {
+                status["runtime"]["ready_age_ms"] =
+                    json!(ready + self.job_updated.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        Ok(status)
     }
     async fn release(&mut self, id: &str) -> Reply<()> {
         let released = self
@@ -1351,6 +1499,14 @@ impl Worker {
         Ok(())
     }
 
+    pub async fn history_batch(&mut self, job_ids: Vec<String>) -> Reply<Value> {
+        let ids = history_ids(job_ids)?;
+        if ids.is_empty() {
+            return Ok(json!({}));
+        }
+        let rows = self.rpc("history.batch", json!({"job_ids":ids})).await?;
+        public_entries(rows, &ids)
+    }
     pub async fn history_list(
         &mut self,
         visibility: String,
@@ -1826,6 +1982,122 @@ mod tests {
         w
     }
     #[tokio::test]
+    async fn job_progress_is_bound_to_new_samples_and_the_locked_job() {
+        let mut w = mock_worker();
+        let mut job = json!({"job_id":"current","state":"running","runtime":{
+            "job_id":"current","attempt_no":2,"mode":"manual","cpu_limit":4,"stage":"solving"
+        },"last_seq":8,"pause_requested":true,"cancel_requested":false,
+        "latest":{"outer_iteration":{"job_id":"current","data":{"index":3,"max":20}}}});
+        w.receive_job(job.clone());
+        w.job_updated -= Duration::from_millis(2400);
+        w.receive_job(job.clone());
+        let runtime = &w.status()["runtime"];
+        assert_eq!(runtime["outer_iteration"], 3);
+        assert_eq!(runtime["outer_max"], 20);
+        assert_eq!(runtime["seq"], 8);
+        assert_eq!(runtime["pause_requested"], true);
+        assert_eq!(runtime["cancel_requested"], false);
+        assert!(runtime["worker_updated_ms"].as_u64().unwrap() >= 2400);
+        let before = w.job_updated;
+        job["latest"]["outer_iteration"]["data"]["index"] = json!(4);
+        w.receive_job(job.clone());
+        assert!(w.job_updated > before);
+        assert_eq!(w.status()["runtime"]["outer_iteration"], 4);
+        for action in ["status", "pause", "cancel", "resume", "detach"] {
+            assert!(w
+                .control(action, Some("old".into()))
+                .await
+                .unwrap_err()
+                .contains("冲突"));
+        }
+        assert_eq!(w.seq, 0);
+        assert_eq!(w.job, job);
+        for index in [json!(0), json!(21), json!("4")] {
+            job["latest"]["outer_iteration"]["data"]["index"] = index;
+            assert!(job_runtime(&job).unwrap().get("outer_iteration").is_none());
+        }
+        job["latest"]["outer_iteration"] = json!({"job_id":"old","data":{"index":4,"max":20}});
+        assert!(job_runtime(&job).unwrap().get("outer_max").is_none());
+    }
+    #[tokio::test]
+    async fn terminal_control_reply_preserves_the_first_poll_age() {
+        let mut w = mock_worker();
+        for action in ["pause", "cancel"] {
+            w.receive_job(json!({"job_id":"j","state":"completed","runtime":{
+                "job_id":"j","attempt_no":1,"stage":"completed","cpu_limit":8,"mode":"auto",
+                "ready_age_ms":2,"result_id":"result"
+            }}));
+            let reply = w.control(action, Some("j".into())).await.unwrap();
+            assert_eq!(reply["state"], "completed");
+            assert!(reply["runtime"]["ready_age_ms"].as_f64().unwrap() >= 2.);
+            w.job_updated -= Duration::from_millis(100);
+            assert!(w.control("status", Some("old".into())).await.is_err());
+            let poll = w.control("status", Some("j".into())).await.unwrap();
+            assert!(poll["runtime"]["ready_age_ms"].as_f64().unwrap() >= 102.);
+            let next = w.control("status", None).await.unwrap();
+            assert!(next["runtime"].get("ready_age_ms").is_none());
+            assert_eq!(next["runtime"]["result_id"], "result");
+        }
+    }
+    #[test]
+    fn targeted_history_restricts_rows_and_preserves_attempts() {
+        let id = uuid().unwrap();
+        let root = uuid().unwrap();
+        let ids = history_ids(vec![id.clone(); 64]).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(history_ids(vec![id.clone(); 65]).is_err());
+        assert!(history_ids(vec!["../".into()]).is_err());
+        let mut rows = json!({});
+        rows[&id] = json!({"job_id":id,"root_job_id":root,"row_version":7,"attempt_no":3,
+                           "hidden":true,"label":"C:/case","source_ref":"private"});
+        let public = public_entries(rows.clone(), &ids).unwrap();
+        assert_eq!(
+            public[&id],
+            json!({"job_id":id,"root_job_id":root,"row_version":7,
+                                    "attempt_no":3,"hidden":true,"label":"本机算例"})
+        );
+        assert!(public_entries(rows.clone(), &[]).is_err());
+        rows[&id]["job_id"] = json!(root);
+        assert!(public_entries(rows, &ids).is_err());
+        assert_eq!(public_entries(json!({}), &ids).unwrap(), json!({}));
+    }
+    #[test]
+    fn mesh_reasons_come_from_limit_fields() {
+        for (details, reason) in [
+            (json!({"limit_sample_points":4000000}), "sampling"),
+            (
+                json!({"max_triangles":4000000,"max_vertices":2500000}),
+                "geometry",
+            ),
+            (json!({"limit_bytes":123}), "geometry"),
+        ] {
+            assert_eq!(
+                mesh_limit_message(&details),
+                format!("晶格网格超过上限，请降低精细度（mesh.too_large · {reason}）")
+            );
+        }
+        assert_eq!(
+            mesh_limit_message(&json!({"field":"private"})),
+            "晶格网格超过上限，请降低精细度（mesh.too_large）"
+        );
+    }
+    #[tokio::test]
+    async fn editor_flows_follow_the_revision_and_stay_out_of_submit() {
+        let mut w = mock_worker();
+        let snapshot = json!({"config":{},"resolved":{},"report":{},"grid":{}});
+        let plain = w.store_preview(snapshot.clone(), None, 5, false);
+        assert!(plain.get("flows").is_none());
+        let flows =
+            json!({"u_A_mps":2.,"u_B_mps":1.,"mass_flow_A_kg_s":0.1,"mass_flow_B_kg_s":0.2});
+        let trial = w.store_preview(snapshot.clone(), Some(flows), 6, true);
+        assert_eq!(trial["revision"], 6);
+        assert_eq!(trial["flows"]["revision"], 6);
+        assert_eq!(trial["flows"]["mass_flow_B_kg_s"], 0.2);
+        assert_eq!(w.validated, Some((5, snapshot.clone())));
+        w.apply_preview(6).unwrap();
+        assert_eq!(w.validated, Some((6, snapshot)));
+    }
+    #[tokio::test]
     async fn only_the_worker_response_carries_ready_age() {
         let mut w = mock_worker();
         w.job = json!({"job_id":"j","state":"completed","runtime":{
@@ -1833,7 +2105,7 @@ mod tests {
             "solve_ms":40,"postprocess_ms":12,"ready_age_ms":2
         }});
         assert_eq!(w.status()["runtime"]["ready_age_ms"], 2);
-        let cached = w.control("status").await.unwrap();
+        let cached = w.control("status", None).await.unwrap();
         assert!(cached["runtime"].get("ready_age_ms").is_none());
         assert_eq!(cached["runtime"]["solve_ms"], 40);
     }
@@ -1948,7 +2220,7 @@ mod tests {
                     && w.close_prompt() == Some(PAUSED_CLOSE)
             );
             assert_eq!(w.job["outputs"]["checkpoint"], "saved.h5");
-            w.control("detach").await.unwrap();
+            w.control("detach", None).await.unwrap();
             assert_eq!(w.close_prompt(), None);
             w.resume_origin = Some(json!({"archived":true,"job_id":"parent"}));
             w.job = json!({"job_id":"child","state":state});

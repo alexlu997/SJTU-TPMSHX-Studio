@@ -251,9 +251,12 @@ def test_killed_worker_and_child_recover_through_the_lock(tmp_path):
         assert state['state'] == 'failed' and state['error']['code'] == 'worker.child_crashed'
 
 def test_real_window_remains_open_after_its_job_child_crashes(win, monkeypatch):
+    from dataclasses import replace
     from PySide6.QtWidgets import QMessageBox
     from shiboken6 import isValid
     from tests.python.support.gui_worker_support import _configure, _wait_for
+    if library := os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'):
+        win.worker_link.control = replace(win.worker_link.control, native_library=library)
     _configure(win, monkeypatch, '2d')
     errors, children, running = [], [], []
     monkeypatch.setattr(QMessageBox, 'critical', lambda *args: errors.append(args[-1]))

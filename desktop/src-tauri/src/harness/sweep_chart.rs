@@ -50,7 +50,7 @@ pub struct Save {
     pub choice: Choice,
     pub format: Format,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
     pub sweep_id: String,

@@ -15,13 +15,13 @@ use std::{
     path::Path,
 };
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Format {
     Html,
     Markdown,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Options {
     pub id: String,
@@ -35,6 +35,20 @@ pub struct Options {
     #[serde(default)]
     charts: Vec<sweep_chart::Selection>,
 }
+pub const SUPERSEDED: &str = "导出预览已更新";
+
+#[derive(Clone, Default)]
+pub struct PreviewStop(pub Option<tokio::sync::watch::Receiver<bool>>);
+
+impl PreviewStop {
+    pub fn check(&self) -> Reply<()> {
+        if self.0.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(SUPERSEDED.into());
+        }
+        Ok(())
+    }
+}
+
 impl Options {
     pub fn kind(&self) -> SaveKind {
         match self.format {
@@ -697,7 +711,9 @@ fn compile(
     status: &'static str,
     index: sweep_data::Index,
     views: HashMap<String, Value>,
+    stop: PreviewStop,
 ) -> Reply<Output> {
+    stop.check()?;
     let embed = matches!(opts.format, Format::Html) || opts.embed_png;
     let cap = opts.kind().info().2;
     let mut doc = ReportDocument {
@@ -724,6 +740,7 @@ fn compile(
     let mut unanswered = None;
     let mut last = 0;
     for event in row.events.iter().take(opts.through_seq as usize) {
+        stop.check()?;
         let seq = event.seq;
         last = event.utc_ms;
         let e = || journal::data(event);
@@ -820,8 +837,10 @@ fn compile(
                 let entry = match files.entry(key) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
+                        stop.check()?;
                         entry.insert(match assets::read(root, &row.id, &f) {
                             Ok(bytes) if n > 0 && encoded + n <= cap => {
+                                stop.check()?;
                                 Some(base64(&bytes)?.into())
                             }
                             Ok(_) => Some("".into()),
@@ -864,6 +883,7 @@ fn compile(
         .take(opts.through_seq as usize)
         .filter(|e| e.kind == Kind::Evidence)
     {
+        stop.check()?;
         let set = &sets[&e.seq];
         doc.blocks
             .push(Chapter(format!("求解器核验事实 · 记录 {}", e.seq)));
@@ -894,6 +914,7 @@ fn compile(
         }
     }
     for chart in &opts.charts {
+        stop.check()?;
         let view = views.get(&chart.sweep_id).ok_or(INVALID)?;
         encoded += chart_blocks(
             view,
@@ -925,6 +946,7 @@ fn compile(
             }
         }
     }
+    stop.check()?;
     let data = if doc.chapters == 0 {
         String::new()
     } else {
@@ -950,7 +972,9 @@ pub async fn freeze(
     opts: Options,
     session: &Session,
     generation: u32,
+    stop: PreviewStop,
 ) -> Reply<Output> {
+    stop.check()?;
     if opts.through_seq == 0 || opts.through_seq > row.seq {
         return Err("请选择有效的记录范围".into());
     }
@@ -972,7 +996,10 @@ pub async fn freeze(
     let mut status = "没有封存结果";
     let mut checked = HashMap::new();
     for key in keys {
-        let projected = index.project(session, generation, &key).await?;
+        stop.check()?;
+        let projected = index
+            .project_checked(session, generation, &key, || stop.check())
+            .await?;
         for p in projected.view["points"].as_array().ok_or(INVALID)? {
             if p["status"] == "retryable" {
                 return Err("原件暂时无法复核，请重试".into());
@@ -991,11 +1018,13 @@ pub async fn freeze(
         }
     }
     for e in row.events.iter().filter(|e| e.kind == Kind::Evidence) {
+        stop.check()?;
         let set = journal::data(e)?;
         if sets.is_empty() {
             status = CHECKED
         }
         for r in set["runs"].as_array().ok_or(INVALID)? {
+            stop.check()?;
             check_core(r)?;
             let key = r["job_id"].as_str().ok_or(INVALID)?.to_owned();
             if let Some(prev) = checked.get(&key) {
@@ -1005,6 +1034,7 @@ pub async fn freeze(
                 continue;
             }
             let mut w = session.current(generation).await?;
+            stop.check()?;
             match document::reference(r)?.read(&mut w).await {
                 Ok(fresh) => {
                     if document::snapshot(fresh) != *r {
@@ -1028,9 +1058,10 @@ pub async fn freeze(
         }
         sets.insert(e.seq, set);
     }
+    stop.check()?;
     let root = root.to_owned();
     tauri::async_runtime::spawn_blocking(move || {
-        compile(&root, &row, &opts, sets, status, index, views)
+        compile(&root, &row, &opts, sets, status, index, views, stop)
     })
     .await
     .map_err(|_| INVALID)?

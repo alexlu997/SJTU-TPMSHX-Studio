@@ -18,6 +18,7 @@ from tm1.file_io.metrics_io import save_metrics
 from tm1.file_io.output_lock import LockBusy, hold_lock
 from tm1.file_io.result_io import save_result
 from tm1.postprocess.lattice_mesh import MeshLimitError, extract_lattice_mesh_native
+from tm1.run_control.module_ports import RunControl
 
 from .client import HELLO, worker
 
@@ -99,6 +100,8 @@ def test_worker_crash_leaves_reclaimable_orphan_while_isolating_live_session(tmp
         os.sys.executable, str(Path(__file__).resolve().parents[3] / 'main.py'),
         'worker', '--job-store', str(tmp_path / 'store1'),
     ]
+    if library := env.get('TPMSHX_NATIVE_SOLVER_EXTENSION'):
+        args.extend(['--native-library', library])
     from tm1.applications.protocol.catalog import Catalog
     from .client import Client
 
@@ -233,7 +236,8 @@ def test_worker_strict_pause_resume_and_midrun_cancel_3d(tmp_path):
 def test_single_fault_corrupted_hdf5_and_corrupted_metrics_leave_zero_quota(tmp_path):
     air3d = _load_case('air_3d.json')
     air3d['solver'] = {'Nx': 5, 'Ny': 4, 'Nz': 3}
-    _, res3d, met3d = compute(ComputeConfig.from_dict(air3d))
+    control = RunControl(native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
+    _, res3d, met3d = compute(ComputeConfig.from_dict(air3d), control=control)
     good_h5 = tmp_path / 'good_results.h5'
     good_m = tmp_path / 'good_metrics.json'
     save_result(res3d, good_h5)

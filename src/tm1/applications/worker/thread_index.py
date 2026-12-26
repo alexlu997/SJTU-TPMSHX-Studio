@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.applications.worker.history_store import (
-    _ensure_local_subtree, _pin_members, _UUID_RE,
+    _ensure_local_subtree, _pin_members, _require_uuid, _UUID_RE,
 )
 
 _FIELDS = ('schema_version', 'thread_id', 'seq', 'utc_ms', 'kind', 'prev_hash')
@@ -368,6 +368,25 @@ def _row(root, final, folder):
             int(hidden), seq, health, digest)
 
 
+def _item(row):
+    return dict(zip(_COLUMNS, row, strict=True), hidden=bool(row[4]))
+
+
+def open_thread(service, *, id, expected_hash=None):
+    """Verify only the selected journal. The list index cannot authorize a read."""
+    ident = _require_uuid(id, 'params.id')
+    if expected_hash is not None and not _is_hex64(expected_hash):
+        raise ProtocolError(-32602, 'protocol.invalid_arguments', '报告摘要无效。', path='params.expected_hash')
+    history = service.history
+    folder = history.root/'v1'/'threads'/ident
+    item = _item(_row(history.root, history._root_final_path, folder))
+    if item['health'] != 'ok':
+        raise ProtocolError(-32000, 'thread.' + item['health'], '无法核验报告日志。')
+    if expected_hash is not None and item['hash'] != expected_hash:
+        raise ProtocolError(-32000, 'thread.stale', '报告已变更，请刷新后重试。')
+    return item
+
+
 def _read_index(root, final, path):
     if not os.path.lexists(path):
         return None
@@ -434,5 +453,4 @@ def list_threads(root, final):
             rebuilt = cached is None
         else:
             rows = cached
-        return {'items': [dict(zip(_COLUMNS, row, strict=True), hidden=bool(row[4])) for row in rows],
-                'rebuilt': rebuilt}
+        return {'items': [_item(row) for row in rows], 'rebuilt': rebuilt}

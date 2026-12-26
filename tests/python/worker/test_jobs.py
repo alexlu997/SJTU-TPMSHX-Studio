@@ -1,4 +1,5 @@
 from dataclasses import replace
+import os
 from pathlib import Path
 
 import numpy as np
@@ -53,7 +54,7 @@ def test_worker_fields_metrics_warnings_and_verdict_equal_direct(tmp_path, dimen
     from tm1.compute import compute
     args = run_args(tmp_path / 'out', dimension)
     config = load_config(ROOT / f'examples/cases/air_{dimension}d.json')
-    control = resolve_control(RunControl(cpu_threads=1))
+    control = resolve_control(RunControl(cpu_threads=1, native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION')))
     _, expected, metrics = compute(config, case_id=args['case_id'], control=control)
     if dimension == 3:
         args['checkpoint_interval_s'] = 30

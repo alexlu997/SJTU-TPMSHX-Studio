@@ -161,7 +161,8 @@ def run(reader, writer, directory):
 
         control = RunControl(**host, cpu_threads=job['cpu_limit'], cancel_check=cancelled)
         control = replace(control, iteration=lambda label: channel.emit('iteration', dict(label=label)),
-                          outer_iteration=lambda i, n: channel.emit('outer_iteration', dict(iteration=i, total=n)))
+                          outer_iteration=lambda i, n: channel.emit(
+                              'outer_iteration', dict(index=i, max=n, iteration=i, total=n)))
         context = RouteContext(control, paused, channel.emit, lifecycle, job_directory=directory)
         if expected is not None:
             from .compute_settings import require_capacity

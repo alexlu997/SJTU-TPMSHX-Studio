@@ -13,6 +13,21 @@ enum Mode {
 }
 
 #[derive(Deserialize, Serialize)]
+struct Preview {
+    effective_threads: NonZeroU32,
+    max_threads: NonZeroU32,
+    mode: Mode,
+}
+
+pub(super) fn preview(value: Value) -> Reply<Value> {
+    let threads: Preview = serde_json::from_value(value).map_err(|_| INVALID)?;
+    if threads.effective_threads > threads.max_threads {
+        return Err(INVALID.into());
+    }
+    Ok(json!(threads))
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FrozenCompute {
     mode: Mode,
@@ -100,12 +115,48 @@ pub(super) fn job_runtime(job: &Value) -> Option<Value> {
             result[key] = runtime[key].clone();
         }
     }
+    for key in ["pause_requested", "cancel_requested"] {
+        if job[key].is_boolean() {
+            result[key] = job[key].clone();
+        }
+    }
+    if job["last_seq"].is_u64() {
+        result["seq"] = job["last_seq"].clone();
+    }
+    let outer = &job["latest"]["outer_iteration"];
+    let data = &outer["data"];
+    if outer["job_id"] == job["job_id"]
+        && positive(&data["index"])
+        && positive(&data["max"])
+        && data["index"].as_u64() <= data["max"].as_u64()
+    {
+        result["outer_iteration"] = data["index"].clone();
+        result["outer_max"] = data["max"].clone();
+    }
     Some(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_accepts_worker_limits_without_selecting_a_tier() {
+        for mode in ["manual", "auto"] {
+            let view = json!({"effective_threads":5,"max_threads":11,"mode":mode});
+            assert_eq!(preview(view.clone()).unwrap(), view);
+            for (key, value) in [
+                ("max_threads", json!(4)),
+                ("effective_threads", json!(0)),
+                ("effective_threads", json!(1u64 << 32)),
+                ("mode", json!("other")),
+            ] {
+                let mut bad = view.clone();
+                bad[key] = value;
+                assert!(preview(bad).is_err());
+            }
+        }
+    }
 
     #[test]
     fn freeze_once_and_keep_policy_out_of_the_case() {

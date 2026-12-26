@@ -1661,16 +1661,31 @@ class HistoryStore:
         has_more = len(rows) > page_limit
         page_rows = rows[:page_limit]
         next_cursor = f'{visibility}:{int(page_rows[-1]["number"])}' if has_more and page_rows else None
-        ids = [r['current_job_id'] for r in page_rows]
-        placeholders = ','.join('?' for _ in ids)
-        attempts = {a['job_id']: a for a in conn.execute(
-            f'SELECT * FROM attempts WHERE job_id IN ({placeholders})', ids)} if ids else {}
         return {
-            'items': [self._entry_summary(r, attempt=attempts.get(r['current_job_id'], {})) for r in page_rows],
+            'items': self._summaries(page_rows),
             'next_cursor': next_cursor,
             'total': total,
             'index_revision': rev,
         }
+
+    def _summaries(self, rows):
+        ids = [r['current_job_id'] for r in rows]
+        placeholders = ','.join('?' for _ in ids)
+        attempts = {a['job_id']: a for a in self._db().execute(
+            f'SELECT * FROM attempts WHERE job_id IN ({placeholders})', ids)} if ids else {}
+        return [self._entry_summary(r, attempt=attempts.get(r['current_job_id'], {})) for r in rows]
+
+    def batch(self, job_ids):
+        """Match only current attempts, including hidden entries."""
+        if not isinstance(job_ids, list) or len(job_ids) > 64:
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', '一次最多查询 64 项。', path='params.job_ids')
+        ids = list(dict.fromkeys(_require_uuid(jid, 'params.job_ids') for jid in job_ids))
+        if not ids:
+            return {}
+        placeholders = ','.join('?' for _ in ids)
+        rows = self._db().execute(
+            f'SELECT * FROM entries WHERE current_job_id IN ({placeholders})', ids).fetchall()
+        return {entry['job_id']: entry for entry in self._summaries(rows)}
 
     def set_hidden(self, *, job_id: str, hidden: bool, row_version: int) -> dict[str, Any]:
         jid = _require_uuid(job_id, 'params.job_id')
@@ -2319,6 +2334,10 @@ def history_submit(service, **params):
 
 def history_list(service, *, visibility, limit=DEFAULT_PAGE_LIMIT, cursor=None):
     return service.history.list_entries(visibility=visibility, limit=limit, cursor=cursor)
+
+
+def history_batch(service, *, job_ids):
+    return service.history.batch(job_ids)
 
 
 def history_lookup(service, *, request_id):

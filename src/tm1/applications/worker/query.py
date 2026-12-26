@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import math
 
 from tm1.applications.protocol.framing import ProtocolError
 
@@ -94,12 +95,38 @@ def preflight(config):
     return {name: [dict(code=None, message=text, details={}) for text in getattr(report, name)]
             for name in ('errors', 'warnings', 'info')}
 
+def _mesh_risk(domain_m, cell_mm):
+    from tm1.postprocess.lattice_mesh import (
+        DETAIL_SAMPLES_PER_CELL, MAX_SAMPLE_POINTS, compute_sample_shape,
+    )
+
+    cell_m = cell_mm * 1e-3
+    risk = {}
+    for detail in DETAIL_SAMPLES_PER_CELL:
+        try:
+            count = math.prod(compute_sample_shape(domain_m, cell_m, detail))
+        except ValueError:
+            # An axis overflow has no exact sample count. Keep the grid preview usable.
+            return None
+        # The two solid surfaces can exceed the geometry caps before the sample cap.
+        # Use this threshold only for a warning. Never reject a phase or a detail here.
+        dense = detail == 'high' and math.prod(span / cell_m for span in domain_m) >= 1200
+        risk[detail] = dict(sample_points=count, sample_limit=MAX_SAMPLE_POINTS,
+                            sample_exceeded=count > MAX_SAMPLE_POINTS, high_density_solid=dense)
+    return risk
+
+
 def preview_grid(config):
     from tm1.preprocess.grid_preview import preview_grid_config
     try:
-        return preview_grid_config(config)
+        grid = preview_grid_config(config)
     except ValueError as exc:
         raise ProtocolError(-32000, 'input.invalid', str(exc), field='config') from exc
+    geom = config['geometry']
+    if grid['dimension'] == 3 and not grid['errors'] and 'L_cell_mm' in geom and 't_wall_mm' in geom:
+        if risk := _mesh_risk(grid['domain_m'], geom['L_cell_mm']):
+            grid['mesh_risk'] = risk
+    return grid
 
 def normalize_config(config):
     from tm1.applications.worker.case_config import normalize_config as _normalize

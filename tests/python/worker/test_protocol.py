@@ -72,7 +72,8 @@ def test_catalog_handlers_and_validation():
     }
     desktop = Catalog(desktop_history=True)
     assert set(desktop.operations) == (set(catalog.operations) - {'job.submit'}) | {
-        'history.compute_settings', 'history.thread_list', 'history.list', 'history.lookup', 'history.open', 'history.report_facts', 'history.parameters',
+        'history.compute_settings', 'history.thread_list', 'history.thread_open', 'history.batch',
+        'history.list', 'history.lookup', 'history.open', 'history.report_facts', 'history.parameters',
         'history.rebuild', 'history.resume_check', 'history.set_hidden', 'history.submit',
     }
     for method in desktop.operations:
