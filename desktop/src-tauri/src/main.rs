@@ -307,13 +307,16 @@ async fn fields(
     id: String,
     discard: bool,
     generation: u32,
-    session: State<'_, Session>,
+    app: tauri::AppHandle,
 ) -> Reply<Response> {
-    let raw = session
-        .current(generation)
-        .await?
-        .consume(&id, discard)
-        .await?;
+    let raw = engine::consume_block(
+        app,
+        generation.into(),
+        id,
+        discard,
+        engine::BlockKind::Field,
+    )
+    .await?;
     Ok(Response::new(raw))
 }
 #[tauri::command]
@@ -335,13 +338,16 @@ async fn field_group(
     id: String,
     discard: bool,
     generation: u32,
-    session: State<'_, Session>,
+    app: tauri::AppHandle,
 ) -> Reply<Response> {
-    let raw = session
-        .current(generation)
-        .await?
-        .consume_group(&id, discard)
-        .await?;
+    let raw = engine::consume_block(
+        app,
+        generation.into(),
+        id,
+        discard,
+        engine::BlockKind::Group,
+    )
+    .await?;
     Ok(Response::new(raw))
 }
 #[tauri::command]
@@ -363,14 +369,23 @@ async fn mesh_bytes(
     id: String,
     discard: bool,
     generation: u32,
-    session: State<'_, Session>,
+    app: tauri::AppHandle,
 ) -> Reply<Response> {
-    let raw = session
+    let raw =
+        engine::consume_block(app, generation.into(), id, discard, engine::BlockKind::Mesh).await?;
+    Ok(Response::new(raw))
+}
+#[tauri::command]
+async fn compute_settings(
+    generation: u32,
+    request: Value,
+    session: State<'_, Session>,
+) -> Reply<Value> {
+    session
         .current(generation)
         .await?
-        .consume_mesh(&id, discard)
-        .await?;
-    Ok(Response::new(raw))
+        .compute_settings(request)
+        .await
 }
 #[tauri::command]
 async fn history_list(
@@ -537,7 +552,7 @@ fn main() {
             harness::actor::report_approve,
             harness::actor::report_sweep_approve,
             harness::actor::report_sweep_stop,
-            // INTEGRATION_HOOK: register compute_settings once WS2 engine.rs merges
+            compute_settings,
             harness::actor::report_sweep_status,
             harness::actor::report_sweep_data,
             harness::actor::report_sweep_inspect,

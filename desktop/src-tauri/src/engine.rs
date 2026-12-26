@@ -1069,15 +1069,6 @@ impl Worker {
         }
         self.discard_all().await
     }
-    pub async fn submit_sweep_prepared(
-        &mut self,
-        key: &str,
-        thread: &str,
-        snapshot: &Value,
-    ) -> Reply<Value> {
-        self.submit_sweep_prepared_with_compute(key.into(), thread.into(), snapshot.clone(), None)
-            .await
-    }
     pub async fn submit_sweep_prepared_with_compute(
         &mut self,
         key: String,
@@ -1731,12 +1722,15 @@ impl Worker {
                   "nuOnlyApplicability":nu_only_applicability(&report["qualification"],converged)}),
         )
     }
+    #[cfg(test)]
     pub async fn consume(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {
         self.consume_direct(BlockKind::Field, id, discard).await
     }
+    #[cfg(test)]
     pub async fn consume_group(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {
         self.consume_direct(BlockKind::Group, id, discard).await
     }
+    #[cfg(test)]
     pub async fn consume_mesh(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {
         self.consume_direct(BlockKind::Mesh, id, discard).await
     }

@@ -108,6 +108,7 @@ impl Worker {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn consume_direct(
         &mut self,
         kind: BlockKind,

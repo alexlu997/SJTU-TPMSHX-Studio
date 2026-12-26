@@ -886,7 +886,11 @@ async fn settle_cancelled_worker(
     }
 }
 
-async fn run_sweep_background(app: tauri::AppHandle, approved: ApprovedSweep) {
+async fn run_sweep_background(
+    app: tauri::AppHandle,
+    approved: ApprovedSweep,
+    frozen_compute: Value,
+) {
     let session = app.state::<Session>();
     let actor = app.state::<HarnessActor>();
     let root = paths().v1.join("threads");
@@ -1025,7 +1029,12 @@ async fn run_sweep_background(app: tauri::AppHandle, approved: ApprovedSweep) {
                 tokio::pin!(stop_sub);
                 stop_sub.as_mut().enable();
                 let pre_dl = session.sweep.lock().unwrap().stop_deadline;
-                let sub_fut = w.submit_sweep_prepared(req_id, &thread_id, &point.snapshot);
+                let sub_fut = w.submit_sweep_prepared_with_compute(
+                    req_id.to_owned(),
+                    thread_id.clone(),
+                    point.snapshot.clone(),
+                    Some(frozen_compute.clone()),
+                );
                 tokio::pin!(sub_fut);
                 if let Some(dl) = pre_dl {
                     tokio::time::timeout_at(dl, &mut sub_fut).await
@@ -1606,7 +1615,7 @@ pub async fn report_sweep_approve(
     let mut row = current(&root, &id, &hash)?;
     // Atomically verify idle worker and claim Session SweepLease under the worker lock so no
     // concurrent simulate / history_resume / single-case auto-solve can enter the gap.
-    let (approved, snap) = {
+    let (approved, snap, frozen_compute) = {
         let mut w = session.current(generation).await?;
         if w.close_prompt().is_some() {
             return Err("请先处理当前计算任务".into());
@@ -1624,7 +1633,7 @@ pub async fn report_sweep_approve(
         if let Some(parent) = parent {
             sweep::history_base(&mut w, &parent).await?;
         }
-        // INTEGRATION_HOOK: freeze_compute before consuming the approval when WS2 merges.
+        let frozen_compute = w.freeze_compute().await?;
         let approved = actor.sweeps.lock().await.consume(
             &row,
             generation,
@@ -1635,7 +1644,7 @@ pub async fn report_sweep_approve(
             failure_policy,
         )?;
         let snap = session.sweep.lock().unwrap().try_begin(&approved)?;
-        (approved, snap)
+        (approved, snap, frozen_compute)
     };
     let write_res = journal::record(
         &root,
@@ -1658,7 +1667,7 @@ pub async fn report_sweep_approve(
     emit_sweep_progress(&app, &snap);
     let app_bg = app.clone();
     tauri::async_runtime::spawn(async move {
-        run_sweep_background(app_bg, approved).await;
+        run_sweep_background(app_bg, approved, frozen_compute).await;
     });
     Ok(json!({"hash": row.hash, "runtime": snap}))
 }
