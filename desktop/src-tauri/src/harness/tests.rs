@@ -3820,6 +3820,55 @@ fn gate_p1_2_memory_zero_width_punctuation_and_clause_scrub() {
         &mut |_| {}
     )
     .is_err());
+    // ASCII sentence-ending period (while preserving decimals), ordinary square brackets, and U+180B (P1-2).
+    let snap_period = context::MemorySnapshot {
+        content: "内部样件代号蓝鲸. 优先压降\nInternal codename BlueWhale. Keep 0.3 m/s".into(),
+    };
+    let period_split = chat(json!({"content":"内部样件"}), Value::Null)
+        + &chat(json!({"content":"代号蓝鲸 [[fact:r9c1:Q]]"}), json!("stop"))
+        + "data: [DONE]\n\n";
+    let mut period_emitted = String::new();
+    let period_ans = provider::turn_with_memory(
+        &Fake::new(vec![period_split]),
+        &svc,
+        &secret(),
+        &Abort::new(),
+        &req,
+        Some(&snap_period),
+        &mut |s| period_emitted.push_str(s),
+    )
+    .unwrap();
+    assert!(
+        !period_ans.text.contains("蓝鲸")
+            && !period_emitted.contains("蓝鲸")
+            && period_ans.text.contains("[[fact:r9c1:Q]]")
+            && !export::passage(&period_ans.text).contains("蓝鲸")
+    );
+    assert!(
+        !scrub_echo("Reply: Internal codename BlueWhale", Some(&snap_period))
+            .to_ascii_lowercase()
+            .contains("bluewhale")
+    );
+    assert!(scrub_echo("Keep 0.3 m/s", Some(&snap_period)).contains("〔偏好已隐藏〕"));
+    let period_tool = chat(json!({"content":""}), Value::Null)
+        + &tool("get_run_result", "{\"note\":\"内部样件\\n代号蓝鲸\"}");
+    assert!(provider::turn_with_memory(
+        &Fake::new(vec![period_tool]),
+        &svc,
+        &secret(),
+        &Abort::new(),
+        &req,
+        Some(&snap_period),
+        &mut |_| {}
+    )
+    .is_err());
+    let snap_bracket = context::MemorySnapshot {
+        content: "内部样件[代号]蓝鲸".into(),
+    };
+    assert!(!scrub_echo("内部样件代号蓝鲸", Some(&snap_bracket)).contains("蓝鲸"));
+    assert!(!scrub_echo("内部样件[代号]蓝鲸", Some(&snap_plain)).contains("蓝鲸"));
+    assert!(!scrub_echo("内部样件\u{180b}代号蓝鲸", Some(&snap_plain)).contains("蓝鲸"));
+    assert!(!scrub_echo("内部样件\u{180b}代号蓝鲸", Some(&snap_plain)).contains('\u{180b}'));
 }
 
 #[test]

@@ -442,16 +442,16 @@ pub fn save(
 }
 
 pub(crate) fn is_invisible(c: char) -> bool {
+    // Cover Unicode Default_Ignorable_Code_Point (including ZWSP, bidi, soft hyphen,
+    // Mongolian free variation selectors U+180B..=U+180F, variation selectors, and tags).
     matches!(
         c,
         '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'
-            | '\u{115F}'
-            | '\u{1160}'
-            | '\u{17B4}'
-            | '\u{17B5}'
-            | '\u{180E}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
@@ -459,7 +459,10 @@ pub(crate) fn is_invisible(c: char) -> bool {
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
             | '\u{FFA0}'
-            | '\u{E0000}'..='\u{E01EF}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
     )
 }
 
@@ -470,9 +473,6 @@ pub(crate) fn strip_invisible(s: &str) -> String {
 }
 
 fn is_scrub_punctuation(c: char) -> bool {
-    if matches!(c, '[' | ']') {
-        return false;
-    }
     c.is_ascii_punctuation()
         || matches!(
             c,
@@ -486,14 +486,80 @@ fn is_scrub_punctuation(c: char) -> bool {
         )
 }
 
-// Retain original offsets. Skip invisible format chars, Markdown decoration, ASCII/CJK/curly punctuation,
-// and whitespace. Keep `[` and `]` so complete `[[fact:r...]]` anchors remain detectable.
 fn visible(s: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     s.char_indices()
         .filter(|(_, c)| {
             !c.is_whitespace() && !is_invisible(*c) && !c.is_control() && !is_scrub_punctuation(*c)
         })
         .map(|(i, c)| (i, c.to_ascii_lowercase()))
+}
+
+fn split_clauses(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let bytes = line.as_bytes();
+    for (idx, c) in line.char_indices() {
+        let is_sep = matches!(
+            c,
+            '，' | ','
+                | '；'
+                | ';'
+                | '。'
+                | '！'
+                | '？'
+                | '!'
+                | '?'
+                | '、'
+                | '|'
+                | '：'
+                | ':'
+                | '（'
+                | '）'
+                | '('
+                | ')'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+        ) || (c == '.'
+            && !(idx > 0
+                && bytes[idx - 1].is_ascii_digit()
+                && bytes.get(idx + 1).is_some_and(u8::is_ascii_digit)));
+        if is_sep {
+            if idx > start {
+                parts.push(&line[start..idx]);
+            }
+            start = idx + c.len_utf8();
+        }
+    }
+    if start < line.len() {
+        parts.push(&line[start..]);
+    }
+    parts
+}
+
+fn fact_anchor_ranges(s: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while let Some(rel) = s[i..].find("[[fact:r") {
+        let start = i + rel;
+        let key_start = start + "[[fact:r".len();
+        if let Some(end_rel) = s[key_start..].find("]]") {
+            let key = &s[key_start..key_start + end_rel];
+            if fact_key(key) {
+                let end = key_start + end_rel + 2;
+                ranges.push(start..end);
+                i = end;
+                continue;
+            }
+        }
+        i = start + 1;
+    }
+    ranges
 }
 
 fn fact_key(key: &str) -> bool {
@@ -537,10 +603,7 @@ pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {
         if !full.is_empty() {
             phrases.push(full);
         }
-        for clause in line.split([
-            '，', ',', '；', ';', '。', '！', '？', '!', '?', '、', '|', '：', ':', '（', '）',
-            '(', ')', '“', '”', '‘', '’', '「', '」', '『', '』',
-        ]) {
+        for clause in split_clauses(line) {
             let part: Vec<char> = visible(clause).map(|(_, c)| c).collect();
             if part.len() >= 3 {
                 phrases.push(part);
@@ -549,23 +612,39 @@ pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {
     }
     phrases.sort_by_key(|p| std::cmp::Reverse(p.len()));
     phrases.dedup();
-    let (pos, chars): (Vec<_>, Vec<_>) = visible(&clean).unzip();
+
+    // Identify valid `[[fact:r...]]` anchors first so ordinary `[` and `]` normalize freely
+    // without touching protected fact anchors or matching across an anchor boundary.
+    let protected = fact_anchor_ranges(&clean);
+    let mut items: Vec<(usize, Option<char>)> = Vec::new();
+    let mut seg_start = 0;
+    for anchor in &protected {
+        for (rel, ch) in visible(&clean[seg_start..anchor.start]) {
+            items.push((seg_start + rel, Some(ch)));
+        }
+        items.push((anchor.start, None));
+        seg_start = anchor.end;
+    }
+    for (rel, ch) in visible(&clean[seg_start..]) {
+        items.push((seg_start + rel, Some(ch)));
+    }
+
     let mut out = String::new();
     let (mut cursor, mut i) = (0, 0);
-    while i < chars.len() {
-        let start = pos[i];
-        // Preserve complete fact anchors, including underscores in metric names.
-        if let Some(rest) = clean[start..].strip_prefix("[[fact:r") {
-            if let Some((key, _)) = rest.split_once("]]") {
-                if fact_key(key) {
-                    let end = start + "[[fact:r".len() + key.len() + 2;
-                    i = pos.partition_point(|&p| p < end);
-                    continue;
-                }
-            }
-        }
+    while i < items.len() {
+        let (start, Some(first_ch)) = items[i] else {
+            i += 1;
+            continue;
+        };
         let hit = phrases.iter().find(|p| {
-            if !chars[i..].starts_with(p) {
+            if i + p.len() > items.len() {
+                return false;
+            }
+            if !p
+                .iter()
+                .enumerate()
+                .all(|(k, &want)| items[i + k].1 == Some(want))
+            {
                 return false;
             }
             if p.len() > 1 {
@@ -573,7 +652,7 @@ pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {
             }
             let boundary = |c: char| !c.is_alphanumeric();
             clean[..start].chars().next_back().is_none_or(boundary)
-                && clean[start + chars[i].len_utf8()..]
+                && clean[start + first_ch.len_utf8()..]
                     .chars()
                     .next()
                     .is_none_or(boundary)
@@ -581,8 +660,12 @@ pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {
         if let Some(p) = hit {
             out.push_str(&clean[cursor..start]);
             out.push_str("〔偏好已隐藏〕");
+            let end_idx = i + p.len() - 1;
+            let (end_pos, Some(end_ch)) = items[end_idx] else {
+                unreachable!()
+            };
             i += p.len();
-            cursor = pos[i - 1] + chars[i - 1].len_utf8();
+            cursor = end_pos + end_ch.len_utf8();
         } else {
             i += 1;
         }
