@@ -24,6 +24,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   const revision=useRef('')
   const [sweepTick,setSweepTick]=useState(0)
   const pendingSweepRefresh=useRef<string|undefined>(undefined)
+  const sweepRefreshing=useRef(false)
   const docIdRef=useRef<string|undefined>(undefined)
   const targetDocIdRef=useRef<string|undefined>(undefined)
   const sweepSeqRef=useRef<{generation:number;seq:number}|undefined>(undefined)
@@ -89,6 +90,23 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       return next
     })
   }
+  async function runSweepRefresh(threadId:string){
+    if(active.current||sweepRefreshing.current){
+      pendingSweepRefresh.current=threadId
+      return
+    }
+    sweepRefreshing.current=true
+    try{
+      while(true){
+        const n=++count.current
+        try{await refresh(n,threadId,false)}catch{}
+        const next=pendingSweepRefresh.current
+        pendingSweepRefresh.current=undefined
+        if(!next||active.current||next!==targetDocIdRef.current)break
+        threadId=next
+      }
+    }finally{sweepRefreshing.current=false}
+  }
   function begin(){
     active.current=true;lock(true);fail('');return ++count.current
   }
@@ -98,8 +116,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       const deferredId=pendingSweepRefresh.current
       if(deferredId&&targetDocIdRef.current===deferredId&&docIdRef.current===deferredId){
         pendingSweepRefresh.current=undefined
-        const nextN=++count.current
-        void refresh(nextN,deferredId,false).catch(()=>{})
+        void runSweepRefresh(deferredId)
       }else if(deferredId&&targetDocIdRef.current!==deferredId){
         pendingSweepRefresh.current=undefined
       }
@@ -191,12 +208,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
           revision.current=key
           setSweepTick(t=>t+1)
           if(targetDocIdRef.current===payload.thread_id){
-            if(active.current){
-              pendingSweepRefresh.current=payload.thread_id
-            }else{
-              const n=++count.current
-              void refresh(n,payload.thread_id,false).catch(()=>{})
-            }
+            void runSweepRefresh(payload.thread_id)
           }
         }
       })
@@ -219,7 +231,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       void act('list')
     }
     return ()=>{
-      ++count.current;active.current=false;pendingSweepRefresh.current=undefined;docIdRef.current=undefined;targetDocIdRef.current=undefined;sweepSeqRef.current=undefined
+      ++count.current;active.current=false;pendingSweepRefresh.current=undefined;sweepRefreshing.current=false;docIdRef.current=undefined;targetDocIdRef.current=undefined;sweepSeqRef.current=undefined
       if(request.current)void invoke('report_abort',{requestId:request.current})
       revision.current='';setTrace(undefined);request.current='';cache(new Map());cacheSweep(new Map());setSweepRuntime(undefined);setSweepTick(0);lock(false);show(undefined);open(undefined);setContextStats(undefined);setMemory(undefined);setMemoryWarning('')
     }
