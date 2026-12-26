@@ -842,8 +842,8 @@ struct EnthalpyRun::Impl {
                 refresh_exact_heos();
                 using_pt_table_ = false;
                 const auto& ex = *result.final_audit;
-                const bool need_polish = !check_convergence(*result.temperature_update, ex)
-                    || ex.equation_ratio > 1e-7 || result.energy_imbalance > 1e-9;
+                if (!check_convergence(*result.temperature_update, ex)) return;
+                const bool need_polish = ex.equation_ratio > 1e-7 || result.energy_imbalance > 1e-9;
                 if (need_polish && result.iterations < control.max_iterations) {
                     return;
                 }
