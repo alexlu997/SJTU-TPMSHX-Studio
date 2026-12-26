@@ -145,7 +145,7 @@ fn apply_message(
 ) -> Reply<()> {
     let base = config.clone();
     let keys = apply(config, src, changes, "你说的")?;
-    let evidence = words.cover(config, changes, None)?;
+    let evidence = words.cover_with_base(&base, config, changes, None)?;
     words.check_final(&base, config)?;
     for (key, (r, q)) in keys.into_iter().zip(evidence) {
         src.insert(

@@ -469,15 +469,29 @@ pub(crate) fn strip_invisible(s: &str) -> String {
         .collect()
 }
 
-// Retain original offsets. Skip invisible format chars, Markdown decoration, punctuation, and whitespace.
-// Keep `[` and `]` so complete `[[fact:r...]]` anchors remain detectable at their original start offset.
+fn is_scrub_punctuation(c: char) -> bool {
+    if matches!(c, '[' | ']') {
+        return false;
+    }
+    c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '\u{2000}'..='\u{206F}'
+                | '\u{3000}'..='\u{303F}'
+                | '\u{FF01}'..='\u{FF0F}'
+                | '\u{FF1A}'..='\u{FF20}'
+                | '\u{FF3B}'..='\u{FF40}'
+                | '\u{FF5B}'..='\u{FF65}'
+                | '·'
+        )
+}
+
+// Retain original offsets. Skip invisible format chars, Markdown decoration, ASCII/CJK/curly punctuation,
+// and whitespace. Keep `[` and `]` so complete `[[fact:r...]]` anchors remain detectable.
 fn visible(s: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     s.char_indices()
         .filter(|(_, c)| {
-            !c.is_whitespace()
-                && !is_invisible(*c)
-                && !c.is_control()
-                && !"#>*_•-`~。！？!?,，;；:：、.()（）【】\"'「」『』《》|".contains(*c)
+            !c.is_whitespace() && !is_invisible(*c) && !c.is_control() && !is_scrub_punctuation(*c)
         })
         .map(|(i, c)| (i, c.to_ascii_lowercase()))
 }
@@ -525,7 +539,7 @@ pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {
         }
         for clause in line.split([
             '，', ',', '；', ';', '。', '！', '？', '!', '?', '、', '|', '：', ':', '（', '）',
-            '(', ')',
+            '(', ')', '“', '”', '‘', '’', '「', '」', '『', '』',
         ]) {
             let part: Vec<char> = visible(clause).map(|(_, c)| c).collect();
             if part.len() >= 3 {

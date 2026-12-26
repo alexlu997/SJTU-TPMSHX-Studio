@@ -117,14 +117,23 @@ struct Span<'a> {
     step: bool,
     shared: bool,
     fixed: bool,
+    explicit_change: bool,
 }
 impl Span<'_> {
-    fn matches(&self, field: &str, q: &str, config: &Value, step: bool) -> bool {
+    fn matches(&self, field: &str, q: &str, base: &Value, config: &Value, step: bool) -> bool {
         if self.step != step || field.rsplit('_').next() != Some(self.kind) {
             return false;
         }
         if group(field) != "geometry" {
-            if self.side.and_then(|s| s.resolve(config).ok()) != Some(group(field)) {
+            let side_cfg = if self.kind == "fluid"
+                && self.explicit_change
+                && matches!(self.side, Some(Side::Named(_)))
+            {
+                base
+            } else {
+                config
+            };
+            if self.side.and_then(|s| s.resolve(side_cfg).ok()) != Some(group(field)) {
                 return false;
             }
             if matches!(self.side, Some(Side::Hot(_))) && self.kind == "temperature" {
@@ -693,12 +702,15 @@ impl<'a> Instruction<'a> {
                     return Err(BAD.into());
                 }
             }
+            let mut is_explicit_change = false;
             if kind == "fluid" {
                 let fluid_list = out.spans.last().is_some_and(|p| {
                     p.kind == "fluid" && p.side.is_some() && list_sep(&text[p.bytes.end..i])
                 });
                 let explicit_change = hint_was_fluid || change_fluid || fluid_list;
-                if !matches!(side, Some(Side::Exact(_) | Side::Hot(_))) || !explicit_change {
+                if explicit_change && side.is_some() {
+                    is_explicit_change = true;
+                } else {
                     if matches!(side, Some(Side::Exact(_) | Side::Hot(_))) && wait_side {
                         return Err(BAD.into());
                     }
@@ -731,6 +743,7 @@ impl<'a> Instruction<'a> {
                 step,
                 shared: false,
                 fixed,
+                explicit_change: is_explicit_change,
             });
             wait_side = false;
             change_fluid = false;
@@ -811,9 +824,20 @@ impl<'a> Instruction<'a> {
             && self.base(Some(preset), None) == Ok(true)
     }
 
-    // Allocate after applying fixed changes, so fluid names use the final inlet assignment.
+    // Allocate after applying fixed changes, so fluid names use the final inlet assignment
+    // while explicit fluid changes on a named subject resolve against the original base config.
     pub fn cover(
         &self,
+        config: &Value,
+        changes: &[Change],
+        scan: Option<(&str, &[&str], bool)>,
+    ) -> Reply<Vec<(Range<usize>, &'a str)>> {
+        self.cover_with_base(config, config, changes, scan)
+    }
+
+    pub fn cover_with_base(
+        &self,
+        base: &Value,
         config: &Value,
         changes: &[Change],
         scan: Option<(&str, &[&str], bool)>,
@@ -832,7 +856,7 @@ impl<'a> Instruction<'a> {
                 !used[*i]
                     && !(point && t.fixed)
                     && (!t.shared || point)
-                    && t.matches(f, q, config, step)
+                    && t.matches(f, q, base, config, step)
             });
             let (idx, t) = found.next().ok_or(BAD)?;
             if found.next().is_some() {
@@ -872,11 +896,25 @@ impl<'a> Instruction<'a> {
             }
             match span.kind {
                 "fluid" => {
+                    if span.explicit_change {
+                        return Err(BAD.into());
+                    }
                     let wanted = fluid(span.raw).ok_or(BAD)?;
                     let prefix = self.text[..span.bytes.start].trim_end();
-                    if ["换成", "改成", "改为", "换为", "改用", "改", "换", "设为"]
-                        .iter()
-                        .any(|s| prefix.ends_with(s))
+                    if [
+                        "换成",
+                        "改成",
+                        "改为",
+                        "换为",
+                        "改用",
+                        "设置为",
+                        "设为",
+                        "变为",
+                        "改",
+                        "换",
+                    ]
+                    .iter()
+                    .any(|s| prefix.ends_with(s))
                     {
                         return Err(BAD.into());
                     }
@@ -907,7 +945,14 @@ impl<'a> Instruction<'a> {
         {
             return Err(BAD.into());
         }
-        for s in self.spans.iter().filter_map(|t| t.side) {
+        for t in &self.spans {
+            let Some(s) = t.side else {
+                continue;
+            };
+            if t.kind == "fluid" && t.explicit_change && matches!(s, Side::Named(_)) {
+                s.resolve(base)?;
+                continue;
+            }
             if s.resolve(base)? != s.resolve(point)? {
                 return Err(BAD.into());
             }

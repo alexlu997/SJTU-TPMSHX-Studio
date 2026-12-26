@@ -186,16 +186,43 @@ pub fn turn_with_memory(
         check(&item.to_string())?;
     }
     if let Some(mem) = memory {
-        let scrub = |s: &str| super::memory::scrub_echo(s, Some(mem));
+        let has_echo = |s: &str| {
+            let clean = super::memory::strip_invisible(s);
+            clean != s || super::memory::scrub_echo(&clean, Some(mem)) != clean
+        };
+        fn walk_value(v: &Value, f: &dyn Fn(&str) -> bool) -> bool {
+            match v {
+                Value::String(s) => {
+                    if f(s) {
+                        return true;
+                    }
+                    // Also inspect decoded JSON strings (e.g. tool call `arguments` inside replay).
+                    let trimmed = s.trim();
+                    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                    {
+                        if let Ok(inner) = serde_json::from_str::<Value>(trimmed) {
+                            return walk_value(&inner, f);
+                        }
+                    }
+                    false
+                }
+                Value::Array(arr) => arr.iter().any(|x| walk_value(x, f)),
+                Value::Object(map) => map.iter().any(|(k, val)| f(k) || walk_value(val, f)),
+                _ => false,
+            }
+        }
         if let Some(call) = &answer.call {
             // Keep provider identifiers and arguments exact or reject the entire response.
-            let fields = json!([call.name, call.id, call.args, answer.replay]).to_string();
-            let clean_fields = super::memory::strip_invisible(&fields);
-            if clean_fields != fields || scrub(&clean_fields) != clean_fields {
+            if has_echo(&call.name)
+                || has_echo(&call.id)
+                || walk_value(&call.args, &has_echo)
+                || answer.replay.iter().any(|item| walk_value(item, &has_echo))
+            {
                 return Err("模型响应包含疑似敏感内容".into());
             }
         }
-        answer.text = scrub(&answer.text);
+        answer.text = super::memory::scrub_echo(&answer.text, Some(mem));
         check(&answer.text)?;
     }
     for item in &mut answer.replay {

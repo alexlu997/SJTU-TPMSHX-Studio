@@ -3676,6 +3676,51 @@ fn gate_p0_1_fluid_side_subject_and_explicit_fluid_change() {
     }))
     .unwrap();
     assert!(sweep::check_input(&words, sweep_text, &bad_in, &cfg).is_err());
+    // Explicit fluid change on named subject ("把空气侧工质设置为水") MUST NOT be dropped (P0-1).
+    let named_change = "用上海二维计算，把空气侧工质设置为水，A侧温度350 K";
+    assert!(check_case("shanghai-2d", named_change, &[("a_temperature", "350 K")]).is_err());
+    assert!(check_case(
+        "shanghai-2d",
+        named_change,
+        &[("b_fluid", "水"), ("a_temperature", "350 K")]
+    )
+    .is_err());
+    let swapped = check_case(
+        "shanghai-2d",
+        named_change,
+        &[("a_fluid", "水"), ("a_temperature", "350 K")],
+    )
+    .unwrap();
+    assert_eq!(swapped["fluid_A"]["type"], "water");
+    assert_eq!(swapped["fluid_A"]["T_in_K"], 350.);
+    // Same named fluid change combined with a sweep must also require a_fluid in base_changes.
+    let sweep_named = "用上海二维计算，把空气侧工质设置为水，扫描 A 侧速度 15、20 m/s";
+    let words_sn = Instruction::parse(sweep_named).unwrap();
+    let drop_fluid_sweep: sweep::SweepInput = serde_json::from_value(json!({
+        "base_kind":"preset","preset":"shanghai-2d","parameter":"a_velocity",
+        "mode":"values","quotes":["15 m/s","20 m/s"],"base_changes":[]
+    }))
+    .unwrap();
+    assert!(
+        sweep::check_input_with_base(&words_sn, sweep_named, &drop_fluid_sweep, &cfg, &cfg)
+            .is_err()
+    );
+    let keep_fluid_sweep: sweep::SweepInput = serde_json::from_value(json!({
+        "base_kind":"preset","preset":"shanghai-2d","parameter":"a_velocity",
+        "mode":"values","quotes":["15 m/s","20 m/s"],
+        "base_changes":[{"field":"a_fluid","quote":"水"}]
+    }))
+    .unwrap();
+    let mut after_fluid = cfg.clone();
+    after_fluid["fluid_A"]["type"] = json!("water");
+    assert!(sweep::check_input_with_base(
+        &words_sn,
+        sweep_named,
+        &keep_fluid_sweep,
+        &cfg,
+        &after_fluid
+    )
+    .is_ok());
 }
 
 #[test]
@@ -3740,6 +3785,41 @@ fn gate_p1_2_memory_zero_width_punctuation_and_clause_scrub() {
     // Export renders scrubbed assistant reply without leaking raw secret.
     assert!(!export::passage(&ans.text).contains("蓝鲸"));
     assert!(!export::passage(&scrubbed_zwsp).contains("蓝鲸"));
+    // Curly quotes in preference + quote-stripped reply and newline-containing tool args (P1-2).
+    let snap_curly = context::MemorySnapshot {
+        content: "内部样件代号“蓝鲸”".into(),
+    };
+    let curly_split = chat(json!({"content":"内部样件"}), Value::Null)
+        + &chat(json!({"content":"代号蓝鲸"}), json!("stop"))
+        + "data: [DONE]\n\n";
+    let mut curly_emitted = String::new();
+    let curly_ans = provider::turn_with_memory(
+        &Fake::new(vec![curly_split]),
+        &svc,
+        &secret(),
+        &Abort::new(),
+        &req,
+        Some(&snap_curly),
+        &mut |s| curly_emitted.push_str(s),
+    )
+    .unwrap();
+    assert!(
+        !curly_ans.text.contains("蓝鲸")
+            && !curly_emitted.contains("蓝鲸")
+            && !export::passage(&curly_ans.text).contains("蓝鲸")
+    );
+    let newline_tool = chat(json!({"content":""}), Value::Null)
+        + &tool("get_run_result", "{\"note\":\"内部样件\\n代号蓝鲸\"}");
+    assert!(provider::turn_with_memory(
+        &Fake::new(vec![newline_tool]),
+        &svc,
+        &secret(),
+        &Abort::new(),
+        &req,
+        Some(&snap_curly),
+        &mut |_| {}
+    )
+    .is_err());
 }
 
 #[test]
@@ -3819,4 +3899,61 @@ fn gate_p1_3_cross_thread_provenance_and_p2_2_expired_discard() {
     assert!(gate.discard(&row, 1, &sid, &sw_hash).is_ok());
     assert!(gate.discard(&row, 1, &sid, &sw_hash).is_ok());
     assert!(gate.discard(&row, 1, &sid, &"0".repeat(64)).is_err());
+    // Old unapproved plan A MUST NOT delete a newer live pending plan B in SweepGate (P2-2).
+    let sid_b = uuid().unwrap();
+    let sw_hash_b = proposal::digest(&json!({
+        "format": "Sweep/v1", "sweep_id": sid_b, "base_kind": "preset",
+        "auto_grid": true, "parameter": "a_velocity", "points": [p0_hash, p1_hash]
+    }))
+    .unwrap();
+    let plan_b = sweep::SweepProposal {
+        sweep_id: sid_b.clone(),
+        sweep_hash: sw_hash_b.clone(),
+        base_kind: "preset".into(),
+        base_label: "上海 2D".into(),
+        base_preset: Some("shanghai-2d".into()),
+        base_run: None,
+        base_changes: vec![],
+        auto_grid: true,
+        parameter: "a_velocity".into(),
+        parameter_label: "A 入口速度".into(),
+        mode: "values".into(),
+        points: vec![
+            sweep::SweepPointPlan {
+                view: sweep::SweepPointView {
+                    index: 0,
+                    label: "12 m/s".into(),
+                    proposal_hash: p0_hash.clone(),
+                    actual_shape: vec![132, 31],
+                    cell_count: 4092,
+                    warning_count: 0,
+                    warnings: vec![],
+                },
+                snapshot: json!({}),
+            },
+            sweep::SweepPointPlan {
+                view: sweep::SweepPointView {
+                    index: 1,
+                    label: "13 m/s".into(),
+                    proposal_hash: p1_hash.clone(),
+                    actual_shape: vec![132, 31],
+                    cell_count: 4092,
+                    warning_count: 0,
+                    warnings: vec![],
+                },
+                snapshot: json!({}),
+            },
+        ],
+        total_cells: 8184,
+    };
+    journal::record(&root, &mut row, Kind::Sweep, plan_b.event_payload()).unwrap();
+    gate.offer(&row, 1, plan_b).unwrap();
+    assert!(gate.peek(&row, 1).is_some());
+    assert!(gate.discard(&row, 1, &sid, &sw_hash).is_err());
+    assert!(gate.peek(&row, 1).is_some());
+    assert!(gate.discard(&row, 1, &sid_b, &sw_hash_b).is_ok());
+    assert!(gate.peek(&row, 1).is_none());
+    // Idempotent second discard of latest B succeeds; stale A still rejected.
+    assert!(gate.discard(&row, 1, &sid_b, &sw_hash_b).is_ok());
+    assert!(gate.discard(&row, 1, &sid, &sw_hash).is_err());
 }

@@ -511,10 +511,21 @@ fn history_matches(run: &Value, cfg: &Value) -> bool {
     true
 }
 
+#[cfg(test)]
 pub(super) fn check_input<'a>(
     words: &super::instruction::Instruction<'a>,
     question: &str,
     input: &SweepInput,
+    config: &Value,
+) -> Reply<(Vec<String>, Vec<(std::ops::Range<usize>, &'a str)>)> {
+    check_input_with_base(words, question, input, config, config)
+}
+
+pub(super) fn check_input_with_base<'a>(
+    words: &super::instruction::Instruction<'a>,
+    question: &str,
+    input: &SweepInput,
+    base: &Value,
     config: &Value,
 ) -> Reply<(Vec<String>, Vec<(std::ops::Range<usize>, &'a str)>)> {
     let counts = extract_explicit_counts(question);
@@ -551,7 +562,8 @@ pub(super) fn check_input<'a>(
     if counts.iter().any(|&n| n != pts.len()) {
         return Err("扫描点数与原话不一致".into());
     }
-    let proof = words.cover(
+    let proof = words.cover_with_base(
+        base,
         config,
         &input.base_changes,
         Some((&input.parameter, &explicit, input.step_quote.is_some())),
@@ -666,7 +678,8 @@ pub async fn propose(
         &input.base_changes,
         "你说的",
     )?;
-    let (point_quotes, evidence) = check_input(&words, question, &input, &base_config)?;
+    let (point_quotes, evidence) =
+        check_input_with_base(&words, question, &input, &initial, &base_config)?;
     let base_change_views = input
         .base_changes
         .iter()
@@ -1239,35 +1252,59 @@ impl SweepGate {
         if row.hidden {
             return Err(super::sweep_data::STALE.into());
         }
-        let in_gate = self.0.get(&row.id).is_some_and(|p| {
-            p.head == row.hash
-                && p.generation == generation
-                && p.plan.sweep_id == sweep_id
-                && p.plan.sweep_hash == sweep_hash
-        });
-        let in_journal = {
-            let mut proposed = false;
-            let mut approved = false;
-            for e in &row.events {
-                if e.kind == Kind::Sweep {
-                    if let Ok(d) = journal::data(e) {
-                        if d["sweep_id"] == sweep_id && d["sweep_hash"] == sweep_hash {
-                            if d["phase"] == "proposed" {
-                                proposed = true;
-                            } else if d["phase"] == "approved" {
-                                approved = true;
-                            }
+        if let Some(live) = self.0.get(&row.id) {
+            if live.head == row.hash
+                && live.generation == generation
+                && live.plan.sweep_id == sweep_id
+                && live.plan.sweep_hash == sweep_hash
+            {
+                self.0.remove(&row.id);
+                return Ok(());
+            }
+            if live.head == row.hash
+                && live.generation == generation
+                && live.issued.elapsed() < Duration::from_secs(900)
+            {
+                return Err(super::sweep_data::STALE.into());
+            }
+        }
+        let mut latest_proposed: Option<(String, String)> = None;
+        let mut approved = false;
+        for e in &row.events {
+            if e.kind == Kind::Sweep {
+                if let Ok(d) = journal::data(e) {
+                    if d["phase"] == "proposed" {
+                        if let (Some(sid), Some(sh)) =
+                            (d["sweep_id"].as_str(), d["sweep_hash"].as_str())
+                        {
+                            latest_proposed = Some((sid.to_owned(), sh.to_owned()));
+                            approved = false;
                         }
+                    } else if d["phase"] == "approved"
+                        && latest_proposed.as_ref().is_some_and(|(sid, sh)| {
+                            d["sweep_id"] == *sid && d["sweep_hash"] == *sh
+                        })
+                    {
+                        approved = true;
                     }
                 }
             }
-            proposed && !approved
-        };
-        if !in_gate && !in_journal {
-            return Err(super::sweep_data::STALE.into());
         }
-        self.0.remove(&row.id);
-        Ok(())
+        if !approved
+            && latest_proposed
+                .as_ref()
+                .is_some_and(|(sid, sh)| sid == sweep_id && sh == sweep_hash)
+        {
+            if self.0.get(&row.id).is_some_and(|p| {
+                p.head != row.hash
+                    || p.generation != generation
+                    || p.issued.elapsed() >= Duration::from_secs(900)
+            }) {
+                self.0.remove(&row.id);
+            }
+            return Ok(());
+        }
+        Err(super::sweep_data::STALE.into())
     }
 
     pub fn consume(
