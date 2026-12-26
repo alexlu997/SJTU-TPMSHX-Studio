@@ -1,3 +1,4 @@
+#include "kernel_timer.hpp"
 #include "tpmshx/model_h_3d.hpp"
 #include "thermal/coupled_newton_loop.hpp"
 #include "thermal/model_h_common.hpp"
@@ -353,7 +354,15 @@ struct ModelHRun3D::Impl {
         restore_iteration(t, saved.iteration);
         const std::size_t expected_nnz = (saved.iteration.ilut_state == ModelHIlutState::valid
             && !saved.result.linear_steps.empty()) ? saved.result.linear_steps.back().factor_nnz : 0;
-        system_->restore_ilut_state(saved.iteration.ilut_state, saved.iteration.ilut_anchor_temperature, expected_nnz);
+        if (!std::isfinite(saved.last_ratio) || (saved.last_ratio < 0. && saved.last_ratio != -1.)
+            || !(saved.last_alpha > 0. && saved.last_alpha <= 1.)
+            || !(saved.eta_cap >= model_h_common::coupled_gmres_true_residual_limit && saved.eta_cap <= 2e-3))
+            throw std::invalid_argument("invalid saved model-h forcing parameters");
+        last_cur_ratio_ = saved.last_ratio;
+        last_alpha_accepted_ = saved.last_alpha;
+        inexact_eta_cap_ = saved.eta_cap;
+        system_->restore_ilut_state(saved.iteration.ilut_state, saved.iteration.ilut_anchor_temperature,
+                                    expected_nnz, saved.coarse_anchor, saved.sou_precond_unstable);
     }
 
     void prepare() {
@@ -422,6 +431,7 @@ struct ModelHRun3D::Impl {
     }
 
     void advance() {
+        TPMSHX_TIMER(model_h_step);
         if (phase == ModelHPhase::failed) throw std::logic_error("failed model-h run cannot advance");
         if (phase != ModelHPhase::active) return;
         if (!boundary) throw std::logic_error("model-h run is already advancing");
@@ -681,7 +691,8 @@ struct ModelHRun3D::Impl {
         iter.max_step_krylov_steps = result.max_step_krylov_steps;
         iter.factorizations = result.factorizations;
         iter.max_step_true_residual = result.max_step_true_residual;
-        return {std::move(iter), result};
+        return {std::move(iter), result, last_cur_ratio_, last_alpha_accepted_, inexact_eta_cap_,
+                system_->coarse_anchor(), system_->sou_precond_unstable()};
     }
 
     ModelHResult3D take_result() {

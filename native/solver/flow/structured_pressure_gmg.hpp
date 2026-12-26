@@ -1,4 +1,5 @@
 #pragma once
+#include "kernel_timer.hpp"
 
 #include "linalg/simd_kernels.hpp"
 #include "tpmshx/pressure_candidate.hpp"
@@ -784,6 +785,7 @@ private:
                          const double* cz, const unsigned char* pin,
                          const std::vector<double>& x, std::vector<double>& out,
                          ThreadPool& pool) {
+        TPMSHX_TIMER(pressure_spmv);
         const std::size_t n = nx * ny * nz, sx = ny * nz, sy = nz;
         const double* xp = x.data();
         double* op = out.data();
@@ -1167,6 +1169,7 @@ private:
 
     void apply_gmg(const std::vector<double>& rhs_d, std::vector<double>& x_d,
                    double r_scale, ThreadPool& pool) {
+        TPMSHX_TIMER(pressure_mg);
         auto& lv0 = levels_.front();
         const std::size_t nx = lv0.nx, ny = lv0.ny, nz = lv0.nz, sx = lv0.sx, sy = lv0.sy;
         const std::size_t n = lv0.n;

@@ -76,6 +76,8 @@ public:
         mutable std::vector<float> loc_buf;
     };
 
+    bool reused_coarse() const noexcept { return reused_coarse_; }
+
     // Build preconditioner from explicit per-cell cp arrays (when non-empty) or
     // polynomial cp(T) from side_a/side_b at anchor_views (when cp arrays are empty).
     bool build_with_cp_arrays(const GridView& g, const detail::EnergyMesh& mesh,
@@ -111,6 +113,7 @@ public:
     void clear();
 
 private:
+    bool reused_coarse_ = false;
     static std::size_t face_idx(const GridView& g, std::size_t axis,
                                 std::size_t i, std::size_t j, std::size_t k) noexcept;
     static bool invert_3x3(const double m[9], double inv[9]) noexcept;

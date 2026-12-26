@@ -415,6 +415,8 @@ void PressureCandidate::copy_live_from(const PressureCandidate& other) {
 PressureState PressureCandidate::snapshot() const {
     PressureState state;
     state.rebuild_count=impl_->rebuild_count;
+    if (impl_->structured_gmg_active)
+        state.structured_shape = {impl_->structured_nx, impl_->structured_ny, impl_->structured_nz};
     if (impl_->hierarchy) {
         state.construction=impl_->hierarchy->construction_system();
         state.construction->pin_mask=impl_->pins;
@@ -436,12 +438,28 @@ void PressureCandidate::restore(const PressureState& state) {
         restored->diagonal=validate(a,PressureControl{});
         if (std::any_of(a.rhs.begin(),a.rhs.end(),[](double value){return value!=0.;}))
             throw std::invalid_argument("saved pressure construction RHS must be zero");
-        restored->hierarchy=std::make_unique<classical_detail::ClassicalAmg>(a);
-        restored->row_offsets=a.row_offsets;
-        restored->columns=a.columns;
-        restored->pins=a.pin_mask;
+        if (state.structured_shape != std::array<std::size_t, 3>{}) {
+            const auto [nx, ny, nz] = state.structured_shape;
+            const auto n = a.rhs.size();
+            if (!nx || !ny || !nz || nx > n / ny || nx * ny > n / nz || nx * ny * nz != n)
+                throw std::invalid_argument("invalid saved structured pressure shape");
+            // Rebuild the hierarchy with the live SIMPLE pool on first use.
+            restored->structured_gmg_active = true;
+            restored->structured_nx = nx;
+            restored->structured_ny = ny;
+            restored->structured_nz = nz;
+            restored->structured_diagonal.resize(n);
+            for (std::size_t i = 0, j = 0; i < n; ++i)
+                restored->structured_diagonal[i] = a.pin_mask[i] ? 1. : restored->diagonal[j++];
+            restored->gmg_construction = a;
+        } else {
+            restored->hierarchy=std::make_unique<classical_detail::ClassicalAmg>(a);
+            restored->row_offsets=a.row_offsets;
+            restored->columns=a.columns;
+            restored->pins=a.pin_mask;
+        }
         restored->rebuild_count=state.rebuild_count;
-    } else if (state.rebuild_count) {
+    } else if (state.rebuild_count || state.structured_shape != std::array<std::size_t, 3>{}) {
         throw std::invalid_argument("saved pressure rebuild count has no hierarchy");
     }
     impl_=std::move(restored);
@@ -466,6 +484,12 @@ PressureResult PressureCandidate::solve_structured_3d(
     }
     const bool use_pool = active_pool.thread_count() > 1 && n >= 16384;
 
+    if (impl_->structured_gmg_active && impl_->gmg_construction) {
+        if (impl_->structured_nx != s.nx || impl_->structured_ny != s.ny || impl_->structured_nz != s.nz
+            || !impl_->gmg.build(*impl_->gmg_construction, s.nx, s.ny, s.nz, active_pool))
+            throw std::invalid_argument("saved structured pressure hierarchy differs");
+        impl_->gmg_construction.reset();
+    }
     bool need_rebuild = !impl_->structured_gmg_active
         || !impl_->gmg.valid()
         || impl_->structured_nx != s.nx

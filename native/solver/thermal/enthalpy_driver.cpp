@@ -163,6 +163,7 @@ struct EnthalpyRun::Impl {
     SparseMatrix jacobian_;
     bool pattern_ready_ = false;
     model_h_coupled::CoupledThermalLinearSolver linear_;
+    std::optional<EnthalpyFactorState> factor_, coarse_factor_;
     ThreadPool pool_{1};
     // Per-run adaptive (T, P) Cubic-Hermite cache for fast sCO2/CO2 iterations,
     // always verified/polished against exact HEOS before convergence or exit.
@@ -227,8 +228,8 @@ struct EnthalpyRun::Impl {
     }
     Impl(const GridView& input_grid,const EnthalpySideView& input_a,const EnthalpySideView& input_b,
         ArrayView<const double> solid_k,EnthalpyStateView fields,const EnthalpyControl& options,
-        PhysicalHeatLedger* output,const EnthalpyRunState& saved)
-        :grid(input_grid),a(input_a),b(input_b),k_ss(solid_k),state(fields),control(options),physical_audit(output) {
+        PhysicalHeatLedger* ledger,const EnthalpyRunState& saved)
+        :grid(input_grid),a(input_a),b(input_b),k_ss(solid_k),state(fields),control(options),physical_audit(ledger) {
         validate(false);validate_saved(saved);prepare_sides();prepare_scratch();
         if (saved.table_built != table_built()
             || (saved.exact_heos_locked && (!using_pt_table_ || control.skip_final_heos_refresh
@@ -236,15 +237,31 @@ struct EnthalpyRun::Impl {
             throw std::invalid_argument("saved HEOS table state differs");
         if (saved.exact_heos_locked) using_pt_table_ = false;
         result=saved.result;aa.restore(saved.acceleration);
+        side_a->hin = result.inlet_enthalpy[0];
+        side_b->hin = result.inlet_enthalpy[1];
+        if (saved.coarse_factor) restore_factor(*saved.coarse_factor);
+        if (saved.factor) {
+            restore_factor(*saved.factor);
+            if (saved.coarse_factor.has_value() != coarse_factor_.has_value())
+                throw std::invalid_argument("saved HEOS coarse factor differs");
+            if (!saved.factor_valid) linear_.invalidate(true);
+        }
         const std::array<Side*,2> sides{&*side_a,&*side_b};
         for(std::size_t s=0;s<2;++s) {
             auto& side=*sides[s];const auto& from=saved.sides[s];
-            side.hin=result.inlet_enthalpy[s];
             side.cp=from.transport[0];side.dh=from.transport[1];side.k=from.transport[2];
         }
         const ArrayView<double> fields_to_restore[]{state.h_a,state.h_b,state.a,state.b,state.solid};
         for(std::size_t i=0;i<5;++i)
             std::copy(saved.fields[i].begin(),saved.fields[i].end(),fields_to_restore[i].data);
+        // A saved audit contains the totals. Reconstruct the Newton right-hand side too.
+        if (result.final_audit) {
+            const auto audit = thermal_energy_audit_sou(grid, side_a->energy(), side_b->energy(),
+                view(state.solid), k_ss, output(ra), output(rb), output(rs), &pool_);
+            if (audit.equation_ratio != result.final_audit->equation_ratio
+                || audit.coupled_ratio != result.final_audit->coupled_ratio)
+                throw std::invalid_argument("saved energy residual differs");
+        }
     }
     void validate(bool initial) {
         if(!control.cpu_threads)throw std::invalid_argument("CPU thread count must be positive");
@@ -476,16 +493,44 @@ struct EnthalpyRun::Impl {
         enthalpy_detail::assemble_enthalpy_jacobian(grid, jacobian_sides(), k_ss, second_order, jacobian_, pool_);
     }
 
-    bool build_newton_preconditioner() {
+    void restore_factor(const EnthalpyFactorState& anchor) {
+        const std::array<Side*, 2> sides{&*side_a, &*side_b};
+        for (std::size_t s = 0; s < 2; ++s) {
+            const auto& h = anchor.inputs[3*s];
+            check(view(h), n);
+            coefficient(view(anchor.inputs[3*s+1]), n, true);
+            coefficient(view(anchor.inputs[3*s+2]), n, false);
+            std::copy_n(h.data(), n, sides[s]->h.data);
+            sides[s]->cp = anchor.inputs[3*s+1];
+            sides[s]->k = anchor.inputs[3*s+2];
+        }
+        assemble_newton_jacobian(anchor.second_order);
+        if (!build_newton_preconditioner(anchor.second_order))
+            throw std::invalid_argument("cannot restore saved HEOS factors");
+    }
+
+    bool build_newton_preconditioner(bool second_order) {
         const detail::EnergyMesh mesh(grid);
         const auto sv_a = side_a->coupled_view();
         const auto sv_b = side_b->coupled_view();
         const std::array<ArrayView<const double>, 3> cur_views{
             view(side_a->t), view(side_b->t), view(state.solid)
         };
-        return linear_.build_preconditioner(
-            grid, mesh, sv_a, sv_b, k_ss, true, cur_views, jacobian_,
-            view(side_a->cp), view(side_b->cp), pool_);
+        if (!linear_.build_preconditioner(
+                grid, mesh, sv_a, sv_b, k_ss, true, cur_views, jacobian_,
+                view(side_a->cp), view(side_b->cp), pool_)) return false;
+        if (!linear_.reused_coarse()) coarse_factor_.reset();
+        else if (!coarse_factor_) coarse_factor_ = std::move(factor_);
+        auto& anchor = factor_.emplace();
+        anchor.second_order = second_order;
+        const std::array<Side*, 2> sides{&*side_a, &*side_b};
+        for (std::size_t s = 0; s < 2; ++s) {
+            const auto& side = *sides[s];
+            anchor.inputs[3*s].assign(side.h.data, side.h.data + n);
+            anchor.inputs[3*s+1] = side.cp;
+            anchor.inputs[3*s+2] = side.k;
+        }
+        return true;
     }
 
     bool check_convergence(double temperature_update, const EnergyAudit& audit) {
@@ -532,7 +577,7 @@ struct EnthalpyRun::Impl {
         bool factor_reused = true;
         if (!linear_.valid() || mode == 1) {
             if (mode == 1) linear_.invalidate(true);
-            if (!build_newton_preconditioner()) return false;
+            if (!build_newton_preconditioner(use_sou_jac)) return false;
             factor_reused = false;
         }
 
@@ -553,7 +598,7 @@ struct EnthalpyRun::Impl {
         }
 
         auto rebuild_precond = [&]() {
-            if (!build_newton_preconditioner()) throw std::domain_error("true-h preconditioner rebuild failed");
+            if (!build_newton_preconditioner(use_sou_jac)) throw std::domain_error("true-h preconditioner rebuild failed");
         };
         auto is_cancelled = [&]() {
             return control.cancel && control.cancel(control.context);
@@ -569,6 +614,7 @@ struct EnthalpyRun::Impl {
             return true;
         } catch (...) {
             linear_.clear();
+            factor_.reset(); coarse_factor_.reset();
             linear_failed = true;
             return false;
         }
@@ -884,6 +930,8 @@ struct EnthalpyRun::Impl {
     }
     void validate_saved(const EnthalpyRunState& saved) {
         const auto& r=saved.result;
+        if ((!saved.factor && (saved.coarse_factor || saved.factor_valid)) || (saved.factor && !r.iterations))
+            throw std::invalid_argument("invalid saved HEOS factors");
         for(const auto& field:saved.fields)check(view(field),n);
         if(r.algorithm!=control.algorithm || r.reference_independent_update!=control.reference_independent_update
             || r.stop!=EnthalpyStop::cancelled
@@ -941,6 +989,9 @@ struct EnthalpyRun::Impl {
             to.transport={from.cp,from.dh,from.k};
         }
         saved.result=result;saved.acceleration=aa.snapshot();
+        saved.factor = factor_;
+        saved.coarse_factor = coarse_factor_;
+        saved.factor_valid = linear_.valid();
         saved.table_built = table_built();
         saved.exact_heos_locked = !using_pt_table_ && (saved.table_built[0] || saved.table_built[1]);
         return saved;

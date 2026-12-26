@@ -94,6 +94,12 @@ struct EnthalpySideState {
     std::array<std::vector<double>,3> transport;
 };
 
+struct EnthalpyFactorState {
+    // Store h, cp and k for each side at factorization. Do not serialize Eigen objects.
+    std::array<std::vector<double>, 6> inputs;
+    bool second_order = true;
+};
+
 struct EnthalpyRunState {
     // h_a, h_b, T_a, T_b and T_solid.
     std::array<std::vector<double>,5> fields;
@@ -102,6 +108,8 @@ struct EnthalpyRunState {
     AndersonState acceleration;
     std::array<bool, 2> table_built{};
     bool exact_heos_locked = false;
+    std::optional<EnthalpyFactorState> factor, coarse_factor;
+    bool factor_valid = false;
 };
 
 // Caller arrays remain live. The caller must not change them between calls.

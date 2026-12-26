@@ -73,6 +73,9 @@ struct ModelHResult3D {
 struct ModelHRunState3D {
     ModelHIterationState iteration;
     ModelHResult3D result;
+    double last_ratio = -1., last_alpha = 1., eta_cap = 2e-3;
+    std::array<std::vector<double>, 3> coarse_anchor;
+    bool sou_precond_unstable = false;
 };
 
 // Caller arrays remain live. The caller must not change them between calls.

@@ -1,3 +1,4 @@
+#include "kernel_timer.hpp"
 #include "thermal/model_h_system.hpp"
 #include "linalg/simd_kernels.hpp"
 #include "tpmshx/fluid_properties.hpp"
@@ -255,6 +256,7 @@ void CoupledModelHSystem::ensure_base_matrix() {
 }
 
 void CoupledModelHSystem::build_base_matrix() {
+    TPMSHX_TIMER(build_base_matrix);
     const std::size_t est_per_cell = g_.nz > 1 ? 36U : 24U;
     const std::size_t max_size = std::numeric_limits<std::size_t>::max();
     if (n_ > max_size / est_per_cell) {
@@ -476,6 +478,9 @@ void CoupledModelHSystem::set_ilut_state_needs_rebuild(bool keep_coarse) {
     ilut_state_ = ModelHIlutState::needs_rebuild;
     ilut_factor_materialized_ = false;
     expected_restored_factor_nnz_ = 0;
+    if (keep_coarse && use_block_gmg_) {
+        if (coarse_anchor_[0].empty()) coarse_anchor_ = std::move(ilut_anchor_);
+    } else coarse_anchor_ = {};
     use_block_gmg_ = false;
     if (keep_coarse) block_gmg_.invalidate_subdomains();
     else block_gmg_.clear();
@@ -488,6 +493,7 @@ void CoupledModelHSystem::set_ilut_state_needs_rebuild(bool keep_coarse) {
 // Call only before the first solve of a positive budget so native zero-budget
 // calls preserve their exact return contract.
 void CoupledModelHSystem::check_isolated_component_compatibility() {
+    TPMSHX_TIMER(check_isolated_component_compatibility);
     if (compatibility_checked_) return;
     compatibility_checked_ = true;
 
@@ -660,6 +666,7 @@ void CoupledModelHSystem::check_isolated_component_compatibility() {
 
 // Evaluate exact direct physical ledger (m * h(T_f)) at temperature state t.
 PhysicalHeatLedger CoupledModelHSystem::evaluate_ledger(TemperatureStateView t) {
+    TPMSHX_TIMER(evaluate_ledger);
     const CoupledSideView* sides[]{&side_a_, &side_b_};
     const ArrayView<const double> temps[]{
         {t.a.data, t.a.size},
@@ -735,6 +742,7 @@ Eigen::VectorXd CoupledModelHSystem::pack_residual(const PhysicalHeatLedger& led
 
 // Assemble exact J_SOU = -dr/dT at temperature state t using cp(T_f).
 void CoupledModelHSystem::assemble_exact_jacobian(TemperatureStateView t) {
+    TPMSHX_TIMER(assemble_exact_jacobian);
     ensure_base_matrix();
     const std::size_t total_nnz = base_sou_values_.size();
     if (pool_.thread_count() > 1 && total_nnz >= 65536) {
@@ -796,6 +804,7 @@ void CoupledModelHSystem::assemble_exact_jacobian(TemperatureStateView t) {
 
 // Check exact J_SOU rows against RHS (independent of J_FOU preconditioner).
 void CoupledModelHSystem::check_exact_rows(const Eigen::VectorXd& r) {
+    TPMSHX_TIMER(check_exact_rows);
     auto scan = [&](std::size_t lo, std::size_t hi) -> int {
         const int* outer = active_sou_.outerIndexPtr();
         const double* vals = active_sou_.valuePtr();
@@ -823,6 +832,7 @@ void CoupledModelHSystem::check_exact_rows(const Eigen::VectorXd& r) {
 // structured geometric multigrid preconditioner with adaptive SOU RAS-ILU(0).
 // Falls back to Natural ILUT for 2D / small 3D grids.
 void CoupledModelHSystem::factorize_at(const std::array<ArrayView<const double>, 3>& anchor_views, bool save_anchor) {
+    TPMSHX_TIMER(factorize_at);
     ensure_base_matrix();
     use_block_gmg_ = false;
     ilut_.release_factors();
@@ -831,6 +841,8 @@ void CoupledModelHSystem::factorize_at(const std::array<ArrayView<const double>,
         double s_min = 1., s_max = 1.;
         if (block_gmg_.build(g_, mesh_, side_a_, side_b_, ks_, solve_b_, anchor_views,
                              active_sou_, pool_, s_min, s_max)) {
+            if (!block_gmg_.reused_coarse()) coarse_anchor_ = {};
+            else if (save_anchor && coarse_anchor_[0].empty()) coarse_anchor_ = std::move(ilut_anchor_);
             use_block_gmg_ = true;
             row_scale_min_ = s_min;
             row_scale_max_ = s_max;
@@ -845,6 +857,7 @@ void CoupledModelHSystem::factorize_at(const std::array<ArrayView<const double>,
         }
     }
     block_gmg_.clear();
+    coarse_anchor_ = {};
 
     ilut_.setDroptol(policy_.drop_tolerance);
     ilut_.setFillfactor(policy_.fill_factor);
@@ -1101,7 +1114,17 @@ void CoupledModelHSystem::factorize_at(const std::array<ArrayView<const double>,
 // Record persisted ILUT state at restore() without allocating factors until first solve,
 // avoiding peak working-set overlap with Full3DRunState during checkpoint restore.
 void CoupledModelHSystem::restore_ilut_state(ModelHIlutState state, const std::array<std::vector<double>, 3>& anchor,
-                                             std::size_t expected_factor_nnz) {
+                                             std::size_t expected_factor_nnz,
+                                             const std::array<std::vector<double>, 3>& coarse_anchor,
+                                             bool sou_precond_unstable) {
+    sou_precond_unstable_ = sou_precond_unstable;
+    coarse_anchor_ = coarse_anchor;
+    restore_coarse_ = !coarse_anchor_[0].empty();
+    for (const auto& field : coarse_anchor_) {
+        if (field.size() != (restore_coarse_ ? n_ : 0)
+            || !std::all_of(field.begin(), field.end(), [](double x) { return std::isfinite(x); }))
+            throw std::invalid_argument("invalid saved model-h coarse anchor");
+    }
     ilut_state_ = state;
     ilut_factor_materialized_ = false;
     expected_restored_factor_nnz_ = (state == ModelHIlutState::valid) ? expected_factor_nnz : 0;
@@ -1119,7 +1142,22 @@ void CoupledModelHSystem::restore_ilut_state(ModelHIlutState state, const std::a
 // first linear solve), verifying actual nonZeros() without charging logical_factorizations.
 // Returns true when materialization ran (and overwrote active_sou_ at the anchor state).
 bool CoupledModelHSystem::materialize_restored_anchor() {
-    if (ilut_state_ != ModelHIlutState::valid || ilut_factor_materialized_) return false;
+    bool assembled = false;
+    if (restore_coarse_) {
+        std::array<ArrayView<const double>, 3> views;
+        for (std::size_t s = 0; s < 3; ++s) views[s] = model_h_common::view(coarse_anchor_[s]);
+        TemperatureStateView t{{coarse_anchor_[0].data(), n_}, {coarse_anchor_[1].data(), n_},
+                               {coarse_anchor_[2].data(), n_}};
+        assemble_exact_jacobian(t);
+        double min_scale = 0., max_scale = 0.;
+        if (!block_gmg_.build(g_, mesh_, side_a_, side_b_, ks_, solve_b_, views, active_sou_,
+                              pool_, min_scale, max_scale))
+            throw std::invalid_argument("cannot restore saved model-h coarse hierarchy");
+        block_gmg_.invalidate_subdomains();
+        restore_coarse_ = false;
+        assembled = true;
+    }
+    if (ilut_state_ != ModelHIlutState::valid || ilut_factor_materialized_) return assembled;
     const std::array<ArrayView<const double>, 3> anchor_views{
         model_h_common::view(ilut_anchor_[0]),
         model_h_common::view(ilut_anchor_[1]),
@@ -1150,6 +1188,7 @@ GmresStepOutcome CoupledModelHSystem::solve_newton_direction(
     bool exact_already_assembled,
     const GmresDiagnosticContext& diag,
     double step_linear_tol) {
+    TPMSHX_TIMER(solve_newton_direction);
     if (materialize_restored_anchor()) {
         exact_already_assembled = false;
     }
@@ -1190,6 +1229,7 @@ GmresStepOutcome CoupledModelHSystem::solve_newton_direction(
     }
     scaled_buf_.resize(dof_);
     auto apply_a = [&](const Eigen::VectorXd& x, Eigen::VectorXd& out) {
+        TPMSHX_TIMER(thermal_mv);
         if (pool_.thread_count() > 1 && dof_ >= 16384) {
             out.resize(dof_);
             const int* outer = active_sou_.outerIndexPtr();
@@ -1206,6 +1246,7 @@ GmresStepOutcome CoupledModelHSystem::solve_newton_direction(
         }
     };
     auto apply_precond = [&](const double* v, Eigen::VectorXd& out) {
+        TPMSHX_TIMER(thermal_pc);
         if (use_block_gmg_) {
             block_gmg_.apply(v, active_sou_, out, pool_);
             return;

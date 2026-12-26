@@ -35,6 +35,7 @@ public:
 // thermal solvers execute on the exact same linear/multigrid engine.
 class CoupledThermalLinearSolver {
 public:
+    bool reused_coarse() const noexcept { return use_block_gmg_ && block_gmg_.reused_coarse(); }
     bool valid() const noexcept { return precond_valid_; }
     double row_scale_min() const noexcept { return row_scale_min_; }
     double row_scale_max() const noexcept { return row_scale_max_; }

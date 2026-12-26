@@ -77,7 +77,7 @@ template<class Archive,class Value> void walk(Archive& archive,Value& value,Pres
     FIELD(row_offsets) FIELD(columns) FIELD(values) FIELD(rhs) FIELD(pin_mask)
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,PressureState*) {
-    FIELD(construction) FIELD(rebuild_count)
+    FIELD(construction) FIELD(rebuild_count) FIELD(structured_shape)
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,PressureResult*) {
     FIELD(success) FIELD(method) FIELD(exit) FIELD(amg_exit) FIELD(rebuild_reason)
@@ -239,13 +239,18 @@ template<class Archive,class Value> void walk(Archive& archive,Value& value,Mode
     FIELD(iteration) FIELD(result)
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,ModelHRunState3D*) {
-    FIELD(iteration) FIELD(result)
+    FIELD(iteration) FIELD(result) FIELD(last_ratio) FIELD(last_alpha) FIELD(eta_cap)
+    FIELD(coarse_anchor) FIELD(sou_precond_unstable)
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,EnthalpySideState*) {
     FIELD(transport)
 }
+template<class Archive,class Value> void walk(Archive& archive,Value& value,EnthalpyFactorState*) {
+    FIELD(inputs) FIELD(second_order)
+}
 template<class Archive,class Value> void walk(Archive& archive,Value& value,EnthalpyRunState*) {
     FIELD(fields) FIELD(sides) FIELD(result) FIELD(acceleration) FIELD(table_built) FIELD(exact_heos_locked)
+    FIELD(factor) FIELD(coarse_factor) FIELD(factor_valid)
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,Full3DThermalRunState*) {
     FIELD(evidence) FIELD(record) FIELD(initial) FIELD(budget) FIELD(remaining)

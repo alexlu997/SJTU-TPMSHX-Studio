@@ -1,3 +1,4 @@
+#include "kernel_timer.hpp"
 #include "drivers/full_3d_internal.hpp"
 #include "tpmshx/port_check.hpp"
 #include "tpmshx/model_coefficients.hpp"
@@ -11,6 +12,7 @@ namespace tpmshx {
 namespace full3d_detail {
 
 Values to_solver(const GridView& real, const Full3DSide& side, ArrayView<const double> field) {
+    TPMSHX_TIMER(to_solver);
     const auto rn = shape(real);
     const std::array<std::size_t, 3> sn{rn[side.solver_axes[0]], rn[side.solver_axes[1]], rn[side.solver_axes[2]]};
     Values out(field.size);
@@ -28,6 +30,7 @@ Values to_solver(const GridView& real, const Full3DSide& side, ArrayView<const d
 
 Values to_real(const GridView& real, const Full3DSide& side, ArrayView<const double> field,
                int staggered_axis, double sign) {
+    TPMSHX_TIMER(to_real);
     auto rn = shape(real);
     if (staggered_axis >= 0) ++rn[side.solver_axes[static_cast<std::size_t>(staggered_axis)]];
     const std::array<std::size_t, 3> sn{rn[side.solver_axes[0]], rn[side.solver_axes[1]], rn[side.solver_axes[2]]};

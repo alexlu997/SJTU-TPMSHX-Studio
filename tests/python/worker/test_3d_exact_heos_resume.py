@@ -60,6 +60,7 @@ def test_exact_heos_last_step(monkeypatch, steps):
         assert seen['thermal'] and seen['converged']
         assert metrics.qualification['physical']['status'] == 'passed'
 
+
 @pytest.mark.parametrize('shape', [(21, 15, 13), (16, 16, 16)])
 @pytest.mark.parametrize('swap', [False, True])
 def test_strict_gates(monkeypatch, shape, swap):
@@ -97,10 +98,14 @@ def _compare_capture(direct, resumed):
 
 
 @pytest.mark.parametrize('relaxed', [False, True])
-def test_resume_active_thermal(monkeypatch, relaxed):
+def test_resume_active_thermal(monkeypatch, relaxed, tmp_path):
+    from tm1.data_types.solver_checkpoint import SolverCheckpoint
+    from tm1.file_io.solver_checkpoint_io import load_solver_checkpoint, save_solver_checkpoint
+
     init = stage.StageDriver.__init__
     original = stage.copy_result
     reference = []
+    prepared = []
 
     def install(driver, *args, **kwargs):
         init(driver, *args, **kwargs)
@@ -132,7 +137,11 @@ def test_resume_active_thermal(monkeypatch, relaxed):
                 broken[prefix + field] = saved[prefix + field] ^ 1
                 with pytest.raises(driver.module.VolumeError):
                     typ(*params[:-1], broken)
-            return typ(*params[:-1], saved)
+            case = prepared[0]
+            path = tmp_path / 'checkpoint.h5'
+            save_solver_checkpoint(SolverCheckpoint(str(tmp_path / 'case.h5'), case.case_id,
+                                                    case.model_refs, saved, 'full_3d_continuation_v1'), path)
+            return typ(*params[:-1], stage.stage_capture.state_dict(load_solver_checkpoint(path).native_state))
 
         driver.run_type = replay
 
@@ -142,6 +151,13 @@ def test_resume_active_thermal(monkeypatch, relaxed):
             assert len(raw['outer']) == 4 and raw['converged']
         return original(raw, *args, **kwargs)
 
+    run = stage.run_stage
+
+    def remember(driver, case, *args, **kwargs):
+        prepared.append(case)
+        return run(driver, case, *args, **kwargs)
+
+    monkeypatch.setattr(stage, 'run_stage', remember)
     monkeypatch.setattr(stage.StageDriver, '__init__', install)
     monkeypatch.setattr(stage, 'copy_result', compare)
     ctrl = RunControl(cpu_threads=16, native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))

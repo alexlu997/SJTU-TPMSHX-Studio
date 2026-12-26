@@ -1,3 +1,4 @@
+#include "kernel_timer.hpp"
 #include "drivers/full_3d_internal.hpp"
 #include "tpmshx/port_check.hpp"
 #include "tpmshx/conservative_energy.hpp"
@@ -138,6 +139,7 @@ void ThermalRun::heat_transfer(std::size_t s, bool warm) {
 }
 
 Full3DThermalEvidence ThermalRun::prepare(bool warm, std::size_t outer) {
+    TPMSHX_TIMER(thermal_prepare);
     Full3DThermalEvidence e;
     const auto& geo = input.geometry;
     const auto& g = geo.grid;
@@ -209,6 +211,7 @@ Full3DThermalEvidence ThermalRun::prepare(bool warm, std::size_t outer) {
 }
 
 void ThermalRun::begin(std::size_t outer) {
+    TPMSHX_TIMER(thermal_begin);
     pending.emplace();
     auto& run = *pending;
     run.evidence = prepare(outer > 0 || control.initial_solid_temperature.has_value(), outer);
@@ -410,6 +413,7 @@ void ThermalRun::start_enthalpy(const EnthalpyRunState* saved) {
 }
 
 bool ThermalRun::advance() {
+    TPMSHX_TIMER(thermal_advance);
     auto& run = *pending;
     auto& e = run.evidence;
     auto& record = run.record;

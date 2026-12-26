@@ -1,3 +1,4 @@
+#include "kernel_timer.hpp"
 #include "thermal/block_thermal_gmg.hpp"
 #include "linalg/simd_kernels.hpp"
 
@@ -60,6 +61,7 @@ bool BlockThermalGmg::build_with_cp_arrays(const GridView& g, const detail::Ener
     phases_ = P;
     dof_ = static_cast<int>(n) * P;
 
+    reused_coarse_ = reuse_coarse;
     if (!reuse_coarse) {
         coarse_levels_.clear();
         coarse_ready_ = false;
@@ -841,6 +843,7 @@ bool BlockThermalGmg::factorize_subdomain_fou(const Level& lv0, SubdomainIlu0& s
 void BlockThermalGmg::solve_ras_from_ptr(const SubdomainIlu0& sd, const double* rhs_in,
                                          double* dst, std::vector<float>& loc,
                                          bool accumulate) {
+    TPMSHX_TIMER(thermal_ras);
     const int m = sd.m;
     const int P = sd.phases;
     const int ax = sd.cut_axis;
@@ -1462,6 +1465,7 @@ void BlockThermalGmg::compute_coarse_residual(const Level& lv, const std::vector
 
 void BlockThermalGmg::v_cycle(std::size_t idx, const std::vector<double>& rhs, std::vector<double>& x,
              ThreadPool& pool) {
+    TPMSHX_TIMER(thermal_cycle);
     auto& lv = coarse_levels_[idx];
     const int P = lv.phases;
     if (idx + 1 == coarse_levels_.size()) {

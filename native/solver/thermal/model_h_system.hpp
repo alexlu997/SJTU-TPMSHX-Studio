@@ -45,6 +45,8 @@ public:
     ThreadPool& pool() { return pool_; }
     ModelHIlutState ilut_state() const { return ilut_state_; }
     const std::array<std::vector<double>, 3>& ilut_anchor() const { return ilut_anchor_; }
+    const auto& coarse_anchor() const { return coarse_anchor_; }
+    bool sou_precond_unstable() const { return sou_precond_unstable_; }
     double row_scale_min() const { return row_scale_min_; }
     double row_scale_max() const { return row_scale_max_; }
     Eigen::Index factor_nnz() const;
@@ -59,7 +61,9 @@ public:
     void check_exact_rows(const Eigen::VectorXd& r);
     void factorize_at(const std::array<ArrayView<const double>, 3>& anchor_views, bool save_anchor);
     void restore_ilut_state(ModelHIlutState state, const std::array<std::vector<double>, 3>& anchor,
-                            std::size_t expected_factor_nnz = 0);
+                            std::size_t expected_factor_nnz = 0,
+                            const std::array<std::vector<double>, 3>& coarse_anchor = {},
+                            bool sou_precond_unstable = false);
     bool materialize_restored_anchor();
 
     GmresStepOutcome solve_newton_direction(
@@ -102,7 +106,8 @@ private:
     bool ilut_factor_materialized_ = false;
     bool sou_precond_unstable_ = false;
     std::size_t expected_restored_factor_nnz_ = 0;
-    std::array<std::vector<double>, 3> ilut_anchor_;
+    std::array<std::vector<double>, 3> ilut_anchor_, coarse_anchor_;
+    bool restore_coarse_ = false;
     bool compatibility_checked_ = false;
 
     std::array<std::array<std::vector<double>, 3>, 2> power_buf_;

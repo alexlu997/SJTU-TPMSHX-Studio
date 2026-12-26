@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -60,6 +61,7 @@ struct PressureState {
     // Retain the hierarchy's construction matrix, which can precede the current matrix.
     std::optional<PressureSystem> construction;
     std::size_t rebuild_count = 0;
+    std::array<std::size_t, 3> structured_shape{};
 };
 
 // One instance owns one SIMPLE stream's cached AMG hierarchy. Every Krylov

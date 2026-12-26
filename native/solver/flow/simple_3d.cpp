@@ -1,3 +1,4 @@
+#include "kernel_timer.hpp"
 #include "tpmshx/simple_3d.hpp"
 #include "tpmshx/model_coefficients.hpp"
 #include "tpmshx/simple_momentum.hpp"
@@ -360,6 +361,7 @@ struct Kernel {
     }
     void predict(ArrayView<const unsigned char> open,double alpha,std::size_t sweeps,Simple3DOrdering order,
                  bool consistent=false,ThreadPool* pool = nullptr) const {
+        TPMSHX_TIMER(predict);
         const int colors=order==Simple3DOrdering::red_black?2:1;
         const bool par = colors == 2 && pool && pool->thread_count() > 1 && static_cast<std::size_t>(nx) * ny * nz >= 8192;
         int ok = 1;
@@ -416,6 +418,7 @@ struct Kernel {
         if (!ok) throw std::domain_error("nonfinite SIMPLE momentum arithmetic");
     }
     SimpleMomentumResidual residual(ThreadPool* pool = nullptr) const {
+        TPMSHX_TIMER(momentum);
         struct Acc { std::array<double,3> num{}, den{}; };
         auto scan = [&](std::size_t i_lo, std::size_t i_hi) {
             Acc a;
@@ -608,6 +611,8 @@ void Simple3DSolver::restore(const Simple3DOwnerState& state) {
         || state.history.legacy.size()!=state.history.local_mass.size()
         || state.history.legacy.size()!=state.history.global_mass.size()
         || state.charged_iterations>state.history.legacy.size()
+        || (state.pressure.structured_shape != std::array<std::size_t, 3>{}
+            && state.pressure.structured_shape != std::array<std::size_t, 3>{p.grid.nx, p.grid.ny, p.grid.nz})
         || (state.pressure.construction && state.pressure.construction->rhs.size()!=p.grid.nx*p.grid.ny*p.grid.nz))
         throw std::invalid_argument("saved SIMPLE 3D owner state differs from its grid or history");
     for (const auto* values:{&state.history.legacy,&state.history.local_mass,&state.history.global_mass})
@@ -708,6 +713,7 @@ bool Simple3DSolver::Impl::initialize() {
 }
 
 bool Simple3DSolver::Impl::step() {
+    TPMSHX_TIMER(simple);
     auto& impl=*this;const auto& g=grid;auto& call=*active;
     const auto& m=call.material;const auto& b=call.boundary;auto s=call.state;
     const auto& control=call.control;auto& result=call.result;
@@ -760,6 +766,7 @@ bool Simple3DSolver::Impl::step() {
                 impl.structured_pressure,&impl.pool);
         } catch (const std::domain_error&) { nonfinite_result(result);return true; }
         if (assembled_ok) {
+            TPMSHX_TIMER(pressure);
             result.linear=impl.pressure.solve_structured_3d(impl.structured_pressure,linear);
             solved_structured=result.linear.success;
         }
@@ -907,6 +914,7 @@ void Simple3DSolver::restore_active(const Simple3DMaterialView& m,const Simple3D
     Simple3DSolver restored(impl.grid,impl.opening());
     restored.restore(saved.owner);
     restored.impl_->active=std::make_unique<Impl::Active>(m,b,s,control,saved);
+    restored.impl_->pool.resize(std::max<std::size_t>(1, control.cpu_threads));
     restored.impl_->phase=SimplePhase::active;
     for(std::size_t i=0;i<10;++i)
         std::copy(saved.fields[i].begin(),saved.fields[i].end(),fields[i].data);

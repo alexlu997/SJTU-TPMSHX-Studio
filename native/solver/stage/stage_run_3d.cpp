@@ -240,6 +240,20 @@ SavedVolumeRun::SavedVolumeRun(const SavedVolume& saved, const VolumeRequest& re
     packed_.reset(new Packed(saved));
     Controls3D controls(request, control, packed_->input);
     resolved_ = controls.values;
+    // Only the default order in this range depends on the execution budget.
+    // Explicit thresholds and the complete state identity still have to match.
+    const auto& shape = packed_->input.shape;
+    const auto cells = boundary::product(boundary::product(shape[0], shape[1]), shape[2]);
+    if (state && !request.parallel_threshold.present && cells >= 16384 && cells < 200000) {
+        for (const auto& field : *state) {
+            if (field.name != "control.simple.ordering") continue;
+            const auto* order = std::get_if<std::vector<std::int64_t>>(&field.value);
+            if (!order || order->size() != 1 || (order->front() != 0 && order->front() != 1))
+                throw std::invalid_argument("invalid saved SIMPLE ordering");
+            resolved_.simple.ordering = static_cast<uint32_t>(order->front());
+            break;
+        }
+    }
     result_id_ = control.result_id;
     if (resolved_.table_directory) {
         table_directory_ = resolved_.table_directory;
