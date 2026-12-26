@@ -4,7 +4,7 @@ import {after,test} from 'node:test'
 import assert from 'node:assert/strict'
 import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
-const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
+const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
 const {customService,credential,addModels,examples,thumbnail,menuPosition,threadAction,visibleThreads,selectedThread,healthy}=await server.ssrLoadModule('/frontend/report/state.ts')
 test('provider choices never copy keys between origins or prefixes',()=>{

@@ -16,6 +16,7 @@ type Draft = {
 
 export function useDraft(session: Session | undefined, onEdit: () => void) {
   const [draft,setDraft]=useState<Draft>()
+  const [replaced,keep]=useState<{draft:Draft;saved:string}>()
   const activeGeneration=useRef(session?.generation)
   activeGeneration.current=session?.generation
   const latest=useRef<Draft|undefined>(undefined)
@@ -28,6 +29,7 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   const recommendation=useRef<{key:string;config:Case}|undefined>(undefined)
   function revision(){return ++nextId.current}
   function apply(next:Validated) {
+    keep(undefined)
     const prev=latest.current!
     const applied={...prev,config:next.config,raw:{},recommend:false,revision:next.revision}
     sequence.current=accepted.current=next.revision
@@ -45,6 +47,7 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
     setGridError('')
   }
   function update(next: Omit<Draft,'revision'>) {
+    keep(undefined)
     setGridError('')
     const value={...next,revision:revision()}
     sequence.current=value.revision
@@ -59,6 +62,18 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   function template({id,label,config}: Template) {
     replace({kind:'template',id,label,baseline:config})
   }
+  function switchTemplate(t:Template){
+    const previous=dirty&&latest.current?{draft:latest.current,saved}:undefined
+    template(t)
+    keep(previous)
+  }
+  function undoSwitch(){
+    if(!replaced)return
+    setSaved(replaced.saved)
+    setValidated(undefined)
+    update(replaced.draft)
+    onEdit()
+  }
   function reconnect(s: Session) {
     if (latest.current) update(latest.current)
     else template(s.cases.find(t=>t.id==='shanghai-2d')!)
@@ -69,6 +84,13 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
     const geometry=['tpms','cell','wall'].includes(key)
     const gridMode=counts?'manual':prev.gridMode
     update({...prev,raw:{...prev.raw,[key]:value},gridMode,recommend:gridMode==='auto'&&(geometry||prev.recommend)})
+    onEdit()
+  }
+  function refine(){
+    const prev=latest.current
+    if(!prev||!originalShanghai||prev.revision!==snapshot?.revision)return
+    setValidated(undefined)
+    update({...prev,raw:{...prev.raw,nx:'200',ny:'50',nz:'50'},gridMode:'manual',recommend:false})
     onEdit()
   }
   function recommend() {
@@ -110,6 +132,11 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   }
   const stable=validated&&draft&&!gridError&&validated.config.geometry.tpms===form.tpms&&
     validated.config.geometry.L_cell_mm===Number(form.cell)&&validated.config.geometry.t_wall_mm===Number(form.wall)
-  return {apply,revision,currentRevision:()=>sequence.current,source:draft?.source,form,c,snapshot,display:stable?validated:undefined,gridError,dirty,
+  const source=draft?.source
+  const originalShanghai=source?.kind==='template'&&source.id==='shanghai-3d'&&snapshot&&snapshot.config.solver.Nz>1&&
+    JSON.stringify(mergeCounts(snapshot.config,source.baseline))===JSON.stringify(source.baseline)
+  const fine=originalShanghai&&draft?.gridMode==='manual'&&snapshot.grid.cell_count===500000&&
+    snapshot.grid.actual_shape?.join(',')==='200,50,50'
+  return {switchTemplate,undoSwitch:replaced?undoSwitch:undefined,refine:originalShanghai?refine:undefined,fine,apply,revision,currentRevision:()=>sequence.current,source:draft?.source,form,c,snapshot,display:stable?validated:undefined,gridError,dirty,
     manual:draft?.gridMode==='manual',recommend,template,replace,reconnect,change,invalidate,markSaved}
 }

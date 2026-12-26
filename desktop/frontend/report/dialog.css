@@ -72,3 +72,11 @@
 .rp-form .rp-new-service {height:28px;padding-inline:10px;margin-top:-5px}
 .rp-providers button[data-provider][aria-pressed] {background:none;box-shadow:none;border:none}
 .rp-modal .rp-actions[role=alert] {padding:12px 22px}
+
+.rp-modal.settings-dialog {--line:var(--border-divider);width:min(640px,95vw)}
+.settings-dialog button.danger {color:var(--err)}
+.settings-dialog summary {cursor:pointer;color:var(--text-secondary)}
+.compute-form {padding-block:22px}
+.compute-form p {margin:0 0 0 84px;line-height:1.6;color:var(--text-secondary)}
+.compute-form [role=alert] {padding:0;overflow-wrap:anywhere}
+.compute-form [role=alert] button {color:var(--accent-focus)}

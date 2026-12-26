@@ -17,9 +17,11 @@ import {useEditor} from './workbench/useEditor'
 import {useDraft} from './workbench/useDraft'
 import {historySource, sameEntry, submissionSource, type Entry} from './workbench/historyState'
 import {useHistory} from './workbench/useHistory'
-import {workbenchKeys} from './hotkeys'
-import type {FactSet} from './report/protocol'
-import {archive,openEvidence,loadRun,parameters,reference,type Run,type Selection} from './workbench/history'
+import {Settings,type SettingsTab} from './report/Settings'
+import {measureFrame,runtime,solveLabel,type Completion} from './computeClient'
+import {actionFor,modalOpen,workbenchKeys} from './hotkeys'
+import type {FactSet,SweepView} from './report/protocol'
+import {archive,fromOpened,type Opened,openEvidence,loadRun,parameters,reference,type Run,type Selection} from './workbench/history'
 import {useReport} from './report/useReport'
 import {Shell} from './report/Shell'
 import {Drawer} from './Drawer'
@@ -87,7 +89,46 @@ function App() {
   const alert = offline || err || (!blocking && !selection && !detail && gridError)
   const paused = job?.state === 'paused'
   const flow=useReport(benchmark||'__TM1_SELF_CHECK__' in window?undefined:session?.generation,job=>{void execute(undefined,job)})
-  const occupied=busy || choosing || !!pending || !!flow.stream
+  const [tab,setTab]=useState<SettingsTab>()
+  const readingBlocked=busy || choosing || !!pending || !!flow.stream || flow.busy
+  const occupied=readingBlocked || flow.sweepBusy
+  const frameStart=useRef<number|undefined>(undefined)
+  const [completed,record]=useState<Completion>()
+  const [frame,setFrame]=useState<ReturnType<typeof measureFrame>>()
+  const solve=solveLabel(selection?.run.job,selection?.field.result_id)
+  const timing=solve&&(frame?solve+' · 首帧 ≤'+Math.ceil(frame.upper)+' ms':solve)
+  useLayoutEffect(()=>{
+    if(!completed||!selection||frame||mode!=='workbench'||tab)return
+    const {generation,runtime:r}=completed,f=selection.field
+    if(generation!==session?.generation||r.job_id!==f.job_id||r.result_id!==f.result_id||
+      r.attempt_no!==runtime(selection.run.job)?.attempt_no)return
+    function receive(e:Event){
+      if(frameStart.current!==completed?.start||document.visibilityState!=='visible'||!document.hasFocus())return
+      const canvas=document.querySelector<HTMLCanvasElement>('.result-view .scene[data-ready=true][data-mode="0"][data-field=Ts] canvas[data-owner=workbench]')
+      const detail=(e as CustomEvent).detail
+      if(!canvas||!detail||String(detail.view_epoch)!==canvas.dataset.epoch||!canvas.clientWidth||!canvas.clientHeight)return
+      const value=measureFrame(completed!,detail,performance.now())
+      if(value)setFrame(old=>old??value)
+    }
+    window.addEventListener('tm1-first-frame',receive)
+    return ()=>window.removeEventListener('tm1-first-frame',receive)
+  },[completed,selection,session,frame,mode,tab])
+  useLayoutEffect(()=>{
+    const invalidate=()=>{frameStart.current=undefined;record(undefined)}
+    if(mode!=='workbench'||tab)invalidate()
+    window.addEventListener('blur',invalidate)
+    document.addEventListener('visibilitychange',invalidate)
+    return ()=>{window.removeEventListener('blur',invalidate);document.removeEventListener('visibilitychange',invalidate)}
+  },[mode,tab])
+  useLayoutEffect(()=>{
+    function shortcut(e:KeyboardEvent){
+      if(e.defaultPrevented||actionFor(e,!!tab||choosing||!!pending||!!drawer||project||editing)!=='settings'||modalOpen())return
+      e.preventDefault()
+      setTab(mode==='workbench'?'compute':'models')
+    }
+    window.addEventListener('keydown',shortcut)
+    return ()=>window.removeEventListener('keydown',shortcut)
+  })
   const locked = occupied || paused
 
   useLayoutEffect(()=>{
@@ -100,6 +141,7 @@ function App() {
 
   function setup(keepRail=false) {
     read.current++
+    frameStart.current=undefined;record(undefined);setFrame(undefined)
     if(!keepRail||drawer!=='left')close()
     setDetail(undefined)
     setSelection(undefined)
@@ -244,7 +286,7 @@ function App() {
     }
   }
   async function returnToDraft(){
-    if(occupied)return
+    if(readingBlocked||paused&&flow.sweepBusy)return
     if(paused){
       setChoosing(true)
       try{await call('job',{action:'detach'})}
@@ -258,7 +300,7 @@ function App() {
     setErr('')
   }
   async function select(row:Entry) {
-    if(occupied||blocking)return
+    if(readingBlocked||blocking)return
     if(editing)editor.cancel(()=>{})
     setup()
     setErr('')
@@ -276,12 +318,16 @@ function App() {
     if(!session||!submitted&&(occupied||blocking))return
     if(row&&paused&&job.id!==row.job_id)return
     if(editing&&!blocking)editor.cancel(()=>{})
+    const start=performance.now()
+    let requested=start
     const resumed=row??(paused?origin:undefined)
     if(!submitted&&!resumed&&(!ready||!snapshot||!source||!grid))return
     const current=epoch.current
     setBusy(true)
     setErr('')
     setup()
+    if(!submitted&&!resumed&&mode==='workbench'&&document.visibilityState==='visible'&&document.hasFocus())
+      frameStart.current=start
     setOrigin(resumed)
     if(resumed)setDetail({row:resumed,continuing:true})
     try {
@@ -291,16 +337,22 @@ function App() {
         resumed ? await call<Job>('history_resume',reference(resumed)) :
         await call<Job>('simulate', {config:snapshot!.config,revision:snapshot!.revision,
           source:submissionSource(source!,snapshot!.config)}))
-      const started=Date.now()
       while (['submitted','running'].includes(s.state)) {
         if(current!==epoch.current)return
-        setJob({...s,started})
+        setJob({...s,started:start})
         setMsg(s.state === 'submitted' ? '正在启动…' : '计算中')
         await new Promise(resolve => setTimeout(resolve, 180))
         if (current !== epoch.current) return
+        requested=performance.now()
         s = await call<Job>('job', {action: 'status'})
       }
       if(current!==epoch.current)return
+      const received=performance.now(),r=runtime(s)
+      if(!submitted&&s.state==='completed'){
+        if(frameStart.current===start&&r?.stage==='completed'&&r.result_id)
+          record({generation:session.generation,runtime:r,start,request:requested,received})
+        setMsg('加载场图…')
+      }
       setJob(s)
       const list=await rail.refresh(resumed?.hidden?'hidden':'visible',false,resumed?.root_job_id)
       if(current!==epoch.current)return
@@ -378,7 +430,7 @@ function App() {
     requestAnimationFrame(()=>document.querySelector<HTMLElement>('[data-load-case]')?.focus())
   }
   async function loadParameters(row:Entry,confirm=false){
-    if(choosing||busy||paused||blocking)return
+    if(choosing||busy||paused||blocking||flow.sweepBusy)return
     const current=epoch.current, revision=draft.currentRevision()
     setChoosing(true)
     setErr('')
@@ -425,6 +477,35 @@ function App() {
     groups.set({phase:side,sel:side})
     setJump(undefined)
   },[jump,groups,groups?.quantity,groups?.warning,selection])
+  const currentDoc=useRef(flow.doc)
+  currentDoc.current=flow.doc
+  async function inspectSweep(view:SweepView,index:number){
+    const {key,view_digest}=view
+    const sample=view.points.find(p=>p.index===index&&p.status==='verified')?.sample
+    const doc=flow.doc
+    if(!sample||!session||session.generation!==view.generation||!doc||doc.id!==key.id||
+      doc.hash!==key.hash||doc.seq!==key.through_seq||occupied||blocking||flow.busy)return
+    const ticket=++read.current,current=epoch.current
+    const live=()=>ticket===read.current&&currentDoc.current===doc&&current===epoch.current
+    setChoosing(true);showIssue('')
+    try{
+      const opened=await call<Opened>('report_sweep_inspect',{request:{key,view_digest,index}})
+      if(!live())return
+      if(opened.result_id!==sample.result_id||opened.job_id!==sample.job_id||opened.item.number!==sample.number||
+        opened.item.row_version!==sample.row_version||opened.item.state!=='completed')throw Error('扫描原件已变化，请重新核验。')
+      const result=await loadRun(fromOpened(opened.item,opened),live)
+      if(!live())return
+      const f=result.field
+      if(f.axes.some((axis,i)=>{
+        const edges=f.grid.axes?.['xyz'[i]]?.edges
+        return !edges||axis.length!==opened.item.actual_shape[i]+1||edges.length!==axis.length||
+          axis.some((v,j)=>!Number.isFinite(v)||!Number.isFinite(edges[j])||Math.abs(v-edges[j])>1e-12)
+      }))throw Error('实际网格与封存记录不一致')
+      if(editing)editor.cancel(()=>{})
+      setup();setErr('');setMode('workbench');setSelection(result);setMsg('计算完成')
+    }catch(e){if(live())throw e}
+    finally{if(current===epoch.current)setChoosing(false)}
+  }
   async function inspect(set:FactSet,column:number,metric?:string){
     const doc=flow.doc,run=set.runs[column]
     if(!doc||doc.id!==set.thread_id||!run||blocking||occupied||flow.busy)return
@@ -440,7 +521,7 @@ function App() {
     finally{if(current===epoch.current)setChoosing(false)}
   }
   useLayoutEffect(()=>{
-    if(mode!=='workbench')return
+    if(mode!=='workbench'||tab)return
     const keys=workbenchKeys(!!session&&!selection&&!detail&&!locked&&ready&&!rail.error.includes('history.corrupt'),
       ()=>void execute(),()=>guard(()=>void file(true)))
     window.addEventListener('keydown',keys)
@@ -463,7 +544,7 @@ function App() {
   }
   const report=(e:unknown)=>setErr(String(e))
   const history=<HistoryRail version={session?.hello.package_version} state={rail} selected={selected}
-    editing={blocking} busy={occupied} paused={paused?job.id:undefined} setup={()=>{setup();setErr('')}}
+    editing={blocking} busy={occupied} readingBlocked={readingBlocked} paused={paused?job.id:undefined} setup={()=>{setup();setErr('')}}
     select={select} toggle={toggle} rebuild={rebuild} close={narrow?close:undefined}/>
   const target=selection?.run.entry??detail?.row
   const load=target&&!locked?()=>guard(()=>loadParameters(target)):undefined
@@ -477,7 +558,7 @@ function App() {
     <div className="tools"><PanelRight/><strong>检查器</strong><div className="grow"/>
       <button aria-label="收起面板" onClick={narrow ? close : () => guard(()=>setPanel(''))}><X/></button>
     </div>
-    <div className="scroll">{selection ? <RunInspector save={occupied||groups?.quantity!==groups?.wanted?undefined:saveResult} selection={selection} groups={groups!} probe={probe} onClear={() => setProbe(null)} load={load}/> :
+    <div className="scroll">{selection ? <RunInspector timing={timing} frame={frame} save={occupied||groups?.quantity!==groups?.wanted?undefined:saveResult} selection={selection} groups={groups!} probe={probe} onClear={() => setProbe(null)} load={load}/> :
       detail?<section className="history-detail" tabIndex={-1}>
         <h3>历史 #{detail.row.number} · {detail.row.label}</h3>
         <p role={detail.error||detail.resume?.allowed===false?'alert':undefined}>{reason}</p>
@@ -489,19 +570,34 @@ function App() {
         {!pauseRow&&detail.error&&<button disabled={occupied} onClick={()=>select(detail.row)}>重试</button>}
         <button data-load-case disabled={!load} onClick={load}>载入参数到算例</button>
         <button disabled={occupied||paused&&job.id===detail.row.job_id} title="不删除结果文件" onClick={()=>toggle(detail.row)}>{detail.row.hidden?'取消隐藏':'隐藏'}</button>
-        <button disabled={occupied} onClick={back}>{paused?'保留暂停点并返回草稿':'返回算例'}</button>
+        <button disabled={readingBlocked||paused&&flow.sweepBusy} onClick={back}>{paused?'保留暂停点并返回草稿':'返回算例'}</button>
       </section>: session && c &&
-      <SetupInspector edit={snapshot?editor.open:undefined} c={c} manual={draft.manual} historyNumber={source?.kind==='history'?source.number:undefined} file={source?.kind==='file'} recommend={draft.recommend} form={form} locked={locked}
+      <SetupInspector edit={snapshot?editor.open:undefined} c={c} manual={draft.manual} refine={draft.refine} fine={draft.fine} historyNumber={source?.kind==='history'?source.number:undefined} file={source?.kind==='file'} recommend={draft.recommend} form={form} locked={locked}
         paused={paused} warnings={snapshot?.report.warnings??[]} reset={resetCurrent} change={draft.change}/>}
     </div>
   </>}</aside>
-  if(mode==='report')return <Shell issue={issue} clearIssue={()=>showIssue('')} inspect={occupied||blocking||flow.busy?undefined:inspect} session={session} offline={offline} reconnect={connect} narrow={narrow}
+  const sweep=flow.sweepBusy?flow.sweepRuntime:undefined
+  const banner=sweep&&<div className="sweep-banner" role="status">
+    扫描 {Math.min(sweep.current_pos+1,sweep.total)}/{sweep.total}
+    <button onClick={()=>{
+      close();setMode('report')
+      const thread=flow.items.find(t=>t.id===sweep.thread_id)
+      if(thread&&thread.id!==flow.doc?.id)void flow.act('open',thread)
+      else document.querySelector('[data-sweep-phase=running]')?.scrollIntoView({block:'center'})
+    }}>返回报告</button>
+    <button disabled={sweep.state==='stopping'} onClick={()=>void flow.stopSweep(sweep.sweep_id)}>
+      {sweep.state==='stopping'?'正在停止…':'停止扫描'}</button>
+  </div>
+  const settings=tab&&<Settings data={flow.data} update={flow.update} initialTab={tab} memory={flow.memory}
+    appBusy={flow.busy} onSavedMemory={flow.syncMemory} close={()=>setTab(undefined)}/>
+  if(mode==='report')return <>{settings}{banner}<Shell openSettings={setTab} inspectSweep={occupied||blocking?undefined:inspectSweep} issue={issue} clearIssue={()=>showIssue('')} inspect={occupied||blocking||flow.busy?undefined:inspect} session={session} offline={offline} reconnect={connect} narrow={narrow}
     flow={flow} rail={rail} locked={locked||blocking} job={job}
     control={action=>call('job',{action}).catch(report)}
     view={occupied||blocking?undefined:row=>{setMode('workbench');void select(row)}} workbench={()=>setMode('workbench')}
-    openCase={locked||editor.saving?undefined:openExample} activity={busy?'running':paused?'paused':undefined}/>
-  return <div className="app" onClick={() => setProject(false)}>
-    <Header reports={()=>{close();setProject(false);setMode('report')}} session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>switchPreset(t))}
+    openCase={locked||editor.saving?undefined:openExample} activity={busy?'running':paused?'paused':undefined}/></>
+  return <>{settings}{banner}<div className="app" onClick={() => setProject(false)}>
+    <Header settings={()=>setTab('compute')} timing={timing} reports={()=>{record(undefined);close();setProject(false);setMode('report')}} session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>{draft.switchTemplate(t);setErr('');setup()})}
+      undoSwitch={draft.undoSwitch&&!editing?()=>{draft.undoSwitch!();setErr('');setup()}:undefined}
       record={detail?.row} selection={selection} job={job} busy={occupied||editor.saving} ready={ready&&!detail&&!rail.error.includes('history.corrupt')} message={blocking?'预览未应用':editing&&ready?'就绪':msg}
       history={narrow ? {count:rail.list.total, open:() => setDrawer('left')} : undefined}
       panel={narrow ? (drawer === 'right' ? '检查器' : '') : panel} setPanel={narrow ? () => setDrawer('right') : name=>guard(()=>setPanel(name))}
@@ -525,7 +621,7 @@ function App() {
             <h3>{pauseRow?pauseTitle:detail.error?'未能打开计算结果':'本次运行没有结果'}</h3>
             <p>{pauseRow?(detail.resume?.allowed?'继续计算将沿用历史 #'+detail.row.number+' 的参数，不会替换当前草稿。':reason):
               detail.error?'原算例和其他运行记录不受影响。可恢复原文件后重试，也可从检查器载入参数重新计算。':'可从检查器载入原参数，开始一次新的计算。'}</p>
-            {!detail.continuing&&<button disabled={occupied} onClick={back}>返回当前草稿</button>}
+            {!detail.continuing&&<button disabled={readingBlocked||paused&&flow.sweepBusy} onClick={back}>返回当前草稿</button>}
           </div> : c ? <Plan p={displayDraft?.grid} input={displayDraft?.config} locked={busy||paused} invalid={blocking?!!editor.problem:!!gridError}/> : <div className="grow"/>}
         <footer className={selection ? 'metrics' : ''}>{selection ? <Metrics metrics={selection.field.metrics} config={selection.run.config}/> : detail ? <>
           <div><small>求解网格</small><strong>{detail.row.actual_shape?.join(' × ')}</strong></div>
@@ -540,7 +636,7 @@ function App() {
       {!narrow && panel && inspector}
       {narrow && drawer && <Drawer key={drawer} side={drawer} close={()=>guard(close)}>{drawer === 'left' ? history : inspector}</Drawer>}
     </main>
-  </div>
+  </div></>
 }
 createRoot(document.getElementById('root')!).render(<App/>)
 if ('__TM1_SELF_CHECK__' in window) void import('./verify').then(m => m.verify())

@@ -1,4 +1,5 @@
-import {Box, Check, ChevronDown, FileInput, Save, FolderOpen, PanelRight, Play} from 'lucide-react'
+import {Settings2,Box, Check, ChevronDown, FileInput, Save, FolderOpen, PanelRight, Play} from 'lucide-react'
+import {runningLabel} from '../computeClient'
 import {StopCalculation} from '../StopCalculation'
 import {fieldGate} from '../diagnostics'
 import {TopBar} from '../TopBar'
@@ -7,6 +8,9 @@ import type {Selection} from './history'
 
 type Props = {
   reports:()=>void
+  settings:()=>void
+  timing?:string
+  undoSwitch?:()=>void
   session?: Session
   source?: Source
   config?: Case
@@ -30,7 +34,7 @@ type Props = {
   files: (jobId: string) => void
 }
 
-export function Header({reports,session, source, config, dirty, file, project, setProject, reset, record, selection, job, busy, ready,
+export function Header({settings,timing,reports,undoSwitch,session, source, config, dirty, file, project, setProject, reset, record, selection, job, busy, ready,
   message, history, panel, setPanel, run, detach, control, files}: Props) {
   const paused = job?.state === 'paused'
   const running = busy && job && ['submitted','running'].includes(job.state)
@@ -59,7 +63,9 @@ export function Header({reports,session, source, config, dirty, file, project, s
           <button data-action="export" title="另存 JSON · Ctrl+S" aria-keyshortcuts="Control+S" disabled={!ready} onClick={()=>file(true)}><Save/><span>另存 JSON…</span></button>
         </div>}
       </div>}
+    {!selection&&!record&&undoSwitch&&<button data-undo-switch disabled={busy||paused} onClick={undoSwitch}>撤销切换</button>}
     <div className="grow"/>
+    {timing&&<small className="run-timing" data-run-time>{timing}</small>}
     <div role="status" className="status">
       {selection && f ? <button aria-label="查看结果核查" aria-haspopup={history ? 'dialog' : undefined} onClick={() => {
         setPanel('检查器')
@@ -69,14 +75,16 @@ export function Header({reports,session, source, config, dirty, file, project, s
         <span className={f.converged ? 'ok' : 'caution'}>{f.converged ? '已收敛' : '未收敛'}</span>
         <span title={gate?.notice} className={issue ? 'caution' : 'ok'}>{issue ?? '通过计算门槛'}</span>
       </button> : <span className={busy ? 'active' : ready && session && !paused && message === '就绪' ? 'ok' : 'caution'}>
-        {message}
-        {progress != null && <><progress aria-label="计算进度" max={100} value={progress}/><b>{progress}%</b></>}
+        {running?runningLabel(job):message}
+        {running&&<progress aria-label="计算进度" max={100} value={progress??undefined}/>}
+        {progress!=null&&<b>{progress}%</b>}
       </span>}
     </div>
     {selection ? <button className="result-folder" disabled={busy} onClick={() => files(selection.run.job.id)}><FolderOpen/>结果目录</button> :
       running ? <StopCalculation key={job.id} control={control}/> : record ? null : <>
         {paused&&<button disabled={busy} onClick={detach} title="保留暂停点，解除草稿锁定">返回草稿</button>}
         <button className="primary" disabled={!ready || busy} title={paused?undefined:'开始计算 · Ctrl+Enter'} aria-keyshortcuts={paused?undefined:'Control+Enter'} onClick={run}><Play/>{paused ? '恢复计算' : '开始计算'}</button></>}
+    <button aria-label="设置" title="设置 · Ctrl+," aria-keyshortcuts="Control+," data-open-settings onClick={settings}><Settings2/></button>
     <i/><button aria-haspopup={history ? 'dialog' : undefined} aria-pressed={!!panel} onClick={() => setPanel(panel ? '' : '检查器')}><PanelRight/>检查器</button>
   </TopBar>
 }

@@ -1,0 +1,229 @@
+import {useLayoutEffect,useRef,useState} from 'react'
+import {GitCompare,Sparkles} from 'lucide-react'
+import {call} from '../bridge'
+import {fluidNames} from '../data'
+import {formatMetric,metricName} from './FactLink'
+import {qualified,resolveFact,sealed,trendKeys,usable,verifiedPoints,
+  type Axis,type ChartChoice,type FactRef,type FactSet,type InspectSweep,type Plot,type SweepView,type Trend,type VerifiedSample} from './protocol'
+import type {Flow} from './useReport'
+
+type Preference={metric:Trend;side:'A'|'B';mode:ChartChoice['kind']}
+export type Preferences=Map<string,Preference>
+type Props={view:SweepView;preferences:Preferences;sources:FactSet[];focus?:FactRef;disabled:boolean;canChat:boolean
+  inspect?:InspectSweep;retry:(message?:string)=>void;flow:Flow}
+const missing={pending:'待封存或对账',failed:'计算失败',paused:'已暂停',cancelled:'已取消',unavailable:'历史快照，原件未复核',retryable:'服务忙或离线，请重试'}
+const reason:Record<string,string>={
+  awaiting_submit:'等待提交',awaiting_reconcile:'待对账',awaiting_seal:'待封存',awaiting_result:'等待结果',
+  insufficient_points:'该指标不足两个有效点',unit_mismatch:'单位不一致，不能共用坐标轴',
+  mixed_conditions:'计算条件不一致，暂停标记非支配点',negative_values:'工程方向不明确，暂停标记非支配点'
+}
+export function chartTitle(c:ChartChoice){
+  return c.kind==='trend'?metricName[c.metric]+'趋势':'换热量 Q 与 '+c.pressure_side+' 侧压降权衡'
+}
+export function defaults(view:SweepView,preferences:Preferences){
+  const pref=preferences.get(view.key.sweep_id)
+  const chosen:Plot[]=[]
+  for(const kind of ['trend','tradeoff'] as const){
+    const available=view.plots.filter(p=>p.available&&p.choice.kind===kind)
+    const plot=available.find(({choice:c})=>c.kind==='trend'?c.metric===pref?.metric:c.pressure_side===pref?.side)??available[0]
+    if(plot)chosen.push(plot)
+  }
+  return chosen
+}
+function parameter(s:VerifiedSample){
+  const x=s.x
+  if(x.kind==='categorical')return Object.hasOwn(fluidNames,x.key)?fluidNames[x.key as keyof typeof fluidNames]:x.key
+  return x.value+' '+x.unit
+}
+function qualification(s:VerifiedSample){
+  const q=s.qualification
+  if(qualified(s))return '通过计算门槛'
+  return ['仅供诊断',q.converged!==true&&'收敛未通过',q.physics_ok!==true&&'物理未通过',
+    q.applicability_ok!==true&&'适用范围未通过',q.eligibility!=='eligible'&&'无设计资格'].filter(Boolean).join(' · ')
+}
+function description(s:VerifiedSample){
+  const values=trendKeys.map(k=>metricName[k]+' '+(usable(k,s.metrics[k])?formatMetric(s.metrics[k]):'不可用'))
+  return ['#'+s.number,parameter(s),...values,qualification(s),...s.changed_factors].join(' · ')
+}
+
+const axisLabel=(axis:Axis)=>axis.label+(axis.unit?' ('+axis.unit+')':'')
+export function chartPosition(axis:Axis,n:number,vertical:boolean){
+  const ratio=(n-axis.min)/(axis.max-axis.min)
+  return vertical?662-Math.round(490*ratio):220+Math.round(1270*ratio)
+}
+function Graphic({view,plot,selected,pick}:{view:SweepView;plot:Plot;selected?:number;pick:(i:number)=>void}){
+  const [hover,show]=useState<number>()
+  const {choice,axes,ticks}=plot
+  const x=(n:number)=>chartPosition(axes.x,n,false),y=(n:number)=>chartPosition(axes.y,n,true)
+  const marks=plot.marks.map(m=>({...m,x:x(m.x),y:y(m.y)}))
+  const points=verifiedPoints(view)
+  const current=points.find(p=>p.index===hover)
+  const byIndex=new Map(marks.map(m=>[m.index,m]))
+  const frontier=new Set(plot.nondominated_indices)
+  const title=chartTitle(choice)
+  return <figure className="scan-graphic" aria-label={title}>
+    <svg viewBox="0 0 1600 900" role="group" aria-label={title+'，按 Tab 查看点位，按回车选中'}>
+      <title>{title}</title>
+      <text x="66" y="64" className="scan-title">{title}</text>
+      <text x="220" y="130">{axisLabel(axes.y)}</text>
+      <text x="855" y="760" textAnchor="middle">{axisLabel(axes.x)}</text>
+      {ticks.y.map((tick,i)=><g key={i}>
+        <line x1="220" x2="1490" y1={y(tick.value)} y2={y(tick.value)} className="tick-line"/>
+        <text x="200" y={y(tick.value)} dy=".32em" textAnchor="end" fontSize={tick.label.length>10?24:28}>{tick.label}</text>
+      </g>)}
+      {ticks.x.map((tick,i)=><g key={i}>
+        <line x1={x(tick.value)} x2={x(tick.value)} y1="172" y2="662" className="tick-line"/>
+        <text x={x(tick.value)} y="706" textAnchor="middle" fontSize={tick.label.length>10?24:28}>{tick.label}</text>
+      </g>)}
+      <path className="chart-axes" d="M220 172V662H1490"/>
+      {choice.kind==='trend'&&view.axis_kind==='numeric'&&plot.segments.map(([a,b],i)=>{
+        const first=byIndex.get(a),second=byIndex.get(b)
+        return first&&second&&<line key={i} className="trend-line" x1={first.x} x2={second.x} y1={first.y} y2={second.y}/>
+      })}
+      {points.map(({index,sample:s})=>{
+        const mark=byIndex.get(index)
+        if(!mark)return null
+        const ok=qualified(s),front=ok&&frontier.has(index)
+        return <g key={index} tabIndex={0} role="button" aria-label={description(s)+(front?' · 当前样本非支配点':'')}
+          data-chart-index={index} data-frontier={front} aria-pressed={selected===index} transform={'translate('+mark.x+' '+mark.y+')'}
+          onMouseEnter={()=>show(index)} onMouseLeave={()=>show(undefined)} onFocus={()=>show(index)} onBlur={()=>show(undefined)}
+          onClick={()=>pick(index)} onKeyDown={e=>{
+            if(e.key==='Escape'){show(undefined);e.stopPropagation()}
+            if(e.key==='Enter'||e.key===' '){e.preventDefault();pick(index)}
+          }}>
+          <circle className="mark-target" r="30"/>
+          {front&&<circle r="23" className="frontier"/>}
+          {ok?<circle r="13" className="accepted"/>:<rect x="-13" y="-13" width="26" height="26" className="diagnostic"/>}
+          {selected===index&&<rect x="-30" y="-30" width="60" height="60" className="mark-selected"/>}
+        </g>
+      })}
+      <text x="66" y="823" fontSize="26">原件已复核 · 绘制 {marks.length}/{view.points.length} 点 · 截至记录 {view.key.through_seq}</text>
+      <text x="66" y="868" fontSize="25">{points.filter(p=>byIndex.has(p.index)).map(p=>'#'+p.sample.number).join('、')}</text>
+    </svg>
+    <div className="scan-key" tabIndex={0}>
+      <span>实心圆 · 通过计算门槛</span><span>空心方块 · 仅供诊断</span>
+      {frontier.size>0&&<strong>双圈 · 当前样本非支配点</strong>}
+      <span>方框 · 已选择</span>
+    </div>
+    {current&&<div role="tooltip" className="scan-tip">{description(current.sample)}</div>}
+    {plot.notes.map((note,i)=><p className="rp-sweep-note" key={i}>{reason[note]??note}</p>)}
+  </figure>
+}
+
+export function SweepCharts({view,preferences,sources,focus,inspect,disabled,canChat,flow,retry}:Props){
+  const {sweep_id}=view.key
+  const points=verifiedPoints(view)
+  const [pref,select]=useState<Preference>(()=>preferences.get(sweep_id)??{metric:'Q',side:'A',mode:'trend'})
+  const [selected,pick]=useState<number>()
+  const [compare,choose]=useState<number[]>(()=>points.length<=4?points.map(p=>p.index):[])
+  const [saving,lock]=useState(false),[notice,notify]=useState('')
+  const table=useRef<HTMLTableElement>(null)
+  const plot=view.plots.find(({choice:c})=>c.kind===pref.mode&&(c.kind==='trend'?c.metric===pref.metric:c.pressure_side===pref.side))!
+  const hasRetry=view.points.some(p=>p.status==='retryable')
+  function change(next:Partial<Preference>){
+    const value={...pref,...next}
+    preferences.set(sweep_id,value);select(value);notify('')
+  }
+  function toggle(index:number){
+    choose(prev=>prev.includes(index)?prev.filter(i=>i!==index):[...prev,index])
+  }
+  useLayoutEffect(()=>{
+    if(!focus)return
+    const point=points.find(p=>p.sample.source.fact_set_id===focus.fact_set_id&&p.sample.source.seq===focus.seq)
+    if(!point)return
+    pick(point.index)
+    const row=table.current?.querySelector<HTMLElement>('[data-sweep-row="'+point.index+'"]')
+    const target=document.getElementById('fact-'+focus.seq+'-0-'+focus.metric)??row
+    if(target?.closest('details'))target.closest('details')!.open=true
+    target?.focus({preventScroll:true});target?.scrollIntoView({block:'center'})
+  },[focus])
+  async function save(format:'svg'|'png'){
+    if(!plot.available||disabled||saving)return
+    lock(true);notify('')
+    try{
+      const request={key:view.key,view_digest:view.view_digest,choice:plot.choice,format}
+      const out=await call<{label:string}|null>('report_sweep_save',{request})
+      notify(out?'已保存 '+out.label:'已取消保存')
+    }catch(e){retry(String(e))}finally{lock(false)}
+  }
+  async function comparePoints(){
+    if(disabled||saving||compare.length<2||compare.length>4)return
+    const references=points.filter(p=>compare.includes(p.index)).map(p=>{
+      const set=sources.find(s=>s.id===p.sample.source.fact_set_id)!
+      return sealed(set.runs[0])
+    })
+    choose([])
+    await flow.compare(references)
+  }
+  return <>
+    {points.length>=2&&<>
+      <div className="rp-sweep-controls">
+        <div className="seg" role="group" aria-label="扫描图类型">
+          <button data-chart="trend" aria-pressed={pref.mode==='trend'} onClick={()=>change({mode:'trend'})}>趋势</button>
+          <button data-chart="tradeoff" aria-pressed={pref.mode==='tradeoff'} onClick={()=>change({mode:'tradeoff'})}>权衡</button>
+        </div>
+        {pref.mode==='trend'?<select aria-label="趋势指标" data-chart-metric value={pref.metric}
+          onChange={e=>change({metric:e.target.value as Trend})}>
+          {trendKeys.map(k=><option key={k} value={k}>{metricName[k]} {k==='Q'?'Q':k.replace('dP','ΔP')}</option>)}
+        </select>:<select aria-label="权衡压降侧别" data-chart-side value={pref.side}
+          onChange={e=>change({side:e.target.value as 'A'|'B'})}>
+          <option value="A">Q 与 A 侧压降</option><option value="B">Q 与 B 侧压降</option>
+        </select>}
+        <div className="rp-sweep-actions">{(['svg','png'] as const).map(format=>
+          <button key={format} data-save-chart={format} disabled={disabled||saving||!plot.available}
+            onClick={()=>void save(format)}>保存 {format.toUpperCase()}</button>)}</div>
+      </div>
+      {plot.available?<Graphic key={chartTitle(plot.choice)} view={view} plot={plot} selected={selected} pick={pick}/>:
+        <p role="status">{chartTitle(plot.choice)} · {reason[plot.reason_code??'']??'有效点不足或单位不一致，请核对点表或切换指标。'}</p>}
+    </>}
+    {notice&&<p role="status">{notice}</p>}
+    <div className="rp-sweep-table-wrap">
+      <table className="rp-sweep-table verified-table" ref={table}>
+        <caption>批准点位 · 原件已复核 {points.length}/{view.points.length} 点</caption>
+        <thead><tr>
+          <th scope="col">对比</th><th scope="col">点位与参数</th>
+          {trendKeys.map(k=><th key={k} scope="col">{metricName[k]}</th>)}
+          <th scope="col">原件与资格</th>
+        </tr></thead>
+        <tbody>{view.points.map(({index,status,reason_code,sample:s})=>{
+          const source=s&&sources.find(v=>v.id===s.source.fact_set_id)
+          return <tr key={index} data-sweep-row={index} data-state={status} data-selected={index===selected} tabIndex={0}
+            onClick={()=>pick(index)} onKeyDown={e=>{if(e.target===e.currentTarget&&e.key==='Enter')pick(index)}}>
+            <td className="rp-sweep-check">{s&&<label className="rp-sweep-check-hit">
+              <input type="checkbox" checked={compare.includes(index)} aria-label={'选择 #'+s.number+' 参与对比'}
+                disabled={disabled||!compare.includes(index)&&compare.length>=4} onChange={()=>toggle(index)}/>
+            </label>}</td>
+            <th scope="row">{index+1} · {s?parameter(s):'—'}</th>
+            {s&&source?<>{trendKeys.map(k=>{
+              const m=s.metrics[k],ok=usable(k,m)
+              return <td key={k} tabIndex={-1} data-value={ok?m.value:undefined} title={ok?m.value+' '+m.unit:undefined}
+                id={'fact-'+s.source.seq+'-0-'+k}>{ok?formatMetric(m):'—'}</td>
+            })}
+            <td>
+              <details><summary>#{s.number} · {qualified(s)?'原件已复核':'仅诊断'}</summary>
+                <p>{qualification(s)}</p>
+                <p>来源记录 {s.source.seq} · 第 1 列</p>
+                {['u_A','u_B','T_in_A','T_in_B','P_in_A','P_in_B','energy_imbalance_rel'].map(metric=>{
+                  const m=resolveFact(source,{...s.source,metric})
+                  return m&&<p key={metric} tabIndex={-1} id={'fact-'+s.source.seq+'-0-'+metric}>{metricName[metric]} {formatMetric(m)}</p>
+                })}
+                {s.changed_factors.map((v,i)=><p key={i}>{v}</p>)}
+              </details>
+              <button data-inspect-sweep={index} disabled={disabled||!inspect||saving} onClick={()=>inspect?.(view,index)}>查看原件</button>
+            </td></>:<td colSpan={6}>{status==='verified'?'证据冲突，请核对原件':reason[reason_code??'']??missing[status]}</td>}
+          </tr>
+        })}</tbody>
+      </table>
+    </div>
+    <div className="rp-sweep-actions">
+      {(hasRetry||!flow.sweepBusy)&&<button data-recheck-sweep onClick={()=>retry()} disabled={saving}>重新核验</button>}
+      {points.length>=2&&<button data-sweep-compare disabled={disabled||saving||compare.length<2} onClick={comparePoints}>
+        <GitCompare size={14}/>对比所选（{compare.length} 点）</button>}
+      {canChat&&points.length>=2&&<>
+        <button data-sweep-summarize disabled={disabled||saving} onClick={()=>void flow.analyze(view)}>
+          <Sparkles size={14}/>让 AI 分析本次扫描</button>
+        <small>将发送本次已复核的 {points.length}/{view.points.length} 点</small>
+      </>}
+    </div>
+  </>
+}

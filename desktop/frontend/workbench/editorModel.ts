@@ -14,6 +14,7 @@ export type Edit={
   errors:Record<string,string>
   full:Record<string,boolean>
   manual:boolean
+  undo?:{side:Side;fields:InletChange[]}
 }
 export const directions=['+X','−X','+Y','−Y','+Z','−Z']
 export const hasDepth=(c:Case)=>c.geometry.Lz_m!==null&&c.geometry.Lz_m>0
@@ -167,6 +168,7 @@ export function optional(field:string) {
 }
 export function numeric(e:Edit,field:string,raw:string) {
   const {record,key}=data(e.config,field)
+  if(e.undo?.fields.some(f=>f.path===field))delete e.undo
   e.raw[field]=raw
   const s=raw.trim()
   delete e.errors[field]
@@ -211,4 +213,45 @@ export function destination(field:string):Page {
 export function mergeCounts(c:Case,from:Case):Case {
   const {Nx,Ny,Nz}=from.solver
   return {...c,solver:{...c.solver,Nx,Ny,Nz}}
+}
+
+type InletChange={path:string;value:number;raw?:string;error?:string}
+export type Repair={side:Side;changes:{path:string;value:number;label:string}[]}
+export function typical(edit:Edit,initial:Case,field:string,template:Case,second?:string):Repair|undefined{
+  const match=/^fluid_([AB])\.(P_in_Pa|T_in_K|TP)$/.exec(field)
+  if(!match)return
+  const side=match[1] as Side,name=`fluid_${side}` as const,inlet=edit.config[name]
+  if(inlet.type===initial[name].type)return
+  const {P_in_Pa,T_in_K}=inlet.type==='sco2'?{P_in_Pa:10e6,T_in_K:360}:
+    inlet.type==='co2'?{P_in_Pa:side==='A'?8e6:5e6,T_in_K:side==='A'?350:320}:
+    inlet.type==='water'?template.fluid_B:template.fluid_A
+  const changes:Repair['changes']=[]
+  for(const key of ['P_in_Pa','T_in_K'] as const){
+    const path=name+'.'+key
+    if(match[2]!=='TP'&&field!==path&&second!==path)continue
+    const pressure=key==='P_in_Pa',value=pressure?P_in_Pa/1000:T_in_K
+    if(inlet[key]===(pressure?P_in_Pa:T_in_K)&&!(path in edit.errors))continue
+    const next=Number.isInteger(value)?value.toLocaleString('en-US'):String(value)
+    const unit=pressure?' kPa'+(Number.isInteger(value/1000)?'（'+value/1000+' MPa）':''):' K'
+    changes.push({path,value,label:(pressure?'绝压 ':'温度 ')+(textOf(edit,path)||'空值')+' → '+next+unit})
+  }
+  if(changes.length)return {side,changes}
+}
+export function fillTypical(e:Edit,repair:Repair){
+  const fields=repair.changes.map(({path})=>{
+    const {record,key}=data(e.config,path)
+    return {path,value:Number(record[key]),raw:e.raw[path],error:e.errors[path]}
+  })
+  for(const {path,value} of repair.changes)numeric(e,path,String(value))
+  e.undo={side:repair.side,fields}
+}
+export function undoTypical(e:Edit){
+  for(const {path,value,raw,error} of e.undo?.fields??[]){
+    const {record,key}=data(e.config,path)
+    record[key]=value
+    forget(e,path)
+    if(raw!==undefined)e.raw[path]=raw
+    if(error!==undefined)e.errors[path]=error
+  }
+  delete e.undo
 }

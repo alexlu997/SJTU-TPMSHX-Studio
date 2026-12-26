@@ -15,6 +15,7 @@ type Props = {
   selected?: string
   paused?:string
   busy: boolean
+  readingBlocked: boolean
   editing: boolean
   setup: () => void
   select: (item:Entry) => void
@@ -54,9 +55,10 @@ function Summary({row}:{row:Entry}){
   </>
 }
 
-export function HistoryRail({version,state,selected,paused,busy,editing,setup,select,toggle,close,rebuild}:Props){
+export function HistoryRail({version,state,selected,paused,busy,readingBlocked,editing,setup,select,toggle,close,rebuild}:Props){
   const {list,loading,error,refresh,undo}=state
   const hidden=list.visibility==='hidden', disabled=busy||editing||!version
+  const noRead=readingBlocked||editing||!version
   const [pick,setPick]=useState<Entry[]>()
   const [notice,note]=useState('')
   const [saving,save]=useState(false)
@@ -73,11 +75,11 @@ export function HistoryRail({version,state,selected,paused,busy,editing,setup,se
   const action=hidden?'取消隐藏':'隐藏'
   return <nav aria-label="算例导航">
     {close && <button className="close-history" aria-label="收起历史" onClick={close}><X/></button>}
-    <button className="setup" aria-label="算例设置" aria-pressed={!selected} disabled={disabled} onClick={setup}>
+    <button className="setup" aria-label="算例设置" aria-pressed={!selected} disabled={noRead} onClick={setup}>
       <Box/>算例
     </button>
     <h3><History/>{hidden?'已隐藏':'运行历史'} <small>{list.total}</small></h3>
-    <button className="history-filter" disabled={disabled||loading}
+    <button className="history-filter" disabled={noRead||loading}
       onClick={()=>refresh(hidden?'visible':'hidden')}>{hidden?<Eye/>:<EyeOff/>}{hidden?'返回运行历史':'显示已隐藏'} <small>{list.other}</small></button>
     {list.total>1&&<div className="history-export">
       {pick?<><button disabled={saving} onClick={()=>{setPick(undefined);note('')}}>取消</button>
@@ -96,7 +98,7 @@ export function HistoryRail({version,state,selected,paused,busy,editing,setup,se
         const completed=row.state==='completed'
         return <div key={row.root_job_id} className="history-row" data-history-id={row.job_id} data-version={row.row_version}>
           <button data-job={completed?row.job_id:undefined} data-run={completed?row.number:undefined}
-            aria-pressed={selected===row.job_id} disabled={disabled} onClick={()=>select(row)}
+            aria-pressed={selected===row.job_id} disabled={noRead} onClick={()=>select(row)}
             title={`#${row.number} ${row.label} · ${row.topology} · ${row.actual_shape?.join('×')}`}>
             <Summary row={row}/>
           </button>
@@ -107,7 +109,7 @@ export function HistoryRail({version,state,selected,paused,busy,editing,setup,se
             title={action+' · 不删除结果文件'} onClick={()=>toggle(row)}>{hidden?<Eye/>:<EyeOff/>}</button>}
         </div>
       })}
-      {list.next_cursor&&<button className="more" disabled={disabled||loading} onClick={()=>refresh(list.visibility,true)}>加载更多</button>}
+      {list.next_cursor&&<button className="more" disabled={noRead||loading} onClick={()=>refresh(list.visibility,true)}>加载更多</button>}
     </div>
     <small>{editing?'应用或取消编辑后可切换历史':busy?'任务处理中，暂不可切换':'历史保存在本机。恢复暂停任务需要相同构建。'}</small>
     <strong className={version?'green':'warn'}><Cpu/>{version?`本机已连接 · v${version}`:'本机未连接'}</strong>

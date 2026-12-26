@@ -1,5 +1,6 @@
 import {center, idx, interpolated, phases, reading, type Field, type Probe} from '../data'
 import {useLayoutEffect,useState} from 'react'
+import {runtime,type measureFrame} from '../computeClient'
 import {fieldGate} from '../diagnostics'
 import {Diagnostics} from '../DiagnosticSummary'
 import {qualification, type Selection} from './history'
@@ -58,8 +59,9 @@ function Readings({f, probe, groups}: {f: Field; probe: Probe; groups: Groups}) 
   </>
 }
 
-export function RunInspector({selection, groups, probe, onClear,load,save}: {save?:(kind:'png'|'csv')=>void;load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
+export function RunInspector({selection, groups, probe, onClear,load,save,timing,frame}: {timing?:string;frame?:ReturnType<typeof measureFrame>;save?:(kind:'png'|'csv')=>void;load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
   const {field: f, run: {job: {warnings}}} = selection
+  const run=runtime(selection.run.job)
   const energy = f.metrics.energy_imbalance_rel.value
   const {physical} = f.requirements
   const {status,applicability,ok,lines,notice} = fieldGate(f,warnings)
@@ -91,6 +93,18 @@ export function RunInspector({selection, groups, probe, onClear,load,save}: {sav
       <h3>定点读数{probe && <button onClick={onClear}>清除</button>}</h3>
       {probe ? <Readings f={f} groups={groups} probe={probe}/> : <p>点击场图或切片，读取单元原值。</p>}
     </section>
+    {run&&run.result_id===f.result_id&&<section data-run-details><h3>本次计算</h3>
+      <Row name="线程上限" value={String(run.cpu_limit)}/>
+      {timing&&<p>{timing}</p>}
+      {frame&&<>
+        <Row name="启动至完成" value={Math.ceil(frame.complete)+' ms'}/>
+        <Row name="启动至首帧" value={Math.ceil(frame.frame)+' ms'}/>
+        <Row name="收到完成至首帧" value={Math.floor(frame.lower)+' ms'}/>
+        <Row name="首帧估计区间宽度" value={Math.ceil(frame.upper-frame.lower)+' ms'}/>
+        {frame.afterSolve!==undefined&&<Row name="求解结束至首帧" value={'≤ '+Math.ceil(frame.afterSolve)+' ms'}/>}
+        <p>首帧取可见场图提交后的下一帧。上界包含状态查询往返。</p>
+      </>}
+    </section>}
     <section><h3>计算网格</h3>
       <Row name="尺寸 / mm" value={f.grid.domain_m.map(v => +(v*1000).toFixed(3)).join(' × ')}/>
       <Row name="实际网格" value={f.shape.join(' × ')}/>

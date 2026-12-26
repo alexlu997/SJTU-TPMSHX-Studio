@@ -97,3 +97,12 @@ h3.split .fluid-link {margin: -2px 0; height: 24px; min-height: 24px;}
 .edit-number:focus-within [aria-hidden] {display: none;}
 .port-end {margin-top: 16px;}
 .port-end h4:first-child {margin-bottom: 2px;}
+
+h3.split .fluid-link {gap:var(--space-xs);padding-inline:var(--space-xs);color:var(--text-secondary)}
+.fluid-link svg {width:14px;height:14px}
+.grid-mode {flex-wrap:wrap;gap:var(--space-xs)}
+.grid-mode button[data-grid-tier] {background:var(--accent-soft);color:var(--accent-focus);padding-inline:6px}
+.grid-mode button[data-grid-tier]:hover {text-decoration:underline}
+.inlet-fix {margin-top:var(--space-sm);color:var(--text-secondary);font-size:12px;overflow-wrap:anywhere}
+.inlet-fix button {color:var(--accent-focus);background:var(--accent-soft);margin-top:var(--space-xs)}
+.inlet-fix button:hover {text-decoration:underline}

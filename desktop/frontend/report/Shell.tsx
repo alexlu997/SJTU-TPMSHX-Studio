@@ -1,4 +1,4 @@
-import {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
+import {Fragment,type RefObject,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
 import type {Session,Template} from '../data'
 import {TopBar} from '../TopBar'
 import {Drawer} from '../Drawer'
@@ -7,15 +7,18 @@ import {ThreadList} from './ThreadList'
 import {Welcome} from './Welcome'
 import {Result,type RunProps} from './Result'
 import {Export} from './Export'
-import {Settings,type SettingsTab} from './Settings'
+import type {SettingsTab} from './Settings'
+import type {Preferences} from './SweepCharts'
 import {Sweep} from './Sweep'
 import {Composer} from './Composer'
 import {Proposal} from './Proposal'
-import {currentCard,project} from './protocol'
+import {checkView,currentCard,evidenceIndex,evidenceKey,project,sweepKey,verificationQueue,verifiedPoints,
+  type Document,type InspectSweep,type SweepReading,type SweepView} from './protocol'
 import {call} from '../bridge'
 import type {FactSet,FactRef} from './protocol'
 import {Compare} from './Compare'
-import {FactLink,type Inspect} from './FactLink'
+import {ToolTrace} from './ToolTrace'
+import {CopyAnswer,FactLink,type Inspect} from './FactLink'
 import {FigureChannel} from './Figure'
 import {figures} from './figureCache'
 import {ViewportHost,type Request} from './ViewportHost'
@@ -23,12 +26,12 @@ import type {FigureRecord} from '../viewSpec'
 import type {Flow} from './useReport'
 
 type Props=Omit<RunProps,'entries'>&{
-  inspect?:Inspect;issue?:string;clearIssue:()=>void;session?:Session;offline:string;reconnect:()=>void;flow:Flow;rail:HistoryState;locked:boolean
+  inspectSweep?:InspectSweep;openSettings:(tab:SettingsTab)=>void;inspect?:Inspect;issue?:string;clearIssue:()=>void;session?:Session;offline:string;reconnect:()=>void;flow:Flow;rail:HistoryState;locked:boolean
   narrow:boolean;workbench:()=>void;activity?:'running'|'paused';openCase?:(template?:Template)=>void
 }
-export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,rail,workbench,activity,narrow,openCase,locked,job,view,control}:Props){
-  const {items,current,doc,data,update,error,busy,act,stream}=flow
-  const [drawer,showRail]=useState(false),[settingsTab,setSettingsTab]=useState<SettingsTab|null>(null),[compactMenu,showCompactMenu]=useState(false)
+export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,session,offline,reconnect,flow,rail,workbench,activity,narrow,openCase,locked,job,view,control}:Props){
+  const {items,current,doc,data,error,busy,act,stream}=flow
+  const [drawer,showRail]=useState(false),[compactMenu,showCompactMenu]=useState(false)
   const log=useRef<HTMLDivElement>(null)
   const compactWrap=useRef<HTMLDivElement>(null)
   useEffect(()=>{showRail(false)},[narrow])
@@ -102,52 +105,31 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
     if(el)Object.defineProperty(el,'decodeStatus',{configurable:true,get:()=>({
       bytes:figures.bytes,slots:figures.size,peakBytes:figures.peakBytes,peakSlots:figures.peakSlots})})
   })
-  const channel={records,queue,request,cancel,hash:doc?.hash??'',enabled:!!session&&!busy&&!flow.card&&!flow.sweepBusy&&!locked&&!head?.inspect,inspect:!!session&&!busy&&!locked}
-  const sets=blocks.flatMap(b=>b.kind==='evidence'?[b.set]:[])
-  const allBindings=blocks.flatMap(b=>b.kind==='binding'?[b.binding]:[])
+  const channel={records,queue,request,cancel,hash:doc?.hash??'',enabled:!!session&&!busy&&!flow.card&&!flow.sweepCard&&!flow.sweepBusy&&!locked&&!head?.inspect,inspect:!!session&&!busy&&!locked}
+  const preferences=useMemo<Preferences>(()=>new Map(),[doc?.id,session?.generation])
+  const index=useMemo(()=>evidenceIndex(blocks),[blocks])
+  const {sets}=index
   const sweepOnCurrent=flow.sweepBusy&&flow.sweepRuntime?.thread_id===doc?.id
   const activeProfile=data?.services.find(p=>p.service.provider_id===data.active)
   const canChat=!!session&&!!activeProfile?.mask&&!!activeProfile.service.model&&!sweepOnCurrent
-  const [checked,mark]=useState<Record<string,boolean>>({})
-  const [retry,recheck]=useState(0)
   const [focus,locate]=useState<FactRef>()
-  useEffect(()=>{
-    if(!doc||busy||!session)return
-    let alive=true
-    mark({})
-    async function verify(set:FactSet){
-      if(!alive)return
-      let ok=false
-      try{
-        const result=await call<FactSet>('report_verify',{id:doc!.id,hash:doc!.hash,seq:set.seq})
-        ok=result.id===set.id
-      }catch{/* Keep the snapshot visible without activating its links. */}
-      if(alive)mark(old=>({...old,[set.id]:ok}))
-    }
-    if(sets.length<=20||!log.current){
-      void (async()=>{for(const set of sets)await verify(set)})()
-      return ()=>{alive=false}
-    }
-    const bySeq=new Map(sets.map(s=>[String(s.seq),s]))
-    let chain=Promise.resolve()
-    const observer=new IntersectionObserver(entries=>{
-      for(const entry of entries)if(entry.isIntersecting){
-        observer.unobserve(entry.target)
-        const node=entry.target as HTMLElement
-        for(const key of (node.dataset.evidence??node.dataset.sources??'').split(' ')){
-          const set=bySeq.get(key)
-          if(set){bySeq.delete(key);chain=chain.then(()=>verify(set))}
-        }
-      }
-    },{root:log.current,rootMargin:'240px'})
-    for(const node of log.current.querySelectorAll('[data-evidence],[data-sources]'))observer.observe(node)
-    return ()=>{alive=false;observer.disconnect()}
-  },[doc?.hash,busy,session,retry])
-  const settings=(tab:SettingsTab='models')=>{showRail(false);setSettingsTab(tab)}
+  const {checked,readings,retry}=useVerified(log,doc,session?.generation,index)
+  function invalidate(message?:string){
+    if(message)warn(message)
+    retry()
+  }
+  const review:InspectSweep|undefined=inspectSweep?async(view,index)=>{
+    try{await inspectSweep(view,index)}catch(e){invalidate(String(e))}
+  }:undefined
+  const trace=flow.trace
+  const strip=trace&&trace.steps.length>0&&<ToolTrace key={trace.id} trace={trace} live={stream?.id===trace.id} toggle={flow.toggleTrace}/>
+  const after=trace&&!stream&&trace.thread===doc?.id?
+    blocks.find(b=>b.seq>trace.after&&b.kind!=='user'&&b.kind!=='compaction')?.seq:undefined
+  const settings=(tab:SettingsTab='models')=>{showRail(false);openSettings(tab)}
   const memoryActive=!!(flow.contextStats
     ?flow.contextStats.memory_enabled&&flow.contextStats.memory_bytes>0&&!flow.contextStats.memory_warning
     :flow.memory?.enabled&&flow.memory.health==='ok'&&flow.memory.content.trim().length>0)
-  const home=!blocks.length&&!stream
+  const home=!blocks.length&&!stream&&!strip
   useLayoutEffect(()=>{
     const el=log.current
     if(!el)return
@@ -203,7 +185,7 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
         {flow.compacting?<button className="rp-compact danger" data-compact-stop onClick={flow.stop}>停止整理</button>:
           <div className="rp-compact-wrap" ref={compactWrap}>
             <button className="rp-compact" data-compact aria-expanded={compactMenu}
-              disabled={busy||sweepOnCurrent||!session||!doc||!!head||!!flow.card||locked||!!current.hidden||!!current.health&&current.health!=='ok'||(!flow.contextStats.can_compact_local&&!flow.contextStats.can_compact)}
+              disabled={busy||sweepOnCurrent||!session||!doc||!!head||!!flow.card||!!flow.sweepCard||locked||!!current.hidden||!!current.health&&current.health!=='ok'||(!flow.contextStats.can_compact_local&&!flow.contextStats.can_compact)}
               title="选择本地零联网归档或显式联网生成摘要" onClick={()=>showCompactMenu(v=>!v)}>整理上下文</button>
             {compactMenu&&(()=>{
               const activeProfile=data?.services.find(p=>p.service.provider_id===data.active)
@@ -224,7 +206,7 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
             })()}
           </div>}
       </div>}
-      {current&&<Export doc={doc} disabled={busy||!session||!doc||home||!!head||!!current.hidden||!!current.health&&current.health!=='ok'}
+      {current&&<Export preferences={preferences} doc={doc} disabled={busy||!session||!doc||home||flow.sweepBusy||!!head||!!current.hidden||!!current.health&&current.health!=='ok'}
         reason={current.health&&current.health!=='ok'?'报告日志异常，无法导出':home?'报告暂无内容':undefined}/>}
     </TopBar>
     {!narrow?sidebar:drawer&&<Drawer side="left" label="我的报告" close={()=>showRail(false)}>{sidebar}</Drawer>}
@@ -240,49 +222,154 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
         openCase={session?openCase:undefined} busy={busy||!session} create={()=>act('create')}>{composer}</Welcome>:<>
         <div ref={log} className="rp-log" data-long={blocks.length>30}><div key={doc?.id} role="log">
           {blocks.map((block,i)=>{
-            const key=block.seq
-            if(block.kind==='evidence'){
-              const set=block.set
-              return set.origin==='binding'?null:<Compare key={set.id} set={set} narrow={narrow} checked={checked[set.id]}
-                focus={focus?.fact_set_id===set.id?focus:undefined} inspect={inspect} retry={()=>recheck(n=>n+1)}
-                compare={busy||locked||flow.card?undefined:flow.compare}/>
-            }
-            if(block.kind==='binding'){
-              const bindingSet=sets.find(s=>s.origin==='binding'&&s.runs[0].job_id===block.binding.job_id)
-              return <Result key={doc?.id+':'+key}
-                evidence={bindingSet}
-                proof={bindingSet?.runs[0]}
-                focus={bindingSet&&focus?.fact_set_id===bindingSet.id?focus:undefined}
-                seal={!busy&&!sweepOnCurrent&&!locked&&!flow.card&&(!current?.health||current.health==='ok')?flow.seal:undefined} binding={block.binding} entries={rail.list.items} job={job} view={view} control={control}/>
-            }
-            if(block.kind==='sweep'){
-              const activeSweepCard=flow.sweepCard&&doc&&flow.sweepCard.hash===doc.hash&&flow.sweepCard.sweep.sweep_id===block.data.sweep_id?flow.sweepCard:undefined
-              return <Sweep key={key} proposed={block.data} approved={block.approved} card={activeSweepCard}
-                runtime={flow.sweepRuntime} bindings={allBindings} sets={sets} entries={rail.list.items} flow={flow} locked={locked} canChat={canChat}/>
-            }
-            if(block.kind==='compaction'){
-              const c=block.data
-              return <details key={key} className="rp-compaction" data-compaction={key}>
-                <summary>已整理上下文 · 归档截至记录 #{c.first_kept_seq-1} · 已关联 {c.evidence_seqs.length} 条封存事实（{c.trigger==='auto'?'自动':'手动'}{c.mode==='deterministic_only'?' · 确定性台账':''}）</summary>
-                {c.summary?<div className="rp-compaction-body">{c.summary}</div>:<p>已按确定性工况台账归档早期记录，数值严格源自已封存 FactSet/v1。</p>}
-              </details>
-            }
-            if(block.kind==='proposal')return <Proposal key={key} flow={flow} locked={locked} data={block.data}
-              active={!!currentCard(flow.card,doc,block)} last={i===blocks.length-1&&!stream}/>
-            const sources=block.segments?.flatMap(p=>'reference' in p?[p.reference.seq]:[]).join(' ')
-            return <div key={key} data-speech={block.kind} data-sources={sources||undefined}>{block.kind==='assistant'&&<small>AI 文本 · 未核验</small>}{block.segments?.map((part,j)=>{
-              if('text' in part)return part.text
-              const link=part.reference
-              const set=sets.find(s=>s.seq===link.seq&&s.seq<key&&checked[s.id])
-              return <FactLink key={j} link={link} set={set} locate={v=>locate({...v})} inspect={inspect}/>
-            })??block.text}</div>
+            const item=renderBlock(block,i)
+            return after===block.seq?<Fragment key={block.seq}>{strip}{item}</Fragment>:item
           })}
-          {stream&&<><div data-speech="user">{stream.text}</div><div data-speech="assistant" data-stream><small>AI 文本 · 未核验</small>{stream.delta||'正在生成…'}</div></>}
+          {!after&&!stream&&strip}
+          {stream&&<><div data-speech="user">{stream.text}</div>{strip}<div data-speech="assistant" data-stream><small>AI 文本 · 未核验</small>{stream.delta||'正在生成…'}</div></>}
         </div></div>
         {composer}
       </>}
     </div>
-    {settingsTab&&data&&<Settings data={data} update={update} initialTab={settingsTab}
-      memory={flow.memory} appBusy={busy} onSavedMemory={flow.syncMemory} close={()=>setSettingsTab(null)}/>}
   </div></FigureChannel.Provider>
+
+  function renderBlock(block:typeof blocks[number],i:number):React.ReactNode{
+    const key=block.seq
+    if(block.kind==='evidence'){
+      const set=block.set
+      return set.origin==='binding'?null:<Compare key={evidenceKey(set)} set={set} narrow={narrow} checked={checked[evidenceKey(set)]}
+        focus={focus?.fact_set_id===set.id?focus:undefined} inspect={inspect} retry={retry}
+        compare={busy||locked||flow.card||flow.sweepCard?undefined:flow.compare}/>
+    }
+    if(block.kind==='binding'){
+      if(index.requests.has(block.binding.request_id)||index.jobs.has(block.binding.job_id))return null
+      const bindingSet=sets.find(s=>s.origin==='binding'&&s.runs[0].job_id===block.binding.job_id)
+      return <Result key={doc?.id+':'+key+':'+(bindingSet?.id??'')}
+        evidence={bindingSet} checked={bindingSet&&checked[evidenceKey(bindingSet)]} recheck={retry}
+        proof={bindingSet?.runs[0]}
+        focus={bindingSet&&focus?.fact_set_id===bindingSet.id?focus:undefined}
+        seal={!busy&&!sweepOnCurrent&&!locked&&!flow.card&&!flow.sweepCard&&(!current?.health||current.health==='ok')?flow.seal:undefined} binding={block.binding} entries={rail.list.items} job={job} view={view} control={control}/>
+    }
+    if(block.kind==='sweep'){
+      const activeSweepCard=flow.sweepCard&&doc&&flow.sweepCard.hash===doc.hash&&flow.sweepCard.sweep.sweep_id===block.data.sweep_id?flow.sweepCard:undefined
+      return <Sweep preferences={preferences} key={key} proposed={block.data} approved={block.approved} card={activeSweepCard}
+        runtime={flow.sweepRuntime} reading={readings[block.data.sweep_id]} inspect={review}
+        sources={sets.filter(set=>index.owner.get(set.seq)===block.data.sweep_id)} focus={focus}
+        retry={invalidate} flow={flow} locked={locked} canChat={canChat}/>
+    }
+    if(block.kind==='compaction'){
+      const c=block.data
+      return <details key={key} className="rp-compaction" data-compaction={key}>
+        <summary>已整理上下文 · 归档截至记录 #{c.first_kept_seq-1} · 已关联 {c.evidence_seqs.length} 条封存事实（{c.trigger==='auto'?'自动':'手动'}{c.mode==='deterministic_only'?' · 确定性台账':''}）</summary>
+        {c.summary?<div className="rp-compaction-body">{c.summary}</div>:<p>已按确定性工况台账归档早期记录，数值严格源自已封存 FactSet/v1。</p>}
+      </details>
+    }
+    if(block.kind==='proposal')return <Proposal key={key} flow={flow} locked={locked} data={block.data}
+      active={!!currentCard(flow.card,doc,block)} last={i===blocks.length-1&&!stream}/>
+    const sources=block.segments?.flatMap(p=>'reference' in p?[p.reference.seq]:[]).join(' ')
+    return <div key={key} data-speech={block.kind} data-sources={sources||undefined}>{block.kind==='assistant'&&<small>AI 文本 · 未核验</small>}{block.segments?.map((part,j)=>{
+      if('text' in part)return part.text
+      const link=part.reference
+      const set=sets.find(s=>s.seq===link.seq&&s.seq<key&&checked[evidenceKey(s)])
+      const sweep=set&&index.owner.get(set.seq)
+      const projection=sweep&&readings[sweep]?.view
+      const point=projection&&verifiedPoints(projection).find(p=>p.sample.source.seq===link.seq)
+      const open=sweep?projection&&point&&review?()=>review(projection,point.index):undefined:inspect
+      return <FactLink key={j} link={link} set={set} locate={v=>locate({...v})} inspect={open}/>
+    })??block.text}{block.kind==='assistant'&&
+      <CopyAnswer block={block} sets={sets} checked={checked}/>}</div>
+  }
+}
+
+type Checks={scope:object;checked:Record<string,boolean>;readings:Record<string,SweepReading>}
+function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,generation:number|undefined,index:ReturnType<typeof evidenceIndex>){
+  const [attempt,recheck]=useState(0)
+  const scope=useMemo(()=>({generation,id:doc?.id,hash:doc?.hash,attempt}),[generation,doc,attempt])
+  const [state,mark]=useState<Checks>()
+  const serial=useRef(Promise.resolve())
+  useEffect(()=>{
+    const el=log.current
+    if(!doc||!generation||!el)return
+    let alive=true
+    const {id,hash}=doc
+    const {sets,bySeq,owner,sweeps}=index
+    const byKey=new Map(sets.map(s=>[evidenceKey(s),s]))
+    const queueKey=(s:FactSet)=>owner.get(s.seq)??evidenceKey(s)
+    function publish(checked:Checks['checked'],readings:Checks['readings']={}){
+      if(alive)mark(old=>old?.scope===scope?{scope,checked:{...old.checked,...checked},readings:{...old.readings,...readings}}:
+        {scope,checked,readings})
+    }
+    async function verify(key:string){
+      if(!alive)return
+      const sweep=sweeps.get(key)
+      if(sweep?.approved){
+        const selector=sweepKey(doc!,sweep.data)
+        try{
+          const view=checkView(await call<SweepView>('report_sweep_data',{request:{key:selector}},generation),
+            selector,generation!,sweep.approved,sets)
+          const checks:Checks['checked']={}
+          for(const {sample} of verifiedPoints(view)){
+            if(owner.get(sample.source.seq)!==key)throw Error('证据冲突，请核对原件')
+            checks[evidenceKey({seq:sample.source.seq,id:sample.source.fact_set_id})]=true
+          }
+          publish(checks,{[key]:{view}})
+        }catch(e){publish({},{[key]:{error:String(e)}})}
+        return
+      }
+      const set=byKey.get(key)
+      if(!set)return
+      try{
+        const v=await call<FactSet>('report_verify',{id,hash,seq:set.seq},generation)
+        publish({[key]:v.id===set.id&&v.seq===set.seq&&v.thread_id===id})
+      }catch{publish({[key]:false})}
+    }
+    const queue=verificationQueue(key=>serial.current=serial.current.then(()=>verify(key)))
+    function enqueue(node:HTMLElement){
+      if(node.dataset.sweep&&sweeps.has(node.dataset.sweep))queue.add(node.dataset.sweep,true)
+      for(const token of [node.dataset.evidence,node.dataset.sources].join(' ').split(/\s+/)){
+        const source=bySeq.get(Number(token))
+        if(source)queue.add(queueKey(source),true)
+      }
+    }
+    const observer=typeof IntersectionObserver==='undefined'?undefined:new IntersectionObserver(entries=>{
+      for(const e of entries)if(e.isIntersecting)enqueue(e.target as HTMLElement)
+    },{root:el,rootMargin:'240px'})
+    function observe(){
+      for(const node of el!.querySelectorAll<HTMLElement>('[data-sweep],[data-evidence],[data-sources]')){
+        if(observer)observer.observe(node)
+        else enqueue(node)
+      }
+    }
+    observe()
+    if(sets.length<=20||!observer){
+      for(const id of sweeps.keys())queue.add(id)
+      for(const set of sets)queue.add(queueKey(set))
+    }
+    const changes=new MutationObserver(records=>{
+      for(const record of records){
+        if(record.type==='attributes')enqueue(record.target as HTMLElement)
+        for(const child of record.addedNodes)if(child instanceof HTMLElement){
+          if(child.matches('[data-sweep],[data-evidence],[data-sources]'))observer?observer.observe(child):enqueue(child)
+          if(child.querySelector('[data-sweep],[data-evidence],[data-sources]'))observe()
+        }
+      }
+    })
+    changes.observe(el,{subtree:true,childList:true,attributes:true,attributeFilter:['data-evidence','data-sources','data-sweep']})
+    function wake(e:Event){
+      const node=e.target instanceof Element&&e.target.closest<HTMLElement>('[data-sweep],[data-evidence],[data-sources]')
+      if(node)enqueue(node)
+      else {observer?.disconnect();observe()}
+    }
+    el.addEventListener('toggle',wake,true);el.addEventListener('focusin',wake)
+    document.addEventListener('visibilitychange',wake)
+    window.addEventListener('focus',wake)
+    return ()=>{
+      alive=false;queue.close();observer?.disconnect();changes.disconnect()
+      el.removeEventListener('toggle',wake,true);el.removeEventListener('focusin',wake)
+      document.removeEventListener('visibilitychange',wake)
+      window.removeEventListener('focus',wake)
+    }
+  },[scope])
+  const active=state?.scope===scope?state:undefined
+  return {checked:active?.checked??{},readings:active?.readings??{},retry:()=>recheck(n=>n+1)}
 }

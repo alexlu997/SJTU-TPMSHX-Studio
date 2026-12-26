@@ -1,3 +1,4 @@
+import {solveLabel} from '../computeClient'
 import {Figures} from './Figure'
 import type {FactRef,FactSet} from './protocol'
 import {useEffect,useLayoutEffect,useRef,useState} from 'react'
@@ -6,7 +7,7 @@ import {ArrowUpRight,CircleCheck,TriangleAlert} from 'lucide-react'
 import {call} from '../bridge'
 import type {Job,Metric} from '../data'
 import type {Entry,Page} from '../workbench/historyState'
-import {checkFacts,reference,verdict,sealed,type EvidenceRun,type Facts,type Binding} from './protocol'
+import {checkFacts,reference,verdict,type EvidenceRun,type Facts,type Binding} from './protocol'
 import {displayGate} from '../diagnostics'
 import {Diagnostics} from '../DiagnosticSummary'
 import {Progress} from './Progress'
@@ -28,7 +29,7 @@ async function findEntry(binding:Binding,live:()=>boolean){
     }while(cursor)
   }
 }
-export function Result({binding,job,view,control,entries,proof,evidence,focus,seal}:RunProps&{binding:Binding;proof?:EvidenceRun;evidence?:FactSet;focus?:FactRef;seal?:(r:ReturnType<typeof reference>)=>void}){
+export function Result({binding,job,view,control,entries,proof,evidence,focus,seal,checked,recheck}:RunProps&{checked?:boolean;recheck:()=>void;binding:Binding;proof?:EvidenceRun;evidence?:FactSet;focus?:FactRef;seal?:(r:ReturnType<typeof reference>)=>void}){
   const current=job?.id===binding.job_id?job:undefined
   const active=!!current&&['submitted','running'].includes(current.state)
   const [result,set]=useState<{row:Entry;facts?:Facts}>()
@@ -41,19 +42,19 @@ export function Result({binding,job,view,control,entries,proof,evidence,focus,se
     set(prev=>prev?.facts&&proof&&prev.facts.job_id===proof.job_id&&prev.facts.row_version===proof.row_version&&
       prev.facts.result_sha256===proof.result_sha256&&(prev.facts as EvidenceRun).metrics_sha256===proof.metrics_sha256?prev:undefined)
     fail('')
-    if(active)return
+    if(active||proof&&!checked)return
     async function load(){
       const row=known??await findEntry(binding,()=>live)
       if(!live)return
       if(!row||row.number!==binding.number)throw Error('本次运行已变更，请核对运行历史。')
-      const ref=proof?sealed(proof):reference(row)
-      const facts=row.state==='completed'?checkFacts(ref,await call('report_facts',{reference:ref})):undefined
-      if(proof&&(!facts||proof.metrics_sha256!==(facts as EvidenceRun).metrics_sha256))throw Error('原始指标已变化')
+      const ref=reference(row)
+      const facts=row.state==='completed'?proof??checkFacts(ref,await call('report_facts',{reference:ref})):undefined
+      if(proof&&(!facts||row.row_version!==proof.row_version||row.job_id!==proof.job_id))throw Error('原始指标已变化')
       if(live)set({row,facts})
     }
     void load().catch(e=>{if(live){set(undefined);fail(String(e))}})
     return ()=>{live=false}
-  },[binding.job_id,known?.row_version,active,retry,proof?.result_sha256])
+  },[binding.job_id,known?.row_version,active,retry,proof?.result_sha256,checked])
   const sealing=useRef(false)
   useEffect(()=>{
     if(result?.facts&&!proof&&seal&&!sealing.current){
@@ -75,16 +76,22 @@ export function Result({binding,job,view,control,entries,proof,evidence,focus,se
     return ()=>cancelAnimationFrame(frame)
   },[focus,evidence?.id,evidence?.seq,Boolean(result?.facts),more])
   if(active)return <Progress job={current} number={binding.number} control={control}/>
+  if(evidence&&!checked)return <div className="rp-heading" data-evidence={evidence.seq} data-job={binding.job_id}>
+    <strong>#{binding.number}</strong>{checked===false?'历史快照，原件未复核':'正在复核原件…'}
+    {checked===false&&<button onClick={recheck}>重新核验</button>}
+  </div>
   const row=result?.row,f=result?.facts
-  if(!f||!row)return <div className="rp-heading" data-job={binding.job_id}>
+  if(!f||!row)return <div className="rp-heading" data-evidence={evidence?.seq} data-job={binding.job_id}>
     <strong>#{binding.number}</strong>{error||(!row?'正在核验结果…':row.state==='paused'?'已保存暂停点':row.state==='cancelled'?'计算已停止':'暂无可用结果')}
     {error&&<button onClick={()=>refresh(retry+1)}>重试</button>}
     {row&&<button disabled={!view} onClick={()=>view?.(row)}>在工作台查看</button>}
   </div>
   const m=f.metrics
   const gate=displayGate(f.nu_only_applicability,f.converged,f.physics_ok,f.applicability_ok,f.eligibility,f.diagnostics)
-  return <section data-facts={f.job_id} data-result-id={f.result_id}>
+  const timing=solveLabel(current,f.result_id)
+  return <section data-evidence={evidence?.seq} data-facts={f.job_id} data-result-id={f.result_id}>
     <div className="rp-heading"><h3>#{f.number} · 求解器核验事实</h3>
+      {timing&&<small>{timing}{checked&&' · 原件已复核'}</small>}
       <button data-view disabled={!view} onClick={()=>view?.(row)}>在工作台查看场图<ArrowUpRight/></button>
     </div>
     <div className="rp-facts">

@@ -3,7 +3,7 @@ import {after,test} from 'node:test'
 import assert from 'node:assert/strict'
 import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
-const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
+const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
 const {summarize,isNuRangeLine,displayGate}=await server.ssrLoadModule('/frontend/diagnostics.ts')
 const raw='[water Nu raw] Gyroid: Re source range (90.0, 51000.0) -; view=nu_raw, side=B, stage=main-hv, layout=real-cell(x,y), sample=array(132, 31); finite extrema across observations: min=(9.91870962430605, (0, 30)), max=(1283.8664654884528, (34, 0)) (value, index); worst single snapshot: low=70, high=0, outside=70/4092 (1.71% of sampled values); peak nonfinite in one snapshot=0/4092 (not classified inside range).'

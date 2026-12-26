@@ -6,7 +6,7 @@ from pathlib import Path
 from time import sleep
 
 import installed_checks as win
-from case_roundtrip import MANUAL, READY, capture, dialog, menu
+from case_roundtrip import MANUAL, READY, capture, dialog, menu, single_thread
 from reliability import Desktop
 from test_engine import compare_config
 from tm1.file_io.config_io import load_config
@@ -83,6 +83,49 @@ def compare_run(ui, path, expected):
     return dict(job=job, sha256=sha(path), digest=digest, shape=direct.fields['Ta'].shape,
                 fields=len(saved.fields), design=len(arrays), metrics=len(metrics.metrics),
                 qualification=design['status'], heatUnit=metrics.metrics['Q'].spec.unit)
+
+
+def inlet_and_grid(ui, report):
+    before = set((ui.run / 'jobs').glob('*'))
+    preset(ui, 'air-2d')
+    entry(ui, 'fluid-B')
+    pressure = 'fluid_B.P_in_Pa'
+    raw = '101.32500100'
+    field(ui, pressure, raw)
+    press(ui, '[data-fluid=sco2]')
+    ui.until("q('[data-typical]')&&text('.inlet-fix').includes('10,000 kPa')")
+    current = """q('[data-field="fluid_B.P_in_Pa"]').value"""
+    temperature = """q('[data-field="fluid_B.T_in_K"]').value"""
+    initial = ui.js(temperature)
+    assert ui.js(current) == raw
+    press(ui, '[data-typical]')
+    ui.until(APPLY)
+    assert ui.js(current) == '10000' and ui.js(temperature) == initial
+    press(ui, '[data-undo-typical]')
+    ui.until("q('[data-typical]')")
+    assert ui.js(current) == raw and ui.js(temperature) == initial
+    field(ui, 'fluid_B.T_in_K', '250.00')
+    ui.until("text('.inlet-fix').includes('360 K')&&text('.inlet-fix').includes('10,000 kPa')")
+    press(ui, '[data-typical]')
+    ui.until(APPLY)
+    assert ui.js(current) == '10000' and ui.js(temperature) == '360'
+    press(ui, '[data-cancel]')
+    ui.until(READY)
+    preset(ui, 'shanghai-3d')
+    assert ui.js('grid()') == [53, 24, 24]
+    press(ui, '[data-grid-tier=shanghai-500k]')
+    ui.until(READY+"&&text('[data-grid-mode=manual]').includes('手动锁定 · 500,000 格')")
+    assert ui.js('grid()') == [200, 50, 50]
+    preset(ui, 'air-3d')
+    assert ui.js("!q('dialog')&&!q('[data-grid-tier]')")
+    press(ui, '[data-undo-switch]')
+    ui.until(READY+"&&text('[data-grid-mode=manual]').includes('500,000 格')&&!q('[data-undo-switch]')")
+    assert ui.js('grid()') == [200, 50, 50]
+    ui.js("click('重算推荐')")
+    ui.until(READY+"&&q('[data-grid-mode=auto]')&&grid().join()==='53,24,24'")
+    assert set((ui.run / 'jobs').glob('*')) == before
+    preset(ui, 'shanghai-2d')
+    report['inletAndGrid'] = True
 
 
 def flows(ui, report):
@@ -398,7 +441,8 @@ def main():
     SAMPLES.mkdir(exist_ok=True)
     try:
         ui.start()
-        for check in [flows, dimensions, z_ports, solver, layouts, reconnect]:
+        single_thread(ui)
+        for check in [inlet_and_grid, flows, dimensions, z_ports, solver, layouts, reconnect]:
             print('Check', check.__name__, flush=True)
             check(ui, report)
         report['close'] = ui.stop()

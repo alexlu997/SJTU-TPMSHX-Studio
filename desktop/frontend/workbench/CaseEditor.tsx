@@ -5,7 +5,7 @@ import {gridWarning} from '../Plan'
 import type {Controller} from './useEditor'
 import {
   advanced,axes,clearDepth,destination,dimension,direction,directions,ends,eos,hasDepth,
-  massSides,numeric,optional,portPrefix,regular,sides,span,switchMode,textOf,three,windowMode,
+  fillTypical,undoTypical,massSides,numeric,optional,portPrefix,regular,sides,span,switchMode,textOf,three,windowMode,
   type Group,type Side
 } from './editorModel'
 import './editor.css'
@@ -43,7 +43,7 @@ function Options({name,choices,value,onChange}:{name:string;choices:string[];val
   </div>
 }
 function SideTabs({ui}:Props){
-  return <Options name="流体侧" choices={['流体 A','流体 B']} value={ui.page.side==='A'?0:1}
+  return <Options name="流体侧" choices={sides.map(s=>s+' 侧 · '+fluidNames[ui.trial!.edit.config[`fluid_${s}`].type])} value={ui.page.side==='A'?0:1}
     onChange={i=>ui.setPage({...ui.page,side:sides[i]})}/>
 }
 function Domain({ui}:Props){
@@ -79,12 +79,22 @@ function Fluid({ui}:Props){
     <h4>工质</h4>
     <div className="edit-choice" role="group" aria-label="工质">
       {(['air','water','sco2','co2'] as const).map(type=><button key={type} data-fluid={type} aria-pressed={inlet.type===type}
-        onClick={()=>{if(type!==inlet.type)ui.change(e=>{e.config[name].type=type})}}>{fluidNames[type]}</button>)}
+        onClick={()=>{if(type!==inlet.type)ui.change(e=>{e.config[name].type=type;if(e.undo?.side===side)delete e.undo},revision)}}>{fluidNames[type]}</button>)}
     </div>
     {inlet.type==='sco2'&&<p>入口 280–700 K，绝压 7.9–16 MPa（含端点）。沿程状态也须在物性范围内。</p>}
-    {inlet.type==='co2'&&<p>支持稳定单相液体、气体及超临界状态。饱和、两相和临界点不可用。两侧共用 CO₂ 几何模型。</p>}
+    {inlet.type==='co2'&&<p>支持稳定单相液体、气体及超临界状态。饱和、两相和临界点不可用。两侧将共用 CO₂ 几何模型。</p>}
     <Value ui={ui} path={name+'.P_in_Pa'} label="入口绝对压力" unit="kPa"/>
     <Value ui={ui} path={name+'.T_in_K'} label="入口温度" unit="K"/>
+    {ui.repair?.side===side&&<div className="inlet-fix">
+      <p>{ui.repair.changes.map(f=>f.label).join('，')}{ui.repair.changes.length===1&&
+        (ui.repair.changes[0].path.endsWith('Pa')?'，温度保持不变':'，绝压保持不变')}</p>
+      <button data-typical onClick={()=>ui.change(e=>fillTypical(e,ui.repair!),revision)}>填入典型工况</button>
+    </div>}
+    {edit.undo?.side===side&&<div className="inlet-fix">已填入典型工况
+      <button data-undo-typical onClick={()=>ui.change(undoTypical,revision)}>撤销</button></div>}
+    {!mass&&ui.initial&&ui.initial[name].type!==inlet.type&&ui.initial[name].u_mps===inlet.u_mps&&
+      <p>沿用原入口速度 {inlet.u_mps} m/s，请核对是否适合新工质。</p>}
+    {c.fluid_A.T_in_K===c.fluid_B.T_in_K&&<p>两侧入口同温，请核对换热方向。</p>}
     <h4>入口控制</h4>
     <div className="edit-choice" role="group" aria-label="入口控制">
       {[false,true].map((target,i)=><button key={i} data-flow={target?'mass':'velocity'} aria-pressed={mass===target}
@@ -242,7 +252,7 @@ export function CaseEditor({ui}:Props){
   },[confirm,group,side])
   useEffect(()=>{
     function escape(ev:KeyboardEvent){
-      if(ev.key!=='Escape'||ev.defaultPrevented||document.querySelector('.project .menu'))return
+      if(ev.key!=='Escape'||ev.defaultPrevented||document.querySelector('.project .menu,dialog.rp-modal[open]'))return
       ev.preventDefault()
       if(ui.leave)ui.stay()
       else if(ui.prompt)ui.setPrompt(undefined)
