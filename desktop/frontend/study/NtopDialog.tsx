@@ -84,12 +84,15 @@ export function NtopDialog({study,target,close}:{study:Study;target:ExportTarget
   const [plan,ready]=useState<Preview>(),[receipt,saved]=useState<Receipt>()
   const [error,fail]=useState(''),[status,notify]=useState(''),[saving,setSaving]=useState(false)
   const [revision,bump]=useState(0),ticket=useRef(0)
-  const [queue]=useState(()=>validationQueue(300))
+  const [queue]=useState(()=>validationQueue(180))
+  const immediateRef=useRef(false)
   const runner=useRef(study.run)
   runner.current=study.run
   const max=study.state.caps?.limits.max_export_points??1_000_000
   const savingRef=useRef(false)
-  function invalidate(){
+  function invalidate(immediate=false){
+    queue.cancel()
+    immediateRef.current=immediate
     ticket.current++
     bump(ticket.current)
     ready(undefined);fail('');notify('')
@@ -98,12 +101,14 @@ export function NtopDialog({study,target,close}:{study:Study;target:ExportTarget
   useEffect(()=>{
     const current=revision
     if(current!==ticket.current||savingRef.current)return
+    const immediate=immediateRef.current
+    immediateRef.current=false
     try{
       const grid=counts.map(x=>integer(x,'采样分辨率')) as Grid
       sampleCount(grid,sampling,dimension,max)
       const sample={counts:grid,sampling,extrusion_depth_mm:needDepth?numberInput(depth,'建模拉伸深度'):null}
       notify('等待预览…')
-      return queue.schedule(async()=>{
+      const cancel=queue.schedule(async()=>{
         if(current!==ticket.current)return
         notify('正在核验来源和采样计划…')
         try{
@@ -117,6 +122,8 @@ export function NtopDialog({study,target,close}:{study:Study;target:ExportTarget
           fail(message(e));notify('')
         }
       })
+      if(immediate)queue.flush()
+      return cancel
     }catch(e){fail(message(e));notify('')}
   },[revision,target,max])
   useEffect(()=>{
@@ -146,12 +153,12 @@ export function NtopDialog({study,target,close}:{study:Study;target:ExportTarget
       <p className="st-warn">{target.qualification}</p>
       {receipt?<SavedPackage receipt={receipt} generation={study.state.generation}/>:<>
         <fieldset className="st-sampling" disabled={saving}>
-          <label>采样方式<select value={sampling} onChange={e=>{invalidate();method(e.target.value as Sample['sampling'])}}>
+          <label>采样方式<select value={sampling} onChange={e=>{invalidate(true);method(e.target.value as Sample['sampling'])}}>
             <option value="cell_centres">均分格中心</option><option value="boundaries">含边界</option>
           </select></label>
           {counts.map((value,i)=><label key={i}>{'xyz'[i]} 点数<input inputMode="numeric" value={value}
-            disabled={dimension===2&&i===2} onChange={e=>{invalidate();change(counts.map((n,j)=>i===j?e.target.value:n))}}/></label>)}
-          {needDepth&&<label>建模拉伸深度 mm<input value={depth} inputMode="decimal" onChange={e=>{invalidate();extrude(e.target.value)}}/></label>}
+            disabled={dimension===2&&i===2} onBlur={queue.flush} onChange={e=>{invalidate();change(counts.map((n,j)=>i===j?e.target.value:n))}}/></label>)}
+          {needDepth&&<label>建模拉伸深度 mm<input value={depth} inputMode="decimal" onBlur={queue.flush} onChange={e=>{invalidate();extrude(e.target.value)}}/></label>}
         </fieldset>
         <small>总点数上限 {Math.min(1_000_000,max).toLocaleString('zh-CN')}。{sampling==='cell_centres'?'均分格中心与求解网格中心可能不同，外域面没有采样点。':'有效轴包含两个端点。'}
           {dimension===2&&'二维场在 z = 0 采样，沿 +z 拉伸不改变二维性能口径。'}</small>
@@ -162,9 +169,9 @@ export function NtopDialog({study,target,close}:{study:Study;target:ExportTarget
     </div>
     <div className="st-actions">
       {error?<span role="alert">{error}</span>:<span role="status">{progress}</span>}
-      {!receipt&&!plan&&error&&<button disabled={study.busy} onClick={invalidate}>重新预览</button>}
+      {!receipt&&!plan&&error&&<button disabled={study.busy} onClick={()=>invalidate(true)}>重新预览</button>}
       <button disabled={saving} onClick={close}>{receipt?'完成':'关闭'}</button>
-      {!receipt&&<button className="primary" disabled={saving||!plan||study.blocked} onClick={publish}>选择文件夹并保存</button>}
+      {!receipt&&<button className="primary" disabled={saving||!plan||revision!==ticket.current||study.blocked} onClick={publish}>选择文件夹并保存</button>}
     </div>
   </Modal>
 }

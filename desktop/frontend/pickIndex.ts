@@ -4,79 +4,216 @@ export type PickRay={seq:number;origin:number[];direction:number[];matrix:number
 export type PickResult={face:number;point:number[];weights:number[];distance:number}
 export type PickMessage={vertices:number;indices:number}|{offset:number;chunk:Float32Array|Uint32Array}|'build'|PickRay
 
-// Store each face once. Full triangle bounds also cover faces that span several bins.
+const MAX_BYTES=32*1024*1024
+const MAX_CELL_SPAN=8
+
+// Index each triangle in every grid cell its bounds overlap, and traverse rays with exact 3D DDA.
 export function buildIndex(positions:Float32Array,indices:Uint32Array){
   const count=indices.length/3
-  const n=Math.min(64,Math.max(1,Math.ceil(Math.cbrt(count/12))))
-  const bins=n*n*n
-  const bytes=4*(count+8*bins+1)
-  if(bytes>32*1024*1024)throw Error('拾取索引超出内存上限')
-  const low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity]
-  for(let i=0;i<positions.length;i+=3)for(let d=0;d<3;d++){
-    low[d]=Math.min(low[d],positions[i+d]);high[d]=Math.max(high[d],positions[i+d])
+  let n=Math.min(64,Math.max(1,Math.ceil(Math.cbrt(count/12))))
+  if(4*(count+n*n*n+1)>MAX_BYTES)throw Error('拾取索引超出内存上限')
+  if(!count||!positions.length)return {intersect:()=>undefined as PickResult|undefined,bytes:0}
+
+  let lowX=Infinity,lowY=Infinity,lowZ=Infinity
+  let highX=-Infinity,highY=-Infinity,highZ=-Infinity
+  for(let i=0;i<positions.length;i+=3){
+    const x=positions[i],y=positions[i+1],z=positions[i+2]
+    if(x<lowX)lowX=x; if(x>highX)highX=x
+    if(y<lowY)lowY=y; if(y>highY)highY=y
+    if(z<lowZ)lowZ=z; if(z>highZ)highZ=z
   }
-  const scale=high.map((v,d)=>n/((v-low[d]||1)*3))
-  const offsets=new Uint32Array(bins+1),faces=new Uint32Array(count)
-  const bounds=new Float32Array(6*bins)
-  for(let j=0;j<bounds.length;j+=6){
-    bounds[j]=bounds[j+1]=bounds[j+2]=Infinity
-    bounds[j+3]=bounds[j+4]=bounds[j+5]=-Infinity
-  }
-  function bin(a:number,b:number,c:number){
-    let id=0
-    for(let d=0;d<3;d++){
-      const centroid=(positions[a+d]+positions[b+d]+positions[c+d]-3*low[d])*scale[d]
-      id=id*n+Math.max(0,Math.min(n-1,Math.floor(centroid)))
+  const extX=highX-lowX,extY=highY-lowY,extZ=highZ-lowZ
+  const epsX=extX*1e-6,epsY=extY*1e-6,epsZ=extZ*1e-6
+
+  let nx=1,ny=1,nz=1,bins=1
+  let invX=0,invY=0,invZ=0,cellX=0,cellY=0,cellZ=0
+  let offsets!:Uint32Array,totalRefs=0,overflowCount=0,bytes=0
+
+  while(true){
+    nx=extX>0?n:1; ny=extY>0?n:1; nz=extZ>0?n:1
+    bins=nx*ny*nz
+    invX=extX>0?nx/extX:0; invY=extY>0?ny/extY:0; invZ=extZ>0?nz/extZ:0
+    cellX=extX>0?extX/nx:0; cellY=extY>0?extY/ny:0; cellZ=extZ>0?extZ/nz:0
+    offsets=new Uint32Array(bins+1)
+    totalRefs=0; overflowCount=0
+    for(let f=0;f<count;f++){
+      const o=3*f,a=3*indices[o],b=3*indices[o+1],c=3*indices[o+2]
+      const ax=positions[a],bx=positions[b],cx=positions[c]
+      const ay=positions[a+1],by=positions[b+1],cy=positions[c+1]
+      const az=positions[a+2],bz=positions[b+2],cz=positions[c+2]
+      const minX=ax<bx?(ax<cx?ax:cx):(bx<cx?bx:cx)
+      const maxX=ax>bx?(ax>cx?ax:cx):(bx>cx?bx:cx)
+      const minY=ay<by?(ay<cy?ay:cy):(by<cy?by:cy)
+      const maxY=ay>by?(ay>cy?ay:cy):(by>cy?by:cy)
+      const minZ=az<bz?(az<cz?az:cz):(bz<cz?bz:cz)
+      const maxZ=az>bz?(az>cz?az:cz):(bz>cz?bz:cz)
+      let ix0=0,ix1=0,iy0=0,iy1=0,iz0=0,iz1=0
+      if(nx>1){
+        ix0=Math.floor((minX-lowX-epsX)*invX); if(ix0<0)ix0=0; else if(ix0>=nx)ix0=nx-1
+        ix1=Math.floor((maxX-lowX+epsX)*invX); if(ix1<0)ix1=0; else if(ix1>=nx)ix1=nx-1
+      }
+      if(ny>1){
+        iy0=Math.floor((minY-lowY-epsY)*invY); if(iy0<0)iy0=0; else if(iy0>=ny)iy0=ny-1
+        iy1=Math.floor((maxY-lowY+epsY)*invY); if(iy1<0)iy1=0; else if(iy1>=ny)iy1=ny-1
+      }
+      if(nz>1){
+        iz0=Math.floor((minZ-lowZ-epsZ)*invZ); if(iz0<0)iz0=0; else if(iz0>=nz)iz0=nz-1
+        iz1=Math.floor((maxZ-lowZ+epsZ)*invZ); if(iz1<0)iz1=0; else if(iz1>=nz)iz1=nz-1
+      }
+      const span=(ix1-ix0+1)*(iy1-iy0+1)*(iz1-iz0+1)
+      if(span<=MAX_CELL_SPAN){
+        totalRefs+=span
+        for(let ix=ix0;ix<=ix1;ix++){
+          const bxOff=ix*ny
+          for(let iy=iy0;iy<=iy1;iy++){
+            const byOff=(bxOff+iy)*nz
+            for(let iz=iz0;iz<=iz1;iz++)offsets[byOff+iz+1]++
+          }
+        }
+      }else overflowCount++
     }
-    return id
+    bytes=4*(totalRefs+overflowCount+bins+1)
+    if(bytes<=MAX_BYTES)break
+    if(n===1)throw Error('拾取索引超出内存上限')
+    n=Math.max(1,n>>1)
   }
-  for(let i=0;i<indices.length;i+=3){
-    const a=3*indices[i],b=3*indices[i+1],c=3*indices[i+2],id=bin(a,b,c)
-    offsets[id+1]++
-    for(let d=0;d<3;d++){
-      const j=6*id+d,x=positions[a+d],y=positions[b+d],z=positions[c+d]
-      bounds[j]=Math.min(bounds[j],x,y,z)
-      bounds[j+3]=Math.max(bounds[j+3],x,y,z)
-    }
-  }
-  for(let i=1;i<offsets.length;i++)offsets[i]+=offsets[i-1]
+
+  for(let i=1;i<=bins;i++)offsets[i]+=offsets[i-1]
   const cursor=offsets.slice(0,bins)
-  for(let i=0;i<indices.length;i+=3){
-    const id=bin(3*indices[i],3*indices[i+1],3*indices[i+2])
-    faces[cursor[id]++]=i/3
+  const faces=new Uint32Array(totalRefs)
+  const overflow=new Uint32Array(overflowCount)
+  let ov=0
+  for(let f=0;f<count;f++){
+    const o=3*f,a=3*indices[o],b=3*indices[o+1],c=3*indices[o+2]
+    const ax=positions[a],bx=positions[b],cx=positions[c]
+    const ay=positions[a+1],by=positions[b+1],cy=positions[c+1]
+    const az=positions[a+2],bz=positions[b+2],cz=positions[c+2]
+    const minX=ax<bx?(ax<cx?ax:cx):(bx<cx?bx:cx)
+    const maxX=ax>bx?(ax>cx?ax:cx):(bx>cx?bx:cx)
+    const minY=ay<by?(ay<cy?ay:cy):(by<cy?by:cy)
+    const maxY=ay>by?(ay>cy?ay:cy):(by>cy?by:cy)
+    const minZ=az<bz?(az<cz?az:cz):(bz<cz?bz:cz)
+    const maxZ=az>bz?(az>cz?az:cz):(bz>cz?bz:cz)
+    let ix0=0,ix1=0,iy0=0,iy1=0,iz0=0,iz1=0
+    if(nx>1){
+      ix0=Math.floor((minX-lowX-epsX)*invX); if(ix0<0)ix0=0; else if(ix0>=nx)ix0=nx-1
+      ix1=Math.floor((maxX-lowX+epsX)*invX); if(ix1<0)ix1=0; else if(ix1>=nx)ix1=nx-1
+    }
+    if(ny>1){
+      iy0=Math.floor((minY-lowY-epsY)*invY); if(iy0<0)iy0=0; else if(iy0>=ny)iy0=ny-1
+      iy1=Math.floor((maxY-lowY+epsY)*invY); if(iy1<0)iy1=0; else if(iy1>=ny)iy1=ny-1
+    }
+    if(nz>1){
+      iz0=Math.floor((minZ-lowZ-epsZ)*invZ); if(iz0<0)iz0=0; else if(iz0>=nz)iz0=nz-1
+      iz1=Math.floor((maxZ-lowZ+epsZ)*invZ); if(iz1<0)iz1=0; else if(iz1>=nz)iz1=nz-1
+    }
+    if((ix1-ix0+1)*(iy1-iy0+1)*(iz1-iz0+1)<=MAX_CELL_SPAN){
+      for(let ix=ix0;ix<=ix1;ix++){
+        const bxOff=ix*ny
+        for(let iy=iy0;iy<=iy1;iy++){
+          const byOff=(bxOff+iy)*nz
+          for(let iz=iz0;iz<=iz1;iz++){
+            const id=byOff+iz
+            faces[cursor[id]++]=f
+          }
+        }
+      }
+    }else overflow[ov++]=f
   }
+
+  const padX=extX*1e-5+1e-6,padY=extY*1e-5+1e-6,padZ=extZ*1e-5+1e-6
   function intersect({origin,direction,matrix,clip}:PickRay){
     const world=new Matrix4().fromArray(matrix),local=world.clone().invert()
     const start=new Vector3().fromArray(origin)
     const ray=new Ray(start.clone(),new Vector3().fromArray(direction)).applyMatrix4(local)
-    const o=ray.origin.toArray(),v=ray.direction.toArray()
+    const ox=ray.origin.x,oy=ray.origin.y,oz=ray.origin.z
+    const vx=ray.direction.x,vy=ray.direction.y,vz=ray.direction.z
+
+    // Clip the ray to the padded mesh bounding box before starting DDA.
+    let tEnter=0,tLeave=Infinity
+    if(vx===0){
+      if(ox<lowX-padX||ox>highX+padX)return undefined
+    }else{
+      const l=(lowX-padX-ox)/vx,h=(highX+padX-ox)/vx
+      tEnter=Math.max(tEnter,Math.min(l,h)); tLeave=Math.min(tLeave,Math.max(l,h))
+      if(tLeave<tEnter)return undefined
+    }
+    if(vy===0){
+      if(oy<lowY-padY||oy>highY+padY)return undefined
+    }else{
+      const l=(lowY-padY-oy)/vy,h=(highY+padY-oy)/vy
+      tEnter=Math.max(tEnter,Math.min(l,h)); tLeave=Math.min(tLeave,Math.max(l,h))
+      if(tLeave<tEnter)return undefined
+    }
+    if(vz===0){
+      if(oz<lowZ-padZ||oz>highZ+padZ)return undefined
+    }else{
+      const l=(lowZ-padZ-oz)/vz,h=(highZ+padZ-oz)/vz
+      tEnter=Math.max(tEnter,Math.min(l,h)); tLeave=Math.min(tLeave,Math.max(l,h))
+      if(tLeave<tEnter)return undefined
+    }
+
     const a=new Vector3(),b=new Vector3(),c=new Vector3(),point=new Vector3(),p=new Vector3(),weights=new Vector3()
-    let best:PickResult|undefined
-    outer:for(let i=0;i<bins;i++){
-      if(offsets[i]===offsets[i+1])continue
-      let enter=0,leave=Infinity
-      for(let d=0;d<3;d++){
-        const lo=bounds[6*i+d]-o[d],hi=bounds[6*i+d+3]-o[d]
-        if(v[d]===0){
-          if(lo>0||hi<0)continue outer
-        }else{
-          const l=lo/v[d],h=hi/v[d]
-          enter=Math.max(enter,Math.min(l,h));leave=Math.min(leave,Math.max(l,h))
-          if(leave+Number.EPSILON*Math.max(1,enter)<enter)continue outer
-        }
-      }
-      for(let j=offsets[i];j<offsets[i+1];j++){
-        const face=faces[j],offset=3*face
-        a.fromArray(positions,3*indices[offset]);b.fromArray(positions,3*indices[offset+1]);c.fromArray(positions,3*indices[offset+2])
-        if(!ray.intersectTriangle(a,b,c,false,point))continue
-        p.copy(point).applyMatrix4(world)
-        const distance=start.distanceTo(p)
-        if(best&&(distance>best.distance||distance===best.distance&&face>=best.face))continue
-        const result=p.toArray()
-        p.applyMatrix4(local)
-        if(Math.fround(p.x*clip[0]+p.y*clip[1]+p.z*clip[2])+clip[3]<0)continue
-        Triangle.getBarycoord(point,a,b,c,weights)
-        best={distance,point:result,face,weights:weights.toArray()}
+    const c0=clip[0],c1=clip[1],c2=clip[2],c3=clip[3]
+    let best:PickResult|undefined,bestT=Infinity
+
+    function testFace(face:number){
+      const offset=3*face
+      a.fromArray(positions,3*indices[offset])
+      b.fromArray(positions,3*indices[offset+1])
+      c.fromArray(positions,3*indices[offset+2])
+      if(!ray.intersectTriangle(a,b,c,false,point))return
+      p.copy(point).applyMatrix4(world)
+      const distance=start.distanceTo(p)
+      if(best&&(distance>best.distance||distance===best.distance&&face>=best.face))return
+      const result=p.toArray()
+      p.applyMatrix4(local)
+      if(Math.fround(p.x*c0+p.y*c1+p.z*c2)+c3<0)return
+      Triangle.getBarycoord(point,a,b,c,weights)
+      best={distance,point:result,face,weights:weights.toArray()}
+      bestT=point.distanceTo(ray.origin)
+    }
+
+    for(let i=0;i<overflowCount;i++)testFace(overflow[i])
+
+    const px=ox+tEnter*vx,py=oy+tEnter*vy,pz=oz+tEnter*vz
+    let ix=0,iy=0,iz=0
+    if(nx>1){ix=Math.floor((px-lowX)*invX); if(ix<0)ix=0; else if(ix>=nx)ix=nx-1}
+    if(ny>1){iy=Math.floor((py-lowY)*invY); if(iy<0)iy=0; else if(iy>=ny)iy=ny-1}
+    if(nz>1){iz=Math.floor((pz-lowZ)*invZ); if(iz<0)iz=0; else if(iz>=nz)iz=nz-1}
+
+    let stepX=0,tMaxX=Infinity,tDeltaX=Infinity
+    if(vx>0&&nx>1){stepX=1; tMaxX=(lowX+(ix+1)*cellX-ox)/vx; tDeltaX=cellX/vx}
+    else if(vx<0&&nx>1){stepX=-1; tMaxX=(lowX+ix*cellX-ox)/vx; tDeltaX=-cellX/vx}
+
+    let stepY=0,tMaxY=Infinity,tDeltaY=Infinity
+    if(vy>0&&ny>1){stepY=1; tMaxY=(lowY+(iy+1)*cellY-oy)/vy; tDeltaY=cellY/vy}
+    else if(vy<0&&ny>1){stepY=-1; tMaxY=(lowY+iy*cellY-oy)/vy; tDeltaY=-cellY/vy}
+
+    let stepZ=0,tMaxZ=Infinity,tDeltaZ=Infinity
+    if(vz>0&&nz>1){stepZ=1; tMaxZ=(lowZ+(iz+1)*cellZ-oz)/vz; tDeltaZ=cellZ/vz}
+    else if(vz<0&&nz>1){stepZ=-1; tMaxZ=(lowZ+iz*cellZ-oz)/vz; tDeltaZ=-cellZ/vz}
+
+    // Step across grid cells along the ray in non-decreasing t order (Amanatides-Woo 3D DDA).
+    while(true){
+      const id=(ix*ny+iy)*nz+iz
+      for(let j=offsets[id],end=offsets[id+1];j<end;j++)testFace(faces[j])
+      const stop=best?Math.min(tLeave,bestT*(1+1e-5)+1e-6):tLeave
+      if(tMaxX<=tMaxY&&tMaxX<=tMaxZ){
+        if(tMaxX>stop)break
+        ix+=stepX
+        if(ix<0||ix>=nx)break
+        tMaxX+=tDeltaX
+      }else if(tMaxY<=tMaxZ){
+        if(tMaxY>stop)break
+        iy+=stepY
+        if(iy<0||iy>=ny)break
+        tMaxY+=tDeltaY
+      }else{
+        if(tMaxZ>stop)break
+        iz+=stepZ
+        if(iz<0||iz>=nz)break
+        tMaxZ+=tDeltaZ
       }
     }
     return best

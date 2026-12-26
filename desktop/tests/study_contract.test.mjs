@@ -117,3 +117,24 @@ test('read-only attempts pin the projection across pages, including empty and fa
   await connect(()=>page([rows[0]]))
   await assert.rejects(api.readView(31,item,null,()=>true),/证据/)
 })
+
+test('readView streams validated first-screen pages via onProgress without waiting for all pages',async()=>{
+  const c1='1'.repeat(64),c2='2'.repeat(64)
+  const pages=[
+    {items:rows.slice(0,3),next_cursor:c1},
+    {items:rows.slice(3,6),next_cursor:c2},
+    {items:rows.slice(6),next_cursor:null},
+  ]
+  let idx=0
+  const snapshots=[]
+  await connect(()=>ok({...view,rows:pages[idx++]}))
+  const final=await api.readView(31,view.item,null,()=>true,(partial,loadingMore)=>{
+    snapshots.push({count:partial.rows.items.length,loadingMore,hasNext:!!partial.rows.next_cursor})
+  })
+  assert.deepEqual(snapshots,[
+    {count:3,loadingMore:true,hasNext:true},
+    {count:6,loadingMore:true,hasNext:true},
+  ])
+  assert.equal(final.rows.items.length,rows.length)
+  assert.equal(final.rows.next_cursor,null)
+})

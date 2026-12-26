@@ -1,4 +1,4 @@
-import {Activity, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react'
+import {Activity, lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {flushSync} from 'react-dom'
 import {createRoot} from 'react-dom/client'
 import {CircleAlert, PanelRight, PauseCircle, X} from 'lucide-react'
@@ -27,6 +27,7 @@ import {useReport} from './report/useReport'
 import {Shell} from './report/Shell'
 import {Drawer} from './Drawer'
 import {useFieldGroups} from './fieldGroups'
+import {clearMeshCache} from './mesh'
 import './theme.css'
 import {checkLoad, useStudy, type LoadGuard} from './study/state'
 import {Modal} from './study/StudyHistory'
@@ -215,15 +216,16 @@ function App() {
     document.addEventListener('visibilitychange',invalidate)
     return ()=>{window.removeEventListener('blur',invalidate);document.removeEventListener('visibilitychange',invalidate)}
   },[mode,tab])
-  useLayoutEffect(()=>{
-    function shortcut(e:KeyboardEvent){
-      if(e.defaultPrevented||mode==='study'||actionFor(e,!!tab||choosing||!!pending||!!drawer||project||editing)!=='settings'||modalOpen())return
-      e.preventDefault()
-      setTab(mode==='workbench'?'compute':'models')
-    }
-    window.addEventListener('keydown',shortcut)
-    return ()=>window.removeEventListener('keydown',shortcut)
+  const onSettingsKey=useEffectEvent((e:KeyboardEvent)=>{
+    if(e.defaultPrevented||mode==='study'||actionFor(e,!!tab||choosing||!!pending||!!drawer||project||editing)!=='settings'||modalOpen())return
+    e.preventDefault()
+    setTab(mode==='workbench'?'compute':'models')
   })
+  useLayoutEffect(()=>{
+    if(mode==='study')return
+    window.addEventListener('keydown',onSettingsKey)
+    return ()=>window.removeEventListener('keydown',onSettingsKey)
+  },[mode==='study'])
   const locked = occupied || paused
 
   useLayoutEffect(()=>{
@@ -235,6 +237,7 @@ function App() {
   }
 
   function setup(keepRail=false) {
+    clearMeshCache()
     setStudyLock(undefined)
     read.current++
     setLoadingResult(undefined)
@@ -316,6 +319,7 @@ function App() {
   useEffect(() => {
     const lost = (e: Event) => {
       epoch.current++
+      clearMeshCache()
       setNtop(undefined)
       replaceStudy(undefined)
       setApplying(false)
@@ -673,13 +677,17 @@ function App() {
     }catch(e){if(ticket===read.current)showIssue(String(e))}
     finally{if(current===epoch.current)setChoosing(false)}
   }
-  useLayoutEffect(()=>{
-    if(mode!=='workbench'||tab||studyLock||ntop)return
+  const workbenchKeyActive=mode==='workbench'&&!tab&&!studyLock&&!ntop
+  const onWorkbenchKey=useEffectEvent((e:KeyboardEvent)=>{
     const keys=workbenchKeys(!!session&&!selection&&!detail&&!loadingResult&&!locked&&ready&&!rail.error.includes('history.corrupt'),
       ()=>void execute(),()=>guard(()=>void file(true)))
-    window.addEventListener('keydown',keys)
-    return ()=>window.removeEventListener('keydown',keys)
+    keys(e)
   })
+  useLayoutEffect(()=>{
+    if(!workbenchKeyActive)return
+    window.addEventListener('keydown',onWorkbenchKey)
+    return ()=>window.removeEventListener('keydown',onWorkbenchKey)
+  },[workbenchKeyActive])
   const [receipt,announce]=useState('')
   useLayoutEffect(()=>announce(''),[selection])
   const capture=useRef<(()=>HTMLCanvasElement)|null>(null)

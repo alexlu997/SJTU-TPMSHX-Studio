@@ -47,6 +47,29 @@ export function startEdit(config:Case,manual:boolean):Edit {
   }
   return {config:structuredClone(config),raw:{},errors:{},manual,full}
 }
+
+// Shallow-copy mutable editor sections instead of deep-cloning untouched trees on every keystroke.
+export function cloneEdit(e:Edit):Edit {
+  const c=e.config
+  return {
+    ...e,
+    config:{
+      ...c,
+      geometry:{...c.geometry},
+      fluid_A:{...c.fluid_A},
+      fluid_B:{...c.fluid_B},
+      bc_A:{...c.bc_A},
+      bc_B:{...c.bc_B},
+      solver:{...c.solver},
+      flags:{...c.flags},
+      extrap:{...c.extrap},
+    },
+    raw:{...e.raw},
+    errors:{...e.errors},
+    full:{...e.full},
+    ...(e.undo?{undo:{side:e.undo.side,fields:e.undo.fields.slice()}}:{}),
+  }
+}
 function forget(e:Edit,field:string){
   delete e.raw[field]
   delete e.errors[field]

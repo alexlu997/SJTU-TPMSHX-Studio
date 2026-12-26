@@ -12,9 +12,10 @@ type Props={
   docId?:string
   settings:()=>void
   choose:(service:Service)=>Promise<boolean>
+  registerFlush?:(fn?:()=>Promise<boolean>|undefined)=>void
 }
 
-export function ModelPopover({data,busy,docId,settings,choose}:Props){
+export function ModelPopover({data,busy,docId,settings,choose,registerFlush}:Props){
   const current=data?.services.find(p=>p.service.provider_id===data.active)
   const service=current?.service
   const ready=!!current?.mask&&!!service?.model
@@ -44,12 +45,22 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
     const idx=resolved?.index??0
     latestIdxRef.current=idx;setPreviewIdx(idx)
   }
+  function closePopover(focusTrigger=false){
+    void commit.flush()
+    setOpen(false)
+    if(focusTrigger)triggerRef.current?.focus()
+  }
+  useLayoutEffect(()=>{
+    registerFlush?.(()=>commit.flush())
+    return ()=>registerFlush?.(undefined)
+  },[registerFlush,commit])
   useLayoutEffect(()=>{
     rollback()
     return commit.cancel
-  },[service?.provider_id,service?.model,service?.protocol,activeModel?.reasoning_effort,resolved?.index,docId,open,view,restricted])
+  },[service?.provider_id,service?.model,service?.protocol,activeModel?.reasoning_effort,resolved?.index,docId,restricted])
 
   useEffect(()=>{
+    void commit.flush()
     setOpen(false)
   },[docId])
 
@@ -83,13 +94,12 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
     if(!open)return
     const onPointerDown=(e:PointerEvent)=>{
       const target=e.target as Node
-      if(!popoverRef.current?.contains(target)&&!triggerRef.current?.contains(target))setOpen(false)
+      if(!popoverRef.current?.contains(target)&&!triggerRef.current?.contains(target))closePopover()
     }
     const onKeyDown=(e:KeyboardEvent)=>{
       if(e.key==='Escape'){
         e.preventDefault()
-        setOpen(false)
-        triggerRef.current?.focus()
+        closePopover(true)
       }
     }
     window.addEventListener('pointerdown',onPointerDown)
@@ -109,7 +119,7 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
   const stops=profile?.stops??[]
   const clampedIdx=stops.length?Math.max(0,Math.min(previewIdx,stops.length-1)):0
   const previewStop=stops[clampedIdx]
-  const displayStop=resolved?.specified?resolved.stop:undefined
+  const displayStop=(open&&showEffort&&(dragging||commit.pending())?previewStop:undefined)??(resolved?.specified?resolved.stop:undefined)
   const ratio=stops.length>1?clampedIdx/(stops.length-1):0
 
   function commitEffort(idx:number,immediate=false){
@@ -120,7 +130,7 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
     const changed=activeModel?.reasoning_effort!==stop.value||!resolved?.specified
     if(!changed)return
     const models=service.models.map(m=>m.id===service.model?{...m,reasoning:true,reasoning_effort:stop.value as ReasoningEffort}:m)
-    commit.submit(()=>choose({...service,models}),rollback,immediate)
+    void commit.submit(()=>choose({...service,models}),rollback,immediate)
   }
 
   const configuredProviders=(data?.services??[]).filter(p=>p.mask&&p.service.models.length>0)
@@ -131,7 +141,7 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
       data-open={open||undefined} aria-expanded={open} aria-haspopup="dialog"
       disabled={busy}
       title={`${service.display_name} · ${modelLabel}${displayStop?' · '+displayStop.label:''}`}
-      onClick={()=>setOpen(v=>!v)}>
+      onClick={()=>{if(open)closePopover();else setOpen(true)}}>
       <i/>
       <span className="rp-pill-name">{modelLabel}</span>
       {restricted?<em className="rp-pill-effort">工具受限</em>:resolved&&<em className="rp-pill-effort" data-effort-label>{displayStop?.short??'未指定'}</em>}
@@ -142,12 +152,12 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
       style={pos?{left:pos.left,top:pos.top}:{visibility:'hidden'}}>
       {restricted&&<p role="status" className="rp-effort-warn">
         <span>{capability.reason||'当前模型不能使用工具'} {capability.fix_hint}</span>
-        <button onClick={()=>{setOpen(false);settings()}}>去设置</button>
+        <button onClick={()=>{closePopover();settings()}}>去设置</button>
       </p>}
       {view==='effort'&&profile&&previewStop?<>
         <div className="rp-effort-head">
           <strong className="rp-effort-title" data-effort-title>{previewStop.label}</strong>
-          <button type="button" className="rp-effort-model" data-open-models onClick={()=>setView('models')}>
+          <button type="button" className="rp-effort-model" data-open-models onClick={()=>{void commit.flush();setView('models')}}>
             <span>{modelLabel}</span><ChevronRight size={14}/>
           </button>
         </div>
@@ -182,6 +192,7 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
               setDragging(false)
               commitEffort(latestIdxRef.current,true)
             }}
+            onBlur={()=>{if(!draggingRef.current)void commit.flush()}}
             onPointerCancel={rollback}
             onLostPointerCapture={()=>{if(draggingRef.current)rollback()}}/>
         </div>
@@ -191,7 +202,7 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
         </div>
         {protocolIssue?<p className="rp-effort-warn">
           <span>需 OpenAI Responses 协议</span>
-          <button type="button" onClick={()=>{setOpen(false);settings()}}>去切换</button>
+          <button type="button" onClick={()=>{closePopover();settings()}}>去切换</button>
         </p>:resolved?.legacyConflict?<p className="rp-effort-note">
           原配置「{resolved.legacyConflict}」不适用当前协议，请重选
         </p>:null}
@@ -224,7 +235,7 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
         </div>
       </>}
       <div className="rp-popover-foot">
-        <button type="button" className="rp-popover-settings" data-settings="model" onClick={()=>{setOpen(false);settings()}}>
+        <button type="button" className="rp-popover-settings" data-settings="model" onClick={()=>{closePopover();settings()}}>
           <Settings2 size={14}/>模型与密钥设置…
         </button>
       </div>

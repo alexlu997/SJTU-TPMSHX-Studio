@@ -581,21 +581,24 @@ aside {
 .port-bar.y_min {bottom: -6px; height: 4px;}
 .port-bar.y_max {top: -6px; height: 4px;}
 .cursor {inset: 0; overflow: hidden;}
-.cursor:before, .cursor:after {content: ''; background: #fffc; box-shadow: 0 0 2px #142033be;}
-.cursor:before {left: var(--x); height: 100%; width: 1px;}
-.cursor:after {top: var(--y); height: 1px; width: 100%;}
+.cursor:before, .cursor:after {content: ''; top: 0; left: 0; background: #fffc; box-shadow: 0 0 2px #142033be; will-change: transform;}
+.cursor:before {height: 100%; width: 1px; transform: translate3d(var(--cx, 0px), 0, 0);}
+.cursor:after {height: 1px; width: 100%; transform: translate3d(0, var(--cy, 0px), 0);}
 .cursor span {
-  top: calc(var(--y) + 6px);
-  left: calc(var(--x) + 6px);
+  top: 0;
+  left: 0;
   padding: 3px 6px;
   font: 12px var(--font-mono);
   white-space: nowrap;
   background: #142033e0;
   color: white;
   border-radius: 4px;
+  will-change: transform;
+  transform: translate3d(calc(var(--cx, 0px) + 6px), calc(var(--cy, 0px) + 6px), 0);
 }
-.cursor[data-flip=true] span {left: auto; right: calc(100% - var(--x) + 6px);}
-.cursor[data-above=true] span {top: auto; bottom: calc(100% - var(--y) + 6px);}
+.cursor[data-flip=true] span {transform: translate3d(calc(var(--cx, 0px) - 100% - 6px), calc(var(--cy, 0px) + 6px), 0);}
+.cursor[data-above=true] span {transform: translate3d(calc(var(--cx, 0px) + 6px), calc(var(--cy, 0px) - 100% - 6px), 0);}
+.cursor[data-flip=true][data-above=true] span {transform: translate3d(calc(var(--cx, 0px) - 100% - 6px), calc(var(--cy, 0px) - 100% - 6px), 0);}
 .probe {
   position: absolute;
   transform: translate(-50%, -50%);

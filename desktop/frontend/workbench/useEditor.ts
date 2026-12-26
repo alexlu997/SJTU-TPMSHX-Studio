@@ -3,7 +3,7 @@ import {gridErrorMessage} from '../Plan'
 import {validationQueue,applyIntent} from './validation'
 import {call,preview,resolveFlow,type Flows,type Validated} from '../bridge'
 import type {Case,Session} from '../data'
-import {typical,fillTypical,type Repair,firstProblem,gridKey,hasDepth,massSides,mergeCounts,startEdit,type Edit,type Page,type Problem} from './editorModel'
+import {cloneEdit,typical,fillTypical,type Repair,firstProblem,gridKey,hasDepth,massSides,mergeCounts,startEdit,type Edit,type Page,type Problem} from './editorModel'
 import type {useDraft} from './useDraft'
 
 type Trial={edit:Edit;revision:number}
@@ -21,7 +21,7 @@ export function useEditor(parent:Parent,session?:Session){
   const [prompt,setPrompt]=useState<Prompt>()
   const [leave,setLeave]=useState<Leave>()
   const [saving,setSaving]=useState(false)
-  const start=useRef<{entry:string;scroll:number;config:Case}|undefined>(undefined)
+  const start=useRef<{entry:string;scroll:number;config:Case;json:string}|undefined>(undefined)
   const recommendation=useRef<{key:string;config:Case}|undefined>(undefined)
   const [queue]=useState(validationQueue),[intent]=useState(applyIntent)
   const [waiting,setWaiting]=useState(false)
@@ -41,14 +41,14 @@ export function useEditor(parent:Parent,session?:Session){
   function open(page:Page,entry:string){
     const config=parent.snapshot?.config
     if(!config||trial)return
-    start.current={config,entry,scroll:document.querySelector('aside .scroll')!.scrollTop}
+    start.current={config,json:JSON.stringify(config),entry,scroll:document.querySelector('aside .scroll')!.scrollTop}
     recommendation.current={key:gridKey(config),config}
     setPage(page)
     update(startEdit(config,parent.manual))
   }
   function change(fn:(edit:Edit)=>void,expected?:number){
     if(!latest.current||saving||leave||expected!==undefined&&latest.current.revision!==expected)return
-    const edit=structuredClone(latest.current.edit)
+    const edit=cloneEdit(latest.current.edit)
     fn(edit)
     update(edit)
   }
@@ -61,7 +61,7 @@ export function useEditor(parent:Parent,session?:Session){
   const repair=local?suggest(local.field):failure?.generation===generation?failure?.repair:undefined
   const current=parent.snapshot&&ready&&ready.generation===generation&&ready.snapshot.revision===trial?.revision?ready:undefined
   const display=ready?.generation===generation?ready?.snapshot:parent.display
-  const dirty=!!trial&&(!!local||JSON.stringify(trial.edit.config)!==JSON.stringify(start.current?.config))
+  const dirty=!!trial&&(!!local||JSON.stringify(trial.edit.config)!==start.current?.json)
 
   useEffect(()=>{
     if(!trial||generation===undefined||firstProblem(trial.edit))return
@@ -96,7 +96,7 @@ export function useEditor(parent:Parent,session?:Session){
         let repair=suggest(field)
         if(repair&&repair.changes.length===1){
           // Check for a second invalid inlet field without replacing the trial preview.
-          const probe=structuredClone(edit)
+          const probe=cloneEdit(edit)
           fillTypical(probe,repair)
           try{await resolveFlow(revision,probe.config,false)}
           catch(next){repair=suggest(field,fieldOf(next))}

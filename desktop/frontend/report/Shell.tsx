@@ -115,12 +115,6 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
     if(saved.follow)el.scrollTop=el.scrollHeight
   },[task?.key,doc?.id])
   useLayoutEffect(()=>{enqueue([]);enter(false);warn('')},[doc?.id,session?.generation])
-  useLayoutEffect(()=>{
-    if(session?.workspace_mode!=='test')return
-    const el=log.current
-    if(el)Object.defineProperty(el,'decodeStatus',{configurable:true,get:()=>({
-      bytes:figures.bytes,slots:figures.size,peakBytes:figures.peakBytes,peakSlots:figures.peakSlots})})
-  })
   const channel=useMemo(()=>({records,queue,request,cancel,hash:doc?.hash??'',enabled:!!session&&!busy&&!flow.card&&!flow.sweepCard&&!flow.sweepBusy&&!locked&&!head?.inspect,inspect:!!session&&!busy&&!locked}),
     [records,queue,doc,session,busy,flow.card,flow.sweepCard,flow.sweepBusy,locked])
   const preferences=useMemo<Preferences>(()=>new Map(),[doc?.id,session?.generation])
@@ -148,6 +142,12 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
     ?flow.contextStats.memory_enabled&&flow.contextStats.memory_bytes>0&&!flow.contextStats.memory_warning
     :flow.memory?.enabled&&flow.memory.health==='ok'&&flow.memory.content.trim().length>0)
   const home=!blocks.length&&!stream&&!strip
+  useLayoutEffect(()=>{
+    if(session?.workspace_mode!=='test')return
+    const el=log.current
+    if(el)Object.defineProperty(el,'decodeStatus',{configurable:true,get:()=>({
+      bytes:figures.bytes,slots:figures.size,peakBytes:figures.peakBytes,peakSlots:figures.peakSlots})})
+  },[session?.workspace_mode,home])
   useLayoutEffect(()=>{
     const el=log.current
     if(!el)return
@@ -283,7 +283,7 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
     }
     if(block.kind==='binding'){
       if(index.requests.has(block.binding.request_id)||index.jobs.has(block.binding.job_id))return null
-      const bindingSet=sets.find(s=>s.origin==='binding'&&s.runs[0].job_id===block.binding.job_id)
+      const bindingSet=index.bindingByJob.get(block.binding.job_id)
       return <Result key={doc?.id+':'+key+':'+(bindingSet?.id??'')}
         evidence={bindingSet} checked={bindingSet&&checked[evidenceKey(bindingSet)]} recheck={retry}
         proof={bindingSet?.runs[0]}
@@ -294,7 +294,7 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
       const activeSweepCard=flow.sweepCard&&doc&&flow.sweepCard.hash===doc.hash&&flow.sweepCard.sweep.sweep_id===block.data.sweep_id?flow.sweepCard:undefined
       return <Sweep preferences={preferences} key={key} proposed={block.data} approved={block.approved} card={activeSweepCard}
         runtime={flow.sweepRuntime} reading={readings[block.data.sweep_id]} inspect={review}
-        sources={sets.filter(set=>index.owner.get(set.seq)===block.data.sweep_id)} focus={focus}
+        sources={index.setsBySweep.get(block.data.sweep_id)??noSets} focus={focus}
         retry={invalidate} flow={flow} locked={locked} canChat={canChat}/>
     }
     if(block.kind==='compaction'){
@@ -311,7 +311,8 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
     return <div key={key} data-speech={block.kind} data-sources={sources}>{block.kind==='assistant'&&<small>AI 文本 · 未核验</small>}{block.segments?.map((part,j)=>{
       if('text' in part)return part.text
       const link=part.reference
-      const set=sets.find(s=>s.seq===link.seq&&s.seq<key&&checked[evidenceKey(s)])
+      const candidate=index.bySeq.get(link.seq)
+      const set=candidate&&candidate.seq<key&&checked[evidenceKey(candidate)]?candidate:undefined
       const sweep=set&&index.owner.get(set.seq)
       const projection=sweep&&readings[sweep]?.view
       const point=projection&&verifiedPoints(projection).find(p=>p.sample.source.seq===link.seq)

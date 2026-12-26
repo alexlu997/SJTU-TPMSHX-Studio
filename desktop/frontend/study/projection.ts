@@ -1,4 +1,4 @@
-import type {Check, Choice, Dot, Grid, Key, Kind, Mode, Pick, Preview, Receipt, Ref, Row, Sample, Source, State, Track, View, XY} from './types'
+import type {Check, Choice, Dot, Grid, Key, Kind, Mode, Pick, Preview, Receipt, Ref, Row, Sample, Search, Source, State, Track, View, XY} from './types'
 
 export const phases:Record<State,string> = {
   submitted:'已受理',running:'执行中',stopping:'正在停止',settling:'正在收尾',publishing:'正在发布',
@@ -9,6 +9,7 @@ export const tasks:Record<Kind,string> = {
   fine:'三维复核',resume:'继续优化',load:'载入构型',preview:'预览逆向包',export:'生成逆向包'
 }
 export const goals:Record<Mode,string> = {pareto_q_dp:'换热与压降',min_mass:'最小质量',min_volume:'最小体积'}
+export const methods:Record<Search['method'],string> = {sobol:'Sobol 采样',qlognehvi:'qLogNEHVI',qlognei:'qLogNEI'}
 export const checks:Record<Check,string> = {
   pending_fine_check:'待精细复核',passed_formal:'正式复核通过',passed_exploration:'探索复核通过',
   flipped:'复核翻转',fine_failed_physical:'精网格物理核查失败',fine_missing_or_corrupt:'复核证据缺失或损坏',

@@ -1,5 +1,5 @@
 import {colorIndex,extent,type Limits} from './colormaps'
-import {idx,weights,span,type Field} from './data'
+import {weights,span,type Field} from './data'
 import {fieldCodes} from './recolor'
 
 export const quantities={temperature:'温度',pressure:'压力',speed:'速度'}
@@ -10,45 +10,74 @@ export const codes={temperature:fieldCodes,pressure:['P_report_A','P_report_B'],
 export const units={temperature:'K',pressure:'kPa',speed:'m/s'}
 export const displayed=(q:Quantity,v:number)=>q==='pressure'?v/1000:v
 
-// Cache both axis plans and two interpolated rows per active canvas.
+// Cache rounded cell edges eagerly and construct bilinear weights lazily only when smooth mode runs.
 export function rasterPlan(f:Field,w:number,h:number){
-  const [x,y]=f.axes,L=span(x),H=span(y),nz=f.shape[2]??1
-  const xx=Array.from({length:w},(_,i)=>weights(x,x[0]+L*(i+.5)/w))
-  const yy=Array.from({length:h},(_,j)=>weights(y,y[0]+H*(1-(j+.5)/h)))
-  const rows=[new Float64Array(w),new Float64Array(w)]
+  const [x,y]=f.axes,L=span(x),H=span(y),nz=f.shape[2]??1,stride=f.shape[1]*nz
   const ux=x.map(v=>Math.round((v-x[0])/L*w)),uy=y.map(v=>Math.round((1-(v-y[0])/H)*h))
+  let interp:{
+    xxLo:Int32Array;xxHi:Int32Array;xxT:Float64Array
+    yyLo:Int32Array;yyHi:Int32Array;yyT:Float64Array
+    rows:[Float64Array,Float64Array]
+  }|undefined
   function smooth(k:number,a:Float64Array,limits:Limits,lut:Uint32Array,pixels:Uint32Array){
+    if(!interp){
+      const xxLo=new Int32Array(w),xxHi=new Int32Array(w),xxT=new Float64Array(w)
+      for(let i=0;i<w;i++){
+        const p=weights(x,x[0]+L*(i+.5)/w)
+        xxLo[i]=p.lo*stride; xxHi[i]=p.hi*stride; xxT[i]=p.t
+      }
+      const yyLo=new Int32Array(h),yyHi=new Int32Array(h),yyT=new Float64Array(h)
+      for(let j=0;j<h;j++){
+        const p=weights(y,y[0]+H*(1-(j+.5)/h))
+        yyLo[j]=p.lo; yyHi[j]=p.hi; yyT[j]=p.t
+      }
+      interp={xxLo,xxHi,xxT,yyLo,yyHi,yyT,rows:[new Float64Array(w),new Float64Array(w)]}
+    }
+    const {xxLo,xxHi,xxT,yyLo,yyHi,yyT,rows}=interp
     const keys=[-1,-1]
     function row(j:number){
       const slot=j&1,out=rows[slot]
       if(keys[slot]!==j){
         keys[slot]=j
-        const base=j*nz+k,stride=f.shape[1]*nz
+        const base=j*nz+k
         for(let i=0;i<w;i++){
-          const {lo,hi,t}=xx[i]
-          out[i]=a[base+lo*stride]*(1-t)+a[base+hi*stride]*t
+          const t=xxT[i]
+          out[i]=a[base+xxLo[i]]*(1-t)+a[base+xxHi[i]]*t
         }
       }
       return out
     }
+    const loLim=limits[0],hiLim=limits[1],constant=hiLim===loLim,spanLim=hiLim-loLim
+    const flatColor=constant?lut[128]:0
     let offset=0
-    for(const {lo,hi,t} of yy){
-      const lower=row(lo),upper=row(hi)
-      for(let i=0;i<w;i++)pixels[offset++]=lut[colorIndex(lower[i]*(1-t)+upper[i]*t,limits)]
+    for(let j=0;j<h;j++){
+      const lower=row(yyLo[j]),upper=row(yyHi[j]),t=yyT[j],om=1-t
+      if(constant){
+        pixels.fill(flatColor,offset,offset+w)
+        offset+=w
+      }else{
+        for(let i=0;i<w;i++){
+          const v=lower[i]*om+upper[i]*t
+          const norm=(v-loLim)/spanLim
+          const c=norm<=0?0:norm>=1?255:Math.round(255*norm)
+          pixels[offset++]=lut[c]
+        }
+      }
     }
   }
-  return {smooth,ux,uy}
+  return {smooth,ux,uy,get hasSmooth(){return !!interp}}
 }
 
 // Round each physical edge once. Copy the first pixel row of each cell strip.
 export function rasterCells(f:Field,k:number,values:Float64Array,limits:Limits,lut:Uint32Array,
   pixels:Uint32Array,w:number,h:number,plan=rasterPlan(f,w,h)){
-  const {ux,uy}=plan
-  for(let j=0;j<f.shape[1];j++){
+  const {ux,uy}=plan,nx=f.shape[0],ny=f.shape[1],nz=f.shape[2]??1,stride=ny*nz,zOff=f.shape.length===2?0:k
+  for(let j=0;j<ny;j++){
     const start=uy[j+1]*w,end=uy[j]*w
     if(start===end)continue
-    for(let i=0;i<f.shape[0];i++){
-      pixels.fill(lut[colorIndex(values[idx(f,[i,j,k])],limits)],start+ux[i],start+ux[i+1])
+    const rowBase=j*nz+zOff
+    for(let i=0;i<nx;i++){
+      pixels.fill(lut[colorIndex(values[i*stride+rowBase],limits)],start+ux[i],start+ux[i+1])
     }
     for(let offset=start+w;offset<end;offset+=w)pixels.copyWithin(offset,start,start+w)
   }

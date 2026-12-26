@@ -5,14 +5,14 @@ import {JobStatus, StopCalculation} from '../StopCalculation'
 import type {AppMode, Job} from '../data'
 import {message} from './api'
 import {type Study, type Tab} from './state'
-import {canResume, canUse, checks, choiceForLayer, choiceLabel, columns, format, frontOrder, goals, gridInput, labels, layers, pct,
+import {canResume, canUse, checks, choiceForLayer, choiceLabel, columns, format, frontOrder, goals, gridInput, labels, layers, methods, pct,
   phases, projectDots, quickValue, rankRows, sameKey, samePick, sameRef, tasks, tracks, type Layer, type Sort} from './projection'
 import {Modal, StudyHistory} from './StudyHistory'
 import {QuickDesign, templateNames, type SeedDraft} from './QuickDesign'
 import {Optimization} from './Optimization'
 import {ParetoChart, pointLabel} from './ParetoChart'
 import {PortTable, SavedPackage, type ExportTarget} from './NtopDialog'
-import type {Base, Detail, Evidence, Key, Load, Metric, Pick, Progress, Row, View} from './types'
+import type {Base, Detail, Evidence, Load, Metric, Pick, Progress, Row, View} from './types'
 
 type Change=(mode:AppMode)=>void
 type Export=(target:ExportTarget)=>void
@@ -65,13 +65,14 @@ const measure=(row:Row,k:Sort)=>{
   const v=quickValue(row,k)
   return v==null?'无有效值':format(k.startsWith('dp_')?v*100:v)
 }
-function QuickTable({view,study}:{view:View;study:Study}){
+function QuickTable({view,study,loadingRows}:{view:View;study:Study;loadingRows?:boolean}){
   const [sort,by]=useState<Sort>('volume'),[desc,reverse]=useState(false),[only,filter]=useState(false)
   const rows=rankRows(view.rows.items,sort,desc).filter(row=>!only||row.mark.feasible)
   const selected=study.reading.selected
   return <>
     <div className="st-line st-padded">
-      <b>{view.partial?'搜索未完成':'全工况可行'} · {view.counts.feasible??'—'} / {view.counts.total}</b>
+      <b>{view.partial?'搜索未完成':'全工况可行'} · {view.counts.feasible??'—'} / {view.counts.total}
+        {loadingRows&&` · 正在加载其余构型（已载入 ${view.rows.items.length} / ${view.counts.total}）…`}</b>
       <label className="st-checkbox"><input type="checkbox" checked={only} onChange={e=>filter(e.target.checked)}/>仅看可行</label>
     </div>
     <div className="st-table-wrap st-fill">
@@ -95,7 +96,7 @@ function QuickTable({view,study}:{view:View;study:Study}){
   </>
 }
 const layerName=(layer:Layer,continuous:boolean)=>continuous?layer==='fine'?'连续场精网格':'连续场粗网格':layers[layer]
-function OptimizationResults({view,study}:{view:View;study:Study}){
+function OptimizationResults({view,study,loadingRows}:{view:View;study:Study;loadingRows?:boolean}){
   const [layer,chooseLayer]=useState<Layer>('raw')
   const cont=view.item.family==='continuous',axes=view.axes
   const points=projectDots(view.points,layer)
@@ -116,7 +117,8 @@ function OptimizationResults({view,study}:{view:View;study:Study}){
             {layerName(k,cont)}</button>)}
       </div>
       <small>已核查 {view.counts.checked} · {view.coverage?{none:'未核查',partial:'部分覆盖',complete:'全部覆盖'}[view.coverage]:'无覆盖数据'}
-        {view.verified_scope&&'，仅限已查子集'}</small>
+        {view.verified_scope&&'，仅限已查子集'}
+        {loadingRows&&` · 正在加载明细（${view.rows.items.length}/${view.counts.total}）…`}</small>
     </div>
     <div className="st-scroll st-plot-area">
       {axes&&<ParetoChart key={layer} layerLabel={layerName(layer,cont)} points={points} order={order} axes={axes} selected={selected} choose={select}/>}
@@ -137,7 +139,7 @@ function OptimizationResults({view,study}:{view:View;study:Study}){
 }
 function StudyResult({study,tab}:{study:Study;tab:Tab}){
   const {snap,live,opening}=study.state
-  const v=study.state[tab].view
+  const reading=study.state[tab],v=reading.view,loadingRows=!!reading.loadingRows
   const p=snap?.progress
   if(live&&study.busy)return <div className="st-pane st-scroll st-padded" role="status">
     <h2>{p?.stage_zh??'正在准备任务…'}</h2>
@@ -163,7 +165,7 @@ function StudyResult({study,tab}:{study:Study;tab:Tab}){
     </>}
   </div>
   const c=v.counts
-  return <div className="st-pane st-results" aria-busy={opening}>
+  return <div className="st-pane st-results" aria-busy={opening||loadingRows}>
     <div className="st-results-head">
       <div className="st-line">
         <h2 title={v.item.label_zh}>{v.item.label_zh}</h2>
@@ -175,12 +177,13 @@ function StudyResult({study,tab}:{study:Study;tab:Tab}){
         {v.item.integrity!=='valid'&&' · 证据待核验'}
         {v.item.mode&&' · '+goals[v.item.mode]}{v.track&&' · '+tracks[v.track]}
         {v.input&&v.input.kind!=='quick'&&' · '+v.input.topology+' · 基准版本 '+v.input.base.revision}</p>
-      {v.search&&<p>{v.search.method==='sobol'?'Sobol 采样':v.search.method} · 种子 {v.search.seed} · 已评估 {c.total}/{v.search.n_init+v.search.n_iter*v.search.q_batch}
+      {v.search&&<p>{methods[v.search.method]??v.search.method} · 种子 {v.search.seed} · 已评估 {c.total}/{v.search.n_init+v.search.n_iter*v.search.q_batch}
         {' · 可用 '+c.usable+' · 失败 '+c.failed+' · 原始粗网格前沿 '+c.front}</p>}
+      {loadingRows&&<p role="status">正在分页加载已核验构型（已加载 {v.rows.items.length} / {c.total}）…</p>}
       {v.warnings_zh.map((w,i)=><p className="st-warn" key={i}>{w}</p>)}
       {canResume(v)&&<button disabled={study.blocked} onClick={()=>void study.submit({kind:'resume',ref:v.ref!})}>继续优化</button>}
     </div>
-    {tab==='quick'?<QuickTable view={v} study={study}/>:<OptimizationResults key={v.attempt_id} view={v} study={study}/>}
+    {tab==='quick'?<QuickTable view={v} study={study} loadingRows={loadingRows}/>:<OptimizationResults key={v.attempt_id} view={v} study={study} loadingRows={loadingRows}/>}
   </div>
 }
 

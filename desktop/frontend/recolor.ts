@@ -58,6 +58,27 @@ export class ProjectionCache{
   private entries=new Map<number,Projection>()
   private bytes=0
   get keys(){return [...this.entries.keys()]}
+  get byteLength(){return this.bytes}
+  delete(key:number){
+    const plan=this.entries.get(key)
+    if(!plan)return false
+    this.bytes-=plan.bytes
+    this.entries.delete(key)
+    return true
+  }
+  retain(keep:Iterable<number>){
+    const allowed=new Set(keep)
+    for(const [key,plan] of this.entries){
+      if(!allowed.has(key)){
+        this.bytes-=plan.bytes
+        this.entries.delete(key)
+      }
+    }
+  }
+  clear(){
+    this.entries.clear()
+    this.bytes=0
+  }
   get(key:number,edges?:Float64Array[],positions?:Float32Array){
     const hit=this.entries.get(key)
     if(hit){
@@ -80,6 +101,7 @@ export class ProjectionCache{
 const directCache=new ProjectionCache()
 const meshes=new WeakMap<Float32Array,WeakMap<Float64Array[],number>>()
 let serial=0
+export function clearDirectProjectionCache(){directCache.clear()}
 export function trilinearSampleCellField(values:Float64Array,edges:Float64Array[],positions:Float32Array,
   out:Float32Array=new Float32Array(positions.length/3),origin=0){
   let grids=meshes.get(positions)
@@ -93,6 +115,7 @@ export type ProjectionRequest={
   mesh:number;field:number;origin:number;positions?:Float32Array;edges?:Float64Array[]
   values?:Float64Array;out?:Float32Array<ArrayBuffer>
 }
+export type ProjectionMessage=ProjectionRequest|{retain:number[]}
 export type ProjectionResult={
   meshes:number[];fields:number[];out:Float32Array<ArrayBuffer>;planMs:number;projectMs:number
 }

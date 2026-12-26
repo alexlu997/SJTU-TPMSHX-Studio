@@ -274,6 +274,8 @@ export function checkView(view:SweepView,key:SweepKey,generation:number,plan:Swe
     plan.sweep_id!==key.sweep_id||plan.sweep_hash!==key.sweep_hash||
     approved.sweep_id!==key.sweep_id||approved.sweep_hash!==key.sweep_hash)conflict()
   const jobs=new Set<string>()
+  const byKey=new Map(sets.map(v=>[evidenceKey(v),v]))
+  const planByIndex=new Map(plan.points.map(pt=>[pt.index,pt]))
   for(const [i,p] of view.points.entries()){
     if(p.index!==approved.selected_indices[i]||p.position!==i)conflict()
     if(p.status!=='verified'){
@@ -281,7 +283,7 @@ export function checkView(view:SweepView,key:SweepKey,generation:number,plan:Swe
       continue
     }
     const s=p.sample,ref=s.source
-    const set=sets.find(v=>v.seq===ref.seq&&v.id===ref.fact_set_id)
+    const set=byKey.get(evidenceKey({seq:ref.seq,id:ref.fact_set_id}))
     const run=set?.runs[0]
     if(!set||!run||set.thread_id!==key.id||set.origin!=='binding'||set.runs.length!==1||ref.column!==0||
       ref.seq>key.through_seq||s.number!==run.number||s.job_id!==run.job_id||s.result_id!==run.result_id||
@@ -290,7 +292,7 @@ export function checkView(view:SweepView,key:SweepKey,generation:number,plan:Swe
       if(s.qualification[k]!==run![k])conflict()
     if(s.x.kind!==view.axis_kind||s.x.kind==='numeric'&&!Number.isFinite(s.x.value))conflict()
     const runX=expectedRunX(plan.parameter,run!)
-    const planLabel=plan.points.find(pt=>pt.index===p.index)?.label
+    const planLabel=planByIndex.get(p.index)?.label
     const planX=plannedPointX(plan.parameter,planLabel)
     if(!sameX(s.x,runX)||!sameX(s.x,planX))conflict()
     for(const k of trendKeys){
@@ -342,11 +344,21 @@ export function evidenceIndex(blocks:Block[]){
     if(id)jobs.set(block.binding.job_id,id)
   }
   const bySeq=new Map(sets.map(s=>[s.seq,s])),owner=new Map<number,string>()
+  const bindingByJob=new Map<string,FactSet>(),setsBySweep=new Map<string,FactSet[]>()
   for(const set of sets){
-    const id=set.origin==='binding'&&jobs.get(set.runs[0]?.job_id)
-    if(id)owner.set(set.seq,id)
+    if(set.origin==='binding'&&set.runs[0]){
+      const jobId=set.runs[0].job_id
+      if(!bindingByJob.has(jobId))bindingByJob.set(jobId,set)
+      const id=jobs.get(jobId)
+      if(id){
+        owner.set(set.seq,id)
+        let list=setsBySweep.get(id)
+        if(!list){list=[];setsBySweep.set(id,list)}
+        list.push(set)
+      }
+    }
   }
-  return {sets,sweeps,requests,jobs,bySeq,owner}
+  return {sets,sweeps,requests,jobs,bySeq,owner,bindingByJob,setsBySweep}
 }
 
 // One consumer drains a scope. Visible sources move ahead of background checks.

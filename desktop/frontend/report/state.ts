@@ -133,3 +133,14 @@ export function menuPosition(anchor:{right:number;bottom:number;top:number},size
 export function selectedThread(rows:Thread[],id?:string){
   return rows.find(t=>t.id===id&&!t.hidden)
 }
+
+export function applyOptimisticService(data:Settings|undefined,service:Service):Settings|undefined{
+  if(!data)return data
+  const exists=data.services.some(p=>p.service.provider_id===service.provider_id)
+  if(!exists)return data
+  return {
+    ...data,
+    active:service.provider_id,
+    services:data.services.map(p=>p.service.provider_id===service.provider_id?{...p,service}:p)
+  }
+}

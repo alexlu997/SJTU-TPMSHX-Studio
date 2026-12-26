@@ -78,7 +78,7 @@ test('check evidence identity, column, unit and availability',async()=>{
 })
 
 test('workbench shortcuts exclude composition, repeats and editors',async()=>{
-  const {actionFor}=await server.ssrLoadModule('/frontend/hotkeys.ts')
+  const {actionFor,workbenchKeys}=await server.ssrLoadModule('/frontend/hotkeys.ts')
   for(const key of ['1','2','3','[',']','R','I']){
     assert.equal(actionFor({key},false),key.toLowerCase())
     assert.equal(actionFor({key},true),undefined)
@@ -87,4 +87,47 @@ test('workbench shortcuts exclude composition, repeats and editors',async()=>{
   }
   assert.equal(actionFor({key:'Enter',ctrlKey:true},false),'run')
   assert.equal(actionFor({key:'s',ctrlKey:true},false),'save')
+
+  // Ordinary keystrokes, IME composition, repeats and non-hotkey combos must not query modal DOM/layout.
+  let queries=0,runs=0,saves=0,modalVisible=false
+  const prevDoc=globalThis.document,prevEl=globalThis.Element
+  class MockEl{
+    constructor(inEditor){this.inEditor=inEditor}
+    closest(){return this.inEditor?this:null}
+  }
+  globalThis.Element=MockEl
+  globalThis.document={
+    querySelectorAll(sel){
+      queries++
+      if(sel.includes('dialog[open]'))return modalVisible?[{getClientRects:()=>[1]}]:[]
+      return []
+    },
+    querySelector(){return null}
+  }
+  try{
+    const handler=workbenchKeys(true,()=>{runs++},()=>{saves++})
+    const stroke=(patch)=>({key:'a',repeat:false,isComposing:false,keyCode:65,ctrlKey:false,altKey:false,shiftKey:false,metaKey:false,defaultPrevented:false,preventDefault(){},...patch})
+    for(const nonKey of [
+      {key:'a'},{key:'Escape'},{key:'ArrowDown'},{key:'Enter'},{key:' '},
+      {key:'1',repeat:true},{key:'1',isComposing:true},{key:'1',keyCode:229},{key:'r',shiftKey:true},{key:',',ctrlKey:true}
+    ])handler(stroke(nonKey))
+    assert.equal(queries,0,'non-hotkeys must not trigger DOM/layout modal queries')
+    // Editor focus must block shortcuts before querying modals.
+    handler(stroke({key:'Enter',ctrlKey:true,target:new MockEl(true)}))
+    assert.equal(runs,0)
+    assert.equal(queries,0)
+    modalVisible=true
+    handler(stroke({key:'Enter',ctrlKey:true}))
+    assert.equal(runs,0)
+    assert.equal(queries,1)
+    modalVisible=false
+    handler(stroke({key:'Enter',ctrlKey:true}))
+    handler(stroke({key:'s',ctrlKey:true}))
+    assert.deepEqual([runs,saves],[1,1])
+  }finally{
+    if(prevDoc===undefined)delete globalThis.document
+    else globalThis.document=prevDoc
+    if(prevEl===undefined)delete globalThis.Element
+    else globalThis.Element=prevEl
+  }
 })

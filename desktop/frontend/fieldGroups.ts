@@ -9,14 +9,15 @@ let flight=Promise.resolve()
 let gate:Promise<void>|undefined
 export function holdGroup(latch:Promise<void>){gate=latch}
 // There is only one group handle per Worker, even across view replacement.
-function createGroups(f:Field,refresh:()=>void){
+export function createGroups(f:Field,refresh:()=>void){
   const generation=connection()
   const cache={temperature:f,pressure:undefined as (ReturnType<typeof scalarPair>&{fields:string[]})|undefined,speed:undefined as (ReturnType<typeof scalarPair>&{fields:string[]})|undefined}
   const vectors=new Map<Group,Float64Array[]>()
   const views={temperature:{phase:2,sel:-1,independent:false},pressure:{phase:0,sel:-1,independent:true},speed:{phase:0,sel:-1,independent:true}}
-  const state={live:true,cache,quantity:'temperature' as Quantity,wanted:'temperature' as Quantity,warning:'',
+  const state={live:true,cache,vectors,quantity:'temperature' as Quantity,wanted:'temperature' as Quantity,warning:'',
     get scalar(){return cache[state.quantity]!},get view(){return views[state.quantity]},
     set(patch:Partial<typeof views.temperature>){Object.assign(state.view,patch);refresh()},
+    releaseVectors(){if(vectors.size)vectors.clear()},
     choose(q:Quantity,followFluid=false){
       state.wanted=q;state.warning=''
       // Keep the current fluid on a channel. Preserve a previous solid temperature selection.
@@ -24,21 +25,24 @@ function createGroups(f:Field,refresh:()=>void){
         views[q].phase=state.view.phase
         if(views[q].sel!==-1)views[q].sel=state.view.phase
       }
+      if(q!=='speed'&&f.shape.length===3)vectors.clear()
       if(cache[q])state.quantity=q
-      else if(q!=='temperature')request(q)
+      else if(q!=='temperature')request(q,undefined,false)
       refresh()
     },
-    all(){for(const q of ['pressure','speed'] as const)if(!cache[q])request(q)},
+    all(){for(const q of ['pressure','speed'] as const)if(!cache[q])request(q,undefined,true)},
     vector(side:number,sample:(values:Float64Array[])=>void){
-      request(side===1?'velocity_B':'velocity_A',sample)
+      request(side===1?'velocity_B':'velocity_A',sample,true)
     },
   }
-  function request(group:Group,sample?:(values:Float64Array[])=>void){
+  function request(group:Group,sample?:(values:Float64Array[])=>void,keepWhenSuperseded=true){
     flight=flight.then(async()=>{
       if(!state.live)return
       const pair=group==='pressure'||group==='speed'
-      if(pair&&cache[group])return
-      if(!pair){
+      if(pair){
+        if(cache[group])return
+        if(!keepWhenSuperseded&&state.wanted!==group)return
+      }else{
         const hit=vectors.get(group)
         if(hit){sample?.(hit);return}
         // Both sides have the same layout. Release a large volume before the next transfer.
@@ -82,7 +86,10 @@ export function useFieldGroups(f?:Field,active=true){
   useLayoutEffect(()=>{
     if(!groups)return
     groups.live=active
-    if(!active)groups.wanted=groups.quantity
+    if(!active){
+      groups.wanted=groups.quantity
+      groups.releaseVectors()
+    }
     return ()=>{groups.live=false}
   },[groups,active])
   return groups

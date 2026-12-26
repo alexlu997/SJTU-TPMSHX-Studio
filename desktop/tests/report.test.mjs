@@ -6,7 +6,7 @@ import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
-const {customService,credential,addModels,examples,thumbnail,menuPosition,threadAction,visibleThreads,selectedThread,healthy}=await server.ssrLoadModule('/frontend/report/state.ts')
+const {applyOptimisticService,customService,credential,addModels,examples,thumbnail,menuPosition,threadAction,visibleThreads,selectedThread,healthy}=await server.ssrLoadModule('/frontend/report/state.ts')
 test('provider choices never copy keys between origins or prefixes',()=>{
   const base={...customService('service-1'),base_url:'https://example.org/v1'}
   assert.equal(base.trusted,false)
@@ -60,4 +60,34 @@ test('thread menus fit the screen after the confirmation row changes their heigh
     assert.ok(p.top>=8&&p.top+height<=602)
     assert.ok(p.top>=top+28||p.top+height<=top)
   }
+})
+
+test('optimistic model and effort updates never mutate confirmed settings and evidenceIndex provides O(1) maps',async()=>{
+  const {evidenceIndex}=await server.ssrLoadModule('/frontend/report/protocol.ts')
+  const confirmed={
+    version:1,active:'openai',
+    services:[
+      {service:{...customService('openai'),model:'gpt-6',models:[{id:'gpt-6',display_name:'GPT-6',reasoning:true,reasoning_effort:'medium'}]},mask:'••1',credential_id:'c1',health:'ok'},
+      {service:{...customService('deepseek'),model:'deepseek-chat',models:[{id:'deepseek-chat',display_name:'Chat',reasoning:false},{id:'deepseek-reasoner',display_name:'Reasoner',reasoning:true,reasoning_effort:'high'}]},mask:'••2',credential_id:'c2',health:'ok'}
+    ]
+  }
+  const updatedService={...confirmed.services[1].service,model:'deepseek-reasoner'}
+  const optimistic=applyOptimisticService(confirmed,updatedService)
+  assert.equal(optimistic.active,'deepseek')
+  assert.equal(optimistic.services[1].service.model,'deepseek-reasoner')
+  assert.equal(confirmed.active,'openai')
+  assert.equal(confirmed.services[1].service.model,'deepseek-chat')
+
+  const set1={id:'s1',seq:3,format:'FactSet/v1',origin:'binding',thread_id:'t1',runs:[{job_id:'j1'}],comparison:null}
+  const set2={id:'s2',seq:5,format:'FactSet/v1',origin:'compare',thread_id:'t1',runs:[{job_id:'j2'}],comparison:null}
+  const idx=evidenceIndex([
+    {seq:1,kind:'sweep',data:{sweep_id:'sw1',sweep_hash:'h'},approved:{sweep_id:'sw1',sweep_hash:'h',selected_indices:[0],failure_policy:'stop_on_error',point_requests:['r1']}},
+    {seq:2,kind:'binding',binding:{job_id:'j1',request_id:'r1',number:1}},
+    {seq:3,kind:'evidence',set:set1},
+    {seq:5,kind:'evidence',set:set2}
+  ])
+  assert.equal(idx.bySeq.get(3),set1)
+  assert.equal(idx.bySeq.get(5),set2)
+  assert.equal(idx.bindingByJob.get('j1'),set1)
+  assert.deepEqual(idx.setsBySweep.get('sw1'),[set1])
 })
