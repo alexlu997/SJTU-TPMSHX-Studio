@@ -25,18 +25,16 @@ struct Cell {
     std::vector<int> layer1, layer2;
     int* layer=nullptr;
     std::vector<std::array<float, 3>> vertices;
-    std::vector<int> faces;
+    std::vector<std::array<std::int32_t, 3>> faces;
     std::size_t max_vertices = std::numeric_limits<std::size_t>::max();
-    std::size_t max_face_indices = std::numeric_limits<std::size_t>::max();
+    std::size_t max_triangles = std::numeric_limits<std::size_t>::max();
 
     Cell(int width, int height,
          std::size_t vertex_cap = std::numeric_limits<std::size_t>::max(),
          std::size_t triangle_cap = std::numeric_limits<std::size_t>::max())
         : nx(width), layer1(static_cast<std::size_t>(width)*height*4, -1),
           layer2(layer1.size(), -1), max_vertices(vertex_cap),
-          max_face_indices(triangle_cap > std::numeric_limits<std::size_t>::max() / 3
-                               ? std::numeric_limits<std::size_t>::max()
-                               : triangle_cap * 3) {}
+          max_triangles(triangle_cap) {}
 
     void new_z_value() {
         layer1.swap(layer2);
@@ -86,10 +84,7 @@ struct Cell {
         center={x+1.*fx/ff, y+1.*fy/ff, z+1.*fz/ff};
         center_ready=true;
     }
-    void add_edge(int edge) {
-        if (faces.size() >= max_face_indices) {
-            throw std::length_error("marching cubes raw triangle count exceeds limit");
-        }
+    int add_edge(int edge) {
         const int slot=cache_index(edge);
         int vertex=layer[slot];
         if (edge==12 && !center_ready) calculate_center();
@@ -115,20 +110,29 @@ struct Cell {
                 throw std::length_error("marching cubes raw vertex count exceeds limit");
             }
             vertex=static_cast<int>(vertices.size());
-            vertices.push_back({static_cast<float>(point[0]),static_cast<float>(point[1]),static_cast<float>(point[2])});
+            vertices.push_back({static_cast<float>(point[2]),static_cast<float>(point[1]),static_cast<float>(point[0])});
             layer[slot]=vertex;
         }
-        faces.push_back(vertex);
+        return vertex;
+    }
+    void triangle(int e0, int e1, int e2) {
+        if (faces.size() >= max_triangles)
+            throw std::length_error("marching cubes raw triangle count exceeds limit");
+        // Visit edges in LUT order. Store the final descent winding directly.
+        const auto a = add_edge(e0);
+        const auto b = add_edge(e1);
+        const auto c = add_edge(e2);
+        faces.push_back({c, b, a});
     }
     void add_triangles(const lut::Lut& table, int row, int count) {
         prepare();
         for (int i=0; i<count; ++i)
-            for (int j=0; j<3; ++j) add_edge(table.get2(row, i*3+j));
+            triangle(table.get2(row, i*3), table.get2(row, i*3+1), table.get2(row, i*3+2));
     }
     void add_triangles2(const lut::Lut& table, int row, int subrow, int count) {
         prepare();
         for (int i=0; i<count; ++i)
-            for (int j=0; j<3; ++j) add_edge(table.get3(row, subrow, i*3+j));
+            triangle(table.get3(row, subrow, i*3), table.get3(row, subrow, i*3+1), table.get3(row, subrow, i*3+2));
     }
 };
 
@@ -178,6 +182,34 @@ double mesh_area(const Mesh& surface, const std::array<double,3>& spacing) {
 }
 }  // namespace
 
+std::array<std::size_t, 2> MeshBudget::acquire(std::size_t cells) {
+    // Each cube has 12 edges, at most one center and at most 12 LUT triangles.
+    std::unique_lock<std::mutex> lock(mutex_);
+    ready_.wait(lock, [&] {
+        return failure_ || active_ == 0 || (vertices_ >= cells * 13 && triangles_ >= cells * 12);
+    });
+    if (failure_) std::rethrow_exception(failure_);
+    const auto v = std::min(vertices_, cells * 13), t = std::min(triangles_, cells * 12);
+    vertices_ -= v;
+    triangles_ -= t;
+    ++active_;
+    return {v, t};
+}
+
+void MeshBudget::finish(std::size_t unused_vertices, std::size_t unused_triangles) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    vertices_ += unused_vertices;
+    triangles_ += unused_triangles;
+    --active_;
+    ready_.notify_all();
+}
+
+void MeshBudget::fail(std::exception_ptr error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!failure_) failure_ = error;
+    ready_.notify_all();
+}
+
 Mesh mesh_bounded(const float* volume, std::size_t Nx, std::size_t Ny, std::size_t Nz,
                   double level, const MeshBounds& bounds) {
     const auto limit=static_cast<std::size_t>(std::numeric_limits<int>::max());
@@ -202,6 +234,11 @@ Mesh mesh_bounded(const float* volume, std::size_t Nx, std::size_t Ny, std::size
     for (int z=0; z<nz-1; ++z) {
         if (bounds.cancel && bounds.cancel->load(std::memory_order_relaxed))
             throw std::runtime_error("lattice surface extraction cancelled");
+        if (bounds.budget) {
+            const auto available = bounds.budget->acquire((Ny - 1) * (Nz - 1));
+            cell.max_vertices = std::min(bounds.max_vertices, cell.vertices.size() + available[0]);
+            cell.max_triangles = cell.faces.size() + available[1];
+        }
         if (bounds.z_slices_started)
             bounds.z_slices_started->fetch_add(1, std::memory_order_relaxed);
         cell.new_z_value();
@@ -212,15 +249,11 @@ Mesh mesh_bounded(const float* volume, std::size_t Nx, std::size_t Ny, std::size
                 const int case_id=lut::CASES.get2(cell.index,0);
                 if (case_id>0) big_switch(cell,case_id,lut::CASES.get2(cell.index,1));
             }
+        if (bounds.budget) bounds.budget->finish(cell.max_vertices - cell.vertices.size(),
+                                                cell.max_triangles - cell.faces.size());
     }
     if (cell.vertices.empty()) throw std::runtime_error("No surface found at the given iso value.");
-    Mesh result;
-    result.vertices.reserve(cell.vertices.size());
-    for (const auto& point:cell.vertices) result.vertices.push_back({point[2],point[1],point[0]});
-    result.faces.reserve(cell.faces.size()/3);
-    for (std::size_t i=0; i<cell.faces.size(); i+=3)
-        result.faces.push_back({cell.faces[i+2],cell.faces[i+1],cell.faces[i]});
-    return result;
+    return {std::move(cell.vertices), std::move(cell.faces)};
 }
 
 Mesh mesh(const float* volume, std::size_t Nx, std::size_t Ny, std::size_t Nz,

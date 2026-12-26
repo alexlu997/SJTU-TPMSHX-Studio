@@ -22,6 +22,7 @@ struct LatticeSurfaceLimits {
     // Raw Marching Cubes extraction caps (0 derives a safe 2x pre-weld budget).
     std::size_t max_raw_vertices = 0;
     std::size_t max_raw_triangles = 0;
+    std::size_t max_threads = 8;
 };
 
 struct LatticeSurface {

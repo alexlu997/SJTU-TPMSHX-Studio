@@ -4,9 +4,10 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <map>
+#include <memory>
+#include "tpmshx/thread_pool.hpp"
+#include "tpmshx/kernel_timer.hpp"
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 
 namespace tpmshx::geometry {
@@ -119,7 +120,64 @@ std::uint32_t float_bits(float v) {
     return bits;
 }
 
-using PosKey = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>;
+// Store only IDs in the table. The first visit fixes the ID and the wire bits.
+class PositionTable {
+    using Point = std::array<float, 3>;
+    static constexpr auto empty = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> slots;
+public:
+    explicit PositionTable(std::size_t count) {
+        if (count > empty) throw std::length_error("lattice mesh vertex count exceeds limit");
+        std::size_t capacity = 2;
+        while (capacity < count + count / 2) capacity *= 2;
+        slots.assign(capacity, empty);
+    }
+    std::uint32_t insert(const Point& point, std::vector<Point>& positions) {
+        const auto x = float_bits(point[0]), y = float_bits(point[1]), z = float_bits(point[2]);
+        std::uint32_t h = x * 0x8da6b343u ^ y * 0xd8163841u ^ z * 0xcb1ab31fu;
+        h ^= h >> 16;
+        h *= 0x7feb352du;
+        h ^= h >> 15;
+        const auto mask = slots.size() - 1;
+        std::size_t bucket = h & mask;
+        while (slots[bucket] != empty) {
+            const auto id = slots[bucket];
+            const auto& other = positions[id];
+            if (x == float_bits(other[0]) && y == float_bits(other[1]) && z == float_bits(other[2])) return id;
+            bucket = (bucket + 1) & mask;
+        }
+        const auto id = static_cast<std::uint32_t>(positions.size());
+        positions.push_back(point);
+        slots[bucket] = id;
+        return id;
+    }
+};
+
+void reserve_piece(LatticeSurface& out, std::size_t vertices, std::size_t triangles,
+                   const LatticeSurfaceLimits& limits) {
+    auto grow = [](auto& buffer, std::size_t count, std::size_t limit) {
+        const auto bound = std::min(limit, buffer.max_size() / 3);
+        if (count > bound) throw std::length_error("lattice mesh allocation exceeds limit");
+        if (buffer.capacity() / 3 < count)
+            buffer.reserve(3 * std::max(count, std::min(bound, buffer.capacity() / 2)));
+    };
+    grow(out.positions, vertices, limits.max_vertices);
+    grow(out.normals, vertices, limits.max_vertices);
+    grow(out.indices, triangles, limits.max_triangles);
+}
+
+struct WallQuota {
+    std::mutex mutex;
+    std::size_t vertices = 0, triangles = 0;
+    void claim(std::size_t v, std::size_t t, const LatticeSurfaceLimits& limits) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto cap = std::min<std::size_t>(limits.max_vertices, std::numeric_limits<std::uint32_t>::max());
+        if (v > cap - vertices || t > limits.max_triangles - triangles)
+            throw std::length_error("lattice mesh vertex or triangle count exceeds limit");
+        vertices += v;
+        triangles += t;
+    }
+};
 
 void append_wall_piece(
     const marching_cubes::Mesh& raw,
@@ -129,7 +187,8 @@ void append_wall_piece(
     const std::array<double, 3>& spacing,
     bool flip,
     const LatticeSurfaceLimits& limits,
-    LatticeSurface& out) {
+    LatticeSurface& out, WallQuota* quota = nullptr) {
+    TPMSHX_TIMER(geometry_wall);
     const std::size_t raw_v = raw.vertices.size();
     if (raw_v == 0 || raw.faces.empty()) return;
 
@@ -138,7 +197,7 @@ void append_wall_piece(
 
     // Round to final float32 wire coordinates first and weld exact coincident
     // positions within this wall so vertex normals and areas match wire output.
-    std::map<PosKey, std::uint32_t> pos_map;
+    PositionTable pos_map(raw_v);
     std::vector<std::uint32_t> raw_to_welded(raw_v);
     std::vector<std::array<float, 3>> welded_pos;
     std::vector<std::array<float, 3>> welded_idx_pos;
@@ -163,13 +222,8 @@ void append_wall_piece(
             if (fcoord == 0.0f) fcoord = 0.0f;
             p[d] = fcoord;
         }
-        const PosKey key{float_bits(p[0]), float_bits(p[1]), float_bits(p[2])};
-        auto [it, inserted] = pos_map.emplace(key, static_cast<std::uint32_t>(welded_pos.size()));
-        if (inserted) {
-            welded_pos.push_back(p);
-            welded_idx_pos.push_back(raw.vertices[i]);
-        }
-        raw_to_welded[i] = it->second;
+        raw_to_welded[i] = pos_map.insert(p, welded_pos);
+        if (welded_idx_pos.size() < welded_pos.size()) welded_idx_pos.push_back(raw.vertices[i]);
     }
 
     const std::size_t wv = welded_pos.size();
@@ -212,10 +266,9 @@ void append_wall_piece(
         throw std::length_error("lattice mesh vertex or triangle count exceeds limit");
     }
 
+    if (quota) quota->claim(new_v, kept_faces.size(), limits);
     const auto base_vertex = static_cast<std::uint32_t>(out.vertex_count);
-    out.positions.reserve((out.vertex_count + new_v) * 3);
-    out.normals.reserve((out.vertex_count + new_v) * 3);
-    out.indices.reserve((out.triangle_count + kept_faces.size()) * 3);
+    reserve_piece(out, out.vertex_count + new_v, out.triangle_count + kept_faces.size(), limits);
 
     std::uint32_t next_id = base_vertex;
     for (std::size_t i = 0; i < wv; ++i) {
@@ -254,6 +307,7 @@ void append_cap_piece(
     bool flip,
     const LatticeSurfaceLimits& limits,
     LatticeSurface& out) {
+    TPMSHX_TIMER(geometry_cap);
     const std::size_t raw_v = raw.vertices.size();
     if (raw_v == 0 || raw.faces.empty()) return;
 
@@ -272,7 +326,7 @@ void append_cap_piece(
 
     // Weld exact coincident float32 cap positions on this face while staying
     // independent from wall vertices to preserve 90-degree crease normals.
-    std::map<PosKey, std::uint32_t> pos_map;
+    PositionTable pos_map(raw_v);
     std::vector<std::uint32_t> raw_to_welded(raw_v);
     std::vector<std::array<float, 3>> welded_pos;
     welded_pos.reserve(raw_v);
@@ -299,12 +353,7 @@ void append_cap_piece(
                 p[d] = fcoord;
             }
         }
-        const PosKey key{float_bits(p[0]), float_bits(p[1]), float_bits(p[2])};
-        auto [it, inserted] = pos_map.emplace(key, static_cast<std::uint32_t>(welded_pos.size()));
-        if (inserted) {
-            welded_pos.push_back(p);
-        }
-        raw_to_welded[i] = it->second;
+        raw_to_welded[i] = pos_map.insert(p, welded_pos);
     }
 
     const std::size_t wv = welded_pos.size();
@@ -341,9 +390,7 @@ void append_cap_piece(
     }
 
     const auto base_vertex = static_cast<std::uint32_t>(out.vertex_count);
-    out.positions.reserve((out.vertex_count + new_v) * 3);
-    out.normals.reserve((out.vertex_count + new_v) * 3);
-    out.indices.reserve((out.triangle_count + kept_faces.size()) * 3);
+    reserve_piece(out, out.vertex_count + new_v, out.triangle_count + kept_faces.size(), limits);
 
     const float nx = static_cast<float>(n_out[0]);
     const float ny = static_cast<float>(n_out[1]);
@@ -412,41 +459,45 @@ LatticeSurface extract_lattice_surface(
     LatticePhase phase,
     LatticeSurfaceLimits limits,
     const std::atomic<bool>* cancel) {
+    TPMSHX_TIMER(geometry_total);
     check_cancel(cancel);
     const std::size_t count = checked_sample_count(sample_shape, limits.max_sample_points);
 
-    std::vector<double> phi(count), lower(count), upper(count);
+    // signed_wall_grid overwrites all samples.
+    std::unique_ptr<double[]> phi(new double[count]), lower(new double[count]), upper(new double[count]);
     signed_wall_grid(topology, cell_mm, box_mm, sample_shape, walls_mm, delta,
-                     {phi.data(), phi.size()}, {lower.data(), lower.size()}, {upper.data(), upper.size()});
+                     {phi.get(), count}, {lower.get(), count}, {upper.get(), count}, limits.max_threads);
     check_cancel(cancel);
 
-    double max_abs_field = 1.0;
-    double min_wall_gap = std::numeric_limits<double>::infinity();
-    for (std::size_t i = 0; i < count; ++i) {
-        max_abs_field = std::max(max_abs_field, std::max(std::fabs(phi[i] - lower[i]), std::fabs(phi[i] - upper[i])));
-        const double gap = upper[i] - lower[i];
-        if (gap > 0.0) min_wall_gap = std::min(min_wall_gap, gap);
-    }
-    const float eps = compute_ulp_eps(sample_shape, max_abs_field, min_wall_gap);
-
-    std::vector<float> f_low;
-    std::vector<float> f_high;
-    if (phase != LatticePhase::fluid_b) {
-        f_low.resize(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            f_low[i] = perturb_near_zero(phi[i] - lower[i], eps);
-        }
-    }
-    if (phase != LatticePhase::fluid_a) {
-        f_high.resize(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            f_high[i] = perturb_near_zero(phi[i] - upper[i], eps);
-        }
-    }
+    const auto workers = count >= 65536 ? std::min<std::size_t>(limits.max_threads, 8) : 1;
+    ThreadPool pool(workers);
+    struct Range {
+        double maximum = 1.;
+        double min_gap = std::numeric_limits<double>::infinity();
+    };
+    const Range range = pool.parallel_reduce(0, count, 16384, Range{},
+        [&](std::size_t lo, std::size_t hi) {
+            Range local;
+            for (std::size_t i = lo; i < hi; ++i) {
+                local.maximum = std::max(local.maximum, std::max(std::fabs(phi[i] - lower[i]), std::fabs(phi[i] - upper[i])));
+                const double gap = upper[i] - lower[i];
+                if (gap > 0.) local.min_gap = std::min(local.min_gap, gap);
+            }
+            return local;
+        }, [](Range a, Range b) { return Range{std::max(a.maximum, b.maximum), std::min(a.min_gap, b.min_gap)}; });
+    const float eps = compute_ulp_eps(sample_shape, range.maximum, range.min_gap);
+    std::vector<float> f_low(phase == LatticePhase::fluid_b ? 0 : count);
+    std::vector<float> f_high(phase == LatticePhase::fluid_a ? 0 : count);
+    pool.parallel_for(0, count, 16384, [&](std::size_t lo, std::size_t hi) {
+        if (!f_low.empty())
+            for (std::size_t i = lo; i < hi; ++i) f_low[i] = perturb_near_zero(phi[i] - lower[i], eps);
+        if (!f_high.empty())
+            for (std::size_t i = lo; i < hi; ++i) f_high[i] = perturb_near_zero(phi[i] - upper[i], eps);
+    });
     // Release double-precision scratch buffers before running Marching Cubes.
-    phi.clear(); phi.shrink_to_fit();
-    lower.clear(); lower.shrink_to_fit();
-    upper.clear(); upper.shrink_to_fit();
+    phi.reset();
+    lower.reset();
+    upper.reset();
 
     const std::array<double, 3> box_m{box_mm[0] * 1e-3, box_mm[1] * 1e-3, box_mm[2] * 1e-3};
     const std::array<double, 3> spacing{
@@ -473,6 +524,7 @@ LatticeSurface extract_lattice_surface(
             throw std::length_error("marching cubes raw vertex or triangle budget exhausted");
         }
         const marching_cubes::MeshBounds bounds{raw_v_cap - raw_v_used, raw_t_cap - raw_t_used, cancel};
+        TPMSHX_TIMER(geometry_mc);
         auto raw = marching_cubes::mesh_bounded(vol.data(), sh[0], sh[1], sh[2], 0.0, bounds);
         raw_v_used += raw.vertices.size();
         raw_t_used += raw.faces.size();
@@ -495,6 +547,47 @@ LatticeSurface extract_lattice_surface(
             const auto raw = extract_bounded(f_high, sample_shape);
             append_wall_piece(raw, f_high, sample_shape, box_m, spacing, /*flip=*/true, limits, out);
         }
+    } else if (pool.thread_count() > 1) {
+        // Each wall owns its edge cache and all normal accumulations.
+        marching_cubes::MeshBudget raw_quota(raw_v_cap, raw_t_cap);
+        WallQuota welded;
+        LatticeSurface upper_wall;
+        std::array<std::size_t, 2> vertices{}, triangles{};
+        pool.parallel_for(0, 2, 1, [&](std::size_t lo, std::size_t hi) {
+            try {
+                for (std::size_t i = lo; i < hi; ++i) {
+                    check_cancel(cancel);
+                    const auto& field = i == 0 ? f_low : f_high;
+                    if (!crosses_zero(field)) continue;
+                    const marching_cubes::MeshBounds bounds{raw_v_cap, raw_t_cap, cancel, nullptr, &raw_quota};
+                    auto raw = [&] {
+                        TPMSHX_TIMER(geometry_wall_mc);
+                        return marching_cubes::mesh_bounded(field.data(), sample_shape[0], sample_shape[1],
+                                                            sample_shape[2], 0., bounds);
+                    }();
+                    vertices[i] = raw.vertices.size();
+                    triangles[i] = raw.faces.size();
+                    check_cancel(cancel);
+                    append_wall_piece(raw, field, sample_shape, box_m, spacing, i == 0, limits,
+                                      i == 0 ? out : upper_wall, &welded);
+                }
+            } catch (...) {
+                raw_quota.fail(std::current_exception());
+                throw;
+            }
+        });
+        check_cancel(cancel);
+        raw_v_used = vertices[0] + vertices[1];
+        raw_t_used = triangles[0] + triangles[1];
+        // Leave room for the six caps. Avoid copying both walls on the first append.
+        reserve_piece(out, std::min(limits.max_vertices, welded.vertices + welded.vertices / 8),
+                      std::min(limits.max_triangles, welded.triangles + welded.triangles / 8), limits);
+        out.positions.insert(out.positions.end(), upper_wall.positions.begin(), upper_wall.positions.end());
+        out.normals.insert(out.normals.end(), upper_wall.normals.begin(), upper_wall.normals.end());
+        const auto offset = static_cast<std::uint32_t>(out.vertex_count);
+        for (const auto id : upper_wall.indices) out.indices.push_back(id + offset);
+        out.vertex_count = welded.vertices;
+        out.triangle_count = welded.triangles;
     } else {
         check_cancel(cancel);
         if (crosses_zero(f_low)) {

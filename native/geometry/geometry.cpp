@@ -1,4 +1,6 @@
 #include "tpmshx/geometry.hpp"
+#include "tpmshx/thread_pool.hpp"
+#include "tpmshx/kernel_timer.hpp"
 #include "tpmshx/asym_geometry.hpp"
 #include "tpmshx/model_coefficients.hpp"
 #include <algorithm>
@@ -29,13 +31,16 @@ PhaseAxis phase_axis(std::size_t n, double start, double stop) {
 }
 
 void sample_phi(Topology topology, const PhaseAxis& x, const PhaseAxis& y, const PhaseAxis& z,
-                double* phi) {
-    for (const auto& [sx, cx] : x)
+                double* phi, std::size_t begin, std::size_t end) {
+    phi += begin * y.size() * z.size();
+    for (std::size_t i = begin; i < end; ++i) {
+        const auto [sx, cx] = x[i];
         for (const auto& [sy, cy] : y)
             for (const auto& [sz, cz] : z)
                 *phi++ = topology == Topology::diamond
                     ? sx*sy*sz + sx*cy*cz + cx*sy*cz + cx*cy*sz
                     : sx*cy + sy*cz + sz*cx;
+    }
 }
 
 std::size_t topology_row(Topology topology) {
@@ -117,14 +122,15 @@ std::vector<double> phi_grid(Topology topology, std::size_t n) {
     const double h = two_pi / static_cast<double>(n);
     const auto axis = phase_axis(n, h / 2.0, two_pi - h / 2.0);
     std::vector<double> phi(count);
-    sample_phi(topology, axis, axis, axis, phi.data());
+    sample_phi(topology, axis, axis, axis, phi.data(), 0, axis.size());
     return phi;
 }
 
 void signed_wall_grid(Topology topology, double cell_mm, const std::array<double, 3>& box_mm,
                       const Shape& shape, ArrayView<const double> walls_mm,
                       ArrayView<const double> delta, ArrayView<double> phi,
-                      ArrayView<double> lower, ArrayView<double> upper) {
+                      ArrayView<double> lower, ArrayView<double> upper, std::size_t max_threads) {
+    TPMSHX_TIMER(geometry_samples);
     const auto model = calibration(topology);
     const auto count = voxel_count(shape);
     for (const auto output : {phi, lower, upper})
@@ -154,15 +160,19 @@ void signed_wall_grid(Topology topology, double cell_mm, const std::array<double
             throw std::invalid_argument("box lengths must be positive with finite phase angles");
         axes[axis] = phase_axis(shape[axis], 0., stop);
     }
-    sample_phi(topology, axes[0], axes[1], axes[2], phi.data);
+    ThreadPool pool(count >= 65536 ? std::min<std::size_t>(max_threads, 8) : 1);
     const double first_C = level_set_threshold(model.level_set, walls_mm[0] / cell_mm);
-    for (std::size_t i = 0; i < count; ++i) {
-        const double C = walls_mm.size == 1 ? first_C
-            : level_set_threshold(model.level_set, walls_mm[i] / cell_mm);
-        const auto levels = asym::double_levels(C, delta[delta.size == 1 ? 0 : i]);
-        lower[i] = levels.lower;
-        upper[i] = levels.upper;
-    }
+    const auto stride = shape[1] * shape[2];
+    pool.parallel_for(0, shape[0], 1, [&](std::size_t lo, std::size_t hi) {
+        sample_phi(topology, axes[0], axes[1], axes[2], phi.data, lo, hi);
+        for (std::size_t i = lo * stride; i < hi * stride; ++i) {
+            const double C = walls_mm.size == 1 ? first_C
+                : level_set_threshold(model.level_set, walls_mm[i] / cell_mm);
+            const auto levels = asym::double_levels(C, delta[delta.size == 1 ? 0 : i]);
+            lower[i] = levels.lower;
+            upper[i] = levels.upper;
+        }
+    });
 }
 
 double level_set_threshold(const Coefficients& coefficients, double wall_over_cell) {

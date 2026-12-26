@@ -26,7 +26,7 @@ std::vector<double> phi_grid(Topology topology, std::size_t n);
 void signed_wall_grid(Topology topology, double cell_mm, const std::array<double, 3>& box_mm,
                       const Shape& shape, ArrayView<const double> walls_mm,
                       ArrayView<const double> delta, ArrayView<double> phi,
-                      ArrayView<double> lower, ArrayView<double> upper);
+                      ArrayView<double> lower, ArrayView<double> upper, std::size_t max_threads = 8);
 double level_set_threshold(const Coefficients& coefficients, double wall_over_cell);
 double hydraulic_radius(double hydraulic_diameter);
 

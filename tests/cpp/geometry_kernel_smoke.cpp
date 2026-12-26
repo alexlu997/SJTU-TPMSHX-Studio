@@ -529,6 +529,39 @@ void check_lattice_surface() {
                                    g::LatticePhase::solid, {100, 2'500'000, 4'000'000});
     }, "oversized sample grid was accepted");
 
+    // The scan order, normals, and all wire bits must match a single lane.
+    for (const g::Shape& samples : {g::Shape{118, 28, 28}, g::Shape{209, 49, 49}, g::Shape{313, 73, 73}}) {
+        const std::vector<double> wall{0.6};
+        auto extract = [&](g::LatticeSurfaceLimits limits) {
+            return g::extract_lattice_surface(Topology::gyroid, 7., {182., 42., 42.}, samples, view(wall),
+                                              view(zero_d), g::LatticePhase::solid, limits);
+        };
+        g::LatticeSurfaceLimits limits;
+        limits.max_threads = 1;
+        const auto reference = extract(limits);
+        for (std::size_t lanes : {2u, 8u}) {
+            limits.max_threads = lanes;
+            limits.max_vertices = reference.vertex_count;
+            limits.max_triangles = reference.triangle_count;
+            const auto result = extract(limits);
+            check(result.positions.size() == reference.positions.size() &&
+                  result.normals.size() == reference.normals.size() &&
+                  !std::memcmp(result.positions.data(), reference.positions.data(), result.positions.size() * sizeof(float)) &&
+                  !std::memcmp(result.normals.data(), reference.normals.data(), result.normals.size() * sizeof(float)) &&
+                  result.indices == reference.indices, "parallel lattice extraction changed wire data");
+        }
+        if (samples[0] == 118) {
+            --limits.max_vertices;
+            rejects<std::length_error>([&] { extract(limits); }, "welded cap was not cumulative");
+            ++limits.max_vertices;
+            limits.max_raw_vertices = reference.vertex_count * 3 / 4;
+            rejects<std::length_error>([&] { extract(limits); }, "raw vertex budget was not cumulative");
+            limits.max_raw_vertices = 0;
+            limits.max_raw_triangles = reference.triangle_count * 3 / 4;
+            rejects<std::length_error>([&] { extract(limits); }, "raw triangle budget was not cumulative");
+        }
+    }
+
     // Verify mesh_bounded matches sphere area baseline and enforces early raw caps + deterministic mid-loop Z-slice cancel.
     {
         const std::size_t n = 16;
