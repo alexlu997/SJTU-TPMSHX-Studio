@@ -67,6 +67,8 @@ def desktop_worker(
     ]
     if engine_commit is not None:
         args.extend(['--desktop-engine-commit', engine_commit])
+    if library := run_env.get('TPMSHX_NATIVE_SOLVER_EXTENSION'):
+        args.extend(['--native-library', library])
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=run_env) as proc:
         client = Client(proc, Catalog(desktop_history=True))
         try:
@@ -108,6 +110,32 @@ def test_single_writer_worker_lock_blocks_second_store(tmp_path: Path):
     # Lock released cleanly on close; next Worker opens immediately.
     s2 = HistoryStore(ws, f'{uuid4()}-3', _fake_fp())
     s2.close()
+
+
+def test_batch_finds_exact_visible_and_hidden_entries(tmp_path):
+    with desktop_worker(tmp_path, f'{uuid4()}-1') as (client, _):
+        client.call('protocol.hello', HELLO)
+        ids = []
+        for label in ('one', 'two'):
+            job = client.call('history.submit', dict(
+                kind='full', config=_fast_2d_config(), request_id=str(uuid4()),
+                source=dict(kind='file', label=label + '.json')))['job']
+            ids.append(job['job_id'])
+            assert client.wait_state(ids[-1], {'completed', 'failed'})['state'] == 'completed'
+        entries = client.call('history.list', dict(visibility='visible'))['items']
+        client.call('history.set_hidden', dict(job_id=ids[0], hidden=True, row_version=entries[-1]['row_version']))
+        expected = {}
+        for visibility in ('visible', 'hidden'):
+            item, = client.call('history.list', dict(visibility=visibility))['items']
+            expected[item['job_id']] = item
+        assert client.call('history.batch', dict(job_ids=[*ids, ids[0], str(uuid4())])) == expected
+        assert client.call('history.batch', dict(job_ids=[ids[0]]*64)) == {ids[0]: expected[ids[0]]}
+        assert client.call('history.batch', dict(job_ids=[])) == {}
+        assert client.call('history.batch', dict(job_ids=[str(uuid4())])) == {}
+        for bad in (ids[0], [ids[0]]*65, ['invalid'], [None]):
+            error = client.response(client.send('history.batch', dict(job_ids=bad)))['error']
+            assert error['data']['code'] == 'protocol.invalid_arguments'
+        client.call('sys.shutdown', {})
 
 
 def test_corrupt_and_future_schema_db_not_overwritten(tmp_path: Path):
@@ -656,9 +684,11 @@ def test_c11_m2_r2_visibility_version_conflict_and_precedence(tmp_path: Path):
 
     def _run_startup_subprocess(sid_suffix: str) -> subprocess.CompletedProcess:
         sid = f'{uuid4()}-{sid_suffix}'
+        library = os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION')
         return subprocess.run(
             [
                 sys.executable, str(ROOT / 'main.py'), 'worker',
+                *(['--native-library', library] if library else []),
                 '--job-store', str(ws / 'v1' / 'runs' / sid / 'jobs'),
                 '--desktop-workspace', str(ws),
                 '--desktop-session', sid,
@@ -1116,7 +1146,7 @@ def test_c11_m3_r3a_mass_flow_and_cross_restart_resume_binding(tmp_path: Path):
 def test_long_run_directory_loads_the_pinned_solver(tmp_path):
     from tm1.cpp_interface import extensions
 
-    published = extensions.load('solver')
+    published = extensions.load('solver', os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
     name = published.path.name
     # A 251-character image path can exceed MAX_PATH during dependency search.
     padding = max(1, 251 - len(str(tmp_path / name)) - 1)

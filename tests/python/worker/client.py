@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -81,6 +82,8 @@ class Client:
 @contextmanager
 def worker(store, *, catalog=None, native_library=None, native_table_directory=None, executable=None, env=None):
     args = [executable or sys.executable, str(ROOT / 'main.py'), 'worker', '--job-store', str(store)]
+    if native_library is None:
+        native_library = (os.environ if env is None else env).get('TPMSHX_NATIVE_SOLVER_EXTENSION')
     if native_library:
         args.extend(('--native-library', str(native_library)))
     if native_table_directory:

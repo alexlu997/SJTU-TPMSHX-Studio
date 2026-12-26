@@ -1,6 +1,7 @@
 from dataclasses import asdict
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,10 @@ POINT = dict(topology='Gyroid', L_cell_mm=7., t_wall_mm=.6, k_s_W_mK=16., u_mps=
 SWEEP = dict(topology='Gyroid', fixed=dict(u_A_mps=12., T_in_K=365., P_in_Pa=101325.),
              x_axis='L_cell_mm', y_axis='t_wall_mm', metric='ratio', steps=3)
 
+def _solver():
+    return resolve_control(RunControl(native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))).native_library
+
+
 def test_hello_and_queries_match_the_owners(tmp_path):
     cfg = ComputeConfig()
     cfg.geometry.Lz_m = .042
@@ -36,7 +41,7 @@ def test_hello_and_queries_match_the_owners(tmp_path):
         assert answer['routes'] == client.catalog.routes
         assert not any(name.startswith(('child.', 'sys.')) for name in answer['operations'])
         paths = {name: extensions._path(name, None) for name in ('geometry', 'preparation', 'result')}
-        paths['solver'] = Path(resolve_control(RunControl()).native_library)
+        paths['solver'] = Path(_solver())
         versions = dict(geometry=5, preparation=5, solver=3, result=3)
         for row in answer['native_libraries']:
             name = row['name']
@@ -161,7 +166,7 @@ def test_hello_keeps_the_verified_record_and_rejects_a_republished_image(tmp_pat
     import subprocess
     import sys
 
-    selected = extensions.load(stage, resolve_control(RunControl()).native_library if stage == 'solver' else None)
+    selected = extensions.load(stage, _solver() if stage == 'solver' else None)
     image = tmp_path / selected.path.name
     shutil.copy2(selected.path, image)
     record = image.with_name('build.json' if stage == 'solver' else f'{stage}-build.json')
@@ -178,7 +183,7 @@ from tests.python.worker.client import HELLO
 image, stage = Path(sys.argv[1]), sys.argv[2]
 def select(path):
     global solver
-    solver = str(path) if stage == 'solver' else None
+    solver = str(path) if stage == 'solver' else os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION')
     if stage != 'solver':
         os.environ[f'TPMSHX_{stage.upper()}_EXTENSION'] = str(path)
 select(image)
@@ -218,7 +223,7 @@ def test_hello_preserves_first_error_order_for_missing_images(tmp_path, missing,
 
     suffix = '.pyd' if sys.platform == 'win32' else '.abi3.so'
     absent = {name: str(tmp_path / f'{name}-absent{suffix}') for name in missing}
-    valid_solver = resolve_control(RunControl()).native_library
+    valid_solver = _solver()
     subprocess.run([sys.executable, '-c', '''
 import json, os, sys
 from queue import Queue

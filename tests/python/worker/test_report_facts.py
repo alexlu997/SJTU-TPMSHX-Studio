@@ -2,30 +2,12 @@
 import copy
 import hashlib
 import json
-import os
-import subprocess
 from uuid import uuid4
 
 import pytest
 
 from .client import HELLO, ROOT
 from .test_p2c_history_store import desktop_worker
-
-
-@pytest.fixture(autouse=True)
-def published_solver(monkeypatch):
-    """Pass the published solver to the desktop worker in linked worktrees."""
-    library = os.environ.get('TPMSHX_NATIVE_SOLVER_EXTENSION')
-    if not library:
-        return
-    launch = subprocess.Popen
-
-    def start(args, *a, **kwargs):
-        if args[1:3] == [str(ROOT / 'main.py'), 'worker'] and '--native-library' not in args:
-            args = [*args, '--native-library', library]
-        return launch(args, *a, **kwargs)
-
-    monkeypatch.setattr(subprocess, 'Popen', start)
 
 
 @pytest.mark.parametrize('index,gas', [(0, False), (1, False), (2, False), (0, True)])

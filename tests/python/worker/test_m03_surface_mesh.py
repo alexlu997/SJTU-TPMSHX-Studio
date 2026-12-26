@@ -10,7 +10,9 @@ import pytest
 
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.applications.worker.field_exchange import FieldExchange
+from tm1.applications.worker.query import preview_grid
 from tm1.applications.worker.surface_mesh import (
+    _extract_cached,
     FORMAT as MESH_FORMAT,
     GeometryCache,
     export_lattice_mesh,
@@ -33,6 +35,33 @@ _CASES_DIR = Path(__file__).resolve().parents[3] / 'examples' / 'cases'
 
 def _load_case(name: str) -> dict:
     return json.loads((_CASES_DIR / name).read_text(encoding='utf-8'))
+
+
+def test_diamond_sampling_and_solid_warning_do_not_gate_extraction():
+    geom = dict(tpms='Diamond', L_dom_m=0.12, H_dom_m=0.056, Lz_m=0.048, L_cell_mm=6., t_wall_mm=0.6)
+    cfg = dict(geometry=geom, solver=dict(Nx=24, Ny=12, Nz=1))
+    assert 'mesh_risk' not in preview_grid(cfg)
+    cfg['solver']['Nz'] = 10
+    for cell, count in [(6., 2641601), (6.8, 1831800), (5., 4525740)]:
+        geom['L_cell_mm'] = cell
+        grid = preview_grid(cfg)
+        risk = grid['mesh_risk']
+        assert set(risk) == {'low', 'medium', 'high'}
+        assert risk['high'] == dict(sample_points=count, sample_limit=4000000,
+                                    sample_exceeded=cell == 5, high_density_solid=cell != 6.8)
+        assert not risk['low']['high_density_solid'] and not risk['medium']['high_density_solid']
+        params = dict(topology='Diamond', domain_m=tuple(grid['domain_m']), L_mm=cell, t_mm=0.6, delta=0.)
+        if cell == 6:
+            assert risk['medium']['sample_points'] == 795340
+            for phase, detail in [('A', 'high'), ('B', 'high'), ('S', 'medium')]:
+                assert _extract_cached(None, phase=phase, detail=detail, **params).vertex_count > 0
+        if cell == 6.8:
+            assert _extract_cached(None, phase='S', detail='high', **params).vertex_count > 0
+        else:
+            with pytest.raises(ProtocolError) as error:
+                _extract_cached(None, phase='S', detail='high', **params)
+            assert error.value.data['code'] == 'mesh.too_large'
+            assert ('limit_sample_points' in error.value.data['details']) == (cell == 5)
 
 
 def _unpack_mesh_bytes(raw: bytes, desc: dict) -> dict[str, np.ndarray]:

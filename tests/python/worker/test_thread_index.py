@@ -2,13 +2,14 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.applications.worker.history_store import _resolve_root_final_path
-from tm1.applications.worker.thread_index import list_threads
+from tm1.applications.worker.thread_index import list_threads, open_thread
 
 
 def _record(ident, seq=1, previous='0'*64, kind='created'):
@@ -31,6 +32,44 @@ def _fixture(root):
 
 def _list(root):
     return list_threads(root, _resolve_root_final_path(root))
+
+
+def _open(root, ident, expected=None):
+    history = SimpleNamespace(root=root, _root_final_path=_resolve_root_final_path(root))
+    return open_thread(SimpleNamespace(history=history), id=ident, expected_hash=expected)
+
+
+def test_open_verifies_only_the_target(tmp_path, monkeypatch):
+    path, first, digest = _fixture(tmp_path)
+    _fixture(tmp_path)
+    ident = path.parent.name
+    expected = next(r for r in _list(tmp_path)['items'] if r['id'] == ident)
+
+    def unexpected(*args):
+        pytest.fail('A targeted open must not read the index or enumerate threads.')
+
+    original = Path.open
+
+    def checked_open(file, *args, **kwargs):
+        assert file == path
+        return original(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'iterdir', unexpected)
+    monkeypatch.setattr(Path, 'open', checked_open)
+    assert _open(tmp_path, ident) == _open(tmp_path, ident, digest) == expected
+    for bad_id, bad_hash in [('../' + ident, None), (ident, 'bad'), (ident, '0'*64)]:
+        with pytest.raises(ProtocolError):
+            _open(tmp_path, bad_id, bad_hash)
+    second, _ = _record(ident, 2, digest, 'hidden')
+    path.write_bytes(first + second)
+    assert _open(tmp_path, ident)['hidden']
+    with pytest.raises(ProtocolError) as stale:
+        _open(tmp_path, ident, digest)
+    assert stale.value.data['code'] == 'thread.stale'
+    path.write_bytes(first.replace(b'123', b'124'))
+    with pytest.raises(ProtocolError) as corrupt:
+        _open(tmp_path, ident)
+    assert corrupt.value.data['code'] == 'thread.corrupt'
 
 
 def test_projection(tmp_path):
@@ -70,6 +109,9 @@ def test_fault(tmp_path, fault, health):
     _fixture(tmp_path)
     path.write_bytes(fault(first))
     assert sorted(r['health'] for r in _list(tmp_path)['items']) == sorted(('ok', health))
+    with pytest.raises(ProtocolError) as error:
+        _open(tmp_path, path.parent.name)
+    assert error.value.data['code'] == 'thread.' + health
     assert path.read_bytes() == fault(first)
 
 
@@ -78,6 +120,9 @@ def test_links(tmp_path):
     outside = tmp_path/'keep'
     outside.hardlink_to(path)
     assert _list(tmp_path)['items'][0]['health'] == 'unavailable'
+    with pytest.raises(ProtocolError) as error:
+        _open(tmp_path, path.parent.name)
+    assert error.value.data['code'] == 'thread.unavailable'
     db = tmp_path/'v1/threads.sqlite3'
     Path(tmp_path/'shared').hardlink_to(db)
     with pytest.raises(ProtocolError):

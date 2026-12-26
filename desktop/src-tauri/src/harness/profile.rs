@@ -300,26 +300,34 @@ impl Service {
             .find(|v| v.id == self.model)
             .and_then(|v| v.reasoning_effort.as_deref())
     }
-    pub fn check_turn_protocol(&self) -> Reply<()> {
+    fn tool_block(&self) -> Option<(&'static str, &'static str)> {
+        if self.model.is_empty() {
+            return Some(("请先选择模型", "在「模型与密钥」中添加或选择模型"));
+        }
         if super::deepseek::applies(self) && self.reasoning() {
-            return Err("请切换到 DeepSeek 非思考模式。当前模式要求跨轮传递私有推理。".into());
+            return Some((
+                "请切换到 DeepSeek 非思考模式。当前模式要求跨轮传递私有推理。",
+                "选择非思考模型",
+            ));
         }
         if self.provider_id == "openai" && self.protocol == Protocol::OpenaiChatCompletions {
             let lower = self.model.to_ascii_lowercase();
             if lower.starts_with("gpt-6.3-astra") {
-                return Err(
-                    "GPT-6.3 Astra 工具调用需使用 OpenAI Responses 协议，请在「模型与密钥」中切换 API 协议"
-                        .into(),
-                );
+                return Some(("GPT-6.3 Astra 工具调用需使用 OpenAI Responses 协议，请在「模型与密钥」中切换 API 协议",
+                    "改用 OpenAI Responses 协议"));
             }
             if self.reasoning_effort() == Some("max") {
-                return Err(
-                    "OpenAI 的 max 思考强度需使用 OpenAI Responses 协议，请在「模型与密钥」中切换 API 协议"
-                        .into(),
-                );
+                return Some(("OpenAI 的 max 思考强度需使用 OpenAI Responses 协议，请在「模型与密钥」中切换 API 协议",
+                    "改用 OpenAI Responses 协议或降低思考强度"));
             }
         }
-        Ok(())
+        None
+    }
+    pub fn check_turn_protocol(&self) -> Reply<()> {
+        match self.tool_block() {
+            Some((reason, _)) => Err(reason.into()),
+            None => Ok(()),
+        }
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -476,6 +484,10 @@ impl Settings {
     }
     pub fn view(&self, root: &Path) -> Reply<Value> {
         let mut v = json!(self);
+        v["tool_capability"] = match self.find(&self.active)?.service.tool_block() {
+            Some((reason, hint)) => json!({"allowed":false,"reason":reason,"fix_hint":hint}),
+            None => json!({"allowed":true}),
+        };
         for (i, p) in self.services.iter().enumerate() {
             let mask = p.unlock(root).ok().map(|k| k.mask());
             v["services"][i]["health"] = json!(if p.credential_id.is_none() {

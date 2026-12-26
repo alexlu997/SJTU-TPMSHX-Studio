@@ -326,7 +326,7 @@ pub async fn faults(w: &mut Worker, root: &Path, card: &super::proposal::Proposa
     assert_eq!(unbound(&row, 0).unwrap().len(), 2);
     let mut state = Value::Null;
     for _ in 0..300 {
-        state = w.control("status").await.unwrap();
+        state = w.control("status", None).await.unwrap();
         if state["state"] == "completed" {
             break;
         }

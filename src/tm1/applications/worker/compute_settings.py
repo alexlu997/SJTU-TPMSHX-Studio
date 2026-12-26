@@ -18,10 +18,13 @@ def available_threads():
 def desktop_cpu_limit(canon_res):
     solver = canon_res['solver']
     nx, ny, nz = (solver[key] for key in ('Nx', 'Ny', 'Nz'))
-    cells = nx * ny * nz
-    if nz < 2 or cells < 16384:
+    return _auto_limit(nx * ny * nz, 2 if nz < 2 else 3, available_threads())
+
+
+def _auto_limit(cells, dimension, maximum):
+    if dimension == 2 or cells < 16384:
         return 1
-    return min(available_threads(), 8 if cells < 65536 else MAX_THREADS)
+    return min(maximum, 8 if cells < 65536 else MAX_THREADS)
 
 
 def _invalid(message):
@@ -72,6 +75,11 @@ def compute_settings(service, *, action, **params):
     if action == 'read':
         if params:
             _invalid('读取计算设置时不能附加参数。')
+    elif action == 'preview':
+        if (set(params) != {'cell_count', 'dimension'}
+                or type(params['cell_count']) is not int or not 1 <= params['cell_count'] < 2**64
+                or type(params['dimension']) is not int or params['dimension'] not in (2, 3)):
+            _invalid('请提供有效的网格总数和维度。')
     elif action == 'save':
         if (set(params) != {'expected_revision', 'choice'}
                 or type(params['expected_revision']) is not int or params['expected_revision'] < 0
@@ -91,6 +99,13 @@ def compute_settings(service, *, action, **params):
             choice = updated
             publish(path, dict(revision=revision, choice=choice))
     maximum = available_threads()
+    if action == 'preview':
+        limit = choice.get('threads')
+        if limit is None:
+            limit = _auto_limit(params['cell_count'], params['dimension'], maximum)
+        else:
+            require_capacity(limit)
+        return dict(effective_threads=limit, max_threads=maximum, mode=choice['mode'])
     return dict(revision=revision, choice=choice, max_threads=maximum, auto_threads=maximum,
                 cpu_limit=choice.get('threads', maximum), policy_version=POLICY_VERSION)
 

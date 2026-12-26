@@ -41,6 +41,8 @@ _STRICT_ALLOWED = {
 _DESKTOP_OPERATIONS = {
     'history.compute_settings': ('tm1.applications.worker.compute_settings.compute_settings', ('action',)),
     'history.thread_list': ('tm1.applications.worker.history_store.history_thread_list', ()),
+    'history.thread_open': ('tm1.applications.worker.thread_index.open_thread', ('id',)),
+    'history.batch': ('tm1.applications.worker.history_store.history_batch', ('job_ids',)),
     'history.list': ('tm1.applications.worker.history_store.history_list', ('visibility',)),
     'history.lookup': ('tm1.applications.worker.history_store.history_lookup', ('request_id',)),
     'history.report_facts': ('tm1.applications.worker.report_facts.report_facts', ('job_id', 'row_version')),
@@ -53,8 +55,10 @@ _DESKTOP_OPERATIONS = {
 }
 
 _DESKTOP_STRICT_ALLOWED = {
-    'history.compute_settings': {'action', 'choice', 'expected_revision'},
+    'history.compute_settings': {'action', 'choice', 'expected_revision', 'cell_count', 'dimension'},
     'history.thread_list': set(),
+    'history.thread_open': {'id', 'expected_hash'},
+    'history.batch': {'job_ids'},
     'history.list': {'visibility', 'limit', 'cursor'},
     'history.lookup': {'request_id'},
     'history.report_facts': {'job_id', 'row_version', 'expected_result_id', 'expected_sha256'},

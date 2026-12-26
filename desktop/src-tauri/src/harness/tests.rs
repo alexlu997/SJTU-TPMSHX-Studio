@@ -305,6 +305,108 @@ fn responses_and_models() {
     }
 }
 #[test]
+fn tool_capability_matches_the_active_turn_guard() {
+    use crate::harness::profile::Model;
+    let root = paths().v1.join("capability-test");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut settings = Settings::load(&root).unwrap();
+    assert_eq!(
+        settings.view(&root).unwrap()["tool_capability"]["allowed"],
+        false
+    );
+    for (provider, model, effort, protocol, allowed) in [
+        (
+            "deepseek",
+            "deepseek-reasoner",
+            None,
+            Protocol::OpenaiChatCompletions,
+            false,
+        ),
+        (
+            "deepseek",
+            "deepseek-chat",
+            None,
+            Protocol::OpenaiChatCompletions,
+            true,
+        ),
+        (
+            "openai",
+            "gpt-6.3-astra",
+            None,
+            Protocol::OpenaiChatCompletions,
+            false,
+        ),
+        (
+            "openai",
+            "gpt-6.2",
+            Some("max"),
+            Protocol::OpenaiChatCompletions,
+            false,
+        ),
+        (
+            "openai",
+            "gpt-6.3-astra",
+            Some("max"),
+            Protocol::OpenaiResponses,
+            true,
+        ),
+    ] {
+        settings.active = provider.into();
+        let service = &mut settings
+            .services
+            .iter_mut()
+            .find(|entry| entry.service.provider_id == provider)
+            .unwrap()
+            .service;
+        service.protocol = protocol;
+        service.model = model.into();
+        service.models = vec![Model {
+            id: model.into(),
+            display_name: model.into(),
+            reasoning: effort.is_some(),
+            reasoning_effort: effort.map(str::to_owned),
+        }];
+        let guard = service.check_turn_protocol();
+        assert_eq!(guard.is_ok(), allowed);
+        let view = settings.view(&root).unwrap();
+        let cap = &view["tool_capability"];
+        assert_eq!(cap["allowed"], allowed);
+        if let Err(reason) = guard {
+            assert_eq!(cap["reason"], reason);
+            assert!(!cap["fix_hint"].as_str().unwrap().is_empty());
+        } else {
+            assert_eq!(cap, &json!({"allowed":true}));
+        }
+        assert!(json!(settings).get("tool_capability").is_none());
+    }
+}
+
+#[test]
+fn thread_open_accepts_only_one_optional_hash() {
+    use super::ThreadAction;
+    for (action, hash) in [
+        (json!({"kind":"open","id":"t"}), None),
+        (
+            json!({"kind":"open","id":"t","expected_hash":"h"}),
+            Some("h"),
+        ),
+        (json!({"kind":"open","id":"t","hash":"h"}), Some("h")),
+    ] {
+        let ThreadAction::Open { id, expected_hash } = serde_json::from_value(action).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(id, "t");
+        assert_eq!(expected_hash.as_deref(), hash);
+    }
+    assert!(serde_json::from_value::<ThreadAction>(
+        json!({"kind":"open","id":"t","hash":"a","expected_hash":"b"})
+    )
+    .is_err());
+    assert!(serde_json::from_value::<ThreadAction>(json!({"kind":"clear","id":"t"})).is_err());
+}
+
+#[test]
 fn settings_and_vault() {
     use crate::harness::profile::Model;
     let root = paths().v1.join("profiles-test");
@@ -511,6 +613,16 @@ pub(crate) async fn real_report(worker: Worker) {
     assert_eq!(facts["actual_shape"], json!([132, 31]));
     println!("Shanghai report facts {}", facts);
     let index = w.thread_list().await.unwrap();
+    assert_eq!(w.thread_hash(&row.id, None).await.unwrap(), row.hash);
+    assert_eq!(
+        w.thread_hash(&row.id, Some(&row.hash)).await.unwrap(),
+        row.hash
+    );
+    assert!(w
+        .thread_hash(&row.id, Some(&"0".repeat(64)))
+        .await
+        .unwrap_err()
+        .contains("thread.stale"));
     let item = index["items"]
         .as_array()
         .unwrap()
@@ -577,10 +689,10 @@ pub(crate) async fn real_report(worker: Worker) {
     )
     .await
     .unwrap();
-    w.control("pause").await.unwrap();
+    w.control("pause", None).await.unwrap();
     assert_eq!(crate::tests::terminal(&mut w).await["state"], "paused");
     let parent = w.report_lookup(&paused_key).await.unwrap();
-    w.control("detach").await.unwrap();
+    w.control("detach", None).await.unwrap();
     let reference = |hit: &Value| Reference {
         number: hit["number"].as_u64().unwrap(),
         job_id: hit["job_id"].as_str().unwrap().into(),
@@ -730,6 +842,106 @@ fn gate_competition_and_limits() {
     drop(slot);
     assert!(actor.begin(uuid().unwrap()).is_ok())
 }
+#[test]
+fn export_preview_identity_covers_all_options_and_chart_digests() {
+    let queue = super::ExportPreviews::default();
+    let original = export_options(1);
+    let register =
+        |generation, opts| queue.request(generation, serde_json::from_value(opts).unwrap());
+    for (field, value) in [
+        ("id", json!("other")),
+        ("hash", json!("other")),
+        ("through_seq", json!(2)),
+        ("format", json!("markdown")),
+        ("include_prompts", json!(true)),
+        ("include_ai_notes", json!(true)),
+        ("include_incomplete_appendix", json!(true)),
+        ("embed_png", json!(true)),
+    ] {
+        let old = register(1, original.clone());
+        let mut next = original.clone();
+        next[field] = value;
+        let _new = register(1, next);
+        assert!(*old.stop.borrow());
+    }
+    let old = register(1, original.clone());
+    let mut changed = original.clone();
+    changed["charts"][0]["view_digest"] = json!("fresh");
+    let new = register(1, changed.clone());
+    assert!(*old.stop.borrow());
+    let _replacement = register(2, changed);
+    assert!(*new.stop.borrow());
+}
+
+fn export_options(seq: u64) -> Value {
+    json!({"id":"t","hash":"h","through_seq":seq,"format":"html","include_prompts":false,
+        "include_ai_notes":false,"include_incomplete_appendix":false,"embed_png":false,
+        "charts":[{"sweep_id":"s","sweep_hash":"sh","choice":{"kind":"trend","metric":"Q"},"view_digest":"d"}]})
+}
+
+#[tokio::test]
+async fn equivalent_exports_share_only_in_flight_metadata() {
+    let queue = super::ExportPreviews::default();
+    let request = || queue.request(1, serde_json::from_value(export_options(1)).unwrap());
+    let first = request();
+    let (a, b) = tokio::join!(biased;
+        queue.run(&first, |_, _| async {
+            tokio::task::yield_now().await;
+            Ok(json!({"bytes":123}))
+        }),
+        async {
+            let same = request();
+            assert!(Arc::ptr_eq(&first, &same));
+            queue.run(&same, |_, _| async {panic!("duplicate compilation")}).await
+        }
+    );
+    assert_eq!(a.as_ref().unwrap(), &json!({"bytes":123}));
+    assert_eq!(a, b);
+    let fresh = request();
+    assert!(!Arc::ptr_eq(&fresh, &first));
+    assert!(queue
+        .run(&fresh, |_, _| async { Err("changed".into()) })
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn only_the_latest_export_waits_while_a_read_drains() {
+    use crate::harness::export::SUPERSEDED;
+    let queue = super::ExportPreviews::default();
+    let request = |seq| queue.request(1, serde_json::from_value(export_options(seq)).unwrap());
+    let first = request(1);
+    let drained = &std::cell::Cell::new(false);
+    let release = &tokio::sync::Notify::new();
+    let (old, newest) = tokio::join!(biased;
+        queue.run(&first, |_, stop| async move {
+            release.notified().await;
+            drained.set(true);
+            assert!(stop.check().is_err());
+            Ok(json!("stale"))
+        }),
+        async {
+            let mut pending = request(2);
+            for seq in 3..=10 {
+                let (result, next) = tokio::join!(biased;
+                    queue.run(&pending, |_, _| async {panic!("expired work ran")}),
+                    async {request(seq)}
+                );
+                assert_eq!(result.unwrap_err(),SUPERSEDED);
+                pending = next;
+            }
+            release.notify_one();
+            queue.run(&pending, |_, stop| async move {
+                stop.check()?;
+                assert!(drained.get());
+                Ok(json!(10))
+            }).await
+        }
+    );
+    assert_eq!(old.unwrap_err(), SUPERSEDED);
+    assert_eq!(newest.unwrap(), 10);
+}
+
 #[test]
 fn journal_projection() {
     let root = paths().v1.join("projection-test");
@@ -3204,7 +3416,8 @@ async fn ws3_archive() {
                     journal::open_latest(&root, &key.id).unwrap(),
                     serde_json::from_value(bad).unwrap(),
                     &session,
-                    generation
+                    generation,
+                    Default::default(),
                 )
                 .await
                 .is_err());
@@ -3216,6 +3429,7 @@ async fn ws3_archive() {
             serde_json::from_value(opts.clone()).unwrap(),
             &session,
             generation,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -3279,11 +3493,19 @@ async fn ws3_archive() {
     assert_eq!(partial.verified.len(), 2);
     std::fs::write(lab.join("partial.json"), partial.view.to_string()).unwrap();
     let metrics = archive.join("metrics.json");
+    let opts: export::Options =
+        serde_json::from_slice(&std::fs::read(lab.join("options.json")).unwrap()).unwrap();
+    let meta = super::preview_export(&session, &actor, generation, opts.clone())
+        .await
+        .unwrap();
+    assert_eq!(meta["charts"], 1);
     let clean = std::fs::read(&metrics).unwrap();
     std::fs::write(&metrics, [&clean[..], b" "].concat()).unwrap();
     let corrupt = actor.project(&session, generation, &key).await;
+    let save = super::export_snapshot(&actor, &session, generation, opts, Default::default()).await;
     std::fs::write(&metrics, clean).unwrap();
     assert!(corrupt.is_err());
+    assert!(save.is_err());
     let stale_run = p.sample(6).unwrap();
     let gap_seq = p.view["points"][2]["sample"]["source"]["seq"]
         .as_u64()

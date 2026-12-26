@@ -30,6 +30,31 @@ def _submit():
                 source=dict(kind='file', label='air.json'))
 
 
+def test_thread_preview_matches_freeze_and_checks_capacity(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, 'available_threads', lambda: 12)
+    history = HistoryStore(tmp_path, f'{uuid4()}-1', _fake_fp())
+    service = SimpleNamespace(history=history)
+    try:
+        for mode in ('auto', 'manual'):
+            if mode == 'manual':
+                cs.compute_settings(service, action='save', expected_revision=0,
+                                    choice=dict(mode='manual', threads=9))
+            before = cs.compute_settings(service, action='read')
+            for nx, ny, nz in [(500, 500, 1), (17, 17, 17), (32, 32, 16), (64, 64, 16)]:
+                cfg = dict(solver=dict(Nx=nx, Ny=ny, Nz=nz))
+                expected, _ = cs.freeze_compute(service, cfg, None, None)
+                preview = cs.compute_settings(service, action='preview', cell_count=nx*ny*nz,
+                                              dimension=2 if nz == 1 else 3)
+                assert preview == dict(effective_threads=expected, max_threads=12, mode=mode)
+            assert cs.compute_settings(service, action='read') == before
+        monkeypatch.setattr(cs, 'available_threads', lambda: 8)
+        with pytest.raises(ProtocolError) as error:
+            cs.compute_settings(service, action='preview', cell_count=500000, dimension=3)
+        assert error.value.data['code'] == 'history.cpu_unavailable'
+    finally:
+        history.close()
+
+
 def test_settings_runtime_and_replay(tmp_path):
     sid = f'{uuid4()}-1'
     sub = _submit()
@@ -40,11 +65,17 @@ def test_settings_runtime_and_replay(tmp_path):
         assert view == dict(revision=0, choice=dict(mode='auto'), max_threads=cs.available_threads(),
                             auto_threads=cs.available_threads(), cpu_limit=cs.available_threads(), policy_version=1)
         save = dict(action='save', expected_revision=0, choice=dict(mode='manual', threads=1))
+        peek = dict(action='preview', cell_count=500000, dimension=3)
+        assert client.call(op, peek) == dict(mode='auto', max_threads=cs.available_threads(),
+                                             effective_threads=cs.available_threads())
         for bad in [dict(action='read', choice={}), dict(action='save'), dict(save, expected_revision=False),
+                    dict(peek, dimension=1), dict(peek, dimension=3.0), dict(peek, choice={}),
+                    *(dict(peek, cell_count=v) for v in (False, 0, 123.0, -1, 2**64)),
                     dict(save, choice=dict(mode='auto', threads=1)),
                     *(dict(save, choice=dict(mode='manual', threads=v)) for v in (False, 0, 1.5, '1', -1, 17))]:
             assert client.response(client.send(op, bad))['error']['data']['code'] == 'protocol.invalid_arguments'
         assert client.call(op, save)['revision'] == 1
+        assert client.call(op, peek) == dict(mode='manual', max_threads=cs.available_threads(), effective_threads=1)
         assert client.response(client.send(op, save))['error']['data']['code'] == 'history.conflict'
         assert client.call(op, dict(save, expected_revision=1))['revision'] == 1
         job = client.call('history.submit', sub)['job']
@@ -64,6 +95,11 @@ def test_settings_runtime_and_replay(tmp_path):
         assert rt['mode'] == 'manual' and rt['effective_threads'] == rt['cpu_limit'] == 1
         assert rt['solve_ms'] > 0 and rt['postprocess_ms'] > 0 and rt['ready_age_ms'] >= 0
         assert client.call('job.status', dict(job_id=jid))['runtime']['ready_age_ms'] >= rt['ready_age_ms']
+        for action in ('pause', 'cancel'):
+            response = client.call('job.' + action, dict(job_id=jid))
+            assert response['state'] == 'completed' and response['last_seq'] == completed['last_seq']
+            assert not response['pause_requested'] and not response['cancel_requested']
+            assert response['runtime']['ready_age_ms'] >= rt['ready_age_ms']
         folder = tmp_path / 'v1' / 'runs' / sid
         for path in [folder / 'jobs' / jid / 'history.json', folder / ('run-' + sub['request_id']) / 'metrics.json']:
             assert 'ready_age_ms' not in path.read_text(encoding='utf-8')
@@ -175,6 +211,14 @@ def test_inherit_across_two_pauses(tmp_path, monkeypatch):
                 client.call('job.pause', dict(job_id=jid))
             out = client.wait_state(jid, TERMINAL, timeout=120)
             assert out['state'] == ('paused' if i < 2 else 'completed'), out
+            assert out['last_seq'] >= job['last_seq']
+            assert out['pause_requested'] == (i < 2) and not out['cancel_requested']
+            if i == 2:
+                outer = out['latest']['outer_iteration']['data']
+                assert 1 <= outer['index'] == outer['iteration'] <= outer['max'] == outer['total']
+                rows = client.call('history.batch', dict(job_ids=[jid, sub['parent_job_id']]))
+                assert list(rows) == [jid] and rows[jid]['attempt_no'] == 3
+                assert rows[jid]['root_job_id'] != jid
             assert out['runtime']['stage'] == out['state']
             assert not client.call('history.submit', sub)['created']
             assert ('ready_age_ms' in out['runtime']) == (i == 2)

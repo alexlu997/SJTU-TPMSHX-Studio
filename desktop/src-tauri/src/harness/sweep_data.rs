@@ -267,6 +267,16 @@ impl Index {
     }
 
     pub async fn project(&self, session: &Session, generation: u32, key: &Key) -> Reply<Projected> {
+        self.project_checked(session, generation, key, || Ok(()))
+            .await
+    }
+    pub async fn project_checked(
+        &self,
+        session: &Session,
+        generation: u32,
+        key: &Key,
+        check: impl Fn() -> Reply<()>,
+    ) -> Reply<Projected> {
         let batch = self
             .batches
             .get(&key.sweep_id)
@@ -274,8 +284,10 @@ impl Index {
             .ok_or(CONFLICT)?;
         let mut states = Vec::new();
         for slot in &batch.slots {
-            states.push(verify(key, batch, slot, session, generation).await?);
+            check()?;
+            states.push(verify(key, batch, slot, session, generation, &check).await?);
         }
+        check()?;
         assemble(generation, key, batch, states)
     }
 }
@@ -425,6 +437,7 @@ async fn verify(
     slot: &Slot,
     session: &Session,
     generation: u32,
+    check: &impl Fn() -> Reply<()>,
 ) -> Reply<State> {
     if slot.approval.is_none() {
         return Ok(State::Gap("pending", "awaiting_submit"));
@@ -432,17 +445,17 @@ async fn verify(
     if slot.binding.is_none() {
         return Ok(State::Gap("pending", "awaiting_reconcile"));
     }
-    let hit = match session
-        .current(generation)
-        .await?
-        .report_lookup(&slot.request)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return error(&e),
+    let hit = {
+        let mut worker = session.current(generation).await?;
+        check()?;
+        match worker.report_lookup(&slot.request).await {
+            Ok(v) => v,
+            Err(e) => return error(&e),
+        }
     };
     let state = receipt(key, batch, slot, &hit)?;
     if let Some(set) = &slot.set {
+        check()?;
         if let Err(e) = document::verify(session, generation, set).await {
             return error(&e);
         }
