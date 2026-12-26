@@ -20,7 +20,7 @@ PUBLISHED = Path(os.environ.get('TM1_NATIVE_DIR', ROOT / NATIVE))
 PYTHON_SHA256 = '76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0'
 
 # Pin the published builds independently of the checkout that supplies the Worker.
-BASE_NATIVE = 'aba34e7574ce95a7dea50b758058275544853ee2'
+BASE_NATIVE = '21cace8460f0227a5d7addc2b6a1a20d00dd042d'
 BUILDS = {
     'geometry': (BASE_NATIVE, 5),
     'preparation': (BASE_NATIVE, 5),
