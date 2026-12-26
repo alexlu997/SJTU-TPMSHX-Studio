@@ -2,7 +2,7 @@ import {call as invoke,connection} from './bridge'
 import {useEffectEvent, useLayoutEffect, useRef, useState} from 'react'
 import type {Field, Case} from './data'
 import type {Preview} from './Plan'
-import {fieldCodes} from './recolor'
+import {fieldCodes,type ProjectionRequest,type ProjectionResult} from './recolor'
 
 export const phaseCodes=['A','B','S'] as const
 export const levels=['low','medium','high'] as const
@@ -13,7 +13,7 @@ type Descriptor={
 }
 export type SurfaceData={descriptor:Descriptor;positions:Float32Array;normals:Float32Array;indices:Uint32Array;scalars?:Float32Array}
 export type Source={grid:Preview;input:Case;f?:never;field?:never}|{grid:Preview;f:Field;field:number;input?:never}
-type State={key:string;mesh?:SurfaceData;error?:string}
+type State={key:string;owner?:Field;mesh?:SurfaceData;error?:string}
 type Cached={mesh:SurfaceData;lastHash:string;geometryHash:string}
 export const testing='__TM1_SELF_CHECK__' in window
 export const transfers={described:0,opened:0,consumed:0,discarded:0,pending:0,errors:0,
@@ -39,7 +39,7 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
   const {f,input,field,grid}=source
   const phase=phaseCodes[phaseIndex],detail=levels[detailIndex]
   const request=f?{source:'result',job_id:f.job_id,result_id:f.result_id}:{source:'config',config:input}
-  const key=enabled?JSON.stringify({request:input?.geometry??request,phase,detail}):''
+  const key=enabled?JSON.stringify({generation:connection(),request:input?.geometry??request,phase,detail}):''
   const currentField=useEffectEvent(()=>f?fieldCodes[field]:undefined)
   const [state,set]=useState<State>({key:''})
   // Only result meshes share a cache. Each run and detail has at most three phases.
@@ -55,11 +55,11 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
         transfers.geometryHash=entry.geometryHash
         transfers.descriptor=entry.mesh.descriptor
       }
-      set({key,mesh:entry.mesh})
+      set({key,owner:f,mesh:entry.mesh})
     }
     const hit=cache.current.get(key)
     if(hit){show(hit);return}
-    set({key})
+    set({key,owner:f})
     if(!key)return
     async function load(){
       if(!active)return
@@ -91,11 +91,64 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
         const entry={mesh,lastHash,geometryHash}
         if(f)cache.current.set(key,entry)
         show(entry)
-      }catch(e){transfers.errors++;if(active)set({key,error:String(e)})}
+      }catch(e){transfers.errors++;if(active)set({key,owner:f,error:String(e)})}
       finally{transfers.pending--}
+    }
+    if(request.source==='result'){
+      flight=flight.then(load)
+      return ()=>{active=false}
     }
     const timer=setTimeout(()=>{flight=flight.then(load)},180)
     return ()=>{active=false;clearTimeout(timer)}
-  },[key])
-  return state.key===key?state:{key}
+  },[key,f])
+  return state.key===key&&state.owner===f?state:{key}
+}
+
+// Serialize projections and keep only the latest waiting selection.
+export function projectionQueue(f:Field){
+  const generation=connection()
+  const worker=new Worker(new URL('./recolor.worker.ts',import.meta.url),{type:'module'})
+  type Job={positions:Float32Array;values:Float64Array;origin:number;commit:(r:ProjectionResult)=>void;live:boolean}
+  const ids=new WeakMap<object,number>()
+  let serial=0,running:Job|undefined,waiting:Job|undefined,previous:ProjectionResult|undefined
+  function id(obj:object){
+    if(!ids.has(obj))ids.set(obj,++serial)
+    return ids.get(obj)!
+  }
+  function pump(){
+    if(running||!waiting?.live||connection()!==generation)return
+    running=waiting;waiting=undefined
+    const {positions,values,origin}=running,mesh=id(positions),field=id(values)
+    const request:ProjectionRequest={mesh,field,origin}
+    const transfer:ArrayBuffer[]=[]
+    // Never detach the shared wire block or the original float64 field.
+    if(!previous?.meshes.includes(mesh)){
+      const copy=positions.slice()
+      request.positions=copy;request.edges=f.axes.map(a=>a.slice())
+      transfer.push(copy.buffer)
+    }
+    if(!previous?.fields.includes(field)){
+      const copy=values.slice()
+      request.values=copy;transfer.push(copy.buffer)
+    }
+    if(previous?.out.length===positions.length/3){
+      request.out=previous.out;transfer.push(previous.out.buffer)
+    }
+    worker.postMessage(request,transfer)
+  }
+  worker.onmessage=({data}:MessageEvent<ProjectionResult>)=>{
+    const job=running
+    previous=data;running=undefined
+    if(job?.live&&connection()===generation)job.commit(data)
+    pump()
+  }
+  return {
+    project(positions:Float32Array,values:Float64Array,origin:number,commit:Job['commit']){
+      const job={positions,values,origin,commit,live:true}
+      waiting=job;pump()
+      return ()=>{job.live=false}
+    },
+    onError(fail:()=>void){worker.onerror=worker.onmessageerror=fail},
+    dispose(){worker.terminate();waiting=running=previous=undefined},
+  }
 }

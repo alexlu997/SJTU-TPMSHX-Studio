@@ -31,6 +31,7 @@ export type FirstFrame = {
 }
 export type Metric = {value:number|null;unit:string;status:string}
 export type Field = {
+  generation?:number; attempt_no?:number
   job_id:string; result_id:string; topology:Topology; grid:Preview; shape:number[]; limits:Limits; ranges:Limits[]; converged:boolean; nuOnlyApplicability:boolean;
   inletsK:[number,number]; metrics:Record<string,Metric>; requirements:Record<string,boolean>; status:string;
   axes:Float64Array[]; values:Float64Array[]

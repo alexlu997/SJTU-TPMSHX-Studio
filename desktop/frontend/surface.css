@@ -23,6 +23,12 @@
   max-height: calc(100% - 24px);
   pointer-events: none;
 }
+.scene[data-ready=false] .scale {
+  visibility: hidden;
+}
+.scene[data-ready=false] .surface canvas {
+  pointer-events: none;
+}
 .scene .surface {
   position: absolute;
   inset: 0;

@@ -1,6 +1,6 @@
 import {invoke} from '@tauri-apps/api/core'
 import type {Preview} from './Plan'
-import type {Case,Session} from './data'
+import type {Case,Session,Job} from './data'
 
 import type {Settings,Thread} from './report/state'
 export const benchmark='__TM1_BENCH__' in window
@@ -8,6 +8,21 @@ export const settings=(action:object={kind:'read'},key?:string)=>invoke<Settings
 export const threadList=()=>call<{items:Thread[];rebuilt:boolean}>('report_threads',{action:{kind:'list'}})
 export const changeThread=(action:object)=>call<Thread|null>('report_threads',{action})
 export const fieldTimings:Record<string,number>={}
+export const benchRun:{
+  completed?:{generation:number;job:Job;t_req:number;t4:number}
+  loaded?:{job_id:string;result_id:string;attempt_no?:number;shape:number[];converged:boolean;topology:string}
+}={}
+let surface:Promise<typeof import('./Surface')>|undefined
+export let preparedSurface:typeof import('./Surface').default|undefined
+export function loadSurface(){
+  return surface??=import('./Surface').then(module=>{
+    preparedSurface=module.default
+    return module
+  })
+}
+export function warmSurface(){
+  void loadSurface().catch(()=>{surface=undefined})
+}
 let generation=0
 function offline(id:number,message:string){
   if(generation!==id)return
@@ -34,8 +49,11 @@ export async function prepareFigure(meta:object,blob:Blob,live:()=>boolean){
 export async function call<T>(method:string,args:Record<string,unknown>={},id=generation):Promise<T>{
   if(!id)throw Error('计算服务未连接')
   try{
+    const timing=benchmark&&(method==='simulate'||method==='job'&&args.action==='status')
+    const t_req=timing?performance.now():0
     const value=await invoke<T>(method,{...args,generation:id})
     if(generation!==id)throw Error('会话已失效')
+    if(timing&&(value as Job).state==='completed')benchRun.completed={generation:id,job:value as Job,t_req,t4:performance.now()}
     return value
   }catch(error){
     if(String(error).startsWith('计算服务已断开'))offline(id,String(error))
@@ -61,6 +79,7 @@ export type Validated = {
   report: {warnings:{message:string}[]}
 }
 export function preview(revision:number, config:Case, autoGrid:boolean,temporary=false) {
+  if(config.solver.Nz>1&&!surface)warmSurface()
   return call<Validated>('preview',{revision,config,autoGrid,temporary})
 }
 

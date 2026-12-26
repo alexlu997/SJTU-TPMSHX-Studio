@@ -28,6 +28,6 @@ export function colorIndex(value:number,[lo,hi]:Limits){
 }
 export function extent(values:Float64Array):Limits{
   let lo=Infinity,hi=-Infinity
-  for(const t of values){lo=Math.min(lo,t);hi=Math.max(hi,t)}
+  for(let i=0;i<values.length;i++){const t=values[i];lo=Math.min(lo,t);hi=Math.max(hi,t)}
   return [lo,hi]
 }

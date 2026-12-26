@@ -1,4 +1,4 @@
-// Run without a WebView or Worker.
+// Run without a WebView.
 import {fileURLToPath} from 'node:url'
 import {after, test} from 'node:test'
 import assert from 'node:assert/strict'
@@ -82,7 +82,90 @@ test('leaders clear the bottom clip bar and adjacent controls',()=>{
     assert.ok(slot&&reserved.every(b=>!overlap(b,slot.label)&&!crosses([w/2,290],slot.k,b)&&!crosses(slot.k,slot.e,b)))
   }
 })
-const {trilinearSampleCellField}=await server.ssrLoadModule('/frontend/recolor.ts')
+const {trilinearSampleCellField,buildProjectionPlan,projectCellField,ProjectionCache}=await server.ssrLoadModule('/frontend/recolor.ts')
+
+test('precomputed double weights preserve a one-ULP display difference and degenerate strides',()=>{
+  const edges=[[0,.001,.002],[0,1],[0,1]].map(a=>new Float64Array(a))
+  const points=new Float32Array([.000512,.5,.5,-1,1,1,2,0,0])
+  const values=new Float64Array([300,317]),out=new Float32Array(3)
+  const plan=buildProjectionPlan(edges,points)
+  assert.equal(plan.bytes,28*3)
+  assert.ok(plan.base instanceof Int32Array)
+  for(const w of [plan.wx,plan.wy,plan.wz])assert.ok(w instanceof Float64Array)
+  assert.equal(plan.dy,0);assert.equal(plan.dz,0)
+  assert.equal(projectCellField(plan,values,out,300),out)
+  assert.equal(new Uint32Array(out.buffer)[0],1045488991)
+  assert.deepEqual([...out.slice(1)],[0,17])
+  const before=points.slice(),v=new Float64Array([300.000001,300.000002])
+  assert.equal(trilinearSampleCellField(v,edges,points,out,300)[1],Math.fround(v[0]-300))
+  assert.deepEqual(points,before)
+  const other=[[0,.0005,.002],...edges.slice(1)].map(a=>new Float64Array(a))
+  assert.notEqual(trilinearSampleCellField(values,edges,points)[0],trilinearSampleCellField(values,other,points)[0])
+  assert.throws(()=>projectCellField(plan,values,new Float32Array(2),0))
+  assert.throws(()=>buildProjectionPlan(Array(3).fill(new Float64Array(2001)),points),/索引越界/)
+})
+
+test('the plan cache retains the three latest mesh identities for a fixed grid',()=>{
+  const cache=new ProjectionCache(),points=new Float32Array([.1,.2,.3])
+  const first=cache.get(1,axes,points)
+  cache.get(2,axes,points);cache.get(3,axes,points)
+  assert.equal(cache.get(1),first)
+  cache.get(4,axes,points)
+  assert.deepEqual(cache.keys,[3,1,4])
+  assert.throws(()=>cache.get(2))
+})
+
+test('the projection queue drops stale work and transfers only dedicated buffers',async()=>{
+  const requests=[],committed=[]
+  let client,terminated=false,queue
+  const scope={postMessage(data,options){client.onmessage({data:structuredClone(data,options)})}}
+  class Port{
+    constructor(){client=this}
+    postMessage(data,transfer){requests.push(structuredClone(data,{transfer}))}
+    terminate(){terminated=true}
+  }
+  const globals={window:{addEventListener(){}},self:scope,Worker:Port}
+  const original=Object.fromEntries(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]))
+  Object.assign(globalThis,globals)
+  try{
+    await server.ssrLoadModule('/frontend/recolor.worker.ts')
+    const {projectionQueue}=await server.ssrLoadModule('/frontend/mesh.ts')
+    queue=projectionQueue(f)
+    const wire=new Float32Array([0,0,0,1,1,1,42,43,44,45])
+    const points=wire.subarray(0,6),values=f.values[0],saved=values.slice()
+    const commit=result=>committed.push(result.out.slice())
+    const cancel=queue.project(points,values,0,commit)
+    cancel()
+    queue.project(points,values,1,commit)
+    queue.project(points,values,2,commit)
+    assert.equal(requests.length,1)
+    scope.onmessage({data:requests.shift()})
+    assert.equal(committed.length,0)
+    assert.equal(requests.length,1)
+    const latest=requests.shift()
+    assert.equal(latest.origin,2)
+    assert.equal(latest.positions,undefined)
+    assert.equal(latest.values,undefined)
+    assert.ok(latest.out instanceof Float32Array)
+    scope.onmessage({data:latest})
+    assert.deepEqual(committed,[trilinearSampleCellField(values,axes,points,undefined,2)])
+    queue.project(points,values.slice(),0,commit)
+    assert.equal(requests[0].positions,undefined)
+    assert.deepEqual(requests[0].values,saved)
+    queue.dispose()
+    scope.onmessage({data:requests.shift()})
+    assert.equal(committed.length,1)
+    assert.equal(terminated,true)
+    assert.deepEqual(values,saved)
+    assert.deepEqual([...wire],[0,0,0,1,1,1,42,43,44,45])
+  }finally{
+    if(!terminated)queue?.dispose()
+    for(const [key,descriptor] of Object.entries(original)){
+      if(descriptor)Object.defineProperty(globalThis,key,descriptor)
+      else delete globalThis[key]
+    }
+  }
+})
 
 test('group decoding binds the run, axes, shape and byte count, including signed zero',()=>{
   const run={...f,job_id:'j',result_id:'r'},raw=new Float64Array([...axes[0],...axes[1],...axes[2],...f.values[0],...f.values[0]])
@@ -316,6 +399,11 @@ test('recolor updates the live probe and preserves geometry, material and wire s
   assert.equal(obj.geometry,geometry);assert.equal(obj.material,material)
   assert.equal(geometry.getAttribute('scalar'),attr);assert.equal(attr.array,array);assert.equal(attr.version,2)
   assert.deepEqual(array,original);assert.equal(probe(obj,.25,.125).vertex.value,before)
+  const projected=trilinearSampleCellField(f.values[0],axes,positions,undefined,300)
+  updateLatticeScalars(obj,data,f,f.values[0],300,projected)
+  assert.equal(geometry.getAttribute('scalar'),attr);assert.equal(attr.array,array)
+  assert.deepEqual(array,projected);assert.notEqual(array.buffer,projected.buffer)
+  assert.equal(probe(obj,.25,.125).vertex.value,before)
   geometry.dispose();material.dispose()
 })
 
