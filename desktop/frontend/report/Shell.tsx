@@ -321,7 +321,9 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
             checks[evidenceKey({seq:sample.source.seq,id:sample.source.fact_set_id})]=true
           }
           publish(checks,{[key]:{view}})
-        }catch(e){publish({},{[key]:{error:String(e)}})}
+        }catch(e){
+          if(!(activeSweepId===key&&String(e).includes('已变化')))publish({},{[key]:{error:String(e)}})
+        }
         return
       }
       const set=byKey.get(key)
@@ -339,6 +341,10 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
         if(source)queue.add(queueKey(source),true)
       }
     }
+    if(activeSweepId){
+      if(sweeps.has(activeSweepId))queue.add(activeSweepId,true)
+      return ()=>{alive=false;queue.close()}
+    }
     const observer=typeof IntersectionObserver==='undefined'?undefined:new IntersectionObserver(entries=>{
       for(const e of entries)if(e.isIntersecting)enqueue(e.target as HTMLElement)
     },{root:el,rootMargin:'240px'})
@@ -349,7 +355,6 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
       }
     }
     observe()
-    if(activeSweepId&&sweeps.has(activeSweepId))queue.add(activeSweepId,true)
     if(sets.length<=20||!observer){
       for(const id of sweeps.keys())queue.add(id)
       for(const set of sets)queue.add(queueKey(set))
