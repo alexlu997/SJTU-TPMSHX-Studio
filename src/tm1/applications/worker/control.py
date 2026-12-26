@@ -273,6 +273,7 @@ class Service:
 
         if self.history is not None:
             from .study_store import StudyStore
+            self.history.job_store = self.store
             self.studies = StudyStore(self)
 
     def ensure_idle(self):
@@ -574,6 +575,8 @@ def serve(reader, writer, args):
                 service.close()
             elif kind == 'exited':
                 service.child_exited(*value)
+            elif kind == 'audit_done':
+                service.studies._complete_audit(*value)
             elif kind == 'helper_done':
                 service.finish_helper(*value)
             elif kind == 'drained':

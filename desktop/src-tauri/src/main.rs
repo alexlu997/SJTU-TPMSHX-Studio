@@ -26,11 +26,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
 };
 trait RecoverLock<T> {
-    fn guard(&self) -> std::sync::MutexGuard<'_, T>;
+    fn recover_lock(&self) -> std::sync::MutexGuard<'_, T>;
 }
 
 impl<T> RecoverLock<T> for std::sync::Mutex<T> {
-    fn guard(&self) -> std::sync::MutexGuard<'_, T> {
+    fn recover_lock(&self) -> std::sync::MutexGuard<'_, T> {
         self.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -52,7 +52,7 @@ struct Session {
 }
 impl Session {
     fn reserve_run(&self, generation: u32, prompt: &'static str) -> Reply<()> {
-        let gate = self.sweep.guard();
+        let gate = self.sweep.recover_lock();
         if gate.occupied() {
             return Err("已有计算、研究或导出正在进行，或工作台正在关闭".into());
         }
@@ -60,7 +60,7 @@ impl Session {
         Ok(())
     }
     fn set_prompt(&self, generation: u32, text: Option<&'static str>) {
-        let mut guard = self.prompt.guard();
+        let mut guard = self.prompt.recover_lock();
         let active = self
             .active_generation
             .load(std::sync::atomic::Ordering::Acquire);
@@ -69,13 +69,13 @@ impl Session {
         }
     }
     fn clear_prompt_generation(&self, generation: u32) {
-        let mut guard = self.prompt.guard();
+        let mut guard = self.prompt.recover_lock();
         if guard.0 == generation {
             *guard = (0, None);
         }
     }
     fn prompt_text(&self) -> Option<&'static str> {
-        self.prompt.guard().1
+        self.prompt.recover_lock().1
     }
     async fn current(&self, generation: u32) -> Reply<MappedMutexGuard<'_, Worker>> {
         let guard = self.worker.lock().await;
@@ -164,7 +164,7 @@ async fn monitor(app: tauri::AppHandle, generation: u32) {
         if !w.alive() {
             if !session
                 .sweep
-                .guard()
+                .recover_lock()
                 .study
                 .as_ref()
                 .is_some_and(|s| s.generation == generation)
@@ -200,7 +200,7 @@ async fn bench_replay(generation: u32, session: State<'_, Session>) -> Reply<Val
 async fn connect(app: tauri::AppHandle, session: State<'_, Session>) -> Reply<Value> {
     let mut service = session.worker.lock().await;
     if !service.as_mut().is_some_and(Worker::alive) {
-        if session.sweep.guard().closing {
+        if session.sweep.recover_lock().closing {
             return Err("工作台正在关闭。".into());
         }
         if let Some(old) = service.as_mut() {
@@ -217,7 +217,7 @@ async fn connect(app: tauri::AppHandle, session: State<'_, Session>) -> Reply<Va
             return Err(error);
         }
         {
-            let gate = session.sweep.guard();
+            let gate = session.sweep.recover_lock();
             if gate.closing {
                 return Err("工作台正在关闭。".into());
             }
@@ -282,7 +282,7 @@ async fn resolve_flow(
 #[tauri::command]
 async fn apply_preview(generation: u32, revision: u32, session: State<'_, Session>) -> Reply<()> {
     let mut worker = session.current(generation).await?;
-    if session.sweep.guard().occupied() {
+    if session.sweep.recover_lock().occupied() {
         return Err("请等待当前任务完成".into());
     }
     worker.apply_preview(revision)
@@ -425,7 +425,7 @@ async fn compute_settings(
     session: State<'_, Session>,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
-    if request["action"] == "save" && session.sweep.guard().occupied() {
+    if request["action"] == "save" && session.sweep.recover_lock().occupied() {
         return Err("任务期间不能更改计算设置".into());
     }
     worker.compute_settings(request).await
@@ -705,7 +705,7 @@ fn main() {
             } => {
                 // Freeze sweep point dispatch BEFORE prompting so no next point can fire in the gap.
                 let (sweep_prompt, study) = {
-                    let mut gate = session.sweep.guard();
+                    let mut gate = session.sweep.recover_lock();
                     if gate.closing && gate.study.is_some() {
                         api.prevent_close();
                         return;
@@ -739,16 +739,16 @@ fn main() {
                         )
                     } != IDYES
                     {
-                        session.sweep.guard().unfreeze_after_cancel_close();
+                        session.sweep.recover_lock().unfreeze_after_cancel_close();
                         api.prevent_close()
                     } else if let Some(lease) = study {
                         api.prevent_close();
                         study::close(app.clone(), lease);
                     } else if sweep_prompt.is_some() {
-                        session.sweep.guard().request_stop(None);
+                        session.sweep.recover_lock().request_stop(None);
                     }
                 } else if sweep_prompt.is_some() {
-                    session.sweep.guard().request_stop(None);
+                    session.sweep.recover_lock().request_stop(None);
                 }
             }
             tauri::RunEvent::Exit => {
@@ -767,11 +767,11 @@ mod tests {
     fn poisoned_gate_keeps_its_owner() {
         let gate = std::sync::Mutex::new(String::from("active"));
         let _ = std::panic::catch_unwind(|| {
-            let _guard = gate.guard();
+            let _guard = gate.recover_lock();
             panic!("interrupted owner")
         });
         assert!(gate.is_poisoned());
-        assert_eq!(*gate.guard(), "active");
+        assert_eq!(*gate.recover_lock(), "active");
     }
 
     #[tokio::test]

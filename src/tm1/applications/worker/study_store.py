@@ -428,7 +428,7 @@ class StudyStore:
     def _schedule_audit(self, key):
         future = self.pool.submit(self.audit, *key)
         self.audits[key] = future
-        future.add_done_callback(lambda f: self._complete_audit(key, f))
+        future.add_done_callback(lambda f: self.service.incoming.put(("audit_done", (key, f))))
 
     def schedule(self, m):
         for row in m["attempts"]:
