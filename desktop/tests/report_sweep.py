@@ -285,6 +285,8 @@ def main():
         launch(ui, card, range(8), 'continue_on_error')
         ui.until(f"q('{card} [data-state=verified]')&&q('.sweep-banner')", 180)
         ui.js("q('[data-mode=workbench]').click()")
+        ui.until("q('.sweep-banner')&&q('.setup:enabled')")
+        ui.js("q('.setup').click()")
         ui.until("q('.sweep-banner')&&q('.plan svg')&&!button('开始计算')")
         ui.js("q('.sweep-banner button:last-child').click()")
         ui.until("!q('.sweep-banner')", 90)
