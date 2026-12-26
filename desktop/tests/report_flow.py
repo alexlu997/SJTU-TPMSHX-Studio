@@ -157,6 +157,7 @@ def configure(ui, report):
     ui.js("q('[data-save-service]').click()")
     ui.until("!q('dialog')")
     assert ui.js("q('[data-mode=report][aria-pressed=true]:enabled')&&!!q('.example-heading h2')")
+    ui.js(dict(method='Emulation.setFocusEmulationEnabled', params=dict(enabled=True)))
     ui.js("q('[data-mode=report]').click();q('[data-prompt]').focus()")
     assert ui.js("getComputedStyle(q('.rp-composer')).outlineWidth==='2px'")
     assert ui.js("q('h1')&&q('.rp-refer select').disabled&&q('.rp-refer').title==='完成计算后可引用'")
@@ -180,7 +181,7 @@ def configure(ui, report):
     ui.until("!q('dialog')&&text('[data-model-pill]').includes('deepseek-reasoner')")
     assert ui.js("window.transfers") == 4
     # The unified model/effort popover must retain the active endpoint and stored key.
-    for model in ['test-pro', 'deepseek-reasoner']:
+    for model in ['test-pro', 'deepseek-reasoner', 'deepseek-chat']:
         ui.js("q('[data-model-pill]').click()")
         ui.until("q('[data-model-popover]')")
         if ui.js("!!q('[data-open-models]')"):
@@ -546,7 +547,7 @@ def mixed_case(ui, report):
     ui.js("q('[data-send]').click()")
     ui.until("q('[data-approve]:enabled')")
     ui.js("q('[data-approve]').click()")
-    ui.until("q('[data-facts]')", 90)
+    ui.until("q('[data-facts][data-evidence]')", 90)
     assert ui.js("text('[data-verdict]')==='不可用于设计'&&text('.rp-checks').includes('适用范围未通过')")
     assert ui.js("!!q('[data-facts] details:not([open])')")
     report['mixed'] = evidence(ui, True)

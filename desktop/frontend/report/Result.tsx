@@ -7,7 +7,7 @@ import {ArrowUpRight,CircleCheck,TriangleAlert} from 'lucide-react'
 import {call} from '../bridge'
 import type {Job,Metric} from '../data'
 import type {Entry,Page} from '../workbench/historyState'
-import {checkFacts,reference,verdict,type EvidenceRun,type Facts,type Binding} from './protocol'
+import {checkFacts,reference,sealed,verdict,type EvidenceRun,type Facts,type Binding} from './protocol'
 import {displayGate} from '../diagnostics'
 import {Diagnostics} from '../DiagnosticSummary'
 import {Progress} from './Progress'
@@ -47,9 +47,10 @@ export function Result({binding,job,view,control,entries,proof,evidence,focus,se
       const row=known??await findEntry(binding,()=>live)
       if(!live)return
       if(!row||row.number!==binding.number)throw Error('本次运行已变更，请核对运行历史。')
-      const ref=reference(row)
-      const facts=row.state==='completed'?proof??checkFacts(ref,await call('report_facts',{reference:ref})):undefined
-      if(proof&&(!facts||row.row_version!==proof.row_version||row.job_id!==proof.job_id))throw Error('原始指标已变化')
+      const ref=proof?sealed(proof):reference(row)
+      const facts=row.state==='completed'?checkFacts(ref,await call('report_facts',{reference:ref})):undefined
+      if(proof&&(!facts||row.row_version!==proof.row_version||row.job_id!==proof.job_id||
+        proof.metrics_sha256!==(facts as EvidenceRun).metrics_sha256))throw Error('原始指标已变化')
       if(live)set({row,facts})
     }
     void load().catch(e=>{if(live){set(undefined);fail(String(e))}})

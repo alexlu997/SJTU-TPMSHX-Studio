@@ -26,7 +26,7 @@ def start(app):
     try:
         ui.start(report=True)
         ui.until(READY)
-        assert ui.js("!q('.rp-composer textarea').disabled&&q('.rp-composer [aria-label=发送]').disabled&&!!q('[data-settings=model]:enabled')")
+        assert ui.js("!q('.rp-composer textarea').disabled&&q('.rp-composer [aria-label=发送]').disabled&&!!q('[data-model-pill]:enabled,[data-settings=model]:enabled')&&!!q('[data-open-settings]:enabled')")
         ui.js("""{const original=window.fetch;window.records=[];window.transfers=0;window.approvals=[];
           window.fetch=async function(url,options){
             const observed=String(url).startsWith('http://ipc.localhost/report_')||String(url).endsWith('/fetch_models')
