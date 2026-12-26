@@ -93,7 +93,7 @@ class Desktop:
 
     def solve(self):
         self.js("click('开始计算')")
-        self.until("text('.status').includes('计算中')&&button('暂停')")
+        self.until("(text('.status').includes('求解中')||text('.status').includes('计算中')||text('.status').includes('正在计算'))&&button('暂停')")
         jid = self.js("rpc('job',{action:'status'}).then(s=>s.id)")
         child = self.run / 'jobs' / jid
         pid = next(row['data']['child_pid'] for row in map(json.loads, (child/'events.jsonl').read_text().splitlines())
