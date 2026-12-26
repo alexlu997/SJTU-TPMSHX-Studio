@@ -1229,6 +1229,47 @@ impl SweepGate {
             .map(|p| &p.plan)
     }
 
+    pub fn discard(
+        &mut self,
+        row: &Summary,
+        generation: u32,
+        sweep_id: &str,
+        sweep_hash: &str,
+    ) -> Reply<()> {
+        if row.hidden {
+            return Err(super::sweep_data::STALE.into());
+        }
+        let in_gate = self.0.get(&row.id).is_some_and(|p| {
+            p.head == row.hash
+                && p.generation == generation
+                && p.plan.sweep_id == sweep_id
+                && p.plan.sweep_hash == sweep_hash
+        });
+        let in_journal = {
+            let mut proposed = false;
+            let mut approved = false;
+            for e in &row.events {
+                if e.kind == Kind::Sweep {
+                    if let Ok(d) = journal::data(e) {
+                        if d["sweep_id"] == sweep_id && d["sweep_hash"] == sweep_hash {
+                            if d["phase"] == "proposed" {
+                                proposed = true;
+                            } else if d["phase"] == "approved" {
+                                approved = true;
+                            }
+                        }
+                    }
+                }
+            }
+            proposed && !approved
+        };
+        if !in_gate && !in_journal {
+            return Err(super::sweep_data::STALE.into());
+        }
+        self.0.remove(&row.id);
+        Ok(())
+    }
+
     pub fn consume(
         &mut self,
         row: &Summary,

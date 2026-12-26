@@ -568,9 +568,15 @@ pub(crate) async fn real_report(worker: Worker) {
     );
     // A detached pause must use the same explicit approval path, even in direct mode.
     let paused_key = uuid().unwrap();
-    w.report_submit(&paused_key, &row.id, &snapshot.snapshot, None)
-        .await
-        .unwrap();
+    w.report_submit(
+        &paused_key,
+        &row.id,
+        &snapshot.proposal_hash,
+        &snapshot.snapshot,
+        None,
+    )
+    .await
+    .unwrap();
     w.control("pause").await.unwrap();
     assert_eq!(crate::tests::terminal(&mut w).await["state"], "paused");
     let parent = w.report_lookup(&paused_key).await.unwrap();
@@ -2982,8 +2988,20 @@ async fn ws3_archive() {
         .unwrap();
         cuts.push(row.seq);
         let mut w = session.current(generation).await.unwrap();
+        w.prepare_sweep_point(&plan.snapshot, approved.plan.auto_grid)
+            .await
+            .unwrap();
         let job = w
-            .report_submit(req, &row.id, &plan.snapshot, None)
+            .submit_sweep_prepared_with_compute(
+                req.clone(),
+                row.id.clone(),
+                id.to_owned(),
+                hash.to_owned(),
+                *idx,
+                plan.view.proposal_hash.clone(),
+                plan.snapshot.clone(),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(crate::tests::terminal(&mut w).await["state"], "completed");
@@ -3073,6 +3091,85 @@ async fn ws3_archive() {
     tampered.hash = "0".repeat(64);
     assert!(actor
         .project(&session, generation, &tampered)
+        .await
+        .is_err());
+    // Cross-thread sweep request hijack must be rejected by reconcile AND projection (P1-3).
+    let mut foreign = journal::create(&root).unwrap();
+    let foreign_id = uuid().unwrap();
+    let p0_hash = "1".repeat(64);
+    let p1_hash = "2".repeat(64);
+    let foreign_hash = proposal::digest(&json!({
+        "format": "Sweep/v1", "sweep_id": foreign_id, "base_kind": "preset",
+        "auto_grid": true, "parameter": "a_velocity", "points": [p0_hash, p1_hash]
+    }))
+    .unwrap();
+    journal::record(
+        &root,
+        &mut foreign,
+        Kind::Sweep,
+        json!({
+            "format": "Sweep/v1", "phase": "proposed", "sweep_id": foreign_id, "sweep_hash": foreign_hash,
+            "base_kind": "preset", "base_label": "上海 2D", "base_preset": "shanghai-2d",
+            "base_run": null, "base_changes": [], "auto_grid": true,
+            "parameter": "a_velocity", "parameter_label": "A 入口速度", "mode": "values",
+            "points": [
+                {"index":0,"label":"10 m/s","proposal_hash":p0_hash,"actual_shape":[132,31],"cell_count":4092,"warning_count":0,"warnings":[]},
+                {"index":1,"label":"11 m/s","proposal_hash":p1_hash,"actual_shape":[132,31],"cell_count":4092,"warning_count":0,"warnings":[]}
+            ],
+            "total_cells": 8184
+        }),
+    )
+    .unwrap();
+    let stolen_reqs = vec![
+        approved.point_requests[0].clone(),
+        approved.point_requests[1].clone(),
+    ];
+    journal::record(
+        &root,
+        &mut foreign,
+        Kind::Sweep,
+        json!({
+            "format": "Sweep/v1", "phase": "approved", "sweep_id": foreign_id, "sweep_hash": foreign_hash,
+            "failure_policy": "stop_on_error", "selected_indices": [0, 1], "point_requests": stolen_reqs
+        }),
+    )
+    .unwrap();
+    for (req, ph) in stolen_reqs.iter().zip([&p0_hash, &p1_hash]) {
+        journal::record(
+            &root,
+            &mut foreign,
+            Kind::Approved,
+            json!({"request_id": req, "proposal_hash": ph, "automatic": false}),
+        )
+        .unwrap();
+    }
+    let before_hijack = foreign.seq;
+    let mut w = session.current(generation).await.unwrap();
+    let rec_hijack = submission::reconcile(&mut w, &root, &mut foreign, 0)
+        .await
+        .unwrap();
+    assert_eq!(foreign.seq, before_hijack);
+    assert_eq!(rec_hijack["attempts"][0]["result"]["found"], false);
+    assert_eq!(rec_hijack["attempts"][1]["result"]["found"], false);
+    // Even if Binding + Evidence were injected manually into foreign thread B, project MUST fail closed.
+    let a_hit = w.report_lookup(&stolen_reqs[0]).await.unwrap();
+    journal::record(
+        &root,
+        &mut foreign,
+        Kind::Binding,
+        json!({"request_id": stolen_reqs[0], "job_id": a_hit["job_id"], "number": a_hit["number"]}),
+    )
+    .unwrap();
+    drop(w);
+    let foreign_key = sweep_data::Key {
+        id: foreign.id.clone(),
+        hash: foreign.hash.clone(),
+        through_seq: foreign.seq,
+        sweep_id: foreign_id,
+        sweep_hash: foreign_hash,
+    };
+    assert!(actor
+        .project(&session, generation, &foreign_key)
         .await
         .is_err());
     let choice = sweep_chart::Choice::Tradeoff {
@@ -3507,4 +3604,219 @@ fn steps_are_bounded_ephemeral_and_finish_once() {
     }
     assert_eq!(events[1]["summary"], json!({"number":8}));
     assert_eq!(events[5]["reason_code"], "interrupted");
+}
+
+#[test]
+fn gate_p0_1_fluid_side_subject_and_explicit_fluid_change() {
+    use crate::harness::{instruction::Instruction, policy, proposal::Proposal, sweep};
+    let text = "用上海二维计算，A侧温度350 K，水侧速度0.3 m/s";
+    let ok_cfg = check_case(
+        "shanghai-2d",
+        text,
+        &[("a_temperature", "350 K"), ("b_velocity", "0.3 m/s")],
+    )
+    .unwrap();
+    assert_eq!(ok_cfg["fluid_A"]["type"], "air");
+    assert_eq!(ok_cfg["fluid_A"]["T_in_K"], 350.);
+    assert_eq!(ok_cfg["fluid_B"]["type"], "water");
+    assert_eq!(ok_cfg["fluid_B"]["u_mps"], 0.3);
+    // Must reject swapping A to water and putting 0.3 m/s on A.
+    assert!(check_case(
+        "shanghai-2d",
+        text,
+        &[
+            ("a_temperature", "350 K"),
+            ("a_fluid", "水"),
+            ("a_velocity", "0.3 m/s"),
+        ],
+    )
+    .is_err());
+    // Bare fluid after comma without change verb also resolves to original side, never hijacking A.
+    let bare = "用上海二维计算，A侧温度350 K，水入口速度0.3 m/s";
+    assert!(check_case(
+        "shanghai-2d",
+        bare,
+        &[("a_temperature", "350 K"), ("b_velocity", "0.3 m/s")],
+    )
+    .is_ok());
+    assert!(check_case(
+        "shanghai-2d",
+        bare,
+        &[
+            ("a_temperature", "350 K"),
+            ("a_fluid", "水"),
+            ("a_velocity", "0.3 m/s"),
+        ],
+    )
+    .is_err());
+    // Auto-solve allows the right-side proposal, never the wrong-side one.
+    let mut sources = std::collections::BTreeMap::new();
+    sources.insert("fluid_A.T_in_K".into(), json!({"origin":"你说的"}));
+    sources.insert("fluid_B.u_mps".into(), json!({"origin":"你说的"}));
+    let p_good = Proposal {
+        preset: "shanghai-2d".into(),
+        sources,
+        snapshot: json!({"grid":{"cell_count":4092},"config":ok_cfg,"report":{"warnings":[]}}),
+        proposal_hash: "a".repeat(64),
+    };
+    assert!(policy::automatic_with_memory(&p_good, text, false));
+    // Sweep mixed-side subject: 水侧 resolves to b_velocity, rejects a_velocity.
+    let sweep_text = "用上海二维计算，扫描水侧入口速度，分别取 0.1、0.2、0.3 m/s";
+    let words = Instruction::parse(sweep_text).unwrap();
+    let cfg = crate::engine::fixture("shanghai-2d");
+    let good_in: sweep::SweepInput = serde_json::from_value(json!({
+        "base_kind":"preset","preset":"shanghai-2d","parameter":"b_velocity",
+        "mode":"values","quotes":["0.1 m/s","0.2 m/s","0.3 m/s"]
+    }))
+    .unwrap();
+    assert!(sweep::check_input(&words, sweep_text, &good_in, &cfg).is_ok());
+    let bad_in: sweep::SweepInput = serde_json::from_value(json!({
+        "base_kind":"preset","preset":"shanghai-2d","parameter":"a_velocity",
+        "mode":"values","quotes":["0.1 m/s","0.2 m/s","0.3 m/s"]
+    }))
+    .unwrap();
+    assert!(sweep::check_input(&words, sweep_text, &bad_in, &cfg).is_err());
+}
+
+#[test]
+fn gate_p1_2_memory_zero_width_punctuation_and_clause_scrub() {
+    use crate::harness::{export, memory::scrub_echo};
+    let snap_plain = context::MemorySnapshot {
+        content: "内部样件代号蓝鲸".into(),
+    };
+    let snap_punct = context::MemorySnapshot {
+        content: "内部样件代号蓝鲸。".into(),
+    };
+    let snap_clause = context::MemorySnapshot {
+        content: "内部样件代号蓝鲸，优先压降".into(),
+    };
+    // Zero-width space smuggling must be scrubbed and cannot be restored by export.
+    let zwsp = "回复：内部样件\u{200b}代号蓝鲸";
+    let scrubbed_zwsp = scrub_echo(zwsp, Some(&snap_plain));
+    assert!(!scrubbed_zwsp.contains("蓝鲸") && !scrubbed_zwsp.contains('\u{200b}'));
+    assert!(scrubbed_zwsp.contains("〔偏好已隐藏〕"));
+    // Omitted trailing punctuation and single-clause echo must also be scrubbed.
+    let scrubbed_punct = scrub_echo("回复：内部样件代号蓝鲸", Some(&snap_punct));
+    assert!(!scrubbed_punct.contains("蓝鲸"));
+    let scrubbed_clause = scrub_echo("回复：内部样件代号蓝鲸", Some(&snap_clause));
+    assert!(!scrubbed_clause.contains("蓝鲸"));
+    // Cross-frame ZWSP echo through provider::turn_with_memory must scrub reply and reject tool calls.
+    let svc = service().service;
+    let req = TurnRequest {
+        instructions: context::STATIC_INSTRUCTIONS,
+        messages: &[],
+        tools_enabled: true,
+        cache_key: None,
+    };
+    let split = chat(json!({"content":"内部样件\u{200b}"}), Value::Null)
+        + &chat(json!({"content":"代号蓝鲸"}), json!("stop"))
+        + "data: [DONE]\n\n";
+    let mut emitted = String::new();
+    let ans = provider::turn_with_memory(
+        &Fake::new(vec![split]),
+        &svc,
+        &secret(),
+        &Abort::new(),
+        &req,
+        Some(&snap_plain),
+        &mut |s| emitted.push_str(s),
+    )
+    .unwrap();
+    assert!(
+        !ans.text.contains("蓝鲸") && !emitted.contains("蓝鲸") && !emitted.contains('\u{200b}')
+    );
+    let bad_tool = chat(json!({"content":""}), Value::Null)
+        + &tool("get_run_result", "{\"number\":\"内部样件\\u200b代号蓝鲸\"}");
+    assert!(provider::turn_with_memory(
+        &Fake::new(vec![bad_tool]),
+        &svc,
+        &secret(),
+        &Abort::new(),
+        &req,
+        Some(&snap_plain),
+        &mut |_| {}
+    )
+    .is_err());
+    // Export renders scrubbed assistant reply without leaking raw secret.
+    assert!(!export::passage(&ans.text).contains("蓝鲸"));
+    assert!(!export::passage(&scrubbed_zwsp).contains("蓝鲸"));
+}
+
+#[test]
+fn gate_p1_3_cross_thread_provenance_and_p2_2_expired_discard() {
+    use crate::harness::{proposal, submission, sweep};
+    let tid_a = uuid().unwrap();
+    let tid_b = uuid().unwrap();
+    let sid = uuid().unwrap();
+    let shash = "a".repeat(64);
+    let phash = "b".repeat(64);
+    let hit_a = json!({
+        "found": true, "attempt_route": "run.full", "number": 1,
+        "source": {
+            "kind": "report", "id": tid_a, "label": "报告算例",
+            "proposal_hash": phash, "sweep_id": sid, "sweep_hash": shash, "point_index": 0
+        }
+    });
+    assert!(submission::source_matches(
+        &hit_a,
+        &tid_a,
+        Some(&phash),
+        Some((&sid, &shash, 0))
+    ));
+    // Wrong thread, wrong sweep_id, wrong point_index, wrong proposal_hash, or missing source all rejected.
+    assert!(!submission::source_matches(
+        &hit_a,
+        &tid_b,
+        Some(&phash),
+        Some((&sid, &shash, 0))
+    ));
+    assert!(!submission::source_matches(
+        &hit_a,
+        &tid_a,
+        Some(&phash),
+        Some((&sid, &shash, 1))
+    ));
+    assert!(!submission::source_matches(
+        &hit_a,
+        &tid_a,
+        Some(&"c".repeat(64)),
+        Some((&sid, &shash, 0))
+    ));
+    assert!(!submission::source_matches(
+        &json!({"found": true, "number": 1}),
+        &tid_a,
+        Some(&phash),
+        Some((&sid, &shash, 0))
+    ));
+    // P2-2: SweepGate::discard idempotently releases an unapproved sweep even when not in memory (e.g. after 900s TTL).
+    let root = paths().v1.join("gate-p2-2-discard");
+    let mut row = journal::create(&root).unwrap();
+    let p0_hash = "d".repeat(64);
+    let p1_hash = "e".repeat(64);
+    let sw_hash = proposal::digest(&json!({
+        "format": "Sweep/v1", "sweep_id": sid, "base_kind": "preset",
+        "auto_grid": true, "parameter": "a_velocity", "points": [p0_hash, p1_hash]
+    }))
+    .unwrap();
+    journal::record(
+        &root,
+        &mut row,
+        Kind::Sweep,
+        json!({
+            "format": "Sweep/v1", "phase": "proposed", "sweep_id": sid, "sweep_hash": sw_hash,
+            "base_kind": "preset", "base_label": "上海 2D", "base_preset": "shanghai-2d",
+            "base_run": null, "base_changes": [], "auto_grid": true,
+            "parameter": "a_velocity", "parameter_label": "A 入口速度", "mode": "values",
+            "points": [
+                {"index":0,"label":"10 m/s","proposal_hash":p0_hash,"actual_shape":[132,31],"cell_count":4092,"warning_count":0,"warnings":[]},
+                {"index":1,"label":"11 m/s","proposal_hash":p1_hash,"actual_shape":[132,31],"cell_count":4092,"warning_count":0,"warnings":[]}
+            ],
+            "total_cells": 8184
+        }),
+    )
+    .unwrap();
+    let mut gate = sweep::SweepGate::default();
+    assert!(gate.discard(&row, 1, &sid, &sw_hash).is_ok());
+    assert!(gate.discard(&row, 1, &sid, &sw_hash).is_ok());
+    assert!(gate.discard(&row, 1, &sid, &"0".repeat(64)).is_err());
 }

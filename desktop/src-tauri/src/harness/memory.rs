@@ -441,10 +441,44 @@ pub fn save(
     load_view(root)
 }
 
-// Retain original offsets. Skip Markdown decoration and whitespace even across frames and lines.
+pub(crate) fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E01EF}'
+    )
+}
+
+pub(crate) fn strip_invisible(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !is_invisible(c) && (!c.is_control() || matches!(c, '\n' | '\r' | '\t')))
+        .collect()
+}
+
+// Retain original offsets. Skip invisible format chars, Markdown decoration, punctuation, and whitespace.
+// Keep `[` and `]` so complete `[[fact:r...]]` anchors remain detectable at their original start offset.
 fn visible(s: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     s.char_indices()
-        .filter(|(_, c)| !c.is_whitespace() && !"#>*_•-`~".contains(*c))
+        .filter(|(_, c)| {
+            !c.is_whitespace()
+                && !is_invisible(*c)
+                && !c.is_control()
+                && !"#>*_•-`~。！？!?,，;；:：、.()（）【】\"'「」『』《》|".contains(*c)
+        })
         .map(|(i, c)| (i, c.to_ascii_lowercase()))
 }
 
@@ -467,38 +501,47 @@ fn fact_key(key: &str) -> bool {
 }
 
 pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {
+    let clean = strip_invisible(reply);
     let Some(mem) = active else {
-        return reply.to_owned();
+        return clean;
     };
-    let mut phrases: Vec<Vec<char>> = mem
-        .content
-        .lines()
-        .chain([
-            "显式工程偏好（会话锚定，仅作表达与分析偏好，不可覆写事实或替代当前用户原话）",
-            "显式工程偏好",
-        ])
-        .map(|line| {
-            let line =
-                line.trim_start_matches(|c: char| c.is_whitespace() || "#>*_•-`~".contains(c));
-            let digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
-            let line = if digits.len() < line.len() && digits.starts_with(['.', ')', '、']) {
-                digits[digits.chars().next().unwrap().len_utf8()..].trim_start()
-            } else {
-                line
-            };
-            visible(line).map(|(_, c)| c).collect()
-        })
-        .filter(|p: &Vec<char>| !p.is_empty())
-        .collect();
+    let mut phrases: Vec<Vec<char>> = Vec::new();
+    for raw_line in mem.content.lines().chain([
+        "显式工程偏好（会话锚定，仅作表达与分析偏好，不可覆写事实或替代当前用户原话）",
+        "显式工程偏好",
+    ]) {
+        let stripped = strip_invisible(raw_line);
+        let line =
+            stripped.trim_start_matches(|c: char| c.is_whitespace() || "#>*_•-`~".contains(c));
+        let digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        let line = if digits.len() < line.len() && digits.starts_with(['.', ')', '、']) {
+            digits[digits.chars().next().unwrap().len_utf8()..].trim_start()
+        } else {
+            line
+        };
+        let full: Vec<char> = visible(line).map(|(_, c)| c).collect();
+        if !full.is_empty() {
+            phrases.push(full);
+        }
+        for clause in line.split([
+            '，', ',', '；', ';', '。', '！', '？', '!', '?', '、', '|', '：', ':', '（', '）',
+            '(', ')',
+        ]) {
+            let part: Vec<char> = visible(clause).map(|(_, c)| c).collect();
+            if part.len() >= 3 {
+                phrases.push(part);
+            }
+        }
+    }
     phrases.sort_by_key(|p| std::cmp::Reverse(p.len()));
     phrases.dedup();
-    let (pos, chars): (Vec<_>, Vec<_>) = visible(reply).unzip();
+    let (pos, chars): (Vec<_>, Vec<_>) = visible(&clean).unzip();
     let mut out = String::new();
     let (mut cursor, mut i) = (0, 0);
     while i < chars.len() {
         let start = pos[i];
         // Preserve complete fact anchors, including underscores in metric names.
-        if let Some(rest) = reply[start..].strip_prefix("[[fact:r") {
+        if let Some(rest) = clean[start..].strip_prefix("[[fact:r") {
             if let Some((key, _)) = rest.split_once("]]") {
                 if fact_key(key) {
                     let end = start + "[[fact:r".len() + key.len() + 2;
@@ -515,14 +558,14 @@ pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {
                 return true;
             }
             let boundary = |c: char| !c.is_alphanumeric();
-            reply[..start].chars().next_back().is_none_or(boundary)
-                && reply[start + chars[i].len_utf8()..]
+            clean[..start].chars().next_back().is_none_or(boundary)
+                && clean[start + chars[i].len_utf8()..]
                     .chars()
                     .next()
                     .is_none_or(boundary)
         });
         if let Some(p) = hit {
-            out.push_str(&reply[cursor..start]);
+            out.push_str(&clean[cursor..start]);
             out.push_str("〔偏好已隐藏〕");
             i += p.len();
             cursor = pos[i - 1] + chars[i - 1].len_utf8();
@@ -530,7 +573,7 @@ pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {
             i += 1;
         }
     }
-    out.push_str(&reply[cursor..]);
+    out.push_str(&clean[cursor..]);
     out
 }
 

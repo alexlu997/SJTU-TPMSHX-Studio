@@ -1073,6 +1073,10 @@ impl Worker {
         &mut self,
         key: String,
         thread: String,
+        sweep_id: String,
+        sweep_hash: String,
+        point_index: usize,
+        proposal_hash: String,
         snapshot: Value,
         frozen: Option<Value>,
     ) -> Reply<Value> {
@@ -1082,7 +1086,9 @@ impl Worker {
         self.report = snapshot["report"].clone();
         self.submit_key(
             json!({"kind":"full","config":snapshot["config"],"resolved":snapshot["resolved"],
-            "source":{"kind":"report","id":thread,"label":"报告算例"},"grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},
+            "source":{"kind":"report","id":thread,"label":"报告算例","proposal_hash":proposal_hash,
+            "sweep_id":sweep_id,"sweep_hash":sweep_hash,"point_index":point_index},
+            "grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},
             "preflight_warnings":self.report["warnings"]}),
             None,
             key,
@@ -1094,16 +1100,18 @@ impl Worker {
         &mut self,
         key: &str,
         thread: &str,
+        proposal_hash: &str,
         snapshot: &Value,
         abort: Option<&crate::harness::Abort>,
     ) -> Reply<Value> {
-        self.report_submit_mode(key, thread, snapshot, true, abort, None)
+        self.report_submit_mode(key, thread, proposal_hash, snapshot, true, abort, None)
             .await
     }
     pub async fn report_submit_mode(
         &mut self,
         key: &str,
         thread: &str,
+        proposal_hash: &str,
         snapshot: &Value,
         auto_grid: bool,
         abort: Option<&crate::harness::Abort>,
@@ -1156,9 +1164,23 @@ impl Worker {
             }
         }
         self.report = snapshot["report"].clone();
-        self.submit_key(json!({"kind":"full","config":snapshot["config"],"resolved":snapshot["resolved"],
-            "source":{"kind":"report","id":thread,"label":"报告算例"},"grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},
-            "preflight_warnings":self.report["warnings"]}),None,key.into(),Some(frozen)).await
+        let mut source = json!({"kind":"report","id":thread,"label":"报告算例"});
+        if proposal_hash.len() == 64
+            && proposal_hash
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            source["proposal_hash"] = json!(proposal_hash);
+        }
+        self.submit_key(
+            json!({"kind":"full","config":snapshot["config"],"resolved":snapshot["resolved"],
+            "source":source,"grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},
+            "preflight_warnings":self.report["warnings"]}),
+            None,
+            key.into(),
+            Some(frozen),
+        )
+        .await
     }
     async fn submit_key(
         &mut self,

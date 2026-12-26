@@ -48,6 +48,7 @@ struct Slot {
     index: usize,
     request: String,
     hash: String,
+    planned_x: Value,
     approval: Option<u64>,
     binding: Option<(u64, Value)>,
     set: Option<Value>,
@@ -112,6 +113,7 @@ impl Index {
                     if indices.len() != requests.len() || !(2..=8).contains(&indices.len()) {
                         return Err(CONFLICT.into());
                     }
+                    let param = plan["parameter"].as_str().ok_or(CONFLICT)?.to_owned();
                     let mut slots: Vec<Slot> = vec![];
                     for (i, r) in indices.iter().zip(requests) {
                         let idx = i.as_u64().ok_or(CONFLICT)? as usize;
@@ -135,10 +137,16 @@ impl Index {
                             .and_then(|v| v.as_str())
                             .ok_or(CONFLICT)?
                             .to_owned();
+                        let label = points
+                            .get(idx)
+                            .and_then(|p| p["label"].as_str())
+                            .ok_or(CONFLICT)?;
+                        let planned_x = planned_x_value(&param, label)?;
                         slots.push(Slot {
                             index: idx,
                             request,
                             hash,
+                            planned_x,
                             approval: None,
                             binding: None,
                             set: None,
@@ -148,7 +156,7 @@ impl Index {
                         id,
                         Batch {
                             hash,
-                            parameter: plan["parameter"].as_str().ok_or(CONFLICT)?.to_owned(),
+                            parameter: param,
                             mode: plan["mode"].as_str().ok_or(CONFLICT)?.to_owned(),
                             slots,
                         },
@@ -266,7 +274,7 @@ impl Index {
             .ok_or(CONFLICT)?;
         let mut states = Vec::new();
         for slot in &batch.slots {
-            states.push(verify(slot, session, generation).await?);
+            states.push(verify(key, batch, slot, session, generation).await?);
         }
         assemble(generation, key, batch, states)
     }
@@ -321,9 +329,66 @@ fn error(e: &str) -> Reply<State> {
         Err(CONFLICT.into())
     }
 }
-fn receipt(slot: &Slot, hit: &Value) -> Reply<State> {
+fn planned_x_value(parameter: &str, label: &str) -> Reply<Value> {
+    let q = label.trim();
+    match parameter {
+        "topology" => {
+            let t = super::instruction::topology(q).ok_or(CONFLICT)?;
+            Ok(json!({"kind":"categorical","key":t}))
+        }
+        "a_fluid" | "b_fluid" => {
+            let f = super::instruction::fluid(q).ok_or(CONFLICT)?;
+            Ok(json!({"kind":"categorical","key":f}))
+        }
+        _ => {
+            let (n, u) = proposal::units(q).map_err(|_| CONFLICT)?;
+            let (si, unit) = match (parameter, u) {
+                ("a_temperature" | "b_temperature", "℃" | "°C") => (n + 273.15, "K"),
+                ("a_temperature" | "b_temperature", "K") => (n, "K"),
+                ("a_velocity" | "b_velocity", "m/s") => (n, "m/s"),
+                ("a_mass" | "b_mass", "kg/s") => (n, "kg/s"),
+                ("a_pressure" | "b_pressure", "Pa") => (n, "Pa"),
+                ("a_pressure" | "b_pressure", "kPa") => (n * 1e3, "Pa"),
+                ("a_pressure" | "b_pressure", "MPa") => (n * 1e6, "Pa"),
+                ("cell" | "wall", "mm") => (n, "mm"),
+                _ => return Err(CONFLICT.into()),
+            };
+            if !si.is_finite() || si <= 0. {
+                return Err(CONFLICT.into());
+            }
+            Ok(json!({"kind":"numeric","value":si,"unit":unit}))
+        }
+    }
+}
+
+fn x_matches_plan(planned: &Value, actual: &Value) -> bool {
+    if planned["kind"] != actual["kind"] {
+        return false;
+    }
+    if planned["kind"] == "categorical" {
+        return planned["key"] == actual["key"];
+    }
+    if planned["unit"] != actual["unit"] {
+        return false;
+    }
+    let (Some(p), Some(a)) = (planned["value"].as_f64(), actual["value"].as_f64()) else {
+        return false;
+    };
+    p.is_finite() && a.is_finite() && (p - a).abs() <= 1e-9 * p.abs().max(a.abs()).max(1.0)
+}
+
+fn receipt(key: &Key, batch: &Batch, slot: &Slot, hit: &Value) -> Reply<State> {
     let (_, b) = slot.binding.as_ref().ok_or(CONFLICT)?;
-    if hit["found"] != true || hit["job_id"] != b["job_id"] || hit["number"] != b["number"] {
+    if hit["found"] != true
+        || hit["job_id"] != b["job_id"]
+        || hit["number"] != b["number"]
+        || !super::submission::source_matches(
+            hit,
+            &key.id,
+            Some(&slot.hash),
+            Some((&key.sweep_id, &batch.hash, slot.index)),
+        )
+    {
         return Err(CONFLICT.into());
     }
     if let Some(set) = &slot.set {
@@ -333,6 +398,10 @@ fn receipt(slot: &Slot, hit: &Value) -> Reply<State> {
                 .iter()
                 .any(|k| hit[*k] != run[*k])
         {
+            return Err(CONFLICT.into());
+        }
+        let actual_x = x_value(&batch.parameter, run)?;
+        if !x_matches_plan(&slot.planned_x, &actual_x) {
             return Err(CONFLICT.into());
         }
         return Ok(State::Verified);
@@ -350,7 +419,13 @@ fn receipt(slot: &Slot, hit: &Value) -> Reply<State> {
         _ => return Err(CONFLICT.into()),
     })
 }
-async fn verify(slot: &Slot, session: &Session, generation: u32) -> Reply<State> {
+async fn verify(
+    key: &Key,
+    batch: &Batch,
+    slot: &Slot,
+    session: &Session,
+    generation: u32,
+) -> Reply<State> {
     if slot.approval.is_none() {
         return Ok(State::Gap("pending", "awaiting_submit"));
     }
@@ -366,7 +441,7 @@ async fn verify(slot: &Slot, session: &Session, generation: u32) -> Reply<State>
         Ok(v) => v,
         Err(e) => return error(&e),
     };
-    let state = receipt(slot, &hit)?;
+    let state = receipt(key, batch, slot, &hit)?;
     if let Some(set) = &slot.set {
         if let Err(e) = document::verify(session, generation, set).await {
             return error(&e);
@@ -626,14 +701,33 @@ mod tests {
     use super::*;
     #[test]
     fn persistent_status_and_request_identity() {
+        let key = Key {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            hash: "h".repeat(64),
+            through_seq: 9,
+            sweep_id: "22222222-2222-4222-8222-222222222222".into(),
+            sweep_hash: "s".repeat(64),
+        };
+        let phash = "p".repeat(64);
         let mut slot = Slot {
             index: 1,
             request: "request".into(),
-            hash: "hash".into(),
+            hash: phash.clone(),
+            planned_x: planned_x_value("a_velocity", "10 m/s").unwrap(),
             approval: Some(3),
             binding: Some((4, json!({"number":2,"job_id":"job"}))),
             set: None,
         };
+        let batch = Batch {
+            hash: key.sweep_hash.clone(),
+            parameter: "a_velocity".into(),
+            mode: "values".into(),
+            slots: vec![],
+        };
+        let source = json!({
+            "kind":"report","id":key.id,"label":"报告算例",
+            "proposal_hash":phash,"sweep_id":key.sweep_id,"sweep_hash":key.sweep_hash,"point_index":1
+        });
         for state in [
             "submitted",
             "running",
@@ -643,8 +737,8 @@ mod tests {
             "cancelled",
             "lost",
         ] {
-            let hit = json!({"found":true,"number":2,"job_id":"job","state":state});
-            let State::Gap(status, _) = receipt(&slot, &hit).unwrap() else {
+            let hit = json!({"found":true,"attempt_route":"run.full","number":2,"job_id":"job","state":state,"source":source});
+            let State::Gap(status, _) = receipt(&key, &batch, &slot, &hit).unwrap() else {
                 panic!()
             };
             assert_eq!(
@@ -661,9 +755,38 @@ mod tests {
             State::Gap("retryable", "unavailable")
         );
         assert!(error("原件冲突（history.conflict）").is_err());
-        let mut hit = json!({"found":true,"number":2,"job_id":"job","root_job_id":"job","attempt_no":1,"row_version":3,"state":"completed"});
-        slot.set = Some(json!({"runs":[hit.clone()]}));
-        assert_eq!(receipt(&slot, &hit).unwrap(), State::Verified);
+        let mut hit = json!({
+            "found":true,"attempt_route":"run.full","number":2,"job_id":"job",
+            "root_job_id":"job","attempt_no":1,"row_version":3,"state":"completed","source":source
+        });
+        let run = json!({
+            "number":2,"job_id":"job","root_job_id":"job","attempt_no":1,"row_version":3,
+            "inlets":{"A":{"control":"velocity","u_mps":10.0},"B":{"control":"velocity","u_mps":1.0}}
+        });
+        slot.set = Some(json!({"runs":[run]}));
+        assert_eq!(receipt(&key, &batch, &slot, &hit).unwrap(), State::Verified);
+        // Cross-report or wrong-x samples must fail closed (P1-3).
+        let mut wrong_thread = hit.clone();
+        wrong_thread["source"]["id"] = json!("33333333-3333-4333-8333-333333333333");
+        assert!(receipt(&key, &batch, &slot, &wrong_thread).is_err());
+        let mut wrong_x_slot = Slot {
+            index: 1,
+            request: "request".into(),
+            hash: phash,
+            planned_x: planned_x_value("a_velocity", "10 m/s").unwrap(),
+            approval: Some(3),
+            binding: Some((4, json!({"number":2,"job_id":"job"}))),
+            set: Some(json!({"runs":[{
+                "number":2,"job_id":"job","root_job_id":"job","attempt_no":1,"row_version":3,
+                "inlets":{"A":{"control":"velocity","u_mps":20.0},"B":{"control":"velocity","u_mps":1.0}}
+            }]})),
+        };
+        assert!(receipt(&key, &batch, &wrong_x_slot, &hit).is_err());
+        wrong_x_slot.planned_x = planned_x_value("a_velocity", "20 m/s").unwrap();
+        assert_eq!(
+            receipt(&key, &batch, &wrong_x_slot, &hit).unwrap(),
+            State::Verified
+        );
         for field in [
             "number",
             "job_id",
@@ -672,9 +795,11 @@ mod tests {
             "root_job_id",
             "found",
             "row_version",
+            "source",
+            "attempt_route",
         ] {
             let old = hit[field].take();
-            assert!(receipt(&slot, &hit).is_err());
+            assert!(receipt(&key, &batch, &slot, &hit).is_err());
             hit[field] = old;
         }
     }

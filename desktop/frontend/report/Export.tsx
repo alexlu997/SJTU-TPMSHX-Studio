@@ -39,7 +39,7 @@ function ExportDialog({doc,close,preferences}:{preferences:Preferences;doc:Docum
       for(const {data,approved} of index.sweeps.values()){
         if(!active)return
         const key=sweepKey(doc,data,end)
-        const view=checkView(await call<SweepView>('report_sweep_data',{request:{key}},generation),key,generation,approved!,index.sets)
+        const view=checkView(await call<SweepView>('report_sweep_data',{request:{key}},generation),key,generation,data,approved!,index.sets)
         if(!view.plots.some(p=>p.available))continue
         views.push(view)
         for(const {choice} of defaults(view,preferences)){

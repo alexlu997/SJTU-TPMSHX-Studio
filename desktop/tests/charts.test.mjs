@@ -11,14 +11,15 @@ const server=await createServer({root,configFile:false,server:{middlewareMode:tr
 globalThis.window=new EventTarget()
 after(()=>{delete globalThis.window;return server.close()})
 const load=name=>server.ssrLoadModule('/frontend/'+name)
-const {checkView,evidenceIndex,evidenceKey,project,qualified,sweepKey,trendKeys,usable,verificationQueue}=await load('report/protocol.ts')
+const {checkView,evidenceIndex,evidenceKey,project,qualified,sweepChecks,sweepKey,trendKeys,usable,verificationQueue}=await load('report/protocol.ts')
 const {SweepCharts,chartPosition,defaults}=await load('report/SweepCharts.tsx')
 const {addStep}=await load('report/ToolTrace.tsx')
 const {copiedAnswer}=await load('report/FactLink.tsx')
-const {measureFrame,solveLabel,runningLabel}=await load('computeClient.ts')
+const {measureFrame,overCapacity,solveLabel,runningLabel}=await load('computeClient.ts')
 
 const doc={id:'thread',hash:'head',seq:50}
-const plan={sweep_id:'batch',sweep_hash:'selection'}
+const plan={sweep_id:'batch',sweep_hash:'selection',parameter:'a_velocity',mode:'values',
+  points:Array.from({length:7},(_,index)=>({index,label:`${[0,1,0,2,3,0,4][index]||index+10} m/s`}))}
 const key=sweepKey(doc,plan)
 const approved={...plan,selected_indices:[1,3,4,6]}
 const choice=(kind,k)=>kind==='trend'?{kind,metric:k}:{kind,pressure_side:k}
@@ -35,8 +36,9 @@ const points=[[1,10],[2,9],[2,12],[2,12]].map(([d,q],position)=>{
     changed_factors:[]
   }}
 })
-const sets=points.map(({sample:s})=>({seq:s.source.seq,id:s.source.fact_set_id,thread_id:doc.id,origin:'binding',
-  runs:[{...s,...s.qualification,inlets:{A:{u_mps:2,P_in_Pa:12,T_in_K:340},B:{u_mps:4,P_in_Pa:12,T_in_K:300}},dimension:2,result_sha256:s.expected_sha256}]}))
+const sets=points.map(({sample:s},position)=>({seq:s.source.seq,id:s.source.fact_set_id,thread_id:doc.id,origin:'binding',
+  runs:[{...s,...s.qualification,inlets:{A:{u_mps:position+1,P_in_Pa:12,T_in_K:340,control:'velocity',mass_flow_kg_s:null,type:'air'},
+    B:{u_mps:4,P_in_Pa:12,T_in_K:300,control:'velocity',mass_flow_kg_s:null,type:'water'}},dimension:2,result_sha256:s.expected_sha256}]}))
 const plots=[...trendKeys.map(k=>choice('trend',k)),trade('A'),trade('B')].map(c=>{
   const x=c.kind==='tradeoff'?'dP_'+c.pressure_side:null,y=c.metric??'Q'
   return {choice:c,available:true,axes:{x:axis(x?'Pa':'m/s'),y:axis(points[0].sample.metrics[y].unit)},
@@ -44,8 +46,8 @@ const plots=[...trendKeys.map(k=>choice('trend',k)),trade('A'),trade('B')].map(c
     marks:points.map(({index,sample:s})=>({index,x:x?s.metrics[x].value:s.x.value,y:s.metrics[y].value,eligible:true})),
     nondominated_indices:x?[1,4,6]:[]}
 })
-const view={format:'SweepView/v1',key,view_digest:'v',generation:3,axis_kind:'numeric',points,plots}
-const check=v=>checkView(v,key,3,approved,sets)
+const view={format:'SweepView/v1',key,view_digest:'v',generation:3,parameter:'a_velocity',mode:'values',axis_kind:'numeric',points,plots}
+const check=v=>checkView(v,key,3,plan,approved,sets)
 function render(v,pref){
   return renderToStaticMarkup(createElement(SweepCharts,{view:check(v),flow:{},sources:sets,preferences:new Map([['batch',pref]])}))
 }
@@ -72,15 +74,31 @@ test('reject stale, crossed, unverified or misleading descriptors and do not inv
   for(const change of [v=>v.key.hash='other',v=>v.key.through_seq--,v=>v.generation++,v=>v.points[0].position++,
     v=>v.points[1].index=1,v=>v.points[2].sample.job_id='job0',v=>v.points[2].sample.source.column=1,
     v=>v.points[0].status='unavailable',v=>v.points[0].sample.qualification.eligibility='rejected',v=>v.points[0].sample.metrics.Q.unit='W',v=>v.plots[2].marks[3].x=NaN,
+    v=>{v.points[1].sample.x.value=99;for(const p of v.plots.slice(0,5))p.marks[1].x=99},
     v=>v.plots[3].segments=[[1,6]],v=>v.plots[1].marks[0].y=15,v=>v.plots[0].ticks.x[0].value=Infinity,
     v=>v.plots[6].nondominated_indices.push(7),v=>v.plots.reverse()]){
     const v=structuredClone(view)
     change(v)
     assert.throws(()=>check(v),/冲突/)
   }
+  // Revoke stale authorization when a sweep point becomes unavailable or conflicts (P1-4).
+  const owner=new Map(sets.map(s=>[s.seq,'batch']))
+  const initial=sweepChecks('batch',sets,owner,view)
+  assert.equal(initial[evidenceKey(sets[1])],true)
   const gap=structuredClone(view)
   gap.points[1]={index:3,position:1,status:'unavailable'}
   for(const plot of gap.plots){plot.marks.splice(1,1);plot.segments=[]}
+  const afterGap={...initial,...sweepChecks('batch',sets,owner,gap)}
+  assert.equal(afterGap[evidenceKey(sets[1])],false)
+  assert.equal(afterGap[evidenceKey(sets[0])],true)
+  const block={kind:'assistant',seq:42,text:'hidden',segments:[{reference:{...points[1].sample.source,metric:'Q'}}]}
+  assert.match(copiedAnswer({block,sets,checked:afterGap}),/引用未核验/)
+  assert.doesNotMatch(copiedAnswer({block,sets,checked:afterGap}),/9\.00/)
+  const afterConflict={...initial,...sweepChecks('batch',sets,owner)}
+  assert.ok(sets.every(s=>afterConflict[evidenceKey(s)]===false))
+  // Saved manual thread limit above current host capacity stays readable as overCapacity (P1-5).
+  assert.equal(overCapacity({revision:1,choice:{mode:'manual',threads:16},max_threads:8,auto_threads:8,cpu_limit:16,policy_version:1}),true)
+  assert.equal(overCapacity({revision:1,choice:{mode:'auto'},max_threads:8,auto_threads:8,cpu_limit:8,policy_version:1}),false)
   const html=render(gap)
   assert.match(html,/历史快照，原件未复核/)
   assert.equal(html.match(/data-chart-index=/g).length,3)

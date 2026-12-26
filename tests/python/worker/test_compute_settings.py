@@ -53,8 +53,10 @@ def test_settings_runtime_and_replay(tmp_path):
         assert job['runtime']['stage'] == 'preparing'
         assert client.call(op, dict(save, expected_revision=1, choice=dict(mode='auto')))['revision'] == 2
         assert not client.call('history.submit', sub)['created']
-        conflict = dict(sub, cpu_limit=1, compute_meta=dict(mode='auto', policy_version=1))
+        conflict = dict(sub, compute_meta=dict(mode='auto', policy_version=1))
         assert client.response(client.send('history.submit', conflict))['error']['data']['code'] == 'job.idempotency_conflict'
+        bad_auto = dict(sub, cpu_limit=16, compute_meta=dict(mode='auto', policy_version=1))
+        assert client.response(client.send('history.submit', bad_auto))['error']['data']['code'] == 'protocol.invalid_arguments'
         completed = client.wait_state(jid, TERMINAL)
         assert completed['state'] == 'completed', completed
         rt = completed['runtime']
@@ -232,5 +234,27 @@ def test_frozen_auto_meta_tiers_by_mesh_and_ignores_later_manual_edit(tmp_path, 
         assert reply_3d['job']['cpu_limit'] == 8
         with pytest.raises(ProtocolError):
             history.submit(service, **dict(_submit(), compute_meta=dict(mode='manual', policy_version=1)))
+        # Reject explicit cpu_limit override in auto mode (P2-4).
+        with pytest.raises(ProtocolError):
+            history.submit(service, **dict(_submit(), cpu_limit=16, compute_meta=dict(mode='auto', policy_version=1)))
+        # Same auto request_id replays cleanly after host capacity drops from 16 to 8 (P2-4).
+        cfg_big = json.loads((ROOT / 'examples/cases/air_3d.json').read_text(encoding='utf-8'))
+        cfg_big['solver'] = dict(Nx=64, Ny=64, Nz=16)
+        sub_auto_big = dict(_submit(), config=cfg_big, compute_meta=dict(mode='auto', policy_version=1))
+        first = history.submit(service, **sub_auto_big)
+        assert first['created'] is True and first['job']['cpu_limit'] == 16
+        monkeypatch.setattr(cs.os, 'process_cpu_count', lambda: 8, raising=False)
+        replayed = history.submit(service, **sub_auto_big)
+        assert replayed['created'] is False and replayed['job']['job_id'] == first['job']['job_id']
+        # Saved manual 16 remains readable after capacity drop to 8, while new submissions fail capacity check (P1-5).
+        monkeypatch.setattr(cs.os, 'process_cpu_count', lambda: 16, raising=False)
+        cs.compute_settings(service, action='save', expected_revision=1, choice=dict(mode='manual', threads=16))
+        monkeypatch.setattr(cs.os, 'process_cpu_count', lambda: 8, raising=False)
+        view = cs.compute_settings(service, action='read')
+        assert view['choice'] == {'mode': 'manual', 'threads': 16} and view['max_threads'] == 8 and view['cpu_limit'] == 16
+        with pytest.raises(ProtocolError):
+            history.submit(service, **_submit())
+        saved_auto = cs.compute_settings(service, action='save', expected_revision=2, choice=dict(mode='auto'))
+        assert saved_auto['choice'] == {'mode': 'auto'} and saved_auto['cpu_limit'] == 8
     finally:
         history.close()

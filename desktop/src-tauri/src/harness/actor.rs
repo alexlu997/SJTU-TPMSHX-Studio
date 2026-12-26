@@ -1032,6 +1032,10 @@ async fn run_sweep_background(
                 let sub_fut = w.submit_sweep_prepared_with_compute(
                     req_id.to_owned(),
                     thread_id.clone(),
+                    approved.plan.sweep_id.clone(),
+                    approved.plan.sweep_hash.clone(),
+                    pt_idx,
+                    point.view.proposal_hash.clone(),
                     point.snapshot.clone(),
                     Some(frozen_compute.clone()),
                 );
@@ -2139,14 +2143,10 @@ pub async fn report_sweep_discard(
     let key = request.key;
     let row = current(&paths().v1.join("threads"), &key.id, &key.hash)?;
     let mut sweeps = actor.sweeps.lock().await;
-    if key.through_seq != row.seq
-        || !sweeps
-            .peek(&row, generation)
-            .is_some_and(|p| p.sweep_id == key.sweep_id && p.sweep_hash == key.sweep_hash)
-    {
+    if key.through_seq != row.seq {
         return Err(sweep_data::STALE.into());
     }
-    sweeps.forget(&row.id);
+    sweeps.discard(&row, generation, &key.sweep_id, &key.sweep_hash)?;
     Ok(())
 }
 

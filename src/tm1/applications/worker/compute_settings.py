@@ -100,7 +100,9 @@ def freeze_compute(service, resolved, limit, meta):
         choice = compute_settings(service, action='read')['choice']
         limit = choice['threads'] if choice['mode'] == 'manual' else desktop_cpu_limit(resolved)
         meta = dict(mode=choice['mode'], policy_version=POLICY_VERSION)
-    elif limit is None and valid_meta(meta) and meta['mode'] == 'auto':
+    elif valid_meta(meta) and meta['mode'] == 'auto':
+        if limit is not None:
+            _invalid('自动计算模式不能覆盖线程上限。')
         limit = desktop_cpu_limit(resolved)
     if not valid_meta(meta):
         _invalid('计算资源元数据无效。')

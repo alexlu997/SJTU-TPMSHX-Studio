@@ -54,6 +54,7 @@ pub async fn submit(
         .report_submit(
             &intent.request,
             &intent.thread,
+            &intent.card.proposal_hash,
             &intent.card.snapshot,
             abort,
         )
@@ -85,10 +86,100 @@ fn unbound(row: &Summary, after: u64) -> Reply<Vec<(u64, String)>> {
     pending.sort_unstable();
     Ok(pending)
 }
+pub(crate) fn source_matches(
+    hit: &Value,
+    thread_id: &str,
+    expected_proposal: Option<&str>,
+    expected_sweep: Option<(&str, &str, usize)>,
+) -> bool {
+    let src = &hit["source"];
+    if let Some((sid, shash, pidx)) = expected_sweep {
+        return hit["attempt_route"] == "run.full"
+            && src["kind"] == "report"
+            && src["id"] == thread_id
+            && src["sweep_id"] == sid
+            && src["sweep_hash"] == shash
+            && src["point_index"].as_u64() == Some(pidx as u64)
+            && expected_proposal.is_some_and(|ph| src["proposal_hash"] == ph);
+    }
+    if hit["attempt_route"] == "run.resume" {
+        return src.get("sweep_id").is_none();
+    }
+    if src["kind"] != "report" || src["id"] != thread_id || src.get("sweep_id").is_some() {
+        return false;
+    }
+    match expected_proposal {
+        Some(ph) if ph.len() == 64 => src["proposal_hash"] == ph,
+        _ => true,
+    }
+}
+
+fn provenance_map(
+    row: &Summary,
+) -> std::collections::HashMap<String, (Option<String>, Option<(String, String, usize)>)> {
+    let mut plans: std::collections::HashMap<String, (String, Vec<String>)> =
+        std::collections::HashMap::new();
+    let mut out: std::collections::HashMap<
+        String,
+        (Option<String>, Option<(String, String, usize)>),
+    > = std::collections::HashMap::new();
+    for event in &row.events {
+        let Ok(d) = journal::data(event) else {
+            continue;
+        };
+        if event.kind == Kind::Sweep {
+            let Some(sid) = d["sweep_id"].as_str() else {
+                continue;
+            };
+            let Some(shash) = d["sweep_hash"].as_str() else {
+                continue;
+            };
+            if d["phase"] == "proposed" {
+                let hashes = d["points"]
+                    .as_array()
+                    .map(|pts| {
+                        pts.iter()
+                            .filter_map(|p| p["proposal_hash"].as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                plans.insert(sid.to_owned(), (shash.to_owned(), hashes));
+            } else if d["phase"] == "approved" {
+                if let (Some((expected_shash, hashes)), Some(indices), Some(reqs)) = (
+                    plans.get(sid),
+                    d["selected_indices"].as_array(),
+                    d["point_requests"].as_array(),
+                ) {
+                    if expected_shash == shash && indices.len() == reqs.len() {
+                        for (idx_v, req_v) in indices.iter().zip(reqs) {
+                            if let (Some(idx), Some(req)) =
+                                (idx_v.as_u64().map(|n| n as usize), req_v.as_str())
+                            {
+                                let ph = hashes.get(idx).cloned();
+                                out.insert(
+                                    req.to_owned(),
+                                    (ph, Some((sid.to_owned(), shash.to_owned(), idx))),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } else if event.kind == Kind::Approved {
+            if let Some(req) = d["request_id"].as_str() {
+                let ph = d["proposal_hash"].as_str().map(str::to_owned);
+                out.entry(req.to_owned()).or_insert((ph, None));
+            }
+        }
+    }
+    out
+}
+
 // The worker's durable attempts table is authoritative. Recovery never submits.
 pub async fn reconcile(w: &mut Worker, root: &Path, row: &mut Summary, after: u64) -> Reply<Value> {
     let mut status = vec![];
     let pending = unbound(row, after)?;
+    let provenance = provenance_map(row);
     // Use an event sequence cursor. Missing requests must not starve later receipts.
     let next_seq = (pending.len() > 32).then(|| pending[31].0);
     for (_, id) in pending.into_iter().take(32) {
@@ -98,9 +189,19 @@ pub async fn reconcile(w: &mut Worker, root: &Path, row: &mut Summary, after: u6
         if already_bound {
             continue;
         }
-        let hit = w.report_lookup(&id).await?;
+        let mut hit = w.report_lookup(&id).await?;
+        let expected = provenance.get(&id);
+        let exp_prop = expected.and_then(|(p, _)| p.as_deref());
+        let exp_sweep = expected.and_then(|(_, s)| {
+            s.as_ref()
+                .map(|(sid, sh, idx)| (sid.as_str(), sh.as_str(), *idx))
+        });
         if hit["found"] == true {
-            receipt(root, row, &id, &hit["job_id"], &hit["number"])?;
+            if source_matches(&hit, &row.id, exp_prop, exp_sweep) {
+                receipt(root, row, &id, &hit["job_id"], &hit["number"])?;
+            } else {
+                hit = json!({"found": false, "mismatch": true});
+            }
         }
         status.push(json!({"request_id":id,"result":hit}));
     }
@@ -141,8 +242,18 @@ pub async fn reconcile(w: &mut Worker, root: &Path, row: &mut Summary, after: u6
                 final_next_seq = Some(row.seq);
                 break;
             }
+            let expected = provenance.get(&req_id);
+            let exp_prop = expected.and_then(|(p, _)| p.as_deref());
+            let exp_sweep = expected.and_then(|(_, s)| {
+                s.as_ref()
+                    .map(|(sid, sh, idx)| (sid.as_str(), sh.as_str(), *idx))
+            });
             if let Ok(hit) = w.report_lookup(&req_id).await {
-                if hit["found"] == true && hit["job_id"] == jid && hit["state"] == "completed" {
+                if hit["found"] == true
+                    && hit["job_id"] == jid
+                    && hit["state"] == "completed"
+                    && source_matches(&hit, &row.id, exp_prop, exp_sweep)
+                {
                     if let Some(ver) = hit["row_version"].as_u64() {
                         let r = super::facts::Reference {
                             number: num,
@@ -199,7 +310,13 @@ pub async fn faults(w: &mut Worker, root: &Path, card: &super::proposal::Proposa
     }
     // Drop the RPC receipt. Inject a stale journal write, then restart the Worker.
     let job = w
-        .report_submit(&three.request, &row.id, &card.snapshot, None)
+        .report_submit(
+            &three.request,
+            &row.id,
+            &card.proposal_hash,
+            &card.snapshot,
+            None,
+        )
         .await
         .unwrap();
     let hash = row.hash.clone();
@@ -229,7 +346,13 @@ pub async fn faults(w: &mut Worker, root: &Path, card: &super::proposal::Proposa
     assert_eq!(unbound(&row, 0).unwrap(), vec![(2, two.request)]);
     // Replay the original request with the original key. The Worker must not spawn.
     assert!(next
-        .report_submit(&three.request, &row.id, &card.snapshot, None)
+        .report_submit(
+            &three.request,
+            &row.id,
+            &card.proposal_hash,
+            &card.snapshot,
+            None,
+        )
         .await
         .is_err());
     assert_eq!(

@@ -1,7 +1,7 @@
 import {useEffect,useImperativeHandle,type Ref,useMemo,useRef,useState} from 'react'
 import {Check,Download,Eye,EyeOff,Plus,Search,Settings2,X} from 'lucide-react'
 import {invoke} from '@tauri-apps/api/core'
-import {compute,type ComputeView} from '../computeClient'
+import {compute,overCapacity,type ComputeView} from '../computeClient'
 import {settings} from '../bridge'
 import {MemoryPanel,type MemoryHandle} from './Memory'
 import type {MemoryView} from './protocol'
@@ -67,6 +67,8 @@ function ComputePanel({ref,close}:Panel){
   const [notice,notify]=useState(''),[reload,again]=useState(0)
   const [pending,ask]=useState<{proceed:()=>void}>()
   const dirty=disk&&valueOf(disk)!==choice
+  const exceeded=!!disk&&overCapacity(disk)
+  const invalidChoice=!!disk&&choice!=='auto'&&Number(choice)>disk.max_threads
   function guard(proceed:()=>void){
     if(saving)return
     if(dirty)ask({proceed})
@@ -80,7 +82,7 @@ function ComputePanel({ref,close}:Panel){
     return ()=>{live=false}
   },[reload])
   async function save(){
-    if(!disk||!dirty||saving)return
+    if(!disk||!dirty||invalidChoice||saving)return
     fail('');notify('');saveBusy(true)
     try{
       const v=await compute({action:'save',expected_revision:disk.revision,
@@ -94,7 +96,9 @@ function ComputePanel({ref,close}:Panel){
       {disk?<><label>计算线程<select data-compute-threads value={choice} onChange={e=>{select(e.target.value);notify('')}}>
         <option value="auto">自动（推荐）</option>
         {Array.from({length:disk.max_threads},(_,i)=><option key={i} value={i+1}>{i+1}</option>)}
+        {exceeded&&disk.choice.mode==='manual'&&<option value={String(disk.choice.threads)} disabled>{disk.choice.threads}（超出本机当前可用上限 {disk.max_threads}）</option>}
       </select></label>
+      {exceeded&&disk.choice.mode==='manual'&&<p role="alert">当前已保存手动 {disk.choice.threads} 线程，超出本机可用上限 {disk.max_threads} 线程；新计算和参数扫描暂无法启动，请切换为自动或不超过 {disk.max_threads} 线程并保存。</p>}
       <p>本机可用 {disk.max_threads}，本次自动上限 {disk.auto_threads} 线程</p>
       <p>用于下一次计算或下一批扫描。续算沿用原任务设置</p></>:!error&&<p role="status">正在读取计算设置…</p>}
       {error&&<div role="alert">计算设置不可用。{error}
@@ -105,25 +109,26 @@ function ComputePanel({ref,close}:Panel){
       <button data-discard className="danger" onClick={()=>{ask(undefined);pending.proceed()}}>放弃更改</button>
     </div>:<div className="rp-actions"><span role="status">{notice}</span>
       <button disabled={saving} onClick={()=>guard(close)}>{notice?'关闭':'取消'}</button>
-      <button className="primary" data-save-compute disabled={saving||!dirty} onClick={save}><Check/>保存</button>
+      <button className="primary" data-save-compute disabled={saving||!dirty||invalidChoice} onClick={save}><Check/>保存</button>
     </div>}
   </>
 }
 
 export function ComputeLimit(){
-  const [limit,setLimit]=useState<number>()
+  const [view,setView]=useState<ComputeView>()
   useEffect(()=>{
     let ticket=0
     function refresh(){
       const id=++ticket
-      setLimit(undefined)
-      void compute().then(v=>{if(ticket===id)setLimit(v.cpu_limit)}).catch(()=>{})
+      setView(undefined)
+      void compute().then(v=>{if(ticket===id)setView(v)}).catch(()=>{})
     }
     refresh()
     window.addEventListener('tm1-compute-changed',refresh)
     return ()=>{ticket++;window.removeEventListener('tm1-compute-changed',refresh)}
   },[])
-  return <small data-expected-threads={limit}>{limit?'预计线程上限 '+limit:'线程上限待核对'}</small>
+  const limit=view?.cpu_limit
+  return <small data-expected-threads={limit}>{!view?'线程上限待核对':overCapacity(view)?`已设 ${view.cpu_limit} 线程（超可用上限 ${view.max_threads}，请先在设置中调整）`:'预计线程上限 '+view.cpu_limit}</small>
 }
 
 function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['update']}){

@@ -48,8 +48,9 @@ def test_facts(tmp_path, index, gas):
                     source=dict(kind='report', label='报告算例', id=str(uuid4())))
         if 'history.compute_settings' in hello['operations']:
             view = client.call('history.compute_settings', dict(action='read'))
-            args.update(cpu_limit=view['cpu_limit'], compute_meta=dict(
-                mode=view['choice']['mode'], policy_version=view['policy_version']))
+            args['compute_meta'] = dict(mode=view['choice']['mode'], policy_version=view['policy_version'])
+            if view['choice']['mode'] == 'manual':
+                args['cpu_limit'] = view['cpu_limit']
         sub = client.call('history.submit', args)
         jid = sub['job']['job_id']
         job = client.wait_state(jid, {'completed', 'failed'})

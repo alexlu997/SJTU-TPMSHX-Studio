@@ -93,8 +93,11 @@ const ARCHIVED: &str = "历史快照，原件未复核";
 pub const READER: &str = "部分 Markdown 阅读器不显示内嵌图片。打印请使用 HTML 印刷版。";
 
 // Reject the entire passage when its boundaries are ambiguous.
-fn passage(s: &str) -> String {
-    let clean:String=s.chars().filter(|&c|!matches!(c,'\u{ad}'|'\u{61c}'|'\u{180e}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'|'\u{e0000}'..='\u{e007f}')).collect();
+pub(crate) fn passage(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|&c| !super::memory::is_invisible(c))
+        .collect();
     let text = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     let low = text.to_lowercase();
     let user = std::env::var("USERNAME").unwrap_or_default().to_lowercase();

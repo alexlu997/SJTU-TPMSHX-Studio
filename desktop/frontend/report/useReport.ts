@@ -27,6 +27,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   const sweepRefreshing=useRef(false)
   const docIdRef=useRef<string|undefined>(undefined)
   const targetDocIdRef=useRef<string|undefined>(undefined)
+  const serviceRef=useRef<Service|undefined>(undefined)
   const sweepSeqRef=useRef<{generation:number;seq:number}|undefined>(undefined)
   function applySweep(next:SweepRuntimeSnapshot|null|undefined):boolean{
     if(!next||!generation||next.generation!==generation)return false
@@ -100,12 +101,26 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       while(true){
         const n=++count.current
         try{await refresh(n,threadId,false)}catch{}
+        if(n!==count.current){
+          if(targetDocIdRef.current===threadId){
+            if(!active.current)continue
+            pendingSweepRefresh.current=threadId
+          }
+          break
+        }
         const next=pendingSweepRefresh.current
         pendingSweepRefresh.current=undefined
         if(!next||active.current||next!==targetDocIdRef.current)break
         threadId=next
       }
-    }finally{sweepRefreshing.current=false}
+    }finally{
+      sweepRefreshing.current=false
+      const tail=pendingSweepRefresh.current
+      if(tail&&!active.current&&targetDocIdRef.current===tail){
+        pendingSweepRefresh.current=undefined
+        void runSweepRefresh(tail)
+      }
+    }
   }
   function begin(){
     active.current=true;lock(true);fail('');return ++count.current
@@ -114,7 +129,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     if(n===count.current){
       active.current=false;lock(false);setCompacting(false);request.current='';show(undefined)
       const deferredId=pendingSweepRefresh.current
-      if(deferredId&&targetDocIdRef.current===deferredId&&docIdRef.current===deferredId){
+      if(deferredId&&targetDocIdRef.current===deferredId){
         pendingSweepRefresh.current=undefined
         void runSweepRefresh(deferredId)
       }else if(deferredId&&targetDocIdRef.current!==deferredId){
@@ -152,7 +167,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       const jobs=project(next.events).flatMap(b=>b.kind==='binding'?[b.binding.job_id]:[])
       if(jobs.length)setOwners(all=>new Map([...all,...jobs.map(job=>[job,next!.id] as const)]))
       try{
-        const svc=overrideService??data?.services.find(p=>p.service.provider_id===data.active)?.service
+        const svc=overrideService??serviceRef.current??data?.services.find(p=>p.service.provider_id===data.active)?.service
         const stats=await loadStats(next,svc)
         if(n===count.current){
           setContextStats(stats)
@@ -193,6 +208,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     finally{finish(n)}
   }
   docIdRef.current=doc?.id
+  serviceRef.current=data?.services.find(p=>p.service.provider_id===data.active)?.service
   useEffect(()=>{
     if(!generation)return
     let alive=true
@@ -328,6 +344,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     try{
       const next=await settings({kind:'save',service,delete_key:false})
       if(n===count.current){
+        serviceRef.current=next.services.find(p=>p.service.provider_id===next.active)?.service
         update(next)
         if(doc){
           try{setContextStats(await loadStats(doc,service))}

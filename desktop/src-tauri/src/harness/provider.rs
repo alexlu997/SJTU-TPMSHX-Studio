@@ -126,7 +126,11 @@ pub fn turn_with_memory(
     let mut d = Decoder::default();
     let mut shown = 0;
     let check = |text: &str| -> Reply<()> {
-        if key.contains_in(text.as_bytes()) || text.to_ascii_lowercase().contains("sk-") {
+        let clean = super::memory::strip_invisible(text);
+        if key.contains_in(text.as_bytes())
+            || key.contains_in(clean.as_bytes())
+            || clean.to_ascii_lowercase().contains("sk-")
+        {
             Err("模型响应包含疑似敏感内容".into())
         } else {
             Ok(())
@@ -154,7 +158,10 @@ pub fn turn_with_memory(
                     }
                     if end > shown {
                         abort.check()?;
-                        emit(&d.text[shown..end]);
+                        let clean_chunk = super::memory::strip_invisible(&d.text[shown..end]);
+                        if !clean_chunk.is_empty() {
+                            emit(&clean_chunk);
+                        }
                         shown = end
                     }
                 }
@@ -165,6 +172,12 @@ pub fn turn_with_memory(
     abort.check()?;
     stream.end()?;
     let mut answer = d.end(s)?;
+    let raw_tail = if memory.is_none() && shown <= answer.text.len() {
+        Some(super::memory::strip_invisible(&answer.text[shown..]))
+    } else {
+        None
+    };
+    answer.text = super::memory::strip_invisible(&answer.text);
     check(&answer.text)?;
     for item in &mut answer.replay {
         if item["role"] == "assistant" {
@@ -177,7 +190,8 @@ pub fn turn_with_memory(
         if let Some(call) = &answer.call {
             // Keep provider identifiers and arguments exact or reject the entire response.
             let fields = json!([call.name, call.id, call.args, answer.replay]).to_string();
-            if scrub(&fields) != fields {
+            let clean_fields = super::memory::strip_invisible(&fields);
+            if clean_fields != fields || scrub(&clean_fields) != clean_fields {
                 return Err("模型响应包含疑似敏感内容".into());
             }
         }
@@ -190,7 +204,11 @@ pub fn turn_with_memory(
         }
     }
     abort.check()?;
-    if shown < answer.text.len() {
+    if let Some(tail) = raw_tail {
+        if !tail.is_empty() {
+            emit(&tail);
+        }
+    } else if shown < answer.text.len() {
         emit(&answer.text[shown..])
     }
     Ok(answer)

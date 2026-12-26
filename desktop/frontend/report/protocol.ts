@@ -47,7 +47,7 @@ export type Facts=Reference&{
   nu_only_applicability:boolean;reasons:string[];diagnostics:string[];actual_shape:number[];dimension:2|3
 }
 type Inlet={type:Case['fluid_A']['type'];T_in_K:number;u_mps:number;P_in_Pa:number;control:'mass'|'velocity';mass_flow_kg_s:number|null}
-export type EvidenceRun=Facts&{topology:string;inlets:Record<'A'|'B',Inlet>;metrics_sha256:string}
+export type EvidenceRun=Facts&{topology:string;inlets:Record<'A'|'B',Inlet>;geometry?:{L_cell_mm?:number;t_wall_mm?:number;tpms?:string};metrics_sha256:string}
 export type FactRef={seq:number;fact_set_id:string;column:number;metric:string}
 type Segment={text:string}|{reference:FactRef}
 type Cell={delta:number|null;relative_pct:number|null;reason:string}
@@ -199,11 +199,79 @@ export function usable(name:Trend,m?:Metric){
   if(!m||m.status!=='available'||!Number.isFinite(m.value))return false
   return name==='Q'?['W','W/m'].includes(m.unit):m.unit===(name.startsWith('dP')?'Pa':'K')
 }
-export function checkView(view:SweepView,key:SweepKey,generation:number,approved:SweepApproved,sets:FactSet[]){
+function parseFluidLabel(label:string):string|undefined{
+  const s=label.trim().toLowerCase().replaceAll('₂','2').replace(/\s+/g,'')
+  if(['超临界二氧化碳','超临界co2','sco2'].includes(s))return 'sco2'
+  if(['二氧化碳','co2'].includes(s))return 'co2'
+  if(['空气','air'].includes(s))return 'air'
+  if(['水','water'].includes(s))return 'water'
+}
+function expectedRunX(parameter:string,run:EvidenceRun):VerifiedSample['x']|undefined{
+  const num=(value:number|null|undefined,unit:string)=>typeof value==='number'&&Number.isFinite(value)?({kind:'numeric',value,unit} as const):undefined
+  const cat=(key:string|undefined)=>key?({kind:'categorical',key} as const):undefined
+  const inlet=run.inlets[parameter.startsWith('a_')?'A':'B']
+  switch(parameter){
+    case 'cell':return num(run.geometry?.L_cell_mm,'mm')
+    case 'wall':return num(run.geometry?.t_wall_mm,'mm')
+    case 'topology':return cat(run.topology)
+    case 'a_fluid':case 'b_fluid':return cat(inlet?.type)
+    case 'a_temperature':case 'b_temperature':return num(inlet?.T_in_K,'K')
+    case 'a_pressure':case 'b_pressure':return num(inlet?.P_in_Pa,'Pa')
+    case 'a_mass':case 'b_mass':return inlet?.control==='mass'?num(inlet.mass_flow_kg_s,'kg/s'):undefined
+    case 'a_velocity':case 'b_velocity':return inlet?.control==='velocity'?num(inlet.u_mps,'m/s'):undefined
+  }
+}
+function plannedPointX(parameter:string,label?:string):VerifiedSample['x']|undefined{
+  if(!label)return
+  const q=label.trim()
+  if(parameter==='topology'){
+    const t=['Gyroid','Diamond'].find(v=>v.toLowerCase()===q.toLowerCase())
+    return t?{kind:'categorical',key:t}:undefined
+  }
+  if(parameter==='a_fluid'||parameter==='b_fluid'){
+    const f=parseFluidLabel(q)
+    return f?{kind:'categorical',key:f}:undefined
+  }
+  const m=/^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(\S+)$/.exec(q)
+  if(!m)return
+  const n=Number(m[1]),u=m[2]
+  if(!Number.isFinite(n))return
+  const pair:[number,string]|undefined=
+    (parameter==='a_temperature'||parameter==='b_temperature')&&(u==='℃'||u==='°C')?[n+273.15,'K']:
+    (parameter==='a_temperature'||parameter==='b_temperature')&&u==='K'?[n,'K']:
+    (parameter==='a_velocity'||parameter==='b_velocity')&&u==='m/s'?[n,'m/s']:
+    (parameter==='a_mass'||parameter==='b_mass')&&u==='kg/s'?[n,'kg/s']:
+    (parameter==='a_pressure'||parameter==='b_pressure')&&u==='Pa'?[n,'Pa']:
+    (parameter==='a_pressure'||parameter==='b_pressure')&&u==='kPa'?[n*1e3,'Pa']:
+    (parameter==='a_pressure'||parameter==='b_pressure')&&u==='MPa'?[n*1e6,'Pa']:
+    (parameter==='cell'||parameter==='wall')&&u==='mm'?[n,'mm']:undefined
+  if(!pair||!Number.isFinite(pair[0])||pair[0]<=0)return
+  return {kind:'numeric',value:pair[0],unit:pair[1]}
+}
+function sameX(a:VerifiedSample['x'],b:VerifiedSample['x']|undefined){
+  if(!b||a.kind!==b.kind)return false
+  if(a.kind==='categorical'&&b.kind==='categorical')return a.key===b.key
+  if(a.kind==='numeric'&&b.kind==='numeric')
+    return a.unit===b.unit&&Math.abs(a.value-b.value)<=1e-9*Math.max(1,Math.abs(a.value),Math.abs(b.value))
+  return false
+}
+export function sweepChecks(sweepId:string,sets:FactSet[],owner:Map<number,string>,view?:SweepView){
+  const checks:Record<string,boolean>={}
+  for(const set of sets)if(owner.get(set.seq)===sweepId)checks[evidenceKey(set)]=false
+  if(!view)return checks
+  for(const {sample} of verifiedPoints(view)){
+    if(owner.get(sample.source.seq)!==sweepId)throw Error('证据冲突，请核对原件')
+    checks[evidenceKey({seq:sample.source.seq,id:sample.source.fact_set_id})]=true
+  }
+  return checks
+}
+export function checkView(view:SweepView,key:SweepKey,generation:number,plan:SweepProposed,approved:SweepApproved,sets:FactSet[]){
   const conflict=()=>{throw Error('证据冲突，请核对原件')}
   if(view.format!=='SweepView/v1'||view.generation!==generation||!view.view_digest||
+    view.parameter!==plan.parameter||view.mode!==plan.mode||
     (Object.keys(key) as (keyof SweepKey)[]).some(k=>view.key[k]!==key[k])||
     view.points.length!==approved.selected_indices.length||view.plots.length!==7||
+    plan.sweep_id!==key.sweep_id||plan.sweep_hash!==key.sweep_hash||
     approved.sweep_id!==key.sweep_id||approved.sweep_hash!==key.sweep_hash)conflict()
   const jobs=new Set<string>()
   for(const [i,p] of view.points.entries()){
@@ -221,6 +289,10 @@ export function checkView(view:SweepView,key:SweepKey,generation:number,approved
     for(const k of ['converged','physics_ok','applicability_ok','eligibility','nu_only_applicability'] as const)
       if(s.qualification[k]!==run![k])conflict()
     if(s.x.kind!==view.axis_kind||s.x.kind==='numeric'&&!Number.isFinite(s.x.value))conflict()
+    const runX=expectedRunX(plan.parameter,run!)
+    const planLabel=plan.points.find(pt=>pt.index===p.index)?.label
+    const planX=plannedPointX(plan.parameter,planLabel)
+    if(!sameX(s.x,runX)||!sameX(s.x,planX))conflict()
     for(const k of trendKeys){
       const m=s.metrics[k],original=run!.metrics[k]
       if(m.unit!==original.unit||m.status!==original.status||m.value!==null&&m.value!==original.value||

@@ -304,6 +304,7 @@ impl<'a> Instruction<'a> {
         let mut side = None;
         let mut hint = None;
         let mut wait_side = false;
+        let mut change_fluid = false;
         let mut step = false;
         let mut fixed = false;
         let mut sweep_start = None;
@@ -321,6 +322,7 @@ impl<'a> Instruction<'a> {
                     return Err(BAD.into());
                 }
                 side = None;
+                change_fluid = false;
                 fixed = false;
                 i += c.len_utf8();
                 continue;
@@ -405,8 +407,22 @@ impl<'a> Instruction<'a> {
                 }
                 side = Some(s);
                 wait_side = true;
+                change_fluid = false;
                 i = end;
                 continue;
+            }
+            if let Some((f_end, fid)) = fluid_at(text, i) {
+                let after = text[f_end..].trim_start_matches([' ', '\t']);
+                if let Some(marker) = ["侧", "通道"].into_iter().find(|m| after.starts_with(m)) {
+                    if wait_side || hint.is_some() {
+                        return Err(BAD.into());
+                    }
+                    side = Some(Side::Named(fid));
+                    wait_side = true;
+                    change_fluid = false;
+                    i = text.len() - after.len() + marker.len();
+                    continue;
+                }
             }
             if let Some((end, k)) = [
                 ("质量流量", "mass"),
@@ -551,14 +567,78 @@ impl<'a> Instruction<'a> {
                     continue;
                 }
                 if let Some(p) = [
-                    "使用", "预设", "基准", "几何", "模板", "原样", "默认", "入口", "通道", "换成",
-                    "修改", "调整", "改为", "设置", "条件", "设为", "尺寸", "保持", "流体", "工况",
-                    "直接", "帮我", "请", "用", "按", "从", "为", "的", "以", "把", "将", "给",
-                    "设", "改", "和", "及", "与", "对", "侧", "做", "到", "是", "了", "一下",
+                    "使用",
+                    "预设",
+                    "基准",
+                    "几何",
+                    "模板",
+                    "原样",
+                    "默认",
+                    "入口",
+                    "通道",
+                    "换成",
+                    "改成",
+                    "换为",
+                    "改用",
+                    "修改",
+                    "调整",
+                    "改为",
+                    "设置为",
+                    "设置",
+                    "条件",
+                    "设为",
+                    "变为",
+                    "尺寸",
+                    "保持",
+                    "流体",
+                    "工况",
+                    "直接",
+                    "帮我",
+                    "请",
+                    "用",
+                    "按",
+                    "从",
+                    "为",
+                    "的",
+                    "以",
+                    "把",
+                    "将",
+                    "给",
+                    "设",
+                    "改",
+                    "换",
+                    "和",
+                    "及",
+                    "与",
+                    "对",
+                    "侧",
+                    "做",
+                    "到",
+                    "是",
+                    "了",
+                    "一下",
                 ]
                 .iter()
                 .find(|p| tail.starts_with(**p))
                 {
+                    if side.is_some()
+                        && (matches!(
+                            *p,
+                            "换成"
+                                | "改成"
+                                | "改为"
+                                | "换为"
+                                | "改用"
+                                | "设为"
+                                | "设置为"
+                                | "变为"
+                                | "改"
+                                | "换"
+                                | "设"
+                        ) || (wait_side && matches!(*p, "用" | "使用" | "为" | "是")))
+                    {
+                        change_fluid = true;
+                    }
                     i += p.len();
                     continue;
                 }
@@ -571,6 +651,11 @@ impl<'a> Instruction<'a> {
                         continue;
                     }
                     return Err(OTHER.into());
+                }
+                if matches!(c, ',' | '，') {
+                    change_fluid = false;
+                } else if wait_side && matches!(c, ':' | '：' | '=') {
+                    change_fluid = true;
                 }
                 if !matches!(
                     c,
@@ -599,6 +684,7 @@ impl<'a> Instruction<'a> {
             };
             let raw = &text[i..end];
             let mut bound = side;
+            let hint_was_fluid = hint == Some("fluid");
             if let Some(h) = hint.take() {
                 if kind.is_empty() || kind == "mm" && matches!(h, "cell" | "wall") {
                     kind = h
@@ -607,9 +693,18 @@ impl<'a> Instruction<'a> {
                     return Err(BAD.into());
                 }
             }
-            if kind == "fluid" && !matches!(side, Some(Side::Exact(_) | Side::Hot(_))) {
-                bound = None;
-                side = Some(Side::Named(fluid(raw).ok_or(BAD)?));
+            if kind == "fluid" {
+                let fluid_list = out.spans.last().is_some_and(|p| {
+                    p.kind == "fluid" && p.side.is_some() && list_sep(&text[p.bytes.end..i])
+                });
+                let explicit_change = hint_was_fluid || change_fluid || fluid_list;
+                if !matches!(side, Some(Side::Exact(_) | Side::Hot(_))) || !explicit_change {
+                    if matches!(side, Some(Side::Exact(_) | Side::Hot(_))) && wait_side {
+                        return Err(BAD.into());
+                    }
+                    bound = None;
+                    side = Some(Side::Named(fluid(raw).ok_or(BAD)?));
+                }
             }
             if kind == "fluid" {
                 if let Some(prev) = out.spans.last_mut() {
@@ -638,6 +733,7 @@ impl<'a> Instruction<'a> {
                 fixed,
             });
             wait_side = false;
+            change_fluid = false;
             step = false;
             i = end;
         }

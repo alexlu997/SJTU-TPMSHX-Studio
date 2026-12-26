@@ -22,7 +22,7 @@ from uuid import uuid4
 from tm1.applications.protocol.framing import MAX_FRAME, ProtocolError, decode_json, encode
 from tm1.applications.worker.case_config import decode_desktop_config
 from tm1.applications.worker.compute_settings import (
-    MAX_THREADS, POLICY_VERSION, available_threads, desktop_cpu_limit, freeze_compute, valid_meta,
+    MAX_THREADS, POLICY_VERSION, available_threads, freeze_compute, valid_meta,
 )
 from tm1.applications.worker.job_store import TERMINAL, compact, publish, utc_now
 from tm1.applications.worker.nu_policy import is_nu_only_applicability
@@ -41,6 +41,7 @@ DEFAULT_PAGE_LIMIT = 30
 DESKTOP_CHECKPOINT_INTERVAL_S = 60
 
 _UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+_HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 _SESSION_RE = re.compile(r'^[0-9a-f-]{8,64}-[0-9]+$')
 _FILE_ATTRIBUTE_DIRECTORY = 0x0010
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
@@ -691,6 +692,29 @@ def _sanitize_source(raw: Any) -> tuple[dict[str, Any], str]:
     if kind == 'report':
         ref = _require_uuid(raw.get('id'), 'params.source.id')
         out['id'] = ref
+        extra = set(raw) - {'kind', 'label', 'id'}
+        if extra - {'proposal_hash', 'sweep_id', 'sweep_hash', 'point_index'}:
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source: unknown report provenance field', path='params.source')
+        if 'proposal_hash' in raw:
+            ph = raw['proposal_hash']
+            if type(ph) is not str or _HEX64_RE.fullmatch(ph) is None:
+                raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.proposal_hash: expected 64-char hex', path='params.source.proposal_hash')
+            out['proposal_hash'] = ph
+        sweep_keys = {'sweep_id', 'sweep_hash', 'point_index'}
+        present_sweep = sweep_keys & set(raw)
+        if present_sweep:
+            if present_sweep != sweep_keys or 'proposal_hash' not in out:
+                raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source: incomplete sweep provenance', path='params.source')
+            sid = _require_uuid(raw['sweep_id'], 'params.source.sweep_id')
+            sh = raw['sweep_hash']
+            if type(sh) is not str or _HEX64_RE.fullmatch(sh) is None:
+                raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.sweep_hash: expected 64-char hex', path='params.source.sweep_hash')
+            pidx = raw['point_index']
+            if type(pidx) is not int or not (0 <= pidx < 8):
+                raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.point_index: expected 0..7', path='params.source.point_index')
+            out['sweep_id'] = sid
+            out['sweep_hash'] = sh
+            out['point_index'] = pidx
     elif kind == 'template':
         tid = raw.get('id')
         if type(tid) is not str or not tid or len(tid) > 64:
@@ -1347,11 +1371,15 @@ class HistoryStore:
             if existing is not None:
                 frozen = self._retry_resources(conn, existing, 'run.full')
                 if cpu_limit is not None or compute_meta is not None:
-                    check_limit = (desktop_cpu_limit(canon_res)
-                                   if cpu_limit is None and valid_meta(compute_meta) and compute_meta['mode'] == 'auto'
-                                   else cpu_limit)
-                    if (type(check_limit) is not int or not valid_meta(compute_meta)
-                            or check_limit != frozen['cpu_limit'] or compute_meta != frozen['compute_meta']):
+                    if not valid_meta(compute_meta):
+                        raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Invalid compute metadata.')
+                    if compute_meta['mode'] == 'auto':
+                        if cpu_limit is not None:
+                            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Auto compute mode cannot override cpu_limit.')
+                        if frozen['compute_meta'] != compute_meta:
+                            raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit resources differ.')
+                    elif (type(cpu_limit) is not int or cpu_limit != frozen['cpu_limit']
+                            or compute_meta != frozen['compute_meta']):
                         raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit resources differ.')
                 if existing['request_digest'] != _full_request_digest(canon_cfg, canon_res, clean_source, **frozen):
                     raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit request_id has different arguments.')
@@ -1582,17 +1610,26 @@ class HistoryStore:
         row = conn.execute('SELECT * FROM attempts WHERE request_id = ?', (req_id,)).fetchone()
         if row is None:
             return {'found': False}
-        entry = conn.execute('SELECT row_version, hidden FROM entries WHERE number = ?', (row['number'],)).fetchone()
-        return {
+        entry = conn.execute('SELECT * FROM entries WHERE number = ?', (row['number'],)).fetchone()
+        source = None
+        if entry is not None:
+            rec = _read_bounded_json(self.root, self.job_dir(row['session_id'], row['job_id']) / 'history.json')
+            self._verify_record_binding(conn, entry, row, rec, jid=row['job_id'])
+            source = rec['source']
+        reply = {
             'found': True,
             'number': int(row['number']),
             'root_job_id': row['root_job_id'],
             'job_id': row['job_id'],
             'attempt_no': int(row['attempt_no']),
             'state': row['state'],
+            'attempt_route': row['route'],
             'row_version': int(entry['row_version']) if entry else 1,
             'hidden': bool(entry['hidden']) if entry else False,
         }
+        if source is not None:
+            reply['source'] = source
+        return reply
 
     def list_entries(self, *, visibility: str, limit: int = DEFAULT_PAGE_LIMIT, cursor: str | None = None) -> dict[str, Any]:
         if visibility not in ('visible', 'hidden'):

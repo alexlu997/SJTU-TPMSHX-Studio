@@ -12,7 +12,7 @@ import type {Preferences} from './SweepCharts'
 import {Sweep} from './Sweep'
 import {Composer} from './Composer'
 import {Proposal} from './Proposal'
-import {checkView,currentCard,evidenceIndex,evidenceKey,project,sweepKey,verificationQueue,verifiedPoints,
+import {checkView,currentCard,evidenceIndex,evidenceKey,project,sweepChecks,sweepKey,verificationQueue,verifiedPoints,
   type Document,type InspectSweep,type SweepReading,type SweepView} from './protocol'
 import {call} from '../bridge'
 import type {FactSet,FactRef} from './protocol'
@@ -312,17 +312,13 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
       const sweep=sweeps.get(key)
       if(sweep?.approved){
         const selector=sweepKey(doc!,sweep.data)
+        const revoked=sweepChecks(key,sets,owner)
         try{
           const view=checkView(await call<SweepView>('report_sweep_data',{request:{key:selector}},generation),
-            selector,generation!,sweep.approved,sets)
-          const checks:Checks['checked']={}
-          for(const {sample} of verifiedPoints(view)){
-            if(owner.get(sample.source.seq)!==key)throw Error('证据冲突，请核对原件')
-            checks[evidenceKey({seq:sample.source.seq,id:sample.source.fact_set_id})]=true
-          }
-          publish(checks,{[key]:{view}})
+            selector,generation!,sweep.data,sweep.approved,sets)
+          publish(sweepChecks(key,sets,owner,view),{[key]:{view}})
         }catch(e){
-          if(!(activeSweepId===key&&String(e).includes('已变化')))publish({},{[key]:{error:String(e)}})
+          if(!(activeSweepId===key&&String(e).includes('已变化')))publish(revoked,{[key]:{error:String(e)}})
         }
         return
       }

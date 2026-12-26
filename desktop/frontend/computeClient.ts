@@ -6,12 +6,16 @@ export type ComputeView={
   revision:number;choice:Choice;max_threads:number;auto_threads:number;cpu_limit:number;policy_version:1
 }
 type Request={action:'read'}|{action:'save';expected_revision:number;choice:Choice}
+const MAX_THREADS=16
+export const overCapacity=(v:ComputeView)=>v.choice.mode==='manual'&&v.choice.threads>v.max_threads
 export async function compute(request:Request={action:'read'}){
   const v=await call<ComputeView>('compute_settings',{request})
   const allowed=(n:number)=>positive(n)&&n<=v.max_threads
+  const bounded=(n:number)=>positive(n)&&n<=MAX_THREADS
   if(v.policy_version!==1||!Number.isSafeInteger(v.revision)||v.revision<0||
-    !positive(v.max_threads)||!allowed(v.auto_threads)||!allowed(v.cpu_limit)||
-    !(v.choice.mode==='auto'?v.auto_threads===v.cpu_limit:v.choice.mode==='manual'&&v.choice.threads===v.cpu_limit))
+    !bounded(v.max_threads)||!allowed(v.auto_threads)||
+    !(v.choice.mode==='auto'?v.auto_threads===v.cpu_limit:
+      v.choice.mode==='manual'&&bounded(v.choice.threads)&&v.choice.threads===v.cpu_limit))
     throw Error('计算线程设置与本机可用资源不符，请重新读取。')
   return v
 }
