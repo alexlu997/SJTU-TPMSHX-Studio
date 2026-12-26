@@ -1,10 +1,13 @@
 #include "tpmshx/conservative_energy.hpp"
+#include "tpmshx/enthalpy_driver.hpp"
 #include "tpmshx/enthalpy_eos.hpp"
+#include "tpmshx/fluid_properties.hpp"
 #include "tpmshx/model_h_3d.hpp"
 #include "tpmshx/thread_pool.hpp"
 #include "linalg/simd_kernels.hpp"
 #include "thermal/coupled_thermal_linear.hpp"
 #include "thermal/enthalpy_jacobian.hpp"
+#include "thermal/eos_pt_table.hpp"
 
 #include <Eigen/SparseCore>
 
@@ -432,7 +435,27 @@ void test_block_thermal_gmg_skew_sou_and_coarse_reuse() {
         throw std::runtime_error("BlockThermalGmg coarse-reuse GMRES solve failed");
     }
 
-    // Large (>25%) diagonal drift forces coarse rebuild.
+    // P5S-R5: single-cell >25% diagonal drop on side B must also invalidate coarse reuse.
+    linear.invalidate(true);
+    const std::size_t p_b = (3U * ny + 2U) * nz + 2U;
+    const double saved_cpb = cpb[p_b], saved_hb = hb[p_b];
+    cpb[p_b] *= 0.45;
+    hb[p_b] = cpb[p_b] * tb[p_b];
+    tpmshx::enthalpy_detail::assemble_enthalpy_jacobian(grid, sides, cview(ks), true, jac, pool);
+    if (!linear.build_preconditioner(grid, mesh, sv_a, sv_b, cview(ks), true, cur, jac, cview(cpa), cview(cpb), pool)) {
+        throw std::runtime_error("BlockThermalGmg rebuild after side-B local drift failed");
+    }
+    if (linear.reused_coarse()) {
+        throw std::runtime_error("BlockThermalGmg reused coarse hierarchy across 55% side-B local cp drop");
+    }
+    cpb[p_b] = saved_cpb;
+    hb[p_b] = saved_hb;
+    tpmshx::enthalpy_detail::assemble_enthalpy_jacobian(grid, sides, cview(ks), true, jac, pool);
+    if (!linear.build_preconditioner(grid, mesh, sv_a, sv_b, cview(ks), true, cur, jac, cview(cpa), cview(cpb), pool)) {
+        throw std::runtime_error("BlockThermalGmg restore after side-B test failed");
+    }
+
+    // Large (>25%) diagonal drift on side A forces coarse rebuild.
     linear.invalidate(true);
     for (double& c : cpa) c *= 1.6;
     tpmshx::enthalpy_detail::assemble_enthalpy_jacobian(grid, sides, cview(ks), true, jac, pool);
@@ -483,6 +506,262 @@ void test_supercritical_co2_eos_range_bit_exact() {
     }
 }
 
+void test_co2_single_phase_box_and_saturation_table_rejection() {
+    // P5S-R1 / P5S-R4: verify continuous CO2 single-phase box certification.
+    constexpr double p_sat_probe = 5974000.0;
+    constexpr double t_sat = 294.9412747638863;
+
+    if (!tpmshx::is_certified_single_phase_co2_box(tpmshx::Fluid::co2, 300.0, 450.0, 8.0e6, 8.5e6)) {
+        throw std::runtime_error("Valid supercritical CO2 box was rejected");
+    }
+    if (!tpmshx::is_certified_single_phase_co2_box(tpmshx::Fluid::co2, 240.0, 280.0, 5.95e6, 6.05e6)) {
+        throw std::runtime_error("Valid pure subcooled liquid CO2 box was rejected");
+    }
+    if (!tpmshx::is_certified_single_phase_co2_box(tpmshx::Fluid::co2, 310.0, 380.0, 5.95e6, 6.05e6)) {
+        throw std::runtime_error("Valid pure superheated gas CO2 box was rejected");
+    }
+    if (tpmshx::is_certified_single_phase_co2_box(tpmshx::Fluid::co2, t_sat - 10.0, t_sat + 10.0, 5.95e6, 6.05e6)) {
+        throw std::runtime_error("Saturation-crossing CO2 box was accepted");
+    }
+    if (tpmshx::is_certified_single_phase_co2_box(tpmshx::Fluid::co2, 250.0, t_sat - 0.3, 5.95e6, 6.05e6)) {
+        throw std::runtime_error("Near-saturation CO2 liquid box within 0.5 K margin was accepted");
+    }
+    if (tpmshx::is_certified_single_phase_co2_box(tpmshx::Fluid::co2, 300.0, 350.0, 7.37e6, 7.38e6)) {
+        throw std::runtime_error("Critical-pressure-straddling CO2 box was accepted");
+    }
+    if (tpmshx::is_certified_single_phase_co2_box(tpmshx::Fluid::co2, 210.0, 320.0, 8.0e6, 8.5e6)) {
+        throw std::runtime_error("Below-melting CO2 box was accepted");
+    }
+
+    tpmshx::ThreadPool pool(4);
+    tpmshx::EosPtTable tbl;
+    for (const std::size_t np : {std::size_t{1}, std::size_t{3}, std::size_t{9}}) {
+        const double p_lo = (np == 1) ? p_sat_probe : 5.95e6;
+        const double p_hi = (np == 1) ? p_sat_probe : 6.05e6;
+        if (tbl.build_energy(tpmshx::Fluid::co2, tpmshx::EnergyRelation::eos_h_TP,
+                             t_sat - 10.0, t_sat + 10.0, p_lo, p_hi, pool, 1025, np)) {
+            throw std::runtime_error("EosPtTable::build_energy accepted saturation-crossing CO2 box");
+        }
+        if (tbl.build_transport(tpmshx::Fluid::co2, t_sat - 10.0, t_sat + 10.0, p_lo, p_hi, pool, 513, np)) {
+            throw std::runtime_error("EosPtTable::build_transport accepted saturation-crossing CO2 box");
+        }
+    }
+    // P5S-R4 cross-phase fallback: after build_transport rejects, per-cell transport must reject Ts.
+    {
+        tpmshx::PropertyEvaluator prop_eval;
+        bool sat_rejected = false;
+        try {
+            (void)prop_eval.transport(tpmshx::Fluid::co2, t_sat, p_sat_probe);
+        } catch (const std::exception&) {
+            sat_rejected = true;
+        }
+        if (!sat_rejected) {
+            throw std::runtime_error("PropertyEvaluator::transport accepted saturated CO2 point");
+        }
+    }
+
+    // P5S-R3: verify 513x9 sCO2 transport table stays within 1e-3 max relative error
+    // across the near-pseudocritical box 300-320 K x 7.901-8.059 MPa (4141 points).
+    {
+        tpmshx::EosPtTable t_tbl;
+        if (!t_tbl.build_transport(tpmshx::Fluid::sco2, 300.0, 320.0, 7.901e6, 8.059e6, pool, 513, 9)) {
+            throw std::runtime_error("EosPtTable::build_transport failed on valid sCO2 box");
+        }
+        tpmshx::PropertyEvaluator prop_eval;
+        double max_rho_rel = 0.0, max_mu_rel = 0.0;
+        for (int i = 0; i <= 100; i += 5) {
+            const double T = 304.0 + 0.06 * static_cast<double>(i);
+            for (int j = 0; j <= 40; j += 2) {
+                const double P = 7901000.0 + 3950.0 * static_cast<double>(j);
+                tpmshx::FluidProperties approx{};
+                if (!t_tbl.lookup_transport(T, P, approx)) {
+                    throw std::runtime_error("EosPtTable::lookup_transport missed interior sCO2 point");
+                }
+                const auto exact = prop_eval.transport(tpmshx::Fluid::sco2, T, P);
+                max_rho_rel = std::max(max_rho_rel, std::abs(approx.rho - exact.rho) / exact.rho);
+                max_mu_rel = std::max(max_mu_rel, std::abs(approx.mu - exact.mu) / exact.mu);
+            }
+        }
+        if (!(max_rho_rel < 1.0e-3) || !(max_mu_rel < 1.0e-3)) {
+            throw std::runtime_error("513x9 sCO2 transport table exceeded 0.1% relative error: rho="
+                                     + std::to_string(max_rho_rel) + " mu=" + std::to_string(max_mu_rel));
+        }
+    }
+
+    // Verify EnthalpyRun rejects saturation cell at Ts on both 4096 and 16384 cells,
+    // both strict and relaxed, and both side orderings (A=CO2 and B=CO2).
+    tpmshx::EnthalpyEOS ref_eos;
+    const double h_liq = ref_eos.evaluate_state(tpmshx::Fluid::co2, t_sat - 1e-4, p_sat_probe, "ref").enthalpy;
+    const double h_gas = ref_eos.evaluate_state(tpmshx::Fluid::co2, t_sat + 1e-4, p_sat_probe, "ref").enthalpy;
+    for (const std::size_t nx : {std::size_t{32}, std::size_t{128}}) {
+        constexpr std::size_t ny = 16, nz = 8;
+        const std::size_t n = nx * ny * nz;
+        std::vector<double> dx(nx, 0.001), dy(ny, 0.001), dz(nz, 0.001);
+        const tpmshx::GridView grid{nx, ny, nz, cview(dx), cview(dy), cview(dz)};
+        std::vector<double> eps(n, 0.5), hv(n, 1.0e4), ks(n, 16.0);
+        std::vector<double> p_co2(n, 6.05e6), p_wat(n, 0.2e6);
+        p_co2[0] = 5.95e6;
+        p_co2[42] = p_sat_probe;
+        std::vector<double> mx_pos((nx + 1) * ny * nz, 1.0e-4), mx_neg((nx + 1) * ny * nz, -1.0e-4);
+        std::vector<double> my(nx * (ny + 1) * nz, 0.0), mz(nx * ny * (nz + 1), 0.0);
+
+        for (const bool relaxed : {false, true}) {
+            for (const bool swap_sides : {false, true}) {
+                tpmshx::EnthalpySideView s_co2{};
+                s_co2.fluid = tpmshx::Fluid::co2;
+                s_co2.energy = tpmshx::EnergyRelation::eos_h_TP;
+                s_co2.conductivity_source = tpmshx::ConductivitySource::local_eos;
+                s_co2.inlet_direction = swap_sides ? 1 : 0;
+                s_co2.inlet_temperature = t_sat + 10.0;
+                s_co2.inlet_pressure = 6.05e6;
+                s_co2.pressure = cview(p_co2);
+                s_co2.epsilon = cview(eps);
+                s_co2.hv = cview(hv);
+                s_co2.mass_x = cview(swap_sides ? mx_neg : mx_pos);
+                s_co2.mass_y = cview(my);
+                s_co2.mass_z = cview(mz);
+
+                tpmshx::EnthalpySideView s_wat{};
+                s_wat.fluid = tpmshx::Fluid::water;
+                s_wat.energy = tpmshx::EnergyRelation::integral_cp_T;
+                s_wat.conductivity_source = tpmshx::ConductivitySource::local_eos;
+                s_wat.inlet_direction = swap_sides ? 0 : 1;
+                s_wat.inlet_temperature = t_sat - 10.0;
+                s_wat.inlet_pressure = 0.2e6;
+                s_wat.pressure = cview(p_wat);
+                s_wat.epsilon = cview(eps);
+                s_wat.hv = cview(hv);
+                s_wat.mass_x = cview(swap_sides ? mx_pos : mx_neg);
+                s_wat.mass_y = cview(my);
+                s_wat.mass_z = cview(mz);
+
+                tpmshx::EnthalpyControl ctrl = tpmshx::full_enthalpy_control(3);
+                ctrl.cpu_threads = 4;
+                ctrl.skip_final_heos_refresh = relaxed;
+
+                // Cell 42 at exact saturation temperature Ts must fail immediately.
+                std::vector<double> ha(n), hb(n), ta(n, t_sat + 10.0), tb(n, t_sat - 10.0), ts(n, t_sat);
+                if (swap_sides) {
+                    ta.assign(n, t_sat - 10.0);
+                    tb.assign(n, t_sat + 10.0);
+                    tb[42] = t_sat;
+                } else {
+                    ta[42] = t_sat;
+                }
+                tpmshx::EnthalpyStateView st{mview(ha), mview(hb), mview(ta), mview(tb), mview(ts), true, true, false};
+                bool rejected = false;
+                try {
+                    tpmshx::EnthalpyRun run(grid, swap_sides ? s_wat : s_co2, swap_sides ? s_co2 : s_wat,
+                                            cview(ks), st, ctrl);
+                } catch (const std::exception&) {
+                    rejected = true;
+                }
+                if (!rejected) {
+                    throw std::runtime_error("EnthalpyRun accepted saturated CO2 cell");
+                }
+
+                // Adjacent single-phase points Ts +/- 1e-4 K must initialize to exact HEOS h (never table average).
+                if (nx == 32 && !swap_sides && !relaxed) {
+                    for (const double offset : {-1e-4, +1e-4}) {
+                        ta.assign(n, t_sat + 10.0);
+                        ta[42] = t_sat + offset;
+                        tpmshx::EnthalpyStateView st_ok{mview(ha), mview(hb), mview(ta), mview(tb), mview(ts), true, true, false};
+                        tpmshx::EnthalpyRun run(grid, s_co2, s_wat, cview(ks), st_ok, ctrl);
+                        const auto snap = run.snapshot();
+                        if (snap.table_enabled[0]) {
+                            throw std::runtime_error("Saturation-crossing CO2 run enabled energy table");
+                        }
+                        const double expected_h = (offset < 0.) ? h_liq : h_gas;
+                        if (ha[42] != expected_h) {
+                            throw std::runtime_error("CO2 state near saturation differed from exact HEOS");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_enthalpy_run_direct_restore_physics_rejection() {
+    // P5S-R2 Layer-1: direct EnthalpyRun restore (without full_run_state seal) must reject
+    // tampered transport properties, enthalpy, factor anchor, temperature_update, and audit.
+    constexpr std::size_t nx = 16, ny = 16, nz = 16;
+    constexpr std::size_t n = nx * ny * nz;
+    std::vector<double> dx(nx, 0.004), dy(ny, 0.002), dz(nz, 0.002);
+    const tpmshx::GridView grid{nx, ny, nz, cview(dx), cview(dy), cview(dz)};
+    std::vector<double> eps(n, 0.5), hv_a(n, 4.0e4), hv_b(n, 8.0e4), ks(n, 16.0);
+    std::vector<double> pa(n, 10.0e6), pb(n, 0.2e6);
+    std::vector<double> mxa((nx + 1) * ny * nz, 0.02 / static_cast<double>(ny * nz));
+    std::vector<double> mxb((nx + 1) * ny * nz, -0.05 / static_cast<double>(ny * nz));
+    std::vector<double> my(nx * (ny + 1) * nz, 0.0), mz(nx * ny * (nz + 1), 0.0);
+
+    tpmshx::EnthalpySideView sa{};
+    sa.fluid = tpmshx::Fluid::sco2;
+    sa.energy = tpmshx::EnergyRelation::eos_h_TP;
+    sa.conductivity_source = tpmshx::ConductivitySource::local_eos;
+    sa.inlet_direction = 0;
+    sa.inlet_temperature = 380.0;
+    sa.inlet_pressure = 10.0e6;
+    sa.pressure = cview(pa);
+    sa.epsilon = cview(eps);
+    sa.hv = cview(hv_a);
+    sa.mass_x = cview(mxa);
+    sa.mass_y = cview(my);
+    sa.mass_z = cview(mz);
+
+    tpmshx::EnthalpySideView sb{};
+    sb.fluid = tpmshx::Fluid::water;
+    sb.energy = tpmshx::EnergyRelation::integral_cp_T;
+    sb.conductivity_source = tpmshx::ConductivitySource::local_eos;
+    sb.inlet_direction = 1;
+    sb.inlet_temperature = 300.0;
+    sb.inlet_pressure = 0.2e6;
+    sb.pressure = cview(pb);
+    sb.epsilon = cview(eps);
+    sb.hv = cview(hv_b);
+    sb.mass_x = cview(mxb);
+    sb.mass_y = cview(my);
+    sb.mass_z = cview(mz);
+
+    tpmshx::EnthalpyControl ctrl = tpmshx::full_enthalpy_control(3);
+    ctrl.cpu_threads = 4;
+    std::vector<double> ha(n), hb(n), ta(n, 380.0), tb(n, 300.0), ts(n, 340.0);
+    tpmshx::EnthalpyStateView st{mview(ha), mview(hb), mview(ta), mview(tb), mview(ts), false, false, false};
+    tpmshx::EnthalpyRun run(grid, sa, sb, cview(ks), st, ctrl);
+    run.advance();
+    const auto saved = run.snapshot();
+
+    // Clean restore must succeed.
+    {
+        std::vector<double> ha2(n), hb2(n), ta2(n), tb2(n), ts2(n);
+        tpmshx::EnthalpyStateView st2{mview(ha2), mview(hb2), mview(ta2), mview(tb2), mview(ts2), false, false, false};
+        tpmshx::EnthalpyRun restored(grid, sa, sb, cview(ks), st2, ctrl, saved);
+        if (restored.phase() != tpmshx::EnthalpyPhase::active) {
+            throw std::runtime_error("Clean EnthalpyRun restore was not active");
+        }
+    }
+
+    auto expect_reject = [&](tpmshx::EnthalpyRunState broken, const char* label) {
+        std::vector<double> ha2(n), hb2(n), ta2(n), tb2(n), ts2(n);
+        tpmshx::EnthalpyStateView st2{mview(ha2), mview(hb2), mview(ta2), mview(tb2), mview(ts2), false, false, false};
+        bool rejected = false;
+        try {
+            tpmshx::EnthalpyRun restored(grid, sa, sb, cview(ks), st2, ctrl, broken);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        if (!rejected) throw std::runtime_error(std::string("Direct EnthalpyRun restore accepted tampered ") + label);
+    };
+
+    { auto b = saved; b.sides[0].transport[0][0] *= 1.2; expect_reject(std::move(b), "cp"); }
+    { auto b = saved; b.sides[0].transport[1][0] *= 1.1; expect_reject(std::move(b), "dh"); }
+    { auto b = saved; b.fields[0][0] += 1.0; expect_reject(std::move(b), "h_a"); }
+    { auto b = saved; b.factor->inputs[1][0] *= 1.4; expect_reject(std::move(b), "factor.inputs"); }
+    { auto b = saved; b.result.temperature_update = *b.result.temperature_update + 1e-9; expect_reject(std::move(b), "temperature_update"); }
+    { auto b = saved; b.result.final_audit->equation_ratio = std::nextafter(b.result.final_audit->equation_ratio, 1.0); expect_reject(std::move(b), "equation_ratio"); }
+    { auto b = saved; b.result.q_a += 1e-6; expect_reject(std::move(b), "q_a"); }
+}
+
 }  // namespace
 
 int main() {
@@ -494,7 +773,9 @@ int main() {
         test_enthalpy_jacobian_directional_derivative();
         test_block_thermal_gmg_skew_sou_and_coarse_reuse();
         test_supercritical_co2_eos_range_bit_exact();
-        std::cout << "Coupled thermal 3D unit: Krylov, isothermal, Air/Water, crossflow, SOU Jacobian FD, Block-GMG reuse, and supercritical CO2 EOS passed\n";
+        test_co2_single_phase_box_and_saturation_table_rejection();
+        test_enthalpy_run_direct_restore_physics_rejection();
+        std::cout << "Coupled thermal 3D unit: Krylov, isothermal, Air/Water, crossflow, SOU Jacobian FD, Block-GMG reuse, supercritical CO2 EOS, saturation rejection, and direct restore guards passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

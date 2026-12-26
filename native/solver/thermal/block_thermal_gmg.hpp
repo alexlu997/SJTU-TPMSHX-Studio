@@ -155,6 +155,7 @@ private:
                                 std::size_t sx, std::size_t sy, int P) noexcept;
     static bool check_reuse_coarse_diags(const FouRowContext& ctx,
                                          const std::vector<float>& ref_d0,
+                                         const std::vector<float>& ref_d1,
                                          ThreadPool& pool,
                                          double& row_scale_min, double& row_scale_max,
                                          double& max_diag_out, double& max_rel_out);
@@ -196,6 +197,7 @@ private:
     double coarse_ref_max_diag_ = 0.;
     std::array<double, 3> cached_flux_a_{0., 0., 0.}, cached_flux_b_{0., 0., 0.};
     std::vector<float> coarse_ref_d0_;
+    std::vector<float> coarse_ref_d1_;
     Level fine_;
     std::vector<Level> coarse_levels_;
     std::vector<SubdomainIlu0> subdomains_;

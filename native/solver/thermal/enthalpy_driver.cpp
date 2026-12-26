@@ -248,16 +248,41 @@ struct EnthalpyRun::Impl {
         if (saved.table_enabled != table_enabled())
             throw std::invalid_argument("saved HEOS table mask differs");
         result=saved.result;aa.restore(saved.acceleration);
-        side_a->hin = result.inlet_enthalpy[0];
-        side_b->hin = result.inlet_enthalpy[1];
-        if (saved.coarse_factor) restore_factor(*saved.coarse_factor);
+        const std::array<Side*,2> sides{&*side_a,&*side_b};
+        for(std::size_t s=0;s<2;++s) {
+            const auto& f = sides[s]->input;
+            const double expected_hin = eos.evaluate_state(
+                f.fluid, f.inlet_temperature, f.inlet_pressure,
+                s == 0 ? "T energy inlet A" : "T energy inlet B", f.energy).enthalpy;
+            if (result.inlet_enthalpy[s] != expected_hin)
+                throw std::invalid_argument("saved energy inlet enthalpy differs");
+            sides[s]->hin = expected_hin;
+        }
+        auto check_factor_k = [&](const EnthalpyFactorState& anchor) {
+            for (std::size_t s = 0; s < 2; ++s) {
+                const auto& inp = sides[s]->input;
+                if (inp.conductivity_source != ConductivitySource::local_eos) {
+                    const auto& fk = anchor.inputs[3 * s + 2];
+                    for (std::size_t p = 0; p < n; ++p) {
+                        if (fk[p] != inp.effective_conductivity[p])
+                            throw std::invalid_argument("saved HEOS factor conductivity differs");
+                    }
+                }
+            }
+        };
+        if (saved.coarse_factor) {
+            if (result.iterations <= 1)
+                throw std::invalid_argument("invalid saved HEOS coarse factor");
+            check_factor_k(*saved.coarse_factor);
+            restore_factor(*saved.coarse_factor);
+        }
         if (saved.factor) {
+            check_factor_k(*saved.factor);
             restore_factor(*saved.factor);
             if (saved.coarse_factor.has_value() != coarse_factor_.has_value())
                 throw std::invalid_argument("saved HEOS coarse factor differs");
             if (!saved.factor_valid) linear_.invalidate(true);
         }
-        const std::array<Side*,2> sides{&*side_a,&*side_b};
         for(std::size_t s=0;s<2;++s) {
             auto& side=*sides[s];const auto& from=saved.sides[s];
             side.cp=from.transport[0];side.dh=from.transport[1];side.k=from.transport[2];
@@ -265,12 +290,117 @@ struct EnthalpyRun::Impl {
         const ArrayView<double> fields_to_restore[]{state.h_a,state.h_b,state.a,state.b,state.solid};
         for(std::size_t i=0;i<5;++i)
             std::copy(saved.fields[i].begin(),saved.fields[i].end(),fields_to_restore[i].data);
+        auto verify_side_properties = [&](std::size_t s, const double* t_ptr, const double* h_ptr,
+                                          const double* cp_ptr, const double* k_ptr,
+                                          const double* dh_ptr, bool use_table, const char* err_msg) {
+            const auto& inp = sides[s]->input;
+            const bool local_eos_k = (inp.conductivity_source == ConductivitySource::local_eos);
+            const bool eos_h_tp = (inp.energy == EnergyRelation::eos_h_TP);
+            const bool fast_sc = !use_table && uses_co2_eos(inp.fluid) && eos_h_tp
+                && eos.is_verified_supercritical_box(inp.fluid, t_ptr, inp.pressure.data, n);
+            std::atomic<int> mismatch{0};
+            property_ranges(false, [&](std::size_t, std::size_t p_lo, std::size_t p_hi,
+                                       EnthalpyEOS& local, std::atomic<bool>&, auto&) {
+                if (mismatch.load(std::memory_order_relaxed)) return;
+                if (fast_sc) {
+                    const std::size_t cnt = p_hi - p_lo;
+                    std::vector<double> hc(cnt), cpc(cnt), kc(local_eos_k ? cnt : 0U);
+                    static const std::string empty;
+                    local.evaluate_supercritical_range(
+                        inp.fluid, t_ptr + p_lo, inp.pressure.data + p_lo, cnt,
+                        hc.data(), cpc.data(), local_eos_k ? kc.data() : nullptr,
+                        local_eos_k, empty);
+                    for (std::size_t i = 0; i < cnt; ++i) {
+                        const std::size_t p = p_lo + i;
+                        const double kv = local_eos_k ? inp.epsilon[p] * kc[i] : inp.effective_conductivity[p];
+                        const double dhv = kv / cpc[i];
+                        if (h_ptr[p] != hc[i] || cp_ptr[p] != cpc[i] || k_ptr[p] != kv
+                            || (dh_ptr && dh_ptr[p] != dhv)) {
+                            mismatch.store(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    return;
+                }
+                for (std::size_t p = p_lo; p < p_hi; ++p) {
+                    if (mismatch.load(std::memory_order_relaxed)) return;
+                    const double tp = t_ptr[p], pp = inp.pressure[p];
+                    EnthalpyPTState actual{};
+                    bool from_table = false;
+                    if (use_table && pt_table_[s].valid()) {
+                        from_table = pt_table_[s].lookup_energy(tp, pp, actual);
+                    }
+                    if (!from_table) {
+                        actual = eval_side_state_fast(s, tp, pp, p, "saved energy state", local, false);
+                    }
+                    double kv = 0.;
+                    if (!local_eos_k) {
+                        kv = inp.effective_conductivity[p];
+                    } else {
+                        const double raw_k = eos_h_tp ? actual.conductivity
+                            : local.conductivity(inp.fluid, tp, pp);
+                        kv = inp.epsilon[p] * raw_k;
+                    }
+                    const double dhv = kv / actual.cp;
+                    if (h_ptr[p] != actual.enthalpy || cp_ptr[p] != actual.cp || k_ptr[p] != kv
+                        || (dh_ptr && dh_ptr[p] != dhv)) {
+                        mismatch.store(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+            if (mismatch.load(std::memory_order_relaxed)) throw std::invalid_argument(err_msg);
+        };
+        for (std::size_t s = 0; s < 2; ++s) {
+            verify_side_properties(s, sides[s]->t.data, sides[s]->h.data,
+                sides[s]->cp.data(), sides[s]->k.data(), sides[s]->dh.data(),
+                using_pt_table_, "saved energy properties differ");
+        }
+        if (result.iterations == 1) {
+            const auto& prev = aa.x.front();
+            double expected_dt = 0., max_t_mag = 1.;
+            for (std::size_t p = 0; p < n; ++p) {
+                const double pa = prev[static_cast<Eigen::Index>(p)];
+                const double pb = prev[static_cast<Eigen::Index>(n + p)];
+                const double ps = prev[static_cast<Eigen::Index>(2 * n + p)];
+                expected_dt = std::max({expected_dt,
+                    std::abs(state.a[p] - pa),
+                    std::abs(state.b[p] - pb),
+                    std::abs(state.solid[p] - ps)});
+                max_t_mag = std::max({max_t_mag, std::abs(state.a[p]), std::abs(state.b[p]),
+                                      std::abs(state.solid[p]), std::abs(pa), std::abs(pb), std::abs(ps)});
+            }
+            const double dt_tol = 4.0 * std::numeric_limits<double>::epsilon() * max_t_mag;
+            if (!result.temperature_update || std::abs(*result.temperature_update - expected_dt) > dt_tol)
+                throw std::invalid_argument("saved energy temperature update differs");
+            if (saved.factor) {
+                for (std::size_t s = 0; s < 2; ++s) {
+                    verify_side_properties(s, prev.data() + s * n,
+                        saved.factor->inputs[3 * s].data(),
+                        saved.factor->inputs[3 * s + 1].data(),
+                        saved.factor->inputs[3 * s + 2].data(),
+                        nullptr, pt_table_[s].valid(), "saved HEOS factor anchor differs");
+                }
+            }
+        }
         // A saved audit contains the totals. Reconstruct the Newton right-hand side too.
         if (result.final_audit) {
             const auto audit = thermal_energy_audit_sou(grid, side_a->energy(), side_b->energy(),
                 view(state.solid), k_ss, output(ra), output(rb), output(rs), &pool_);
-            if (audit.equation_ratio != result.final_audit->equation_ratio
-                || audit.coupled_ratio != result.final_audit->coupled_ratio)
+            const auto& saved_audit = *result.final_audit;
+            const double expected_imbalance = std::abs(audit.net)
+                / std::max({std::abs(audit.q_a), std::abs(audit.q_b), 1e-30});
+            if (audit.q_a != saved_audit.q_a || audit.q_b != saved_audit.q_b
+                || audit.net != saved_audit.net || audit.denominator != saved_audit.denominator
+                || audit.solid_abs_sum != saved_audit.solid_abs_sum
+                || audit.fluid_abs_sum[0] != saved_audit.fluid_abs_sum[0]
+                || audit.fluid_abs_sum[1] != saved_audit.fluid_abs_sum[1]
+                || audit.fluid_cell_max[0] != saved_audit.fluid_cell_max[0]
+                || audit.fluid_cell_max[1] != saved_audit.fluid_cell_max[1]
+                || audit.equation_ratio != saved_audit.equation_ratio
+                || audit.coupled_ratio != saved_audit.coupled_ratio
+                || result.q_a != audit.q_a || result.q_b != audit.q_b
+                || result.energy_imbalance != expected_imbalance)
                 throw std::invalid_argument("saved energy residual differs");
         }
     }
@@ -391,8 +521,7 @@ struct EnthalpyRun::Impl {
                 p_max = std::max(p_max, inp[s]->pressure[p]);
             }
             const std::size_t nt = control.skip_final_heos_refresh ? 513U : 1025U;
-            const std::size_t np = (control.skip_final_heos_refresh
-                || (p_max - p_min) <= 0.02 * std::max(p_min, 1.0)) ? 3U : 9U;
+            const std::size_t np = ((p_max - p_min) <= 0.02 * std::max(p_min, 1.0)) ? 3U : 9U;
             if (pt_table_[s].build_energy(inp[s]->fluid, inp[s]->energy, t_lo, t_hi, p_min, p_max, pool_, nt, np)) {
                 using_pt_table_ = true;
             }

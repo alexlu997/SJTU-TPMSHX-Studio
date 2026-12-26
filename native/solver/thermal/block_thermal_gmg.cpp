@@ -34,10 +34,11 @@ bool BlockThermalGmg::build_with_cp_arrays(const GridView& g, const detail::Ener
         && coarse_nx_ == g.nx && coarse_ny_ == g.ny && coarse_nz_ == g.nz
         && solve_b_ == solve_b && !coarse_levels_.empty()
         && coarse_ref_max_diag_ > 0.
-        && coarse_ref_d0_.size() == n;
+        && coarse_ref_d0_.size() == n
+        && (!solve_b || coarse_ref_d1_.size() == n);
     if (reuse_coarse) {
         double max_rel = 0.;
-        if (check_reuse_coarse_diags(fou_ctx, coarse_ref_d0_, pool,
+        if (check_reuse_coarse_diags(fou_ctx, coarse_ref_d0_, coarse_ref_d1_, pool,
                                      row_scale_min, row_scale_max, max_diag, max_rel)
             && max_diag > 0. && std::isfinite(max_diag)
             && std::abs(max_diag - coarse_ref_max_diag_) <= 0.25 * coarse_ref_max_diag_
@@ -148,10 +149,15 @@ bool BlockThermalGmg::build_with_cp_arrays(const GridView& g, const detail::Ener
             prepare_coarse_level(lv, pool);
         }
 
-        // Snapshot fine diagonal reference for reuse checks.
+        // Snapshot fine diagonal references (both active fluid sides) for reuse checks.
         coarse_ref_d0_.resize(n);
+        if (solve_b) coarse_ref_d1_.resize(n);
+        else coarse_ref_d1_.clear();
         pool.parallel_for(0, n, 8192, [&](std::size_t lo, std::size_t hi) {
-            for (std::size_t p = lo; p < hi; ++p) coarse_ref_d0_[p] = static_cast<float>(fine_.d0[p]);
+            for (std::size_t p = lo; p < hi; ++p) {
+                coarse_ref_d0_[p] = static_cast<float>(fine_.d0[p]);
+                if (solve_b) coarse_ref_d1_[p] = static_cast<float>(fine_.d1[p]);
+            }
         });
         coarse_ready_ = true;
     }
@@ -504,6 +510,7 @@ void BlockThermalGmg::clear() {
     fine_ = Level{};
     coarse_levels_.clear();
     coarse_ref_d0_.clear();
+    coarse_ref_d1_.clear();
     subdomains_.clear();
     sou_vals_f32_.clear();
     sou_vals_f32_ready_ = false;
@@ -820,6 +827,7 @@ double BlockThermalGmg::fou_row_entry(const FouRow& row, std::size_t p, int s,
 
 bool BlockThermalGmg::check_reuse_coarse_diags(const FouRowContext& ctx,
                                                const std::vector<float>& ref_d0,
+                                               const std::vector<float>& ref_d1,
                                                ThreadPool& pool,
                                                double& row_scale_min, double& row_scale_max,
                                                double& max_diag_out, double& max_rel_out) {
@@ -837,6 +845,7 @@ bool BlockThermalGmg::check_reuse_coarse_diags(const FouRowContext& ctx,
     const bool has_inlet_a = ctx.side_a.boundary.direction >= 0;
     const bool has_inlet_b = ctx.solve_b && ctx.side_b.boundary.direction >= 0;
     const float* ref0 = ref_d0.data();
+    const float* ref1 = (ctx.solve_b && ref_d1.size() == ref_d0.size()) ? ref_d1.data() : nullptr;
 
     auto cell_cp = [&](int s, std::size_t cell) noexcept -> double {
         const auto& cpv = (s == 0) ? ctx.cp_a : ctx.cp_b;
@@ -935,6 +944,10 @@ bool BlockThermalGmg::check_reuse_coarse_diags(const FouRowContext& ctx,
                                 db += idiff.inlet.neighbor;
                             }
                             if (!(db > 0.) || !std::isfinite(db)) { loc.ok = 0; break; }
+                            if (ref1) {
+                                const double ref_b = static_cast<double>(ref1[p]);
+                                if (ref_b > 0.) loc.m_rel = std::max(loc.m_rel, std::abs(db - ref_b) / ref_b);
+                            }
                         }
 
                         const double ds = ha + hb + diff_diag(ks);

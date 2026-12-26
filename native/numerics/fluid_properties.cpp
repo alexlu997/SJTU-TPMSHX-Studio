@@ -92,6 +92,56 @@ void detail::check_co2_pt(std::unique_ptr<CoolProp::AbstractState>& state,
         throw std::invalid_argument("CO2 requires stable single-phase PT; saturation, two-phase and critical-point states are unsupported");
 }
 
+bool is_certified_single_phase_co2_box(Fluid fluid, double t_lo, double t_hi,
+                                       double p_lo, double p_hi) {
+    if (!uses_co2_eos(fluid)) return false;
+    if (!std::isfinite(t_lo) || !std::isfinite(t_hi) || !std::isfinite(p_lo) || !std::isfinite(p_hi)
+        || t_lo <= 0. || p_lo <= 0. || t_hi < t_lo || p_hi < p_lo) {
+        return false;
+    }
+    if (fluid == Fluid::sco2) {
+        const auto& tr = data::sco2_temperature_range;
+        const auto& pr = data::sco2_pressure_range;
+        return t_lo >= tr[0] && t_hi <= tr[1] && p_lo >= pr[0] && p_hi <= pr[1];
+    }
+    if (p_lo <= 1.0e3 || p_hi >= 7.99e8 || t_hi >= 1999.0) return false;
+    try {
+        auto state = make_eos_state("HEOS", "CO2");
+        const double p_crit = state->p_critical();
+        const double p_triple = state->p_triple();
+        const double t_triple = state->Ttriple();
+        if (!std::isfinite(p_crit) || !std::isfinite(p_triple) || !std::isfinite(t_triple))
+            return false;
+        if (t_lo <= t_triple + 1.0) return false;
+        if (p_hi > p_triple) {
+            if (!state->has_melting_line()) return false;
+            const double t_melt_hi = state->melting_line(CoolProp::iT, CoolProp::iP, p_hi);
+            if (!std::isfinite(t_melt_hi) || t_lo <= t_melt_hi + 1.0) return false;
+        }
+        // Strictly supercritical box: no vapor-liquid boundary above P_crit.
+        if (p_lo > p_crit + 1.0e3) return true;
+        // Reject boxes crossing or approaching critical pressure.
+        if (p_hi >= p_crit - 1.0e3) return false;
+        // Below triple pressure, T > T_triple + 1 K is strictly single-phase gas.
+        if (p_hi < p_triple - 1.0e3) return true;
+        // Reject boxes crossing or approaching triple pressure.
+        if (p_lo <= p_triple + 1.0e3) return false;
+        // Subcritical box strictly inside (P_triple, P_crit): T_sat(P) increases
+        // monotonically with P, so certify pure liquid or pure gas with a 0.5 K margin.
+        state->update(CoolProp::PQ_INPUTS, p_lo, 0.0);
+        const double t_sat_lo = state->T();
+        state->update(CoolProp::PQ_INPUTS, p_hi, 0.0);
+        const double t_sat_hi = state->T();
+        if (!std::isfinite(t_sat_lo) || !std::isfinite(t_sat_hi) || t_sat_hi < t_sat_lo)
+            return false;
+        if (t_hi < t_sat_lo - 0.5) return true;
+        if (t_lo > t_sat_hi + 0.5) return true;
+        return false;
+    } catch (const CoolProp::CoolPropBaseError&) {
+        return false;
+    }
+}
+
 double PropertyEvaluator::check_water(double temperature, double pressure) {
     if (!std::isfinite(temperature) || !std::isfinite(pressure)
         || temperature <= 0. || pressure <= 0.)

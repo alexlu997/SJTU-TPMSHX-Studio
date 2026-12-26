@@ -591,9 +591,8 @@ void FlowRun::prepare(std::size_t s, std::size_t outer, const std::optional<Pres
             p_min = std::min(p_min, ap);
             p_max = std::max(p_max, ap);
         }
-        const std::size_t np = ((p_max - p_min) <= 0.02 * std::max(p_min, 1.0)) ? 3U : 9U;
         EosPtTable tbl;
-        const bool have_tbl = tbl.build_transport(a.fluid, t_min, t_max, p_min, p_max, pool, 513, np);
+        const bool have_tbl = tbl.build_transport(a.fluid, t_min, t_max, p_min, p_max, pool, 513, 9);
         pool.parallel_for_chunks(0, rho_new.size(), 4096, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
             try {
                 PropertyEvaluator local;
