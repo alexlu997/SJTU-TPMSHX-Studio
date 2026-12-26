@@ -5,7 +5,7 @@ import pytest
 
 from tm1.applications.optimization import mass_design as mass, multi_condition_optimizer as search
 from tm1.data_types.portable_data import mutable_data
-from tests.python.support.gui_worker_support import _synthetic_results
+from tests.python.support.synthetic_results import _synthetic_results
 from tests.python.support.optimization_support import _conditions, _fake_batches
 
 def requirements(ids=('flow-0', 'flow-1')):

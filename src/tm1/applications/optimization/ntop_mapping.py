@@ -183,7 +183,7 @@ def load_summary(cfg):
     )
 
 
-def verify_result(cfg, fc, artifact):
+def verify_result(cfg, fc, artifact, *, verified_result_sha256=None):
     case_dir, run, case_id, result_id = artifact
     path = run / "results.h5"
     head = load_result_header(path, include_model_parameters=False)
@@ -247,7 +247,7 @@ def verify_result(cfg, fc, artifact):
         result_id=result_id,
         converged=bool(head.run_status["converged"]),
         integrity="result_verified",
-        result_sha256=_sha256_file_raw(path),
+        result_sha256=verified_result_sha256 or _sha256_file_raw(path),
         metrics_sha256=_sha256_file_raw(run / "metrics.json"),
     )
 
@@ -285,7 +285,7 @@ def tpms(cfg, fc):
     )
 
 
-def plan(cfg, task, accepted, source, artifact, batch):
+def plan(cfg, task, accepted, source, artifact, batch, *, verified_result_sha256=None):
     sample = task["sample"]
     validate(sample, "Sample", "task.sample")
     counts = sample["counts"]
@@ -313,7 +313,7 @@ def plan(cfg, task, accepted, source, artifact, batch):
         warnings_zh=warnings,
     )
     if artifact:
-        stamp.update(verify_result(cfg, fc, artifact))
+        stamp.update(verify_result(cfg, fc, artifact, verified_result_sha256=verified_result_sha256))
         if not stamp["converged"]:
             warnings.append("求解未收敛，仅导出几何。")
     else:

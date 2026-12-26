@@ -87,6 +87,19 @@ class ChildChannel:
             self.samples.clear()
             self._send('child.terminal', {})
 
+def verified_job(directory, expected, build, host):
+    from types import SimpleNamespace
+    from .history_store import _read_bounded_json, collect_build_fingerprint, desktop_job_digest
+
+    job = _read_bounded_json(directory, directory / 'job.json')
+    if desktop_job_digest(job) != expected:
+        raise ValueError('The accepted job changed.')
+    if build is not None:
+        actual = collect_build_fingerprint(SimpleNamespace(**host, desktop_engine_commit=build['engine_commit']))
+        if actual != build:
+            raise ValueError('The active native build changed.')
+    return job
+
 def run(reader, writer, directory):
     catalog = Catalog()
     channel = ChildChannel(writer)
@@ -134,17 +147,8 @@ def run(reader, writer, directory):
         study = host.pop('study', False)
         build = host.pop('resume_build', None)
         if expected is not None:
-            from types import SimpleNamespace
-
-            from .history_store import _read_bounded_json, collect_build_fingerprint, desktop_job_digest
             try:
-                job = _read_bounded_json(directory, directory / 'job.json')
-                if desktop_job_digest(job) != expected:
-                    raise ValueError('The accepted job changed.')
-                if build is not None:
-                    actual = collect_build_fingerprint(SimpleNamespace(**host, desktop_engine_commit=build['engine_commit']))
-                    if actual != build:
-                        raise ValueError('The active native build changed.')
+                job = verified_job(directory, expected, build, host)
             except Exception:
                 publish(directory / 'terminal.json',
                         failed('failed', 'history.invalid', 'The accepted job or native build changed.'))

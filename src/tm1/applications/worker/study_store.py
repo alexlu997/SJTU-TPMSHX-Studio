@@ -1,10 +1,12 @@
 """Serialize study admission and reconcile durable attempts after a restart."""
 
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
+import json
 import os
 import re
 import secrets
@@ -35,6 +37,30 @@ ROUTES = dict(
 )
 LABELS = dict(quick="快速选型", parametric="参数化优化", continuous="连续场优化")
 META = ("accepted", "evidence", "view")
+RESULT_CACHE_BYTES = 8 * 1024**2
+
+
+class ProjectionCache:
+    """Keep a byte limit on encoded, session-local projections."""
+
+    def __init__(self, limit=RESULT_CACHE_BYTES):
+        self.limit = limit
+        self.size = 0
+        self.entries = OrderedDict()
+
+    def put(self, rid, value):
+        data = compact(value).encode()
+        self.size -= len(self.entries.pop(rid, b""))
+        if len(data) <= self.limit:
+            self.entries[rid] = data
+            self.size += len(data)
+            while self.size > self.limit:
+                self.size -= len(self.entries.popitem(last=False)[1])
+
+    def get(self, rid):
+        if rid in self.entries:
+            self.entries.move_to_end(rid)
+            return json.loads(self.entries[rid])
 
 
 def now():
@@ -202,14 +228,17 @@ class StudyStore:
         self.previews = {}
         self.seeds = set()
         self.origins = set()
-        self.results = {}
+        self.results = ProjectionCache()
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="study-audit")
+        self.helpers = ThreadPoolExecutor(1, thread_name_prefix="study-helper")
+        self.water_started = False
         self.audits = {}
         self.invalid_requests = set()
         self.pending = []
         self.reconcile()
 
     def close(self):
+        self.helpers.shutdown(wait=True)
         self.pool.shutdown(wait=True)
 
     @property
@@ -385,27 +414,51 @@ class StudyStore:
                 pass
         elif c["state"] in ("completed", "paused"):
             reject("evidence_invalid")
-        return c, a
+        return digest(c)
+
+    def _complete_audit(self, key, future):
+        try:
+            result = future.result()
+        except Exception:
+            result = False
+        if self.audits.get(key) is future:
+            self.audits[key] = result
+        return result
+
+    def _schedule_audit(self, key):
+        future = self.pool.submit(self.audit, *key)
+        self.audits[key] = future
+        future.add_done_callback(lambda f: self._complete_audit(key, f))
 
     def schedule(self, m):
         for row in m["attempts"]:
             key = (m["study_id"], row["attempt_id"])
             if key not in self.audits:
-                self.audits[key] = self.pool.submit(self.audit, *key)
+                self._schedule_audit(key)
 
     def integrity(self, m, aid):
         sid = m["study_id"]
         audit = self.audits.get((sid, aid))
-        if audit is None or not audit.done():
+        if isinstance(audit, Future):
+            if not audit.done():
+                return "unchecked"
+            audit = self._complete_audit((sid, aid), audit)
+        if audit is None:
             return "unchecked"
+        if not audit:
+            return "invalid"
         try:
-            c, a = audit.result()
             folder = self.base / sid / "attempts" / aid
+            with ExitStack() as pins:
+                _pin_members(pins, self.root, self.final, folder, ("commit.json", "accepted.json"))
+                c = read(folder / "commit.json")
+                if digest(c) != audit or _sha256_file_raw(folder / "accepted.json") != c["accepted_sha256"]:
+                    return "invalid"
+                a = read(folder / "accepted.json")
             row = next(r for r in m["attempts"] if r["attempt_id"] == aid)
             ledger = self.request(a["job"]["request_id"])
             if (
-                self.get(folder / "commit.json") != c
-                or c["state"] != row["state"]
+                c["state"] != row["state"]
                 or c["updated_utc"] != row["updated_utc"]
                 or a["original"]["kind"] != m["family"]
                 or objective_mode(a["original"]) != m["mode"]
@@ -566,7 +619,7 @@ class StudyStore:
                 "not_ready" if item["integrity"] == "unchecked" else "evidence_invalid"
             )
         commit, a, e, view = checked_view(self.root, self.final, folder)
-        if commit != self.audits[(sid, aid)].result()[0]:
+        if digest(commit) != self.audits[(sid, aid)]:
             reject("evidence_invalid")
         state = commit["state"]
         usable = state in ("completed", "paused") and bool(e["files"])
@@ -617,12 +670,45 @@ class StudyStore:
             key["ref"]["revision"],
             key["ref"]["evidence_sha256"],
         )
+        return self._detail(view, key)
+
+    @staticmethod
+    def _detail(view, key):
         if key["index"] >= len(view["details"]):
             reject("stale_source")
         d = view["details"][key["index"]]
         if d["row"]["key"] != key:
             reject("stale_source")
         return d
+
+    def expire_previews(self):
+        # The service thread also calls this on the next idle deadline.
+        if not self.previews:
+            return None
+        current = datetime.now(timezone.utc)
+        for token, (expires, _, _) in list(self.previews.items()):
+            if expires <= current:
+                del self.previews[token]
+        if self.previews:
+            return (min(p[0] for p in self.previews.values()) - current).total_seconds()
+
+    def _result(self, r):
+        if (r.get("result") or r["session_id"] != self.sid or r["state"] != "completed"
+                or r["kind"] not in ("seed", "load", "preview")):
+            return r.get("result")
+        rid = r["job"]["request_id"]
+        cached = self.results.get(rid)
+        if cached is not None:
+            return cached
+        job = self.service.store.get(r["job"]["job_id"])
+        if job.record["route"] != "study.helper" or job.record["args"]["request_id"] != rid:
+            reject("evidence_invalid")
+        value = self.get(self.folder(r) / "projection.json")
+        if digest(value) != job.values["summary"]["projection"]:
+            reject("evidence_invalid")
+        result = dict(type=r["kind"], value=value)
+        self.results.put(rid, result)
+        return result
 
     def submit(self, q):
         rid = q["request_id"]
@@ -638,15 +724,13 @@ class StudyStore:
         persistent = kind in ROUTES and kind != "export"
         if task.get("based_on_sha256") and task["based_on_sha256"] not in self.seeds:
             reject("stale_source", "task.based_on_sha256")
-        self.previews = {
-            k: v for k, v in self.previews.items() if v[0]["expires_utc"] > now()
-        }
+        self.expire_previews()
         effective = task
         if kind == "export":
             preview = self.previews.get(task["preview_token"])
-            if not preview or preview[0]["plan_sha256"] != task["plan_sha256"]:
+            if not preview or preview[1] != task["plan_sha256"]:
                 reject("stale_source")
-            effective = preview[1]
+            effective = preview[2]
         source = effective.get("source", {})
         pick = effective.get("pick") or source.get("pick")
         key = task.get("key") or (pick and pick["key"])
@@ -685,7 +769,7 @@ class StudyStore:
                 ):
                     reject(field="task.fine_grid")
             if key:
-                d = self.get_detail(key)
+                d = self._detail(view, key)
                 if view["partial"]:
                     reject("not_ready")
                 if persistent and not d["verify"]["enabled"]:
@@ -805,14 +889,32 @@ class StudyStore:
                 job_id=job["job_id"],
             )
             if created:
-                self.service.spawn(child)
+                if kind in ("seed", "load", "preview"):
+                    self.service.start_helper(child)
+                else:
+                    self.service.spawn(child)
+                    if kind == "quick" and not self.water_started and child.job_id in self.service.children:
+                        self._warm_water(task)
         except Exception:
-            if job["job_id"] not in self.service.children:
+            if job["job_id"] not in self.service.children and self.service.helper != job["job_id"]:
                 r.update(state="interrupted", settled=True, error=problem("io"))
                 self.save(r)
                 self.active = None
             raise
         return self.snapshot(self.request(rid))
+
+    def _warm_water(self, task):
+        # Prime the read-only property backend for the first candidate load.
+        # The child still validates every case and owns the calculation.
+        from tm1.physical_models.fluid_props import check_water_state
+
+        for case in task["cases"]:
+            for side in ("hot", "cold"):
+                fluid = case[f"{side}_fluid"]
+                if fluid == "water":
+                    self.water_started = True
+                    self.helpers.submit(check_water_state, fluid, case[f"T_in_{side}_K"], case[f"P_in_{side}_Pa"])
+                    return
 
     def settle(self, job):
         r = self.request(self.jobs[job.job_id])
@@ -875,10 +977,10 @@ class StudyStore:
             if r["kind"] == "export":
                 r.update(state="publishing", settled=False, staged=value)
             else:
-                self.results[rid] = dict(type=r["kind"], value=value)
+                self.results.put(rid, dict(type=r["kind"], value=value))
                 if r["kind"] == "preview":
                     self.previews[value["preview_token"]] = (
-                        value,
+                        utc(value["expires_utc"]), value["plan_sha256"],
                         self.get(folder / "accepted.json")["task"],
                     )
                 elif r["kind"] == "seed":
@@ -889,14 +991,12 @@ class StudyStore:
         if r["study_id"]:
             key = (r["study_id"], r["attempt_id"])
             if recovered:
-                self.audits[key] = self.pool.submit(self.audit, *key)
+                self._schedule_audit(key)
             else:
-                audit = Future()
-                self.audits[key] = audit
                 try:
-                    audit.set_result(self.audit(*key))
-                except Exception as exc:
-                    audit.set_exception(exc)
+                    self.audits[key] = self.audit(*key)
+                except Exception:
+                    self.audits[key] = False
                     traceback.print_exc()
         self.active = None if r["settled"] else r["job"]
 
@@ -1098,7 +1198,7 @@ class StudyStore:
             actions=[] if r["settled"] else r["actions"],
             warnings_zh=[],
             effective_threads=r["cpu_limit"] if r["state"] != "submitted" else None,
-            result=r.get("result") or self.results.get(r["job"]["request_id"]),
+            result=self._result(r),
         )
         if r["study_id"] and r["settled"] and dto["result"]:
             try:

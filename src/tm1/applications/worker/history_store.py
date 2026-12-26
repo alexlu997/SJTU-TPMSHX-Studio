@@ -16,6 +16,7 @@ import sqlite3
 import stat
 import sys
 import threading
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -35,6 +36,7 @@ VISIBILITY_FORMAT = 'tm1.history-visibility/1'
 FINGERPRINT_FORMAT = 'tm1.build-fingerprint/1'
 MAX_META_FILE_BYTES = 16 * 1024 * 1024
 MAX_AUTHORIZED_SNAPSHOTS = 16
+FIELD_PIN_SECONDS = 2.0
 MAX_LABEL_LEN = 200
 MAX_PAGE_LIMIT = 100
 DEFAULT_PAGE_LIMIT = 30
@@ -386,7 +388,7 @@ def _inherited(rec):
 
 
 @contextmanager
-def open_verified_archive_outputs(job_snapshot: dict[str, Any]):
+def open_verified_archive_outputs(job_snapshot: dict[str, Any], *, field_read=False):
     """Pin and verify archive outputs in the query thread before reading HDF5 or metrics."""
     arc = job_snapshot.get('_archive')
     job_id = job_snapshot['job_id']
@@ -491,7 +493,10 @@ def open_verified_archive_outputs(job_snapshot: dict[str, Any]):
 
         # Verify sealed archive digests on the pinned files before exposing paths to readers.
         expected_res_sha = arc.get('result_sha256')
-        if expected_res_sha and _sha256_file_raw(res_path) != expected_res_sha:
+        # Both sets of Windows pins must overlap. The new pins protect the
+        # reader even if the service revokes the original authorization now.
+        reuse = field_read and arc.get('reuse_fields')
+        if expected_res_sha and not (reuse and reuse(job_snapshot)) and _sha256_file_raw(res_path) != expected_res_sha:
             raise ProtocolError(
                 -32000, 'result.invalid',
                 'Saved results.h5 digest disagrees with recorded archive.',
@@ -842,6 +847,7 @@ class HistoryStore:
         self._conn: sqlite3.Connection | None = None
         self._resume_pins: dict[str, ExitStack] = {}
         self._auth_lock = threading.Lock()
+        self._field_pins = None
         self._authorized: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
         if _is_reparse_or_symlink(self.root):
@@ -922,6 +928,7 @@ class HistoryStore:
         while self._resume_pins:
             self._resume_pins.popitem()[1].close()
         with self._auth_lock:
+            self._release_field_pins()
             self._authorized.clear()
         if self._conn is not None:
             try:
@@ -1597,8 +1604,8 @@ class HistoryStore:
 
     def _existing_submit_reply(self, service: Any, row: sqlite3.Row) -> dict[str, Any]:
         job_id = row['job_id']
-        if job_id in service.store.jobs:
-            snap = service.store.jobs[job_id].snapshot()
+        if job := service.store.find(job_id):
+            snap = job.snapshot()
         else:
             snap = {
                 'job_id': job_id,
@@ -1909,11 +1916,39 @@ class HistoryStore:
             raise ProtocolError(-32000, 'history.invalid', 'Saved parameters response exceeds protocol frame limit.', job_id=jid)
         return response
 
+    def _release_field_pins(self):
+        if self._field_pins:
+            self._field_pins[1].close()
+            self._field_pins = None
+
+    def field_pin_timeout(self):
+        with self._auth_lock:
+            if self._field_pins:
+                remaining = self._field_pins[2] - monotonic()
+                if remaining > 0:
+                    return remaining
+                self._release_field_pins()
+
+    def _reuse_fields(self, snapshot):
+        with self._auth_lock:
+            pins = self._field_pins
+            return (pins is not None and pins[0] is snapshot and monotonic() < pins[2]
+                    and self._authorized.get(snapshot['job_id']) is snapshot)
+
     def revoke_authorization(self, job_id: str) -> None:
         with self._auth_lock:
+            if self._field_pins and self._field_pins[0]['job_id'] == job_id:
+                self._release_field_pins()
             self._authorized.pop(job_id, None)
 
-    def open_result(self, *, job_id: str, row_version: int, study_result_id=None) -> dict[str, Any]:
+    def open_result(self, *, job_id: str, row_version: int, study_result_id=None, pin_fields=False) -> dict[str, Any]:
+        if not isinstance(pin_fields, bool):
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Expected boolean.', path='params.pin_fields')
+        with ExitStack() as pins:
+            return self._open_result(job_id, row_version, study_result_id,
+                                     pins if pin_fields and os.name == 'nt' else None)
+
+    def _open_result(self, job_id, row_version, study_result_id, pins):
         jid = _require_uuid(job_id, 'params.job_id')
         ver = _require_pos_int(row_version, 'params.row_version')
         # Revoke any stale authorization for this job before re-validating.
@@ -1945,6 +1980,8 @@ class HistoryStore:
         res_path = _ensure_local_subtree(self.root, out_dir / 'results.h5')
         met_path = _ensure_local_subtree(self.root, out_dir / 'metrics.json')
         run_path = _ensure_local_subtree(self.root, out_dir / 'run.json')
+        if pins is not None:
+            _pin_members(pins, self.root, self._root_final_path, out_dir, ('results.h5', 'metrics.json'))
         _require_local_regular_file(self.root, res_path)
         metrics = _read_bounded_json(self.root, met_path)
         run_meta = _read_bounded_json(self.root, run_path)
@@ -2022,6 +2059,10 @@ class HistoryStore:
             },
         }
         with self._auth_lock:
+            self._release_field_pins()
+            if pins is not None:
+                snapshot['_archive']['reuse_fields'] = self._reuse_fields
+                self._field_pins = (snapshot, pins.pop_all(), monotonic() + FIELD_PIN_SECONDS)
             self._authorized[jid] = snapshot
             self._authorized.move_to_end(jid)
             while len(self._authorized) > MAX_AUTHORIZED_SNAPSHOTS:
@@ -2328,6 +2369,7 @@ class HistoryStore:
 
         # Clear stale read-only authorizations and preserve prior DB before atomic swap.
         with self._auth_lock:
+            self._release_field_pins()
             self._authorized.clear()
         if self._conn is not None:
             self._conn.close()
@@ -2364,8 +2406,11 @@ def history_lookup(service, *, request_id):
     return service.history.lookup(request_id)
 
 
-def history_open(service, *, job_id, row_version):
-    return service.history.open_result(job_id=job_id, row_version=row_version)
+def history_open(service, *, job_id, row_version, pin_fields=False):
+    # Never fall back to the live job after the archive loses authorization.
+    if isinstance(job_id, str) and (job := service.store.find(job_id)) and job.state == 'completed':
+        job.archive_required = True
+    return service.history.open_result(job_id=job_id, row_version=row_version, pin_fields=pin_fields)
 
 
 def history_parameters(service, *, job_id, row_version):

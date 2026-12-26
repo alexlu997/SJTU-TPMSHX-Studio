@@ -1,10 +1,6 @@
 from __future__ import annotations
-from tm1.model_configs.df_domain import TRAIN_L_NODES, TRAIN_T_NODES
-from .sizing import size_fixed_cell, RHO_S
-from tm1.model_configs.model_parameters import load_quick_design_parameters
-
-_QUICK_PARAMETERS = load_quick_design_parameters()
-K_STEEL = _QUICK_PARAMETERS['k_s']
+from .defaults import K_STEEL, NODES, RHO_S
+from .sizing import size_fixed_cell
 from tm1.run_control.module_ports import RunControl
 from tm1.run_control.cancellation import CancelledError
 from tm1.run_control.provenance import source_context, study_source
@@ -18,9 +14,6 @@ class SelectionCancelled(CancelledError):
 def _in_study(snapshot, size, *args, **kwargs):
     with study_source(snapshot):
         return size(*args, **kwargs)
-
-NODES = {"topo": ["Diamond", "Gyroid"],
-         "l": list(TRAIN_L_NODES), "t": list(TRAIN_T_NODES)}
 
 def _pool_width(n_jobs, control, count):
     from joblib import effective_n_jobs

@@ -12,6 +12,8 @@ from tm1.physical_models import co2_correlations, tpms_geometry
 
 DEFAULT_SOLID_DENSITY_KG_M3 = 7900.0
 DEFAULT_SOLID_MATERIAL_LABEL = '304 stainless steel'
+DEFAULT_MIN_CELLS_PER_AXIS = 4
+DEFAULT_MIN_PORT_WIDTH_M = 0.005
 OBJECTIVE_MODES = ('pareto_q_dp', 'min_mass', 'min_volume')
 HEAT_AGGREGATION_MODES = ('worst_ratio', 'mean_ratio')
 FINITE_Q_MIN_REF_POINT = (0.95, -1.05)

@@ -62,7 +62,7 @@ _DESKTOP_STRICT_ALLOWED = {
     'history.list': {'visibility', 'limit', 'cursor'},
     'history.lookup': {'request_id'},
     'history.report_facts': {'job_id', 'row_version', 'expected_result_id', 'expected_sha256'},
-    'history.open': {'job_id', 'row_version'},
+    'history.open': {'job_id', 'row_version', 'pin_fields'},
     'history.parameters': {'job_id', 'row_version'},
     'history.rebuild': set(),
     'history.resume_check': {'job_id', 'row_version'},

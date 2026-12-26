@@ -36,6 +36,7 @@ from tm1.run_control.diagnostics import ChokedFlowError, WaterStateError
 from tm1.run_control.module_ports import RunControl
 from tm1.solvers.api import run_case
 
+from ..port_templates import _cross_spans, _SHANGHAI_PORT_RATIOS, normalize_template
 from .cases import DesignCase, validate_design_cases
 from .report import cid
 from .sizing import Design, K_STEEL, RHO_S
@@ -45,8 +46,6 @@ METER_SCALE_COARSE_GRID, METER_SCALE_FINE_GRID = (32, 16, 16), (64, 32, 32)
 SHANGHAI_COARSE_GRID, SHANGHAI_FINE_GRID = SHANGHAI_GRID_3D, (156, 26, 18)
 COARSE_FULL_OPEN_BUDGET, FINE_FULL_OPEN_BUDGET = 8192, 65536
 COARSE_PARTIAL_BUDGET, FINE_PARTIAL_BUDGET = 12880, 73008
-_SHANGHAI_PORT_RATIOS = {'in_ctr_frac': 154.0 / 182.0, 'in_w_frac': 42.0 / 182.0,
-                         'out_ctr_frac': 28.0 / 182.0, 'out_w_frac': 42.0 / 182.0}
 RECOMMENDATION_LABELS_ZH = {
     'formal': '正式推荐',
     'exploration': '探索推荐（含研究例外，未通过严格设计资格）',
@@ -127,49 +126,7 @@ def _design_lengths(design: Design) -> tuple[float, float, float]:
     return float(design.Lx), float(design.s), float(design.height if getattr(design, 'height', 0.0) > 0.0 else design.s)
 
 def normalize_port_template(port_template: str | Mapping[str, Any] = 'full_open') -> dict[str, Any]:
-    if isinstance(port_template, str):
-        kind = port_template.strip().lower()
-        if kind not in ('full_open', 'shanghai_staggered'):
-            raise ValueError(f'unsupported port_template: {port_template!r}')
-        return {'kind': kind}
-    if not isinstance(port_template, Mapping):
-        raise ValueError('port_template must be a template name or mapping')
-    kind = str(port_template.get('kind', 'partial_template')).strip().lower()
-    if kind in ('full_open', 'shanghai_staggered'):
-        if extra := set(port_template) - {'kind'}:
-            raise ValueError(f'{kind} port_template does not accept extra keys: {sorted(extra)}')
-        return {'kind': kind}
-    if kind != 'partial_template':
-        raise ValueError(f'unsupported port_template kind: {kind!r}')
-    normalized: dict[str, Any] = {'kind': 'partial_template'}
-    for side in ('side_A', 'side_B'):
-        if (raw := port_template.get(side)) is None:
-            continue
-        if not isinstance(raw, Mapping):
-            raise ValueError(f'port_template.{side} must be a mapping')
-        spec: dict[str, Any] = {}
-        if 'dir' in raw and raw['dir'] is not None:
-            if type(raw['dir']) is not int or not 0 <= raw['dir'] <= 5:
-                raise ValueError(f'port_template.{side}.dir must be an integer in 0..5')
-            spec['dir'] = raw['dir']
-        for end in ('in', 'out'):
-            for mid, label in (('', 'window'), ('_z', 'z-window')):
-                ck, wk = f'{end}{mid}_ctr_frac', f'{end}{mid}_w_frac'
-                if (ck in raw) != (wk in raw):
-                    raise ValueError(f'port_template.{side} must provide {ck} and {wk} together')
-                if ck in raw:
-                    ctr = _validate_unit_fraction(raw[ck], f'port_template.{side}.{ck}', allow_zero=True)
-                    width = _validate_unit_fraction(raw[wk], f'port_template.{side}.{wk}')
-                    if ctr - 0.5 * width < -1e-12 or ctr + 0.5 * width > 1.0 + 1e-12:
-                        detail = f' [{ctr - 0.5 * width}, {ctr + 0.5 * width}]' if not mid else ''
-                        raise ValueError(f'port_template.{side} {end} {label}{detail} exceeds [0, 1]')
-                    spec[ck], spec[wk] = ctr, width
-        normalized[side] = spec
-    return normalized
-
-def _cross_spans(direction: int, L_dom: float, H_dom: float, Lz: float) -> tuple[float, float]:
-    axis = direction // 2
-    return (H_dom, Lz) if axis == 0 else (L_dom, Lz) if axis == 1 else (L_dom, H_dom)
+    return normalize_template(port_template, _validate_unit_fraction, require_pairs=True)
 
 def _build_port_bcs(arrangement: str, L_dom: float, H_dom: float, Lz: float,
                     template: Mapping[str, Any]) -> tuple[PartialBCConfig, PartialBCConfig]:

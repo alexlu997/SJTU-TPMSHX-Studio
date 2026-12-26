@@ -148,6 +148,18 @@ def _write(writer, data):
 
 JOB_OBJECT_VARIABLE = 'TM1_JOB_OBJECT'
 
+def desktop_child_env(env, job, *, study):
+    # The desktop host clears the environment before it sets the parent limits.
+    child = env.copy()
+    for key in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'OMP_NUM_THREADS'):
+        child.pop(key, None)
+    if study:
+        child.update(HDF5_PLUGIN_PATH='', OMP_NUM_THREADS=str(job.record['cpu_limit']),
+                     MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', NUMEXPR_NUM_THREADS='1',
+                     TORCH_EXTENSIONS_DIR=str(job.directory / 'torch-extensions'),
+                     TORCH_HOME=str(job.directory / 'torch'))
+    return child
+
 class WindowsJob:
     def __init__(self):
         import ctypes
@@ -251,6 +263,7 @@ class Service:
         self.incoming = incoming
         self.writer = writer
         self.children = {}
+        self.helper = None
         self.closing = False
         self.final_status = 0
         self.next_recovery = 0.
@@ -263,7 +276,7 @@ class Service:
             self.studies = StudyStore(self)
 
     def ensure_idle(self):
-        if self.children or self.store.recovering or self.closing or self.studies.active or self.studies.recovering:
+        if self.children or self.helper or self.store.recovering or self.closing or self.studies.active or self.studies.recovering:
             from .study_protocol import reject
             reject('busy')
 
@@ -295,17 +308,44 @@ class Service:
             auth = self.history.authorized_snapshot(job_id)
             if auth is not None:
                 return auth
-        if job_id in self.store.jobs:
-            return self.store.jobs[job_id].snapshot()
-        raise ProtocolError(-32000, 'job.not_found', 'Job not found', job_id=job_id)
+        job = self.store.get(job_id)
+        if job.archive_required:
+            raise ProtocolError(-32000, 'job.not_found', 'Reopen the archive before reading fields.', job_id=job_id)
+        return job.snapshot()
 
     def _record_settled(self, job):
         if self.studies and job.job_id in self.studies.jobs:
             if job.job_id not in self.children:
                 self.studies.settle(job)
-            return
-        if self.history is not None:
+        elif self.history is not None:
             self.history.on_job_settled(job)
+        self.store.trim()
+
+    def start_helper(self, job):
+        from .history_store import desktop_job_digest
+        from .job_store import utc_now
+        from .study_api import run_helper
+
+        job.event('state', dict(state='running', started_utc=utc_now()))
+        future = self.studies.helpers.submit(run_helper, job.directory, desktop_job_digest(job.record),
+                                             self.build_fingerprint, self.host)
+        self.helper = job.job_id
+        future.add_done_callback(lambda f: self.incoming.put(('helper_done', (job.job_id, f))))
+
+    def finish_helper(self, job_id, future):
+        from .job_store import failed, utc_now
+
+        job = self.store.get(job_id)
+        self.helper = None
+        try:
+            future.result()
+        except Exception as exc:
+            traceback.print_exc()
+            code = exc.data['code'] if isinstance(exc, ProtocolError) else 'study.evidence_invalid'
+            job.event('state', dict(failed('failed', code, '研究任务未通过校验。'), ended_utc=utc_now()))
+        else:
+            job.settle(0)
+        self._record_settled(job)
 
     def spawn(self, job):
         from .job_store import failed, utc_now
@@ -325,11 +365,9 @@ class Service:
                 options = dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **group.popen_options())
             else:
                 options = dict(start_new_session=True)
-            if self.studies and job.job_id in self.studies.jobs:
-                options['env'] = dict(options.get('env', os.environ), HDF5_PLUGIN_PATH='', OMP_NUM_THREADS=str(job.record['cpu_limit']),
-                                      MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', NUMEXPR_NUM_THREADS='1',
-                                      TORCH_EXTENSIONS_DIR=str(job.directory / 'torch-extensions'),
-                                      TORCH_HOME=str(job.directory / 'torch'))
+            if self.history is not None:
+                options['env'] = desktop_child_env(
+                    options.get('env', os.environ), job, study=job.job_id in self.studies.jobs)
             with (job.directory / 'child.log').open('ab') as log:
                 process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                                            bufsize=0, close_fds=True, **options)
@@ -517,12 +555,15 @@ def serve(reader, writer, args):
     )
     query_thread.start()
     try:
-        while not service.closing or service.children or service.store.recovering:
+        while not service.closing or service.children or service.helper or service.store.recovering:
             service.tick()
-            if service.closing and not service.children and not service.store.recovering:
+            if service.closing and not service.children and not service.helper and not service.store.recovering:
                 break
             try:
-                kind, value = events.get(timeout=0.1 if service.children or service.store.recovering else None)
+                deadlines = [0.1] if service.children or service.store.recovering else []
+                if service.history:
+                    deadlines.extend((service.history.field_pin_timeout(), service.studies.expire_previews()))
+                kind, value = events.get(timeout=min((d for d in deadlines if d is not None), default=None))
             except Empty:
                 continue
             service.tick()
@@ -533,6 +574,8 @@ def serve(reader, writer, args):
                 service.close()
             elif kind == 'exited':
                 service.child_exited(*value)
+            elif kind == 'helper_done':
+                service.finish_helper(*value)
             elif kind == 'drained':
                 service.child_drained(*value)
             elif kind == 'child':
@@ -629,5 +672,6 @@ def serve(reader, writer, args):
         if service.history is not None:
             service.studies.close()
             service.history.close()
+        service.store.close()
         service.mesh_cache.clear()
         service.exchange.close()

@@ -35,7 +35,6 @@ from .fine_check_policy import (
 from .multi_condition import (
     ConditionInput,
     validate_condition_water_subcooling_margin,
-    validate_water_margin_side_entry,
 )
 from .parametric_objectives import (
     evaluate_parametric_observation,
@@ -214,9 +213,6 @@ def _study_water_pairs(space: ParametricSpace) -> list[tuple[str, str]]:
         if cfg.fluid_B.type == 'water':
             pairs.append((str(cid), 'B'))
     return pairs
-
-def _validate_water_margin_side_entry(entry: Any, label: str) -> None:
-    validate_water_margin_side_entry(entry, label)
 
 def _extract_water_margins_from_batch_doc(
     batch_doc: Mapping[str, Any],

@@ -5,10 +5,8 @@ import math
 import os
 
 import numpy as np
-from scipy.optimize import brentq
 from tm1.cpp_interface import _native_flow
 from tm1.cpp_interface._native_result_checks import final_condition
-from tm1.model_configs.model_parameters import load_model_parameters, load_quick_design_parameters
 from tm1.physical_models.design_fluids import fluid_props, nu_re_window
 from tm1.physical_models.fluid_props import QuickDesignWaterFieldError
 from tm1.physical_models.tpms_calc import geometry as tpms_geometry
@@ -17,18 +15,16 @@ from tm1.run_control.cancellation import CancelledError
 from tm1.run_control.diagnostics import QuickDesignDragVelocityError, diagnostic_record
 from tm1.run_control.module_ports import RunControl
 from tm1.run_control.run_warnings import RangeRecord, range_diagnostics, warning_messages, warning_scope
+from .defaults import K_STEEL, RHO_S, _MODEL_PARAMETERS, _QUICK_FLUIDS, _QUICK_PARAMETERS
 from .forward import forward
 
-_MODEL_PARAMETERS = load_model_parameters()
 _AIR_CP_RANGE = tuple(_MODEL_PARAMETERS['air']['cp_temperature_range_K'])
-_QUICK_FLUIDS = tuple(n for n in ('air', 'water', 'sco2') if f'{n}_re_range' in _MODEL_PARAMETERS['nu'])
-_QUICK_PARAMETERS = load_quick_design_parameters()
-K_STEEL, GEOM_N, LTNE_TOL = _QUICK_PARAMETERS['k_s'], _QUICK_PARAMETERS['geometry_resolution'], _QUICK_PARAMETERS['tol']
+GEOM_N, LTNE_TOL = _QUICK_PARAMETERS['geometry_resolution'], _QUICK_PARAMETERS['tol']
 DP_DEGEN_FRAC = 0.30      # 单侧归一化压损 > 此 = 压降近进口压 → 退化 (超音速/迎风缩崩)
 S_MAX = float(os.environ.get("TPMSHX_BUILD_S_MAX", "0.450"))
 LX_MAX = float(os.environ.get("TPMSHX_BUILD_LX_MAX", "0.450"))
 N_MIN, BISECT_IT, TOL, SIZING_TOL = 4, 28, 1e-4, 1e-4
-GOLDEN_IT, S_REFINE_TOL, WATER_SEARCH_EVALS, RHO_S = 10, 0.004, 64, 7900.0
+GOLDEN_IT, S_REFINE_TOL, WATER_SEARCH_EVALS = 10, 0.004, 64
 _WATER_SEARCH_CACHE: ContextVar[dict | None] = ContextVar('_water_search_cache', default=None)
 _FINAL_REASONS = {
     'quick.not_converged_final': 'not-converged@final', 'quick.nonfinite_final': 'nonfinite@final',
@@ -143,6 +139,7 @@ def solve_Lx(case, topo, l, t, s, arrangement, target=None, k_s=K_STEEL, prop_mo
     try:
         if deficit(ev(hi, SIZING_TOL)) > 0: return None, None
         if deficit(ev(lo, SIZING_TOL)) <= 0: return lo, ev(lo, LTNE_TOL)
+        from scipy.optimize import brentq
         try:
             Lx_root = brentq(lambda Lx: deficit(ev(Lx, SIZING_TOL)), lo, hi, xtol=TOL, maxiter=BISECT_IT)
         except QuickDesignWaterFieldError: raise

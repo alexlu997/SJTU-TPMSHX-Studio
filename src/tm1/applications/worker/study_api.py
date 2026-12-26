@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 import secrets
 import traceback
@@ -30,8 +31,8 @@ from .study_store import META, bo_enabled, checked_view, software
 
 
 def caps(service):
-    from tm1.applications.design import workflow, sizing, select
-    from tm1.applications.optimization import parametric_space as space
+    from tm1.applications.design import defaults as design
+    from tm1.applications.optimization import parametric_objectives as space
     from tm1.applications.optimization.study_view import available
 
     store = service.studies
@@ -60,18 +61,18 @@ def caps(service):
         L_bounds=[4.0, 8.0],
         t_bounds=[0.3, 0.6],
     )
-    nodes = select.NODES
+    nodes = design.NODES
     defaults = dict(
         nodes=dict(
             topologies=nodes["topo"], L_cell_mm=nodes["l"], t_wall_mm=nodes["t"]
         ),
         topologies=nodes["topo"],
-        quick_fluids=list(sizing._QUICK_FLUIDS),
+        quick_fluids=list(design._QUICK_FLUIDS),
         prop_models=["const", "mean"],
-        k_s_W_mK=sizing.K_STEEL,
-        rho_s_kg_m3=sizing.RHO_S,
-        prop_model=workflow.DEFAULT_PROP_MODEL,
-        arrangement=workflow.DEFAULT_ARRANGEMENT,
+        k_s_W_mK=design.K_STEEL,
+        rho_s_kg_m3=design.RHO_S,
+        prop_model=design.DEFAULT_PROP_MODEL,
+        arrangement=design.DEFAULT_ARRANGEMENT,
         min_cells_per_axis=space.DEFAULT_MIN_CELLS_PER_AXIS,
         min_port_width_m=space.DEFAULT_MIN_PORT_WIDTH_M,
         solid_density_kg_m3=space.DEFAULT_SOLID_DENSITY_KG_M3,
@@ -185,6 +186,12 @@ def optimize(task, source, out, context):
 
 
 def resolve_design(folder, original, pick, current=None):
+    if original["kind"] == "quick":
+        from tm1.applications.design.desktop_design import resolve
+
+        cfg, artifact = resolve(folder, original, pick)
+        return cfg, artifact, None
+
     from tm1.applications.optimization import optimization_job as opt
     from tm1.applications.optimization.study_view import batch_conditions
     from tm1.applications.optimization.multi_condition import (
@@ -195,11 +202,6 @@ def resolve_design(folder, original, pick, current=None):
     from tm1.data_types.portable_data import mutable_data
     from tm1.file_io.case_io import load_case
 
-    if original["kind"] == "quick":
-        from tm1.applications.design.desktop_design import resolve
-
-        cfg, artifact = resolve(folder, original, pick)
-        return cfg, artifact, None
     report = read(folder / "optimization.json", 256 * 1024**2)
     i = pick["key"]["index"]
     cand = report["history"][i]
@@ -325,7 +327,9 @@ def helper(root, folder, a, source, stack):
         else:
             summary.update(mode="editable", config=cfg)
         return summary
-    plan = nt.plan(cfg, effective, a, source, artifact, batch)
+    # The Windows archive pins stay open through planning and publication.
+    verified = archive["result_sha256"] if archive and os.name == "nt" else None
+    plan = nt.plan(cfg, effective, a, source, artifact, batch, verified_result_sha256=verified)
     if kind == "preview":
         expires = datetime.now(timezone.utc) + timedelta(minutes=10)
         return dict(
@@ -338,6 +342,22 @@ def helper(root, folder, a, source, stack):
     from tm1.applications.optimization.export_ntop_csv import export_ntop
 
     return export_ntop(dict(desktop_plan=plan, output_dir=folder / "out"), None)
+
+
+def run_helper(directory, expected, build, host):
+    """Run one accepted projection. Only the service thread may settle it."""
+    from types import SimpleNamespace
+    from tm1.file_io.output_lock import hold_lock
+    from .compute_settings import require_capacity
+    from .job_child import verified_job
+
+    with hold_lock(directory / "child.lock"):
+        job = verified_job(directory, expected, build, host)
+        if job["route"] != "study.helper" or job["args"]["study_id"] is not None:
+            reject("evidence_invalid")
+        require_capacity(job["cpu_limit"])
+        outcome = execute(job, SimpleNamespace(job_directory=directory), build)
+        publish(directory / "terminal.json", outcome)
 
 
 def execute(job, context, build):
@@ -379,6 +399,8 @@ def _execute(job, context, build, stack):
     if a["job"]["job_id"] != job["job_id"] or a["software"] != software(build):
         reject("build_changed")
     task, original, ref = a["task"], a["original"], a["parent"]
+    if job["route"] == "study.helper" and task["kind"] not in ("seed", "load", "preview"):
+        reject("evidence_invalid")
     source = None
     files = []
     if ref:
