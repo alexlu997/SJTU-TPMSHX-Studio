@@ -1,6 +1,7 @@
 import type {Case,Template} from '../data'
 
-export type Model={id:string;display_name:string;reasoning:boolean}
+export type ReasoningEffort='none'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max'
+export type Model={id:string;display_name:string;reasoning:boolean;reasoning_effort?:ReasoningEffort}
 export type Service={
   provider_id:string;display_name:string;base_url:string;trusted:boolean;protocol:'openai_chat_completions'|'openai_responses'
   proxy:'system_auto'|'explicit_https'|'direct';proxy_address:string;model:string;models:Model[]
@@ -16,12 +17,58 @@ export function customService(id:string):Service{
 }
 export const builtin=(id:string)=>id==='openai'||id==='deepseek'
 const NON_CHAT_RE=/(?:^|[-_/:.])(text-embedding|embedding|tts|whisper|dall-e|moderation|davinci|babbage|curie|ada|sora|realtime|transcribe|gpt-image|rerank)(?:$|[-_.:0-9])/i
-const REASONING_RE=/(?:^|[-_/:.])(deepseek-reasoner|deepseek-r1|qwq|o1|o3|o4)(?:$|[-_.:])/i
+const REASONING_RE=/(?:^|[-_/:.])(deepseek-reasoner|deepseek-r1|deepseek-v4|deepseek-flash|qwq|o1|o3|o4|gpt-5|gpt-6)(?:$|[-_.:])|astra/i
 export function isNonChatModel(id:string){
   return NON_CHAT_RE.test(id)
 }
 export function guessReasoning(id:string){
   return id==='deepseek-reasoner'||REASONING_RE.test(id)
+}
+export type EffortOption={value:''|ReasoningEffort;label:string}
+export function effortOptions(providerId:string,modelId:string,current?:ReasoningEffort):EffortOption[]{
+  const id=modelId.toLowerCase()
+  let base:EffortOption[]
+  if(providerId==='deepseek'||/^deepseek/.test(id)){
+    base=[
+      {value:'',label:'默认'},
+      {value:'none',label:'关闭 (none)'},
+      {value:'low',label:'low'},
+      {value:'high',label:'high'},
+      {value:'max',label:'max'},
+    ]
+  }else if(/(?:^|[-_/:.])gpt-6(?:$|[-_.:])|astra/.test(id)){
+    base=[
+      {value:'',label:'默认'},
+      {value:'low',label:'light (low)'},
+      {value:'medium',label:'medium'},
+      {value:'high',label:'high'},
+      {value:'xhigh',label:'xhigh'},
+      {value:'max',label:'max'},
+    ]
+  }else if(/(?:^|[-_/:.])o[134](?:$|[-_.:])/.test(id)){
+    base=[
+      {value:'',label:'默认'},
+      {value:'low',label:'low'},
+      {value:'medium',label:'medium'},
+      {value:'high',label:'high'},
+    ]
+  }else{
+    base=[
+      {value:'',label:'默认'},
+      {value:'none',label:'关闭 (none)'},
+      {value:'minimal',label:'minimal'},
+      {value:'low',label:'low'},
+      {value:'medium',label:'medium'},
+      {value:'high',label:'high'},
+      {value:'xhigh',label:'xhigh'},
+      {value:'max',label:'max'},
+    ]
+  }
+  if(current&&!base.some(o=>o.value===current))return [...base,{value:current,label:current}]
+  return base
+}
+export function isModelReasoning(service?:Service,model?:Model){
+  return !!service&&(!!model?.reasoning||service.model==='deepseek-reasoner')
 }
 export function addModels(s:Service,models:Model[]):Service{
   const unique=new Map(s.models.map(m=>[m.id,m]))

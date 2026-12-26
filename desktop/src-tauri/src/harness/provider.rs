@@ -64,6 +64,7 @@ pub fn turn(
     if req.tools_enabled {
         payload["tools"] = json!(tools::schemas(responses));
     }
+    let effort = req.tools_enabled.then(|| s.reasoning_effort()).flatten();
     let endpoint = if responses {
         let mut input = Vec::with_capacity(req.messages.len() + 1);
         if !req.instructions.is_empty() {
@@ -76,7 +77,10 @@ pub fn turn(
         if let Some(cache_key) = req.cache_key {
             payload["prompt_cache_key"] = json!(cache_key);
         }
-        if s.reasoning() && req.tools_enabled {
+        if let Some(level) = effort {
+            payload["reasoning"] = json!({"effort": level});
+        }
+        if s.reasoning() && req.tools_enabled && effort != Some("none") {
             payload["include"] = json!(["reasoning.encrypted_content"])
         }
         Endpoint::Responses
@@ -87,6 +91,9 @@ pub fn turn(
         }
         messages.extend(req.messages.iter().cloned());
         payload["messages"] = json!(messages);
+        if let Some(level) = effort {
+            payload["reasoning_effort"] = json!(level);
+        }
         if matches!(s.provider_id.as_str(), "openai" | "deepseek") {
             payload["stream_options"] = json!({"include_usage": true});
         }

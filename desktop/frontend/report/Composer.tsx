@@ -1,6 +1,7 @@
 import {ArrowUp,ChevronDown,History,SlidersHorizontal,Square} from 'lucide-react'
 import type {Listing} from '../workbench/historyState'
 import {canSend,reference,type Reference} from './protocol'
+import {effortOptions,isModelReasoning,type ReasoningEffort} from './state'
 import type {Flow} from './useReport'
 
 type Props={flow:Flow;settings:()=>void;openMemory:()=>void;history:Listing;more:()=>void;home:boolean;locked:boolean;offline:boolean}
@@ -15,6 +16,9 @@ export function Composer({flow,settings,openMemory,history,more,home,locked,offl
   const current=data?.services.find(p=>p.service.provider_id===data.active)
   const service=current?.service
   const ready=!!current?.mask&&!!service?.model
+  const activeModel=service?.models.find(m=>m.id===service.model)
+  const showEffort=ready&&isModelReasoning(service,activeModel)
+  const efforts=showEffort&&service?effortOptions(service.provider_id,service.model,activeModel?.reasoning_effort):[]
   const sweepLock=flow.sweepBusy&&flow.sweepRuntime?.thread_id===flow.doc?.id
   const disabled=offline||busy||sweepLock||!ready||!text.trim()
   function submit(){
@@ -47,6 +51,18 @@ export function Composer({flow,settings,openMemory,history,more,home,locked,offl
           </optgroup>)}
         </select></label>}
         </div>
+        {showEffort&&service&&<select className="rp-effort-select" data-reasoning-effort aria-label="思考强度"
+          disabled={busy} value={activeModel?.reasoning_effort??''}
+          title={service.protocol==='openai_chat_completions'&&service.provider_id==='openai'
+            ?'调整当前推理模型的思考强度（若使用 max 建议在设置中切至 OpenAI Responses 协议）'
+            :'调整当前推理模型的思考强度；选默认则不传参由服务端决定'}
+          onChange={e=>{
+            const next=(e.target.value||undefined) as ReasoningEffort|undefined
+            const models=service.models.map(m=>m.id===service.model?{...m,reasoning:true,reasoning_effort:next}:m)
+            void flow.choose({...service,models})
+          }}>
+          {efforts.map(o=><option key={o.value} value={o.value}>思考 · {o.label}</option>)}
+        </select>}
         <label className="rp-refer" title={noRefs?'完成计算后可引用':undefined}><History/>引用历史<select aria-label="引用历史" value="" disabled={noRefs||busy||refs.length>=8} onChange={e=>{
           const item=rows.find(r=>r.job_id===e.target.value)
           if(item)pick([...refs,reference(item)])

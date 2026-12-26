@@ -198,12 +198,20 @@ pub enum Protocol {
     OpenaiChatCompletions,
     OpenaiResponses,
 }
+pub fn valid_reasoning_effort(s: &str) -> bool {
+    matches!(
+        s,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    )
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub id: String,
     pub display_name: String,
     pub reasoning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 impl Model {
     fn default_for(id: &str) -> Self {
@@ -211,6 +219,7 @@ impl Model {
             id: id.into(),
             display_name: id.into(),
             reasoning: id == "deepseek-reasoner",
+            reasoning_effort: None,
         }
     }
 }
@@ -244,6 +253,9 @@ impl Service {
             || self.models.iter().enumerate().any(|(i, v)| {
                 !valid_model(&v.id)
                     || (!label(&v.display_name) && v.id != v.display_name)
+                    || v.reasoning_effort
+                        .as_deref()
+                        .is_some_and(|e| !valid_reasoning_effort(e))
                     || self.models[..i].iter().any(|p| p.id == v.id)
             })
         {
@@ -274,6 +286,15 @@ impl Service {
                 .models
                 .iter()
                 .any(|v| v.id == self.model && v.reasoning)
+    }
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        if !self.reasoning() {
+            return None;
+        }
+        self.models
+            .iter()
+            .find(|v| v.id == self.model)
+            .and_then(|v| v.reasoning_effort.as_deref())
     }
 }
 #[derive(Clone, Serialize, Deserialize)]

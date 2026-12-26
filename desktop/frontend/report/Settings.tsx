@@ -2,7 +2,7 @@ import {useEffect,useMemo,useRef,useState} from 'react'
 import {Check,Download,Eye,EyeOff,Plus,Search,Settings2,X} from 'lucide-react'
 import {invoke} from '@tauri-apps/api/core'
 import {settings} from '../bridge'
-import {addModels,builtin,credential,customService,guessReasoning,isNonChatModel,type Model,type Service,type Settings as Data} from './state'
+import {addModels,builtin,credential,customService,effortOptions,guessReasoning,isNonChatModel,type Model,type ReasoningEffort,type Service,type Settings as Data} from './state'
 
 type Props={data:Data;update:(p:Data)=>void;close:()=>void}
 const blank:Model={id:'',display_name:'',reasoning:false}
@@ -124,10 +124,10 @@ export function Settings({data,update,close}:Props){
           </div>
         })}</div>
         <button className="rp-new-service" data-provider="new" onClick={()=>guard(customTab)}><Plus/>新增自定义 API</button>
+        {custom&&<label>服务名称<input data-display value={s.display_name} placeholder="例如：实验室模型" onChange={e=>patch({display_name:e.target.value})}/></label>}
+        {(custom||id==='openai')&&<label>API 协议<select data-protocol value={s.protocol} onChange={e=>patch({protocol:e.target.value as Service['protocol']})}>
+          <option value="openai_chat_completions">OpenAI Chat Completions</option><option value="openai_responses">OpenAI Responses</option></select></label>}
         {custom&&<>
-          <label>服务名称<input data-display value={s.display_name} placeholder="例如：实验室模型" onChange={e=>patch({display_name:e.target.value})}/></label>
-          <label>API 协议<select data-protocol value={s.protocol} onChange={e=>patch({protocol:e.target.value as Service['protocol']})}>
-            <option value="openai_chat_completions">OpenAI Chat Completions</option><option value="openai_responses">OpenAI Responses</option></select></label>
           <label>API 地址<input data-base value={s.base_url} placeholder="https://…" onChange={e=>patch({base_url:e.target.value,trusted:false})}/></label>
           <label className="rp-trust"><input type="checkbox" checked={s.trusted} onChange={e=>patch({trusted:e.target.checked})}/>我信任此 HTTPS 地址，将为它单独录入密钥</label>
         </>}
@@ -144,7 +144,7 @@ export function Settings({data,update,close}:Props){
         <div className="rp-model-row">
           <label>当前模型<select disabled={!!editing||!!choices} data-model value={s.model} onChange={e=>patch({model:e.target.value})}>
             {!s.models.length&&<option value="">请先获取可用模型或手动添加</option>}
-            {s.models.map(m=><option key={m.id} value={m.id}>{m.display_name}{m.reasoning?' · 推理':''}</option>)}
+            {s.models.map(m=><option key={m.id} value={m.id}>{m.display_name}{m.reasoning?` · 推理${m.reasoning_effort?' ('+m.reasoning_effort+')':''}`:''}</option>)}
           </select></label>
           {s.model&&<button disabled={!!editing||!!choices} onClick={()=>{original.current=s.model;edit(s.models.find(m=>m.id===s.model))}}>编辑</button>}
           {s.model&&<button disabled={!!editing||!!choices} className="danger" onClick={()=>{
@@ -156,10 +156,17 @@ export function Settings({data,update,close}:Props){
         {editing?<div className="rp-add-model">
           <label>模型 ID<input data-model-id value={editing.id} onChange={e=>edit({...editing,id:e.target.value})}/></label>
           <label>模型别名<input data-model-name value={editing.display_name} placeholder="可选，默认使用模型 ID" onChange={e=>edit({...editing,display_name:e.target.value})}/></label>
-          <div><label><input data-thinking type="checkbox" checked={editing.reasoning} onChange={e=>edit({...editing,reasoning:e.target.checked})}/>推理/思考模型</label>
+          {editing.reasoning&&<label>思考强度<select data-model-effort value={editing.reasoning_effort??''}
+            onChange={e=>edit({...editing,reasoning_effort:(e.target.value||undefined) as ReasoningEffort|undefined})}>
+            {effortOptions(id,editing.id,editing.reasoning_effort).map(o=><option key={o.value} value={o.value}>{o.label}</option>)}
+          </select></label>}
+          <div><label><input data-thinking type="checkbox" checked={editing.reasoning} onChange={e=>edit({
+              ...editing,reasoning:e.target.checked,reasoning_effort:e.target.checked?editing.reasoning_effort:undefined
+            })}/>推理/思考模型</label>
             <button onClick={()=>edit(undefined)}>取消</button>
             <button data-add-ok disabled={!editing.id.trim()} onClick={()=>{
-              const model={...editing,id:editing.id.trim(),display_name:editing.display_name.trim()||editing.id.trim()}
+              const model={...editing,id:editing.id.trim(),display_name:editing.display_name.trim()||editing.id.trim(),
+                reasoning_effort:editing.reasoning?editing.reasoning_effort:undefined}
               if(s.models.some(m=>m.id===model.id)&&model.id!==original.current){fail('此模型已在列表中');return}
               const models=original.current?s.models.map(m=>m.id===original.current?model:m):[...s.models,model]
               patch({models,model:model.id});edit(undefined)

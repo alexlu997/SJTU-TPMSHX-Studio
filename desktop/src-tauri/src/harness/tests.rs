@@ -52,6 +52,7 @@ fn service() -> crate::harness::profile::Entry {
         id: "deepseek-reasoner".into(),
         display_name: "deepseek-reasoner".into(),
         reasoning: true,
+        reasoning_effort: None,
     });
     entry.service.model = "deepseek-reasoner".into();
     entry
@@ -113,6 +114,7 @@ fn completion_and_thinking() {
         id: "gpt-4o".into(),
         display_name: "gpt-4o".into(),
         reasoning: false,
+        reasoning_effort: None,
     });
     other.model = "gpt-4o".into();
     let a = provider::turn(
@@ -320,6 +322,7 @@ fn settings_and_vault() {
         id: "model/new-release".into(),
         display_name: "自选模型".into(),
         reasoning: true,
+        reasoning_effort: None,
     });
     service.model = "model/new-release".into();
     let key = serde_json::from_value::<Secret>(json!(KEY)).ok();
@@ -947,6 +950,7 @@ fn chat_usage_parsing_for_deepseek_openai_and_custom() {
         id: "gpt-test".into(),
         display_name: "gpt-test".into(),
         reasoning: false,
+        reasoning_effort: None,
     });
     s_oai.model = "gpt-test".into();
     let oai_stream = chat(json!({"content": "ok"}), json!("stop"))
@@ -1059,6 +1063,151 @@ fn chat_usage_parsing_for_deepseek_openai_and_custom() {
     )
     .unwrap();
     assert_eq!(ans_r.replay[0]["reasoning_content"], PRIVATE);
+}
+
+#[test]
+fn reasoning_effort_protocol_and_validation() {
+    use crate::harness::profile::Model;
+    let resp_stream = |text: &str| {
+        format!(
+            "event: response.output_text.delta\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+            json!({"type":"response.output_text.delta","delta":text,"sequence_number":0}),
+            json!({"type":"response.completed","sequence_number":1,"response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]}})
+        )
+    };
+    let mut s_oai = Settings::load(&paths().v1)
+        .unwrap()
+        .find("openai")
+        .unwrap()
+        .service
+        .clone();
+    s_oai.protocol = Protocol::OpenaiResponses;
+    s_oai.models.push(Model {
+        id: "gpt-6.3-astra".into(),
+        display_name: "gpt-6.3-astra".into(),
+        reasoning: true,
+        reasoning_effort: Some("max".into()),
+    });
+    s_oai.model = "gpt-6.3-astra".into();
+    assert!(s_oai.config().is_ok());
+
+    // OpenAI Responses sends nested reasoning.effort and encrypted_content include on tool turns.
+    let net_resp = Fake::new(vec![resp_stream("ok")]);
+    provider::turn(
+        &net_resp,
+        &s_oai,
+        &secret(),
+        &Abort::new(),
+        &TurnRequest {
+            instructions: "sys",
+            messages: &[json!({"role":"user","content":"hi"})],
+            tools_enabled: true,
+            cache_key: None,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    let req0 = &net_resp.1.lock().unwrap()[0];
+    assert_eq!(req0["reasoning"], json!({"effort": "max"}));
+    assert_eq!(req0["include"], json!(["reasoning.encrypted_content"]));
+
+    // Compaction / non-tool calls omit reasoning.effort to avoid stalling summaries.
+    let net_sum = Fake::new(vec![resp_stream("summary")]);
+    provider::turn(
+        &net_sum,
+        &s_oai,
+        &secret(),
+        &Abort::new(),
+        &TurnRequest {
+            instructions: "sys",
+            messages: &[json!({"role":"user","content":"sum"})],
+            tools_enabled: false,
+            cache_key: None,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    let req_sum = &net_sum.1.lock().unwrap()[0];
+    assert!(req_sum.get("reasoning").is_none());
+
+    // effort = "none" on Responses sends reasoning.effort = "none" without encrypted_content include.
+    s_oai.models[0].reasoning_effort = Some("none".into());
+    let net_none = Fake::new(vec![resp_stream("fast")]);
+    provider::turn(
+        &net_none,
+        &s_oai,
+        &secret(),
+        &Abort::new(),
+        &TurnRequest {
+            instructions: "sys",
+            messages: &[json!({"role":"user","content":"hi"})],
+            tools_enabled: true,
+            cache_key: None,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    let req_none = &net_none.1.lock().unwrap()[0];
+    assert_eq!(req_none["reasoning"], json!({"effort": "none"}));
+    assert!(req_none.get("include").is_none());
+
+    // Chat Completions sends top-level reasoning_effort when set, omits when None.
+    let mut s_ds = service().service;
+    s_ds.models[0].reasoning_effort = Some("high".into());
+    let net_chat = Fake::new(vec![
+        chat(json!({"content":"done"}), json!("stop")) + "data: [DONE]\n\n",
+    ]);
+    provider::turn(
+        &net_chat,
+        &s_ds,
+        &secret(),
+        &Abort::new(),
+        &TurnRequest {
+            instructions: "sys",
+            messages: &[json!({"role":"user","content":"hi"})],
+            tools_enabled: true,
+            cache_key: None,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(net_chat.1.lock().unwrap()[0]["reasoning_effort"], "high");
+
+    // Default (None) and non-reasoning models omit reasoning_effort.
+    s_ds.models[0].reasoning_effort = None;
+    let net_def = Fake::new(vec![
+        chat(json!({"content":"done"}), json!("stop")) + "data: [DONE]\n\n",
+    ]);
+    provider::turn(
+        &net_def,
+        &s_ds,
+        &secret(),
+        &Abort::new(),
+        &TurnRequest {
+            instructions: "sys",
+            messages: &[json!({"role":"user","content":"hi"})],
+            tools_enabled: true,
+            cache_key: None,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(net_def.1.lock().unwrap()[0]
+        .get("reasoning_effort")
+        .is_none());
+
+    // Invalid wire names (like display alias "light") are rejected fail-closed.
+    for bad in ["light", "ultra", "HIGH", ""] {
+        let mut bad_svc = s_oai.clone();
+        bad_svc.models[0].reasoning_effort = Some(bad.into());
+        assert!(bad_svc.config().is_err(), "expected error for effort={bad}");
+    }
+
+    // Legacy Model JSON without reasoning_effort deserializes cleanly.
+    let legacy: Model =
+        serde_json::from_value(json!({"id":"o3-mini","display_name":"o3-mini","reasoning":true}))
+            .unwrap();
+    assert!(legacy.reasoning_effort.is_none());
 }
 
 #[test]
