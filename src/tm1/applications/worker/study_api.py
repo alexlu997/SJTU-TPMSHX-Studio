@@ -418,11 +418,16 @@ def _execute(job, context, build, stack):
         outcome = optimize(task, source, out, context)
     if outcome["state"] not in ("completed", "paused"):
         if task["kind"] == "quick" and "record" in outcome["outputs"]:
-            with pinned_tree(root, out):
+            with pinned_tree(root, out) as files:
                 partial = quick_view(out, original, task)
             if any(d["choices"] or d["verify"]["enabled"] for d in partial["details"]):
                 reject("evidence_invalid")
             publish(folder / "view.json", partial)
+            publish(folder / "evidence.json", dict(files=files))
+            outcome["summary"] = dict(
+                partial_view=True,
+                **{k + "_sha256": _sha256_file_raw(folder / (k + ".json")) for k in META},
+            )
         return outcome
     if outcome["state"] == "paused" and a["kind"] not in (
         "resume",

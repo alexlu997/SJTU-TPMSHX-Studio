@@ -20,7 +20,7 @@ export type Axis = {key:string;label_zh:string;unit:string;better:'min'|'max'}
 export type XY = {x:number;y:number}
 export type Tiny = {
   study_id:string;family:Family;mode:Mode|null;revision:number;updated_utc:string;state:State
-  head:Ref|null;last_attempt_id:string;label_zh:string;integrity:'unchecked'|'valid'|'invalid'
+  head:Ref|null;last_attempt_id:string;label_zh:string;integrity:'unchecked'|'valid'|'invalid';diagnostic_zh?:string
 }
 export type Page<T> = {items:T[];next_cursor:string|null}
 export type Availability = {enabled:boolean;reason_zh:string|null}
@@ -130,7 +130,10 @@ export type Mark = {
   feasible:boolean|null;coarse_front:boolean;formal_front:boolean;verified_front:boolean;recommended:boolean
   formal_eligible:boolean|null;exploration_eligible:boolean|null;check:Check|null
 }
-export type Dot = {key:Key;raw:XY|null;rounded:XY|null;fine:XY|null;mark:Mark}
+export type LayerMark = {
+  feasible:boolean|null;formal_eligible:boolean|null;exploration_eligible:boolean|null;front:boolean;formal_front:boolean;exploration_front:boolean
+}
+export type Dot = {key:Key;raw:XY|null;rounded:XY|null;fine:XY|null;mark:Mark;layers:Record<'raw'|'rounded'|'fine',LayerMark|null>}
 export type Rank = {
   volume:number|null;mass:number|null;dp_hot:number|null;dp_cold:number|null
   best:boolean;tags:('min-V'|'min-wt'|'min-dP')[]
@@ -141,7 +144,7 @@ export type Row = {
   dp_hot_frac:number|null;dp_cold_frac:number|null;rank:Rank|null;mark:Mark;reason_zh:string|null
 }
 export type View = {
-  item:Tiny;attempt_id:string;ref:Ref|null;attempt_state:State;can_resume:boolean;partial:boolean
+  item:Tiny;attempt_id:string;ref:Ref|null;projection_ref:Ref;attempt_state:State;can_resume:boolean;partial:boolean
   input:Quick|Param|Continuous|null;conditions:string[];search:Search|null;recommendation_revision:number|null
   track:Track|null;coverage:'none'|'partial'|'complete'|null;verified_scope:'checked_subset_only'|null
   counts:{total:number;usable:number;feasible:number|null;failed:number;front:number;checked:number}

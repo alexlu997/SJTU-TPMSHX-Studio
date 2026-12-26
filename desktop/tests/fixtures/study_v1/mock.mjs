@@ -31,6 +31,8 @@ export function fixtures(){
     reason_zh:i===9?'预筛拒绝，工况二超过冷侧压降上限。':null
   }))
   const points=rows.map(({key,mark},i)=>({key,mark,
+    layers:{raw:{...mark,front:mark.coarse_front},rounded:i<4?{...mark,front:false,formal_front:false}:null,
+      fine:i<3?{...mark,front:mark.verified_front,formal_front:false}:null},
     raw:i===9?null:{x:[0.2,0.35,0.54,0.8,0.35,1.1,0.8,0.55,0.76][i],y:[302,410,470,530,410,362,481,372,318][i]},
     rounded:i<4?{x:0.2+0.15*i,y:300+30*i}:null,fine:i<3?{x:0.23+0.15*i,y:280+33*i}:null}))
   const param={kind:'parametric',base,conditions:null,search,topology:'Gyroid',
@@ -38,7 +40,7 @@ export function fixtures(){
       min_cells_per_axis:2,min_port_width_m:0.002},
     parametric_requirements:{objective_mode:'pareto_q_dp',heat_aggregation:'worst_ratio',solid_density_kg_m3:7800,
       material_label:'钢',conditions:{current:{dP_A_max_Pa:1000,dP_B_max_Pa:2000}}}}
-  const view={item,attempt_id:ref.attempt_id,ref,attempt_state:'completed',can_resume:false,partial:false,input:param,conditions:['current'],
+  const view={item,attempt_id:ref.attempt_id,ref,projection_ref:ref,attempt_state:'completed',can_resume:false,partial:false,input:param,conditions:['current'],
     search,recommendation_revision:1,track:'formal',coverage:'partial',verified_scope:'checked_subset_only',
     counts:{total:10,usable:9,feasible:8,failed:1,front:4,checked:3},axes,points,front_order:[7,2,3,4],verified_order:[7,2],
     rows:{items:rows,next_cursor:null},attempts:[{attempt_id:ref.attempt_id,kind:'parametric',state:'completed',updated_utc}],warnings_zh:[]}

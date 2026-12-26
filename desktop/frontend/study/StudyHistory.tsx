@@ -34,11 +34,12 @@ export function StudyHistory({study,close}:{study:Study;close:()=>void}){
       {error&&<p role="alert">{error}</p>}
       {!list.items.length&&<p>{listing?'正在读取…':'还没有研究记录。'}</p>}
       {list.items.map((item,i)=><div className="st-record" key={item.study_id}>
-        <button disabled={item.integrity==='invalid'||opening} aria-pressed={v?.item.study_id===item.study_id}
+        <button disabled={item.integrity!=='valid'||opening} aria-pressed={v?.item.study_id===item.study_id}
           onClick={()=>void study.open(item)}>
-          <b>{i===0?'最近 · ':''}{item.label_zh}</b>
-          <span>{tasks[item.family]} · 版本 {item.revision} · {phases[item.state]}</span>
+          <b>{i===0?'最近 · ':''}{typeof item.label_zh==='string'?item.label_zh:'损坏的研究记录'}</b>
+          <span>{Object.hasOwn(tasks,item.family)?tasks[item.family]:'未知研究'} · 版本 {item.revision} · {Object.hasOwn(phases,item.state)?phases[item.state]:'状态异常'}</span>
           <small>{new Date(item.updated_utc).toLocaleString('zh-CN')} · {{invalid:'证据损坏，已隔离',unchecked:'待核验',valid:'已核验'}[item.integrity]}</small>
+          {typeof item.diagnostic_zh==='string'&&<small>{item.diagnostic_zh}</small>}
         </button>
         {v?.item.study_id===item.study_id&&<>
           <p>尝试记录</p>

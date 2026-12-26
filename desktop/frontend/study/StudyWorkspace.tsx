@@ -5,7 +5,7 @@ import {JobStatus, StopCalculation} from '../StopCalculation'
 import type {AppMode, Job} from '../data'
 import {message} from './api'
 import {type Study, type Tab} from './state'
-import {canResume, canUse, checks, choiceForLayer, choiceLabel, columns, format, goals, gridInput, labels, layers, pct,
+import {canResume, canUse, checks, choiceForLayer, choiceLabel, columns, format, frontOrder, goals, gridInput, labels, layers, pct,
   phases, projectDots, quickValue, rankRows, sameKey, samePick, sameRef, tasks, tracks, type Layer, type Sort} from './projection'
 import {Modal, StudyHistory} from './StudyHistory'
 import {QuickDesign, templateNames, type SeedDraft} from './QuickDesign'
@@ -94,6 +94,7 @@ function QuickTable({view,study}:{view:View;study:Study}){
     </div>
   </>
 }
+const layerName=(layer:Layer,continuous:boolean)=>continuous?layer==='fine'?'连续场精网格':'连续场粗网格':layers[layer]
 function OptimizationResults({view,study}:{view:View;study:Study}){
   const [layer,chooseLayer]=useState<Layer>('raw')
   const cont=view.item.family==='continuous',axes=view.axes
@@ -102,7 +103,7 @@ function OptimizationResults({view,study}:{view:View;study:Study}){
   const keys=new Map(view.points.map(p=>[p.key.index,p.key]))
   const selected=study.reading.selected?.index
   const select=(index:number)=>{const k=keys.get(index);if(k)void study.select(k,layer)}
-  const order=view.item.mode!=='pareto_q_dp'||layer==='rounded'?[]:layer==='fine'?view.verified_order:view.front_order
+  const order=frontOrder(view,layer)
   return <>
     <div className="st-line st-padded">
       <div className="st-layer" role="group" aria-label="证据层">
@@ -112,13 +113,13 @@ function OptimizationResults({view,study}:{view:View;study:Study}){
             chooseLayer(k)
             if(study.reading.selected)void study.select(study.reading.selected,k)
           }}>
-            {cont?k==='fine'?'连续场精网格':'连续场粗网格':layers[k]}</button>)}
+            {layerName(k,cont)}</button>)}
       </div>
       <small>已核查 {view.counts.checked} · {view.coverage?{none:'未核查',partial:'部分覆盖',complete:'全部覆盖'}[view.coverage]:'无覆盖数据'}
         {view.verified_scope&&'，仅限已查子集'}</small>
     </div>
     <div className="st-scroll st-plot-area">
-      {axes&&<ParetoChart key={layer} points={points} order={order} axes={axes} selected={selected} choose={select}/>}
+      {axes&&<ParetoChart key={layer} layerLabel={layerName(layer,cont)} points={points} order={order} axes={axes} selected={selected} choose={select}/>}
       <div className="st-table-wrap"><table aria-label="优化点">
         <thead><tr><th>原行号</th>{axes?.map(a=><th key={a.key}>{a.label_zh} / {a.unit}</th>)}<th>状态与证据</th></tr></thead>
         <tbody>{points.map(p=>{
@@ -126,7 +127,7 @@ function OptimizationResults({view,study}:{view:View;study:Study}){
           return <tr key={p.index} aria-selected={p.index===selected} onClick={()=>select(p.index)}>
             <th><button onClick={e=>{e.stopPropagation();select(p.index)}}>方案 {p.index}</button></th>
             {axes&&<><td title={String(p.xy?.x??'')}>{format(p.xy?.x,7)}</td><td title={String(p.xy?.y??'')}>{format(p.xy?.y,7)}</td></>}
-            <td>{!p.xy&&'此层无有效值 · '}{p.front&&'前沿 · '}{row?<><Status row={row}/>{row.reason_zh&&<p>{row.reason_zh}</p>}</>:pointLabel(p)}</td>
+            <td>{pointLabel(p)}{row?.reason_zh&&<p>{row.reason_zh}</p>}</td>
           </tr>
         })}</tbody>
       </table></div>
@@ -175,7 +176,7 @@ function StudyResult({study,tab}:{study:Study;tab:Tab}){
         {v.item.mode&&' · '+goals[v.item.mode]}{v.track&&' · '+tracks[v.track]}
         {v.input&&v.input.kind!=='quick'&&' · '+v.input.topology+' · 基准版本 '+v.input.base.revision}</p>
       {v.search&&<p>{v.search.method==='sobol'?'Sobol 采样':v.search.method} · 种子 {v.search.seed} · 已评估 {c.total}/{v.search.n_init+v.search.n_iter*v.search.q_batch}
-        {' · 可用 '+c.usable+' · 失败 '+c.failed+' · 前沿 '+c.front}</p>}
+        {' · 可用 '+c.usable+' · 失败 '+c.failed+' · 原始粗网格前沿 '+c.front}</p>}
       {v.warnings_zh.map((w,i)=><p className="st-warn" key={i}>{w}</p>)}
       {canResume(v)&&<button disabled={study.blocked} onClick={()=>void study.submit({kind:'resume',ref:v.ref!})}>继续优化</button>}
     </div>
@@ -183,7 +184,7 @@ function StudyResult({study,tab}:{study:Study;tab:Tab}){
   </div>
 }
 
-function MetricList({items,rounded=[]}:{items:Metric[];rounded?:Metric[]}){
+export function MetricList({items,rounded=[]}:{items:Metric[];rounded?:Metric[]}){
   const params=new Map(rounded.map(m=>[m.key,m]))
   const all=[...items,...rounded.filter(m=>!items.some(p=>p.key===m.key))]
   return <dl className="st-metrics">{all.map((m,i)=>{
@@ -191,15 +192,15 @@ function MetricList({items,rounded=[]}:{items:Metric[];rounded?:Metric[]}){
     return <div key={i}><dt>{m.label_zh} {m.unit}</dt><dd title={String(m.value??'')}>
       {format(m.value,7)}{after&&' → '+format(after.value,7)}
     </dd>
-      {(m.limit!=null||m.residual!=null)&&<small>限值 {format(m.limit)} · 约束残差 {format(m.residual)} {m.unit}</small>}
+      {(m.limit!=null||m.residual!=null)&&<small>限值 {format(m.limit)} {m.unit} · 相对约束残差（无量纲）{format(m.residual)}</small>}
       {m.reason_zh&&<small className="st-warn">{m.reason_zh}</small>}
     </div>
   })}</dl>
 }
-function EvidenceList({items}:{items:Evidence[]}){
+export function EvidenceList({items}:{items:Evidence[]}){
   return <>{items.map((e,i)=><div key={i} className="st-group">
     <h3>{choiceLabel(e)}</h3>
-    <small>{e.shape?.join(' × ')} · {e.eligible===null?'资格未定':e.eligible?'符合条件':'未通过'}</small>
+    <small>{e.shape?.join(' × ')} · {e.eligible===null?'原生设计资格未定':e.eligible?'原生设计资格通过':'原生设计资格未通过'}</small>
     <MetricList items={e.metrics}/>
     {e.reasons_zh.map((s,j)=><p key={j} className="st-warn">{s}</p>)}
   </div>)}</>
@@ -222,6 +223,9 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
   const feature=quick?features.quick_verify:continuous?features.continuous_fine:features.fine
   const index=option??choiceForLayer(d.choices,study.reading.layer,continuous)
   const choice=d.choices[index],pick=choice?.pick
+  const layer=pick?(pick.grid==='fine'?'fine':pick.variant==='rounded'?'rounded':'raw'):study.reading.layer??'raw'
+  const dot=v.points.find(p=>sameKey(p.key,row.key))
+  const layerLabel=layerName(layer,continuous)
   const enabled=canUse(v)&&row.status==='completed'
   const ready=enabled&&!study.blocked&&!loading
   const verify=feature.enabled&&d.verify.enabled&&(quick?m.feasible:sameRef(v.ref,v.item.head)&&(continuous||v.recommendation_revision!=null))
@@ -244,7 +248,8 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
   return <>
     <div className="st-line"><h2>{row.label_zh} · 行 {row.key.index}</h2>
       <button aria-label="关闭候选详情" onClick={close}><X/></button></div>
-    <Status row={row}/>{!v.partial&&<Tags row={row}/>}
+    {quick?<Status row={row}/>:<p>{layerLabel} · {dot?pointLabel(projectDots([dot],layer)[0]):'此层无有效值'}</p>}
+    {!v.partial&&<Tags row={row}/>}
     <p>{row.topology} · {row.domain_mm?.map(n=>format(n)).join(' × ')??'尺寸无有效值'} mm</p>
     {quick&&<p>胞元 {format(row.L_mm)} mm · 壁厚 {format(row.t_mm)} mm</p>}
     {template&&<p>研究端口 · {templateNames[template.kind]}</p>}

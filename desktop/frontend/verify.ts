@@ -527,6 +527,8 @@ export async function verify(){
       const isDiamond=ordinal===4,label=isDiamond?'Diamond 3D':name,shape=isDiamond?[23,23,23]:shapes[i],dim3=shape.length===3
       template.click()
       await wait(()=>text('.project').includes(name)&&text('footer').includes(shapes[i].join(' × '))&&q('.plan > svg'),label+' preview')
+      click('端口布局')
+      await wait(()=>q('.plan[data-stale=false] > svg[aria-label="物理端口布局"]'),label+' port layout')
       assert(document.querySelectorAll('[data-face]').length===4,'ports')
       assert(document.querySelectorAll('.plan pattern path').length===(dim3?6:2),'CAD sections')
       checkPortArrows()
@@ -572,8 +574,13 @@ export async function verify(){
           assert(transfers.discarded===before+1&&fresh.transfers.lastHash===a.transfers.lastHash,'stale mesh release')
           report.stale=fresh
         }
-        if(!isDiamond){click('Gyroid');await wait(()=>q('.scene[data-ready=true][data-topology=Gyroid]'),'restore topology')}
-        else choose('晶格相','固体 S')
+        if(!isDiamond){
+          click('端口布局')
+          await wait(()=>q('.plan > svg[aria-label="物理端口布局"]'),'leave lattice')
+          click('Gyroid')
+          await wait(()=>text('footer').includes(shape.join(' × '))&&q('.plan[data-stale=false] > svg'),'restore topology')
+          click('TPMS 晶格')
+        }else choose('晶格相','固体 S')
         const final=await capture(1)
         report[label+' setup']={gyroid,diamond,a,b,final}
       }

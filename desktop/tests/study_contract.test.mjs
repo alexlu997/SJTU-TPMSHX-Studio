@@ -93,3 +93,27 @@ test('scope input guards also reject nested fields and mismatched option types',
   ])await assert.rejects(api.study(31,{op:'submit',request_id:job.request_id,task}))
   assert.equal(calls,0)
 })
+
+test('read-only attempts pin the projection across pages, including empty and failed attempts',async()=>{
+  const P=await load('study/projection.ts')
+  const projection={...view.ref,evidence_sha256:'e'.repeat(64)}
+  const item={...view.item,family:'quick',mode:null,state:'cancelled',head:null}
+  const partial={...view,item,points:[],projection_ref:projection,ref:null,partial:true,attempt_state:'cancelled'}
+  const items=Array.from({length:52},(_,index)=>({...rows[0],key:{...pick.key,index,ref:projection}}))
+  const page=(list,next=null)=>ok({...partial,rows:{items:list,next_cursor:next}})
+  await connect((_,{request:r})=>r.cursor?page(items.slice(50)):page(items.slice(0,50),'c'.repeat(64)))
+  const joined=await api.readView(31,item,null,()=>true)
+  assert.equal(joined.rows.items.length,52)
+  assert.ok(!P.canResume(joined)&&!P.canUse(joined))
+  await connect(()=>page([]))
+  assert.deepEqual((await api.readView(31,item,null,()=>true)).rows.items,[])
+  partial.item={...item,head:{...view.ref,attempt_id:job.job_id}}
+  partial.attempt_state='failed'
+  assert.equal((await api.readView(31,partial.item,view.attempt_id,()=>true)).ref,null)
+  await connect((_,{request:r})=>r.cursor?ok({...page([]).data,projection_ref:view.ref}):page(items.slice(0,50),'c'.repeat(64)))
+  await assert.rejects(api.readView(31,item,null,()=>true),/分页/)
+  await connect(()=>page(items))
+  await assert.rejects(api.readView(31,{...item,revision:3},null,()=>true),/证据/)
+  await connect(()=>page([rows[0]]))
+  await assert.rejects(api.readView(31,item,null,()=>true),/证据/)
+})
