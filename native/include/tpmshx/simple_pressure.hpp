@@ -50,6 +50,7 @@ public:
     const PressureSystem& system() const { return system_; }
     const std::vector<unsigned char>& cell_kind() const { return system_.pin_mask; }
 private:
+    void ensure_csr_pattern();
     int dimension_;
     std::size_t nx_, ny_, nz_;
     PressureSystem system_;

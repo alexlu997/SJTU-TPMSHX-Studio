@@ -807,7 +807,11 @@ bool Simple3DSolver::Impl::step() {
     linear.cpu_threads=std::max<std::size_t>(1,control.cpu_threads);
     linear.external_pool=&impl.pool;
     const bool use_structured = g.nx * g.ny * g.nz > 2000;
-    const double last_legacy = impl.history.legacy.empty() ? 1. : impl.history.legacy.back();
+    // On the first iteration of a warm SIMPLE call, density and viscosity have
+    // changed since the previous outer step; avoid over-solving pressure to the
+    // stale end-of-previous-outer residual tolerance.
+    const bool warm_first = (it == 1 && control.consistent_pressure_coupling && use_structured);
+    const double last_legacy = (impl.history.legacy.empty() || warm_first) ? 1. : impl.history.legacy.back();
     linear.relative_tolerance=control.adaptive_pressure_tolerance
         ?((control.consistent_pressure_coupling && use_structured)
             ? std::clamp(.15*last_legacy,1e-6,2e-2)

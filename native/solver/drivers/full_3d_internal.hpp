@@ -252,7 +252,7 @@ struct FlowRun {
     bool advance(std::size_t s, const std::string& stage);
     void finish(std::size_t s, const std::string& stage);
     void drain(std::size_t s);
-    void advance_pair(const std::string& stage);
+    void advance_pair(const std::string& stage, bool start_initial_b = false);
     void refresh(std::size_t s, std::size_t outer, const std::optional<PressurePortState>& pressure,
                  const Values& temperature, bool worker = false);
     void snapshot(Full3DRunState& state) const;

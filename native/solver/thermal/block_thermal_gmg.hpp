@@ -76,6 +76,13 @@ public:
         std::vector<float> lu_val;
         std::vector<float> inv_diag;
         mutable std::vector<float> loc_buf;
+        // Persistent build scratch reused across Newton rebuilds to avoid OS page faults.
+        std::vector<int> col_tmp;
+        std::vector<double> lu_tmp;
+        std::vector<double> id_tmp;
+        std::vector<double> probe_tmp;
+        std::vector<int> lower_tmp;
+        std::vector<int> upper_tmp;
     };
 
     bool reused_coarse() const noexcept { return reused_coarse_; }
@@ -115,18 +122,46 @@ public:
     void clear();
 
 private:
+    struct FouRowContext {
+        const GridView& g;
+        const detail::EnergyMesh& mesh;
+        const CoupledSideView& side_a;
+        const CoupledSideView& side_b;
+        ArrayView<const double> ks;
+        bool solve_b;
+        const std::array<ArrayView<const double>, 3>& anchor_views;
+        ArrayView<const double> cp_a;
+        ArrayView<const double> cp_b;
+        EnergyPhase epa;
+        EnergyPhase epb;
+    };
+    struct FouRow {
+        double diag = 0., ha = 0., hb = 0.;
+        double xm = 0., xp = 0., ym = 0., yp = 0., zm = 0., zp = 0.;
+    };
+
     bool reused_coarse_ = false;
     static std::size_t face_idx(const GridView& g, std::size_t axis,
                                 std::size_t i, std::size_t j, std::size_t k) noexcept;
     static bool invert_3x3(const double m[9], double inv[9]) noexcept;
     static bool invert_2x2(const double m[4], double inv[4]) noexcept;
-    static bool finish_ilu0_and_probe(SubdomainIlu0& sd, std::vector<double>& lu_d,
-                                      double pivot_rel_floor, double max_probe,
-                                      bool stabilize_pivots = false);
+    static bool finish_ilu0_and_probe(SubdomainIlu0& sd, double pivot_rel_floor,
+                                      double max_probe, bool stabilize_pivots,
+                                      int max_dist);
     static double fou_entry(const Level& lv0, std::size_t p, int s, int gcell, int gs) noexcept;
+    static FouRow compute_fou_row(const FouRowContext& ctx, std::size_t i, std::size_t j,
+                                  std::size_t k, std::size_t p, int s) noexcept;
+    static double fou_row_entry(const FouRow& row, std::size_t p, int s, int gcell, int gs,
+                                std::size_t sx, std::size_t sy, int P) noexcept;
+    static bool check_reuse_coarse_diags(const FouRowContext& ctx,
+                                         const std::vector<float>& ref_d0,
+                                         ThreadPool& pool,
+                                         double& row_scale_min, double& row_scale_max,
+                                         double& max_diag_out, double& max_rel_out);
     static double row_adaptive_beta(int gr, int s, int solid_slot, double beta_base,
                                     const int* outer, const int* inner, const double* vals) noexcept;
-    static bool factorize_subdomain_sou(const SparseMatrix& a, const Level& lv0,
+    static bool factorize_subdomain_sou(const SparseMatrix& a, const Level* lv0,
+                                        const FouRowContext& fou_ctx,
                                         SubdomainIlu0& sd, double beta_base, bool adaptive);
     static bool factorize_subdomain_fou(const Level& lv0, SubdomainIlu0& sd);
     static void solve_ras_from_ptr(const SubdomainIlu0& sd, const double* rhs_in,
@@ -159,7 +194,9 @@ private:
     std::size_t coarse_nx_ = 0, coarse_ny_ = 0, coarse_nz_ = 0;
     std::array<std::size_t, 3> lv0_coarsen_{1, 1, 1};
     double coarse_ref_max_diag_ = 0.;
+    std::array<double, 3> cached_flux_a_{0., 0., 0.}, cached_flux_b_{0., 0., 0.};
     std::vector<float> coarse_ref_d0_;
+    Level fine_;
     std::vector<Level> coarse_levels_;
     std::vector<SubdomainIlu0> subdomains_;
     Eigen::PartialPivLU<Eigen::MatrixXd> coarse_lu_;

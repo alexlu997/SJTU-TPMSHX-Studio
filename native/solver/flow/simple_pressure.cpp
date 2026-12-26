@@ -141,31 +141,46 @@ SimplePressureAssembly::SimplePressureAssembly(int dimension, const GridView& g,
     : dimension_(dimension), nx_(g.nx), ny_(g.ny), nz_(g.nz) {
     const auto n = check_grid(dimension, g);
     mask(outlet, multiply(g.nx, g.nz));
+    const std::size_t max_stencil = dimension == 3 ? 7U : 5U;
+    if (n > static_cast<std::size_t>(std::numeric_limits<int>::max() - 7) / max_stencil)
+        throw std::invalid_argument("SIMPLE pressure stencil exceeds 32-bit nnz");
+    system_.pin_mask.assign(n, 0);
+    if (g.ny > 0) {
+        const std::size_t j = g.ny - 1;
+        for (std::size_t i = 0; i < g.nx; ++i)
+            for (std::size_t k = 0; k < g.nz; ++k)
+                system_.pin_mask[cell(g, i, j, k)] = static_cast<unsigned char>(outlet[i * g.nz + k] != 0);
+    }
+    // Large 3D runs use the structured 7-point operator; defer CSR pattern allocation
+    // until a fallback call actually requests CSR assembly.
+    if (dimension != 3 || n <= 2000) ensure_csr_pattern();
+}
+
+void SimplePressureAssembly::ensure_csr_pattern() {
+    if (!system_.row_offsets.empty()) return;
+    const std::size_t n = nx_ * ny_ * nz_;
     system_.row_offsets.resize(n + 1);
     system_.rhs.resize(n);
-    system_.pin_mask.resize(n);
+    system_.columns.reserve(n * (dimension_ == 3 ? 7U : 5U));
     const auto add = [&](std::size_t value) { system_.columns.push_back(static_cast<int>(value)); };
-    for (std::size_t i = 0; i < g.nx; ++i)
-        for (std::size_t j = 0; j < g.ny; ++j)
-            for (std::size_t k = 0; k < g.nz; ++k) {
-                if (system_.columns.size() > static_cast<std::size_t>(std::numeric_limits<int>::max() - 7))
-                    throw std::invalid_argument("SIMPLE pressure stencil exceeds 32-bit nnz");
-                const auto p = cell(g, i, j, k);
+    for (std::size_t i = 0; i < nx_; ++i)
+        for (std::size_t j = 0; j < ny_; ++j)
+            for (std::size_t k = 0; k < nz_; ++k) {
+                const auto p = (i * ny_ + j) * nz_ + k;
                 system_.row_offsets[p] = static_cast<int>(system_.columns.size());
-                const bool pin = j + 1 == g.ny && outlet[i * g.nz + k];
-                system_.pin_mask[p] = static_cast<unsigned char>(pin);
+                const bool pin = system_.pin_mask[p] != 0;
                 // Natural sorted columns: W,S,B,center,T,N,E. Missing stencil
                 // slots contribute zero to center in Python and need no entry.
                 if (!pin) {
-                    if (i > 0) add(p - g.ny * g.nz);
-                    if (j > 0) add(p - g.nz);
-                    if (dimension == 3 && k > 0) add(p - 1);
+                    if (i > 0) add(p - ny_ * nz_);
+                    if (j > 0) add(p - nz_);
+                    if (dimension_ == 3 && k > 0) add(p - 1);
                 }
                 add(p);
                 if (!pin) {
-                    if (dimension == 3 && k + 1 < g.nz) add(p + 1);
-                    if (j + 1 < g.ny) add(p + g.nz);
-                    if (i + 1 < g.nx) add(p + g.ny * g.nz);
+                    if (dimension_ == 3 && k + 1 < nz_) add(p + 1);
+                    if (j + 1 < ny_) add(p + nz_);
+                    if (i + 1 < nx_) add(p + ny_ * nz_);
                 }
             }
     system_.row_offsets[n] = static_cast<int>(system_.columns.size());
@@ -186,6 +201,7 @@ const PressureSystem& SimplePressureAssembly::assemble(const GridView& g,
 const PressureSystem& SimplePressureAssembly::assemble_unchecked(const GridView& g,
         SimpleFacesView<const double> velocity, SimpleFacesView<const double> d,
         ArrayView<const double> rho_eps, ThreadPool* pool) {
+    ensure_csr_pattern();
     const std::size_t sx = g.ny * g.nz, sy = g.nz;
     const double* dx = g.dx.data;
     const double* dy = g.dy.data;

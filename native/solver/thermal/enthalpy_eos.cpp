@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 
 namespace tpmshx {
@@ -69,6 +70,94 @@ void EnthalpyEOS::validate(Fluid fluid, double temperature, double pressure,
             throw std::invalid_argument(where+": sCO2 temperature must be within "+model_coefficients::sco2_temperature_limits);
         if (pressure < pr[0] || pressure > pr[1])
             throw std::invalid_argument(where+": sCO2 pressure must be within "+model_coefficients::sco2_pressure_limits);
+    }
+}
+
+bool EnthalpyEOS::is_verified_supercritical_box(Fluid fluid, const double* temperature,
+                                                const double* pressure, std::size_t n) {
+    if (!uses_co2_eos(fluid) || n == 0) return false;
+    double t_min = std::numeric_limits<double>::infinity();
+    double t_max = -std::numeric_limits<double>::infinity();
+    double p_min = std::numeric_limits<double>::infinity();
+    double p_max = -std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < n; ++i) {
+        const double t = temperature[i], p = pressure[i];
+        if (!std::isfinite(t) || !std::isfinite(p) || t <= 0. || p <= 0.) return false;
+        if (t < t_min) t_min = t;
+        if (t > t_max) t_max = t;
+        if (p < p_min) p_min = p;
+        if (p > p_max) p_max = p;
+    }
+    if (fluid == Fluid::sco2) {
+        const auto& tr = model_coefficients::sco2_temperature_range;
+        const auto& pr = model_coefficients::sco2_pressure_range;
+        return t_min >= tr[0] && t_max <= tr[1] && p_min >= pr[0] && p_max <= pr[1];
+    }
+    auto& state = heos(Fluid::co2);
+    const double p_crit = state.p_critical();
+    const double t_triple = state.Ttriple();
+    // Above critical pressure, CO2 has no vapor-liquid boundary and its melting
+    // temperature increases strictly with pressure.
+    if (p_min > p_crit + 1.0e3 && p_max < 7.99e8 && t_min > t_triple + 1.0 && t_max < 1999.0) {
+        try {
+            const double t_melt_hi = state.has_melting_line()
+                ? state.melting_line(CoolProp::iT, CoolProp::iP, p_max)
+                : std::numeric_limits<double>::quiet_NaN();
+            if (std::isfinite(t_melt_hi) && t_min > t_melt_hi + 1.0) {
+                return true;
+            }
+        } catch (const CoolProp::CoolPropBaseError&) {
+            return false;
+        }
+    }
+    return false;
+}
+
+void EnthalpyEOS::validate_field(Fluid fluid, const double* temperature,
+                                 const double* pressure, std::size_t n,
+                                 const std::string& where) {
+    if (fluid == Fluid::co2 && is_verified_supercritical_box(fluid, temperature, pressure, n)) {
+        return;
+    }
+    for (std::size_t i = 0; i < n; ++i) validate(fluid, temperature[i], pressure[i], where);
+}
+
+void EnthalpyEOS::evaluate_supercritical_range(
+    Fluid fluid, const double* temperature, const double* pressure, std::size_t count,
+    double* h_out, double* cp_out, double* k_out,
+    bool need_conductivity, const std::string& where) {
+    auto& state = heos(fluid);
+    const double t_crit = state.T_critical();
+    struct PhaseGuard {
+        CoolProp::AbstractState& s;
+        ~PhaseGuard() { s.unspecify_phase(); }
+    } guard{state};
+    CoolProp::phases imposed = CoolProp::iphase_not_imposed;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const double t = temperature[i];
+        const double p = pressure[i];
+        const CoolProp::phases want = (t > t_crit + 1.0e-3)
+            ? CoolProp::iphase_supercritical
+            : ((t < t_crit - 1.0e-3) ? CoolProp::iphase_supercritical_liquid
+                                     : CoolProp::iphase_not_imposed);
+        if (want != imposed) {
+            if (want == CoolProp::iphase_not_imposed) state.unspecify_phase();
+            else state.specify_phase(want);
+            imposed = want;
+        }
+        state.update(CoolProp::PT_INPUTS, p, t);
+        if (state.phase() == CoolProp::iphase_twophase)
+            throw std::invalid_argument(where + ": conservative energy requires a single-phase state");
+        const double h = state.hmass();
+        const double cp = state.cpmass();
+        const double k = need_conductivity ? state.conductivity() : 0.;
+        if (!std::isfinite(h) || !std::isfinite(cp) || cp <= 0.
+            || (need_conductivity && (!std::isfinite(k) || k <= 0.)))
+            throw std::domain_error(where + ": invalid actual PT energy state");
+        h_out[i] = h;
+        cp_out[i] = cp;
+        if (need_conductivity) k_out[i] = k;
     }
 }
 

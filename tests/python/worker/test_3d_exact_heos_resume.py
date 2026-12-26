@@ -164,3 +164,140 @@ def test_resume_active_thermal(monkeypatch, relaxed, tmp_path):
     ctrl = RunControl(cpu_threads=16, native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
     compute(heos_case(3, 4, (32, 32, 16) if relaxed else (16, 16, 16)), control=ctrl)
     assert len(reference) == 1
+
+
+@pytest.mark.parametrize('shape', [(32, 16, 16), (32, 32, 16), (64, 32, 16)])
+def test_cross_thread_active_thermal_chunk_boundaries(monkeypatch, shape):
+    from contextlib import closing
+
+    init = stage.StageDriver.__init__
+    original = stage.copy_result
+    reference = []
+    cross_thread_checked = []
+
+    def install(driver, *args, **kwargs):
+        init(driver, *args, **kwargs)
+        typ = driver.run_type
+
+        def replay(*params):
+            saved = None
+            with closing(typ(*params)) as direct:
+                outer, inner = -1, 0
+                while direct.phase not in (3, 4, 5):
+                    before = direct.phase
+                    after = direct.advance()
+                    if before == 1 and after == 8:
+                        outer, inner = outer + 1, 0
+                    if before == 8:
+                        inner += 1
+                    if (outer, inner, after) == (0, 1, 8):
+                        saved = direct.snapshot()
+                reference.append(direct.take_result(False))
+            assert saved is not None
+            prefix = 'state.thermal.value.enthalpy.value.result.final_audit.value.'
+            for field in ('equation_ratio', 'coupled_ratio'):
+                tampered = dict(saved)
+                tampered[prefix + field] = saved[prefix + field] + 1e-12
+                with pytest.raises(driver.module.VolumeError):
+                    typ(*params[:-1], tampered)
+            for target_threads in (1, 8, 16):
+                with closing(typ(*params[:4], target_threads, *params[5:-1], saved)) as moved:
+                    assert moved.phase == 8
+                    moved.advance()
+                cross_thread_checked.append((shape, target_threads))
+            if shape == (32, 16, 16):
+                with closing(typ(*params[:4], 8, *params[5:-1], saved)) as resumed_8:
+                    resumed_8.drive()
+                    cap_8 = resumed_8.take_result(False)
+                assert cap_8['converged'] == reference[0]['converged']
+                np.testing.assert_allclose(cap_8['duty'], reference[0]['duty'], rtol=1e-6, atol=1e-6)
+            return typ(*params[:-1], saved)
+
+        driver.run_type = replay
+
+    def compare(raw, *args, **kwargs):
+        _compare_capture(reference[0], raw)
+        return original(raw, *args, **kwargs)
+
+    monkeypatch.setattr(stage.StageDriver, '__init__', install)
+    monkeypatch.setattr(stage, 'copy_result', compare)
+    ctrl = RunControl(cpu_threads=16, native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
+    compute(heos_case(3, 2, shape), control=ctrl)
+    assert len(reference) == 1
+    assert len(cross_thread_checked) == 3
+
+
+@pytest.mark.parametrize('fluid_a,p_in_a,u_in_a', [
+    ('sco2', 8.5e6, 0.5),
+    ('co2', 8.0e6, 0.4),
+])
+def test_500k_cross_thread_active_thermal_resume(monkeypatch, fluid_a, p_in_a, u_in_a):
+    from contextlib import closing
+    from tm1.data_types.compute_config import (
+        ComputeConfig,
+        FluidConfig,
+        GeometryConfig,
+        PartialBCConfig,
+        SolverConfig,
+    )
+    from tm1.preprocess.api import prepare_case
+    from tm1.solvers.api import run_case
+
+    class _SnapshotsChecked(Exception):
+        pass
+
+    cc = ComputeConfig(
+        geometry=GeometryConfig(
+            tpms='Gyroid', L_dom_m=0.182, H_dom_m=0.042, Lz_m=0.042,
+            L_cell_mm=7.0, t_wall_mm=0.5, k_s_W_mK=16.0,
+        ),
+        fluid_A=FluidConfig(type=fluid_a, u_mps=u_in_a, T_in_K=350.0, P_in_Pa=p_in_a),
+        fluid_B=FluidConfig(type='water', u_mps=0.3, T_in_K=300.0, P_in_Pa=0.2e6),
+        bc_A=PartialBCConfig(dir=0, in_ctr=0.021, in_w=0.042, out_ctr=0.021, out_w=0.042),
+        bc_B=PartialBCConfig(dir=3, in_ctr=0.146, in_w=0.042, out_ctr=0.036, out_w=0.042),
+        solver=SolverConfig(Nx=200, Ny=50, Nz=50),
+    )
+    case = prepare_case(cc, case_id=f'c1_500k_{fluid_a}')
+    init = stage.StageDriver.__init__
+    verified = []
+
+    def install(driver, *args, **kwargs):
+        init(driver, *args, **kwargs)
+        typ = driver.run_type
+
+        def inspect_and_check(*params):
+            snapshots = {}
+            with closing(typ(*params)) as direct:
+                outer, inner = -1, 0
+                while direct.phase not in (3, 4, 5) and len(snapshots) < 2:
+                    before = direct.phase
+                    after = direct.advance()
+                    if before == 1 and after == 8:
+                        outer, inner = outer + 1, 0
+                    if before == 8:
+                        inner += 1
+                    if outer == 0 and inner in (1, 2) and after == 8:
+                        snapshots[inner] = direct.snapshot()
+            assert set(snapshots) == {1, 2}
+            prefix = 'state.thermal.value.enthalpy.value.result.final_audit.value.'
+            for step, saved in snapshots.items():
+                for target_threads in (16, 8, 1):
+                    with closing(typ(*params[:4], target_threads, *params[5:-1], saved)) as moved:
+                        assert moved.phase == 8, (fluid_a, step, target_threads)
+                        if step == 1 and target_threads == 8:
+                            moved.advance()
+                    verified.append((step, target_threads))
+                for field in ('equation_ratio', 'coupled_ratio'):
+                    tampered = dict(saved)
+                    tampered[prefix + field] = saved[prefix + field] + 1e-12
+                    with pytest.raises(driver.module.VolumeError):
+                        typ(*params[:-1], tampered)
+            raise _SnapshotsChecked
+
+        driver.run_type = inspect_and_check
+
+    monkeypatch.setattr(stage.StageDriver, '__init__', install)
+    ctrl = RunControl(cpu_threads=16, native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
+    with pytest.raises(_SnapshotsChecked):
+        run_case(case, ctrl)
+    assert len(verified) == 6

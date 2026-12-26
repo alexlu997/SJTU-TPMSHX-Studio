@@ -1,4 +1,5 @@
 #include "tpmshx/simple_3d.hpp"
+#include "tpmshx/simple_pressure.hpp"
 #include "tpmshx/thread_pool.hpp"
 #include <atomic>
 
@@ -205,14 +206,55 @@ void test_logical_partitions() {
     }
 }
 
+void test_lazy_pressure_csr_pattern() {
+    constexpr std::size_t nx = 16, ny = 16, nz = 10;
+    constexpr std::size_t n = nx * ny * nz;
+    std::vector<double> dx(nx, 0.005), dy(ny, 0.005), dz(nz, 0.004);
+    const tpmshx::GridView grid{nx, ny, nz, cview(dx), cview(dy), cview(dz)};
+    std::vector<unsigned char> outlet(nx * nz, 1);
+
+    tpmshx::SimplePressureAssembly assembly(3, grid, {outlet.data(), outlet.size()});
+    if (!assembly.system().values.empty()) {
+        throw std::runtime_error("3D SimplePressureAssembly eagerly allocated CSR values for n > 2000");
+    }
+
+    std::vector<double> u((nx + 1) * ny * nz, 0.0);
+    std::vector<double> v(nx * (ny + 1) * nz, 0.2);
+    std::vector<double> w(nx * ny * (nz + 1), 0.0);
+    std::vector<double> du(u.size(), 1.0e-5), dv(v.size(), 1.0e-5), dw(w.size(), 1.0e-5);
+    std::vector<double> rho_eps(n, 500.0);
+    const tpmshx::SimpleFacesView<const double> vel{cview(u), cview(v), cview(w)};
+    const tpmshx::SimpleFacesView<const double> d{cview(du), cview(dv), cview(dw)};
+
+    tpmshx::StructuredPressure3D structured{};
+    tpmshx::ThreadPool pool(4);
+    if (!assembly.assemble_structured_3d_unchecked(grid, vel, d, cview(rho_eps), structured, &pool)) {
+        throw std::runtime_error("Structured 3D pressure assembly rejected valid non-degenerate system");
+    }
+    if (!assembly.system().values.empty()) {
+        throw std::runtime_error("Structured 3D pressure assembly unexpectedly materialized CSR storage");
+    }
+
+    const auto& csr = assembly.assemble_unchecked(grid, vel, d, cview(rho_eps), &pool);
+    if (csr.values.empty() || csr.row_offsets.size() != n + 1) {
+        throw std::runtime_error("Fallback CSR assembly failed to materialize CSR pattern");
+    }
+    for (std::size_t p = 0; p < n; ++p) {
+        if (std::abs(csr.rhs[p] - structured.rhs[p]) > 1.0e-12) {
+            throw std::runtime_error("Structured and CSR pressure RHS disagreed");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     try {
         test_logical_partitions();
+        test_lazy_pressure_csr_pattern();
         test_analytic_3d_darcy_brinkman_channel();
         test_multicell_3d_forchheimer_mass_and_symmetry();
-        std::cout << "SIMPLE 3D unit: analytic Darcy-Brinkman, warm restart, mass conservation and symmetry passed\n";
+        std::cout << "SIMPLE 3D unit: partitions, lazy CSR, analytic Darcy-Brinkman, warm restart, mass conservation and symmetry passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

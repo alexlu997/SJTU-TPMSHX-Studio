@@ -20,6 +20,41 @@ void CoupledThermalLinearSolver::clear() {
     ilut_.release_factors();
 }
 
+void CoupledThermalLinearSolver::prepare_pattern(const SparseMatrix& jacobian, ThreadPool& pool) {
+    column_offsets_.clear();
+    const int dof = static_cast<int>(jacobian.rows());
+    const auto nnz = static_cast<std::size_t>(jacobian.nonZeros());
+    if (dof <= 0 || nnz == 0) return;
+    const int* outer = jacobian.outerIndexPtr();
+    const int* inner = jacobian.innerIndexPtr();
+    constexpr int max_off = std::numeric_limits<std::int16_t>::max();
+    auto check_range = [&](std::size_t lo, std::size_t hi) -> int {
+        for (std::size_t r = lo; r < hi; ++r) {
+            const int ri = static_cast<int>(r);
+            for (int k = outer[r]; k < outer[r + 1]; ++k) {
+                if (std::abs(inner[k] - ri) > max_off) return 0;
+            }
+        }
+        return 1;
+    };
+    const int fits = (pool.thread_count() > 1 && dof >= 16384)
+        ? pool.parallel_reduce(0, static_cast<std::size_t>(dof), 4096, 1, check_range,
+                               [](int a, int b) { return (a && b) ? 1 : 0; })
+        : check_range(0, static_cast<std::size_t>(dof));
+    if (!fits) return;
+    column_offsets_.resize(nnz);
+    auto fill_range = [&](std::size_t lo, std::size_t hi) {
+        for (std::size_t r = lo; r < hi; ++r) {
+            const int ri = static_cast<int>(r);
+            for (int k = outer[r]; k < outer[r + 1]; ++k) {
+                column_offsets_[static_cast<std::size_t>(k)] = static_cast<std::int16_t>(inner[k] - ri);
+            }
+        }
+    };
+    if (pool.thread_count() > 1 && dof >= 16384) pool.parallel_for(0, static_cast<std::size_t>(dof), 4096, fill_range);
+    else fill_range(0, static_cast<std::size_t>(dof));
+}
+
 bool CoupledThermalLinearSolver::build_preconditioner(
     const GridView& grid, const detail::EnergyMesh& mesh,
     const CoupledSideView& sv_a, const CoupledSideView& sv_b,
@@ -92,10 +127,12 @@ GmresStepOutcome CoupledThermalLinearSolver::solve(
         block_gmg_.prepare_sou_f32(jacobian, pool);
     }
     const int dof = static_cast<int>(jacobian.rows());
+    const std::int16_t* offsets = (column_offsets_.size() == static_cast<std::size_t>(jacobian.nonZeros()))
+        ? column_offsets_.data() : nullptr;
     scaled_buf_.resize(dof);
     auto apply_precond = [&](const double* v, Eigen::VectorXd& out) {
         if (use_block_gmg_) {
-            block_gmg_.apply(v, jacobian, out, pool);
+            block_gmg_.apply(v, jacobian, out, pool, offsets);
             return;
         }
         const Eigen::Map<const Eigen::VectorXd> v_map(v, dof);
@@ -107,8 +144,9 @@ GmresStepOutcome CoupledThermalLinearSolver::solve(
     };
     auto out = solve_coupled_gmres(
         rhs, policy, factor_reused, jacobian, apply_precond,
-        rebuild_fn, is_cancelled, diag, &pool, &gmres_ws_);
-    if (static_cast<int>(out.krylov_steps) > policy.slow_invalidate_krylov) {
+        rebuild_fn, is_cancelled, diag, &pool, &gmres_ws_, offsets);
+    const int post_rebuild_steps = static_cast<int>(out.krylov_steps - out.rebuild_krylov_offset);
+    if (post_rebuild_steps > policy.slow_invalidate_krylov) {
         invalidate(true);
     }
     return out;

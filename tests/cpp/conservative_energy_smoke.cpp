@@ -1,4 +1,5 @@
 #include "tpmshx/conservative_energy.hpp"
+#include "tpmshx/thread_pool.hpp"
 #include "../../native/solver/thermal/temperature_faces.hpp"
 
 #include <algorithm>
@@ -691,6 +692,85 @@ void fixed_diffusion_keeps_transport_and_state_live() {
     }
 }
 
+void deterministic_thread_pool_reduction() {
+    for (const std::size_t n : {std::size_t{1}, std::size_t{8191}, std::size_t{8192},
+                                std::size_t{8193}, std::size_t{16384}, std::size_t{32768},
+                                std::size_t{131072}}) {
+        const std::size_t chunks = std::clamp<std::size_t>(n / 8192U, 1U, 16U);
+        const auto map_fn = [](std::size_t lo, std::size_t hi) {
+            double total = 0.;
+            for (std::size_t i = lo; i < hi; ++i) {
+                const double x = static_cast<double>((i * 37U + 13U) % 997U) + 1.;
+                total += (i % 2U == 0U ? 1. : -1.) / (x * x + 0.125 * static_cast<double>(i % 19U));
+            }
+            return total;
+        };
+        const auto reduce_fn = [](double a, double b) { return a + b; };
+        const double ref = ThreadPool::deterministic_reduce(nullptr, 0, n, chunks, 0., map_fn, reduce_fn);
+        for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4},
+                                          std::size_t{8}, std::size_t{16}}) {
+            ThreadPool pool(workers);
+            const double val = ThreadPool::deterministic_reduce(&pool, 0, n, chunks, 0., map_fn, reduce_fn);
+            require(val == ref, "deterministic_reduce changed value across worker counts");
+        }
+    }
+}
+
+void deterministic_sou_audit_across_threads() {
+    const std::array<std::array<std::size_t, 3>, 4> shapes{{
+        {32, 16, 16}, {32, 32, 16}, {41, 25, 17}, {64, 32, 16}
+    }};
+    for (const auto& shape : shapes) {
+        Case c(shape[0], shape[1], shape[2]);
+        const std::size_t n = c.ta.size();
+        for (std::size_t ax = 0; ax < 3; ++ax) {
+            for (std::size_t i = 0; i < c.widths[ax].size(); ++i) {
+                c.widths[ax][i] = 0.001 * (1.0 + 0.15 * static_cast<double>(i % 5U));
+            }
+            for (std::size_t f = 0; f < c.a.mass[ax].size(); ++f) {
+                const double base = ax == 0 ? 1.2e-4 : (ax == 1 ? -4.5e-5 : 2.3e-5);
+                c.a.mass[ax][f] = base * (1.0 + 0.07 * static_cast<double>((f % 7U) - 3.0));
+                c.b.mass[ax][f] = -0.8 * base * (1.0 + 0.05 * static_cast<double>((f % 5U) - 2.0));
+            }
+        }
+        c.a.h_in = 420000.;
+        c.b.h_in = 125000.;
+        for (std::size_t p = 0; p < n; ++p) {
+            const double frac = static_cast<double>(p) / static_cast<double>(n);
+            c.ta[p] = 350.0 - 25.0 * frac + 0.3 * std::sin(0.017 * static_cast<double>(p));
+            c.tb[p] = 300.0 + 18.0 * frac - 0.2 * std::cos(0.013 * static_cast<double>(p));
+            c.ts[p] = 0.5 * (c.ta[p] + c.tb[p]) + 0.1 * std::sin(0.011 * static_cast<double>(p));
+            c.a.h[p] = 380000.0 + 1450.0 * (c.ta[p] - 320.0);
+            c.b.h[p] = 120000.0 + 4180.0 * (c.tb[p] - 300.0);
+            c.a.hv[p] = 1.5e4 * (1.0 + 0.1 * static_cast<double>(p % 11U));
+            c.b.hv[p] = 3.2e4 * (1.0 + 0.08 * static_cast<double>(p % 13U));
+            c.a.conductivity[p] = 0.045 + 0.001 * static_cast<double>(p % 9U);
+            c.b.conductivity[p] = 0.58 + 0.005 * static_cast<double>(p % 7U);
+            c.ks[p] = 12.0 + 0.2 * static_cast<double>(p % 5U);
+        }
+        Values ra_ref(n), rb_ref(n), rs_ref(n);
+        const auto ref = thermal_energy_audit_sou(c.grid(), c.a.actual(c.ta), c.b.actual(c.tb),
+            read(c.ts), read(c.ks), write(ra_ref), write(rb_ref), write(rs_ref), nullptr);
+        for (const std::size_t workers : {std::size_t{1}, std::size_t{4}, std::size_t{8}, std::size_t{16}}) {
+            ThreadPool pool(workers);
+            Values ra(n), rb(n), rs(n);
+            const auto cur = thermal_energy_audit_sou(c.grid(), c.a.actual(c.ta), c.b.actual(c.tb),
+                read(c.ts), read(c.ks), write(ra), write(rb), write(rs), &pool);
+            require(cur.q_a == ref.q_a && cur.q_b == ref.q_b && cur.net == ref.net
+                    && cur.denominator == ref.denominator
+                    && cur.solid_abs_sum == ref.solid_abs_sum
+                    && cur.fluid_abs_sum[0] == ref.fluid_abs_sum[0]
+                    && cur.fluid_abs_sum[1] == ref.fluid_abs_sum[1]
+                    && cur.fluid_cell_max[0] == ref.fluid_cell_max[0]
+                    && cur.fluid_cell_max[1] == ref.fluid_cell_max[1]
+                    && cur.coupled_ratio == ref.coupled_ratio
+                    && cur.equation_ratio == ref.equation_ratio
+                    && ra == ra_ref && rb == rb_ref && rs == rs_ref,
+                "thermal_energy_audit_sou differed across worker counts");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -706,6 +786,8 @@ int main() {
         diffusion_line_and_compensated_equilibrium();
         inlet_fourier_flux_six_directions();
         fixed_diffusion_keeps_transport_and_state_live();
+        deterministic_thread_pool_reduction();
+        deterministic_sou_audit_across_threads();
         std::cout << "conservative energy smoke passed\n";
         return 0;
     } catch (const std::exception& error) {

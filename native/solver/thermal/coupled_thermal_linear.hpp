@@ -7,6 +7,8 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace tpmshx::model_h_coupled {
 
@@ -42,6 +44,7 @@ public:
 
     void invalidate(bool keep_coarse);
     void clear();
+    void prepare_pattern(const SparseMatrix& jacobian, ThreadPool& pool);
 
     bool build_preconditioner(const GridView& grid, const detail::EnergyMesh& mesh,
                               const CoupledSideView& sv_a, const CoupledSideView& sv_b,
@@ -63,6 +66,7 @@ private:
     Eigen::VectorXd row_scale_;
     Eigen::VectorXd scaled_buf_;
     GmresWorkspace gmres_ws_;
+    std::vector<std::int16_t> column_offsets_;
     double row_scale_min_ = 1.;
     double row_scale_max_ = 1.;
     bool use_block_gmg_ = false;

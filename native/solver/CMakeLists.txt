@@ -239,7 +239,9 @@ add_executable(simple_3d_unit "${TPMSHX_ROOT}/tests/cpp/simple_3d_unit.cpp")
 target_link_libraries(simple_3d_unit PRIVATE tpmshx_simple)
 
 add_executable(coupled_thermal_3d_unit "${TPMSHX_ROOT}/tests/cpp/coupled_thermal_3d_unit.cpp")
-target_link_libraries(coupled_thermal_3d_unit PRIVATE tpmshx_model_h_3d)
+target_link_libraries(coupled_thermal_3d_unit PRIVATE tpmshx_model_h_3d tpmshx_enthalpy)
+target_include_directories(coupled_thermal_3d_unit SYSTEM PRIVATE "${TPMSHX_NATIVE_DEPS_ROOT}/src/Eigen-5.0.1")
+target_compile_definitions(coupled_thermal_3d_unit PRIVATE EIGEN_MPL2_ONLY)
 
 list(APPEND warning_targets conservative_energy_smoke simple_2d_smoke simple_3d_unit coupled_thermal_3d_unit)
 unset(TPMSHX_ENERGY_ROW_FP_OPTION)

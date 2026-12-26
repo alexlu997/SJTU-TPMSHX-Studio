@@ -662,6 +662,56 @@ void arnoldi_dots_f64_range(const double* V, std::size_t col_stride, const doubl
                             int cols, std::size_t lo, std::size_t hi, double* h_out) noexcept {
 #if TPMSHX_HAS_X86_AVX2_INTRIN
     if (has_avx2_fma()) {
+        // Tile over i so the work vector w stays resident in L1 cache while
+        // preserving exact per-column 4-lane FMA accumulation order.
+        constexpr std::size_t tile = 1024;
+        constexpr int max_stack_cols = 64;
+        if (cols <= max_stack_cols) {
+            alignas(32) double acc[max_stack_cols * 4];
+            std::fill_n(acc, cols * 4, 0.);
+            std::size_t i = lo;
+            for (; i + 4 <= hi;) {
+                const std::size_t end = i + (std::min(hi - i, tile) / 4) * 4;
+                int j = 0;
+                for (; j + 4 <= cols; j += 4) {
+                    const double* v0 = V + static_cast<std::size_t>(j + 0) * col_stride;
+                    const double* v1 = v0 + col_stride;
+                    const double* v2 = v1 + col_stride;
+                    const double* v3 = v2 + col_stride;
+                    __m256d a0 = _mm256_load_pd(acc + 4 * (j + 0));
+                    __m256d a1 = _mm256_load_pd(acc + 4 * (j + 1));
+                    __m256d a2 = _mm256_load_pd(acc + 4 * (j + 2));
+                    __m256d a3 = _mm256_load_pd(acc + 4 * (j + 3));
+                    for (std::size_t p = i; p < end; p += 4) {
+                        const __m256d wv = _mm256_loadu_pd(w + p);
+                        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(v0 + p), wv, a0);
+                        a1 = _mm256_fmadd_pd(_mm256_loadu_pd(v1 + p), wv, a1);
+                        a2 = _mm256_fmadd_pd(_mm256_loadu_pd(v2 + p), wv, a2);
+                        a3 = _mm256_fmadd_pd(_mm256_loadu_pd(v3 + p), wv, a3);
+                    }
+                    _mm256_store_pd(acc + 4 * (j + 0), a0);
+                    _mm256_store_pd(acc + 4 * (j + 1), a1);
+                    _mm256_store_pd(acc + 4 * (j + 2), a2);
+                    _mm256_store_pd(acc + 4 * (j + 3), a3);
+                }
+                for (; j < cols; ++j) {
+                    const double* vj = V + static_cast<std::size_t>(j) * col_stride;
+                    __m256d a0 = _mm256_load_pd(acc + 4 * j);
+                    for (std::size_t p = i; p < end; p += 4) {
+                        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(vj + p), _mm256_loadu_pd(w + p), a0);
+                    }
+                    _mm256_store_pd(acc + 4 * j, a0);
+                }
+                i = end;
+            }
+            for (int j = 0; j < cols; ++j) {
+                double s = hsum256_pd(_mm256_load_pd(acc + 4 * j));
+                const double* vj = V + static_cast<std::size_t>(j) * col_stride;
+                for (std::size_t p = i; p < hi; ++p) s = std::fma(vj[p], w[p], s);
+                h_out[j] = s;
+            }
+            return;
+        }
         int j = 0;
         for (; j + 4 <= cols; j += 4) {
             const double* v0 = V + static_cast<std::size_t>(j + 0) * col_stride;
