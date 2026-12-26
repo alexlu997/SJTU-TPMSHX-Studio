@@ -265,7 +265,7 @@ def single(ui, report, runs):
     ui.until("q('[data-model]').value===''")
     add_model(ui, 'deepseek-chat')
     password(ui, INPUT)
-    ui.until("!q('dialog')&&text('[data-settings=model]').includes('DeepSeek')")
+    ui.until("!q('dialog')&&text('[data-model-pill]').includes('DeepSeek')")
     for n in [1, 3]:
         ui.js("q('[data-create]').click()")
         ui.until(ROOM + "&&!q('.comparison')")

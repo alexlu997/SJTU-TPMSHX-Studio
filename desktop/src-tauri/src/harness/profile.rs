@@ -192,7 +192,7 @@ fn label(s: &str) -> bool {
         && !s.contains(['\\', '/'])
         && !s.to_ascii_lowercase().contains("sk-")
 }
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     OpenaiChatCompletions,
@@ -296,6 +296,24 @@ impl Service {
             .find(|v| v.id == self.model)
             .and_then(|v| v.reasoning_effort.as_deref())
     }
+    pub fn check_turn_protocol(&self) -> Reply<()> {
+        if self.provider_id == "openai" && self.protocol == Protocol::OpenaiChatCompletions {
+            let lower = self.model.to_ascii_lowercase();
+            if lower.starts_with("gpt-6.3-astra") {
+                return Err(
+                    "GPT-6.3 Astra 工具调用需使用 OpenAI Responses 协议，请在「模型与密钥」中切换 API 协议"
+                        .into(),
+                );
+            }
+            if self.reasoning_effort() == Some("max") {
+                return Err(
+                    "OpenAI 的 max 思考强度需使用 OpenAI Responses 协议，请在「模型与密钥」中切换 API 协议"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -326,11 +344,21 @@ fn legacy_id(p: Provider) -> &'static str {
         Provider::Custom => "custom",
     }
 }
-fn defaults() -> Settings {
+fn defaults_with(openai_protocol: Protocol) -> Settings {
     let mut services = Vec::new();
-    for (id, title, url) in [
-        ("openai", "OpenAI", "https://api.openai.com/v1"),
-        ("deepseek", "DeepSeek", "https://api.deepseek.com"),
+    for (id, title, url, protocol) in [
+        (
+            "openai",
+            "OpenAI",
+            "https://api.openai.com/v1",
+            openai_protocol,
+        ),
+        (
+            "deepseek",
+            "DeepSeek",
+            "https://api.deepseek.com",
+            Protocol::OpenaiChatCompletions,
+        ),
     ] {
         services.push(Entry {
             credential_id: None,
@@ -341,7 +369,7 @@ fn defaults() -> Settings {
                 trusted: true,
                 proxy: Proxy::SystemAuto,
                 proxy_address: String::new(),
-                protocol: Protocol::OpenaiChatCompletions,
+                protocol,
                 model: String::new(),
                 models: Vec::new(),
             },
@@ -352,6 +380,12 @@ fn defaults() -> Settings {
         active: "openai".into(),
         services,
     }
+}
+fn defaults() -> Settings {
+    defaults_with(Protocol::OpenaiResponses)
+}
+fn legacy_defaults() -> Settings {
+    defaults_with(Protocol::OpenaiChatCompletions)
 }
 impl Settings {
     pub fn find(&self, id: &str) -> Reply<&Entry> {
@@ -412,7 +446,7 @@ impl Settings {
             return Ok(defaults());
         };
         let state = if let Ok(old) = serde_json::from_slice::<Profiles>(&bytes) {
-            let mut state = defaults();
+            let mut state = legacy_defaults();
             let mut seen = Vec::new();
             for p in old.profiles {
                 if seen.contains(&p.config.provider) {

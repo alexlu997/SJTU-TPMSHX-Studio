@@ -8,10 +8,6 @@
 .rp-composer select[data-policy]:hover:not(:disabled),.rp-composer select[data-policy]:open {background:var(--bg-hover);border-color:var(--border-divider);color:var(--text-primary)}
 .rp-composer select[data-policy]:disabled {color:var(--text-muted);opacity:.6;cursor:default}
 .rp-composer select[data-policy]:focus-visible {outline:2px solid var(--accent-focus);outline-offset:1px}
-.rp-composer select[data-reasoning-effort] {height:30px;min-width:92px;padding:0 9px;border:1px solid transparent;border-radius:var(--radius-control);background:transparent;color:var(--text-secondary);font:13px var(--font-sans);cursor:pointer}
-.rp-composer select[data-reasoning-effort]:hover:not(:disabled),.rp-composer select[data-reasoning-effort]:open {background:var(--bg-hover);border-color:var(--border-divider);color:var(--text-primary)}
-.rp-composer select[data-reasoning-effort]:disabled {color:var(--text-muted);opacity:.6;cursor:default}
-.rp-composer select[data-reasoning-effort]:focus-visible {outline:2px solid var(--accent-focus);outline-offset:1px}
 .rp-refer {border:none;background:transparent;color:var(--text-secondary);font:13px var(--font-sans);cursor:pointer;position:relative;display:flex;gap:6px;align-items:center;height:30px;padding:0 8px;border-radius:var(--radius-control);transition:background-color .14s,color .14s}
 .rp-refer select {position:absolute;inset:0;width:100%;height:100%;border-radius:var(--radius-control);opacity:0;cursor:pointer}
 .rp-refer:hover:not(:has(select:disabled)),.rp-refer:focus-within {background:var(--bg-hover);color:var(--text-primary)}
@@ -34,18 +30,60 @@
 .memory-confirm span {margin-right:auto}
 .memory-warn,.memory-err {margin:0;font-size:12px;color:var(--err)}
 .memory-ok {margin:0;font-size:12px;color:var(--ok)}
-.rp-model-select {display:flex;align-items:center;border-radius:7px}
-.rp-model-select:has(select) {background:var(--surface-muted)}
-.rp-model-select label {display:flex;align-items:center;padding:0 7px 0 4px;position:relative;height:31px;border-radius:0 7px 7px 0;cursor:pointer;transition:background-color .14s}
-.rp-model-select label:hover {background:var(--bg-hover)}
-.rp-model-select label select {position:absolute;inset:0;width:100%;height:100%;border-radius:0 7px 7px 0;opacity:0;cursor:pointer}
-.rp-model-select label svg.lucide {width:13px}
+.rp-model-select {display:flex;align-items:center;min-width:0;max-width:100%}
+.rp-model-pill {display:inline-flex;align-items:center;gap:6px;height:31px;max-width:min(340px,46vw);padding:0 9px 0 10px;border:1px solid transparent;border-radius:999px;background:var(--surface-muted);color:var(--text-primary);font:13px var(--font-sans);cursor:pointer;transition:background-color .14s,border-color .14s,box-shadow .14s}
+.rp-model-pill:hover:not(:disabled),.rp-model-pill[data-open] {background:#e5edf7;border-color:var(--border-panel)}
+.rp-model-pill i {width:7px;height:7px;border-radius:50%;background:#159365;flex:none}
+.rp-pill-name {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--text-primary)}
+.rp-pill-effort {font-style:normal;flex:none;color:var(--text-muted);font-weight:500;font-size:12.5px}
+.rp-pill-chevron {width:13px;height:13px;color:var(--text-muted);flex:none;transition:transform .16s ease,color .14s ease}
+.rp-model-pill[data-open] .rp-pill-chevron {transform:rotate(180deg);color:var(--accent-focus)}
+.rp-model-popover {position:fixed;z-index:40;width:272px;padding:12px 14px 8px;border:1px solid var(--border-panel);border-radius:14px;background:var(--surface-input);color:var(--text-primary);box-shadow:var(--shadow-menu);display:grid;gap:8px}
+.rp-effort-head {display:grid;justify-items:center;gap:2px;padding-top:2px}
+.rp-effort-title {font-size:18px;line-height:1.25;font-weight:650;color:var(--accent-focus);letter-spacing:-.01em}
+.rp-effort-model {height:24px;padding:0 6px;gap:2px;font-size:12.5px;color:var(--text-secondary);border-radius:6px}
+.rp-effort-model:hover {background:var(--bg-hover);color:var(--text-primary)}
+.rp-effort-slider {position:relative;height:30px;margin-top:4px;user-select:none}
+.rp-effort-track {position:relative;height:30px;border-radius:999px;background:#e6ecf4;box-shadow:inset 0 0 0 1px #d5dfe9}
+.rp-effort-fill {position:absolute;left:0;top:0;bottom:0;border-radius:999px;background:linear-gradient(90deg,var(--accent-main),var(--accent-focus));width:calc(30px + (100% - 30px) * var(--effort-ratio));transition:width .18s cubic-bezier(.22,1,.36,1)}
+.rp-effort-dot {position:absolute;top:50%;left:calc(15px + (100% - 30px) * var(--dot-ratio));width:4.5px;height:4.5px;border-radius:50%;background:#99a8bc;transform:translate(-50%,-50%)}
+.rp-effort-dot.filled {background:rgba(255,255,255,.62)}
+.rp-effort-thumb {position:absolute;top:50%;left:calc(15px + (100% - 30px) * var(--effort-ratio));width:26px;height:26px;border-radius:50%;background:#fff;border:1px solid rgba(20,32,51,.12);box-shadow:0 1px 4px rgba(15,23,42,.2),0 0 0 1px rgba(255,255,255,.7) inset;transform:translate(-50%,-50%);transition:left .18s cubic-bezier(.22,1,.36,1),box-shadow .14s ease}
+.rp-effort-slider.dragging .rp-effort-fill,.rp-effort-slider.dragging .rp-effort-thumb {transition:none}
+.rp-effort-slider input[type=range] {position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+.rp-effort-slider:has(input:focus-visible) .rp-effort-track {outline:2px solid var(--accent-focus);outline-offset:2px}
+.rp-effort-slider:hover .rp-effort-thumb {box-shadow:0 2px 6px rgba(15,23,42,.26),0 0 0 1px rgba(255,255,255,.8) inset}
+.rp-effort-scale {display:flex;justify-content:space-between;padding:0 4px;font-size:11px;color:var(--text-muted);margin-top:-4px}
+.rp-model-popover .rp-effort-note {margin:0;font-size:11.5px;line-height:1.45;color:var(--text-muted);text-align:center}
+.rp-model-popover .rp-effort-note code {font-family:var(--font-mono);color:var(--text-secondary)}
+.rp-model-popover .rp-effort-warn {margin:0;display:flex;align-items:center;justify-content:center;gap:6px;padding:5px 8px;border-radius:6px;background:#fff5e6;color:var(--warn);font-size:11.5px;line-height:1.4}
+.rp-effort-warn button {height:22px;padding:0 6px;font-size:11.5px;color:var(--accent-focus);font-weight:600}
+.rp-model-list-head {display:flex;align-items:center;gap:6px;min-height:26px}
+.rp-model-list-head strong {font-size:13px;color:var(--text-primary)}
+.rp-popover-back {height:26px;padding:0 6px 0 3px;gap:2px;font-size:12px;color:var(--text-secondary)}
+.rp-model-list {max-height:240px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--border-panel) transparent;display:grid;gap:8px;margin-inline:-4px;padding-inline:4px}
+.rp-model-group {display:grid;gap:2px}
+.rp-model-group small {display:block;padding:2px 8px;font-size:11px;font-weight:600;color:var(--text-muted)}
+.rp-model-option {width:100%;height:32px;padding:0 8px;justify-content:flex-start;gap:6px;border-radius:7px;font-size:13px;color:var(--text-primary)}
+.rp-model-option.active {background:var(--accent-soft);color:var(--accent-focus);font-weight:550}
+.rp-model-option-name {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rp-model-option-tag {font-style:normal;flex:none;padding:1px 5px;border-radius:4px;background:var(--surface-muted);color:var(--text-secondary);font-size:10.5px}
+.rp-model-option.active .rp-model-option-tag {background:#ffffffb0;color:var(--accent-focus)}
+.rp-model-option-check {margin-left:auto;color:var(--accent-focus);flex:none}
+.rp-popover-foot {border-top:1px solid var(--border-divider);padding-top:6px;margin-top:2px}
+.rp-popover-settings {width:100%;height:30px;justify-content:flex-start;padding:0 8px;font-size:12.5px;color:var(--text-secondary)}
+@media (width < 1120px) {
+  .rp-model-pill {max-width:min(240px,38vw)}
+}
+@media (prefers-reduced-motion: reduce) {
+  .rp-pill-chevron,.rp-effort-fill,.rp-effort-thumb {transition:none}
+}
 @supports (appearance: base-select) {
   .rp-composer select[data-policy]::picker(select) {min-width:132px}
-  .rp-refer select,.rp-model-select label select {opacity:1;color:transparent;background:transparent;border:none;padding:0;min-width:0}
-  .rp-refer select:focus-visible,.rp-model-select label select:focus-visible {outline:2px solid var(--accent-focus);outline-offset:1px}
-  .rp-refer select::picker-icon,.rp-model-select label select::picker-icon {display:none}
-  .rp-refer select::picker(select),.rp-model-select label select::picker(select) {min-width:224px}
+  .rp-refer select {opacity:1;color:transparent;background:transparent;border:none;padding:0;min-width:0}
+  .rp-refer select:focus-visible {outline:2px solid var(--accent-focus);outline-offset:1px}
+  .rp-refer select::picker-icon {display:none}
+  .rp-refer select::picker(select) {min-width:224px}
 }
 .rp-chips {margin-bottom:6px}
 .rp-chips button {height:24px;color:var(--accent-focus);background:#edf4ff}

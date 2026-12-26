@@ -119,7 +119,7 @@ def chats(ui, runs, report):
     ui.until("q('[data-model]').value===''")
     add_model(ui, 'deepseek-chat')
     password(ui, INPUT)
-    ui.until("!q('dialog')&&text('[data-settings=model]').includes('DeepSeek')")
+    ui.until("!q('dialog')&&text('[data-model-pill]').includes('DeepSeek')")
     ui.js("q('[data-create]').click()")
     ui.until(ROOM+"&&!q('.comparison')")
     for n in [1, 2]:
@@ -161,7 +161,7 @@ def main():
     report = dict(shots=[], boundaries=offline_case('signed_and_unavailable'))
     try:
         docs, runs = seeds(ui)
-        assert ui.js("!q('.rp-model-select select')")
+        assert ui.js("!q('[data-model-pill]')&&!q('.rp-model-select select')")
         pick(ui, runs[1])
         for n in (2, 3, 4):
             pick(ui, runs[n])

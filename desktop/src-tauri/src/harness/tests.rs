@@ -110,6 +110,7 @@ fn completion_and_thinking() {
         .unwrap()
         .service
         .clone();
+    other.protocol = Protocol::OpenaiChatCompletions;
     other.models.push(crate::harness::profile::Model {
         id: "gpt-4o".into(),
         display_name: "gpt-4o".into(),
@@ -308,7 +309,15 @@ fn settings_and_vault() {
     let root = paths().v1.join("profiles-test");
     std::fs::create_dir_all(&root).unwrap();
     let mut state = Settings::load(&root).unwrap();
-    // Fresh built-in services start with no hardcoded model list until fetched or added.
+    // Fresh built-in services start with no hardcoded model list; OpenAI defaults to Responses.
+    assert_eq!(
+        state.find("openai").unwrap().service.protocol,
+        Protocol::OpenaiResponses
+    );
+    assert_eq!(
+        state.find("deepseek").unwrap().service.protocol,
+        Protocol::OpenaiChatCompletions
+    );
     for builtin_id in ["openai", "deepseek"] {
         let entry = state.find(builtin_id).unwrap();
         assert!(entry.service.models.is_empty() && entry.service.model.is_empty());
@@ -1208,6 +1217,21 @@ fn reasoning_effort_protocol_and_validation() {
         serde_json::from_value(json!({"id":"o3-mini","display_name":"o3-mini","reasoning":true}))
             .unwrap();
     assert!(legacy.reasoning_effort.is_none());
+
+    // Built-in OpenAI on Chat Completions blocks GPT-6.3 Astra tool turns and max effort pre-turn.
+    let mut conflict = s_oai.clone();
+    conflict.protocol = Protocol::OpenaiChatCompletions;
+    conflict.models[0].reasoning_effort = Some("high".into());
+    assert!(conflict.check_turn_protocol().is_err());
+    conflict.models[0].id = "gpt-6.2-astra".into();
+    conflict.model = "gpt-6.2-astra".into();
+    assert!(conflict.check_turn_protocol().is_ok());
+    conflict.models[0].reasoning_effort = Some("max".into());
+    assert!(conflict.check_turn_protocol().is_err());
+    // Custom gateways are not blocked by the built-in OpenAI protocol guard.
+    conflict.provider_id = "custom".into();
+    conflict.base_url = "https://models.example.org/v1".into();
+    assert!(conflict.check_turn_protocol().is_ok());
 }
 
 #[test]
@@ -1476,6 +1500,10 @@ fn safe_legacy_migration() {
         .unwrap();
     let updated = Settings::load(&root).unwrap();
     assert!(updated.find("custom").unwrap().unlock(&root).is_ok());
+    assert_eq!(
+        updated.find("openai").unwrap().service.protocol,
+        Protocol::OpenaiChatCompletions
+    );
     assert_eq!(updated.services.len(), 3);
     let mut blank = updated.find("custom").unwrap().service.clone();
     blank.models.clear();

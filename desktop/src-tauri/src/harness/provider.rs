@@ -59,6 +59,9 @@ pub fn turn(
     req: &TurnRequest<'_>,
     emit: &mut dyn FnMut(&str),
 ) -> Reply<Answer> {
+    if req.tools_enabled {
+        s.check_turn_protocol()?;
+    }
     let responses = s.protocol == Protocol::OpenaiResponses;
     let mut payload = json!({"model": s.model, "stream": true});
     if req.tools_enabled {

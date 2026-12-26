@@ -24,48 +24,64 @@ export function isNonChatModel(id:string){
 export function guessReasoning(id:string){
   return id==='deepseek-reasoner'||REASONING_RE.test(id)
 }
-export type EffortOption={value:''|ReasoningEffort;label:string}
-export function effortOptions(providerId:string,modelId:string,current?:ReasoningEffort):EffortOption[]{
+export type EffortStop={value:ReasoningEffort;label:string;short:string}
+export type EffortProfile={stops:EffortStop[];defaultValue:ReasoningEffort}
+export function effortProfile(providerId:string,protocol:Service['protocol'],modelId:string):EffortProfile{
   const id=modelId.toLowerCase()
-  let base:EffortOption[]
   if(providerId==='deepseek'||/^deepseek/.test(id)){
-    base=[
-      {value:'',label:'默认'},
-      {value:'none',label:'关闭 (none)'},
-      {value:'low',label:'low'},
-      {value:'high',label:'high'},
-      {value:'max',label:'max'},
+    return {
+      defaultValue:'high',
+      stops:[
+        {value:'low',label:'Low',short:'Low'},
+        {value:'high',label:'High',short:'High'},
+        {value:'max',label:'Max',short:'Max'},
+      ]
+    }
+  }
+  if(/(?:^|[-_/:.])gpt-6(?:$|[-_.:])|astra/.test(id)){
+    const chatOnly=providerId==='openai'&&protocol==='openai_chat_completions'
+    const stops:EffortStop[]=[
+      {value:'low',label:'Light',short:'Light'},
+      {value:'medium',label:'Medium',short:'Medium'},
+      {value:'high',label:'High',short:'High'},
+      {value:'xhigh',label:'Extra High',short:'Extra High'},
     ]
-  }else if(/(?:^|[-_/:.])gpt-6(?:$|[-_.:])|astra/.test(id)){
-    base=[
-      {value:'',label:'默认'},
-      {value:'low',label:'light (low)'},
-      {value:'medium',label:'medium'},
-      {value:'high',label:'high'},
-      {value:'xhigh',label:'xhigh'},
-      {value:'max',label:'max'},
-    ]
-  }else if(/(?:^|[-_/:.])o[134](?:$|[-_.:])/.test(id)){
-    base=[
-      {value:'',label:'默认'},
-      {value:'low',label:'low'},
-      {value:'medium',label:'medium'},
-      {value:'high',label:'high'},
-    ]
-  }else{
-    base=[
-      {value:'',label:'默认'},
-      {value:'none',label:'关闭 (none)'},
-      {value:'minimal',label:'minimal'},
-      {value:'low',label:'low'},
-      {value:'medium',label:'medium'},
-      {value:'high',label:'high'},
-      {value:'xhigh',label:'xhigh'},
-      {value:'max',label:'max'},
+    if(!chatOnly)stops.push({value:'max',label:'Max',short:'Max'})
+    return {defaultValue:'medium',stops}
+  }
+  if(/(?:^|[-_/:.])o[134](?:$|[-_.:])/.test(id)){
+    return {
+      defaultValue:'medium',
+      stops:[
+        {value:'low',label:'Low',short:'Low'},
+        {value:'medium',label:'Medium',short:'Medium'},
+        {value:'high',label:'High',short:'High'},
+      ]
+    }
+  }
+  return {
+    defaultValue:'medium',
+    stops:[
+      {value:'low',label:'Light',short:'Light'},
+      {value:'medium',label:'Medium',short:'Medium'},
+      {value:'high',label:'High',short:'High'},
+      {value:'xhigh',label:'Extra High',short:'Extra High'},
+      {value:'max',label:'Max',short:'Max'},
     ]
   }
-  if(current&&!base.some(o=>o.value===current))return [...base,{value:current,label:current}]
-  return base
+}
+export function resolveEffort(profile:EffortProfile,saved?:ReasoningEffort){
+  const fallback=Math.max(0,profile.stops.findIndex(s=>s.value===profile.defaultValue))
+  if(!saved)return {index:fallback,stop:profile.stops[fallback],specified:false,legacyConflict:undefined as ReasoningEffort|undefined}
+  const idx=profile.stops.findIndex(s=>s.value===saved)
+  if(idx>=0)return {index:idx,stop:profile.stops[idx],specified:true,legacyConflict:undefined as ReasoningEffort|undefined}
+  return {index:fallback,stop:profile.stops[fallback],specified:false,legacyConflict:saved}
+}
+export function needsResponsesProtocol(service?:Service,model?:Model){
+  if(!service||service.provider_id!=='openai'||service.protocol!=='openai_chat_completions')return false
+  const id=(model?.id??service.model).toLowerCase()
+  const effort=model?model.reasoning_effort:service.models.find(m=>m.id===service.model)?.reasoning_effort
+  return id.startsWith('gpt-6.3-astra')||effort==='max'
 }
 export function isModelReasoning(service?:Service,model?:Model){
   return !!service&&(!!model?.reasoning||service.model==='deepseek-reasoner')

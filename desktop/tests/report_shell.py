@@ -60,7 +60,7 @@ def check_clean(data, extra=()):
 
 
 def audit(ui, report, extra=()):
-    ui.until("q('[data-settings=model]:enabled')&&records.length%2===0")
+    ui.until("q('[data-model-pill]:enabled,[data-settings=model]:enabled')&&records.length%2===0")
     result = ui.js("rpc('report_profiles',{action:'read'})")
     assert result['transport'] == [0, 0]
     ui.until('records.length>0&&records.length%2===0')
@@ -88,6 +88,14 @@ def password(ui, key):
     assert ui.js("!q('[data-secret]')?.value")
 
 
+def open_settings(ui):
+    if ui.js("!!q('[data-model-pill]')"):
+        ui.js("q('[data-model-pill]').click()")
+        ui.until("q('[data-settings=model]')")
+    ui.js("q('[data-settings=model]').click()")
+    ui.until("q('dialog[open]')")
+
+
 def add_model(ui, model_id, *, reasoning=False):
     ui.js("q('[data-add-model]').click()")
     ui.until("q('[data-model-id]')")
@@ -99,16 +107,15 @@ def add_model(ui, model_id, *, reasoning=False):
 
 
 def credentials(ui, report):
-    ui.js("q('[data-settings=model]').click()")
-    ui.until("q('dialog[open]')")
+    open_settings(ui)
     ui.js("q('[data-provider=deepseek]').click()")
     ui.until("q('[data-model]').value===''")
     add_model(ui, 'deepseek-chat')
     add_model(ui, 'deepseek-reasoner', reasoning=True)
     ui.js("q('[data-model]').value='deepseek-reasoner';q('[data-model]').dispatchEvent(new Event('change',{bubbles:true}))")
     password(ui, INPUT)
-    ui.until("!q('dialog')&&text('[data-settings=model]').includes('DeepSeek')")
-    ui.js("q('[data-settings=model]').click()")
+    ui.until("!q('dialog')&&text('[data-model-pill]').includes('DeepSeek')")
+    open_settings(ui)
     ui.until("q('[data-delete-key]')")
     assert ui.js("text('[data-mask]')").endswith(INPUT[-4:])
     shot(ui, report, '03-report-modal-deepseek-1300')
@@ -377,7 +384,7 @@ def faults(app, lab, ids, report):
     try:
         ui.until("document.querySelectorAll('[data-health=ok]').length===3")
         assert db.exists()
-        ui.until("text('[data-settings=model]').includes('DeepSeek')")
+        ui.until("text('[data-model-pill]').includes('DeepSeek')")
         switch(ui, 'workbench')
         ui.until("q('[data-run]')")
         ui.js("q('[data-run=\\\"1\\\"]').click()")

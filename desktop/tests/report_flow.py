@@ -9,7 +9,7 @@ import installed_checks as win
 from case_editor import resize
 from case_roundtrip import capture
 from report_shell import (INPUT, OTHER, add_model, audit, check_clean, environment,
-                          history_state, password, start, switch)
+                          history_state, open_settings, password, start, switch)
 from verify_kit import HERE, REPORTS, SOURCE, copy_stage, inventory, sha
 from workspace_lab import Lab
 
@@ -70,7 +70,7 @@ def select(ui, selector, value):
 
 
 def modal(ui):
-    ui.js("q('[data-settings=model]').click()")
+    open_settings(ui)
     ui.until("q('.rp-modal [data-secret]')")
 
 
@@ -131,7 +131,7 @@ def configure(ui, report):
     ui.js("q('[aria-label=隐藏密钥]').click()")
     assert ui.js("!q('.rp-tabs,[data-builtin]')&&!text('.rp-picked').includes('编辑')")
     password(ui, INPUT)
-    ui.until("!q('dialog')&&text('[data-settings=model]').includes('deepseek-reasoner')")
+    ui.until("!q('dialog')&&text('[data-model-pill]').includes('deepseek-reasoner')")
     modal(ui)
     assert ui.js("text('[data-mask]')").endswith(INPUT[-4:])
     snap(ui, report, '02-dsh-settings-simplified')
@@ -177,12 +177,17 @@ def configure(ui, report):
     ui.js("q('[data-provider=deepseek]').click()")
     assert ui.js("q('[data-model] option[value=test-pro]')&&!q('[data-model] option[value=test-llm]')")
     ui.js("q('[data-save-service]').click()")
-    ui.until("!q('dialog')&&text('[data-settings=model]').includes('deepseek-reasoner')")
+    ui.until("!q('dialog')&&text('[data-model-pill]').includes('deepseek-reasoner')")
     assert ui.js("window.transfers") == 4
-    # The quick selector must retain the active endpoint and the stored key.
+    # The unified model/effort popover must retain the active endpoint and stored key.
     for model in ['test-pro', 'deepseek-reasoner']:
-        select(ui, '.rp-model-select select', json.dumps(['deepseek', model], separators=(',', ':')))
-        ui.until(ROOM+f"&&text('[data-settings=model]').includes('{model}')")
+        ui.js("q('[data-model-pill]').click()")
+        ui.until("q('[data-model-popover]')")
+        if ui.js("!!q('[data-open-models]')"):
+            ui.js("q('[data-open-models]').click()")
+        ui.until(f"q('[data-switch-model=\"deepseek:{model}\"]')")
+        ui.js(f"q('[data-switch-model=\"deepseek:{model}\"]').click()")
+        ui.until(ROOM+f"&&text('[data-model-pill]').includes('{model}')")
     assert ui.js("window.transfers") == 4
     report.update(masked=True, keySubmissions=4, rotated=True, deleted=True, customApis=2, modelSelection=True)
     audit(ui, report, [*FAKES, HIDDEN])
@@ -443,9 +448,10 @@ def check_policy(report):
 
     try:
         modal(ui)
+        select(ui, '[data-protocol]', 'openai_chat_completions')
         add_model(ui, 'gpt-test')
         password(ui, OTHER)
-        ui.until("!q('dialog')&&text('[data-settings=model]').includes('OpenAI')")
+        ui.until("!q('dialog')&&text('[data-model-pill]').includes('OpenAI')")
         modal(ui)
         ui.js("q('[data-fetch]').click()")
         ui.until("text('dialog [role=alert]').includes('测试工作区未提供离线响应')")

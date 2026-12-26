@@ -329,6 +329,7 @@ impl Turn<'_> {
         if self.entry.service.model.is_empty() {
             return Err("请先选择模型".into());
         }
+        self.entry.service.check_turn_protocol()?;
         context::input(&msg.text)?;
         if msg.references.len() > 8
             || msg.references.iter().enumerate().any(|(i, r)| {

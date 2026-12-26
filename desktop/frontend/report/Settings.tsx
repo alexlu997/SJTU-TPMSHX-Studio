@@ -2,7 +2,7 @@ import {useEffect,useMemo,useRef,useState} from 'react'
 import {Check,Download,Eye,EyeOff,Plus,Search,Settings2,X} from 'lucide-react'
 import {invoke} from '@tauri-apps/api/core'
 import {settings} from '../bridge'
-import {addModels,builtin,credential,customService,effortOptions,guessReasoning,isNonChatModel,type Model,type ReasoningEffort,type Service,type Settings as Data} from './state'
+import {addModels,builtin,credential,customService,effortProfile,guessReasoning,isNonChatModel,needsResponsesProtocol,resolveEffort,type Model,type Service,type Settings as Data} from './state'
 
 type Props={data:Data;update:(p:Data)=>void;close:()=>void}
 const blank:Model={id:'',display_name:'',reasoning:false}
@@ -156,10 +156,32 @@ export function Settings({data,update,close}:Props){
         {editing?<div className="rp-add-model">
           <label>模型 ID<input data-model-id value={editing.id} onChange={e=>edit({...editing,id:e.target.value})}/></label>
           <label>模型别名<input data-model-name value={editing.display_name} placeholder="可选，默认使用模型 ID" onChange={e=>edit({...editing,display_name:e.target.value})}/></label>
-          {editing.reasoning&&<label>思考强度<select data-model-effort value={editing.reasoning_effort??''}
-            onChange={e=>edit({...editing,reasoning_effort:(e.target.value||undefined) as ReasoningEffort|undefined})}>
-            {effortOptions(id,editing.id,editing.reasoning_effort).map(o=><option key={o.value} value={o.value}>{o.label}</option>)}
-          </select></label>}
+          {editing.reasoning&&(()=>{
+            const prof=effortProfile(id,s.protocol,editing.id)
+            const res=resolveEffort(prof,editing.reasoning_effort)
+            const warn=needsResponsesProtocol(s,editing)
+            return <div className="rp-effort-edit">
+              <span>思考强度</span>
+              <div className="rp-effort-edit-col">
+                <div className="rp-effort-segs" role="group" aria-label="思考强度">
+                  {prof.stops.map(stop=>{
+                    const pinned=editing.reasoning_effort===stop.value
+                    const natural=!editing.reasoning_effort&&stop.value===prof.defaultValue
+                    return <button type="button" key={stop.value} data-effort-stop={stop.value}
+                      aria-pressed={pinned} data-natural-default={natural?'true':undefined}
+                      onClick={()=>edit({...editing,reasoning_effort:stop.value})}>{stop.short}</button>
+                  })}
+                </div>
+                <div className="rp-effort-edit-meta">
+                  {editing.reasoning_effort?<>
+                    <small>{res.legacyConflict?`原配置「${res.legacyConflict}」不适用当前协议`:`已固定（协议值 ${editing.reasoning_effort}）`}</small>
+                    <button type="button" data-clear-effort onClick={()=>edit({...editing,reasoning_effort:undefined})}>清除指定</button>
+                  </>:<small>当前未指定（由服务端默认 {res.stop.label}），点击档位可固定</small>}
+                </div>
+                {warn&&<small className="rp-effort-edit-warn">GPT-6.3 Astra 与 max 强度需将上方 API 协议切换为 OpenAI Responses</small>}
+              </div>
+            </div>
+          })()}
           <div><label><input data-thinking type="checkbox" checked={editing.reasoning} onChange={e=>edit({
               ...editing,reasoning:e.target.checked,reasoning_effort:e.target.checked?editing.reasoning_effort:undefined
             })}/>推理/思考模型</label>
