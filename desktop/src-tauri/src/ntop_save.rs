@@ -4,7 +4,7 @@ use crate::{
     save,
     study::{self, fail, ok},
     workspace::{self, paths},
-    Session,
+    RecoverLock, Session,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -455,7 +455,7 @@ async fn verified_target(task: Value) -> bool {
 }
 
 pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
-    let pending = session.exports.lock().unwrap().pending.clone();
+    let pending = session.exports.recover_lock().pending.clone();
     if !w.study_ops.iter().any(|x| x == "study.publish_ack") {
         return if pending.is_some() {
             Err(engine_error())
@@ -468,7 +468,7 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
         return Err(engine_error());
     }
     if let Some(p) = pending {
-        if session.sweep.lock().unwrap().study.as_ref() != Some(&p.owner) {
+        if session.sweep.recover_lock().study.as_ref() != Some(&p.owner) {
             return Err(engine_error());
         }
         let query = json!({"v":1,"op":"status","job":p.snap["job"]});
@@ -488,7 +488,7 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
             }
             confirm(w, &p.confirmation).await?;
         }
-        session.exports.lock().unwrap().pending = None;
+        session.exports.recover_lock().pending = None;
         return Ok(());
     }
     if caps["data"]["owner"] != "publishing" {
@@ -550,7 +550,7 @@ pub async fn publish(
     let outcome = match result {
         Ok(Ok(intent)) => {
             if let Ok(reveal) = token() {
-                session.exports.lock().unwrap().published.insert(
+                session.exports.recover_lock().published.insert(
                     intent.job["request_id"].as_str().unwrap().into(),
                     (generation, reveal, intent),
                 );
@@ -566,8 +566,7 @@ pub async fn publish(
             };
             session
                 .exports
-                .lock()
-                .unwrap()
+                .recover_lock()
                 .failures
                 .insert(snap["job"]["request_id"].as_str().unwrap().into(), code);
             "aborted"
@@ -575,7 +574,7 @@ pub async fn publish(
         _ => "unknown",
     };
     let confirmation = ack(&snap, outcome);
-    session.exports.lock().unwrap().pending = Some(Pending {
+    session.exports.recover_lock().pending = Some(Pending {
         owner: owner.clone(),
         snap,
         confirmation: confirmation.clone(),
@@ -583,18 +582,18 @@ pub async fn publish(
     // Reconnection locks the Worker before the publication guard.
     drop(permit);
     let mut w = session.current(generation).await?;
-    if session.sweep.lock().unwrap().study.as_ref() != Some(owner) {
+    if session.sweep.recover_lock().study.as_ref() != Some(owner) {
         return Err(engine_error());
     }
     confirm(&mut w, &confirmation).await?;
-    session.exports.lock().unwrap().pending = None;
+    session.exports.recover_lock().pending = None;
     Ok(())
 }
 
 pub fn merge(session: &Session, generation: u32, value: &mut Value) {
     if value["data"]["kind"] == "export" && value["data"]["state"] == "failed" {
         if let Some(id) = value["data"]["job"]["request_id"].as_str() {
-            if let Some(code) = session.exports.lock().unwrap().failures.get(id) {
+            if let Some(code) = session.exports.recover_lock().failures.get(id) {
                 value["data"]["error"] = study::error(code);
             }
         }
@@ -606,7 +605,7 @@ pub fn merge(session: &Session, generation: u32, value: &mut Value) {
     let Some(id) = job["request_id"].as_str() else {
         return;
     };
-    let live = session.exports.lock().unwrap().published.get(id).cloned();
+    let live = session.exports.recover_lock().published.get(id).cloned();
     let receipt = if let Some((g, token, intent)) = live.filter(|(_, _, i)| i.job == *job) {
         Some(intent.receipt((g == generation).then_some(token.as_str())))
     } else {
@@ -675,7 +674,7 @@ pub async fn ntop_save(
     let Ok(_dialog) = session.dialog.try_lock() else {
         return Ok(fail("busy"));
     };
-    if let Some(old) = session.exports.lock().unwrap().cancelled.get(rid) {
+    if let Some(old) = session.exports.recover_lock().cancelled.get(rid) {
         return Ok(if old == &request {
             ok(Value::Null)
         } else {
@@ -699,7 +698,7 @@ pub async fn ntop_save(
             drop(w);
             return study::start(app.clone(), generation, req, None).await;
         }
-        let gate = session.sweep.lock().unwrap();
+        let gate = session.sweep.recover_lock();
         if gate.closing {
             return Ok(fail("closing"));
         }
@@ -714,8 +713,7 @@ pub async fn ntop_save(
         Ok(Ok(None)) => {
             session
                 .exports
-                .lock()
-                .unwrap()
+                .recover_lock()
                 .cancelled
                 .insert(rid.into(), request);
             return Ok(ok(Value::Null));
@@ -741,8 +739,7 @@ pub async fn ntop_reveal(app: tauri::AppHandle, generation: u32, request: Value)
     }
     let intent = session
         .exports
-        .lock()
-        .unwrap()
+        .recover_lock()
         .published
         .values()
         .find(|(g, t, _)| *g == generation && request["reveal_token"] == *t)
@@ -786,6 +783,20 @@ pub async fn ntop_reveal(app: tauri::AppHandle, generation: u32, request: Value)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn poisoned_export_lock_preserves_failure_receipts() {
+        let session = Session::default();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut exports = session.exports.recover_lock();
+            exports.failures.insert("r".into(), "stale_source");
+            panic!("interrupted publication");
+        }));
+        assert!(session.exports.is_poisoned());
+        let mut reply = json!({"data":{"kind":"export","state":"failed","job":{"request_id":"r"}}});
+        merge(&session, 1, &mut reply);
+        assert_eq!(reply["data"]["error"], study::error("stale_source"));
+    }
+
     #[test]
     fn only_a_settled_matching_ack_or_status_confirms_publication() {
         let job = json!({"job_id":"j","request_id":"r"});

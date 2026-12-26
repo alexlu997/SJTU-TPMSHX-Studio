@@ -357,7 +357,7 @@ pub fn generation_ok(session: &Session, generation: u32) -> bool {
 }
 
 fn reserve(session: &Session, lease: &Lease) -> Result<(), &'static str> {
-    let mut gate = session.sweep.guard();
+    let mut gate = session.sweep.recover_lock();
     if gate.closing {
         return Err("closing");
     }
@@ -368,7 +368,7 @@ fn reserve(session: &Session, lease: &Lease) -> Result<(), &'static str> {
     Ok(())
 }
 fn release(session: &Session, lease: &Lease) {
-    let mut gate = session.sweep.guard();
+    let mut gate = session.sweep.recover_lock();
     if !gate.retiring_study && gate.study.as_ref().is_some_and(|s| lease.owns(s)) {
         gate.study = None
     }
@@ -403,7 +403,7 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
     let mut w = session.current(generation).await?;
     let mut result = rpc(&mut w, op, &request).await?;
     if op == "study.caps" && result["ok"] == true {
-        let gate = session.sweep.guard();
+        let gate = session.sweep.recover_lock();
         let owner = if gate.closing {
             "closing"
         } else if gate.is_active() {
@@ -422,7 +422,7 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
         && result["data"]["kind"] != "export"
     {
         let job = &result["data"]["job"];
-        let mut gate = session.sweep.guard();
+        let mut gate = session.sweep.recover_lock();
         if !gate.retiring_study
             && gate.study.as_ref().is_some_and(|a| {
                 a.generation == generation
@@ -437,7 +437,7 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
         && request["action"] == "cancel"
         && result["data"]["cancel_requested"] == true
     {
-        let active = session.sweep.guard().study.clone();
+        let active = session.sweep.recover_lock().study.clone();
         if let Some(owner) = active.filter(|a| {
             a.cancellable
                 && a.generation == generation
@@ -480,7 +480,7 @@ pub async fn start(
                 return;
             }
         };
-        let owned = session.sweep.guard().study.as_ref() == Some(&lease);
+        let owned = session.sweep.recover_lock().study.as_ref() == Some(&lease);
         ntop_save::merge(&session, generation, &mut first);
         if !owned || first["ok"] != true || first["data"]["settled"] != false {
             if owned {
@@ -534,7 +534,7 @@ async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value
     }
     if session
         .exports
-        .guard()
+        .recover_lock()
         .cancelled
         .contains_key(&lease.request)
     {
@@ -562,7 +562,7 @@ async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value
             };
         }
     }
-    if session.sweep.guard().closing {
+    if session.sweep.recover_lock().closing {
         return Ok(fail("closing"));
     }
     let result = rpc(&mut w, "study.submit", req).await?;
@@ -571,7 +571,7 @@ async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value
         if job["request_id"] != lease.request || !job["job_id"].as_str().is_some_and(id) {
             return Err(OFFLINE.into());
         }
-        let mut gate = session.sweep.guard();
+        let mut gate = session.sweep.recover_lock();
         if gate.study.as_ref() != Some(lease) {
             return Err(OFFLINE.into());
         }
@@ -600,7 +600,7 @@ async fn drive(
         };
         delay = (delay * 2).min(ceiling);
         let mut w = session.current(lease.generation).await?;
-        if session.sweep.guard().study.as_ref() != Some(lease) {
+        if session.sweep.recover_lock().study.as_ref() != Some(lease) {
             return Ok(None);
         }
         let status = rpc(&mut w, "study.status", &request).await?;
@@ -620,7 +620,7 @@ async fn drive(
             let sid = w.study_session()?;
             let permit = session.publication.lock().await;
             {
-                let gate = session.sweep.guard();
+                let gate = session.sweep.recover_lock();
                 if gate.retiring_study || gate.study.as_ref() != Some(lease) {
                     return Ok(None);
                 }
@@ -638,7 +638,7 @@ async fn disconnect_for_recovery(session: &Session, owner: &Lease) {
     let mut slot = session.worker.lock().await;
     if !session
         .sweep
-        .guard()
+        .recover_lock()
         .study
         .as_ref()
         .is_some_and(|active| owner.owns(active))
@@ -651,7 +651,7 @@ async fn disconnect_for_recovery(session: &Session, owner: &Lease) {
 }
 
 pub async fn recover(session: &Session, worker: &mut Worker) -> Reply<()> {
-    let old = session.sweep.guard().study.clone();
+    let old = session.sweep.recover_lock().study.clone();
     let _permit = session.publication.lock().await;
     ntop_save::recover(session, worker).await?;
     if let Some(owner) = old {
@@ -665,7 +665,7 @@ pub async fn recover(session: &Session, worker: &mut Worker) -> Reply<()> {
 
 async fn retire(session: &Session, owner: &Lease) {
     {
-        let mut gate = session.sweep.guard();
+        let mut gate = session.sweep.recover_lock();
         if gate.retiring_study
             || !gate
                 .study
@@ -677,7 +677,7 @@ async fn retire(session: &Session, owner: &Lease) {
         gate.retiring_study = true;
     }
     session.force_terminate_generation(owner.generation).await;
-    let mut gate = session.sweep.guard();
+    let mut gate = session.sweep.recover_lock();
     if gate
         .study
         .as_ref()
@@ -688,7 +688,7 @@ async fn retire(session: &Session, owner: &Lease) {
     gate.retiring_study = false;
 }
 fn may_exit(session: &Session, owner: &Lease) -> bool {
-    let gate = session.sweep.guard();
+    let gate = session.sweep.recover_lock();
     let generation = session.active_generation.load(Ordering::Acquire);
     gate.closing
         && (generation == 0 || generation == owner.generation)
@@ -700,7 +700,7 @@ pub fn close(app: tauri::AppHandle, owner: Lease) {
         let cancel = async {
             let mut sent = false;
             loop {
-                let current = session.sweep.guard().study.clone();
+                let current = session.sweep.recover_lock().study.clone();
                 let Some(active) = current.filter(|s| owner.owns(s)) else {
                     return;
                 };
@@ -708,7 +708,7 @@ pub fn close(app: tauri::AppHandle, owner: Lease) {
                     let Ok(mut w) = session.current(active.generation).await else {
                         return;
                     };
-                    if session.sweep.guard().study.as_ref() != Some(&active) {
+                    if session.sweep.recover_lock().study.as_ref() != Some(&active) {
                         return;
                     }
                     let req = json!({"v":1,"op":"control","job":{"job_id":active.job,"request_id":active.request},"action":"cancel"});

@@ -200,6 +200,22 @@ class JobStore:
     def close(self):
         if self._index is not None:
             self._index.close()
+            self._index = None
+
+    def require_archive(self, job_id):
+        """Disable live exports without loading an evicted job from disk."""
+        job = self.jobs.get(job_id)
+        if job is not None and job.state == 'completed':
+            job.archive_required = True
+        if self._index is not None:
+            self._index.execute("UPDATE archived SET archive_required=1 WHERE id=? AND state='completed'", (job_id,))
+
+    def require_archive_all(self):
+        for job in self.jobs.values():
+            if job.state == 'completed':
+                job.archive_required = True
+        if self._index is not None:
+            self._index.execute("UPDATE archived SET archive_required=1 WHERE state='completed'")
 
     @staticmethod
     def _digest(job):
@@ -212,13 +228,14 @@ class JobStore:
         for job in terminal[:max(0, len(terminal) - self.terminal_limit)]:
             if self._index is None:
                 # A private temporary index can spill to disk. The lifecycle files remain authoritative.
-                self._index = sqlite3.connect('')
+                self._index = sqlite3.connect('', isolation_level=None)
                 self._index.execute('PRAGMA cache_size=-1024')
-                self._index.execute('CREATE TABLE archived (id TEXT PRIMARY KEY, key TEXT UNIQUE, digest BLOB, extra TEXT)')
+                self._index.execute('CREATE TABLE archived (id TEXT PRIMARY KEY, key TEXT UNIQUE, digest BLOB, '
+                                    'extra TEXT, state TEXT, archive_required INTEGER)')
             key = job.record['idempotency_key']
-            extra = compact([job.latest, job.runtime, job.returned_ns, job.ready_ns, job.archive_required])
-            self._index.execute('INSERT OR REPLACE INTO archived VALUES (?, ?, ?, ?)',
-                                (job.job_id, key, self._digest(job), extra))
+            extra = compact([job.latest, job.runtime, job.returned_ns, job.ready_ns])
+            self._index.execute('INSERT OR REPLACE INTO archived VALUES (?, ?, ?, ?, ?, ?)',
+                                (job.job_id, key, self._digest(job), extra, job.state, job.archive_required))
             del self.jobs[job.job_id]
             del self.keys[key]
 
@@ -228,14 +245,18 @@ class JobStore:
             return job
         if self._index is None:
             return None
-        row = self._index.execute('SELECT digest, extra FROM archived WHERE id=?', (job_id,)).fetchone()
+        row = self._index.execute('SELECT digest, extra, archive_required FROM archived WHERE id=?', (job_id,)).fetchone()
         if row is None:
             return None
         directory = self.root / job_id
-        job = Job(directory, read_json(directory / 'job.json'), replay=True)
-        if job.state not in TERMINAL or self._digest(job) != row[0]:
-            raise ProtocolError(-32000, 'job.not_found', 'Archived job changed', job_id=job_id)
-        job.latest, job.runtime, job.returned_ns, job.ready_ns, job.archive_required = json.loads(row[1])
+        try:
+            job = Job(directory, read_json(directory / 'job.json'), replay=True)
+            if job.state not in TERMINAL or self._digest(job) != row[0]:
+                raise ValueError('Invalid terminal job')
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+            raise ProtocolError(-32000, 'job.not_found', 'Archived job changed', job_id=job_id) from exc
+        job.latest, job.runtime, job.returned_ns, job.ready_ns = json.loads(row[1])
+        job.archive_required = bool(row[2])
         self.register(job)
         self.trim()
         return job

@@ -846,6 +846,7 @@ class HistoryStore:
         self._lock_cm = None
         self._conn: sqlite3.Connection | None = None
         self._resume_pins: dict[str, ExitStack] = {}
+        self.job_store = None
         self._auth_lock = threading.Lock()
         self._field_pins = None
         self._authorized: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -1936,6 +1937,13 @@ class HistoryStore:
                     and self._authorized.get(snapshot['job_id']) is snapshot)
 
     def revoke_authorization(self, job_id: str) -> None:
+        # Only the service thread owns the job index.
+        if self.job_store is not None and _UUID_RE.fullmatch(job_id):
+            self.job_store.require_archive(job_id)
+        self._drop_authorization(job_id)
+
+    def _drop_authorization(self, job_id: str) -> None:
+        # Query threads can drop a snapshot. Its job already requires an archive.
         with self._auth_lock:
             if self._field_pins and self._field_pins[0]['job_id'] == job_id:
                 self._release_field_pins()
@@ -2055,7 +2063,7 @@ class HistoryStore:
                 'result_id': result_id,
                 'result_sha256': actual_sha,
                 'metrics_sha256': metrics_sha,
-                'revoke': lambda j=jid: self.revoke_authorization(j),
+                'revoke': lambda j=jid: self._drop_authorization(j),
             },
         }
         with self._auth_lock:
@@ -2368,6 +2376,8 @@ class HistoryStore:
             raise
 
         # Clear stale read-only authorizations and preserve prior DB before atomic swap.
+        if self.job_store is not None:
+            self.job_store.require_archive_all()
         with self._auth_lock:
             self._release_field_pins()
             self._authorized.clear()
@@ -2407,9 +2417,6 @@ def history_lookup(service, *, request_id):
 
 
 def history_open(service, *, job_id, row_version, pin_fields=False):
-    # Never fall back to the live job after the archive loses authorization.
-    if isinstance(job_id, str) and (job := service.store.find(job_id)) and job.state == 'completed':
-        job.archive_required = True
     return service.history.open_result(job_id=job_id, row_version=row_version, pin_fields=pin_fields)
 
 

@@ -1325,7 +1325,7 @@ impl Worker {
         // Re-check freeze and stop atomically right before sending history.submit so
         // CloseRequested or Stop arriving during preview/discard never dispatches a point.
         if let Some(gate) = sweep_gate {
-            let lease = gate.guard();
+            let lease = gate.recover_lock();
             if lease.stop_requested {
                 return Err(crate::harness::sweep::SWEEP_STOPPED_BEFORE_SUBMIT.into());
             }

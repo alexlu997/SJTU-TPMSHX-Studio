@@ -84,25 +84,25 @@ pub async fn report_threads(
             row
         }
         ThreadAction::Visibility { id, hash, hidden } => {
-            if session.sweep.guard().active_thread() == Some(id.as_str()) {
+            if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
                 return Err(SWEEP_BUSY.into());
             }
             actor.pending_figure.lock().await.take();
             gate.forget(&id);
             actor.sweeps.lock().await.forget(&id);
             if hidden {
-                actor.usage.guard().remove(&id);
+                actor.usage.recover_lock().remove(&id);
             }
             journal::access(&root, &id, &hash, Some(hidden))?
         }
         ThreadAction::Clear { id, hash } => {
-            if session.sweep.guard().active_thread() == Some(id.as_str()) {
+            if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
                 return Err(SWEEP_BUSY.into());
             }
             actor.pending_figure.lock().await.take();
             gate.forget(&id);
             actor.sweeps.lock().await.forget(&id);
-            actor.usage.guard().remove(&id);
+            actor.usage.recover_lock().remove(&id);
             drop(worker);
             let _readers = actor.asset_reads.write().await;
             tauri::async_runtime::spawn_blocking(move || journal::clear(&root, &id, &hash))
@@ -139,7 +139,7 @@ pub async fn report_profiles(
         .try_lock()
         .map_err(|_| "请先关闭当前对话框")?;
     let root = &paths().v1;
-    if !matches!(action, Setting::Read) && actor.current.guard().is_some() {
+    if !matches!(action, Setting::Read) && actor.current.recover_lock().is_some() {
         return Err(BUSY.into());
     }
     let mut profiles = Settings::load(root)?;
@@ -208,7 +208,7 @@ pub async fn report_settings(
 ) -> Reply<Value> {
     let _guard = actor.profiles.try_lock().map_err(|_| BUSY)?;
     if !matches!(action, SettingsAction::Read | SettingsAction::NewId)
-        && actor.current.guard().is_some()
+        && actor.current.recover_lock().is_some()
     {
         return Err(BUSY.into());
     }
@@ -233,7 +233,7 @@ struct Slot<'a>(&'a HarnessActor, Abort);
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
         self.1.cancel();
-        self.0.current.guard().take();
+        self.0.current.recover_lock().take();
     }
 }
 impl HarnessActor {
@@ -247,7 +247,7 @@ impl HarnessActor {
         if !super::valid_id(&id) {
             return Err("请求编号无效".into());
         }
-        let mut current = self.current.guard();
+        let mut current = self.current.recover_lock();
         if current.is_some() {
             return Err(BUSY.into());
         }
@@ -266,7 +266,7 @@ impl HarnessActor {
 }
 #[tauri::command]
 pub fn report_abort(request_id: String, actor: State<'_, HarnessActor>) -> bool {
-    if let Some((id, abort)) = &*actor.current.guard() {
+    if let Some((id, abort)) = &*actor.current.recover_lock() {
         if *id == request_id {
             abort.cancel();
             return true;
@@ -383,7 +383,7 @@ impl Turn<'_> {
                 self.abort.check()?;
                 if compaction::commit(self.root, row, &plan, "auto", summary, mode)?.is_some() {
                     if let Some(store) = usage_out {
-                        store.guard().remove(&row.id);
+                        store.recover_lock().remove(&row.id);
                     }
                 }
             }
@@ -500,7 +500,7 @@ impl Turn<'_> {
                 journal::record(self.root, row, Kind::Assistant, claims.parse(safe_text))?;
             }
             if let Some(store) = usage_out {
-                let mut map = store.guard();
+                let mut map = store.recover_lock();
                 if let Some(u) = latest_usage.as_ref() {
                     map.insert(
                         row.id.clone(),
@@ -607,7 +607,7 @@ impl Turn<'_> {
             drop(answer);
             let auto = msg.direct
                 && prior.is_none()
-                && !self.session.sweep.guard().occupied()
+                && !self.session.sweep.recover_lock().occupied()
                 && sweep::allow_single_auto(&proposal, &msg.text, loaded_memory.snapshot.is_some());
             step.case(&proposal);
             let mut view = offer(self.root, row, gate, self.generation, proposal)?;
@@ -697,7 +697,7 @@ pub async fn report_send(
     message: Message,
 ) -> Reply<Value> {
     let (_slot, mut gate) = actor.command().await?;
-    if session.sweep.guard().active_thread() == Some(message.id.as_str()) {
+    if session.sweep.recover_lock().active_thread() == Some(message.id.as_str()) {
         return Err(SWEEP_BUSY.into());
     }
     let slot = actor.begin(message.request_id.clone())?;
@@ -724,7 +724,7 @@ pub async fn report_send(
     };
     let prior_prompt = actor
         .usage
-        .guard()
+        .recover_lock()
         .get(&row.id)
         .filter(|u| {
             u.seq <= row.seq
@@ -772,7 +772,7 @@ pub async fn report_edit(
     changes: Vec<Change>,
 ) -> Reply<Value> {
     let (_slot, mut gate) = actor.command().await?;
-    if session.sweep.guard().active_thread() == Some(id.as_str()) {
+    if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
         return Err(SWEEP_BUSY.into());
     }
     let root = paths().v1.join("threads");
@@ -798,7 +798,7 @@ pub async fn report_approve(
     token: String,
 ) -> Reply<Value> {
     let (_slot, mut gate) = actor.command().await?;
-    if session.sweep.guard().occupied() {
+    if session.sweep.recover_lock().occupied() {
         return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
     }
     let root = paths().v1.join("threads");
@@ -814,7 +814,7 @@ fn emit_sweep_progress(app: &tauri::AppHandle, snap: &sweep::SweepRuntimeSnapsho
 async fn wait_if_frozen(session: &Session) -> bool {
     loop {
         let (frozen, stop) = {
-            let lease = session.sweep.guard();
+            let lease = session.sweep.recover_lock();
             (lease.frozen_for_close, lease.stop_requested)
         };
         if stop {
@@ -830,10 +830,21 @@ async fn wait_if_frozen(session: &Session) -> bool {
 struct SubmittingGuard<'a>(&'a std::sync::Mutex<sweep::SweepLease>);
 impl Drop for SubmittingGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut lease) = self.0.lock() {
-            lease.submitting = false;
-        }
+        self.0.recover_lock().submitting = false;
     }
+}
+
+#[test]
+fn submitting_guard_clears_a_poisoned_lease() {
+    let gate = std::sync::Mutex::new(sweep::SweepLease::default());
+    let _ = std::panic::catch_unwind(|| {
+        let _submitting = SubmittingGuard(&gate);
+        let mut lease = gate.recover_lock();
+        lease.submitting = true;
+        panic!("interrupted submission");
+    });
+    assert!(gate.is_poisoned());
+    assert!(!gate.recover_lock().submitting);
 }
 
 /// Cancel a worker job under an absolute tokio Instant deadline covering lock acquisition,
@@ -910,7 +921,7 @@ async fn run_sweep_background(
     let generation = approved.generation;
     let auto_grid = approved.plan.auto_grid;
     let continue_on_err = approved.failure_policy == "continue_on_error";
-    let stop_notify = session.sweep.guard().stop_notify.clone();
+    let stop_notify = session.sweep.recover_lock().stop_notify.clone();
 
     let mut final_state = "completed";
     let mut final_msg: Option<String> = None;
@@ -940,7 +951,7 @@ async fn run_sweep_background(
 
         let finish_point = |state: &str, error: Option<&String>| {
             let snap = {
-                let mut lease = session.sweep.guard();
+                let mut lease = session.sweep.recover_lock();
                 if let Some(a) = lease.active.as_mut() {
                     a.active_job_id = None;
                     a.points[pos].state = state.into();
@@ -957,7 +968,7 @@ async fn run_sweep_background(
         let point = &approved.plan.points[pt_idx];
         {
             let snap = {
-                let mut lease = session.sweep.guard();
+                let mut lease = session.sweep.recover_lock();
                 if let Some(a) = lease.active.as_mut() {
                     a.current_pos = pos;
                     a.active_job_id = None;
@@ -1013,7 +1024,7 @@ async fn run_sweep_background(
             }
             // Mutual exclusion gate AFTER preview and journal verification, BEFORE writing Approved or submitting.
             let (stop_now, frozen_now) = {
-                let mut lease = session.sweep.guard();
+                let mut lease = session.sweep.recover_lock();
                 if lease.stop_requested {
                     (true, false)
                 } else if lease.frozen_for_close {
@@ -1056,7 +1067,7 @@ async fn run_sweep_background(
                 let stop_sub = stop_notify.notified();
                 tokio::pin!(stop_sub);
                 stop_sub.as_mut().enable();
-                let pre_dl = session.sweep.guard().stop_deadline;
+                let pre_dl = session.sweep.recover_lock().stop_deadline;
                 let sub_fut = w.submit_sweep_prepared_with_compute(
                     req_id.to_owned(),
                     thread_id.clone(),
@@ -1076,7 +1087,7 @@ async fn run_sweep_background(
                         _ = &mut stop_sub => {
                             let dl = session
                                 .sweep
-                                .guard()
+                                .recover_lock()
                                 .stop_deadline
                                 .unwrap_or_else(|| {
                                     tokio::time::Instant::now() + std::time::Duration::from_secs(10)
@@ -1093,7 +1104,7 @@ async fn run_sweep_background(
                 }
                 Err(_) => {
                     let msg = "取消任务超时，已终止后台求解进程".to_string();
-                    session.sweep.guard().stop_error = Some(msg.clone());
+                    session.sweep.recover_lock().stop_error = Some(msg.clone());
                     drop(submitting_guard);
                     drop(w);
                     drop(_gate);
@@ -1106,21 +1117,25 @@ async fn run_sweep_background(
                     let job_id = job["id"].as_str().unwrap_or("").to_owned();
                     let number = job["number"].as_u64().unwrap_or(0);
                     if !super::valid_id(&job_id) || number == 0 {
-                        let dl = session.sweep.guard().stop_deadline.unwrap_or_else(|| {
-                            tokio::time::Instant::now() + std::time::Duration::from_secs(10)
-                        });
+                        let dl = session
+                            .sweep
+                            .recover_lock()
+                            .stop_deadline
+                            .unwrap_or_else(|| {
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(10)
+                            });
                         drop(submitting_guard);
                         drop(w);
                         drop(_gate);
                         // Enforce strict 10s absolute deadline covering lock + cancel RPCs + sleep.
                         if !settle_cancelled_worker(&session, generation, None, dl).await {
-                            session.sweep.guard().stop_error =
+                            session.sweep.recover_lock().stop_error =
                                 Some("取消任务超时，已终止后台求解进程".into());
                         }
                         break SubmitStep::Failed("任务回执异常".into());
                     }
                     let (snap, need_cancel, existing_dl) = {
-                        let mut lease = session.sweep.guard();
+                        let mut lease = session.sweep.recover_lock();
                         lease.submitting = false;
                         let need_cancel = lease.stop_requested;
                         let existing_dl = lease.stop_deadline;
@@ -1148,7 +1163,7 @@ async fn run_sweep_background(
                             }
                             Err(_) => {
                                 let msg = "取消任务超时，已终止后台求解进程".to_string();
-                                session.sweep.guard().stop_error = Some(msg.clone());
+                                session.sweep.recover_lock().stop_error = Some(msg.clone());
                                 drop(w);
                                 drop(_gate);
                                 session.force_terminate_generation(generation).await;
@@ -1215,7 +1230,7 @@ async fn run_sweep_background(
         let mut poll_err: Option<String> = None;
         let terminal_state: Result<String, String> = loop {
             let (stop_now, lease_dl) = {
-                let lease = session.sweep.guard();
+                let lease = session.sweep.recover_lock();
                 (lease.stop_requested, lease.stop_deadline)
             };
             if let Some(dl) = lease_dl {
@@ -1255,7 +1270,7 @@ async fn run_sweep_background(
                         Err(_) => {
                             let msg = poll_err
                                 .unwrap_or_else(|| "取消任务超时，已终止后台求解进程".into());
-                            session.sweep.guard().stop_error = Some(msg.clone());
+                            session.sweep.recover_lock().stop_error = Some(msg.clone());
                             session.force_terminate_generation(generation).await;
                             break Err(msg);
                         }
@@ -1274,7 +1289,7 @@ async fn run_sweep_background(
                 .is_err()
                 {
                     let msg = poll_err.unwrap_or_else(|| "取消任务超时，已终止后台求解进程".into());
-                    session.sweep.guard().stop_error = Some(msg.clone());
+                    session.sweep.recover_lock().stop_error = Some(msg.clone());
                     session.force_terminate_generation(generation).await;
                     break Err(msg);
                 }
@@ -1282,7 +1297,7 @@ async fn run_sweep_background(
                 let sleep_wake = stop_notify.notified();
                 tokio::pin!(sleep_wake);
                 sleep_wake.as_mut().enable();
-                if session.sweep.guard().stop_requested {
+                if session.sweep.recover_lock().stop_requested {
                     continue;
                 }
                 tokio::select! {
@@ -1299,7 +1314,7 @@ async fn run_sweep_background(
                 tokio::pin!(stop_mid);
                 stop_mid.as_mut().enable();
                 if cancel_deadline.is_none() {
-                    let lease = session.sweep.guard();
+                    let lease = session.sweep.recover_lock();
                     if lease.stop_requested {
                         cancel_deadline = Some(lease.stop_deadline.unwrap_or_else(|| {
                             tokio::time::Instant::now() + std::time::Duration::from_secs(10)
@@ -1331,7 +1346,7 @@ async fn run_sweep_background(
                     tokio::select! {
                         out = &mut status_fut => Ok(out),
                         _ = &mut stop_mid => {
-                            let lease_dl = session.sweep.guard().stop_deadline;
+                            let lease_dl = session.sweep.recover_lock().stop_deadline;
                             let dl = *cancel_deadline.get_or_insert_with(|| {
                                 lease_dl.unwrap_or_else(|| {
                                     tokio::time::Instant::now() + std::time::Duration::from_secs(10)
@@ -1346,7 +1361,7 @@ async fn run_sweep_background(
             match status_outcome {
                 Err(_) => {
                     let msg = poll_err.unwrap_or_else(|| "取消任务超时，已终止后台求解进程".into());
-                    session.sweep.guard().stop_error = Some(msg.clone());
+                    session.sweep.recover_lock().stop_error = Some(msg.clone());
                     session.force_terminate_generation(generation).await;
                     break Err(msg);
                 }
@@ -1362,7 +1377,7 @@ async fn run_sweep_background(
                         if tokio::time::Instant::now() >= dl {
                             let msg = poll_err
                                 .unwrap_or_else(|| "取消任务超时，已终止后台求解进程".into());
-                            session.sweep.guard().stop_error = Some(msg.clone());
+                            session.sweep.recover_lock().stop_error = Some(msg.clone());
                             session.force_terminate_generation(generation).await;
                             break Err(msg);
                         }
@@ -1380,7 +1395,7 @@ async fn run_sweep_background(
                         tokio::time::Instant::now() + std::time::Duration::from_secs(10)
                     });
                     if !settle_cancelled_worker(&session, generation, Some(&job_id), dl).await {
-                        session.sweep.guard().stop_error =
+                        session.sweep.recover_lock().stop_error =
                             Some("取消任务超时，已终止后台求解进程".into());
                     }
                     break Err(poll_err.unwrap_or(e));
@@ -1507,7 +1522,7 @@ async fn run_sweep_background(
 
     // Mark remaining queued points as cancelled and publish final sweep state with bumped seq.
     let final_snap = {
-        let mut lease = session.sweep.guard();
+        let mut lease = session.sweep.recover_lock();
         lease.frozen_for_close = false;
         lease.stop_requested = false;
         lease.submitting = false;
@@ -1562,7 +1577,7 @@ pub async fn report_sweep_approve(
         if w.close_prompt().is_some() {
             return Err("请先处理当前计算任务".into());
         }
-        if session.sweep.guard().occupied() {
+        if session.sweep.recover_lock().occupied() {
             return Err("当前已有正在进行的参数扫描，请先等待完成或停止扫描".into());
         }
         let parent = actor
@@ -1585,7 +1600,7 @@ pub async fn report_sweep_approve(
             selected_indices,
             failure_policy,
         )?;
-        let snap = session.sweep.guard().try_begin(&approved)?;
+        let snap = session.sweep.recover_lock().try_begin(&approved)?;
         (approved, snap, frozen_compute)
     };
     let write_res = journal::record(
@@ -1603,7 +1618,7 @@ pub async fn report_sweep_approve(
         }),
     );
     if let Err(err) = write_res {
-        session.sweep.guard().active = None;
+        session.sweep.recover_lock().active = None;
         return Err(err);
     }
     emit_sweep_progress(&app, &snap);
@@ -1625,7 +1640,7 @@ pub async fn report_sweep_stop(
     // using the single absolute deadline latched in request_stop.
     let requested = session
         .sweep
-        .guard()
+        .recover_lock()
         .request_stop(Some((&sweep_id, generation)));
     let Some((snap, active_job, was_submitting, dl)) = requested else {
         return Ok(false);
@@ -1646,7 +1661,7 @@ pub async fn report_sweep_stop(
             tokio::time::timeout_at(dl, async {
                 let mut w = session.current(generation).await?;
                 let latest_job = {
-                    let lease = session.sweep.guard();
+                    let lease = session.sweep.recover_lock();
                     lease
                         .active
                         .as_ref()
@@ -1669,7 +1684,7 @@ pub async fn report_sweep_stop(
     // Inspect and record stop_error atomically in a single SweepLease lock scoped to (sweep_id, generation).
     // Worker force-termination belongs exclusively to `run_sweep_background` while it still owns the
     // SweepLease, so a late stop call from Sweep A can never terminate a same-generation successor Sweep B.
-    let mut lease = session.sweep.guard();
+    let mut lease = session.sweep.recover_lock();
     let is_target = lease
         .active
         .as_ref()
@@ -1709,7 +1724,7 @@ pub async fn report_sweep_stop(
 
 #[tauri::command]
 pub async fn report_sweep_status(session: State<'_, Session>) -> Reply<Value> {
-    let snap = session.sweep.guard().active.clone();
+    let snap = session.sweep.recover_lock().active.clone();
     Ok(json!(snap))
 }
 #[tauri::command]
@@ -1723,7 +1738,7 @@ pub async fn report_reconcile(
 ) -> Reply<Value> {
     let (_slot, _gate) = actor.command().await?;
     let root = paths().v1.join("threads");
-    if session.sweep.guard().active_thread() == Some(id.as_str()) {
+    if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
         let latest = journal::open_latest(&root, &id)?;
         return Ok(json!({"hash": latest.hash, "attempts": [], "next_seq": null}));
     }
@@ -1772,7 +1787,7 @@ pub async fn report_compare(
     references: Vec<Reference>,
 ) -> Reply<Value> {
     let (_slot, gate) = actor.command().await?;
-    if session.sweep.guard().active_thread() == Some(id.as_str()) {
+    if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
         return Err(SWEEP_BUSY.into());
     }
     let root = paths().v1.join("threads");
@@ -1801,7 +1816,7 @@ pub async fn report_seal(
     reference: Reference,
 ) -> Reply<Value> {
     let (_slot, gate) = actor.command().await?;
-    if session.sweep.guard().active_thread() == Some(id.as_str()) {
+    if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
         return Err(SWEEP_BUSY.into());
     }
     let root = paths().v1.join("threads");
@@ -1943,7 +1958,7 @@ pub async fn report_publish_figure(
     let entry = pending
         .take_if(|p| p.ticket == ticket && p.request.generation == generation)
         .ok_or(journal::STALE)?;
-    if session.sweep.guard().active_thread() == Some(entry.request.id.as_str()) {
+    if session.sweep.recover_lock().active_thread() == Some(entry.request.id.as_str()) {
         return Err(SWEEP_BUSY.into());
     }
     let root = paths().v1.join("threads");
@@ -2049,7 +2064,7 @@ impl HarnessActor {
     }
 }
 fn stable(session: &Session) -> Reply<()> {
-    if session.sweep.guard().occupied() {
+    if session.sweep.recover_lock().occupied() {
         return Err(SWEEP_BUSY.into());
     }
     Ok(())
@@ -2249,7 +2264,7 @@ struct ExportPreviews {
 
 impl ExportPreviews {
     fn request(&self, generation: u32, options: export::Options) -> Arc<Preview> {
-        let mut latest = self.latest.guard();
+        let mut latest = self.latest.recover_lock();
         if let Some(previous) = latest.upgrade() {
             if generation == previous.generation && options == previous.options {
                 return previous;
@@ -2284,7 +2299,7 @@ impl ExportPreviews {
                 let stop = export::PreviewStop(Some(signal));
                 stop.check()?;
                 let result = work(preview.options.clone(), stop.clone()).await;
-                let mut latest = self.latest.guard();
+                let mut latest = self.latest.recover_lock();
                 stop.check()?;
                 // Detach the result before another request can join it.
                 *latest = Weak::new();
@@ -2444,7 +2459,7 @@ pub async fn report_context_stats(
     };
     let root = paths().v1.join("threads");
     let row = journal::access(&root, &id, &hash, None)?;
-    let last = actor.usage.guard().get(&id).cloned();
+    let last = actor.usage.recover_lock().get(&id).cloned();
     let active = provider_id.as_deref().zip(model.as_deref());
     context_stats_value(&row, last.as_ref(), active, &loaded_memory)
 }
@@ -2461,7 +2476,7 @@ pub async fn report_compact(
     use_llm: Option<bool>,
 ) -> Reply<Value> {
     let (_slot, gate) = actor.command().await?;
-    if session.sweep.guard().active_thread() == Some(id.as_str()) {
+    if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
         return Err(SWEEP_BUSY.into());
     }
     let slot = actor.begin(request_id)?;
@@ -2493,7 +2508,7 @@ pub async fn report_compact(
     } else {
         None
     };
-    let last = actor.usage.guard().get(&id).cloned();
+    let last = actor.usage.recover_lock().get(&id).cloned();
     let preview = context::preview(&row, loaded_memory.snapshot.as_ref())?;
     let tokens_before = last
         .as_ref()
@@ -2536,7 +2551,7 @@ pub async fn report_compact(
     let Some(data) = compaction::commit(&root, &mut row, &plan, "manual", summary, mode)? else {
         return Err("当前无可归档的工况台账或模型摘要，已保留完整原文".into());
     };
-    actor.usage.guard().remove(&row.id);
+    actor.usage.recover_lock().remove(&row.id);
     let stats = context_stats_value(&row, None, None, &loaded_memory)?;
     Ok(json!({
         "hash": row.hash,
@@ -2563,7 +2578,7 @@ pub async fn report_memory_save(
     expected_digest: String,
 ) -> Reply<Value> {
     let _guard = actor.memory.lock().await;
-    if actor.current.guard().is_some() {
+    if actor.current.recover_lock().is_some() {
         return Err(BUSY.into());
     }
     let v1 = paths().v1.clone();
@@ -2572,7 +2587,7 @@ pub async fn report_memory_save(
     })
     .await
     .map_err(|_| super::IO)??;
-    actor.usage.guard().clear();
+    actor.usage.recover_lock().clear();
     Ok(json!(view))
 }
 

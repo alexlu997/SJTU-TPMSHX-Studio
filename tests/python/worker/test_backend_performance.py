@@ -92,6 +92,65 @@ finally:
     assert defaults["min_port_width_m"] == space.DEFAULT_MIN_PORT_WIDTH_M
 
 
+def _flip_tail(path):
+    st = path.stat()
+    with path.open("r+b") as stream:
+        stream.seek(-1, 2)
+        byte = stream.read(1)
+        stream.seek(-1, 2)
+        stream.write(bytes([byte[0] ^ 1]))
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert (path.stat().st_size, path.stat().st_mtime_ns) == (st.st_size, st.st_mtime_ns)
+
+
+@pytest.mark.parametrize("trigger", ["rejected_open", "report_facts", "set_hidden", "rebuild"])
+def test_revocation_before_first_open_blocks_live_exports(tmp_path, trigger):
+    with desktop_worker(tmp_path, f"{uuid4()}-1") as (client, exchange):
+        client.call("protocol.hello", HELLO)
+        job = client.call("history.submit", dict(kind="full", config=_fast_2d_config(),
+                          request_id=str(uuid4()), source=dict(kind="file", label="probe")))["job"]
+        jid = job["job_id"]
+        done = client.wait_state(jid, {"completed", "failed"})
+        assert done["state"] == "completed"
+        path = Path(done["outputs"]["result"])
+        item, = client.call("history.list", dict(visibility="visible"))["items"]
+        key = dict(job_id=jid, row_version=item["row_version"])
+        block = "result.export_field_block"
+        live = client.call(block, dict(job_id=jid))
+        assert client.call("result.release_block", dict(resource_id=live["resource_id"]))["released"]
+        source = dict(job_id=jid, expected_result_id=live["result_id"])
+        tampered = trigger in ("report_facts", "rebuild")
+        if tampered:
+            _flip_tail(path)
+        if trigger == "rejected_open":
+            request = client.send("history.open", dict(key, extra=True))
+            assert client.response(request)["error"]["data"]["code"] == "protocol.invalid_arguments"
+        elif trigger == "report_facts":
+            request = client.send("history.report_facts", key)
+            assert client.response(request)["error"]["data"]["code"] == "result.invalid"
+        elif trigger == "set_hidden":
+            hidden = client.call("history.set_hidden", dict(key, hidden=True))
+            assert hidden["item"]["hidden"]
+            key["row_version"] = hidden["row_version"]
+        else:
+            assert client.call("history.rebuild", {})["attempts"] == 1
+            item, = client.call("history.list", dict(visibility="visible"))["items"]
+            key["row_version"] = item["row_version"]
+        for op, params in (
+            (block, source),
+            ("result.export_field_group", dict(source, group="pressure")),
+            ("result.export_surface_mesh", dict(source, phase="S", field="Ts", detail="low")),
+        ):
+            response = client.response(client.send(op, params))
+            assert response.get("error", {}).get("data", {}).get("code") == "job.not_found", op
+        assert not list(exchange.rglob("*.bin"))
+        if tampered:
+            _flip_tail(path)
+        assert client.call("history.open", key)["result_id"] == source["expected_result_id"]
+        reopened = client.call(block, source)
+        assert client.call("result.release_block", dict(resource_id=reopened["resource_id"]))["released"]
+
+
 def test_pinned_open_hashes_once_and_rejects_same_stat_change(tmp_path, monkeypatch):
     with desktop_worker(tmp_path, f"{uuid4()}-1") as (client, _):
         build = client.call("protocol.hello", HELLO)["build_fingerprint"]
@@ -125,14 +184,7 @@ def test_pinned_open_hashes_once_and_rejects_same_stat_change(tmp_path, monkeypa
                     pytest.fail("The protected archive opened for writing.")
             clock += history_store.FIELD_PIN_SECONDS + 1
             assert store.field_pin_timeout() is None
-            st = path.stat()
-            with path.open("r+b") as stream:
-                stream.seek(-1, 2)
-                byte = stream.read(1)
-                stream.seek(-1, 2)
-                stream.write(bytes([byte[0] ^ 1]))
-            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
-            assert (path.stat().st_size, path.stat().st_mtime_ns) == (st.st_size, st.st_mtime_ns)
+            _flip_tail(path)
             with pytest.raises(ProtocolError) as exc:
                 exchange.export_job(snapshot, **expected)
             assert exc.value.data["code"] == "result.invalid"
@@ -176,6 +228,60 @@ def test_terminal_cache_retains_active_and_recovers_keys_and_runtime(tmp_path):
         restarted.close()
 
 
+def _completed_job(store, key):
+    job, created = store.accept(key, "run.full", {}, 1)
+    assert created
+    job.event("state", dict(state="completed"))
+    store.trim()
+    return job
+
+
+def test_require_archive_marks_evicted_and_resident_jobs_without_replay(tmp_path):
+    store = JobStore(tmp_path, terminal_limit=1)
+    try:
+        active, _ = store.accept("active", "run.full", {}, 1)
+        a, b, c = [_completed_job(store, key) for key in "abc"]
+        assert a.job_id not in store.jobs and b.job_id not in store.jobs
+        store.require_archive(a.job_id)
+        assert not c.archive_required and a.job_id not in store.jobs
+        assert store.get(a.job_id).archive_required
+        assert not store.get(b.job_id).archive_required
+        store.require_archive_all()
+        assert store.get(b.job_id).archive_required
+        assert store.get(c.job_id).archive_required
+        assert store.get(a.job_id).archive_required
+        assert not active.archive_required
+        assert not _completed_job(store, "new").archive_required
+        assert not store._index.in_transaction
+    finally:
+        store.close()
+    assert store._index is None
+
+
+@pytest.mark.parametrize("corruption", ["missing_record", "truncated_events"])
+def test_evicted_job_damage_returns_safe_protocol_error(tmp_path, corruption):
+    store = JobStore(tmp_path, terminal_limit=1)
+    try:
+        first = _completed_job(store, "first")
+        _completed_job(store, "second")
+        assert first.job_id not in store.jobs
+        if corruption == "missing_record":
+            path = first.directory / "job.json"
+            path.rename(path.with_suffix(".missing"))
+        else:
+            path = first.directory / "events.jsonl"
+            path.write_bytes(path.read_bytes()[:-1])
+        with pytest.raises(ProtocolError) as exc:
+            store.get(first.job_id)
+        assert exc.value.number == -32000
+        assert exc.value.data == dict(code="job.not_found", message="Archived job changed",
+                                     details=dict(job_id=first.job_id))
+        assert first.job_id not in store.jobs and "first" not in store.keys
+        assert not store._index.in_transaction
+    finally:
+        store.close()
+
+
 def test_projection_bytes_audit_and_token_lifetimes():
     value = dict(label="样本")
     size = len(compact(value).encode())
@@ -193,10 +299,19 @@ def test_projection_bytes_audit_and_token_lifetimes():
     assert 0 < store.expire_previews() <= 300
     assert list(store.previews) == ["ok"]
     store.audits = {}
+    store.service = SimpleNamespace(incoming=Queue())
+    key = ("s", "a")
     with ThreadPoolExecutor(1) as store.pool:
         store.audit = lambda sid, aid: "version"
-        store._schedule_audit(("s", "a"))
-    assert store.audits == {("s", "a"): "version"}
+        store._schedule_audit(key)
+    event, (target, future) = store.service.incoming.get(timeout=1)
+    assert event == "audit_done" and target == key
+    assert store.audits[key] is future and future.done()
+    store._complete_audit(target, future)
+    assert store.audits == {key: "version"}
+    store.audits[key] = "replacement"
+    store._complete_audit(target, future)
+    assert store.audits[key] == "replacement"
 
 
 def test_exchange_streams_without_sync_and_rolls_back_late_failure(tmp_path, monkeypatch):
