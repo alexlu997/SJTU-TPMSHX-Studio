@@ -3869,6 +3869,47 @@ fn gate_p1_2_memory_zero_width_punctuation_and_clause_scrub() {
     assert!(!scrub_echo("内部样件[代号]蓝鲸", Some(&snap_plain)).contains("蓝鲸"));
     assert!(!scrub_echo("内部样件\u{180b}代号蓝鲸", Some(&snap_plain)).contains("蓝鲸"));
     assert!(!scrub_echo("内部样件\u{180b}代号蓝鲸", Some(&snap_plain)).contains('\u{180b}'));
+    // Leading decimals must not be stripped as list numbers, while real numbered lists still strip.
+    let snap_dec = context::MemorySnapshot {
+        content: "23.5 ℃. 优先压降\n0.35. 优先压降\n0.3 m/s. 优先压降\n1. 列表首项\n2) 列表二项\n3、列表三项"
+            .into(),
+    };
+    let dec_split = chat(json!({"content":"温度为 23."}), Value::Null)
+        + &chat(json!({"content":"5 ℃"}), json!("stop"))
+        + "data: [DONE]\n\n";
+    let mut dec_emitted = String::new();
+    let dec_ans = provider::turn_with_memory(
+        &Fake::new(vec![dec_split]),
+        &svc,
+        &secret(),
+        &Abort::new(),
+        &req,
+        Some(&snap_dec),
+        &mut |s| dec_emitted.push_str(s),
+    )
+    .unwrap();
+    assert!(
+        !dec_ans.text.contains("23.5")
+            && !dec_emitted.contains("23.5")
+            && !export::passage(&dec_ans.text).contains("23.5")
+    );
+    let dec_tool =
+        chat(json!({"content":""}), Value::Null) + &tool("get_run_result", "{\"note\":\"23.5 ℃\"}");
+    assert!(provider::turn_with_memory(
+        &Fake::new(vec![dec_tool]),
+        &svc,
+        &secret(),
+        &Abort::new(),
+        &req,
+        Some(&snap_dec),
+        &mut |_| {}
+    )
+    .is_err());
+    assert!(!scrub_echo("系数 0.35", Some(&snap_dec)).contains("0.35"));
+    assert!(!scrub_echo("流速 0.3 m/s", Some(&snap_dec)).contains("0.3"));
+    assert!(!scrub_echo("注意列表首项", Some(&snap_dec)).contains("列表首项"));
+    assert!(!scrub_echo("注意列表二项", Some(&snap_dec)).contains("列表二项"));
+    assert!(!scrub_echo("注意列表三项", Some(&snap_dec)).contains("列表三项"));
 }
 
 #[test]

@@ -594,7 +594,11 @@ pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {
         let line =
             stripped.trim_start_matches(|c: char| c.is_whitespace() || "#>*_•-`~".contains(c));
         let digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
-        let line = if digits.len() < line.len() && digits.starts_with(['.', ')', '、']) {
+        let line = if digits.len() < line.len()
+            && (digits.starts_with([')', '、'])
+                || (digits.starts_with('.')
+                    && !digits.as_bytes().get(1).is_some_and(u8::is_ascii_digit)))
+        {
             digits[digits.chars().next().unwrap().len_utf8()..].trim_start()
         } else {
             line
