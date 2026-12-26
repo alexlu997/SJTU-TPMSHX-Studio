@@ -100,6 +100,8 @@ struct EnthalpyRunState {
     std::array<EnthalpySideState,2> sides;
     EnthalpyResult result;
     AndersonState acceleration;
+    std::array<bool, 2> table_built{};
+    bool exact_heos_locked = false;
 };
 
 // Caller arrays remain live. The caller must not change them between calls.

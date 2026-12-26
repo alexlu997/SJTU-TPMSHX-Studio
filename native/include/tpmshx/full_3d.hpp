@@ -204,6 +204,7 @@ struct Full3DThermalRunState {
     std::size_t budget=0,remaining=0;
     std::size_t startup_attempt=0;
     double startup_alpha_max=1.;
+    bool strict = true;
     // Shared physical fields stay in the full owner. These component copies
     // retain only their distinct iteration history and work state.
     std::optional<ModelHRunState2D> model_h_2d;

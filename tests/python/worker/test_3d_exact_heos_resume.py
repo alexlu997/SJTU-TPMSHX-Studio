@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 
+import numpy as np
 import pytest
 from tm1.applications.worker.case_config import decode_desktop_config, normalize_config
 from tm1.compute import compute
@@ -58,3 +59,91 @@ def test_exact_heos_last_step(monkeypatch, steps):
         assert seen['stop'] == 0
         assert seen['thermal'] and seen['converged']
         assert metrics.qualification['physical']['status'] == 'passed'
+
+@pytest.mark.parametrize('shape', [(21, 15, 13), (16, 16, 16)])
+@pytest.mark.parametrize('swap', [False, True])
+def test_strict_gates(monkeypatch, shape, swap):
+    seen = []
+    original = stage.copy_result
+
+    def capture(raw, *args, **kwargs):
+        for row in raw['outer']:
+            result = row['true_h']
+            if result['stop'] == 0:
+                assert result['audit']['equation_ratio'] <= 1e-10
+                assert result['audit']['coupled_ratio'] <= 1e-9
+        seen.append(len(raw['outer']))
+        return original(raw, *args, **kwargs)
+
+    monkeypatch.setattr(stage, 'copy_result', capture)
+    ctrl = RunControl(cpu_threads=16, native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
+    compute(heos_case(3, 5, shape, swap, 1e-9), control=ctrl)
+    assert seen and seen[0] > 0
+
+
+def _compare_capture(direct, resumed):
+    for key in (*stage._DETACHED_KEYS, 'last_settings', 'outer'):
+        np.testing.assert_equal(direct[key], resumed[key], err_msg=key)
+    for left, right in zip(direct['flow'], resumed['flow'], strict=True):
+        for key in ('legacy', 'pressure', 'density_real'):
+            np.testing.assert_equal(left[key], right[key])
+        for key in ('iterations', 'converged', 'final_res_mom', 'final_res_mass_local',
+                    'final_res_mass_global', 'outlet_backflow_frac'):
+            assert left['last'][key] == right['last'][key]
+    fields = direct['evidence']['fields']
+    assert fields and fields.keys() == resumed['evidence']['fields'].keys()
+    for key, values in fields.items():
+        assert values.tobytes() == resumed['evidence']['fields'][key].tobytes(), key
+
+
+@pytest.mark.parametrize('relaxed', [False, True])
+def test_resume_active_thermal(monkeypatch, relaxed):
+    init = stage.StageDriver.__init__
+    original = stage.copy_result
+    reference = []
+
+    def install(driver, *args, **kwargs):
+        init(driver, *args, **kwargs)
+        typ = driver.run_type
+
+        def replay(*params):
+            direct = typ(*params)
+            target = (0, 1, 8) if relaxed else (3, 2, 8)
+            outer, inner, saved = -1, 0, None
+            try:
+                while direct.phase not in (3, 4, 5):
+                    before = direct.phase
+                    after = direct.advance()
+                    if before == 1 and after == 8:
+                        outer, inner = outer + 1, 0
+                    if before == 8:
+                        inner += 1
+                    if (outer, inner, after) == target:
+                        saved = direct.snapshot()
+                reference.append(direct.take_result(False))
+            finally:
+                direct.close()
+            assert saved is not None
+            prefix = 'state.thermal.value.'
+            assert bool(saved[prefix + 'strict'][0]) is not relaxed
+            assert bool(saved[prefix + 'enthalpy.value.exact_heos_locked'][0]) is not relaxed
+            for field in ('strict', 'enthalpy.value.table_built'):
+                broken = dict(saved)
+                broken[prefix + field] = saved[prefix + field] ^ 1
+                with pytest.raises(driver.module.VolumeError):
+                    typ(*params[:-1], broken)
+            return typ(*params[:-1], saved)
+
+        driver.run_type = replay
+
+    def compare(raw, *args, **kwargs):
+        _compare_capture(reference[0], raw)
+        if not relaxed:
+            assert len(raw['outer']) == 4 and raw['converged']
+        return original(raw, *args, **kwargs)
+
+    monkeypatch.setattr(stage.StageDriver, '__init__', install)
+    monkeypatch.setattr(stage, 'copy_result', compare)
+    ctrl = RunControl(cpu_threads=16, native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
+    compute(heos_case(3, 4, (32, 32, 16) if relaxed else (16, 16, 16)), control=ctrl)
+    assert len(reference) == 1

@@ -245,11 +245,11 @@ template<class Archive,class Value> void walk(Archive& archive,Value& value,Enth
     FIELD(transport)
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,EnthalpyRunState*) {
-    FIELD(fields) FIELD(sides) FIELD(result) FIELD(acceleration)
+    FIELD(fields) FIELD(sides) FIELD(result) FIELD(acceleration) FIELD(table_built) FIELD(exact_heos_locked)
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,Full3DThermalRunState*) {
     FIELD(evidence) FIELD(record) FIELD(initial) FIELD(budget) FIELD(remaining)
-    FIELD(startup_attempt) FIELD(startup_alpha_max)
+    FIELD(startup_attempt) FIELD(startup_alpha_max) FIELD(strict)
     FIELD(model_h_2d) FIELD(model_h_3d) FIELD(enthalpy)
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,Full2DSide*) {

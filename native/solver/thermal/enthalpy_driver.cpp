@@ -223,13 +223,18 @@ struct EnthalpyRun::Impl {
         :grid(input_grid),a(input_a),b(input_b),k_ss(solid_k),state(fields),control(options),physical_audit(output) {
         validate(true);prepare_sides();
         initialize_temperature();
-        if(phase==EnthalpyPhase::active) {initialize_update_scale();prepare_scratch();}
+        if(phase==EnthalpyPhase::active) initialize_update_scale();
     }
     Impl(const GridView& input_grid,const EnthalpySideView& input_a,const EnthalpySideView& input_b,
         ArrayView<const double> solid_k,EnthalpyStateView fields,const EnthalpyControl& options,
         PhysicalHeatLedger* output,const EnthalpyRunState& saved)
         :grid(input_grid),a(input_a),b(input_b),k_ss(solid_k),state(fields),control(options),physical_audit(output) {
         validate(false);validate_saved(saved);prepare_sides();prepare_scratch();
+        if (saved.table_built != table_built()
+            || (saved.exact_heos_locked && (!using_pt_table_ || control.skip_final_heos_refresh
+                                            || !saved.result.iterations)))
+            throw std::invalid_argument("saved HEOS table state differs");
+        if (saved.exact_heos_locked) using_pt_table_ = false;
         result=saved.result;aa.restore(saved.acceleration);
         const std::array<Side*,2> sides{&*side_a,&*side_b};
         for(std::size_t s=0;s<2;++s) {
@@ -310,6 +315,9 @@ struct EnthalpyRun::Impl {
     void initialize_update_scale() {
         result.reference_independent_update=control.reference_independent_update;
         result.enthalpy_update_scale=update_scale(result.inlet_enthalpy);
+    }
+    std::array<bool, 2> table_built() const {
+        return {pt_table_[0].valid(), pt_table_[1].valid()};
     }
     void prepare_pt_tables() {
         using_pt_table_ = false;
@@ -426,10 +434,7 @@ struct EnthalpyRun::Impl {
         result.picard_relaxation = .6;
         result.stop = EnthalpyStop::cancelled;
         if (control.cancel && control.cancel(control.context)) { phase=EnthalpyPhase::cancelled;return; }
-        if (grid.nz > 1 && n >= 2048 && control.cpu_threads > 1) {
-            pool_.resize(control.cpu_threads);
-        }
-        prepare_pt_tables();
+        prepare_scratch();
         for (std::size_t s = 0; s < sides.size(); ++s) {
             auto& side = *sides[s];
             const auto& f = side.input;
@@ -936,6 +941,8 @@ struct EnthalpyRun::Impl {
             to.transport={from.cp,from.dh,from.k};
         }
         saved.result=result;saved.acceleration=aa.snapshot();
+        saved.table_built = table_built();
+        saved.exact_heos_locked = !using_pt_table_ && (saved.table_built[0] || saved.table_built[1]);
         return saved;
     }
     EnthalpyResult take_result(std::array<std::vector<double>,2>* conductivity) {

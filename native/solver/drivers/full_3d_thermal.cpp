@@ -310,7 +310,7 @@ void ThermalRun::start(const Full3DThermalRunState* saved) {
         const auto settings = model_h_common::apply_iteration_tolerances(mc, control.model_h_iterations, total);
         if (!saved) run.record.model_h_iterations.push_back(settings);
         double prev_dt = 0.;
-        const bool relaxed = !saved && use_relaxed_intermediate_thermal(run.record.outer_index, prev_dt);
+        const bool relaxed = use_relaxed_intermediate_thermal(run.record.outer_index, prev_dt);
         last_thermal_was_strict = !relaxed;
         if (relaxed) {
             if (run.record.outer_index == 0) {
@@ -372,7 +372,7 @@ void ThermalRun::start_enthalpy(const EnthalpyRunState* saved) {
     c.context = control.context;
     c.reference_independent_update = true;
     double prev_dt = 0.;
-    const bool relaxed = !saved && use_relaxed_intermediate_thermal(run.record.outer_index, prev_dt);
+    const bool relaxed = use_relaxed_intermediate_thermal(run.record.outer_index, prev_dt);
     last_thermal_was_strict = !relaxed;
     if (relaxed) {
         c.skip_final_heos_refresh = true;
@@ -590,6 +590,7 @@ void ThermalRun::snapshot(Full3DRunState& state) const {
     if (pending) {
         state.thermal = pending;
         auto& saved = *state.thermal;
+        saved.strict = last_thermal_was_strict;
         if (enthalpy) { saved.enthalpy = enthalpy->snapshot(); saved.enthalpy->fields = {}; }
         else if (model_h_2d) { saved.model_h_2d = model_h_2d->snapshot(); saved.model_h_2d->iteration.temperature = {}; }
         else if (model_h_3d) { saved.model_h_3d = model_h_3d->snapshot(); saved.model_h_3d->iteration.temperature = {}; }
@@ -606,6 +607,8 @@ void ThermalRun::restore_active(const std::optional<Full3DThermalRunState>& stat
     if (state) {
         pending = state;
         start(&*state);
+        if (state->strict != last_thermal_was_strict)
+            throw std::invalid_argument("saved thermal mode differs");
         pending->model_h_2d.reset();
         pending->model_h_3d.reset();
         pending->enthalpy.reset();
