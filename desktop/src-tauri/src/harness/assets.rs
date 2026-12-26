@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{fs, path::Path};
 pub const BAD: &str = "场图身份或视图参数无效";
 const DAMAGED: &str = "场图缺失或已损坏，请重新生成";
-fn digest(data: &[u8]) -> Reply<String> {
+pub(super) fn digest(data: &[u8]) -> Reply<String> {
     Ok(sha256(data)?.iter().map(|b| format!("{b:02x}")).collect())
 }
 fn hex(s: &str) -> bool {

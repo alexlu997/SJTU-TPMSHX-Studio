@@ -303,3 +303,35 @@ fn assemble(
         estimated_tokens,
     })
 }
+
+pub(super) fn sweep_prompt(
+    row: &Summary,
+    memory: Option<&MemorySnapshot>,
+    runs: &[Value],
+    question: &str,
+) -> Reply<Prompt> {
+    // Never call assemble here. Its ledger, compaction and history have a wider scope.
+    let mut messages = vec![];
+    if let Some(anchor) = build_anchor(row, None, memory)? {
+        push_merged(&mut messages, "user", anchor)
+    }
+    let facts = serde_json::to_string(runs).map_err(|_| super::IO)?;
+    if has_internal_id(&facts) || !safe(&facts) {
+        return Err(super::IO.into());
+    }
+    push_merged(
+        &mut messages,
+        "user",
+        format!("本次已复核的扫描点\n{facts}"),
+    );
+    let numbers: Vec<_> = runs.iter().map(|r| &r["number"]).collect();
+    push_merged(&mut messages,"user",format!("<turn_context>\nselected_runs: {}\n仅可读取这些原集合。不得提案、提交或恢复，不能用诊断点推断设计资格。\n</turn_context>\n{question}",json!(numbers)));
+    let instructions = STATIC_INSTRUCTIONS.to_owned();
+    let estimated_tokens = compaction::estimate_tokens(&instructions, &messages);
+    Ok(Prompt {
+        instructions,
+        messages,
+        cache_key: cache_key(&row.id)?,
+        estimated_tokens,
+    })
+}

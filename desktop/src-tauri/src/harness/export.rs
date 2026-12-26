@@ -5,7 +5,7 @@ use super::{
     events::Kind,
     html,
     journal::{self, Summary},
-    markdown,
+    markdown, sweep_chart, sweep_data,
 };
 use crate::{engine::Reply, save::SaveKind, Session};
 use serde::Deserialize;
@@ -32,6 +32,8 @@ pub struct Options {
     include_ai_notes: bool,
     include_incomplete_appendix: bool,
     embed_png: bool,
+    #[serde(default)]
+    charts: Vec<sweep_chart::Selection>,
 }
 impl Options {
     pub fn kind(&self) -> SaveKind {
@@ -55,6 +57,7 @@ pub enum Block {
     Foot(String),
     Table(Vec<&'static str>, Vec<Vec<String>>),
     Pair(Vec<Picture>),
+    Chart(Picture),
 }
 use Block::*;
 #[derive(Default)]
@@ -565,12 +568,132 @@ fn origin(card: &Value) -> String {
     }
     sources.join("，")
 }
+fn chart_blocks(
+    view: &Value,
+    choice: &sweep_chart::Choice,
+    embed: bool,
+    remaining: usize,
+    doc: &mut ReportDocument,
+) -> Reply<usize> {
+    let plot = sweep_chart::selected(view, choice)?;
+    let (bytes, digest) = sweep_chart::render(view, choice, sweep_chart::Format::Png)?;
+    let size = if embed {
+        bytes.len().div_ceil(3) * 4
+    } else {
+        0
+    };
+    let encoded = if size > remaining {
+        doc.excess += size;
+        None
+    } else if embed {
+        Some(base64(&bytes)?.into())
+    } else {
+        None
+    };
+    let title = sweep_chart::title(plot);
+    let points = view["points"].as_array().ok_or(INVALID)?;
+    let marks = plot["marks"].as_array().ok_or(INVALID)?;
+    let caption = format!(
+        "{} · 绘制 {}/{} 点 · 截至记录 {}",
+        title,
+        marks.len(),
+        points.len(),
+        view["key"]["through_seq"]
+    );
+    doc.chapters += 1;
+    doc.blocks.push(Chapter(format!("参数扫描 · {title}")));
+    doc.blocks.push(Chart(Picture {
+        caption,
+        digest,
+        encoded,
+    }));
+    let mut rows = Vec::new();
+    let mut sources = Vec::new();
+    for p in points {
+        let mut cells = vec![(p["index"].as_u64().ok_or(INVALID)? + 1).to_string()];
+        let s = &p["sample"];
+        if p["status"] != "verified" {
+            let reason = match p["reason_code"].as_str() {
+                Some("missing_archive") => ARCHIVED,
+                Some("awaiting_submit") => "等待提交",
+                Some("awaiting_reconcile") => "待对账",
+                Some("awaiting_seal") => "待封存",
+                Some("job_failed") => "计算失败",
+                Some("job_cancelled") => "已取消",
+                Some("job_paused") => "已暂停",
+                _ => "待复核",
+            };
+            cells.push(reason.into());
+            cells.resize(8, "—".into());
+        } else {
+            let x = &s["x"];
+            let verdict = if sweep_chart::eligible(&s["qualification"]) {
+                "资格通过"
+            } else {
+                "仅诊断"
+            };
+            let source = &s["source"];
+            cells.push(format!("#{} · {verdict}", s["number"]));
+            cells.push(match x["key"].as_str() {
+                Some(k) => k.to_owned(),
+                None => format!("{} {}", x["value"], x["unit"].as_str().ok_or(INVALID)?),
+            });
+            for k in sweep_data::METRICS {
+                let m = &s["metrics"][k];
+                cells.push(match comparison::value(m) {
+                    Some(v) => format!("{} {}", v, m["unit"].as_str().ok_or(INVALID)?),
+                    None => "不可用".into(),
+                });
+            }
+            let front = if plot["nondominated_indices"]
+                .as_array()
+                .is_some_and(|a| a.contains(&p["index"]))
+            {
+                " · 当前样本非支配点"
+            } else {
+                ""
+            };
+            sources.push(format!(
+                "#{} · 记录 {} / 列 {} · {}{}",
+                s["number"],
+                source["seq"],
+                source["column"],
+                source["fact_set_id"].as_str().ok_or(INVALID)?,
+                front
+            ));
+        }
+        rows.push(cells);
+    }
+    doc.blocks.push(Table(
+        vec![
+            "点",
+            "编号 / 状态",
+            super::sweep::parameter_label(view["parameter"].as_str().ok_or(INVALID)?),
+            "Q",
+            "A 压降",
+            "B 压降",
+            "A 出口温度",
+            "B 出口温度",
+        ],
+        rows,
+    ));
+    for note in plot["notes"].as_array().ok_or(INVALID)? {
+        doc.blocks.push(Foot(note.as_str().ok_or(INVALID)?.into()))
+    }
+    doc.blocks.push(Foot(format!(
+        "原件已复核 · 证据列从 0 开始\n{}",
+        sources.join("\n")
+    )));
+    Ok(size)
+}
 fn compile(
     root: &Path,
     row: &Summary,
     opts: &Options,
     sets: HashMap<u64, Value>,
     status: &'static str,
+    index: sweep_data::Index,
+    views: HashMap<String, Value>,
 ) -> Reply<Output> {
     let embed = matches!(opts.format, Format::Html) || opts.embed_png;
     let cap = opts.kind().info().2;
@@ -579,7 +702,7 @@ fn compile(
         chapters: sets.len(),
         ..Default::default()
     };
-    let mut encoded = 0;
+    let mut encoded = 0usize;
     // Repeated events can name the same file. Verify each distinct image once per freeze.
     let mut files: HashMap<(String, u64, u64, u64), Option<std::sync::Arc<str>>> = HashMap::new();
     let mut images: HashMap<u64, Vec<Picture>> = HashMap::new();
@@ -643,19 +766,6 @@ fn compile(
             }
             Kind::Sweep => {
                 unanswered = None;
-                let card = e()?;
-                if card["phase"] == "proposed" {
-                    let param = passage(card["parameter_label"].as_str().unwrap_or("参数"));
-                    if let Some(points) = card["points"].as_array() {
-                        for pt in points {
-                            if let Some(key) = pt["proposal_hash"].as_str() {
-                                let label = passage(pt["label"].as_str().unwrap_or(""));
-                                proposals
-                                    .insert(key.to_owned(), format!("参数扫描 · {param} {label}"));
-                            }
-                        }
-                    }
-                }
             }
             Kind::Approved => {
                 proposal_seq = None;
@@ -666,9 +776,9 @@ fn compile(
                 } else {
                     "确认后求解"
                 };
-                let source = proposals
-                    .get(a["proposal_hash"].as_str().ok_or(INVALID)?)
-                    .cloned()
+                let source = index
+                    .request_source(a["request_id"].as_str().ok_or(INVALID)?)
+                    .or_else(|| proposals.get(a["proposal_hash"].as_str()?).cloned())
                     .unwrap_or_default();
                 approvals.insert(
                     a["request_id"].as_str().ok_or(INVALID)?.to_owned(),
@@ -780,6 +890,16 @@ fn compile(
             doc.blocks.push(Foot("此记录未生成场图。".into()))
         }
     }
+    for chart in &opts.charts {
+        let view = views.get(&chart.sweep_id).ok_or(INVALID)?;
+        encoded += chart_blocks(
+            view,
+            &chart.choice,
+            embed,
+            cap.saturating_sub(encoded),
+            &mut doc,
+        )?;
+    }
     if !conversations.is_empty() {
         doc.chapters += 1;
         doc.blocks.push(Chapter("对话摘录".into()));
@@ -812,7 +932,7 @@ fn compile(
     };
     let size = data.len() + doc.excess;
     Ok(Output {
-        meta: json!({"format":"ReportDocument/v1","status":status,"chapters":doc.chapters,"figures":doc.figures,"missing":doc.missing,"withheld":doc.withheld,"bytes":size,"limit":cap,"over_limit":size>cap}),
+        meta: json!({"format":"ReportDocument/v1","status":status,"chapters":doc.chapters,"figures":doc.figures,"charts":opts.charts.len(),"missing":doc.missing,"withheld":doc.withheld,"bytes":size,"limit":cap,"over_limit":size>cap}),
         bytes: if size > cap {
             vec![]
         } else {
@@ -832,9 +952,41 @@ pub async fn freeze(
         return Err("请选择有效的记录范围".into());
     }
     row.events.truncate(opts.through_seq as usize);
+    let index = sweep_data::Index::read(&row, opts.through_seq)?;
+    let keys = index.keys(&row, opts.through_seq);
+    let mut selections = HashSet::new();
+    for c in &opts.charts {
+        if !keys
+            .iter()
+            .any(|k| k.sweep_id == c.sweep_id && k.sweep_hash == c.sweep_hash)
+            || !selections.insert((&c.sweep_id, &c.choice))
+        {
+            return Err("扫描图重复或超出记录范围".into());
+        }
+    }
+    let mut views = HashMap::new();
     let mut sets = HashMap::new();
     let mut status = "没有封存结果";
     let mut checked = HashMap::new();
+    for key in keys {
+        let projected = index.project(session, generation, &key).await?;
+        for p in projected.view["points"].as_array().ok_or(INVALID)? {
+            if p["status"] == "retryable" {
+                return Err("原件暂时无法复核，请重试".into());
+            }
+        }
+        for c in opts.charts.iter().filter(|c| c.sweep_id == key.sweep_id) {
+            projected.fresh(&c.view_digest)?;
+            sweep_chart::selected(&projected.view, &c.choice)?;
+        }
+        for verified in projected.verified {
+            let r = &verified.set["runs"][0];
+            checked.insert(r["job_id"].as_str().ok_or(INVALID)?.to_owned(), r.clone());
+        }
+        if opts.charts.iter().any(|c| c.sweep_id == key.sweep_id) {
+            views.insert(key.sweep_id, projected.view);
+        }
+    }
     for e in row.events.iter().filter(|e| e.kind == Kind::Evidence) {
         let set = journal::data(e)?;
         if sets.is_empty() {
@@ -859,7 +1011,8 @@ pub async fn freeze(
                 Err(e)
                     if e.ends_with("history.missing）") || e.ends_with("history.not_found）") =>
                 {
-                    status = ARCHIVED
+                    status = ARCHIVED;
+                    continue;
                 }
                 _ => {
                     return Err(format!(
@@ -873,9 +1026,11 @@ pub async fn freeze(
         sets.insert(e.seq, set);
     }
     let root = root.to_owned();
-    tauri::async_runtime::spawn_blocking(move || compile(&root, &row, &opts, sets, status))
-        .await
-        .map_err(|_| INVALID)?
+    tauri::async_runtime::spawn_blocking(move || {
+        compile(&root, &row, &opts, sets, status, index, views)
+    })
+    .await
+    .map_err(|_| INVALID)?
 }
 
 #[cfg(test)]

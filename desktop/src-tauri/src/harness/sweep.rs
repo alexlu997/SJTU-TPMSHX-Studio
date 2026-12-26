@@ -27,7 +27,7 @@ pub const SWEEP_FROZEN_RETRY: &str = "__TM1_SWEEP_FROZEN_RETRY__";
 pub const SWEEP_STOPPED_BEFORE_SUBMIT: &str = "__TM1_SWEEP_STOPPED_BEFORE_SUBMIT__";
 const BAD: &str = "扫描参数与原话不符、范围超限或单位不明确，请核对后重试";
 const DENIED: &str = "扫描审批已失效，请重新核对扫描计划";
-const PRESETS: &[&str] = &["air-2d", "air-3d", "shanghai-2d", "shanghai-3d"];
+pub(super) const PRESETS: &[&str] = &["air-2d", "air-3d", "shanghai-2d", "shanghai-3d"];
 
 pub fn parameter_label(field: &str) -> &'static str {
     match field {
@@ -286,7 +286,7 @@ pub(crate) fn generate_linspace_quotes(
             for i in 0..n {
                 let numer = delta.checked_mul(i as i128).ok_or(BAD)?;
                 let half = if numer >= 0 { denom / 2 } else { -(denom / 2) };
-                let step = (numer + half) / denom;
+                let step = numer.checked_add(half).ok_or(BAD)? / denom;
                 let val = a.checked_add(step).ok_or(BAD)?;
                 out.push(format!(
                     "{} {unit}",
@@ -334,284 +334,10 @@ pub(crate) fn generate_linspace_quotes(
     }
 }
 
-fn find_bounded_match(haystack: &str, needle: &str) -> Option<usize> {
-    let q = needle.trim();
-    if q.is_empty() {
-        return None;
-    }
-    haystack.match_indices(q).find_map(|(i, _)| {
-        let prev = haystack[..i].chars().next_back();
-        let next = haystack[i + q.len()..].chars().next();
-        let prev_ok =
-            !prev.is_some_and(|x| x.is_ascii_digit() || matches!(x, '.' | '-' | '+' | 'e' | 'E'));
-        let next_ok = !next.is_some_and(|x| x.is_ascii_alphanumeric() || x == '/');
-        (prev_ok && next_ok).then_some(i)
-    })
-}
-
-fn consume_exact(remaining: &mut String, needle: &str) -> Option<(usize, usize)> {
-    let q = needle.trim();
-    let mut candidates = vec![q.to_owned()];
-    if let Ok((num, unit)) = split_num_unit(q) {
-        let units: &[&str] = match normalize_unit_key(&unit) {
-            "℃" => &["℃", "°C"],
-            _ => &[unit.as_str()],
-        };
-        for u in units {
-            for form in [format!("{num}{u}"), format!("{num} {u}")] {
-                if !candidates.contains(&form) {
-                    candidates.push(form);
-                }
-            }
-        }
-    }
-    for cand in candidates {
-        if let Some(pos) = find_bounded_match(remaining, &cand) {
-            let len = cand.len();
-            remaining.replace_range(pos..pos + len, &" ".repeat(len));
-            return Some((pos, pos + len));
-        }
-    }
-    None
-}
-
-/// Check whether a bare number at `pos..pos+num_len` in `original` belongs to a contiguous
-/// shared-unit list or range that terminates with the exact `unit` (never borrowing a unit
-/// from an unrelated clause like "149 ℃ 的空气以 15、20 m/s").
-fn shared_unit_in_local_group(original: &str, after_num_pos: usize, unit: &str) -> bool {
-    let tail = &original[after_num_pos..];
-    let norm_u = normalize_unit_key(unit);
-    let mut cursor = tail;
-    // Walk through chained list/range items (separators + numbers, including whitespace-separated
-    // bare numbers like "15 20 25 m/s" and case-insensitive "15 TO 25 m/s") up to 8 hops.
-    for _ in 0..9 {
-        let trimmed = cursor.trim_start();
-        if trimmed.starts_with(unit)
-            || (norm_u == "℃" && (trimmed.starts_with("℃") || trimmed.starts_with("°C")))
-        {
-            return true;
-        }
-        let rest_opt = trimmed
-            .strip_prefix("以及")
-            .or_else(|| trimmed.strip_prefix("或者"))
-            .or_else(|| trimmed.strip_prefix('、'))
-            .or_else(|| trimmed.strip_prefix(','))
-            .or_else(|| trimmed.strip_prefix('，'))
-            .or_else(|| trimmed.strip_prefix('/'))
-            .or_else(|| trimmed.strip_prefix('和'))
-            .or_else(|| trimmed.strip_prefix('与'))
-            .or_else(|| trimmed.strip_prefix('及'))
-            .or_else(|| trimmed.strip_prefix('或'))
-            .or_else(|| trimmed.strip_prefix('到'))
-            .or_else(|| trimmed.strip_prefix('至'))
-            .or_else(|| trimmed.strip_prefix('~'))
-            .or_else(|| trimmed.strip_prefix('～'))
-            .or_else(|| trimmed.strip_prefix('-'))
-            .or_else(|| trimmed.strip_prefix('—'))
-            .or_else(|| trimmed.strip_prefix('–'))
-            .or_else(|| {
-                // Case-insensitive word separators ("and", "or", "to") bounded by non-letters.
-                for word in ["and", "or", "to"] {
-                    if trimmed.len() >= word.len()
-                        && trimmed.is_char_boundary(word.len())
-                        && trimmed[..word.len()].eq_ignore_ascii_case(word)
-                    {
-                        let after = &trimmed[word.len()..];
-                        if !after
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_alphabetic())
-                        {
-                            return Some(after);
-                        }
-                    }
-                }
-                // Bare whitespace-separated list ("15 20 25 m/s"): cursor had leading whitespace
-                // and trimmed starts directly with the next number.
-                if cursor.len() > trimmed.len()
-                    && trimmed
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-'))
-                {
-                    return Some(trimmed);
-                }
-                None
-            });
-        let Some(rest) = rest_opt else {
-            return false;
-        };
-        let rest = rest.trim_start();
-        let num_end = rest
-            .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '+' | '-'))
-            .unwrap_or(rest.len());
-        if num_end == 0 {
-            return false;
-        }
-        cursor = &rest[num_end..];
-    }
-    false
-}
-
-/// Strictly match a quote in the user's message: exact match first, or bare number whose
-/// immediate shared-unit list/range ends with the matching unit. Returns matched byte span.
-pub(crate) fn consume_quote_or_shared(
-    remaining: &mut String,
-    original: &str,
-    quote: &str,
-) -> Reply<(usize, usize)> {
-    if let Some(span) = consume_exact(remaining, quote) {
-        return Ok(span);
-    }
-    if let Ok((num, unit)) = split_num_unit(quote) {
-        for (pos, _) in remaining.match_indices(&num) {
-            let prev = remaining[..pos].chars().next_back();
-            let next = remaining[pos + num.len()..].chars().next();
-            let prev_ok = !prev
-                .is_some_and(|x| x.is_ascii_digit() || matches!(x, '.' | '-' | '+' | 'e' | 'E'));
-            let next_ok = !next.is_some_and(|x| x.is_ascii_alphanumeric() || x == '/' || x == '.');
-            if prev_ok && next_ok && shared_unit_in_local_group(original, pos + num.len(), &unit) {
-                remaining.replace_range(pos..pos + num.len(), &" ".repeat(num.len()));
-                return Ok((pos, pos + num.len()));
-            }
-        }
-    }
-    Err(BAD.into())
-}
-
-fn last_marker_pos(text: &str, markers: &[&str]) -> Option<usize> {
-    markers
-        .iter()
-        .filter_map(|m| text.rfind(m).map(|pos| pos + m.len()))
-        .max()
-}
-
-pub(crate) fn check_local_affinity(
-    original: &str,
-    span: (usize, usize),
-    field: &str,
-    links: &mut Vec<(&'static str, &'static str)>,
-) -> Reply<()> {
-    if !field.starts_with("a_") && !field.starts_with("b_") {
-        return Ok(());
-    }
-    const A_MARKERS: &[&str] = &[
-        "A 侧", "A侧", "A 入口", "A入口", "A 通道", "A通道", "热侧", "流体 A", "流体A",
-    ];
-    const B_MARKERS: &[&str] = &[
-        "B 侧", "B侧", "B 入口", "B入口", "B 通道", "B通道", "冷侧", "流体 B", "流体B",
-    ];
-    let side = if field.starts_with("a_") {
-        "fluid_A"
-    } else {
-        "fluid_B"
-    };
-    let clause_start = original[..span.0]
-        .rfind(|c: char| matches!(c, '，' | ',' | '；' | ';' | '。' | '\n'))
-        .map_or(0, |i| {
-            i + original[i..].chars().next().map_or(1, char::len_utf8)
-        });
-    let clause_before = &original[clause_start..span.0];
-    let clause_end = original[span.1..]
-        .find(|c: char| matches!(c, '，' | ',' | '；' | ';' | '。' | '\n'))
-        .map_or(original.len(), |off| span.1 + off);
-    let clause_after = &original[span.1..clause_end];
-
-    let a_before = last_marker_pos(clause_before, A_MARKERS);
-    let b_before = last_marker_pos(clause_before, B_MARKERS);
-    match (a_before, b_before) {
-        (Some(ap), Some(bp)) => {
-            if ap > bp && side != "fluid_A" || bp > ap && side != "fluid_B" {
-                return Err(BAD.into());
-            }
-        }
-        (Some(_), None) if side != "fluid_A" => return Err(BAD.into()),
-        (None, Some(_)) if side != "fluid_B" => return Err(BAD.into()),
-        (None, None) => {
-            // If no side marker precedes the quote in this clause, check immediately after it.
-            let a_after = A_MARKERS.iter().any(|m| clause_after.contains(m));
-            let b_after = B_MARKERS.iter().any(|m| clause_after.contains(m));
-            if a_after && !b_after && side != "fluid_A" || b_after && !a_after && side != "fluid_B"
-            {
-                return Err(BAD.into());
-            }
-        }
-        _ => {}
-    }
-
-    let before = original[..span.0]
-        .trim_end()
-        .trim_end_matches(['以', '为', '从', '按'])
-        .trim_end();
-    let after = original[span.1..]
-        .trim_start()
-        .trim_start_matches('的')
-        .trim_start();
-    if !matches!(field, "a_fluid" | "b_fluid") {
-        for (noun, fluid) in [
-            ("空气", "air"),
-            ("水", "water"),
-            ("sCO₂", "sco2"),
-            ("CO₂", "co2"),
-        ] {
-            if after.starts_with(noun)
-                || before.ends_with(noun) && !(noun == "CO₂" && before.ends_with("sCO₂"))
-            {
-                links.push((side, fluid));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Reject dropped sweep list items or omitted physical quantities remaining unconsumed in user text.
-pub(crate) fn ensure_no_unconsumed_quantities(remaining: &str, original: &str) -> Reply<()> {
-    const UNITS: &[&str] = &["℃", "°C", "K", "m/s", "kg/s", "MPa", "kPa", "Pa"];
-    const ALL_UNITS: &[&str] = &["℃", "°C", "K", "m/s", "kg/s", "MPa", "kPa", "Pa", "mm"];
-    let bytes = remaining.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                i += 1;
-            }
-            let end = i;
-            let prev = remaining[..start].chars().next_back();
-            let next = remaining[end..].chars().next();
-            if prev.is_some_and(|c| c == '#' || c.is_ascii_alphabetic()) {
-                continue;
-            }
-            // Check physical units BEFORE skipping alphanumeric next chars so compact forms
-            // like "20m/s", "0.6mm", "300K", "100kPa" are never skipped!
-            let suffix = remaining[end..].trim_start();
-            if suffix.starts_with("mm") {
-                return Err("请明确胞元尺寸或壁厚。外域尺寸请在工作台的“外域”中修改。".into());
-            }
-            if UNITS.iter().any(|u| suffix.starts_with(u)) {
-                return Err(BAD.into());
-            }
-            if next.is_some_and(|c| c.is_ascii_alphanumeric()) {
-                continue;
-            }
-            // Catch dropped bare numbers from a shared-unit sweep list/range (e.g., "15、20、25 m/s"
-            // where "20" was omitted even after "25 m/s" was consumed).
-            if ALL_UNITS
-                .iter()
-                .any(|u| shared_unit_in_local_group(original, end, u))
-            {
-                return Err("扫描点位或参数未完整覆盖原话中的所有数值，请核对后重试".into());
-            }
-        } else {
-            i += 1;
-        }
-    }
-    Ok(())
-}
-
 fn parse_cn_count(s: &str) -> Option<usize> {
     fn digit(c: char) -> Option<usize> {
         match c {
+            '零' => Some(0),
             '一' => Some(1),
             '二' | '两' => Some(2),
             '三' => Some(3),
@@ -693,7 +419,7 @@ pub(crate) fn extract_explicit_counts(original: &str) -> Vec<usize> {
     }
     // Also detect Chinese numeral counts (e.g., "三个点", "十二点", "共十二", "十组").
     let cn_chars = [
-        '一', '二', '两', '三', '四', '五', '六', '七', '八', '九', '十',
+        '零', '一', '二', '两', '三', '四', '五', '六', '七', '八', '九', '十',
     ];
     let chars: Vec<(usize, char)> = original.char_indices().collect();
     let mut ci = 0;
@@ -750,13 +476,6 @@ pub(crate) fn verify_count_in_text(original: &str, count: usize) -> Reply<()> {
     Err("请在消息中明确指定扫描点数（例如「扫 5 个点」，且与原话点数一致）或步长".into())
 }
 
-fn has_negation(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    ["不要", "不用", "别用", "勿用", "don't use", "do not use"]
-        .iter()
-        .any(|n| lower.contains(n))
-}
-
 fn conflicts_with_parameter(parameter: &str, base_changes: &[Change]) -> bool {
     fn side_pair(f: &str) -> &str {
         match f {
@@ -773,6 +492,100 @@ fn is_numeric_sweepable(field: &str) -> bool {
     !matches!(field, "a_fluid" | "b_fluid" | "topology")
 }
 
+fn history_matches(run: &Value, cfg: &Value) -> bool {
+    if run["geometry"] != cfg["geometry"] {
+        return false;
+    }
+    for side in ["A", "B"] {
+        let inlet = &run["inlets"][side];
+        let fluid = &cfg[format!("fluid_{side}")];
+        if run["ports"][side] != cfg[format!("bc_{side}")]
+            || ["T_in_K", "P_in_Pa", "type", "mass_flow_kg_s"]
+                .iter()
+                .any(|&k| inlet[k] != fluid[k])
+            || (inlet["control"] == "velocity" && inlet["u_mps"] != fluid["u_mps"])
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn check_input<'a>(
+    words: &super::instruction::Instruction<'a>,
+    question: &str,
+    input: &SweepInput,
+    config: &Value,
+) -> Reply<(Vec<String>, Vec<(std::ops::Range<usize>, &'a str)>)> {
+    let counts = extract_explicit_counts(question);
+    let mut explicit = Vec::new();
+    let pts = match input.mode.as_str() {
+        "values" => {
+            if !(MIN_POINTS..=MAX_POINTS).contains(&input.quotes.len())
+                || input.count.is_some()
+                || input.step_quote.is_some()
+                || input.start_quote.is_some()
+                || input.end_quote.is_some()
+            {
+                return Err(BAD.into());
+            }
+            explicit.extend(input.quotes.iter().map(String::as_str));
+            input.quotes.clone()
+        }
+        "linspace" => {
+            if !is_numeric_sweepable(&input.parameter) || !input.quotes.is_empty() {
+                return Err("线性扫描仅支持数值区间。工质及拓扑请使用列表".into());
+            }
+            let start = input.start_quote.as_deref().ok_or(BAD)?;
+            let end = input.end_quote.as_deref().ok_or(BAD)?;
+            explicit.extend([start, end]);
+            match (input.step_quote.as_deref(), input.count) {
+                (Some(step), None) if counts.is_empty() => explicit.push(step),
+                (None, Some(n)) => verify_count_in_text(question, n)?,
+                _ => return Err("点数和步长必须且只能指定一项".into()),
+            }
+            generate_linspace_quotes(start, end, input.count, input.step_quote.as_deref())?
+        }
+        _ => return Err(BAD.into()),
+    };
+    if counts.iter().any(|&n| n != pts.len()) {
+        return Err("扫描点数与原话不一致".into());
+    }
+    let proof = words.cover(
+        config,
+        &input.base_changes,
+        Some((&input.parameter, &explicit, input.step_quote.is_some())),
+    )?;
+    let values = &proof[input.base_changes.len()..];
+    let range = values.windows(2).enumerate().any(|(i, w)| {
+        let sep = question[w[0].0.end..w[1].0.start].trim();
+        let interval = matches!(sep, "到" | "至" | "~" | "～" | "-" | "—" | "–")
+            || sep.eq_ignore_ascii_case("to");
+        interval && (input.mode == "values" || i == 0)
+    });
+    if (input.mode == "linspace") != range {
+        return Err("请区分离散列表与明确区间，并注明点数或步长".into());
+    }
+    Ok((pts, proof))
+}
+
+pub async fn history_base(w: &mut Worker, r: &Reference) -> Reply<Value> {
+    let facts = r.read(w).await?;
+    let params = w
+        .history_parameters(r.job_id.clone(), r.row_version)
+        .await?;
+    if params["job_id"] != r.job_id
+        || params["number"] != r.number
+        || !params["config"].is_object()
+        || params["gridChanged"] != false
+        || params["flowChanged"] != false
+        || !history_matches(&facts, &params["config"])
+    {
+        return Err("历史参数、网格或流控已变化，请核对后重新扫描".into());
+    }
+    Ok(params["config"].clone())
+}
+
 /// Parse, validate against user text, preview every point, and build a SweepProposal.
 pub async fn propose(
     w: &mut Worker,
@@ -780,8 +593,12 @@ pub async fn propose(
     question: &str,
     refs: &[Reference],
 ) -> Reply<SweepProposal> {
-    if has_negation(question) {
-        return Err("检测到否定条件，请明确写出需要扫描的参数及目标值".into());
+    let words = super::instruction::Instruction::parse(question)?;
+    let named = words.base(input.preset.as_deref(), input.base_run)?;
+    if input.preset.is_some() != (input.base_kind == "preset")
+        || input.base_run.is_some() != (input.base_kind == "run")
+    {
+        return Err(BAD.into());
     }
     if !proposal::FIELDS.contains(&input.parameter.as_str()) {
         return Err(BAD.into());
@@ -801,7 +618,11 @@ pub async fn propose(
                 let case = w.cases.iter().find(|v| v["id"] == pid).ok_or(BAD)?;
                 (
                     case["config"].clone(),
-                    preset_label(pid).to_owned(),
+                    if named {
+                        preset_label(pid).to_owned()
+                    } else {
+                        format!("建议基准 · {}", preset_label(pid))
+                    },
                     Some(pid.to_owned()),
                     None,
                     true,
@@ -814,21 +635,8 @@ pub async fn propose(
                     .find(|r| r.number == num)
                     .ok_or(facts::INVALID)?
                     .clone();
-                // Authenticate completed run identity before reading its parameters.
-                let facts = r.read(w).await?;
-                let params = w
-                    .history_parameters(r.job_id.clone(), r.row_version)
-                    .await?;
-                if params["job_id"] != r.job_id
-                    || !params["config"].is_object()
-                    || params["gridChanged"] != false
-                    || params["flowChanged"] != false
-                {
-                    return Err("历史算例参数或网格已变化，请重新核对后再扫描".into());
-                }
-                let _ = facts;
                 (
-                    params["config"].clone(),
+                    history_base(w, &r).await?,
                     format!("历史算例 #{num}"),
                     None,
                     Some(r),
@@ -850,94 +658,25 @@ pub async fn propose(
         }
     }
 
-    // Guard against outer-domain dimensions being misread as cell/wall size.
-    for (pos, _) in question.match_indices("mm") {
-        let before = question[..pos]
-            .trim_end()
-            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
-            .trim_end();
-        if before.ends_with(['×', '*', 'X', 'x']) || before.ends_with("外域") {
-            return Err(
-                "外域尺寸请在工作台的“外域”中核对或修改。使用预设时，请省略外域尺寸。".into(),
-            );
-        }
-    }
-
-    // 2) Whole-sentence non-overlapping quote allocation with local field/fluid affinity.
-    let mut remaining = question.to_owned();
+    let initial = base_config.clone();
     let mut base_sources = BTreeMap::new();
-    let mut base_change_views = Vec::with_capacity(input.base_changes.len());
-    let mut fluid_links: Vec<(&'static str, &'static str)> = Vec::new();
-    if !input.base_changes.is_empty() {
-        for c in &input.base_changes {
-            if !proposal::FIELDS.contains(&c.field.as_str())
-                || c.quote.trim().is_empty()
-                || c.quote.trim().len() > 64
-                || !context::safe(c.quote.trim())
-            {
-                return Err(BAD.into());
-            }
-            let span = consume_quote_or_shared(&mut remaining, question, &c.quote)?;
-            check_local_affinity(question, span, &c.field, &mut fluid_links)?;
-            base_change_views.push(SweepChangeView {
-                field: c.field.clone(),
-                field_label: parameter_label(&c.field).to_owned(),
-                quote: c.quote.trim().to_owned(),
-            });
-        }
-        proposal::assign(
-            &mut base_config,
-            &mut base_sources,
-            &input.base_changes,
-            None,
-        )?;
-    }
-
-    let point_quotes: Vec<String> = match input.mode.as_str() {
-        "values" => {
-            if !(MIN_POINTS..=MAX_POINTS).contains(&input.quotes.len()) {
-                return Err("参数扫描点数须在 2 到 8 个之间".into());
-            }
-            for q in &input.quotes {
-                if q.trim().is_empty() || q.trim().len() > 64 || !context::safe(q.trim()) {
-                    return Err(BAD.into());
-                }
-                let span = consume_quote_or_shared(&mut remaining, question, q)?;
-                check_local_affinity(question, span, &input.parameter, &mut fluid_links)?;
-            }
-            input.quotes.clone()
-        }
-        "linspace" => {
-            if !is_numeric_sweepable(&input.parameter) {
-                return Err("离散参数（拓扑或工质）仅支持显式列表扫描（values）".into());
-            }
-            let start_q = input.start_quote.as_deref().ok_or(BAD)?;
-            let end_q = input.end_quote.as_deref().ok_or(BAD)?;
-            let s_span = consume_quote_or_shared(&mut remaining, question, start_q)?;
-            check_local_affinity(question, s_span, &input.parameter, &mut fluid_links)?;
-            let e_span = consume_quote_or_shared(&mut remaining, question, end_q)?;
-            check_local_affinity(question, e_span, &input.parameter, &mut fluid_links)?;
-            if let Some(step_q) = input.step_quote.as_deref() {
-                consume_quote_or_shared(&mut remaining, question, step_q)?;
-            } else if let Some(n) = input.count {
-                verify_count_in_text(question, n)?;
-            } else {
-                return Err(BAD.into());
-            }
-            generate_linspace_quotes(start_q, end_q, input.count, input.step_quote.as_deref())?
-        }
-        _ => return Err(BAD.into()),
-    };
-    for (side, fluid) in fluid_links {
-        if base_config[side]["type"] != fluid {
-            return Err(BAD.into());
-        }
-    }
-    let explicit_counts = extract_explicit_counts(question);
-    if !explicit_counts.is_empty() && !explicit_counts.iter().all(|&c| c == point_quotes.len()) {
-        return Err("扫描点数与原话中指定的点数不一致，请核对（单次扫描限 2–8 个点）".into());
-    }
-    ensure_no_unconsumed_quantities(&remaining, question)?;
+    proposal::apply(
+        &mut base_config,
+        &mut base_sources,
+        &input.base_changes,
+        "你说的",
+    )?;
+    let (point_quotes, evidence) = check_input(&words, question, &input, &base_config)?;
+    let base_change_views = input
+        .base_changes
+        .iter()
+        .zip(&evidence)
+        .map(|(c, (_, raw))| SweepChangeView {
+            field: c.field.clone(),
+            field_label: parameter_label(&c.field).to_owned(),
+            quote: (*raw).to_owned(),
+        })
+        .collect();
 
     // 3) Build each point, verify uniqueness, and run real Worker preview.
     let mut points = Vec::with_capacity(point_quotes.len());
@@ -950,12 +689,18 @@ pub async fn propose(
             field: input.parameter.clone(),
             quote: q.clone(),
         };
-        proposal::assign(&mut cfg, &mut srcs, &[change], None)?;
-        let cfg_key = cfg.to_string();
-        if !seen_configs.insert(cfg_key) {
-            return Err("扫描点位存在重复数值，请检查扫描列表或区间".into());
+        let at = |e: String| format!("第 {} 点 · {e}", idx + 1);
+        let origin = if input.mode == "linspace" {
+            "自动推荐"
+        } else {
+            "你说的"
+        };
+        proposal::apply(&mut cfg, &mut srcs, &[change], origin).map_err(at)?;
+        words.check_final(&initial, &cfg).map_err(at)?;
+        let snapshot = w.report_preview_mode(cfg, auto_grid).await.map_err(at)?;
+        if !seen_configs.insert(snapshot["config"].to_string()) {
+            return Err(at("扫描点位存在重复数值，请检查扫描列表或区间".into()));
         }
-        let snapshot = w.report_preview_mode(cfg, auto_grid).await?;
         let actual_shape: Vec<u64> = snapshot["grid"]["actual_shape"]
             .as_array()
             .ok_or(super::IO)?
@@ -984,6 +729,7 @@ pub async fn propose(
             "auto_grid": auto_grid,
             "snapshot": snapshot,
             "sources": srcs,
+            "spans": evidence,
         }))?;
         points.push(SweepPointPlan {
             view: SweepPointView {
@@ -1445,7 +1191,9 @@ impl SweepGate {
             plan.sweep_id,
             plan.sweep_hash,
         ]))?;
+        let inlets:Vec<_>=plan.points.iter().map(|p|json!({"index":p.view.index,"fluid_A":p.snapshot["config"]["fluid_A"],"fluid_B":p.snapshot["config"]["fluid_B"],"flows":p.snapshot["flows"]})).collect();
         let view = json!({
+            "inlets":inlets,
             "sweep_token": token,
             "sweep": plan.event_payload(),
             "hash": row.hash,
@@ -1686,100 +1434,6 @@ impl SweepLease {
 
 /// Also forbid single-case automatic submission when the user text asks for a sweep, range,
 /// or multi-value list ("分别计算 15、20 以及 25 m/s", "15 TO 25 m/s", "计算速度 15 20 25 m/s").
-pub fn looks_like_sweep_intent(user_text: &str) -> bool {
-    let lower = user_text.to_ascii_lowercase();
-    if lower.contains('扫')
-        || lower.contains("linspace")
-        || lower.contains("sweep")
-        || ["分别", "依次", "逐个", "批量"]
-            .iter()
-            .any(|k| user_text.contains(k))
-    {
-        return true;
-    }
-    // Detect explicit numeric ranges or shared-unit multi-value lists (case-insensitive for "to"/"and"/"or").
-    for sep in [
-        "~",
-        "～",
-        "—",
-        "–",
-        "到",
-        "至",
-        "、",
-        "以及",
-        "或者取",
-        "或者选",
-        "或者用",
-        "或者",
-        "或取",
-        "或选",
-        "或用",
-        "还是",
-        "和",
-        "与",
-        "及",
-        "或",
-        "to",
-        "and",
-        "or",
-    ] {
-        for (pos, _) in lower.match_indices(sep) {
-            let before = lower[..pos].trim_end();
-            let after = lower[pos + sep.len()..].trim_start();
-            let word_ok = !sep.bytes().all(|b| b.is_ascii_alphabetic())
-                || (!lower[..pos]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_alphabetic())
-                    && !lower[pos + sep.len()..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_alphabetic()));
-            if word_ok
-                && before
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_digit())
-                && after.chars().next().is_some_and(|c| c.is_ascii_digit())
-            {
-                return true;
-            }
-        }
-    }
-    // Also detect whitespace-separated bare numeric lists before a physical unit ("计算速度 15 20 25 m/s").
-    const ALL_UNITS: &[&str] = &["℃", "°C", "K", "m/s", "kg/s", "MPa", "kPa", "Pa", "mm"];
-    let bytes = user_text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                i += 1;
-            }
-            let end = i;
-            let prev = user_text[..start].chars().next_back();
-            if prev.is_some_and(|c| c == '#' || c.is_ascii_alphabetic()) {
-                continue;
-            }
-            // Check if followed by whitespace + another bare digit whose group ends with a physical unit.
-            let tail = &user_text[end..];
-            let trimmed = tail.trim_start();
-            if tail.len() > trimmed.len()
-                && trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
-                && ALL_UNITS
-                    .iter()
-                    .any(|u| shared_unit_in_local_group(user_text, end, u))
-            {
-                return true;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
 pub fn allow_single_auto(p: &proposal::Proposal, user_text: &str, memory_active: bool) -> bool {
-    !looks_like_sweep_intent(user_text)
-        && policy::automatic_with_memory(p, user_text, memory_active)
+    policy::automatic_with_memory(p, user_text, memory_active)
 }

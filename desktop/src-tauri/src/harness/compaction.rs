@@ -12,12 +12,11 @@ use super::{
 use crate::engine::Reply;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 pub const AUTO_COMPACT_TOKENS: u64 = 32_000;
 pub const KEEP_RECENT_TOKENS: u64 = 8_000;
 pub const MIN_KEPT_USER_TURNS: usize = 3;
-pub const AUTO_SUMMARY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_TRANSCRIPT_BYTES: usize = 48 * 1024;
 const MAX_ITEM_BYTES: usize = 4 * 1024;

@@ -2,12 +2,30 @@
 import copy
 import hashlib
 import json
+import os
+import subprocess
 from uuid import uuid4
 
 import pytest
 
 from .client import HELLO, ROOT
 from .test_p2c_history_store import desktop_worker
+
+
+@pytest.fixture(autouse=True)
+def published_solver(monkeypatch):
+    """Pass the published solver to the desktop worker in linked worktrees."""
+    library = os.environ.get('TPMSHX_NATIVE_SOLVER_EXTENSION')
+    if not library:
+        return
+    launch = subprocess.Popen
+
+    def start(args, *a, **kwargs):
+        if args[1:3] == [str(ROOT / 'main.py'), 'worker'] and '--native-library' not in args:
+            args = [*args, '--native-library', library]
+        return launch(args, *a, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'Popen', start)
 
 
 @pytest.mark.parametrize('index,gas', [(0, False), (1, False), (2, False), (0, True)])
@@ -19,7 +37,7 @@ def test_facts(tmp_path, index, gas):
         config['solver'].update(Nx=10, Ny=6, max_outer_ltne=2)
     sid, req = f'{uuid4()}-12', str(uuid4())
     with desktop_worker(tmp_path, sid) as (client, _):
-        client.call('protocol.hello', HELLO)
+        hello = client.call('protocol.hello', HELLO)
         resolved = copy.deepcopy(config)
         if index == 2:
             config['fluid_A']['mass_flow_kg_s'] = 0.02276
@@ -28,6 +46,10 @@ def test_facts(tmp_path, index, gas):
             resolved['fluid_A']['u_mps'] = flows['u_A_mps']
         args = dict(request_id=req, kind='full', config=config, resolved=resolved,
                     source=dict(kind='report', label='报告算例', id=str(uuid4())))
+        if 'history.compute_settings' in hello['operations']:
+            view = client.call('history.compute_settings', dict(action='read'))
+            args.update(cpu_limit=view['cpu_limit'], compute_meta=dict(
+                mode=view['choice']['mode'], policy_version=view['policy_version']))
         sub = client.call('history.submit', args)
         jid = sub['job']['job_id']
         job = client.wait_state(jid, {'completed', 'failed'})
@@ -47,8 +69,16 @@ def test_facts(tmp_path, index, gas):
         assert result['root_job_id'] == jid and result['attempt_no'] == 1
         assert result['metrics_sha256'] == hashlib.sha256((output/'metrics.json').read_bytes()).hexdigest()
         assert result['ports']['A'] == config['bc_A']
+        assert result['geometry'] == config['geometry']
+        assert result['topology'] == config['geometry']['tpms']
+        assert result['actual_shape'] == item['actual_shape']
+        assert not {'cpu_limit', 'runtime', 'compute_meta', 'checkpoint_interval_s'} & result.keys()
         for side in 'AB':
             assert item['inlet_summary'][side].items() <= result['inlets'][side].items()
+            inlet = result['inlets'][side]
+            assert inlet['control'] == ('velocity' if inlet['mass_flow_kg_s'] is None else 'mass')
+            for field in ('type', 'T_in_K', 'P_in_Pa', 'u_mps'):
+                assert inlet[field] == resolved['fluid_'+side][field]
         assert result['inlets']['A']['type'] == config['fluid_A']['type']
         assert result['eligibility'] == metrics['qualification']['design']['status']
         assert result['converged'] == job['summary']['converged']

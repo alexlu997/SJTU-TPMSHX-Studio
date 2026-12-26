@@ -294,6 +294,12 @@ def test_sweep_v4_valid_and_version_guards(tmp_path):
     'point_approved_wrong_slot_hash',
     'point_approved_automatic_true',
     'point_approved_duplicate_slot',
+    'binding_before_point_approval',
+    'binding_duplicate_request',
+    'binding_duplicate_job',
+    'binding_wrong_number',
+    'binding_cross_thread',
+    'binding_duplicate_evidence',
 ])
 def test_sweep_invalid_payloads_rejected(tmp_path, bad_kind):
     path, data, digest = _fixture(tmp_path)
@@ -411,6 +417,31 @@ def test_sweep_invalid_payloads_rejected(tmp_path, bad_kind):
             {'proposal_hash': '1' * 64, 'request_id': approved['point_requests'][0], 'automatic': True},
             kind='approved', ver=1,
         )
+    elif bad_kind.startswith('binding_'):
+        buf, prev = append_ev(data, digest, 2, proposed)
+        buf, prev = append_ev(buf, prev, 3, approved)
+        req0, req1 = approved['point_requests']
+        job = str(uuid4())
+        binding = dict(request_id=req0, job_id=job, number=9)
+        if bad_kind == 'binding_before_point_approval':
+            buf, _ = append_ev(buf, prev, 4, binding, 'binding', 1)
+        else:
+            point = dict(proposal_hash='1'*64, request_id=req0, automatic=False)
+            buf, prev = append_ev(buf, prev, 4, point, 'approved', 1)
+            buf, prev = append_ev(buf, prev, 5, binding, 'binding', 1)
+            if bad_kind == 'binding_duplicate_request':
+                buf, _ = append_ev(buf, prev, 6, dict(binding, job_id=str(uuid4())), 'binding', 1)
+            elif bad_kind == 'binding_duplicate_job':
+                second = dict(proposal_hash='2'*64, request_id=req1, automatic=False)
+                buf, prev = append_ev(buf, prev, 6, second, 'approved', 1)
+                buf, _ = append_ev(buf, prev, 7, dict(binding, request_id=req1), 'binding', 1)
+            else:
+                sample = dict(job_id=job, number=10 if bad_kind == 'binding_wrong_number' else 9)
+                thread = str(uuid4()) if bad_kind == 'binding_cross_thread' else path.parent.name
+                facts = dict(origin='binding', thread_id=thread, seq=6, runs=[sample], format='FactSet/v1', id='a'*64)
+                buf, prev = append_ev(buf, prev, 6, facts, 'evidence', 2)
+                if bad_kind == 'binding_duplicate_evidence':
+                    buf, _ = append_ev(buf, prev, 7, dict(facts, seq=7), 'evidence', 2)
     elif bad_kind == 'point_approved_duplicate_slot':
         buf, prev = append_ev(data, digest, 2, proposed)
         buf, prev = append_ev(buf, prev, 3, approved)

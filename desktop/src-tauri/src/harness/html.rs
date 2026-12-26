@@ -80,6 +80,19 @@ pub fn render(doc: &ReportDocument) -> String {
                 }
                 s.push_str("</tbody></table>\n");
             }
+            Chart(p) => {
+                s.push_str("<figure>");
+                if let Some(data) = &p.encoded {
+                    write!(s,"<img width=\"1600\" height=\"900\" alt=\"{}\" src=\"data:image/png;base64,{}\">",esc(&p.caption),data).unwrap();
+                }
+                writeln!(
+                    s,
+                    "<figcaption>{}<small>SHA-256　{}</small></figcaption></figure>",
+                    esc(&p.caption),
+                    esc(&p.digest)
+                )
+                .unwrap();
+            }
             Pair(pics) => {
                 s.push_str("<div class=\"pair\">");
                 for p in pics {

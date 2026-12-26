@@ -51,6 +51,18 @@ pub fn render(doc: &ReportDocument) -> String {
                 }
                 s.push('\n')
             }
+            Chart(p) => {
+                if let Some(data) = &p.encoded {
+                    writeln!(s, "![扫描图](data:image/png;base64,{data})\n").unwrap()
+                }
+                writeln!(
+                    s,
+                    "{}\n\n> PNG SHA-256　{}\n",
+                    esc(&p.caption),
+                    esc(&p.digest)
+                )
+                .unwrap()
+            }
             Pair(pics) => {
                 for p in pics {
                     if let Some(data) = &p.encoded {

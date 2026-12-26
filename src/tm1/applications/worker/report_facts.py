@@ -30,7 +30,16 @@ def _facts(item, config, resolved, attempt, header, perf, metrics_sha):
     requested = [config['solver']['N'+a] for a in 'xyz'[:dim]]
     inlets = inlet_summary(config, resolved)
     for side, data in inlets.items():
+        fluid = config['fluid_'+side]
         data.update({k: resolved['fluid_'+side][k] for k in ('type', 'P_in_Pa')})
+        _require(all(data[k] == fluid[k] for k in ('type', 'T_in_K', 'P_in_Pa')))
+        _require(all(type(data[k]) in (float, int) and math.isfinite(data[k])
+                     for k in ('T_in_K', 'P_in_Pa', 'u_mps')))
+        if data['control'] == 'velocity':
+            _require(data['u_mps'] == fluid['u_mps'] and data['mass_flow_kg_s'] is None)
+        else:
+            mass = data['mass_flow_kg_s']
+            _require(data['control'] == 'mass' and type(mass) in (float, int) and math.isfinite(mass) and mass > 0)
     build = json.loads(attempt['build_fingerprint_json'])['digest']
     _require(isinstance(build, str) and re.fullmatch('[a-f0-9]{64}', build))
     axes = [list(map(float, header.grid['d'+axis])) for axis in header.grid['axis_order']]
@@ -39,6 +48,10 @@ def _facts(item, config, resolved, attempt, header, perf, metrics_sha):
                        'T_out_A': 'K', 'T_out_B': 'K', 'energy_imbalance_rel': '1'}.items():
         metric = perf.metrics[name]
         _require(metric.spec.unit == unit and type(metric.value) is not bool)
+        if metric.status == 'available':
+            _require(type(metric.value) in (float, int) and math.isfinite(metric.value))
+        else:
+            _require(metric.status in ('unsupported', 'insufficient_data', 'invalid') and metric.value is None)
         metrics[name] = dict(value=metric.value, unit=unit, status=metric.status, reason=metric.reason)
     design = perf.qualification['design']
     gates = design['requirements']

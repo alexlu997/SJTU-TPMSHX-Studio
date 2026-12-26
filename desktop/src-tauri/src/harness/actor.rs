@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use tauri::{Manager, State};
 use tokio::sync::{Mutex, MutexGuard};
 
+const PENDING_SWEEP: &str = "请先批准或明确放弃当前扫描计划";
 const SWEEP_BUSY: &str = "当前报告正在执行参数扫描，请等待完成或先停止扫描";
 
 #[derive(Clone, Debug)]
@@ -164,7 +165,7 @@ use super::{
     policy::{self, Gate},
     profile::{Entry, Service},
     proposal::Change,
-    provider, submission,
+    provider, submission, sweep_chart, sweep_data,
     tools::{self, Outcome},
     transport::{Abort, Transport},
 };
@@ -302,6 +303,7 @@ struct Turn<'a> {
     abort: Abort,
     net: Arc<dyn Transport>,
     emit: Delta,
+    trace: super::trace::Sink,
 }
 impl Turn<'_> {
     #[cfg(test)]
@@ -339,13 +341,16 @@ impl Turn<'_> {
         {
             return Err("消息或引用无效".into());
         }
+        if let Some(sg) = sweeps {
+            if sg.lock().await.peek(row, self.generation).is_some() {
+                return Err(PENDING_SWEEP.into());
+            }
+        }
         let prior = gate.peek(row, self.generation).cloned();
         gate.forget(&row.id);
-        if let Some(sg) = sweeps {
-            sg.lock().await.forget(&row.id);
-        }
 
-        // Auto-compact before recording the new turn if active context hits threshold.
+        self.abort.check()?;
+        // Only a manual summary can use a transport.
         let before = context::preview(row, loaded_memory.snapshot.as_ref())?;
         let effective_tokens = prior_prompt_tokens
             .unwrap_or(before.estimated_tokens)
@@ -360,24 +365,8 @@ impl Turn<'_> {
             )? {
                 self.abort.check()?;
                 let table = ledger::ledger_table(row, &plan.evidence_seqs)?;
-                let (net, key, abort, service, plan_clone) = (
-                    self.net.clone(),
-                    self.key.clone(),
-                    self.abort.clone(),
-                    self.entry.service.clone(),
-                    plan.clone(),
-                );
-                let summary_abort = abort.bounded(compaction::AUTO_SUMMARY_TIMEOUT);
-                let (summary, mode) = tauri::async_runtime::spawn_blocking(move || {
-                    compaction::summarize_only(
-                        &table,
-                        &plan_clone,
-                        Some((&*net, &service, &key, &summary_abort)),
-                        &abort,
-                    )
-                })
-                .await
-                .map_err(|_| super::IO)??;
+                let (summary, mode) = compaction::summarize_only(&table, &plan, None, &self.abort)?;
+                let summary = memory::scrub_echo(&summary, loaded_memory.snapshot.as_ref());
                 self.abort.check()?;
                 if compaction::commit(self.root, row, &plan, "auto", summary, mode)?.is_some() {
                     if let Some(store) = usage_out {
@@ -387,6 +376,7 @@ impl Turn<'_> {
             }
         }
 
+        self.abort.check()?;
         if !row.events.iter().any(|e| e.kind == Kind::Title) {
             let title: String = msg
                 .text
@@ -410,12 +400,43 @@ impl Turn<'_> {
             prior.as_ref(),
             loaded_memory.snapshot.as_ref(),
         )?;
+        if prompt.estimated_tokens >= compaction::AUTO_COMPACT_TOKENS {
+            return Err("上下文仍过长，请先手动整理或新建会话".into());
+        }
+        let claims = Claims::from_thread(row)?;
+        self.respond(
+            row,
+            gate,
+            sweeps,
+            msg,
+            prior,
+            prompt,
+            claims,
+            usage_out,
+            loaded_memory,
+            None,
+        )
+        .await
+    }
+
+    async fn respond(
+        &self,
+        row: &mut Summary,
+        gate: &mut Gate,
+        sweeps: Option<&Mutex<SweepGate>>,
+        msg: &Message,
+        prior: Option<super::proposal::Proposal>,
+        prompt: context::Prompt,
+        mut claims: Claims,
+        usage_out: Option<&std::sync::Mutex<HashMap<String, ThreadUsage>>>,
+        loaded_memory: &memory::LoadedMemory,
+        scope: Option<&sweep_data::Projected>,
+    ) -> Reply<Value> {
         let instructions = prompt.instructions;
         let cache_key = prompt.cache_key;
         let mut input = prompt.messages;
-        let mut claims = Claims::from_thread(row)?;
         let mut latest_usage: Option<Usage> = None;
-        for _ in 0..policy::MAX_ROUNDS {
+        for round in 1..=policy::MAX_ROUNDS {
             self.abort.check()?;
             let (net, key, abort, service, emit, inst, ckey) = (
                 self.net.clone(),
@@ -426,6 +447,7 @@ impl Turn<'_> {
                 instructions.clone(),
                 cache_key.clone(),
             );
+            let memory = loaded_memory.snapshot.clone();
             let (reply, returned) = tauri::async_runtime::spawn_blocking(move || {
                 let req = provider::TurnRequest {
                     instructions: &inst,
@@ -433,7 +455,15 @@ impl Turn<'_> {
                     tools_enabled: true,
                     cache_key: Some(&ckey),
                 };
-                let result = provider::turn(&*net, &service, &key, &abort, &req, &mut |s| emit(s));
+                let result = provider::turn_with_memory(
+                    &*net,
+                    &service,
+                    &key,
+                    &abort,
+                    &req,
+                    memory.as_ref(),
+                    &mut |s| emit(s),
+                );
                 (result, input)
             })
             .await
@@ -444,10 +474,17 @@ impl Turn<'_> {
                 latest_usage = Some(u);
             }
             self.abort.check()?;
-            let mut w = self.session.current(self.generation).await?;
-            let safe_text = memory::scrub_echo(&answer.text, loaded_memory.snapshot.as_ref());
+            if self
+                .session
+                .active_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != self.generation
+            {
+                return Err(crate::engine::OFFLINE.into());
+            }
+            let safe_text = &answer.text;
             if !safe_text.is_empty() {
-                journal::record(self.root, row, Kind::Assistant, claims.parse(&safe_text))?;
+                journal::record(self.root, row, Kind::Assistant, claims.parse(safe_text))?;
             }
             if let Some(store) = usage_out {
                 let mut map = store.lock().unwrap();
@@ -468,14 +505,40 @@ impl Turn<'_> {
                 }
             }
             let Some(call) = &answer.call else {
-                let mut out = json!({"hash": row.hash, "text": safe_text});
+                let text = if scope.is_some() {
+                    claims.parse(safe_text)["text"].clone()
+                } else {
+                    json!(safe_text)
+                };
+                let mut out = json!({"hash": row.hash, "text": text});
                 if let Some(w) = &loaded_memory.warning {
                     out["memory_warning"] = json!(w);
                 }
                 return Ok(out);
             };
-            let outcome =
-                tools::execute(&mut w, call, &msg.text, &msg.references, prior.as_ref()).await?;
+            let mut step = super::trace::Step::start(
+                &self.trace,
+                &self.abort,
+                self.generation,
+                &row.id,
+                &msg.request_id,
+                round,
+                &call.name,
+            )?;
+            if let Some(scope) = scope {
+                let (result, numbers) = scope.read(call).inspect_err(|_| step.denied())?;
+                self.abort.check()?;
+                step.runs(&numbers);
+                journal::record(self.root, row, Kind::Tool, json!({"name":call.name}))?;
+                answer.follow(&mut input, &self.entry.service, &result)?;
+                step.ok();
+                continue;
+            }
+            let mut w = self.session.current(self.generation).await?;
+            self.abort.check()?;
+            let outcome = tools::execute(&mut w, call, &msg.text, &msg.references, prior.as_ref())
+                .await
+                .inspect_err(|_| step.denied())?;
             drop(w);
             self.abort.check()?;
             journal::record(self.root, row, Kind::Tool, json!({"name":call.name}))?;
@@ -488,6 +551,7 @@ impl Turn<'_> {
                         out[0]["diagnostic_count"] =
                             json!(runs[0]["diagnostics"].as_array().map(Vec::len));
                     }
+                    step.runs(&refs.iter().map(|r| r.number).collect::<Vec<_>>());
                     let set = document::record(self.root, row, runs, &call.name)?;
                     for (i, r) in out.iter_mut().enumerate() {
                         r["alias"] = json!(claims.grant(&set, i));
@@ -500,10 +564,12 @@ impl Turn<'_> {
                         diff
                     };
                     answer.follow(&mut input, &self.entry.service, &result)?;
+                    step.ok();
                     continue;
                 }
                 Outcome::Read(result) => {
                     answer.follow(&mut input, &self.entry.service, &result)?;
+                    step.ok();
                     continue;
                 }
                 Outcome::SweepCard(plan) => {
@@ -511,11 +577,13 @@ impl Turn<'_> {
                     drop(input);
                     drop(answer);
                     let sg = sweeps.ok_or(super::IO)?;
+                    step.plan(&plan);
                     journal::record(self.root, row, Kind::Sweep, plan.event_payload())?;
                     let mut view = sg.lock().await.offer(row, self.generation, plan)?;
                     if let Some(w) = &loaded_memory.warning {
                         view["memory_warning"] = json!(w);
                     }
+                    step.pending();
                     return Ok(view);
                 }
                 Outcome::Card(p) => p,
@@ -528,11 +596,13 @@ impl Turn<'_> {
                 && prior.is_none()
                 && !self.session.sweep.lock().unwrap().is_active()
                 && sweep::allow_single_auto(&proposal, &msg.text, loaded_memory.snapshot.is_some());
+            step.case(&proposal);
             let mut view = offer(self.root, row, gate, self.generation, proposal)?;
             if !auto {
                 if let Some(w) = &loaded_memory.warning {
                     view["memory_warning"] = json!(w);
                 }
+                step.pending();
                 return Ok(view);
             }
             self.abort.check()?;
@@ -545,7 +615,7 @@ impl Turn<'_> {
                 view["token"].as_str().ok_or(super::IO)?,
                 true,
             )?;
-            return submission::submit(
+            let receipt = submission::submit(
                 self.session,
                 self.generation,
                 self.root,
@@ -553,7 +623,9 @@ impl Turn<'_> {
                 intent,
                 Some(&self.abort),
             )
-            .await;
+            .await?;
+            step.ok();
+            return Ok(receipt);
         }
         Err("本轮工具调用已达上限".into())
     }
@@ -567,6 +639,40 @@ fn offer(
 ) -> Reply<Value> {
     journal::record(root, row, Kind::Proposal, json!(card))?;
     gate.offer(row, generation, card)
+}
+
+fn window_turn<'a>(
+    session: &'a Session,
+    generation: u32,
+    root: &'a Path,
+    entry: Entry,
+    key: vault::Secret,
+    abort: Abort,
+    window: tauri::WebviewWindow,
+    id: &str,
+) -> Reply<Turn<'a>> {
+    let id = id.to_owned();
+    Ok(Turn {
+        session,
+        generation,
+        root,
+        entry,
+        key: Arc::new(key),
+        abort,
+        net: transport::select()?,
+        trace: {
+            let window = window.clone();
+            Arc::new(move |event| {
+                let _ = window.emit("report-tool-step", event);
+            })
+        },
+        emit: Arc::new(move |text| {
+            let _ = window.emit(
+                "report-delta",
+                json!({"request_id":id,"text":text,"verified":false}),
+            );
+        }),
+    })
 }
 
 #[tauri::command]
@@ -586,22 +692,16 @@ pub async fn report_send(
     let (entry, key) = actor.credentials(&message.provider_id).await?;
     let root = paths().v1.join("threads");
     let mut row = current(&root, &message.id, &message.hash)?;
-    let id = message.request_id.clone();
-    let turn = Turn {
-        session: &session,
+    let turn = window_turn(
+        &session,
         generation,
-        root: &root,
+        &root,
         entry,
-        key: Arc::new(key),
-        abort: slot.1.clone(),
-        net: transport::select()?,
-        emit: Arc::new(move |text| {
-            let _ = window.emit(
-                "report-delta",
-                json!({"request_id":id,"text":text,"verified":false}),
-            );
-        }),
-    };
+        key,
+        slot.1.clone(),
+        window,
+        &message.request_id,
+    )?;
     let loaded_memory = {
         let _guard = actor.memory.lock().await;
         let v1 = paths().v1.clone();
@@ -1507,13 +1607,24 @@ pub async fn report_sweep_approve(
     // Atomically verify idle worker and claim Session SweepLease under the worker lock so no
     // concurrent simulate / history_resume / single-case auto-solve can enter the gap.
     let (approved, snap) = {
-        let w = session.current(generation).await?;
+        let mut w = session.current(generation).await?;
         if w.close_prompt().is_some() {
             return Err("请先处理当前计算任务".into());
         }
         if session.sweep.lock().unwrap().is_active() {
             return Err("当前已有正在进行的参数扫描，请先等待完成或停止扫描".into());
         }
+        let parent = actor
+            .sweeps
+            .lock()
+            .await
+            .peek(&row, generation)
+            .filter(|p| p.sweep_id == sweep_id && p.sweep_hash == sweep_hash)
+            .and_then(|p| p.base_run.clone());
+        if let Some(parent) = parent {
+            sweep::history_base(&mut w, &parent).await?;
+        }
+        // INTEGRATION_HOOK: freeze_compute before consuming the approval when WS2 merges.
         let approved = actor.sweeps.lock().await.consume(
             &row,
             generation,
@@ -1668,6 +1779,7 @@ pub async fn report_reconcile(
     }
     let mut row = current(&root, &id, &hash)?;
     let mut w = session.current(generation).await?;
+    actor.pending_sweep(&row, generation).await?;
     submission::reconcile(&mut w, &root, &mut row, after_seq.unwrap_or_default()).await
 }
 #[tauri::command]
@@ -1691,6 +1803,7 @@ pub async fn report_pick(
 ) -> Reply<()> {
     let (_slot, gate) = actor.command().await?;
     let row = current(&paths().v1.join("threads"), &id, &hash)?;
+    actor.pending_sweep(&row, generation).await?;
     if gate.peek(&row, generation).is_some() {
         return Err("请先处理当前提案".into());
     }
@@ -1714,6 +1827,7 @@ pub async fn report_compare(
     }
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
+    actor.pending_sweep(&row, generation).await?;
     if gate.peek(&row, generation).is_some() {
         return Err("请先处理当前提案".into());
     }
@@ -1742,8 +1856,13 @@ pub async fn report_seal(
     }
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
+    actor.pending_sweep(&row, generation).await?;
     if gate.peek(&row, generation).is_some() {
         return Err(BUSY.into());
+    }
+    let index = sweep_data::Index::read(&row, row.seq)?;
+    if index.owns_job(&reference.job_id) {
+        return Err("扫描点仅由宿主执行或对账封存".into());
     }
     let mut found = false;
     for e in &row.events {
@@ -1775,12 +1894,11 @@ pub async fn report_verify(
     seq: u64,
     column: Option<usize>,
 ) -> Reply<Value> {
-    let set = {
+    let row = {
         let _gate = actor.threads.lock().await;
-        let row = journal::access(&paths().v1.join("threads"), &id, &hash, None)?;
-        document::lookup(&row, seq)?
+        journal::access(&paths().v1.join("threads"), &id, &hash, None)?
     };
-    document::verify(&session, generation, &set).await?;
+    let set = actor.checked_set(&session, generation, &row, seq).await?;
     if let Some(i) = column {
         let run = set["runs"].get(i).ok_or(document::INVALID)?;
         let r = document::reference(run)?;
@@ -1826,15 +1944,18 @@ pub async fn report_prepare_figure(
         return Err(super::assets::BAD.into());
     }
     let root = paths().v1.join("threads");
-    let set = {
+    let row = {
         let gate = actor.threads.lock().await;
         let row = current(&root, &req.id, &req.hash)?;
+        actor.pending_sweep(&row, req.generation).await?;
         if gate.peek(&row, req.generation).is_some() {
             return Err(BUSY.into());
         }
-        document::lookup(&row, req.seq)?
+        row
     };
-    document::verify(&session, req.generation, &set).await?;
+    let set = actor
+        .checked_set(&session, req.generation, &row, req.seq)
+        .await?;
     let raw = bytes.clone();
     let view = req.view.clone();
     let event = tauri::async_runtime::spawn_blocking(move || {
@@ -1844,6 +1965,7 @@ pub async fn report_prepare_figure(
     .map_err(|_| super::IO)??;
     let gate = actor.threads.lock().await;
     let row = current(&root, &req.id, &req.hash)?;
+    actor.pending_sweep(&row, req.generation).await?;
     if gate.peek(&row, req.generation).is_some() {
         return Err(BUSY.into());
     }
@@ -1876,6 +1998,7 @@ pub async fn report_publish_figure(
     }
     let root = paths().v1.join("threads");
     let mut row = current(&root, &entry.request.id, &entry.request.hash)?;
+    actor.pending_sweep(&row, generation).await?;
     if gate.peek(&row, generation).is_some() {
         return Err(BUSY.into());
     }
@@ -1917,6 +2040,254 @@ pub async fn report_read_figure(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+impl HarnessActor {
+    async fn checked_set(
+        &self,
+        session: &Session,
+        generation: u32,
+        row: &Summary,
+        seq: u64,
+    ) -> Reply<Value> {
+        let set = document::lookup(row, seq)?;
+        if set["origin"] == "binding" && row.events.iter().any(|e| e.kind == Kind::Sweep) {
+            let index = sweep_data::Index::read(row, row.seq)?;
+            if let Some(key) = index.source_key(row, &set) {
+                let p = index.project(session, generation, &key).await?;
+                if !p.verified.iter().any(|s| s.set == set) {
+                    return Err("扫描点原件尚未复核".into());
+                }
+                self.snapshot(session, generation, &key).await?;
+                return Ok(set);
+            }
+        }
+        document::verify(session, generation, &set).await?;
+        Ok(set)
+    }
+
+    async fn pending_sweep(&self, row: &Summary, generation: u32) -> Reply<()> {
+        if self.sweeps.lock().await.peek(row, generation).is_some() {
+            return Err(PENDING_SWEEP.into());
+        }
+        Ok(())
+    }
+    async fn snapshot(
+        &self,
+        session: &Session,
+        generation: u32,
+        key: &sweep_data::Key,
+    ) -> Reply<Summary> {
+        drop(session.current(generation).await?);
+        let _guard = self.threads.lock().await;
+        let row = current(&paths().v1.join("threads"), &key.id, &key.hash)?;
+        if key.through_seq == 0 || key.through_seq > row.seq {
+            return Err(sweep_data::STALE.into());
+        }
+        Ok(row)
+    }
+    async fn project(
+        &self,
+        session: &Session,
+        generation: u32,
+        key: &sweep_data::Key,
+    ) -> Reply<sweep_data::Projected> {
+        let row = self.snapshot(session, generation, key).await?;
+        let index = sweep_data::Index::read(&row, key.through_seq)?;
+        drop(row);
+        let projected = index.project(session, generation, key).await?;
+        self.snapshot(session, generation, key).await?;
+        Ok(projected)
+    }
+}
+fn stable(session: &Session) -> Reply<()> {
+    if session.sweep.lock().unwrap().is_active() {
+        return Err(SWEEP_BUSY.into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn report_sweep_data(
+    actor: State<'_, HarnessActor>,
+    session: State<'_, Session>,
+    generation: u32,
+    request: sweep_data::Data,
+) -> Reply<Value> {
+    Ok(actor
+        .project(&session, generation, &request.key)
+        .await?
+        .view)
+}
+
+#[tauri::command]
+pub async fn report_sweep_discard(
+    actor: State<'_, HarnessActor>,
+    session: State<'_, Session>,
+    generation: u32,
+    request: sweep_data::Data,
+) -> Reply<()> {
+    let (_slot, _gate) = actor.command().await?;
+    drop(session.current(generation).await?);
+    let key = request.key;
+    let row = current(&paths().v1.join("threads"), &key.id, &key.hash)?;
+    let mut sweeps = actor.sweeps.lock().await;
+    if key.through_seq != row.seq
+        || !sweeps
+            .peek(&row, generation)
+            .is_some_and(|p| p.sweep_id == key.sweep_id && p.sweep_hash == key.sweep_hash)
+    {
+        return Err(sweep_data::STALE.into());
+    }
+    sweeps.forget(&row.id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn report_sweep_inspect(
+    actor: State<'_, HarnessActor>,
+    session: State<'_, Session>,
+    generation: u32,
+    request: sweep_data::Inspect,
+) -> Reply<Value> {
+    let _slot = actor.foreground.try_lock().map_err(|_| BUSY)?;
+    stable(&session)?;
+    let p = actor.project(&session, generation, &request.key).await?;
+    p.fresh(&request.view_digest)?;
+    let run = p.sample(request.index)?;
+    let r = document::reference(run)?;
+    let opened = session
+        .current(generation)
+        .await?
+        .open_bound(r.job_id, r.row_version, Some(run))
+        .await?;
+    actor.snapshot(&session, generation, &request.key).await?;
+    Ok(opened)
+}
+
+#[tauri::command]
+pub async fn report_sweep_save(
+    window: tauri::WebviewWindow,
+    actor: State<'_, HarnessActor>,
+    session: State<'_, Session>,
+    generation: u32,
+    request: sweep_chart::Save,
+) -> Reply<Value> {
+    let _dialog = session
+        .dialog
+        .try_lock()
+        .map_err(|_| "请先关闭文件对话框")?;
+    stable(&session)?;
+    let first = actor.project(&session, generation, &request.key).await?;
+    first.fresh(&request.view_digest)?;
+    sweep_chart::selected(&first.view, &request.choice)?;
+    let kind = request.format.kind();
+    let Some(path) = crate::save::choose(&window, true, kind).await? else {
+        return Ok(Value::Null);
+    };
+    let _slot = actor.foreground.try_lock().map_err(|_| BUSY)?;
+    stable(&session)?;
+    let p = actor.project(&session, generation, &request.key).await?;
+    p.fresh(&request.view_digest)?;
+    let (bytes, digest) = tauri::async_runtime::spawn_blocking(move || {
+        sweep_chart::render(&p.view, &request.choice, request.format)
+    })
+    .await
+    .map_err(|_| super::IO)??;
+    actor.snapshot(&session, generation, &request.key).await?;
+    let label = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("文件名无效")?;
+    crate::save::write(&path, kind, &bytes)?;
+    Ok(json!({"label":label,"bytes":bytes.len(),"sha256":digest}))
+}
+
+#[tauri::command]
+pub async fn report_sweep_analyze(
+    window: tauri::WebviewWindow,
+    actor: State<'_, HarnessActor>,
+    session: State<'_, Session>,
+    generation: u32,
+    request: sweep_data::Analyze,
+) -> Reply<Value> {
+    let _slot = actor.foreground.try_lock().map_err(|_| BUSY)?;
+    stable(&session)?;
+    let slot = actor.begin(request.request_id.clone())?;
+    let root = paths().v1.join("threads");
+    let (entry, key) = actor.credentials(&request.provider_id).await?;
+    entry.service.check_turn_protocol()?;
+    if entry.service.model.is_empty() {
+        return Err("请先选择模型".into());
+    }
+    let loaded = {
+        let _guard = actor.memory.lock().await;
+        memory::load_active(&paths().v1)?
+    };
+    let p = actor.project(&session, generation, &request.key).await?;
+    p.fresh(&request.view_digest)?;
+    slot.1.check()?;
+    let mut row = actor.snapshot(&session, generation, &request.key).await?;
+    let mut gate = actor.threads.lock().await;
+    if gate.peek(&row, generation).is_some() {
+        return Err("请先处理当前提案".into());
+    }
+    actor.pending_sweep(&row, generation).await?;
+    let (prompt, claims, text) = p.analysis(&row, loaded.snapshot.as_ref())?;
+    let turn = window_turn(
+        &session,
+        generation,
+        &root,
+        entry,
+        key,
+        slot.1.clone(),
+        window,
+        &request.request_id,
+    )?;
+    let msg = Message {
+        id: row.id.clone(),
+        hash: row.hash.clone(),
+        request_id: request.request_id,
+        provider_id: request.provider_id,
+        text,
+        references: vec![],
+        direct: false,
+    };
+    slot.1.check()?;
+    journal::record(
+        &root,
+        &mut row,
+        Kind::User,
+        json!({"text":msg.text,"references":[]}),
+    )?;
+    let result = turn
+        .respond(
+            &mut row,
+            &mut gate,
+            None,
+            &msg,
+            None,
+            prompt,
+            claims,
+            None,
+            &loaded,
+            Some(&p),
+        )
+        .await;
+    if let Err(e) = &result {
+        let kind = if e == transport::CANCEL {
+            Kind::Cancelled
+        } else {
+            Kind::Error
+        };
+        let _ = journal::record(
+            &root,
+            &mut row,
+            kind,
+            json!({"message":"本次扫描解读未完成"}),
+        );
+    }
+    result
+}
+
 async fn export_snapshot(
     actor: &HarnessActor,
     session: &Session,
@@ -1924,11 +2295,18 @@ async fn export_snapshot(
     request: super::export::Options,
 ) -> Reply<super::export::Output> {
     drop(session.current(generation).await?);
-    let _gate = actor.threads.lock().await;
+    stable(session)?;
     let root = paths().v1.join("threads");
-    let row = current(&root, &request.id, &request.hash)?;
+    let row = {
+        let _gate = actor.threads.lock().await;
+        current(&root, &request.id, &request.hash)?
+    };
+    let (id, hash) = (row.id.clone(), row.hash.clone());
     let out = super::export::freeze(&root, row, request, session, generation).await?;
+    stable(session)?;
     drop(session.current(generation).await?);
+    let _gate = actor.threads.lock().await;
+    current(&root, &id, &hash)?;
     Ok(out)
 }
 #[tauri::command]
@@ -1955,10 +2333,12 @@ pub async fn report_export(
         .try_lock()
         .map_err(|_| "请先关闭文件对话框")?;
     drop(session.current(generation).await?);
+    stable(&session)?;
     let kind = request.kind();
     let Some(path) = crate::save::choose(&window, true, kind).await? else {
         return Ok(Value::Null);
     };
+    let _slot = actor.foreground.try_lock().map_err(|_| BUSY)?;
     let mut out = export_snapshot(&actor, &session, generation, request).await?;
     out.ready()?;
     crate::save::write(&path, kind, &out.bytes)?;
@@ -2058,6 +2438,7 @@ pub async fn report_compact(
     drop(session.current(generation).await?);
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
+    actor.pending_sweep(&row, generation).await?;
     if gate.peek(&row, generation).is_some() {
         return Err("请先处理当前提案后再整理上下文".into());
     }
@@ -2121,6 +2502,7 @@ pub async fn report_compact(
     .map_err(|_| super::IO)??;
     slot.1.check()?;
     drop(session.current(generation).await?);
+    let summary = memory::scrub_echo(&summary, loaded_memory.snapshot.as_ref());
     let Some(data) = compaction::commit(&root, &mut row, &plan, "manual", summary, mode)? else {
         return Err("当前无可归档的工况台账或模型摘要，已保留完整原文".into());
     };

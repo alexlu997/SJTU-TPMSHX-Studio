@@ -53,7 +53,7 @@ fn cell(a: &Value, b: &Value, k: &str, base: bool) -> Value {
     };
     json!({"delta":delta,"relative_pct":reason.is_empty().then_some(rel),"reason":reason})
 }
-fn factors(a: &Value, b: &Value) -> Vec<&'static str> {
+pub(super) fn factors(a: &Value, b: &Value) -> Vec<&'static str> {
     let mut changed = Vec::new();
     for (key, label) in [
         ("dimension", "维度"),

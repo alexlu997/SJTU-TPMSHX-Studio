@@ -1,0 +1,821 @@
+//! Match only complete tokens. All offsets refer to the original UTF-8 message.
+use super::{proposal::Change, sweep};
+use crate::engine::Reply;
+use serde_json::Value;
+use std::ops::Range;
+
+const BAD: &str = "参数、侧别或单位与原话不符，请明确 A/B 侧及各项取值";
+const OTHER: &str = "当前工具不支持该工况、单位或网格，请到工作台核对并设置";
+const MULTI: &str =
+    "检测到多个候选数值或扫描区间，请改用参数扫描工具 propose_sweep 或明确指定单一数值";
+const FLUIDS: &[(&str, &str)] = &[
+    ("超临界二氧化碳", "sco2"),
+    ("超临界co2", "sco2"),
+    ("sco2", "sco2"),
+    ("二氧化碳", "co2"),
+    ("co2", "co2"),
+    ("空气", "air"),
+    ("air", "air"),
+    ("water", "water"),
+    ("水", "water"),
+];
+fn word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '₂'
+}
+
+// Match the optional space after 超临界 and between a preset name and its dimension.
+fn token(s: &str, at: usize, pattern: &str) -> Option<usize> {
+    if pattern.starts_with(|c: char| c.is_ascii_alphanumeric()) && s[..at].ends_with(word) {
+        return None;
+    }
+    let mut rest = &s[at..];
+    for c in pattern.chars() {
+        if c == ' ' {
+            rest = rest.trim_start();
+            continue;
+        }
+        let raw = rest.chars().next()?;
+        if raw.to_ascii_lowercase() != c && !(raw == '₂' && c == '2') {
+            return None;
+        }
+        rest = &rest[raw.len_utf8()..];
+    }
+    if pattern.ends_with(word) && rest.starts_with(word) {
+        return None;
+    }
+    Some(s.len() - rest.len())
+}
+
+fn fluid_at(s: &str, i: usize) -> Option<(usize, &'static str)> {
+    FLUIDS.iter().find_map(|&(p, id)| {
+        let pattern = match p {
+            "超临界co2" => "超临界 co2",
+            "超临界二氧化碳" => "超临界 二氧化碳",
+            _ => p,
+        };
+        token(s, i, pattern).map(|end| (end, id))
+    })
+}
+pub fn fluid(s: &str) -> Option<&'static str> {
+    fluid_at(s, 0)
+        .filter(|(end, _)| *end == s.len())
+        .map(|(_, v)| v)
+}
+pub fn topology(s: &str) -> Option<&'static str> {
+    ["Gyroid", "Diamond"]
+        .into_iter()
+        .find(|t| s.eq_ignore_ascii_case(t))
+}
+fn group(f: &str) -> &'static str {
+    if f.starts_with("a_") {
+        "fluid_A"
+    } else if f.starts_with("b_") {
+        "fluid_B"
+    } else {
+        "geometry"
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Side {
+    Exact(&'static str),
+    Named(&'static str),
+    Hot(bool),
+}
+impl Side {
+    fn resolve(self, config: &Value) -> Reply<&'static str> {
+        let first = match self {
+            Self::Exact(g) => return Ok(g),
+            Self::Named(f) => match (
+                config["fluid_A"]["type"] == f,
+                config["fluid_B"]["type"] == f,
+            ) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => return Err(BAD.into()),
+            },
+            Self::Hot(hot) => {
+                let a = config["fluid_A"]["T_in_K"].as_f64().ok_or(BAD)?;
+                let b = config["fluid_B"]["T_in_K"].as_f64().ok_or(BAD)?;
+                if a == b {
+                    return Err(BAD.into());
+                }
+                (a > b) == hot
+            }
+        };
+        Ok(if first { "fluid_A" } else { "fluid_B" })
+    }
+}
+#[derive(Debug)]
+struct Span<'a> {
+    bytes: Range<usize>,
+    raw: &'a str,
+    kind: &'static str,
+    side: Option<Side>,
+    unit: &'a str,
+    num: &'a str,
+    step: bool,
+    shared: bool,
+    fixed: bool,
+}
+impl Span<'_> {
+    fn matches(&self, field: &str, q: &str, config: &Value, step: bool) -> bool {
+        if self.step != step || field.rsplit('_').next() != Some(self.kind) {
+            return false;
+        }
+        if group(field) != "geometry" {
+            if self.side.and_then(|s| s.resolve(config).ok()) != Some(group(field)) {
+                return false;
+            }
+            if matches!(self.side, Some(Side::Hot(_))) && self.kind == "temperature" {
+                return false;
+            }
+        }
+        if self.num.is_empty() {
+            return self.raw == q;
+        }
+        let Some(u) = q.strip_prefix(self.num) else {
+            return false;
+        };
+        let canon = |s: &str| matches!(s, "°C" | "℃");
+        self.unit == u.trim_start() || canon(self.unit) && canon(u.trim_start())
+    }
+}
+
+pub struct Instruction<'a> {
+    text: &'a str,
+    preset: Option<&'static str>,
+    family: Option<&'static str>,
+    dim: Option<u8>,
+    history: Option<u64>,
+    pub sweep: bool,
+    run: bool,
+    uncertain: bool,
+    spans: Vec<Span<'a>>,
+}
+
+fn list_sep(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "" | "、"
+            | ","
+            | "，"
+            | "/"
+            | "和"
+            | "与"
+            | "及"
+            | "或"
+            | "或取"
+            | "或选"
+            | "或用"
+            | "或者取"
+            | "或者选"
+            | "或者用"
+            | "或者"
+            | "还是"
+            | "以及"
+            | "到"
+            | "至"
+            | "~"
+            | "～"
+            | "-"
+            | "—"
+            | "–"
+            | "and"
+            | "or"
+            | "to"
+    )
+}
+fn quantity(u: &str) -> Option<&'static str> {
+    Some(match u {
+        "m/s" => "velocity",
+        "kg/s" => "mass",
+        "MPa" | "kPa" | "Pa" => "pressure",
+        "K" | "℃" | "°C" => "temperature",
+        "mm" => "mm",
+        _ => return None,
+    })
+}
+fn number_end(s: &str) -> usize {
+    let s1 = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let end = s1.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    s.len() - end.len()
+}
+
+impl<'a> Instruction<'a> {
+    pub fn parse(text: &'a str) -> Reply<Self> {
+        if text.len() > 8192 || !super::context::safe(text) {
+            return Err(BAD.into());
+        }
+        let lower = text.to_ascii_lowercase();
+        if [
+            "不要",
+            "不用",
+            "别用",
+            "勿用",
+            "别换",
+            "别改",
+            "不改",
+            "不使用",
+            "而非",
+            "不是",
+            "不选",
+            "不算",
+            "无需",
+            "不需要",
+            "排除",
+            "否定",
+            "不运行",
+            "禁止",
+            "取消",
+            "don't",
+            "do not",
+            "not ",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+        {
+            return Err("存在否定条件，请只列出需要计算的正向工况".into());
+        }
+        if text.contains("外域")
+            || text.contains('×')
+            || text.contains('*')
+            || text
+                .as_bytes()
+                .windows(2)
+                .any(|p| p[0].is_ascii_digit() && matches!(p[1], b'x' | b'X'))
+        {
+            return Err("外域尺寸或网格请在工作台中核对并设置".into());
+        }
+        if [
+            "网格",
+            "万格",
+            "万单元",
+            "外推",
+            "外形",
+            "外部尺寸",
+            "出口",
+            "掺混",
+            "混合",
+            "氩气",
+            "甲烷",
+            "氨气",
+            "纯氧",
+            "液氮",
+            "氟利昂",
+            "空气压缩机",
+            "海水",
+            "盐水",
+            "废水",
+            "冷却液",
+            "乙二醇",
+            "氮气",
+            "氢气",
+            "蒸汽",
+            "水蒸气",
+            "氧气",
+            "氦气",
+            "传热系数",
+            "导热",
+            "公差",
+            "收敛容差",
+            "迭代",
+            "端口",
+            "流向",
+            "相对压力",
+            "表压",
+        ]
+        .iter()
+        .any(|s| text.contains(s))
+        {
+            return Err(OTHER.into());
+        }
+        let mut out = Self {
+            text,
+            preset: None,
+            family: None,
+            dim: None,
+            history: None,
+            spans: vec![],
+            sweep: false,
+            run: false,
+            uncertain: false,
+        };
+        let mut side = None;
+        let mut hint = None;
+        let mut wait_side = false;
+        let mut step = false;
+        let mut fixed = false;
+        let mut sweep_start = None;
+        let mut i = 0;
+        while i < text.len() {
+            let tail = &text[i..];
+            let c = tail.chars().next().unwrap();
+            let here = |s: &str| token(text, i, s);
+            if c.is_whitespace() && c != '\n' {
+                i += c.len_utf8();
+                continue;
+            }
+            if matches!(c, '。' | '！' | '？' | ';' | '；' | '\n' | '!' | '?') {
+                if hint.is_some() || wait_side || step {
+                    return Err(BAD.into());
+                }
+                side = None;
+                fixed = false;
+                i += c.len_utf8();
+                continue;
+            }
+            if let Some((end, id)) = [
+                ("shanghai-2d", "shanghai-2d"),
+                ("shanghai-3d", "shanghai-3d"),
+                ("air-2d", "air-2d"),
+                ("air-3d", "air-3d"),
+                ("上海 2d", "shanghai-2d"),
+                ("上海 3d", "shanghai-3d"),
+                ("上海 二维", "shanghai-2d"),
+                ("上海 三维", "shanghai-3d"),
+                ("空气 2d", "air-2d"),
+                ("空气 3d", "air-3d"),
+                ("空气 二维", "air-2d"),
+                ("空气 三维", "air-3d"),
+                ("air 2d", "air-2d"),
+                ("air 3d", "air-3d"),
+                ("shanghai 2d", "shanghai-2d"),
+                ("shanghai 3d", "shanghai-3d"),
+            ]
+            .into_iter()
+            .find_map(|(p, id)| here(p).map(|e| (e, id)))
+            {
+                if out.preset.replace(id).is_some()
+                    || out.history.is_some()
+                    || wait_side
+                    || hint.is_some()
+                {
+                    return Err(BAD.into());
+                }
+                i = end;
+                continue;
+            }
+            if let Some((end, d)) = [("2d", 2), ("二维", 2), ("3d", 3), ("三维", 3)]
+                .into_iter()
+                .find_map(|(p, d)| here(p).map(|e| (e, d)))
+            {
+                if out.dim.replace(d).is_some_and(|old| old != d) {
+                    return Err(BAD.into());
+                }
+                i = end;
+                continue;
+            }
+            if tail.starts_with("上海") {
+                if out.family.replace("shanghai").is_some() {
+                    return Err(BAD.into());
+                }
+                i += "上海".len();
+                continue;
+            }
+            if tail.starts_with(['#', '＃']) || tail.starts_with("编号") {
+                let digits = tail
+                    .trim_start_matches(['#', '＃'])
+                    .trim_start_matches("编号")
+                    .trim_start();
+                let n = digits.len()
+                    - digits
+                        .trim_start_matches(|c: char| c.is_ascii_digit())
+                        .len();
+                let number = digits[..n].parse::<u64>().map_err(|_| BAD)?;
+                if number == 0 || out.history.replace(number).is_some() || out.preset.is_some() {
+                    return Err(BAD.into());
+                }
+                i = text.len() - digits.len() + n;
+                continue;
+            }
+            if let Some((end, s)) = [
+                ("流体 a", Side::Exact("fluid_A")),
+                ("流体 b", Side::Exact("fluid_B")),
+                ("a", Side::Exact("fluid_A")),
+                ("b", Side::Exact("fluid_B")),
+                ("热侧", Side::Hot(true)),
+                ("冷侧", Side::Hot(false)),
+            ]
+            .into_iter()
+            .find_map(|(p, s)| here(p).map(|e| (e, s)))
+            {
+                if wait_side || hint.is_some() {
+                    return Err(BAD.into());
+                }
+                side = Some(s);
+                wait_side = true;
+                i = end;
+                continue;
+            }
+            if let Some((end, k)) = [
+                ("质量流量", "mass"),
+                ("总质量", "mass"),
+                ("流速", "velocity"),
+                ("速度", "velocity"),
+                ("温度", "temperature"),
+                ("压力", "pressure"),
+                ("绝压", "pressure"),
+                ("定速", "velocity"),
+                ("定质量流量", "mass"),
+                ("胞元", "cell"),
+                ("单元尺寸", "cell"),
+                ("壁厚", "wall"),
+                ("拓扑", "topology"),
+                ("工质", "fluid"),
+                ("mass flow", "mass"),
+                ("velocity", "velocity"),
+                ("pressure", "pressure"),
+                ("temperature", "temperature"),
+            ]
+            .into_iter()
+            .find_map(|(p, k)| here(p).map(|e| (e, k)))
+            {
+                if hint.replace(k).is_some_and(|old| old != k) {
+                    return Err(BAD.into());
+                }
+                i = end;
+                continue;
+            }
+            if tail.starts_with("步长") || tail.starts_with("间隔") || here("step").is_some() {
+                if step {
+                    return Err(BAD.into());
+                }
+                out.sweep = true;
+                step = true;
+                i += if c.is_ascii() { 4 } else { 6 };
+                continue;
+            }
+            if let Some(p) = [
+                "扫描", "扫", "分别", "依次", "逐个", "批量", "linspace", "sweep",
+            ]
+            .into_iter()
+            .find(|s| here(s).is_some())
+            {
+                if sweep_start.is_some_and(|n| n < out.spans.len()) {
+                    return Err("仅支持单变量扫描，其他工况请在工作台中设置".into());
+                }
+                sweep_start = Some(out.spans.len());
+                out.sweep = true;
+                fixed = false;
+                i += p.len();
+                continue;
+            }
+            if tail.starts_with("固定") {
+                fixed = true;
+                i += 6;
+                continue;
+            }
+            let mut num = "";
+            let mut unit = "";
+            let (end, mut kind) = if let Some((end, _)) = fluid_at(text, i) {
+                (end, "fluid")
+            } else if let Some(end) = here("gyroid").or_else(|| here("diamond")) {
+                (end, "topology")
+            } else if c.is_ascii_digit()
+                || matches!(c, '.' | '+' | '-')
+                    && tail.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+            {
+                if c == '-' && text[..i].ends_with(|x: char| x.is_ascii_digit()) {
+                    i += 1;
+                    continue;
+                }
+                let len = number_end(tail);
+                num = &tail[..len];
+                num.parse::<f64>().map_err(|_| BAD)?;
+                let rest = tail[len..].trim_start();
+                let prefix = text[..i].trim_end();
+                if [
+                    "个点",
+                    "点",
+                    "组",
+                    "档",
+                    "步",
+                    "个工况",
+                    "个算例",
+                    "points",
+                    "point",
+                ]
+                .iter()
+                .any(|s| rest.starts_with(s))
+                    || prefix.ends_with('共')
+                        && !rest.starts_with(|c: char| c.is_ascii_alphabetic())
+                {
+                    if !prefix.ends_with('第') {
+                        out.sweep = true
+                    }
+                    if num.parse::<usize>().is_err() {
+                        return Err(BAD.into());
+                    }
+                    i += len;
+                    continue;
+                }
+                unit = ["kg/s", "m/s", "MPa", "kPa", "Pa", "mm", "°C", "℃", "K"]
+                    .into_iter()
+                    .find(|u| {
+                        rest.strip_prefix(u).is_some_and(|after| {
+                            !after.starts_with(word) && !after.starts_with('/')
+                        })
+                    })
+                    .unwrap_or("");
+                if unit.is_empty() {
+                    (i + len, "")
+                } else {
+                    (
+                        text.len() - rest.len() + unit.len(),
+                        quantity(unit).unwrap(),
+                    )
+                }
+            } else {
+                if tail.starts_with("算例") {
+                    i += "算例".len();
+                    continue;
+                }
+                if let Some(word) = [
+                    "直接计算",
+                    "计算",
+                    "运行",
+                    "求解",
+                    "算一下",
+                    "开算",
+                    "算",
+                    "跑",
+                    "run",
+                    "solve",
+                ]
+                .into_iter()
+                .find(|p| here(p).is_some())
+                {
+                    out.run = true;
+                    i += word.len();
+                    continue;
+                }
+                if let Some(p) = [
+                    "使用", "预设", "基准", "几何", "模板", "原样", "默认", "入口", "通道", "换成",
+                    "修改", "调整", "改为", "设置", "条件", "设为", "尺寸", "保持", "流体", "工况",
+                    "直接", "帮我", "请", "用", "按", "从", "为", "的", "以", "把", "将", "给",
+                    "设", "改", "和", "及", "与", "对", "侧", "做", "到", "是", "了", "一下",
+                ]
+                .iter()
+                .find(|p| tail.starts_with(**p))
+                {
+                    i += p.len();
+                    continue;
+                }
+                if c.is_ascii_alphabetic() {
+                    if let Some(p) = ["to", "or", "and", "points", "point"]
+                        .iter()
+                        .find(|p| here(p).is_some())
+                    {
+                        i += p.len();
+                        continue;
+                    }
+                    return Err(OTHER.into());
+                }
+                if !matches!(
+                    c,
+                    ',' | '，'
+                        | '、'
+                        | '：'
+                        | ':'
+                        | '='
+                        | '（'
+                        | '）'
+                        | '('
+                        | ')'
+                        | '～'
+                        | '~'
+                        | '—'
+                        | '–'
+                        | '/'
+                        | '-'
+                        | '「'
+                        | '」'
+                ) {
+                    out.uncertain = true
+                }
+                i += c.len_utf8();
+                continue;
+            };
+            let raw = &text[i..end];
+            let mut bound = side;
+            if let Some(h) = hint.take() {
+                if kind.is_empty() || kind == "mm" && matches!(h, "cell" | "wall") {
+                    kind = h
+                }
+                if h != kind {
+                    return Err(BAD.into());
+                }
+            }
+            if kind == "fluid" && !matches!(side, Some(Side::Exact(_) | Side::Hot(_))) {
+                bound = None;
+                side = Some(Side::Named(fluid(raw).ok_or(BAD)?));
+            }
+            if kind == "fluid" {
+                if let Some(prev) = out.spans.last_mut() {
+                    if !prev.num.is_empty() && text[prev.bytes.end..i].trim() == "的" {
+                        if matches!(prev.side, None | Some(Side::Named(_))) {
+                            prev.side = Some(Side::Named(fluid(raw).ok_or(BAD)?))
+                        }
+                    }
+                }
+            }
+            if matches!(kind, "cell" | "wall" | "topology" | "mm") {
+                bound = None
+            }
+            if raw.len() > 64 || out.spans.len() >= 64 {
+                return Err(BAD.into());
+            }
+            out.spans.push(Span {
+                bytes: i..end,
+                raw,
+                kind,
+                side: bound,
+                unit,
+                num,
+                step,
+                shared: false,
+                fixed,
+            });
+            wait_side = false;
+            step = false;
+            i = end;
+        }
+        if wait_side || hint.is_some() || step {
+            return Err(BAD.into());
+        }
+        if !sweep::extract_explicit_counts(text).is_empty() {
+            out.sweep = true
+        }
+        for i in (0..out.spans.len()).rev() {
+            let (left, right) = out.spans.split_at_mut(i + 1);
+            let t = &mut left[i];
+            if t.num.is_empty() || !t.unit.is_empty() {
+                continue;
+            }
+            let next = right.first().ok_or(OTHER)?;
+            let sep = &text[t.bytes.end..next.bytes.start];
+            if next.unit.is_empty() || !list_sep(sep) || t.side != next.side || next.step {
+                return Err(OTHER.into());
+            }
+            t.unit = next.unit;
+            t.shared = true;
+            if t.kind.is_empty() {
+                t.kind = next.kind
+            }
+            out.sweep = true;
+        }
+        for i in 0..out.spans.len() {
+            let (before, after) = out.spans.split_at_mut(i);
+            let span = &mut after[0];
+            if span.unit == "mm" && span.kind == "mm" {
+                if let Some(prev) = before.last().filter(|p| {
+                    matches!(p.kind, "cell" | "wall")
+                        && list_sep(&text[p.bytes.end..span.bytes.start])
+                }) {
+                    span.kind = prev.kind;
+                } else {
+                    return Err("请明确胞元尺寸或壁厚，外域请在工作台中修改".into());
+                }
+            }
+            if !span.num.is_empty()
+                && quantity(span.unit) != Some(span.kind)
+                && !(span.unit == "mm" && matches!(span.kind, "wall" | "cell"))
+            {
+                return Err(BAD.into());
+            }
+        }
+        if let Some(id) = out.preset {
+            out.base(Some(id), None)?;
+        }
+        Ok(out)
+    }
+    pub fn base(&self, preset: Option<&str>, run: Option<u64>) -> Reply<bool> {
+        if let Some(id) = preset {
+            if self.history.is_some()
+                || run.is_some()
+                || self.preset.is_some_and(|p| p != id)
+                || self.family.is_some_and(|f| !id.starts_with(f))
+                || self.dim.is_some_and(|d| !id.ends_with(&format!("{d}d")))
+            {
+                return Err(BAD.into());
+            }
+            return Ok(self.preset == Some(id));
+        }
+        if run.is_none() || self.history != run || self.preset.is_some() || self.family.is_some() {
+            return Err(BAD.into());
+        }
+        Ok(true)
+    }
+
+    pub fn auto(&self, preset: &str, has_change: bool) -> bool {
+        !self.sweep
+            && !self.uncertain
+            && (has_change || self.run)
+            && self.base(Some(preset), None) == Ok(true)
+    }
+
+    // Allocate after applying fixed changes, so fluid names use the final inlet assignment.
+    pub fn cover(
+        &self,
+        config: &Value,
+        changes: &[Change],
+        scan: Option<(&str, &[&str], bool)>,
+    ) -> Reply<Vec<(Range<usize>, &'a str)>> {
+        if scan.is_none() && self.sweep {
+            return Err(MULTI.into());
+        }
+        let mut used = vec![false; self.spans.len()];
+        let mut evidence = Vec::new();
+        let mut assign = |f: &str, q: &str, point: bool, step: bool| -> Reply<usize> {
+            let q = q.trim();
+            if q.is_empty() || q.len() > 64 || !super::context::safe(q) {
+                return Err(BAD.into());
+            }
+            let mut found = self.spans.iter().enumerate().filter(|(i, t)| {
+                !used[*i]
+                    && !(point && t.fixed)
+                    && (!t.shared || point)
+                    && t.matches(f, q, config, step)
+            });
+            let (idx, t) = found.next().ok_or(BAD)?;
+            if found.next().is_some() {
+                return Err(BAD.into());
+            }
+            used[idx] = true;
+            evidence.push((t.bytes.clone(), t.raw));
+            Ok(idx)
+        };
+        for c in changes {
+            assign(&c.field, &c.quote, false, false)?;
+        }
+        if let Some((field, quotes, has_step)) = scan {
+            let mut prev = None;
+            for (j, q) in quotes.iter().enumerate() {
+                let idx = assign(field, q, true, has_step && j + 1 == quotes.len())?;
+                if prev.is_some_and(|p| p >= idx) {
+                    return Err(BAD.into());
+                }
+                prev = Some(idx);
+            }
+        }
+        for (i, span) in self.spans.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            if let Some((field, _, _)) = scan {
+                if field == "topology" && span.kind == "topology"
+                    || field.ends_with("_fluid")
+                        && span.kind == "fluid"
+                        && span
+                            .side
+                            .is_none_or(|side| side.resolve(config).ok() == Some(group(field)))
+                {
+                    return Err(BAD.into());
+                }
+            }
+            match span.kind {
+                "fluid" => {
+                    let wanted = fluid(span.raw).ok_or(BAD)?;
+                    let prefix = self.text[..span.bytes.start].trim_end();
+                    if ["换成", "改成", "改为", "换为", "改用", "改", "换", "设为"]
+                        .iter()
+                        .any(|s| prefix.ends_with(s))
+                    {
+                        return Err(BAD.into());
+                    }
+                    if let Some(s) = span.side {
+                        if config[s.resolve(config)?]["type"] != wanted {
+                            return Err(BAD.into());
+                        }
+                    } else if ["fluid_A", "fluid_B"]
+                        .iter()
+                        .filter(|&&g| config[g]["type"] == wanted)
+                        .count()
+                        != 1
+                    {
+                        return Err(BAD.into());
+                    }
+                }
+                "topology" if config["geometry"]["tpms"].as_str() == topology(span.raw) => {}
+                _ => return Err(BAD.into()),
+            }
+        }
+        Ok(evidence)
+    }
+
+    pub fn check_final(&self, base: &Value, point: &Value) -> Reply<()> {
+        if self
+            .dim
+            .is_some_and(|d| (d == 2) != (point["solver"]["Nz"].as_u64() == Some(1)))
+        {
+            return Err(BAD.into());
+        }
+        for s in self.spans.iter().filter_map(|t| t.side) {
+            if s.resolve(base)? != s.resolve(point)? {
+                return Err(BAD.into());
+            }
+        }
+        Ok(())
+    }
+}

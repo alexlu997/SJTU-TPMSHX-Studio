@@ -301,6 +301,9 @@ impl Service {
             .and_then(|v| v.reasoning_effort.as_deref())
     }
     pub fn check_turn_protocol(&self) -> Reply<()> {
+        if super::deepseek::applies(self) && self.reasoning() {
+            return Err("请切换到 DeepSeek 非思考模式。当前模式要求跨轮传递私有推理。".into());
+        }
         if self.provider_id == "openai" && self.protocol == Protocol::OpenaiChatCompletions {
             let lower = self.model.to_ascii_lowercase();
             if lower.starts_with("gpt-6.3-astra") {

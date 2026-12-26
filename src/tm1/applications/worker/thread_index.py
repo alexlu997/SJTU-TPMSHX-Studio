@@ -242,6 +242,10 @@ def _scan(file, ident):
     used_sweep_reqs = set()
     sweep_point_slots = {}
     seen_sweep_approved_reqs = set()
+    bound_requests = set()
+    bound_jobs = set()
+    sweep_jobs = {}
+    sealed_jobs = set()
     while line := file.readline(524290):
         size += len(line)
         if size > _LIMIT or len(line) > 524289:
@@ -275,6 +279,19 @@ def _scan(file, ident):
             if not isinstance(payload, dict):
                 raise ValueError
             if kind == 'evidence':
+                if payload.get('origin') == 'binding':
+                    runs = payload.get('runs')
+                    if not isinstance(runs, list) or len(runs) != 1 or not isinstance(runs[0], dict):
+                        raise ValueError
+                    run = runs[0]
+                    job = run.get('job_id')
+                    if job in sweep_jobs and (job in sealed_jobs or run.get('number') != sweep_jobs[job]
+                                              or not _is_safe_pos_int(run.get('number'))
+                                              or payload.get('format') != 'FactSet/v1'
+                                              or payload.get('thread_id') != ident or payload.get('seq') != seq + 1
+                                              or not _is_hex64(payload.get('id'))):
+                        raise ValueError
+                    sealed_jobs.add(job)
                 evidence_seqs.add(seq + 1)
                 if not title and payload.get('origin') == 'local':
                     title = '工况对比'
@@ -291,6 +308,20 @@ def _scan(file, ident):
                             raise ValueError
                         seen_sweep_approved_reqs.add(req_id)
                     used_sweep_reqs.add(req_id)
+            elif kind == 'binding':
+                req_id, job = payload.get('request_id'), payload.get('job_id')
+                if job in sweep_jobs:
+                    raise ValueError
+                if req_id in sweep_point_slots:
+                    if (req_id not in seen_sweep_approved_reqs or req_id in bound_requests
+                            or frozenset(payload) != {'request_id', 'job_id', 'number'}
+                            or not _is_safe_pos_int(payload['number']) or type(job) is not str
+                            or not _UUID_RE.fullmatch(job) or job in bound_jobs or job in sealed_jobs):
+                        raise ValueError
+                    sweep_jobs[job] = payload['number']
+                bound_requests.add(req_id)
+                bound_jobs.add(job)
+                used_sweep_reqs.add(req_id)
             elif kind == 'sweep':
                 _check_sweep(payload, proposed_sweeps, approved_sweeps, used_sweep_reqs, sweep_point_slots)
             elif kind == 'title':
