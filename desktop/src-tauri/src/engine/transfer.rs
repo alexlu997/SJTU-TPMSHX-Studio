@@ -21,6 +21,13 @@ struct Ticket {
     layout: Checked,
 }
 
+// A standalone caller can drop its future while the blocking pool still owns the pin.
+pub(super) struct DirectRead {
+    kind: BlockKind,
+    id: String,
+    task: tokio::task::JoinHandle<Reply<Vec<u8>>>,
+}
+
 impl Ticket {
     async fn read(self, id: &str, discard: bool) -> Reply<Vec<u8>> {
         if discard {
@@ -53,7 +60,7 @@ impl Ticket {
 }
 
 impl Worker {
-    pub(super) fn check_available(&self, kind: BlockKind) -> Reply<()> {
+    fn check_available(&self, kind: BlockKind) -> Reply<()> {
         if self.in_flight.contains_key(&kind) {
             return Err("正在读取同类交换数据，请稍后重试".into());
         }
@@ -85,17 +92,40 @@ impl Worker {
         released
     }
 
-    // Standalone callers own the Worker. IPC callers use consume_block below.
+    pub(super) async fn prepare_transfer(&mut self, kind: BlockKind) -> Reply<()> {
+        self.reap_direct().await?;
+        self.check_available(kind)
+    }
+
+    // A cancelled direct read stays with the original Worker. Release its token
+    // before the next RPC, including shutdown. IPC uses consume_block below.
+    pub(super) async fn reap_direct(&mut self) -> Reply<()> {
+        if let Some(pending) = &mut self.direct_read {
+            drop((&mut pending.task).await);
+            let pending = self.direct_read.take().unwrap();
+            self.finish_read(pending.kind, &pending.id).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn consume_direct(
         &mut self,
         kind: BlockKind,
         id: &str,
         discard: bool,
     ) -> Reply<Vec<u8>> {
+        self.reap_direct().await?;
         let ticket = self.begin_read(kind, id)?;
-        let data = ticket.read(id, discard).await;
+        let name = id.to_owned();
+        let pending = self.direct_read.insert(DirectRead {
+            kind,
+            id: id.to_owned(),
+            task: tokio::spawn(async move { ticket.read(&name, discard).await }),
+        });
+        let data = (&mut pending.task).await;
+        self.direct_read.take();
         self.finish_read(kind, id).await?;
-        data
+        data.map_err(|_| "交换数据任务中断")?
     }
 }
 
@@ -140,8 +170,71 @@ mod tests {
     use std::{fs, sync::mpsc, time::Duration};
     use tokio::time::timeout;
 
+    #[tokio::test]
+    async fn cancelled_standalone_read_finishes_before_the_next_ticket() {
+        use crate::{tree::Watch, workspace::paths};
+        use std::process::Stdio;
+        use tokio::process::Command;
+        let dir = paths().v1.join("tmp").join(uuid().unwrap());
+        fs::create_dir_all(&dir).unwrap();
+        let frame = br#"{"jsonrpc":"2.0","id":"1","result":{"released":true}}"#;
+        let mut bytes = (frame.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(frame);
+        fs::write(dir.join("response.bin"), bytes).unwrap();
+        let child = Command::new("cmd.exe")
+            .current_dir(&dir)
+            .args([
+                "/d",
+                "/q",
+                "/c",
+                "type response.bin & for /l %i in (1,1,128) do @pause >nul",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut w = Worker::attach(
+            child,
+            &Watch::default(),
+            dir.clone(),
+            Pinned::new(dir.clone()).unwrap(),
+        )
+        .unwrap();
+        w.exchange = Some(Arc::new(Pinned::new(dir.clone()).unwrap()));
+        w.deadline = Duration::from_secs(3);
+        let id = uuid().unwrap().replace('-', "");
+        let file = dir.join(format!("{id}.bin"));
+        fs::write(&file, []).unwrap();
+        w.handles.live_field = Some((id.clone(), Layout::default()));
+        tokio::select! {
+            biased;
+            _ = w.consume(&id,false) => panic!("the read task must still be pending"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(w.direct_read.is_some());
+        w.prepare_transfer(BlockKind::Field).await.unwrap();
+        assert!(w.in_flight.is_empty() && w.direct_read.is_none() && w.connected);
+        assert!(w.consume(&id, true).await.is_err());
+        assert_eq!(w.seq, 1);
+        w.disconnect();
+        w.child.wait().await.unwrap();
+        drop(w);
+        fs::remove_file(file).unwrap();
+        fs::remove_file(dir.join("response.bin")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn pending_read_unlocks_session_and_cannot_release_on_replacement() {
+        // Keep the public integration signature checked in the isolated engine build.
+        fn accepts_entry<F, R>(_: F)
+        where
+            F: Fn(tauri::AppHandle, u64, String, bool, crate::engine::BlockKind) -> R,
+            R: std::future::Future<Output = Result<Vec<u8>, String>> + Send,
+        {
+        }
+        accepts_entry(crate::engine::consume_block);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)

@@ -240,11 +240,15 @@ mod tests {
     }
     #[test]
     fn normal_limits_use_the_rounded_f32_length() {
-        for bits in [
-            0x3f4f5c27, 0x3f4f5c28, 0x3f4f5c29, 0x3f9ae148, 0x3f9ae149, 0x3f9ae14a,
+        for (bits, accepted) in [
+            (0x3f4f5c27, false),
+            (0x3f4f5c28, true),
+            (0x3f4f5c29, true),
+            (0x3f9ae148, true),
+            (0x3f9ae149, true),
+            (0x3f9ae14a, false),
         ] {
-            let value = f32::from_bits(bits);
-            assert_eq!(valid_length(value), (0.9..=1.1).contains(&value.sqrt()));
+            assert_eq!(valid_length(f32::from_bits(bits)), accepted, "{bits:x}");
         }
         let (d, p, mut raw) = sample(true, false);
         let layout = MeshLayout::check(&d, &p).unwrap();

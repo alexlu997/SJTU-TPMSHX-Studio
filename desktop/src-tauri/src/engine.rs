@@ -476,6 +476,7 @@ pub struct Worker {
     _root: Pinned,
     exchange: Option<Arc<Pinned>>,
     in_flight: HashMap<BlockKind, String>,
+    direct_read: Option<transfer::DirectRead>,
     handles: Handles,
     completed: HashMap<String, CompletedRun>,
 }
@@ -546,6 +547,7 @@ impl Worker {
             || operations.contains(&json!("job.submit"))
             || [
                 "history.submit",
+                "history.compute_settings",
                 "history.list",
                 "history.lookup",
                 "history.open",
@@ -612,6 +614,7 @@ impl Worker {
             _root: pinned,
             exchange: None,
             in_flight: HashMap::new(),
+            direct_read: None,
             handles: Handles::default(),
             completed: HashMap::new(),
         })
@@ -665,6 +668,7 @@ impl Worker {
         self.connected = false;
         self.handles = Handles::default();
         self.in_flight.clear();
+        self.direct_read.take();
         self.completed.clear();
         self.job = Value::Null;
         self.resume_origin = None;
@@ -695,6 +699,10 @@ impl Worker {
         self.rpc("history.thread_list", json!({})).await
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Reply<Value> {
+        self.reap_direct().await?;
+        self.request(method, params).await
+    }
+    async fn request(&mut self, method: &str, params: Value) -> Reply<Value> {
         if !self.connected {
             return Err(OFFLINE.into());
         }
@@ -1246,6 +1254,10 @@ impl Worker {
         let mut status = json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"].is_object().then(||diagnostic(&self.job["error"],true)),"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"]});
         if let Some(runtime) = job_runtime(&self.job) {
             status["runtime"] = runtime;
+            // A cached terminal snapshot has no fresh Worker response time.
+            if let Some(r) = self.job["runtime"].as_object_mut() {
+                r.remove("ready_age_ms");
+            }
         }
         status
     }
@@ -1289,7 +1301,7 @@ impl Worker {
     }
     async fn release(&mut self, id: &str) -> Reply<()> {
         let released = self
-            .rpc("result.release_block", json!({"resource_id":id}))
+            .request("result.release_block", json!({"resource_id":id}))
             .await?;
         if released["released"] != true {
             return Err("交换资源释放失败".into());
@@ -1529,7 +1541,7 @@ impl Worker {
         Ok(())
     }
     pub async fn describe_group(&mut self, job: &str, result: &str, group: Group) -> Reply<Value> {
-        self.check_available(BlockKind::Group)?;
+        self.prepare_transfer(BlockKind::Group).await?;
         if self.active() {
             return Err("计算中暂停物理场切换".into());
         }
@@ -1577,7 +1589,7 @@ impl Worker {
         phase: String,
         detail: String,
     ) -> Reply<Value> {
-        self.check_available(BlockKind::Mesh)?;
+        self.prepare_transfer(BlockKind::Mesh).await?;
         if self.active() {
             return Err("计算中暂停晶格预览".into());
         }
@@ -1637,7 +1649,7 @@ impl Worker {
         Ok(desc)
     }
     pub async fn describe(&mut self, job: &str) -> Reply<Value> {
-        self.check_available(BlockKind::Field)?;
+        self.prepare_transfer(BlockKind::Field).await?;
         let result = self.describe_field(job).await;
         if !self.active()
             && result.is_err()
@@ -1796,6 +1808,18 @@ mod tests {
         .unwrap();
         w.exchange = Some(Arc::new(Pinned::new(dir).unwrap()));
         w
+    }
+    #[tokio::test]
+    async fn only_the_worker_response_carries_ready_age() {
+        let mut w = mock_worker();
+        w.job = json!({"job_id":"j","state":"completed","runtime":{
+            "job_id":"j","attempt_no":1,"stage":"completed","cpu_limit":8,"mode":"auto",
+            "solve_ms":40,"postprocess_ms":12,"ready_age_ms":2
+        }});
+        assert_eq!(w.status()["runtime"]["ready_age_ms"], 2);
+        let cached = w.control("status").await.unwrap();
+        assert!(cached["runtime"].get("ready_age_ms").is_none());
+        assert_eq!(cached["runtime"]["solve_ms"], 40);
     }
     #[tokio::test]
     async fn stale_generation_cannot_access_replacement() {

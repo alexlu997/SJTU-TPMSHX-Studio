@@ -208,6 +208,8 @@ def test_array_stream_layout_and_short_write_cleanup(tmp_path):
         with pytest.raises(ProtocolError) as error:
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(Stream, 'write', lambda self, data: len(data) - 1)
+                with pytest.raises(OSError, match='Incomplete exchange array write'):
+                    write_array(Stream(), arr)
                 exchange.publish_binary(lambda _: write_array(Stream(), arr), arr.nbytes)
         assert error.value.data['code'] == 'block.io'
         assert exchange._reserved_bytes == 0 and not list(exchange.session_dir.glob('*.bin'))
