@@ -17,6 +17,7 @@ from tm1.file_io.result_io import (
     load_result_design_field,
     load_result_field,
     load_result_header,
+    open_result_fields,
     save_result,
 )
 from tm1.file_io.hdf5_data import write_record
@@ -212,6 +213,46 @@ def test_selected_field_matches_full_reader_across_field_kinds_and_nonfinite(tmp
 
     with pytest.raises(KeyError):
         load_result_field(path, 'missing_field')
+
+def test_lazy_design_fields_recheck_live_source_and_cache_mode(tmp_path):
+    import h5py
+
+    base = archived_native_result(3)
+    shape = base.fields['Ta'].shape
+    design = {'L_field_m': np.full(shape, 0.007), 't_field_m': np.full(shape, 0.0006)}
+    params = {'tpms_type': 'Gyroid', 'delta_levelset': 0.125, 'ignored': np.arange(250)}
+    path = tmp_path / 'result.h5'
+    save_result(replace(base, metadata={**base.metadata, 'design_fields': design, 'parameters': params}), path)
+    with open_result_fields(path) as reader:
+        index = reader.index
+        assert not reader.from_cache
+        assert reader.header.metadata['parameters'] == {'tpms_type': 'Gyroid', 'delta_levelset': 0.125}
+        with pytest.raises(TypeError):
+            index.geometry_parameters['tpms_type'] = 'Diamond'
+        with pytest.raises(TypeError):
+            index.design_specs['t_field_m']['shape'] = ()
+        with pytest.raises(KeyError):
+            reader.load_design_field('Ta')
+        with pytest.raises(ValueError):
+            reader.load_design_field('')
+        first = reader.load_design_field('L_field_m')
+        assert first.grid is reader.header.grid
+        assert first.source_result_id == base.result_id and first.axes == tuple(base.grid['axis_order'])
+        assert first.unit == 'm' and first.state == 'design' and first.association == 'cell'
+        with pytest.raises(ValueError):
+            first.values.setflags(write=True)
+
+    with h5py.File(path, 'r+') as saved:
+        saved[index.design_specs['L_field_m']['array']][...] = 0.006
+    with open_result_fields(path, lookup_index=lambda _: index) as cached:
+        assert cached.from_cache and cached.header.metadata == reader.header.metadata
+        assert np.all(cached.load_design_field('L_field_m').values == 0.006)
+        assert np.all(first.values == 0.007)
+    with open_result_fields(path, include_model_parameters=True, lookup_index=lambda _: index) as other:
+        assert not other.from_cache and other.index.include_model_parameters
+    with open_result_fields(path, lookup_index=lambda _: replace(index, descriptor_sha256='wrong')) as other:
+        assert not other.from_cache
+
 
 def test_selected_field_reader_rejects_corrupt_unselected_array_link(tmp_path):
     import h5py

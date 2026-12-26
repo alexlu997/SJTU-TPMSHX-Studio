@@ -1,4 +1,4 @@
-import {benchmark, call, connection, fieldTimings} from '../bridge'
+import {benchmark, benchRun, call, connection, fieldTimings, warmSurface} from '../bridge'
 import {unpack, type Case, type Field, type Job, type Report, type Topology} from '../data'
 import type {Preview} from '../Plan'
 import type {FactSet} from '../report/protocol'
@@ -44,11 +44,17 @@ export function fromOpened(row:Entry,opened:Opened):Run{
 export async function loadRun(run: Run,live=()=>true): Promise<Selection> {
   const generation=connection()
   const {job: {id}, topology, grid} = run
-  if (benchmark) fieldTimings.start = performance.now()
+  if(grid.dimension===3)warmSurface()
+  if (benchmark) {
+    for(const key of Object.keys(fieldTimings))delete fieldTimings[key]
+    fieldTimings.start = performance.now()
+  }
   const report = await call<Report>('describe', {id},generation)
   const d = report.descriptor
   if (benchmark) fieldTimings.described = performance.now()
-  if (!live()||d.job_id !== id || run.resultId&&run.resultId!==d.result_id) {
+  const runtime=run.job.runtime
+  if (!live()||d.job_id !== id || run.resultId&&run.resultId!==d.result_id ||
+      runtime&&(runtime.job_id!==id||runtime.result_id&&runtime.result_id!==d.result_id)) {
     await call('fields', {id: d.resource_id, discard: true},generation)
     throw Error('结果已失效')
   }
@@ -59,7 +65,13 @@ export async function loadRun(run: Run,live=()=>true): Promise<Selection> {
     fieldTimings.bytes = raw.byteLength
   }
   const field = unpack(raw, report, topology, grid)
-  if (benchmark) fieldTimings.unpacked = performance.now()
+  field.generation=generation
+  if(runtime)field.attempt_no=runtime.attempt_no
+  if (benchmark) {
+    const {job_id,result_id,attempt_no,shape,converged}=field
+    benchRun.loaded={job_id,result_id,attempt_no,shape,converged,topology}
+    fieldTimings.unpacked = performance.now()
+  }
   if ('__TM1_SELF_CHECK__' in window) {
     const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', raw))
     const sha256 = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')

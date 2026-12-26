@@ -18,10 +18,15 @@ canvas.addEventListener('webglcontextlost',e=>{
   renderer=undefined
 })
 canvas.addEventListener('webglcontextrestored',()=>window.dispatchEvent(new Event('tm1-restore')))
-function sharedRenderer(){
-  if(renderer)return renderer
+function sharedRenderer(f?:Field){
+  // WebGL 2 supports uint32 element indices and nearest R32F texture sampling.
+  // Check the device limits before allocating the result texture.
   const context=canvas.getContext('webgl2',{antialias:true,alpha:true})
   if(!context||context.isContextLost())return
+  const size=context.getParameter(context.MAX_TEXTURE_SIZE)
+  if(context.getParameter(context.MAX_ELEMENT_INDEX)<2_499_999||context.getParameter(context.MAX_TEXTURE_IMAGE_UNITS)<2||
+    f&&(size<2048||2048*size<f.values[0].length+f.axes.reduce((sum,a)=>sum+a.length,0)))return
+  if(renderer)return renderer
   renderer=new T.WebGLRenderer({canvas,context,alpha:true,antialias:true})
   return renderer
 }
@@ -53,7 +58,7 @@ declare global {interface Window {tm1Rotate?:()=>number;tm1Pixels?:()=>ReturnTyp
 
 export type Pose={axis?:number;fraction?:number;position?:number[];zoom?:number}
 export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Intersection)=>void,onLost:()=>void,f?:Field,setup?:Case,initial?:"iso"|"reset",remember?:Pose){
-  const r=sharedRenderer()
+  const r=sharedRenderer(f)
   if(!r||r.getContext().isContextLost())return
   const owner=target.closest('[data-lease]')?.getAttribute('data-lease')||'workbench'
   const ticket=lease.acquire(owner)
@@ -80,14 +85,28 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
   }
   // Cache the floating controls in canvas CSS pixels, outside the rotation loop.
   let reserved:number[][]=[]
+  let pending:number|undefined
+  function schedule(){
+    if(pending===undefined&&ticket.live())pending=requestAnimationFrame(render)
+  }
   function render(){
-    if(!ticket.live()||r!==renderer)return
+    if(pending!==undefined){cancelAnimationFrame(pending);pending=undefined}
+    if(!ticket.live()||r!==renderer||!w||!h)return false
     shadow.visible=data.children.length>0
     r!.render(scene,camera)
     axes.draw(camera)
     labels.draw(showPorts,camera,project,w,h,reserved)
     marker.hidden=!point
     if(point){const [x,y]=project(point);marker.style.left=x+'px';marker.style.top=y+'px'}
+    return r!.info.render.triangles>0
+  }
+  function visible(){
+    if(owner!=='workbench'||!ticket.live()||r!==renderer||!r||r.getContext().isContextLost()||
+      document.visibilityState!=='visible'||!document.hasFocus()||!canvas.isConnected||canvas.parentElement!==target||
+      !canvas.width||!canvas.height||!w||!h||canvas.clientWidth!==w||canvas.clientHeight!==h||
+      !r.info.render.triangles||!data.children.some(obj=>obj.visible))return false
+    const box=canvas.getBoundingClientRect()
+    return box.width>0&&box.height>0&&document.elementFromPoint(box.left+box.width/2,box.top+box.height/2)===canvas
   }
   function orient(view:AxisView|'iso'|'reset'){
     camera.position.fromArray(directions[view]).normalize().multiplyScalar(3*diag)
@@ -119,17 +138,19 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
     camera.top=radius;camera.bottom=-radius
     const dpr=Math.min(devicePixelRatio,2)
     if(r!.getPixelRatio()!==dpr)r!.setPixelRatio(dpr)
-    camera.updateProjectionMatrix();r!.setSize(w,h);render()
+    camera.updateProjectionMatrix()
+    if(canvas.width!==Math.floor(w*dpr)||canvas.height!==Math.floor(h*dpr)||canvas.style.width!==w+'px')r!.setSize(w,h)
+    schedule()
   }
   const unobserve=observeSize(target,resize)
   // Recheck overlays when a modal drawer or a breakpoint changes the layout.
-  const layout=new MutationObserver(()=>{measure();render()})
+  const layout=new MutationObserver(()=>{measure();schedule()})
   layout.observe(target.closest('main')!,{childList:true})
   function intersect(e:MouseEvent){
     const rect=canvas.getBoundingClientRect(),ray=new T.Raycaster()
     const [u,v]=relative(e,rect)
     ray.setFromCamera(new T.Vector2(2*u-1,2*v-1),camera)
-    return visibleHit(ray.intersectObjects<T.Mesh<T.BufferGeometry,T.ShaderMaterial>>(data.children,false))
+    return visibleHit(ray.intersectObjects<T.Mesh<T.BufferGeometry,T.ShaderMaterial>>(data.children.filter(child=>child.visible),false))
   }
   let down:number[]|undefined
   function start(e:PointerEvent){down=[e.clientX,e.clientY]}
@@ -138,7 +159,7 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
     if(start&&Math.hypot(start[0]-e.clientX,start[1]-e.clientY)>4)return
     onHit(intersect(e))
   }
-  controls.addEventListener('change',render)
+  controls.addEventListener('change',schedule)
   canvas.addEventListener('pointerdown',start,true);canvas.addEventListener('click',click)
   canvas.addEventListener('webglcontextlost',onLost)
   if(remember?.position){
@@ -153,7 +174,7 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
   if(testing||benchmark||document.documentElement.dataset.workspaceMode==='test')window.tm1GPU=()=>({...r.info.memory})
   if(benchmark)window.tm1Rotate=()=>{
     const before=r.info.render.frame
-    controls.autoRotate=true;controls.update(1/60);controls.autoRotate=false
+    controls.autoRotate=true;controls.update(1/60);controls.autoRotate=false;render()
     if(r.info.render.frame!==before+1||!r.info.render.triangles)throw Error('相机旋转未触发有效绘制')
     return r.info.render.triangles
   }
@@ -169,12 +190,13 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
     labels.draw(showPorts,camera,project,w,h,reserved,c)
     return image
   }
-  return {data,clip,render,orient,measure,capture,guides(show:boolean,temperature:boolean){showPorts=show;helpers.update(show);labels.temperatures(temperature)},
-    mark(p?:number[]){point=p?new T.Vector3().fromArray(p).add(root.position):undefined;render()},
+  return {data,clip,render,orient,measure,capture,visible,epoch:ticket.epoch,guides(show:boolean,temperature:boolean){showPorts=show;helpers.update(show);labels.temperatures(temperature)},
+    mark(p?:number[]){point=p?new T.Vector3().fromArray(p).add(root.position):undefined;schedule()},
     dispose(){
       if(remember)Object.assign(remember,{position:camera.position.toArray(),zoom:camera.zoom})
       delete window.tm1Pixels
-      delete window.tm1Rotate;layout.disconnect();unobserve();controls.removeEventListener('change',render);controls.dispose()
+      if(pending!==undefined)cancelAnimationFrame(pending)
+      delete window.tm1Rotate;layout.disconnect();unobserve();controls.removeEventListener('change',schedule);controls.dispose()
       canvas.removeEventListener('pointerdown',start,true);canvas.removeEventListener('click',click)
       shadow.geometry.dispose();shadow.material.dispose()
       canvas.removeEventListener('webglcontextlost',onLost)

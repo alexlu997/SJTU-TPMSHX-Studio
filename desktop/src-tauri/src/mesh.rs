@@ -128,13 +128,12 @@ impl MeshLayout {
             return Err(INVALID.into());
         }
         for _ in 0..self.vertices {
-            let length = words
+            let length_squared = words
                 .by_ref()
                 .take(3)
                 .map(|b| f32::from_le_bytes(b).powi(2))
-                .sum::<f32>()
-                .sqrt();
-            if !(0.9..=1.1).contains(&length) {
+                .sum::<f32>();
+            if !valid_length(length_squared) {
                 return Err(INVALID.into());
             }
         }
@@ -148,6 +147,11 @@ impl MeshLayout {
         }
         Ok(())
     }
+}
+
+fn valid_length(squared: f32) -> bool {
+    // The f32 square root rounds at both inclusive limits.
+    (0.9..=1.1).contains(&squared.sqrt())
 }
 
 #[cfg(test)]
@@ -233,6 +237,35 @@ mod tests {
         let mut bad = d;
         bad["arrays"]["indices"]["offset_bytes"] = json!(36);
         assert!(MeshLayout::check(&bad, &p).is_err());
+    }
+    #[test]
+    fn normal_limits_use_the_rounded_f32_length() {
+        for (bits, accepted) in [
+            (0x3f4f5c27, false),
+            (0x3f4f5c28, true),
+            (0x3f4f5c29, true),
+            (0x3f9ae148, true),
+            (0x3f9ae149, true),
+            (0x3f9ae14a, false),
+        ] {
+            assert_eq!(valid_length(f32::from_bits(bits)), accepted, "{bits:x}");
+        }
+        let (d, p, mut raw) = sample(true, false);
+        let layout = MeshLayout::check(&d, &p).unwrap();
+        for (x, y, expected) in [
+            (0.9f32, 0f32, true),
+            (1.1, 0.000245, true),
+            (0.9f32.next_down(), 0., false),
+            (1.1f32.next_up(), 0., false),
+            (0., 0., false),
+            (f32::NAN, 0., false),
+            (f32::INFINITY, 0., false),
+        ] {
+            raw[36..40].copy_from_slice(&x.to_le_bytes());
+            raw[40..44].copy_from_slice(&y.to_le_bytes());
+            raw[44..48].copy_from_slice(&0f32.to_le_bytes());
+            assert_eq!(layout.validate(&raw).is_ok(), expected);
+        }
     }
     #[test]
     fn corrupt_bytes() {

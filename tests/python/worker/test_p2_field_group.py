@@ -389,7 +389,7 @@ def test_skinny_2m_cap_math_and_preread_rejection(tmp_path: Path, monkeypatch):
 def test_worker_rpc_field_group_2d_and_3d(tmp_path: Path):
     ex_root = tmp_path / 'exchange'
     env = {**os.environ, 'TM1_FIELD_EXCHANGE_ROOT': str(ex_root)}
-    with worker(tmp_path / 'jobs', env=env) as client:
+    with worker(tmp_path / 'jobs', env=env, native_library=env.get('TPMSHX_NATIVE_SOLVER_EXTENSION')) as client:
         hello = client.call('protocol.hello', HELLO)
         assert 'result.export_field_group' in hello['operations']
         token = hello['field_exchange_session']

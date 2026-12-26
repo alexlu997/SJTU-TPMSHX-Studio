@@ -8,7 +8,8 @@ import {codes,displayed,quantities,rasterCells,tickLabels,units,type Quantity} f
 import {phaseCodes} from './mesh'
 import type {Groups} from './fieldGroups'
 import {arrows,arrowLines,velocityPlane} from './arrows'
-const Surface=lazy(()=>import('./Surface'))
+import {loadSurface,preparedSurface} from './bridge'
+const LazySurface=lazy(loadSurface)
 
 type Colors={map:ColorMap;independent:boolean;quantity:Quantity}
 type Display={phase:-1|0|1|2;detail:number;ports:boolean;arrows:boolean}
@@ -151,6 +152,8 @@ function Grid({paths,f,p,k,probe,onPick,smooth,map,independent,multi,width,ports
 }
 type Remember = import('./viewport').Pose & Partial<{smooth:boolean;map:ColorMap;mode:number;k:number;display:Display}>
 export function Fields({f,probe,onPick,groups,capture,initial,onIssue,remember}:{remember?:Remember;initial?:import("./viewSpec").ViewSpec;onIssue?:(message:string)=>void;capture:Capture;f:Field;probe:Probe|null;onPick:(p:Probe|null)=>void;groups:Groups}){
+  // Use the resolved component on the first commit when the preview loaded it.
+  const [Surface]=useState(()=>preparedSurface??LazySurface)
   const paths=useMemo(()=>new Map() as Paths,[f])
   const dim3=f.shape.length===3
   const {quantity,scalar,view:{phase,sel,independent}}=groups

@@ -18,9 +18,20 @@ export type Source = {kind:'history';number:number;label:string;baseline:Case} |
 export function fluids(c:Case){return fluidNames[c.fluid_A.type]+'–'+fluidNames[c.fluid_B.type]}
 export function counts({Nx,Ny,Nz}:Case['solver']){return Nz>1?[Nx,Ny,Nz]:[Nx,Ny]}
 export type Session = { workspace_mode:'test'|'user'; workspace_id:string; generation:number; cases:Template[]; hello:{ protocol:string; package_version:string; native_libraries:{name:string}[] } }
-export type Job = { started?:number; id:string; state:string; resumeFailed?:boolean; warnings:{message:string}[]; progress:number|null; error?:string }
+export type JobRuntime = {
+  job_id:string; attempt_no:number; result_id?:string
+  mode:'auto'|'manual'; cpu_limit:number; effective_threads?:number
+  stage:'preparing'|'solving'|'writing'|'completed'|'paused'|'cancelled'|'failed'
+  solve_ms?:number; postprocess_ms?:number; ready_age_ms?:number
+}
+export type Job = { started?:number; id:string; state:string; resumeFailed?:boolean; warnings:{message:string}[]; progress:number|null; error?:string; runtime?:JobRuntime }
+export type FirstFrame = {
+  generation:number; job_id:string; result_id:string; view_epoch:number; field:'Ts'; mode:0
+  submitted_ms:number; raf_ms:number; visible:boolean
+}
 export type Metric = {value:number|null;unit:string;status:string}
 export type Field = {
+  generation?:number; attempt_no?:number
   job_id:string; result_id:string; topology:Topology; grid:Preview; shape:number[]; limits:Limits; ranges:Limits[]; converged:boolean; nuOnlyApplicability:boolean;
   inletsK:[number,number]; metrics:Record<string,Metric>; requirements:Record<string,boolean>; status:string;
   axes:Float64Array[]; values:Float64Array[]

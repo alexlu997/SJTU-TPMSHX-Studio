@@ -135,14 +135,15 @@ export function lattice(data:SurfaceData,clip:T.Vector4,source:Field|Preview){
   g.setAttribute('position',new T.BufferAttribute(data.positions,3))
   g.setAttribute('normal',new T.BufferAttribute(data.normals,3))
   g.setIndex(new T.BufferAttribute(data.indices,1))
-  if(data.scalars)g.setAttribute('scalar',new T.BufferAttribute(data.scalars.slice(),1))
+  if(data.scalars)g.setAttribute('scalar',new T.BufferAttribute(data.scalars.slice(),1).setUsage(T.DynamicDrawUsage))
   return new T.Mesh(g,studioMaterial(source,data.descriptor.domain_m,clip))
 }
 
-export function updateLatticeScalars(obj:T.Mesh,data:SurfaceData,f:Field,values:Float64Array,origin:number){
+export function updateLatticeScalars(obj:T.Mesh,data:SurfaceData,f:Field,values:Float64Array,origin:number,projected?:Float32Array){
   const attr=obj.geometry.getAttribute('scalar'),out=attr.array as Float32Array
   // The mesh seed already lost precision. Always sample from the original cell values.
-  trilinearSampleCellField(values,f.axes,data.positions,out,origin)
+  if(projected)out.set(projected)
+  else trilinearSampleCellField(values,f.axes,data.positions,out,origin)
   obj.userData.origin=origin
   attr.needsUpdate=true
   return out

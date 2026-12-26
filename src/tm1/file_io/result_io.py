@@ -107,37 +107,8 @@ def load_result_field(path, field_name: str) -> SelectedResultField:
 def load_result_design_field(path, field_name: str) -> SelectedResultField:
     if not isinstance(field_name, str) or not field_name:
         raise ValueError('field_name must be a non-empty string')
-    data = read_record_selection(
-        path,
-        FieldResult,
-        'FieldResult',
-        load_array=lambda node: (
-            node[:1] == ('grid',) or node == ('metadata', 'design_fields', field_name)
-        ),
-    )
-    grid_shape = _validate_selected_result_data(data)
-    design_fields = data['metadata'].get('design_fields')
-    if not isinstance(design_fields, Mapping) or field_name not in design_fields:
-        raise KeyError(field_name)
-    raw = design_fields[field_name]
-    if not isinstance(raw, np.ndarray) or raw.shape != grid_shape:
-        raise ValueError(f'design field {field_name} shape disagrees with grid')
-    if field_name not in _DESIGN_FIELD_UNITS:
-        raise KeyError(field_name)
-    values = freeze_value(raw)
-    grid = freeze_mapping(data['grid'])
-    return SelectedResultField(
-        source_result_id=str(data['result_id']),
-        name=field_name,
-        values=values,
-        unit=_DESIGN_FIELD_UNITS[field_name],
-        grid=grid,
-        axes=tuple(grid['axis_order']),
-        association='cell',
-        shape=values.shape,
-        dtype=values.dtype,
-        state='design',
-    )
+    with open_result_fields(path, include_model_parameters=True) as reader:
+        return reader.load_design_field(field_name)
 
 def load_result_header(path, *, include_model_parameters: bool = True) -> ResultHeader:
     data = read_record_selection(
@@ -147,31 +118,7 @@ def load_result_header(path, *, include_model_parameters: bool = True) -> Result
         load_array=lambda node: node[:1] == ('grid',),
         include_model_parameters=include_model_parameters,
     )
-    grid_shape = _validate_selected_result_data(data)
-    design_fields = data['metadata'].get('design_fields')
-    available_design: tuple[str, ...] = ()
-    if isinstance(design_fields, Mapping):
-        available_design = tuple(
-            key
-            for key, item in design_fields.items()
-            if key in _DESIGN_FIELD_UNITS
-            and isinstance(item, (np.ndarray, ArrayDescriptor))
-            and item.shape == grid_shape
-        )
-    return ResultHeader(
-        result_id=str(data['result_id']),
-        case_id=str(data['case_id']),
-        backend_id=str(data['backend_id']),
-        schema_version=str(data['schema_version']),
-        backend_version=str(data['backend_version']),
-        grid=freeze_mapping(data['grid']),
-        available_fields=tuple(data['fields']),
-        available_design_fields=available_design,
-        field_metadata=freeze_mapping(data['field_metadata']),
-        run_status=freeze_mapping(data['run_status'], preserved_types=(ArrayDescriptor,)),
-        metadata=freeze_mapping(data['metadata'], preserved_types=(ArrayDescriptor,)),
-        model_refs=tuple(data['model_refs']),
-    )
+    return _build_header(data, _validate_selected_result_data(data))
 
 
 def _build_header(data: dict[str, Any], grid_shape: tuple[int, ...]) -> ResultHeader:
@@ -206,6 +153,7 @@ class ResultFieldIndex:
     """Content-bound validated FieldResult metadata and HDF5 array specs (without heavy diagnostics)."""
 
     descriptor_sha256: str
+    include_model_parameters: bool
     result_id: str
     schema_version: str
     backend_version: str
@@ -214,6 +162,8 @@ class ResultFieldIndex:
     grid_meta: Mapping[str, Any]
     grid_array_specs: Mapping[str, Mapping[str, Any]]
     field_specs: Mapping[str, Mapping[str, Any]]
+    design_specs: Mapping[str, Mapping[str, Any] | None]
+    geometry_parameters: Mapping[str, Any]
     extra_array_specs: tuple[tuple[str, str, tuple[int, ...]], ...]
 
 
@@ -225,6 +175,7 @@ class _LiveHeader:
     grid: Mapping[str, Any]
     available_fields: tuple[str, ...]
     field_metadata: Mapping[str, Any]
+    metadata: Mapping[str, Any]
 
 
 class ResultFieldReader:
@@ -249,8 +200,27 @@ class ResultFieldReader:
             grid=grid,
             available_fields=index.available_fields,
             field_metadata=index.field_metadata,
+            metadata=freeze_mapping({'parameters': index.geometry_parameters}),
         )
         self._state: dict[str, Any] = {'h5py': h5py_mod}
+
+    def load_design_field(self, field_name: str) -> SelectedResultField:
+        if not isinstance(field_name, str) or not field_name:
+            raise ValueError('field_name must be a non-empty string')
+        unit = _DESIGN_FIELD_UNITS[field_name]
+        spec = self.index.design_specs[field_name]
+        grid = self.header.grid
+        axes = tuple(grid['axis_order'])
+        shape = tuple(len(grid['d' + axis]) for axis in axes)
+        if spec is None or tuple(spec['shape']) != shape:
+            raise ValueError(f'design field {field_name} shape disagrees with grid')
+        raw = read_validated_array(self._source, spec, state=self._state)
+        if not isinstance(raw, np.ndarray) or raw.shape != shape:
+            raise ValueError(f'design field {field_name} shape disagrees with grid')
+        return SelectedResultField(
+            source_result_id=self.header.result_id, name=field_name, values=freeze_value(raw),
+            unit=unit, grid=grid, axes=axes, association='cell', shape=shape, dtype=raw.dtype, state='design',
+        )
 
     def load_field(self, field_name: str) -> SelectedResultField:
         if not isinstance(field_name, str) or not field_name:
@@ -319,7 +289,8 @@ def open_result_fields(
         desc_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         state: dict[str, Any] = {'h5py': h5py, 'include_model_parameters': include_model_parameters}
         cached = lookup_index(desc_sha256) if lookup_index is not None else None
-        if cached is not None:
+        if (cached is not None and cached.descriptor_sha256 == desc_sha256
+                and cached.include_model_parameters == include_model_parameters):
             grid = _load_live_grid(source, cached, state)
             for name, dtype_str, shape in cached.extra_array_specs:
                 validate_array_metadata(source, {'array': name, 'dtype': dtype_str, 'shape': shape}, state=state)
@@ -350,6 +321,19 @@ def open_result_fields(
         if set(field_specs) != set(header.available_fields):
             raise ValueError('field array descriptors disagree with header fields')
 
+        parameters = header.metadata.get('parameters')
+        geometry = {
+            key: parameters[key] for key in ('tpms_type', 'delta_levelset')
+            if isinstance(parameters, Mapping) and isinstance(parameters.get(key), (str, int, float))
+        }
+        design_specs = {}
+        design = header.metadata.get('design_fields')
+        if isinstance(design, Mapping):
+            raw_design = descriptor['mapping']['metadata']['mapping']['design_fields']['mapping']
+            for key in _DESIGN_FIELD_UNITS:
+                if key in design:
+                    design_specs[key] = raw_design[key] if key in header.available_design_fields else None
+
         raw_grid = descriptor['mapping']['grid']['mapping']
         grid_array_specs: dict[str, Mapping[str, Any]] = {}
         grid_meta: dict[str, Any] = {}
@@ -363,6 +347,7 @@ def open_result_fields(
         extra_array_specs = tuple(spec for spec in collected_specs if spec not in grid_spec_keys)
         index = ResultFieldIndex(
             descriptor_sha256=desc_sha256,
+            include_model_parameters=include_model_parameters,
             result_id=header.result_id,
             schema_version=header.schema_version,
             backend_version=header.backend_version,
@@ -371,6 +356,8 @@ def open_result_fields(
             grid_meta=freeze_mapping(grid_meta),
             grid_array_specs=freeze_mapping(grid_array_specs),
             field_specs=freeze_mapping(field_specs),
+            design_specs=freeze_mapping(design_specs),
+            geometry_parameters=freeze_mapping(geometry),
             extra_array_specs=extra_array_specs,
         )
         yield ResultFieldReader(source, index, header.grid, h5py, from_cache=False)

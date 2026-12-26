@@ -23,6 +23,10 @@ use tokio::{
 };
 
 pub type Reply<T> = Result<T, String>;
+mod compute;
+mod transfer;
+use compute::{job_runtime, FrozenCompute};
+pub use transfer::{consume_block, BlockKind};
 const PROTOCOL: &str = "tm1.protocol/1";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const LIB: &str = "native/lib/windows-x64";
@@ -470,7 +474,9 @@ pub struct Worker {
     out: PathBuf,
     connected: bool,
     _root: Pinned,
-    exchange: Option<Pinned>,
+    exchange: Option<Arc<Pinned>>,
+    in_flight: HashMap<BlockKind, String>,
+    direct_read: Option<transfer::DirectRead>,
     handles: Handles,
     completed: HashMap<String, CompletedRun>,
 }
@@ -541,6 +547,7 @@ impl Worker {
             || operations.contains(&json!("job.submit"))
             || [
                 "history.submit",
+                "history.compute_settings",
                 "history.list",
                 "history.lookup",
                 "history.open",
@@ -565,13 +572,13 @@ impl Worker {
         {
             return Err("计算协议不匹配".into());
         }
-        service.exchange = Some(
+        service.exchange = Some(Arc::new(
             service._root.session(
                 hello["field_exchange_session"]
                     .as_str()
                     .ok_or("缺少交换会话")?,
             )?,
-        );
+        ));
         service.hello = json!({"protocol":PROTOCOL,"package_version":hello["package_version"],"native_libraries":hello["native_libraries"]});
         let start = Instant::now();
         for mut template in templates() {
@@ -606,6 +613,8 @@ impl Worker {
             connected: true,
             _root: pinned,
             exchange: None,
+            in_flight: HashMap::new(),
+            direct_read: None,
             handles: Handles::default(),
             completed: HashMap::new(),
         })
@@ -658,6 +667,8 @@ impl Worker {
     fn disconnect(&mut self) {
         self.connected = false;
         self.handles = Handles::default();
+        self.in_flight.clear();
+        self.direct_read.take();
         self.completed.clear();
         self.job = Value::Null;
         self.resume_origin = None;
@@ -688,6 +699,10 @@ impl Worker {
         self.rpc("history.thread_list", json!({})).await
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Reply<Value> {
+        self.reap_direct().await?;
+        self.request(method, params).await
+    }
+    async fn request(&mut self, method: &str, params: Value) -> Reply<Value> {
         if !self.connected {
             return Err(OFFLINE.into());
         }
@@ -698,6 +713,13 @@ impl Worker {
         }
         // A duplicate is still owned by the first handle. Do not release it here.
         let value = result?;
+        if self
+            .in_flight
+            .values()
+            .any(|id| value["resource_id"] == *id)
+        {
+            return Err("重复的交换资源标识".into());
+        }
         if let Some((id, _)) = &self.handles.live_group {
             if value["resource_id"] == *id {
                 return Err("重复的交换资源标识".into());
@@ -991,7 +1013,14 @@ impl Worker {
              "grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},"preflight_warnings":self.report["warnings"]}), None).await
     }
     async fn submit(&mut self, args: Value, archived: Option<[f64; 2]>) -> Reply<Value> {
-        self.submit_key(args, archived, uuid()?).await
+        self.submit_key(args, archived, uuid()?, None).await
+    }
+    pub async fn compute_settings(&mut self, request: Value) -> Reply<Value> {
+        self.rpc("history.compute_settings", request).await
+    }
+    pub async fn freeze_compute(&mut self) -> Reply<Value> {
+        let view = self.compute_settings(json!({"action":"read"})).await?;
+        FrozenCompute::freeze(&view)
     }
     pub async fn report_lookup(&mut self, key: &str) -> Reply<Value> {
         self.rpc("history.lookup", json!({"request_id":key})).await
@@ -1046,6 +1075,16 @@ impl Worker {
         thread: &str,
         snapshot: &Value,
     ) -> Reply<Value> {
+        self.submit_sweep_prepared_with_compute(key.into(), thread.into(), snapshot.clone(), None)
+            .await
+    }
+    pub async fn submit_sweep_prepared_with_compute(
+        &mut self,
+        key: String,
+        thread: String,
+        snapshot: Value,
+        frozen: Option<Value>,
+    ) -> Reply<Value> {
         if self.close_prompt().is_some() {
             return Err("请先处理当前计算任务".into());
         }
@@ -1055,7 +1094,8 @@ impl Worker {
             "source":{"kind":"report","id":thread,"label":"报告算例"},"grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},
             "preflight_warnings":self.report["warnings"]}),
             None,
-            key.into(),
+            key,
+            frozen,
         )
         .await
     }
@@ -1097,6 +1137,7 @@ impl Worker {
                     json!({"kind":"resume","parent_job_id":id,"parent_row_version":ver}),
                     Some(pair),
                     key.into(),
+                    None,
                 )
                 .await;
         }
@@ -1108,6 +1149,7 @@ impl Worker {
             return Err("预检结果发生变化，请重新确认".into());
         }
         self.discard_all().await?;
+        let frozen = self.freeze_compute().await?;
         if let Some(cancel) = abort {
             cancel.check()?
         }
@@ -1125,13 +1167,14 @@ impl Worker {
         self.report = snapshot["report"].clone();
         self.submit_key(json!({"kind":"full","config":snapshot["config"],"resolved":snapshot["resolved"],
             "source":{"kind":"report","id":thread,"label":"报告算例"},"grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},
-            "preflight_warnings":self.report["warnings"]}),None,key.into()).await
+            "preflight_warnings":self.report["warnings"]}),None,key.into(),Some(frozen)).await
     }
     async fn submit_key(
         &mut self,
         mut args: Value,
         archived: Option<[f64; 2]>,
         key: String,
+        frozen: Option<Value>,
     ) -> Reply<Value> {
         let resume = args["kind"] == "resume";
         let temperatures = if let Some(pair) = archived {
@@ -1142,6 +1185,13 @@ impl Worker {
             inlets(&args["config"])?
         };
         let out = self.session.join(format!("run-{key}"));
+        if !resume {
+            let policy = match frozen {
+                Some(value) => value,
+                None => self.freeze_compute().await?,
+            };
+            FrozenCompute::parse(policy)?.apply(&mut args);
+        }
         args["request_id"] = json!(key);
         let parent = args["parent_job_id"].clone();
         let mut submitted = self.rpc("history.submit", args).await?;
@@ -1201,7 +1251,15 @@ impl Worker {
                 );
             }
         }
-        json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"].is_object().then(||diagnostic(&self.job["error"],true)),"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"]})
+        let mut status = json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"].is_object().then(||diagnostic(&self.job["error"],true)),"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"]});
+        if let Some(runtime) = job_runtime(&self.job) {
+            status["runtime"] = runtime;
+            // A cached terminal snapshot has no fresh Worker response time.
+            if let Some(r) = self.job["runtime"].as_object_mut() {
+                r.remove("ready_age_ms");
+            }
+        }
+        status
     }
     pub async fn control(&mut self, action: &str) -> Reply<Value> {
         if self.job.is_null() {
@@ -1243,7 +1301,7 @@ impl Worker {
     }
     async fn release(&mut self, id: &str) -> Reply<()> {
         let released = self
-            .rpc("result.release_block", json!({"resource_id":id}))
+            .request("result.release_block", json!({"resource_id":id}))
             .await?;
         if released["released"] != true {
             return Err("交换资源释放失败".into());
@@ -1483,6 +1541,7 @@ impl Worker {
         Ok(())
     }
     pub async fn describe_group(&mut self, job: &str, result: &str, group: Group) -> Reply<Value> {
+        self.prepare_transfer(BlockKind::Group).await?;
         if self.active() {
             return Err("计算中暂停物理场切换".into());
         }
@@ -1530,6 +1589,7 @@ impl Worker {
         phase: String,
         detail: String,
     ) -> Reply<Value> {
+        self.prepare_transfer(BlockKind::Mesh).await?;
         if self.active() {
             return Err("计算中暂停晶格预览".into());
         }
@@ -1589,6 +1649,7 @@ impl Worker {
         Ok(desc)
     }
     pub async fn describe(&mut self, job: &str) -> Reply<Value> {
+        self.prepare_transfer(BlockKind::Field).await?;
         let result = self.describe_field(job).await;
         if !self.active()
             && result.is_err()
@@ -1671,47 +1732,13 @@ impl Worker {
         )
     }
     pub async fn consume(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {
-        let layout = take_live(&mut self.handles.live_field, id)?;
-        self.read_block(id, discard, layout.bytes, |raw| layout.validate(raw))
-            .await
+        self.consume_direct(BlockKind::Field, id, discard).await
     }
     pub async fn consume_group(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {
-        let layout = take_live(&mut self.handles.live_group, id)?;
-        self.read_block(id, discard, layout.bytes(), |raw| layout.validate(raw))
-            .await
+        self.consume_direct(BlockKind::Group, id, discard).await
     }
     pub async fn consume_mesh(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {
-        let layout = take_live(&mut self.handles.live_mesh, id)?;
-        self.read_block(id, discard, layout.bytes, |raw| layout.validate(raw))
-            .await
-    }
-    async fn read_block(
-        &mut self,
-        id: &str,
-        discard: bool,
-        bytes: usize,
-        validate: impl FnOnce(&[u8]) -> Reply<()>,
-    ) -> Reply<Vec<u8>> {
-        let start = Instant::now();
-        let data = if discard {
-            Ok(vec![])
-        } else {
-            self.exchange
-                .as_ref()
-                .ok_or_else(|| "交换已关闭".to_string())
-                .and_then(|p| p.read(&format!("{id}.bin"), bytes))
-                .and_then(|raw| {
-                    bench::mark("read", start);
-                    let check = Instant::now();
-                    validate(&raw)?;
-                    bench::mark("validate", check);
-                    Ok(raw)
-                })
-        };
-        let release = Instant::now();
-        self.release(id).await?;
-        bench::mark("releaseRpc", release);
-        data
+        self.consume_direct(BlockKind::Mesh, id, discard).await
     }
     fn result_directory(&self, job_id: Option<&str>) -> Reply<&PathBuf> {
         let id = job_id
@@ -1762,7 +1789,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn mock_worker() -> Worker {
+    pub(super) fn mock_worker() -> Worker {
         let dir = paths().v1.join("tmp");
         fs::create_dir_all(&dir).unwrap();
         let child = Command::new("cmd.exe")
@@ -1779,8 +1806,20 @@ mod tests {
             Pinned::new(dir.clone()).unwrap(),
         )
         .unwrap();
-        w.exchange = Some(Pinned::new(dir).unwrap());
+        w.exchange = Some(Arc::new(Pinned::new(dir).unwrap()));
         w
+    }
+    #[tokio::test]
+    async fn only_the_worker_response_carries_ready_age() {
+        let mut w = mock_worker();
+        w.job = json!({"job_id":"j","state":"completed","runtime":{
+            "job_id":"j","attempt_no":1,"stage":"completed","cpu_limit":8,"mode":"auto",
+            "solve_ms":40,"postprocess_ms":12,"ready_age_ms":2
+        }});
+        assert_eq!(w.status()["runtime"]["ready_age_ms"], 2);
+        let cached = w.control("status").await.unwrap();
+        assert!(cached["runtime"].get("ready_age_ms").is_none());
+        assert_eq!(cached["runtime"]["solve_ms"], 40);
     }
     #[tokio::test]
     async fn stale_generation_cannot_access_replacement() {

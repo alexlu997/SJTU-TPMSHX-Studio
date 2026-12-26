@@ -12,7 +12,7 @@ import pytest
 
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.applications.worker.client import WorkerClient
-from tm1.applications.worker.field_exchange import FieldExchange, FORMAT as BLOCK_FORMAT
+from tm1.applications.worker.field_exchange import FieldExchange, FORMAT as BLOCK_FORMAT, write_array
 from tm1.data_types.compute_config import (
     ComputeConfig, FluidConfig, GeometryConfig, PartialBCConfig, SolverConfig,
 )
@@ -188,6 +188,35 @@ def test_preview_grid_errors_and_worker_wire(tmp_path):
         client.call('sys.shutdown', {})
 
 
+def test_array_stream_layout_and_short_write_cleanup(tmp_path):
+    views = []
+
+    class Stream:
+        def write(self, data):
+            assert isinstance(data, memoryview) and data.format == 'B'
+            views.append(data)
+            return len(data)
+
+    arr = np.arange(8, dtype='<f8').reshape(2, 4)
+    for source in (arr, arr[:, ::2], arr.astype('>f8')):
+        assert write_array(Stream(), source) == source.nbytes
+        assert views[-1] == source.astype('<f8').tobytes()
+    assert np.shares_memory(views[0].obj, arr)
+    assert write_array(Stream(), arr[:0]) == 0 and len(views) == 3
+    exchange = FieldExchange(tmp_path / 'exchange')
+    try:
+        with pytest.raises(ProtocolError) as error:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(Stream, 'write', lambda self, data: len(data) - 1)
+                with pytest.raises(OSError, match='Incomplete exchange array write'):
+                    write_array(Stream(), arr)
+                exchange.publish_binary(lambda _: write_array(Stream(), arr), arr.nbytes)
+        assert error.value.data['code'] == 'block.io'
+        assert exchange._reserved_bytes == 0 and not list(exchange.session_dir.glob('*.bin'))
+    finally:
+        exchange.close()
+
+
 def test_field_exchange_88_byte_reference_and_error_cases(tmp_path):
     res_path, met_path = _save_reference_pair(tmp_path)
     ex = FieldExchange(tmp_path / 'exchange')
@@ -271,7 +300,7 @@ def test_async_worker_client_handles_job_events_and_field_block_wire(tmp_path):
     exchange_root = tmp_path / 'exchange'
     out_dir = tmp_path / 'run-out'
     cfg = ComputeConfig.from_json(Path('examples/cases/air_2d.json')).to_dict()
-    control = resolve_control(RunControl())
+    control = resolve_control(RunControl(native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION')))
     env = dict(os.environ, TM1_FIELD_EXCHANGE_ROOT=str(exchange_root), PYTHONPATH=str(Path('src').resolve()))
     cmd = [sys.executable, '-B', str(Path('main.py').resolve()), 'worker', '--job-store', str(tmp_path / 'jobs'),
            '--native-library', str(control.native_library)]
