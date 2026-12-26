@@ -48,7 +48,9 @@ impl FrozenCompute {
     }
 
     pub(super) fn apply(self, args: &mut Value) {
-        args["cpu_limit"] = json!(self.cpu_limit);
+        if matches!(self.mode, Mode::Manual) {
+            args["cpu_limit"] = json!(self.cpu_limit);
+        }
         args["compute_meta"] = json!({"mode":self.mode, "policy_version":self.policy_version});
     }
 }
@@ -116,10 +118,12 @@ mod tests {
             );
             let mut args = json!({"kind":"full","config":{}});
             FrozenCompute::parse(frozen).unwrap().apply(&mut args);
-            assert_eq!(
-                args,
-                json!({"kind":"full","config":{},"cpu_limit":8,"compute_meta":{"mode":choice["mode"],"policy_version":1}})
-            );
+            let expected_args = if choice["mode"] == "manual" {
+                json!({"kind":"full","config":{},"cpu_limit":8,"compute_meta":{"mode":"manual","policy_version":1}})
+            } else {
+                json!({"kind":"full","config":{},"compute_meta":{"mode":"auto","policy_version":1}})
+            };
+            assert_eq!(args, expected_args);
             for (k, v) in [
                 ("cpu_limit", json!(0)),
                 ("max_threads", json!(7)),

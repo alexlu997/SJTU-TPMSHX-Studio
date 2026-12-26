@@ -97,7 +97,7 @@ def main():
                   'No preset property tables. All session table folders and the exchange directory were empty after exit.',
                   '', '## Checks', '',
                   f'Hidden WebView2 self-check: {elapsed:.2f} s. Raw data: `{lab.v1 / "self-check.json"}`.',
-                  'The installed self-check ran real solves. Separate single-thread direct API calls on the host verified every',
+                  'The installed self-check ran real solves. Separate direct API calls on the host at each recorded thread limit verified every',
                   'saved field, design array, grid entry, run status, metric and design qualification, and the exact field bytes.', '',
                   '| Case | Fields + design arrays | Metrics | Converged | Design | Field SHA-256 |',
                   '|---|---:|---:|---|---|---|'])

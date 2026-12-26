@@ -22,7 +22,7 @@ from uuid import uuid4
 from tm1.applications.protocol.framing import MAX_FRAME, ProtocolError, decode_json, encode
 from tm1.applications.worker.case_config import decode_desktop_config
 from tm1.applications.worker.compute_settings import (
-    MAX_THREADS, POLICY_VERSION, available_threads, freeze_compute, valid_meta,
+    MAX_THREADS, POLICY_VERSION, available_threads, desktop_cpu_limit, freeze_compute, valid_meta,
 )
 from tm1.applications.worker.job_store import TERMINAL, compact, publish, utc_now
 from tm1.applications.worker.nu_policy import is_nu_only_applicability
@@ -1346,10 +1346,13 @@ class HistoryStore:
             existing = conn.execute('SELECT * FROM attempts WHERE request_id = ? OR idempotency_key = ?', (req_id, idempotency_key)).fetchone()
             if existing is not None:
                 frozen = self._retry_resources(conn, existing, 'run.full')
-                if ((cpu_limit is not None or compute_meta is not None)
-                        and (type(cpu_limit) is not int or not valid_meta(compute_meta)
-                             or cpu_limit != frozen['cpu_limit'] or compute_meta != frozen['compute_meta'])):
-                    raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit resources differ.')
+                if cpu_limit is not None or compute_meta is not None:
+                    check_limit = (desktop_cpu_limit(canon_res)
+                                   if cpu_limit is None and valid_meta(compute_meta) and compute_meta['mode'] == 'auto'
+                                   else cpu_limit)
+                    if (type(check_limit) is not int or not valid_meta(compute_meta)
+                            or check_limit != frozen['cpu_limit'] or compute_meta != frozen['compute_meta']):
+                        raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit resources differ.')
                 if existing['request_digest'] != _full_request_digest(canon_cfg, canon_res, clean_source, **frozen):
                     raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit request_id has different arguments.')
                 return self._existing_submit_reply(service, existing)

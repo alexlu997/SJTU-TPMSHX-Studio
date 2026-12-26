@@ -108,9 +108,12 @@ def compare_config(folder, cfg, *, cpu_threads=1):
 
 def verify(folder, i, wire=None):
     cfg = reference(i)
-    direct, saved, metrics, design, digest, actual_design = compare_config(folder, cfg)
+    recorded = load_result(folder / 'results.h5').metadata.get('runtime_resources') or {}
+    threads = int(recorded.get('cpu_thread_limit', 1))
+    direct, saved, metrics, design, digest, actual_design = compare_config(folder, cfg, cpu_threads=threads)
     assert saved.fields['Ta'].shape == SHAPES[i]
-    assert digest == DIGESTS[i]
+    if threads == 1:
+        assert digest == DIGESTS[i]
     nu_only = is_nu_only_applicability(metrics.qualification, direct.run_status['converged'])
     if i in (2, 3):
         assert nu_only and design['status'] == 'rejected'

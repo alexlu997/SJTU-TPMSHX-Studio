@@ -208,3 +208,29 @@ def test_inherit_across_two_pauses(tmp_path, monkeypatch):
         history.close()
     with sqlite3.connect(tmp_path / 'v1' / 'history.sqlite3') as conn:
         assert conn.execute('SELECT cpu_limit, checkpoint_interval_s FROM attempts').fetchall() == [(limit, 60)] * 3
+
+
+def test_frozen_auto_meta_tiers_by_mesh_and_ignores_later_manual_edit(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs.os, 'cpu_count', lambda: 16)
+    monkeypatch.setattr(cs.os, 'process_cpu_count', lambda: 16, raising=False)
+    sid = f'{uuid4()}-1'
+    history = HistoryStore(tmp_path, sid, _fake_fp())
+    try:
+        jobs = history.session_dir(sid) / 'jobs'
+        jobs.mkdir(parents=True)
+        service = SimpleNamespace(history=history, store=JobStore(jobs), spawn=lambda job: None)
+        # Switch persisted preference to manual 4 AFTER freezing an auto policy.
+        cs.compute_settings(service, action='save', expected_revision=0, choice=dict(mode='manual', threads=4))
+        sub_2d = dict(_submit(), compute_meta=dict(mode='auto', policy_version=1))
+        reply_2d = history.submit(service, **sub_2d)
+        assert reply_2d['job']['cpu_limit'] == 1
+        assert history.submit(service, **sub_2d)['created'] is False
+        cfg_3d = json.loads((ROOT / 'examples/cases/air_3d.json').read_text(encoding='utf-8'))
+        cfg_3d['solver'] = dict(Nx=53, Ny=24, Nz=24)
+        sub_3d = dict(_submit(), config=cfg_3d, compute_meta=dict(mode='auto', policy_version=1))
+        reply_3d = history.submit(service, **sub_3d)
+        assert reply_3d['job']['cpu_limit'] == 8
+        with pytest.raises(ProtocolError):
+            history.submit(service, **dict(_submit(), compute_meta=dict(mode='manual', policy_version=1)))
+    finally:
+        history.close()
