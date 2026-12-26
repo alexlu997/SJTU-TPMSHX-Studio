@@ -22,12 +22,16 @@ void extent(ArrayView<T> array, std::size_t size) {
 }
 
 template <typename T>
-void field(ArrayView<T> array, std::size_t size, int sign = 0) {
+void field(ArrayView<T> array, std::size_t size, int sign = 0, ThreadPool* pool = nullptr) {
     extent(array, size);
-    for (std::size_t i = 0; i < size; ++i)
-        if (!std::isfinite(array[i]) || (sign == 1 && array[i] <= 0.)
-                || (sign == 2 && array[i] < 0.))
-            throw std::invalid_argument("invalid SIMPLE field value");
+    auto check = [&](std::size_t lo, std::size_t hi) {
+        for (std::size_t i = lo; i < hi; ++i)
+            if (!std::isfinite(array[i]) || (sign == 1 && array[i] <= 0.)
+                    || (sign == 2 && array[i] < 0.))
+                throw std::invalid_argument("invalid SIMPLE field value");
+    };
+    if (pool && size >= 32768) pool->parallel_for(0, size, 8192, check);
+    else check(0, size);
 }
 
 void mask(ArrayView<const unsigned char> array, std::size_t size) {
@@ -52,10 +56,10 @@ std::size_t check_grid(int dimension, const GridView& g) {
 }
 
 template <typename T>
-void check_faces(int dimension, const GridView& g, SimpleFacesView<T> faces, int sign = 0) {
-    field(faces.u, multiply(multiply(g.nx + 1, g.ny), g.nz), sign);
-    field(faces.v, multiply(multiply(g.nx, g.ny + 1), g.nz), sign);
-    field(faces.w, dimension == 3 ? multiply(multiply(g.nx, g.ny), g.nz + 1) : 0, sign);
+void check_faces(int dimension, const GridView& g, SimpleFacesView<T> faces, int sign = 0, ThreadPool* pool = nullptr) {
+    field(faces.u, multiply(multiply(g.nx + 1, g.ny), g.nz), sign, pool);
+    field(faces.v, multiply(multiply(g.nx, g.ny + 1), g.nz), sign, pool);
+    field(faces.w, dimension == 3 ? multiply(multiply(g.nx, g.ny), g.nz + 1) : 0, sign, pool);
 }
 
 void check_boundary(int dimension, const GridView& g, const SimpleBoundaryView& b) {
@@ -373,10 +377,10 @@ void close_simple_outlet(int dimension, const GridView& g,
 
 void apply_simple_y_boundary(int dimension, const GridView& g, const SimpleBoundaryView& b,
                              SimpleFacesView<double> velocity,
-                             ArrayView<const double> rho, ArrayView<const double> eps) {
+                             ArrayView<const double> rho, ArrayView<const double> eps, ThreadPool* pool) {
     const auto n = check_grid(dimension, g);
-    check_faces(dimension, g, velocity); check_boundary(dimension, g, b);
-    field(rho, n, 1); field(eps, n, 1);
+    check_faces(dimension, g, velocity, 0, pool); check_boundary(dimension, g, b);
+    field(rho, n, 1, pool); field(eps, n, 1, pool);
     y_boundary_unchecked(dimension, g, b, velocity, rho, eps);
 }
 
@@ -605,44 +609,48 @@ SimpleLegacyMass simple_legacy_mass_residual(int dimension, const GridView& g,
 
 void simple_face_mass_flux(int dimension, const GridView& g,
                            SimpleFacesView<const double> velocity,
-                           ArrayView<const double> rho_eps, SimpleFacesView<double> mass) {
+                           ArrayView<const double> rho_eps, SimpleFacesView<double> mass, ThreadPool* pool) {
     const auto n = check_grid(dimension, g);
-    check_faces(dimension, g, velocity); field(rho_eps, n, 1);
+    check_faces(dimension, g, velocity, 0, pool); field(rho_eps, n, 1, pool);
     extent(mass.u, velocity.u.size); extent(mass.v, velocity.v.size); extent(mass.w, velocity.w.size);
-    for (std::size_t i = 0; i <= g.nx; ++i)
-        for (std::size_t j = 0; j < g.ny; ++j)
-            for (std::size_t k = 0; k < g.nz; ++k) {
-                const double rho = i == 0 ? rho_eps[cell(g, 0, j, k)]
-                    : (i == g.nx ? rho_eps[cell(g, i - 1, j, k)]
-                       : .5 * (rho_eps[cell(g, i - 1, j, k)] + rho_eps[cell(g, i, j, k)]));
-                const auto p = cell(g, i, j, k);
-                // The 3D thermal owner multiplies the two widths in separate
-                // NumPy operations; preserve that rounding at this handoff.
-                mass.u[p] = finite(dimension == 3
-                    ? ((rho * velocity.u[p]) * g.dy[j]) * g.dz[k]
-                    : rho * velocity.u[p] * (g.dy[j] * g.dz[k]));
-            }
-    for (std::size_t i = 0; i < g.nx; ++i)
-        for (std::size_t j = 0; j <= g.ny; ++j)
-            for (std::size_t k = 0; k < g.nz; ++k) {
-                const double rho = j == 0 ? rho_eps[cell(g, i, 0, k)]
-                    : (j == g.ny ? rho_eps[cell(g, i, j - 1, k)]
-                       : .5 * (rho_eps[cell(g, i, j - 1, k)] + rho_eps[cell(g, i, j, k)]));
-                const auto p = yface(g, i, j, k);
-                mass.v[p] = finite(dimension == 3
-                    ? ((rho * velocity.v[p]) * g.dx[i]) * g.dz[k]
-                    : rho * velocity.v[p] * (g.dx[i] * g.dz[k]));
-            }
-    if (dimension == 3)
-        for (std::size_t i = 0; i < g.nx; ++i)
+    auto run = [&](std::size_t lo, std::size_t hi) {
+        for (std::size_t i = lo; i < hi + (hi == g.nx); ++i)
             for (std::size_t j = 0; j < g.ny; ++j)
-                for (std::size_t k = 0; k <= g.nz; ++k) {
-                    const double rho = k == 0 ? rho_eps[cell(g, i, j, 0)]
-                        : (k == g.nz ? rho_eps[cell(g, i, j, k - 1)]
-                           : .5 * (rho_eps[cell(g, i, j, k - 1)] + rho_eps[cell(g, i, j, k)]));
-                    const auto p = zface(g, i, j, k);
-                    mass.w[p] = finite(((rho * velocity.w[p]) * g.dx[i]) * g.dy[j]);
+                for (std::size_t k = 0; k < g.nz; ++k) {
+                    const double rho = i == 0 ? rho_eps[cell(g, 0, j, k)]
+                        : (i == g.nx ? rho_eps[cell(g, i - 1, j, k)]
+                           : .5 * (rho_eps[cell(g, i - 1, j, k)] + rho_eps[cell(g, i, j, k)]));
+                    const auto p = cell(g, i, j, k);
+                    // The 3D thermal owner multiplies the two widths in separate
+                    // NumPy operations; preserve that rounding at this handoff.
+                    mass.u[p] = finite(dimension == 3
+                        ? ((rho * velocity.u[p]) * g.dy[j]) * g.dz[k]
+                        : rho * velocity.u[p] * (g.dy[j] * g.dz[k]));
                 }
+        for (std::size_t i = lo; i < hi; ++i)
+            for (std::size_t j = 0; j <= g.ny; ++j)
+                for (std::size_t k = 0; k < g.nz; ++k) {
+                    const double rho = j == 0 ? rho_eps[cell(g, i, 0, k)]
+                        : (j == g.ny ? rho_eps[cell(g, i, j - 1, k)]
+                           : .5 * (rho_eps[cell(g, i, j - 1, k)] + rho_eps[cell(g, i, j, k)]));
+                    const auto p = yface(g, i, j, k);
+                    mass.v[p] = finite(dimension == 3
+                        ? ((rho * velocity.v[p]) * g.dx[i]) * g.dz[k]
+                        : rho * velocity.v[p] * (g.dx[i] * g.dz[k]));
+                }
+        if (dimension == 3)
+            for (std::size_t i = lo; i < hi; ++i)
+                for (std::size_t j = 0; j < g.ny; ++j)
+                    for (std::size_t k = 0; k <= g.nz; ++k) {
+                        const double rho = k == 0 ? rho_eps[cell(g, i, j, 0)]
+                            : (k == g.nz ? rho_eps[cell(g, i, j, k - 1)]
+                               : .5 * (rho_eps[cell(g, i, j, k - 1)] + rho_eps[cell(g, i, j, k)]));
+                        const auto p = zface(g, i, j, k);
+                        mass.w[p] = finite(((rho * velocity.w[p]) * g.dx[i]) * g.dy[j]);
+                    }
+    };
+    if (pool && n >= 8192) pool->parallel_for(0, g.nx, 2, run);
+    else run(0, g.nx);
 }
 
 }  // namespace tpmshx

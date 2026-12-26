@@ -3,8 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
-// The scalar test build exercises the fallback on a host that supports AVX2.
+// Force the scalar path in tests on hosts that support AVX2.
 #if defined(TPMSHX_FORCE_SCALAR)
 #define TPMSHX_HAS_X86_AVX2_INTRIN 0
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
@@ -56,6 +57,12 @@ bool detect_avx2_fma() noexcept {
 }
 
 #if TPMSHX_HAS_X86_AVX2_INTRIN
+inline void add_lanes(double& sum, __m256d v) noexcept {
+    double values[4];
+    _mm256_storeu_pd(values, v);
+    for (double value : values) sum += value;
+}
+
 inline double hsum256_pd(__m256d v) noexcept {
     const __m128d lo = _mm256_castpd256_pd128(v);
     const __m128d hi = _mm256_extractf128_pd(v, 1);
@@ -95,6 +102,140 @@ int momentum_line(const MomentumLine& line, int axis, int first, bool consistent
     return first;
 }
 
+double dot_range(const double* a, const double* b, std::size_t n) noexcept {
+    std::size_t i = 0;
+    double sum = 0.;
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+    if (has_avx2_fma()) {
+        for (; i + 4 <= n; i += 4)
+            add_lanes(sum, _mm256_mul_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i)));
+    }
+#endif
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+}
+
+double fcg_step(double* x, double* r, const double* p, const double* ap,
+                double alpha, std::size_t n) noexcept {
+    std::size_t i = 0;
+    double sum = 0.;
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+    if (has_avx2_fma()) {
+        const auto a = _mm256_set1_pd(alpha);
+        for (; i + 4 <= n; i += 4) {
+            const auto xn = _mm256_add_pd(_mm256_loadu_pd(x + i), _mm256_mul_pd(a, _mm256_loadu_pd(p + i)));
+            const auto rn = _mm256_sub_pd(_mm256_loadu_pd(r + i), _mm256_mul_pd(a, _mm256_loadu_pd(ap + i)));
+            _mm256_storeu_pd(x + i, xn);
+            _mm256_storeu_pd(r + i, rn);
+            add_lanes(sum, _mm256_mul_pd(rn, rn));
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        x[i] += alpha * p[i];
+        r[i] -= alpha * ap[i];
+        sum += r[i] * r[i];
+    }
+    return sum;
+}
+
+double fcg_direction(double* p, const double* z, const double* prev, const double* r,
+                     double b1, double b2, bool second, std::size_t n) noexcept {
+    std::size_t i = 0;
+    double sum = 0.;
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+    if (has_avx2_fma()) {
+        const auto a = _mm256_set1_pd(b1), b = _mm256_set1_pd(b2);
+        for (; i + 4 <= n; i += 4) {
+            auto pn = _mm256_add_pd(_mm256_loadu_pd(z + i), _mm256_mul_pd(a, _mm256_loadu_pd(prev + i)));
+            if (second) pn = _mm256_add_pd(pn, _mm256_mul_pd(b, _mm256_loadu_pd(p + i)));
+            _mm256_storeu_pd(p + i, pn);
+            add_lanes(sum, _mm256_mul_pd(_mm256_loadu_pd(r + i), pn));
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        const double v = z[i] + b1 * prev[i];
+        p[i] = second ? v + b2 * p[i] : v;
+        sum += r[i] * p[i];
+    }
+    return sum;
+}
+
+OrthoDots fcg_ortho(const double* z, const double* r, const double* ap, const double* prev,
+                    std::size_t n) noexcept {
+    std::size_t i = 0;
+    OrthoDots result;
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+    if (has_avx2_fma()) {
+        for (; i + 4 <= n; i += 4) {
+            const auto v = _mm256_loadu_pd(z + i);
+            add_lanes(result.r_z, _mm256_mul_pd(_mm256_loadu_pd(r + i), v));
+            add_lanes(result.z_ap, _mm256_mul_pd(v, _mm256_loadu_pd(ap + i)));
+            if (prev) add_lanes(result.z_ap_prev, _mm256_mul_pd(v, _mm256_loadu_pd(prev + i)));
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        result.r_z += r[i] * z[i];
+        result.z_ap += z[i] * ap[i];
+        if (prev) result.z_ap_prev += z[i] * prev[i];
+    }
+    return result;
+}
+
+bool scaled_copy(double* dst, const double* src, double scale, std::size_t n) noexcept {
+    std::size_t i = 0;
+    bool valid = true;
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+    if (has_avx2_fma()) {
+        const auto factor = _mm256_set1_pd(scale);
+        const auto exp_mask = _mm256_set1_pd(std::numeric_limits<double>::infinity());
+        auto invalid = _mm256_setzero_pd();
+        for (; i + 4 <= n; i += 4) {
+            const auto v = _mm256_mul_pd(_mm256_loadu_pd(src + i), factor);
+            if (dst) _mm256_storeu_pd(dst + i, v);
+            invalid = _mm256_or_pd(invalid, _mm256_cmp_pd(_mm256_and_pd(v, exp_mask), exp_mask, _CMP_EQ_OQ));
+        }
+        valid = !_mm256_movemask_pd(invalid);
+    }
+#endif
+    for (; i < n; ++i) {
+        const double v = scale * src[i];
+        if (dst) dst[i] = v;
+        if (!std::isfinite(v)) valid = false;
+    }
+    return valid;
+}
+
+void combine(double* dst, const double* a, const double* b, bool subtract, std::size_t n) noexcept {
+    std::size_t i = 0;
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+    if (has_avx2_fma()) {
+        for (; i + 4 <= n; i += 4) {
+            const auto x = _mm256_loadu_pd(a + i);
+            const auto y = _mm256_loadu_pd(b + i);
+            _mm256_storeu_pd(dst + i, subtract ? _mm256_sub_pd(x, y) : _mm256_add_pd(x, y));
+        }
+    }
+#endif
+    for (; i < n; ++i) dst[i] = subtract ? a[i] - b[i] : a[i] + b[i];
+}
+
+double squared_norm(const double* p, std::size_t n, double sum) noexcept {
+    std::size_t i = 0;
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+    if (has_avx2_fma()) {
+        for (; i + 4 <= n; i += 4) {
+            const auto v = _mm256_loadu_pd(p + i);
+            add_lanes(sum, _mm256_mul_pd(v, v));
+        }
+    }
+#endif
+    for (; i < n; ++i) sum += p[i] * p[i];
+    return sum;
+}
+
 void f64_to_f32_range(const double* src, float* dst, std::size_t lo, std::size_t hi) noexcept {
     std::size_t i = lo;
 #if TPMSHX_HAS_X86_AVX2_INTRIN
@@ -110,68 +251,129 @@ void f64_to_f32_range(const double* src, float* dst, std::size_t lo, std::size_t
     for (; i < hi; ++i) dst[i] = static_cast<float>(src[i]);
 }
 
-void csr_spmv_f64_range(const int* outer, const int* inner, const double* vals,
-                        const double* x, double* y,
-                        std::size_t r_lo, std::size_t r_hi) noexcept {
+template<class Value, class Index>
+static void csr_rows(const int* outer, const Index* index, const Value* vals, const double* x,
+                     const double* rhs, double* out, std::size_t lo, std::size_t hi) noexcept {
+    auto store = [&](std::size_t r, double v) {
+        if constexpr (sizeof(Value) == sizeof(float)) out[r] = rhs[r] - v;
+        else out[r] = v;
+    };
 #if TPMSHX_HAS_X86_AVX2_INTRIN
     if (has_avx2_fma()) {
-        for (std::size_t r = r_lo; r < r_hi; ++r) {
-            const int b = outer[r], e = outer[r + 1];
-            int k = b;
+        for (std::size_t r = lo; r < hi; ++r) {
+            const auto* row = sizeof(Index) == sizeof(int) ? x : x + r;
+            const int e = outer[r + 1];
+            int k = outer[r];
             __m256d acc = _mm256_setzero_pd();
             for (; k + 4 <= e; k += 4) {
-                const __m256d av = _mm256_loadu_pd(vals + k);
-                const auto idx = _mm_loadu_si128(reinterpret_cast<const __m128i*>(inner + k));
-                const __m256d xv = _mm256_i32gather_pd(x, idx, sizeof(double));
+                __m256d av;
+                if constexpr (sizeof(Value) == sizeof(double)) av = _mm256_loadu_pd(vals + k);
+                else av = _mm256_cvtps_pd(_mm_loadu_ps(vals + k));
+                const auto xv = _mm256_set_pd(row[index[k + 3]], row[index[k + 2]], row[index[k + 1]], row[index[k]]);
                 acc = _mm256_fmadd_pd(av, xv, acc);
             }
             double sum = hsum256_pd(acc);
-            for (; k < e; ++k) sum = std::fma(vals[k], x[inner[k]], sum);
-            y[r] = sum;
+            for (; k < e; ++k) sum = std::fma(static_cast<double>(vals[k]), row[index[k]], sum);
+            store(r, sum);
         }
         return;
     }
 #endif
-    for (std::size_t r = r_lo; r < r_hi; ++r) {
+    for (std::size_t r = lo; r < hi; ++r) {
+        const auto* row = sizeof(Index) == sizeof(int) ? x : x + r;
         double sum = 0.;
-        const int b = outer[r], e = outer[r + 1];
-        for (int k = b; k < e; ++k) sum += vals[k] * x[inner[k]];
-        y[r] = sum;
+        for (int k = outer[r]; k < outer[r + 1]; ++k) sum += static_cast<double>(vals[k]) * row[index[k]];
+        store(r, sum);
     }
+}
+
+void csr_spmv_f64_range(const int* outer, const int* inner, const double* vals,
+                        const double* x, double* y,
+                        std::size_t r_lo, std::size_t r_hi, const std::int16_t* offsets) noexcept {
+    if (offsets) csr_rows(outer, offsets, vals, x, nullptr, y, r_lo, r_hi);
+    else csr_rows(outer, inner, vals, x, nullptr, y, r_lo, r_hi);
 }
 
 void csr_residual_f32_range(const int* outer, const int* inner, const float* vals_f32,
                             const double* x, const double* rhs, double* out,
-                            std::size_t r_lo, std::size_t r_hi) noexcept {
+                            std::size_t r_lo, std::size_t r_hi, const std::int16_t* offsets) noexcept {
+    if (offsets) csr_rows(outer, offsets, vals_f32, x, rhs, out, r_lo, r_hi);
+    else csr_rows(outer, inner, vals_f32, x, rhs, out, r_lo, r_hi);
+}
+
+double ras_gather(const double* src, std::size_t rows, std::size_t stride, std::size_t length,
+                  const float* scale, float* dst) noexcept {
+    double largest = 0.;
 #if TPMSHX_HAS_X86_AVX2_INTRIN
     if (has_avx2_fma()) {
-        for (std::size_t r = r_lo; r < r_hi; ++r) {
-            const int b = outer[r], e = outer[r + 1];
-            int k = b;
-            __m256d acc = _mm256_setzero_pd();
-            for (; k + 4 <= e; k += 4) {
-                const __m256d av = _mm256_cvtps_pd(_mm_loadu_ps(vals_f32 + k));
-                const auto idx = _mm_loadu_si128(reinterpret_cast<const __m128i*>(inner + k));
-                const __m256d xv = _mm256_i32gather_pd(x, idx, sizeof(double));
-                acc = _mm256_fmadd_pd(av, xv, acc);
+        __m256d peak = _mm256_setzero_pd();
+        for (std::size_t i = 0; i < rows; ++i) {
+            std::size_t j = 0;
+            for (; j + 4 <= length; j += 4) {
+                const auto q = i * length + j;
+                const auto v = _mm256_mul_pd(_mm256_loadu_pd(src + i * stride + j),
+                                             _mm256_cvtps_pd(_mm_loadu_ps(scale + q)));
+                _mm_storeu_ps(dst + q, _mm256_cvtpd_ps(v));
+                peak = _mm256_max_pd(_mm256_andnot_pd(_mm256_set1_pd(-0.), v), peak);
             }
-            double sum = hsum256_pd(acc);
-            for (; k < e; ++k) sum = std::fma(static_cast<double>(vals_f32[k]), x[inner[k]], sum);
-            out[r] = rhs[r] - sum;
+            for (; j < length; ++j) {
+                const auto q = i * length + j;
+                const double v = src[i * stride + j] * static_cast<double>(scale[q]);
+                largest = std::max(largest, std::abs(v));
+                dst[q] = static_cast<float>(v);
+            }
         }
-        return;
+        double lanes[4];
+        _mm256_storeu_pd(lanes, peak);
+        for (double value : lanes) largest = std::max(largest, value);
+        return largest;
     }
 #endif
-    for (std::size_t r = r_lo; r < r_hi; ++r) {
-        double sum = 0.;
-        const int b = outer[r], e = outer[r + 1];
-        for (int k = b; k < e; ++k) sum += static_cast<double>(vals_f32[k]) * x[inner[k]];
-        out[r] = rhs[r] - sum;
+    for (std::size_t i = 0; i < rows; ++i) {
+        for (std::size_t j = 0; j < length; ++j) {
+            const auto q = i * length + j;
+            const double v = src[i * stride + j] * static_cast<double>(scale[q]);
+            largest = std::max(largest, std::abs(v));
+            dst[q] = static_cast<float>(v);
+        }
+    }
+    return largest;
+}
+
+void ras_scatter(const float* src, double* dst, std::size_t rows, std::size_t src_stride,
+                 std::size_t dst_stride, std::size_t length, double scale, bool add) noexcept {
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+    const bool vectorize = has_avx2_fma();
+#endif
+    for (std::size_t i = 0; i < rows; ++i) {
+        const auto* in = src + i * src_stride;
+        auto* out = dst + i * dst_stride;
+        std::size_t j = 0;
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+        if (vectorize) {
+            for (; j + 4 <= length; j += 4) {
+                auto v = _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(in + j)), _mm256_set1_pd(scale));
+                if (add) v = _mm256_add_pd(v, _mm256_loadu_pd(out + j));
+                _mm256_storeu_pd(out + j, v);
+            }
+        }
+#endif
+        for (; j < length; ++j) {
+            const double v = static_cast<double>(in[j]) * scale;
+            if (add) out[j] += v;
+            else out[j] = v;
+        }
     }
 }
 
-void ras_ilu0_trisolve_f32(int m, const int* lower, const int* ci, const int* upper,
+template<class Index>
+static void solve_packed_triangles(int m, const int* lower, const Index* ci, const int* upper,
                            const float* lv, const float* id, float* x) noexcept {
+    auto at = [&](int i, int k) {
+        if constexpr (sizeof(Index) == 2) return x[i + ci[k]];
+        else return x[ci[k]];
+    };
+
 #if TPMSHX_HAS_X86_AVX2_INTRIN
     if (has_avx2_fma()) {
         for (int i = 0; i < m; ++i) {
@@ -179,11 +381,11 @@ void ras_ilu0_trisolve_f32(int m, const int* lower, const int* ci, const int* up
             const int b = lower[i], d = lower[i + 1];
             int k = b;
             for (; k + 4 <= d; k += 4) {
-                const float t0 = lv[k] * x[ci[k]] + lv[k + 1] * x[ci[k + 1]];
-                const float t1 = lv[k + 2] * x[ci[k + 2]] + lv[k + 3] * x[ci[k + 3]];
+                const float t0 = lv[k] * at(i, k) + lv[k + 1] * at(i, k + 1);
+                const float t1 = lv[k + 2] * at(i, k + 2) + lv[k + 3] * at(i, k + 3);
                 s -= (t0 + t1);
             }
-            for (; k < d; ++k) s -= lv[k] * x[ci[k]];
+            for (; k < d; ++k) s -= lv[k] * at(i, k);
             x[i] = s;
         }
         for (int i = m - 1; i >= 0; --i) {
@@ -191,11 +393,11 @@ void ras_ilu0_trisolve_f32(int m, const int* lower, const int* ci, const int* up
             const int d = upper[i + 1], e = upper[i];
             int k = d;
             for (; k + 4 <= e; k += 4) {
-                const float t0 = lv[k] * x[ci[k]] + lv[k + 1] * x[ci[k + 1]];
-                const float t1 = lv[k + 2] * x[ci[k + 2]] + lv[k + 3] * x[ci[k + 3]];
+                const float t0 = lv[k] * at(i, k) + lv[k + 1] * at(i, k + 1);
+                const float t1 = lv[k + 2] * at(i, k + 2) + lv[k + 3] * at(i, k + 3);
                 s -= (t0 + t1);
             }
-            for (; k < e; ++k) s -= lv[k] * x[ci[k]];
+            for (; k < e; ++k) s -= lv[k] * at(i, k);
             x[i] = s * id[i];
         }
         return;
@@ -204,15 +406,121 @@ void ras_ilu0_trisolve_f32(int m, const int* lower, const int* ci, const int* up
     for (int i = 0; i < m; ++i) {
         float s = x[i];
         const int b = lower[i], d = lower[i + 1];
-        for (int k = b; k < d; ++k) s -= lv[k] * x[ci[k]];
+        for (int k = b; k < d; ++k) s -= lv[k] * at(i, k);
         x[i] = s;
     }
     for (int i = m - 1; i >= 0; --i) {
         float s = x[i];
         const int d = upper[i + 1], e = upper[i];
-        for (int k = d; k < e; ++k) s -= lv[k] * x[ci[k]];
+        for (int k = d; k < e; ++k) s -= lv[k] * at(i, k);
         x[i] = s * id[i];
     }
+}
+
+void ras_ilu0_trisolve_f32(int m, const int* lower, const int* ci, const int* upper,
+                           const float* lv, const float* id, float* x) noexcept {
+    solve_packed_triangles(m, lower, ci, upper, lv, id, x);
+}
+
+void ras_ilu0_trisolve_f32(int m, const int* lower, const std::int16_t* ci, const int* upper,
+                           const float* lv, const float* id, float* x) noexcept {
+    solve_packed_triangles(m, lower, ci, upper, lv, id, x);
+}
+
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+namespace {
+inline __m256 free_lanes(const unsigned char* pin) noexcept {
+    const auto pins = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(pin));
+    return _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_cvtepu8_epi32(pins), _mm256_setzero_si256()));
+}
+
+inline __m256 stencil8(const FloatStencil& a, const float* x, std::size_t p) noexcept {
+    auto ax = _mm256_mul_ps(_mm256_loadu_ps(a.diag + p), _mm256_loadu_ps(x + p));
+    auto subtract = [&](const float* c, const float* v) {
+        ax = _mm256_sub_ps(ax, _mm256_mul_ps(_mm256_loadu_ps(c), _mm256_loadu_ps(v)));
+    };
+    subtract(a.cx + p - a.sx, x + p - a.sx);
+    subtract(a.cx + p, x + p + a.sx);
+    subtract(a.cy + p - a.sy, x + p - a.sy);
+    subtract(a.cy + p, x + p + a.sy);
+    subtract(a.cz + p - 1, x + p - 1);
+    subtract(a.cz + p, x + p + 1);
+    return ax;
+}
+}  // namespace
+#endif
+
+std::size_t spmv_interior(const FloatStencil& a, const float* x, float* out,
+                          std::size_t p, std::size_t end) noexcept {
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+    if (has_avx2_fma()) {
+        for (; p + 8 <= end; p += 8) {
+            const auto sum = stencil8(a, x, p);
+            _mm256_storeu_ps(out + p, _mm256_and_ps(sum, free_lanes(a.pin + p)));
+        }
+    }
+#else
+    (void)a; (void)x; (void)out; (void)end;
+#endif
+    return p;
+}
+
+std::size_t restrict_octets(const FloatStencil& a, const float* x, const float* rhs,
+                            std::size_t base, std::size_t nz, float* dst, const unsigned char* coarse_pin) noexcept {
+    std::size_t k = 1;
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+    if (has_avx2_fma()) {
+        auto residual = [&](std::size_t p) {
+            const auto r = _mm256_sub_ps(_mm256_loadu_ps(rhs + p), stencil8(a, x, p));
+            return _mm256_and_ps(r, free_lanes(a.pin + p));
+        };
+        for (; 2 * k + 8 < nz; k += 4) {
+            const auto p = base + 2 * k;
+            // The four color-zero points contribute in i, j, k order.
+            auto sum = residual(p);
+            sum = _mm256_add_ps(sum, _mm256_movehdup_ps(residual(p + a.sy)));
+            sum = _mm256_add_ps(sum, _mm256_movehdup_ps(residual(p + a.sx)));
+            sum = _mm256_add_ps(sum, residual(p + a.sx + a.sy));
+            const auto v = _mm_shuffle_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1),
+                                           _MM_SHUFFLE(2, 0, 2, 0));
+            const auto pins = _mm_cvtepu8_epi32(_mm_loadu_si32(coarse_pin + k));
+            const auto active = _mm_castsi128_ps(_mm_cmpeq_epi32(pins, _mm_setzero_si128()));
+            _mm_storeu_ps(dst + k, _mm_and_ps(active, v));
+        }
+    }
+#else
+    (void)a; (void)x; (void)rhs; (void)base; (void)nz; (void)dst; (void)coarse_pin;
+#endif
+    return k;
+}
+
+std::size_t prolong_octets(const FloatStencil& a, float* x, std::size_t base, std::size_t nz,
+                           const float* correction, const unsigned char* coarse_pin) noexcept {
+    std::size_t k = 0;
+#if TPMSHX_HAS_X86_AVX2_INTRIN
+    if (has_avx2_fma()) {
+        for (; 2 * k + 8 <= nz; k += 4) {
+            const auto pins = _mm_cvtepu8_epi32(_mm_loadu_si32(coarse_pin + k));
+            const auto free = _mm_castsi128_ps(_mm_cmpeq_epi32(pins, _mm_setzero_si128()));
+            const auto four = _mm_and_ps(_mm_loadu_ps(correction + k), free);
+            const auto eight = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(four),
+                                                        _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));
+            auto update = [&](std::size_t p) {
+                const auto old = _mm256_loadu_ps(x + p);
+                const auto value = _mm256_add_ps(old, _mm256_and_ps(eight, free_lanes(a.pin + p)));
+                _mm256_storeu_ps(x + p, value);
+            };
+            const auto first = base + 2 * k;
+            update(first);
+            update(first + a.sy);
+            update(first + a.sx);
+            update(first + a.sx + a.sy);
+        }
+    }
+#else
+    (void)a; (void)x; (void)base; (void)nz; (void)correction; (void)coarse_pin;
+#endif
+    return k;
 }
 
 void pressure_pack(const double* r, const float* inv_diag, float* b, float* x,
@@ -312,30 +620,28 @@ void pressure_rb_gs_line_f32(std::size_t base, std::size_t k_begin, std::size_t 
                              std::size_t sx, std::size_t sy,
                              const float* bp, const float* idp,
                              const float* cx, const float* cy, const float* cz,
-                             float* xp) noexcept {
+                             float* xp, bool interior) noexcept {
+    (void)interior;
     std::size_t k = k_begin;
 #if TPMSHX_HAS_X86_AVX2_INTRIN
     if (has_avx2_fma()) {
-        const auto even = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
-        for (; k + 15 < nz; k += 16) {
-            const auto p = base + k;
-            // Adjacent workers update the same color. Gather only opposite-color neighbors.
-            auto gather = [&](const float* ptr) { return _mm256_i32gather_ps(ptr, even, 4); };
-            auto coeff = [](const float* ptr) {
-                const auto v = _mm256_shuffle_ps(_mm256_loadu_ps(ptr), _mm256_loadu_ps(ptr + 8),
-                                                 _MM_SHUFFLE(2, 0, 2, 0));
-                return _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(v), _MM_SHUFFLE(3, 1, 2, 0)));
+        const auto mask = k_begin == 1 ? _mm256_setr_epi32(-1, 0, -1, 0, -1, 0, -1, 0)
+                                        : _mm256_setr_epi32(0, -1, 0, -1, 0, -1, 0, -1);
+        // Use only matching lanes from the adjacent slab on each shared plane.
+        // Masked stores leave the opposite color unchanged.
+        for (std::size_t start = 1; start + 8 < nz; start += 8, k += 8) {
+            const auto p = base + start;
+            auto across = [&](const float* ptr) {
+                return interior ? _mm256_loadu_ps(ptr) : _mm256_maskload_ps(ptr, mask);
             };
-            auto sum = coeff(bp + p);
-            sum = _mm256_fmadd_ps(coeff(cx + p - sx), gather(xp + p - sx), sum);
-            sum = _mm256_fmadd_ps(coeff(cx + p), gather(xp + p + sx), sum);
-            sum = _mm256_fmadd_ps(coeff(cy + p - sy), gather(xp + p - sy), sum);
-            sum = _mm256_fmadd_ps(coeff(cy + p), gather(xp + p + sy), sum);
-            sum = _mm256_fmadd_ps(coeff(cz + p - 1), gather(xp + p - 1), sum);
-            sum = _mm256_fmadd_ps(coeff(cz + p), gather(xp + p + 1), sum);
-            float value[8];
-            _mm256_storeu_ps(value, _mm256_mul_ps(sum, coeff(idp + p)));
-            for (std::size_t lane = 0; lane < 8; ++lane) xp[p + 2 * lane] = value[lane];
+            auto sum = _mm256_loadu_ps(bp + p);
+            sum = _mm256_fmadd_ps(_mm256_loadu_ps(cx + p - sx), across(xp + p - sx), sum);
+            sum = _mm256_fmadd_ps(_mm256_loadu_ps(cx + p), across(xp + p + sx), sum);
+            sum = _mm256_fmadd_ps(_mm256_loadu_ps(cy + p - sy), _mm256_loadu_ps(xp + p - sy), sum);
+            sum = _mm256_fmadd_ps(_mm256_loadu_ps(cy + p), _mm256_loadu_ps(xp + p + sy), sum);
+            sum = _mm256_fmadd_ps(_mm256_loadu_ps(cz + p - 1), _mm256_loadu_ps(xp + p - 1), sum);
+            sum = _mm256_fmadd_ps(_mm256_loadu_ps(cz + p), _mm256_loadu_ps(xp + p + 1), sum);
+            _mm256_maskstore_ps(xp + p, mask, _mm256_mul_ps(sum, _mm256_loadu_ps(idp + p)));
         }
     }
 #endif
@@ -405,48 +711,71 @@ void arnoldi_dots_f64_range(const double* V, std::size_t col_stride, const doubl
 }
 
 double arnoldi_axpy_sqnorm_f64_range(const double* V, std::size_t col_stride, const double* h,
-                                     int cols, std::size_t lo, std::size_t hi, double* w) noexcept {
+                                     int cols, std::size_t lo, std::size_t hi, double* w,
+                                     double* next) noexcept {
 #if TPMSHX_HAS_X86_AVX2_INTRIN
     if (has_avx2_fma()) {
         __m256d nrm_acc = _mm256_setzero_pd();
         std::size_t i = lo;
-        // Interleave four independent vectors. Accumulate the norm in the original order.
-        for (; i + 16 <= hi; i += 16) {
-            auto a = _mm256_loadu_pd(w + i);
-            auto b = _mm256_loadu_pd(w + i + 4);
-            auto c = _mm256_loadu_pd(w + i + 8);
-            auto d = _mm256_loadu_pd(w + i + 12);
-            for (int j = 0; j < cols; ++j) {
-                const auto* v = V + static_cast<std::size_t>(j) * col_stride + i;
-                const auto hj = _mm256_set1_pd(h[j]);
-                a = _mm256_fnmadd_pd(_mm256_loadu_pd(v), hj, a);
-                b = _mm256_fnmadd_pd(_mm256_loadu_pd(v + 4), hj, b);
-                c = _mm256_fnmadd_pd(_mm256_loadu_pd(v + 8), hj, c);
-                d = _mm256_fnmadd_pd(_mm256_loadu_pd(v + 12), hj, d);
+        // Keep the work vector in cache and stream four basis columns at a time.
+        constexpr std::size_t tile = 1024;
+        for (; i + 4 <= hi;) {
+            const auto start = i;
+            const auto end = i + (std::min(hi - i, tile) / 4) * 4;
+            int j = 0;
+            for (; j + 4 <= cols; j += 4) {
+                const auto* v0 = V + static_cast<std::size_t>(j) * col_stride;
+                const auto* v1 = v0 + col_stride;
+                const auto* v2 = v1 + col_stride;
+                const auto* v3 = v2 + col_stride;
+                const auto h0 = _mm256_set1_pd(h[j]), h1 = _mm256_set1_pd(h[j + 1]);
+                const auto h2 = _mm256_set1_pd(h[j + 2]), h3 = _mm256_set1_pd(h[j + 3]);
+                for (auto p = i; p < end; p += 4) {
+                    auto a = _mm256_loadu_pd(w + p);
+                    a = _mm256_fnmadd_pd(_mm256_loadu_pd(v0 + p), h0, a);
+                    a = _mm256_fnmadd_pd(_mm256_loadu_pd(v1 + p), h1, a);
+                    a = _mm256_fnmadd_pd(_mm256_loadu_pd(v2 + p), h2, a);
+                    a = _mm256_fnmadd_pd(_mm256_loadu_pd(v3 + p), h3, a);
+                    _mm256_storeu_pd(w + p, a);
+                }
             }
-            _mm256_storeu_pd(w + i, a);
-            _mm256_storeu_pd(w + i + 4, b);
-            _mm256_storeu_pd(w + i + 8, c);
-            _mm256_storeu_pd(w + i + 12, d);
-            nrm_acc = _mm256_fmadd_pd(a, a, nrm_acc);
-            nrm_acc = _mm256_fmadd_pd(b, b, nrm_acc);
-            nrm_acc = _mm256_fmadd_pd(c, c, nrm_acc);
-            nrm_acc = _mm256_fmadd_pd(d, d, nrm_acc);
-        }
-        for (; i + 4 <= hi; i += 4) {
-            __m256d wv = _mm256_loadu_pd(w + i);
-            for (int j = 0; j < cols; ++j) {
-                const auto* v = V + static_cast<std::size_t>(j) * col_stride + i;
-                wv = _mm256_fnmadd_pd(_mm256_loadu_pd(v), _mm256_set1_pd(h[j]), wv);
+            for (; i < end; i += 4) {
+                auto a = _mm256_loadu_pd(w + i);
+                for (int k = j; k < cols; ++k) {
+                    const auto* v = V + static_cast<std::size_t>(k) * col_stride + i;
+                    a = _mm256_fnmadd_pd(_mm256_loadu_pd(v), _mm256_set1_pd(h[k]), a);
+                }
+                _mm256_storeu_pd(w + i, a);
+                nrm_acc = _mm256_fmadd_pd(a, a, nrm_acc);
             }
-            _mm256_storeu_pd(w + i, wv);
-            nrm_acc = _mm256_fmadd_pd(wv, wv, nrm_acc);
+            // Reuse the same tile while the basis columns still fit in cache.
+            // Keep each dot product in its original four FMA lanes across tiles.
+            if (next) {
+                for (int group = 0; group < cols; group += 4) {
+                    const int count = std::min(4, cols - group);
+                    __m256d dots[4];
+                    for (int c = 0; c < count; ++c) dots[c] = _mm256_loadu_pd(next + 4 * (group + c));
+                    for (auto q = start; q < end; q += 4) {
+                        const auto wi = _mm256_loadu_pd(w + q);
+                        for (int c = 0; c < count; ++c) {
+                            const auto* v = V + static_cast<std::size_t>(group + c) * col_stride + q;
+                            dots[c] = _mm256_fmadd_pd(_mm256_loadu_pd(v), wi, dots[c]);
+                        }
+                    }
+                    for (int c = 0; c < count; ++c) _mm256_storeu_pd(next + 4 * (group + c), dots[c]);
+                }
+            }
         }
+        if (next)
+            for (int j = 0; j < cols; ++j) next[j] = hsum256_pd(_mm256_loadu_pd(next + 4 * j));
         double sq = hsum256_pd(nrm_acc);
         for (; i < hi; ++i) {
             double wi = w[i];
             for (int j = 0; j < cols; ++j) wi = std::fma(-V[static_cast<std::size_t>(j) * col_stride + i], h[j], wi);
             w[i] = wi;
+            if (next)
+                for (int j = 0; j < cols; ++j)
+                    next[j] = std::fma(V[static_cast<std::size_t>(j) * col_stride + i], wi, next[j]);
             sq = std::fma(wi, wi, sq);
         }
         return sq;
@@ -457,6 +786,8 @@ double arnoldi_axpy_sqnorm_f64_range(const double* V, std::size_t col_stride, co
         double wi = w[i];
         for (int j = 0; j < cols; ++j) wi -= V[static_cast<std::size_t>(j) * col_stride + i] * h[j];
         w[i] = wi;
+        if (next)
+            for (int j = 0; j < cols; ++j) next[j] += V[static_cast<std::size_t>(j) * col_stride + i] * wi;
         sq += wi * wi;
     }
     return sq;

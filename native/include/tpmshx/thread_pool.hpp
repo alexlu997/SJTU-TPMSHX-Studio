@@ -83,7 +83,7 @@ public:
     // or called recursively from inside a worker of the same pool.
     template <class Func>
     void parallel_for_chunks(std::size_t begin, std::size_t end,
-                             std::size_t min_chunk_size, Func&& fn) {
+                             std::size_t min_chunk_size, Func&& fn, bool independent = false) {
         if (end <= begin) return;
         const std::size_t total = end - begin;
         const std::size_t threads = thread_count();
@@ -104,7 +104,7 @@ public:
             fn(begin, end, std::size_t{0});
             return;
         }
-        const std::size_t clamped_chunks = std::min<std::size_t>(active_threads, max_chunks);
+        const std::size_t clamped_chunks = independent ? max_chunks : std::min(active_threads, max_chunks);
         if (clamped_chunks <= 1) {
             fn(begin, end, std::size_t{0});
             return;
@@ -173,10 +173,12 @@ public:
         if (num_chunks <= 1) return map_chunk(begin, end);
         std::vector<T> partials(num_chunks, identity);
         // A paired solve can have fewer lanes than logical partitions.
-        parallel_for(0, num_chunks, 1, [&](std::size_t lo, std::size_t hi) {
+        // Give each logical partition its own ticket. Unequal teams can then
+        // distribute the remainder without changing any reduction boundary.
+        parallel_for_chunks(0, num_chunks, 1, [&](std::size_t lo, std::size_t hi, std::size_t) {
             for (std::size_t i = lo; i < hi; ++i)
                 partials[i] = map_chunk(begin + total * i / num_chunks, begin + total * (i + 1) / num_chunks);
-        });
+        }, true);
         T acc = identity;
         for (std::size_t i = 0; i < num_chunks; ++i) {
             acc = reduce(acc, partials[i]);

@@ -90,12 +90,12 @@ inline Faces empty_faces(const GridView& g) {
             Values(g.nx * g.ny * (g.nz + 1))};
 }
 
-Values to_solver(const GridView& real, const Full3DSide& side, ArrayView<const double> field);
+Values to_solver(const GridView& real, const Full3DSide& side, ArrayView<const double> field, ThreadPool* pool = nullptr);
 Values to_real(const GridView& real, const Full3DSide& side, ArrayView<const double> field,
-               int staggered_axis = -1, double sign = 1.);
-Values multiply(ArrayView<const double> a, ArrayView<const double> b);
+               int staggered_axis = -1, double sign = 1., ThreadPool* pool = nullptr);
+Values multiply(ArrayView<const double> a, ArrayView<const double> b, ThreadPool* pool = nullptr);
 Faces mass_faces(const GridView& g, const Faces& velocity,
-                 ArrayView<const double> epsilon, const Values& rho);
+                 ArrayView<const double> epsilon, const Values& rho, ThreadPool& pool);
 Values inlet_capacity(const GridView& g, int direction, const Faces& velocity,
                       ArrayView<const double> epsilon, const Values& rho, double cp);
 

@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace tpmshx::model_h_coupled {
@@ -69,6 +70,7 @@ public:
         int m = 0;
         std::vector<int> row_ptr;
         std::vector<int> col_idx;
+        std::vector<std::int16_t> col_offset;
         std::vector<int> diag_pos;
         std::vector<float> row_scale;
         std::vector<float> lu_val;
@@ -101,7 +103,7 @@ public:
 
     // Apply 2-level multiplicative RAS-ILU(0) + Coarse Block-GMG preconditioner.
     void apply(const double* rhs_in, const SparseMatrix& active_sou,
-               Eigen::VectorXd& out, ThreadPool& pool);
+               Eigen::VectorXd& out, ThreadPool& pool, const std::int16_t* offsets = nullptr);
 
     bool valid() const noexcept {
         return coarse_ready_ && subdomains_ready_ && !coarse_levels_.empty() && !subdomains_.empty();

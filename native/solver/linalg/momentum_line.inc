@@ -16,8 +16,10 @@ inline Four positive_part(Four a) { return _mm256_max_pd(_mm256_setzero_pd(), a.
 
 template<int Step>
 inline Four load_four(const double* p) {
-    // Read only the opposite color for neighbors of the updated component.
-    if constexpr (Step == 2) return _mm256_set_pd(p[6], p[4], p[2], p[0]);
+    if constexpr (Step == 2) {
+        const auto pairs = _mm256_shuffle_pd(_mm256_loadu_pd(p), _mm256_loadu_pd(p + 3), 0xA);
+        return _mm256_permute4x64_pd(pairs, _MM_SHUFFLE(3, 1, 2, 0));
+    }
     else return _mm256_loadu_pd(p);
 }
 
@@ -38,7 +40,16 @@ int momentum_cells(const MomentumLine& line, int k, bool consistent, double alph
         const int skip = remaining < 4 ? 4 - remaining : 0;
         k -= skip * Step;
         auto cell = [&](const double* p, Offset d = 0) { return load_four<Step>(p + k + d); };
-        auto vel = [&](int component, Offset offset = 0) { return cell(line.velocity[component], offset); };
+        auto vel = [&](int component, Offset offset = 0) -> Four {
+            if constexpr (Step == 2) {
+                // A worker on the adjacent plane can change the other lanes.
+                if (component == Axis) {
+                    const auto* p = line.velocity[component] + k + offset;
+                    return _mm256_set_pd(p[6], p[4], p[2], p[0]);
+                }
+            }
+            return cell(line.velocity[component], offset);
+        };
         auto rho = [&](Offset d) { return cell(line.density, d); };
         auto mu = [&](Offset d) { return cell(line.effective, d); };
         auto width = [&](int d, int delta = 0) -> Four {

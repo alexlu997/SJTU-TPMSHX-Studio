@@ -1,7 +1,9 @@
 #include "tpmshx/model_h_3d.hpp"
+#include "linalg/simd_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -170,10 +172,50 @@ void test_crossflow_constant_cp_3d() {
     }
 }
 
+void test_krylov_kernels() {
+    using namespace tpmshx::simd;
+    // Cross two full tiles. Exercise incomplete row and column vectors.
+    constexpr std::size_t n = 8199;
+    constexpr int cols = 11;
+    std::vector<double> basis(n * cols), w(n), trial, h(cols), reference(cols), dots(4 * cols);
+    for (std::size_t i = 0; i < basis.size(); ++i) basis[i] = static_cast<double>(i % 103) / 113.;
+    for (std::size_t i = 0; i < n; ++i) w[i] = static_cast<double>(i % 29) / 31.;
+    for (int j = 0; j < cols; ++j) h[j] = (j - 3) / 7.;
+    trial = w;
+    const auto norm = arnoldi_axpy_sqnorm_f64_range(basis.data(), n, h.data(), cols, 2, n, w.data());
+    arnoldi_dots_f64_range(basis.data(), n, w.data(), cols, 2, n, reference.data());
+    const auto fused = arnoldi_axpy_sqnorm_f64_range(basis.data(), n, h.data(), cols, 2, n, trial.data(), dots.data());
+    if (fused != norm || w != trial || !std::equal(reference.begin(), reference.end(), dots.begin()))
+        throw std::runtime_error("Arnoldi reorthogonalization changed the result");
+
+    constexpr int rows = 9;
+    int outer[rows + 1], inner[rows * rows];
+    std::int16_t relative[rows * rows];
+    float matrix[rows * rows];
+    for (int i = 0; i < rows; ++i) {
+        outer[i] = i * rows;
+        for (int j = 0; j < rows; ++j) {
+            const auto k = i * rows + j;
+            inner[k] = j;
+            relative[k] = static_cast<std::int16_t>(j - i);
+            matrix[k] = static_cast<float>(basis[k]);
+        }
+    }
+    outer[rows] = rows * rows;
+    std::vector<double> absolute(rows), compact(rows);
+    csr_spmv_f64_range(outer, inner, basis.data(), w.data(), absolute.data(), 0, rows);
+    csr_spmv_f64_range(outer, inner, basis.data(), w.data(), compact.data(), 0, rows, relative);
+    if (absolute != compact) throw std::runtime_error("compact CSR product changed the result");
+    csr_residual_f32_range(outer, inner, matrix, w.data(), h.data(), absolute.data(), 0, rows);
+    csr_residual_f32_range(outer, inner, matrix, w.data(), h.data(), compact.data(), 0, rows, relative);
+    if (absolute != compact) throw std::runtime_error("compact CSR residual changed the result");
+}
+
 }  // namespace
 
 int main() {
     try {
+        test_krylov_kernels();
         test_isothermal_invariance_3d();
         test_counterflow_air_water_conservation_and_bounds_3d();
         test_crossflow_constant_cp_3d();

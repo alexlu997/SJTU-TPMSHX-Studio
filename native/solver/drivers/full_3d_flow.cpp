@@ -11,26 +11,30 @@
 namespace tpmshx {
 namespace full3d_detail {
 
-Values to_solver(const GridView& real, const Full3DSide& side, ArrayView<const double> field) {
+Values to_solver(const GridView& real, const Full3DSide& side, ArrayView<const double> field, ThreadPool* pool) {
     TPMSHX_TIMER(to_solver);
     const auto rn = shape(real);
     const std::array<std::size_t, 3> sn{rn[side.solver_axes[0]], rn[side.solver_axes[1]], rn[side.solver_axes[2]]};
     Values out(field.size);
     const std::array<std::size_t, 3> stride{rn[1] * rn[2], rn[2], 1};
     const auto di = stride[side.solver_axes[0]], dj = stride[side.solver_axes[1]], dk = stride[side.solver_axes[2]];
-    for (std::size_t i = 0; i < sn[0]; ++i) {
-        for (std::size_t j = 0; j < sn[1]; ++j) {
-            const auto r = i * di + (side.direction % 2 ? sn[1] - 1 - j : j) * dj;
-            const auto q = (i * sn[1] + j) * sn[2];
-            if (dk == 1) std::copy_n(field.data + r, sn[2], out.data() + q);
-            else for (std::size_t k = 0; k < sn[2]; ++k) out[q + k] = field[r + k * dk];
+    auto map = [&](std::size_t lo, std::size_t hi) {
+        for (std::size_t i = lo; i < hi; ++i) {
+            for (std::size_t j = 0; j < sn[1]; ++j) {
+                const auto r = i * di + (side.direction % 2 ? sn[1] - 1 - j : j) * dj;
+                const auto q = (i * sn[1] + j) * sn[2];
+                if (dk == 1) std::copy_n(field.data + r, sn[2], out.data() + q);
+                else for (std::size_t k = 0; k < sn[2]; ++k) out[q + k] = field[r + k * dk];
+            }
         }
-    }
+    };
+    if (pool && field.size >= 32768) pool->parallel_for(0, sn[0], 2, map);
+    else map(0, sn[0]);
     return out;
 }
 
 Values to_real(const GridView& real, const Full3DSide& side, ArrayView<const double> field,
-               int staggered_axis, double sign) {
+               int staggered_axis, double sign, ThreadPool* pool) {
     TPMSHX_TIMER(to_real);
     auto rn = shape(real);
     if (staggered_axis >= 0) ++rn[side.solver_axes[static_cast<std::size_t>(staggered_axis)]];
@@ -38,29 +42,38 @@ Values to_real(const GridView& real, const Full3DSide& side, ArrayView<const dou
     Values out(field.size);
     const std::array<std::size_t, 3> stride{rn[1] * rn[2], rn[2], 1};
     const auto di = stride[side.solver_axes[0]], dj = stride[side.solver_axes[1]], dk = stride[side.solver_axes[2]];
-    for (std::size_t i = 0; i < sn[0]; ++i) {
-        for (std::size_t j = 0; j < sn[1]; ++j) {
-            const auto r = i * di + (side.direction % 2 ? sn[1] - 1 - j : j) * dj;
-            const auto q = (i * sn[1] + j) * sn[2];
-            if (dk == 1 && sign == 1.) std::copy_n(field.data + q, sn[2], out.data() + r);
-            else for (std::size_t k = 0; k < sn[2]; ++k) out[r + k * dk] = sign * field[q + k];
+    auto map = [&](std::size_t lo, std::size_t hi) {
+        for (std::size_t i = lo; i < hi; ++i) {
+            for (std::size_t j = 0; j < sn[1]; ++j) {
+                const auto r = i * di + (side.direction % 2 ? sn[1] - 1 - j : j) * dj;
+                const auto q = (i * sn[1] + j) * sn[2];
+                if (dk == 1 && sign == 1.) std::copy_n(field.data + q, sn[2], out.data() + r);
+                else for (std::size_t k = 0; k < sn[2]; ++k) out[r + k * dk] = sign * field[q + k];
+            }
         }
-    }
+    };
+    if (pool && field.size >= 32768) pool->parallel_for(0, sn[0], 2, map);
+    else map(0, sn[0]);
     return out;
 }
 
-Values multiply(ArrayView<const double> a, ArrayView<const double> b) {
+Values multiply(ArrayView<const double> a, ArrayView<const double> b, ThreadPool* pool) {
     Values out(a.size);
-    for (std::size_t p = 0; p < a.size; ++p) out[p] = a[p] * b[p];
+    auto run = [&](std::size_t lo, std::size_t hi) {
+        for (std::size_t p = lo; p < hi; ++p) out[p] = a[p] * b[p];
+    };
+    if (pool) pool->parallel_for(0, a.size, 8192, run);
+    else run(0, a.size);
     return out;
 }
 
 Faces mass_faces(const GridView& g, const Faces& velocity,
-                 ArrayView<const double> epsilon, const Values& rho) {
+                 ArrayView<const double> epsilon, const Values& rho, ThreadPool& pool) {
+    TPMSHX_TIMER(mass_faces);
     auto out = empty_faces(g);
-    const auto coefficient = multiply(epsilon, view(rho));
+    const auto coefficient = multiply(epsilon, view(rho), &pool);
     simple_face_mass_flux(3, g, {view(velocity[0]), view(velocity[1]), view(velocity[2])},
-                          view(coefficient), {writable(out[0]), writable(out[1]), writable(out[2])});
+                          view(coefficient), {writable(out[0]), writable(out[1]), writable(out[2])}, &pool);
     return out;
 }
 
@@ -351,9 +364,9 @@ void FlowRun::initialize(std::size_t s) {
     }
     const auto sg = grid(state);
     const auto n = sg.nx * sg.ny * sg.nz;
-    state.epsilon = to_solver(g, a, geo.epsilon);
-    state.permeability = to_solver(g, a, geo.permeability);
-    state.forchheimer = to_solver(g, a, geo.forchheimer);
+    state.epsilon = to_solver(g, a, geo.epsilon, &properties.pool);
+    state.permeability = to_solver(g, a, geo.permeability, &properties.pool);
+    state.forchheimer = to_solver(g, a, geo.forchheimer, &properties.pool);
     for (double& value : state.permeability) value *= a.permeability_scale;
     if (a.forchheimer_scale_field.size) {
         const auto scale_f = to_solver(g, a, a.forchheimer_scale_field);
@@ -443,6 +456,12 @@ Simple3DControl FlowRun::call_control(std::size_t s, std::size_t cap, const Full
         : total_threads;
     // Pair the flow solves without changing the full-budget reduction tree.
     if (large_flow()) c.reduction_partitions = total_threads;
+    // An ideal-gas warm step also refreshes the pressure-dependent density.
+    // Share lanes in a 5:3 ratio when only one side needs that extra work.
+    if (large_flow() && !sequential_large_flow() && !result.outer.empty()
+        && (input.a.fluid == Fluid::air) != (input.b.fluid == Fluid::air)) {
+        c.cpu_threads = c.ideal_gas ? 5 * total_threads / 8 : 3 * total_threads / 8;
+    }
     return c;
 }
 
@@ -457,6 +476,7 @@ void FlowRun::seed(std::size_t s, const Full3DFlowState& geometry, Full3DFlowSta
 void FlowRun::start(std::size_t s, std::size_t cap, const Simple3DRunState* saved, bool worker) {
     auto& v = result.flow[s];
     auto c = call_control(s, cap, v);
+    TPMSHX_TIMER(flow_start);
     if (!saved) seed(s, v, v, *simple[s], c);
     if (worker) {
         stop_second.store(false);
@@ -485,7 +505,7 @@ void FlowRun::finish(std::size_t s, const std::string& stage) {
     v.history = simple[s]->history();
     if (!v.last.converged)
         result.simple_failures.push_back(std::string(s ? "B@" : "A@") + stage + "[" + simple_stop_name(v.last.stop) + "]");
-    detail::update_real(input.geometry.grid, a, v);
+    detail::update_real(input.geometry.grid, a, v, s || !input.solve_b ? &properties.pool : nullptr);
     v.inlet_pressure = inlet_state(a, v);
 }
 
@@ -494,9 +514,16 @@ void FlowRun::drain(std::size_t s) {
 }
 
 void FlowRun::advance_pair(const std::string& stage) {
-    auto second = std::async(std::launch::async, [this] { drain(1); });
+    TPMSHX_TIMER(pair);
+    auto second = std::async(std::launch::async, [this] {
+        TPMSHX_TIMER(drain_b);
+        drain(1);
+    });
     try {
-        drain(0);
+        {
+            TPMSHX_TIMER(drain_a);
+            drain(0);
+        }
         finish(0, stage);
         if (control.cancel) {
             while (second.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready)
@@ -533,7 +560,7 @@ void FlowRun::prepare(std::size_t s, std::size_t outer, const std::optional<Pres
     record_property_samples(flow.property_sampling, s, sample_index, "flow_post", provider,
                             "current_thermal_return", local_sco2 ? "previous_SIMPLE_absolute" : "inlet",
                             outer && !air ? "relax_0.6" : "local_evaluation", {"viscosity"});
-    auto next_temperature = to_solver(g, a, view(temperature));
+    auto next_temperature = to_solver(g, a, view(temperature), &properties.pool);
     const auto local_grid = grid(geometry);
     observations.property(s, "property", "property-refresh", "solver-cell(cross1,stream,cross2)",
                           {local_grid.nx, local_grid.ny, local_grid.nz}, view(next_temperature), air ? 2 : 3);
@@ -572,21 +599,27 @@ void FlowRun::prepare(std::size_t s, std::size_t outer, const std::optional<Pres
         });
         for (auto& err : errors) if (err) std::rethrow_exception(err);
     } else {
-        for (std::size_t p = 0; p < rho_new.size(); ++p) {
-            const double absolute = flow.pressure_reference + geometry.pressure[p];
-            FluidProperties property;
-            if (local_sco2) property = properties.evaluator.transport(a.fluid, next_temperature[p], absolute);
-            else {
-                std::array<std::size_t, 3> cell{};
-                const auto stream = (p / local_grid.nz) % local_grid.ny;
-                cell[a.solver_axes[0]] = p / (local_grid.ny * local_grid.nz);
-                cell[a.solver_axes[1]] = a.direction % 2 ? local_grid.ny - 1 - stream : stream;
-                cell[a.solver_axes[2]] = p % local_grid.nz;
-                property = properties.sample(s, index(physical_shape, cell), temperature);
+        const bool prefetched = !local_sco2 && rho_new.size() >= 8192 && properties.pool.thread_count() > 1;
+        auto refresh = [&](std::size_t lo, std::size_t hi) {
+            for (std::size_t p = lo; p < hi; ++p) {
+                const double absolute = flow.pressure_reference + geometry.pressure[p];
+                FluidProperties property;
+                if (local_sco2) property = properties.evaluator.transport(a.fluid, next_temperature[p], absolute);
+                else {
+                    std::array<std::size_t, 3> cell{};
+                    const auto stream = (p / local_grid.nz) % local_grid.ny;
+                    cell[a.solver_axes[0]] = p / (local_grid.ny * local_grid.nz);
+                    cell[a.solver_axes[1]] = a.direction % 2 ? local_grid.ny - 1 - stream : stream;
+                    cell[a.solver_axes[2]] = p % local_grid.nz;
+                    const auto q = index(physical_shape, cell);
+                    property = prefetched ? properties.sampled_values[s][q] : properties.sample(s, q, temperature);
+                }
+                rho_new[p] = air ? absolute / (model_coefficients::envelope_r_air * next_temperature[p]) : property.rho;
+                mu_new[p] = property.mu;
             }
-            rho_new[p] = air ? absolute / (model_coefficients::envelope_r_air * next_temperature[p]) : property.rho;
-            mu_new[p] = property.mu;
-        }
+        };
+        if (prefetched) properties.pool.parallel_for(0, rho_new.size(), 8192, refresh);
+        else refresh(0, rho_new.size());
     }
     if (s == 0) {
         flow.temperature = next_temperature;
@@ -602,12 +635,13 @@ void FlowRun::prepare(std::size_t s, std::size_t outer, const std::optional<Pres
         }
     }
     const double keep_relax = 1. - prop_relax;
-    for (std::size_t p = 0; p < rho_new.size(); ++p) {
-        flow.density[p] = prop_relax * rho_new[p] + keep_relax * flow.density[p];
-        flow.viscosity[p] = prop_relax * mu_new[p] + keep_relax * flow.viscosity[p];
-    }
-    for (std::size_t p = 0; p < flow.viscosity.size(); ++p)
-        flow.effective_viscosity[p] = flow.viscosity[p] / geometry.epsilon[p];
+    properties.pool.parallel_for(0, rho_new.size(), 8192, [&](std::size_t lo, std::size_t hi) {
+        for (std::size_t p = lo; p < hi; ++p) {
+            flow.density[p] = prop_relax * rho_new[p] + keep_relax * flow.density[p];
+            flow.viscosity[p] = prop_relax * mu_new[p] + keep_relax * flow.viscosity[p];
+            flow.effective_viscosity[p] = flow.viscosity[p] / geometry.epsilon[p];
+        }
+    });
     const auto sg = grid(geometry);
     if (!air)
         for (std::size_t i = 0; i < sg.nx; ++i)
@@ -702,7 +736,7 @@ void FlowRun::restore(const Full3DRunState& state) {
 }  // namespace full3d_detail
 
 namespace detail {
-void update_real(const GridView& real, const Full3DSide& side, Full3DFlowState& state) {
+void update_real(const GridView& real, const Full3DSide& side, Full3DFlowState& state, ThreadPool* pool) {
     using namespace full3d_detail;
     const auto g = grid(state);
     const auto sn = shape(g);
@@ -711,7 +745,7 @@ void update_real(const GridView& real, const Full3DSide& side, Full3DFlowState& 
     for (std::size_t d = 0; d < 3; ++d) {
         const double sign = (d == 1 && side.direction % 2) ? -1. : 1.;
         const auto real_axis = static_cast<std::size_t>(side.solver_axes[d]);
-        state.face_velocity_real[real_axis] = to_real(real, side, view(*components[d]), static_cast<int>(d), sign);
+        state.face_velocity_real[real_axis] = to_real(real, side, view(*components[d]), static_cast<int>(d), sign, pool);
         Values cc(count);
         auto fs = sn;
         ++fs[d];
@@ -722,12 +756,12 @@ void update_real(const GridView& real, const Full3DSide& side, Full3DFlowState& 
                     ++next[d];
                     cc[index(sn, p)] = .5 * ((*components[d])[index(fs, p)] + (*components[d])[index(fs, next)]);
                 }
-        state.velocity_real[real_axis] = to_real(real, side, view(cc), -1, sign);
+        state.velocity_real[real_axis] = to_real(real, side, view(cc), -1, sign, pool);
     }
     Values absolute = state.pressure;
     for (double& p : absolute) p += state.pressure_reference;
-    state.pressure_real = to_real(real, side, view(absolute));
-    state.density_real = to_real(real, side, view(state.density));
+    state.pressure_real = to_real(real, side, view(absolute), -1, 1., pool);
+    state.density_real = to_real(real, side, view(state.density), -1, 1., pool);
 }
 
 void balance_outflow(const GridView& g, int direction, std::array<std::vector<double>, 3>& velocity,

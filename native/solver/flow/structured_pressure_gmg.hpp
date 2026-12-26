@@ -295,9 +295,13 @@ private:
         SolveOutcome out;
         out.x = std::move(scratch);
         const std::size_t n = nx * ny * nz;
-        out.x.assign(n, 0.);
-
-        const double b_norm_sq = dot(rhs, rhs, pool);
+        out.x.resize(n);
+        const double b_norm_sq = pool.parallel_reduce(0, n, 8192, 0.,
+            [&](std::size_t lo, std::size_t hi) {
+                std::fill(out.x.begin() + lo, out.x.begin() + hi, 0.);
+                for (auto p = lo; p < hi; ++p) r_buf_[p] = pin[p] ? 0. : rhs[p];
+                return simd::dot_range(rhs.data() + lo, rhs.data() + lo, hi - lo);
+            }, [](double u, double v) { return u + v; });
         if (!std::isfinite(b_norm_sq)) return out;
         if (b_norm_sq == 0.) {
             out.converged = true;
@@ -309,19 +313,11 @@ private:
         const double b_norm = std::sqrt(b_norm_sq);
         const double atol_sq = (tol * b_norm) * (tol * b_norm);
 
-        pool.parallel_for(0, n, 4096, [&](std::size_t lo, std::size_t hi) {
-            for (std::size_t p = lo; p < hi; ++p) {
-                r_buf_[p] = pin[p] ? 0. : rhs[p];
-            }
-        });
-
         apply_gmg(r_buf_, z_buf_, b_norm, pool);
         double rp_cur = dot(r_buf_, z_buf_, pool);
         if (!std::isfinite(rp_cur) || rp_cur <= 0.) return out;
 
-        pool.parallel_for(0, n, 4096, [&](std::size_t lo, std::size_t hi) {
-            std::copy_n(z_buf_.data() + lo, hi - lo, p_buf_.data() + lo);
-        });
+        p_buf_.swap(z_buf_);
 
         double pAp_prev = 0.;
         bool has_prev = false;
@@ -341,18 +337,8 @@ private:
             const double r_sq = pool.parallel_reduce(
                 0, n, 4096, 0.,
                 [&](std::size_t lo, std::size_t hi) {
-                    double acc = 0.;
-                    double* xp = out.x.data();
-                    double* rp = r_buf_.data();
-                    const double* pp = p_buf_.data();
-                    const double* app = ap_buf_.data();
-                    for (std::size_t p = lo; p < hi; ++p) {
-                        xp[p] += alpha * pp[p];
-                        const double rn = rp[p] - alpha * app[p];
-                        rp[p] = rn;
-                        acc += rn * rn;
-                    }
-                    return acc;
+                    return simd::fcg_step(out.x.data() + lo, r_buf_.data() + lo, p_buf_.data() + lo,
+                                          ap_buf_.data() + lo, alpha, hi - lo);
                 },
                 [](double u, double v) { return u + v; });
 
@@ -406,36 +392,12 @@ private:
                 apply_gmg(r_buf_, z_buf_, std::max(out.absolute_residual, 1e-300), pool);
                 rp_cur = dot(r_buf_, z_buf_, pool);
                 if (!std::isfinite(rp_cur) || rp_cur <= 0.) return out;
-                pool.parallel_for(0, n, 4096, [&](std::size_t lo, std::size_t hi) {
-                    std::copy_n(z_buf_.data() + lo, hi - lo, p_buf_.data() + lo);
-                });
+                p_buf_.swap(z_buf_);
                 has_prev = false;
                 continue;
             }
 
-            apply_gmg(r_buf_, z_buf_, std::max(r_norm, 1e-300), pool);
-
-            // FCG(2) orthogonalization of z_new against p_buf_ and p_prev_ in A-inner product.
-            struct OrthoDots { double z_ap = 0., z_ap_prev = 0., r_z = 0.; };
-            const OrthoDots od = pool.parallel_reduce(
-                0, n, 4096, OrthoDots{},
-                [&](std::size_t lo, std::size_t hi) {
-                    OrthoDots loc;
-                    const double* zp = z_buf_.data();
-                    const double* rp = r_buf_.data();
-                    const double* app = ap_buf_.data();
-                    const double* app2 = has_prev ? ap_prev_.data() : nullptr;
-                    for (std::size_t p = lo; p < hi; ++p) {
-                        const double zv = zp[p];
-                        loc.r_z += rp[p] * zv;
-                        loc.z_ap += zv * app[p];
-                        if (app2) loc.z_ap_prev += zv * app2[p];
-                    }
-                    return loc;
-                },
-                [](const OrthoDots& u, const OrthoDots& v) {
-                    return OrthoDots{u.z_ap + v.z_ap, u.z_ap_prev + v.z_ap_prev, u.r_z + v.r_z};
-                });
+            const auto od = apply_gmg(r_buf_, z_buf_, std::max(r_norm, 1e-300), pool, true, has_prev);
             if (!std::isfinite(od.r_z) || od.r_z <= 0.) return out;
             const double b1 = -od.z_ap / pAp;
             const double b2 = (has_prev && pAp_prev > 0.) ? (-od.z_ap_prev / pAp_prev) : 0.;
@@ -449,32 +411,13 @@ private:
             const double rp_next = pool.parallel_reduce(
                 0, n, 4096, 0.,
                 [&](std::size_t lo, std::size_t hi) {
-                    double acc = 0.;
-                    double* pp = p_buf_.data();
-                    const double* zp = z_buf_.data();
-                    const double* p1 = p_prev_.data();
-                    const double* rp = r_buf_.data();
-                    if (has_prev) {
-                        for (std::size_t p = lo; p < hi; ++p) {
-                            const double pn = zp[p] + b1 * p1[p] + b2 * pp[p];
-                            pp[p] = pn;
-                            acc += rp[p] * pn;
-                        }
-                    } else {
-                        for (std::size_t p = lo; p < hi; ++p) {
-                            const double pn = zp[p] + b1 * p1[p];
-                            pp[p] = pn;
-                            acc += rp[p] * pn;
-                        }
-                    }
-                    return acc;
+                    return simd::fcg_direction(p_buf_.data() + lo, z_buf_.data() + lo, p_prev_.data() + lo,
+                                               r_buf_.data() + lo, b1, b2, has_prev, hi - lo);
                 },
                 [](double u, double v) { return u + v; });
             has_prev = true;
             if (!std::isfinite(rp_next) || rp_next <= 0.) {
-                pool.parallel_for(0, n, 4096, [&](std::size_t lo, std::size_t hi) {
-                    std::copy_n(z_buf_.data() + lo, hi - lo, p_buf_.data() + lo);
-                });
+                p_buf_.swap(z_buf_);
                 rp_cur = od.r_z;
                 has_prev = false;
             } else {
@@ -771,11 +714,7 @@ private:
         return pool.parallel_reduce(
             0, n, 8192, 0.,
             [&](std::size_t lo, std::size_t hi) {
-                double acc = 0.;
-                const double* ap = a.data();
-                const double* bp = b.data();
-                for (std::size_t p = lo; p < hi; ++p) acc += ap[p] * bp[p];
-                return acc;
+                return simd::dot_range(a.data() + lo, b.data() + lo, hi - lo);
             },
             [](double u, double v) { return u + v; });
     }
@@ -831,9 +770,7 @@ private:
                     line(i, j);
                     if (++j == ny) { ++i; j = 0; }
                 }
-                double acc = 0.;
-                for (auto p = lo; p < hi; ++p) acc += xp[p] * op[p];
-                return acc;
+                return simd::dot_range(xp + lo, op + lo, hi - lo);
             }, [](double u, double v) { return u + v; });
         }
         auto run_spmv = [&](std::size_t i_lo, std::size_t i_hi) {
@@ -856,6 +793,7 @@ private:
         const float* cz = lv.cz.data();
         const unsigned char* pin = lv.pin.data();
 
+        const simd::FloatStencil stencil{sx, sy, dp, cx, cy, cz, pin};
         auto run_spmv = [&](std::size_t i_lo, std::size_t i_hi) {
             for (std::size_t i = i_lo; i < i_hi; ++i) {
                 const bool has_w = i > 0, has_e = i + 1 < nx;
@@ -863,6 +801,8 @@ private:
                     const bool has_s = j > 0, has_n = j + 1 < ny;
                     const std::size_t base = (i * ny + j) * sy;
                     for (std::size_t k = 0; k < nz; ++k) {
+                        if (k == 1 && nz >= 10 && has_w && has_e && has_s && has_n)
+                            k = simd::spmv_interior(stencil, xp, op, base + 1, base + nz - 1) - base;
                         const std::size_t p = base + k;
                         if (pin[p]) { op[p] = 0.f; continue; }
                         float sum = dp[p] * xp[p];
@@ -929,7 +869,8 @@ private:
                                      + cz[p] * xp[p + 1]) * idp[p];
                             k = 2;
                         }
-                        simd::pressure_rb_gs_line_f32(base, k, nz, sx, sy, bp, idp, cx, cy, cz, xp);
+                        simd::pressure_rb_gs_line_f32(base, k, nz, sx, sy, bp, idp, cx, cy, cz, xp,
+                                                         i > i_lo && i + 1 < i_hi);
                         if (((nz - 1 - k) & 1U) == 0U && k < nz) {
                             k = nz - 1;
                         } else {
@@ -998,6 +939,7 @@ private:
 
         // Right after sweeping color 1, every color-1 cell has identically zero
         // residual (b - A*x == 0), so only color-0 cells contribute to restriction.
+        const simd::FloatStencil stencil{sx, sy, dp, cx, cy, cz, pin};
         const bool octets = cf[0] == 2 && cf[1] == 2 && cf[2] == 2;
         auto add_interior = [&](float& sum, std::size_t p) {
             if (pin[p]) return;
@@ -1019,6 +961,10 @@ private:
                     const std::size_t j1 = std::min(j0 + cf[1], ny);
                     const std::size_t c_base = (I * coarse.ny + J) * coarse.nz;
                     for (std::size_t K = 0; K < coarse.nz; ++K) {
+                        if (K == 1 && octets && nz >= 11 && i0 && j0 && i0 + 2 < nx && j0 + 2 < ny) {
+                            K = simd::restrict_octets(stencil, xp, bp, (i0 * ny + j0) * sy, nz,
+                                                      coarse.rhs.data() + c_base, coarse.pin.data() + c_base);
+                        }
                         const std::size_t P = c_base + K;
                         if (coarse.pin[P]) { coarse.rhs[P] = 0.f; continue; }
                         const std::size_t k0 = K * cf[2];
@@ -1174,7 +1120,11 @@ private:
                     const std::size_t j0 = J * cf[1];
                     const std::size_t j1 = std::min(j0 + cf[1], ny);
                     const std::size_t c_base = (I * coarse.ny + J) * coarse.nz;
-                    for (std::size_t K = 0; K < coarse.nz; ++K) {
+                    std::size_t K = 0;
+                    if (octets && nz >= 8 && i0 + 1 < nx && j0 + 1 < ny)
+                        K = simd::prolong_octets(stencil, x_out, (i0 * ny + j0) * sy, nz, ec + c_base,
+                                                  coarse.pin.data() + c_base);
+                    for (; K < coarse.nz; ++K) {
                         const std::size_t P = c_base + K;
                         if (coarse.pin[P]) continue;
                         const float val = ec[P];
@@ -1216,8 +1166,8 @@ private:
         }
     }
 
-    void apply_gmg(const std::vector<double>& rhs_d, std::vector<double>& x_d,
-                   double r_scale, ThreadPool& pool) {
+    simd::OrthoDots apply_gmg(const std::vector<double>& rhs_d, std::vector<double>& x_d,
+                              double r_scale, ThreadPool& pool, bool orthogonalize = false, bool has_prev = false) {
         TPMSHX_TIMER(pressure_mg);
         auto& lv0 = levels_.front();
         const std::size_t nx = lv0.nx, ny = lv0.ny, nz = lv0.nz, sx = lv0.sx, sy = lv0.sy;
@@ -1226,12 +1176,24 @@ private:
         const double out_scale = r_scale / gmg_scale_;
         const bool par = pool.thread_count() > 1 && n >= 32768;
 
+        using simd::OrthoDots;
+        auto dots = [&](std::size_t lo, std::size_t hi) {
+            return simd::fcg_ortho(x_d.data() + lo, rhs_d.data() + lo, ap_buf_.data() + lo,
+                                   has_prev ? ap_prev_.data() + lo : nullptr, hi - lo);
+        };
+        auto combine = [](const OrthoDots& u, const OrthoDots& v) {
+            return OrthoDots{u.z_ap + v.z_ap, u.z_ap_prev + v.z_ap_prev, u.r_z + v.r_z};
+        };
+        auto orthogonalize_all = [&] {
+            return orthogonalize ? pool.parallel_reduce(0, n, 4096, OrthoDots{}, dots, combine) : OrthoDots{};
+        };
+
         // If single-level (coarsest == finest), just pack -> solve -> unpack.
         if (levels_.size() == 1) {
             for (std::size_t p = 0; p < n; ++p) lv0.rhs[p] = static_cast<float>(rhs_d[p] * inv_r);
             v_cycle_level(0, lv0.rhs, lv0.x, pool);
             for (std::size_t p = 0; p < n; ++p) x_d[p] = static_cast<double>(lv0.x[p]) * out_scale;
-            return;
+            return orthogonalize_all();
         }
 
         // Fused pack (double -> float) + Level-0 pre-smooth color-0 Jacobi from x=0.
@@ -1245,7 +1207,7 @@ private:
         v_cycle_level(0, lv0.rhs, lv0.x, pool);
 
         // Fused Level-0 final post-smooth color-0 sweep + unpack (float -> double) into x_d.
-        auto c0_and_unpack = [&](std::size_t i_lo, std::size_t i_hi) {
+        auto c0_and_unpack = [&](std::size_t first, std::size_t last) {
             const float* bp = lv0.rhs.data();
             const float* xp = lv0.x.data();
             const float* idp = lv0.inv_diag.data();
@@ -1254,39 +1216,48 @@ private:
             const float* cz = lv0.cz.data();
             const unsigned char* pin = lv0.pin.data();
             double* dst = x_d.data();
-            for (std::size_t i = i_lo; i < i_hi; ++i) {
+            auto i = first / ny, j = first % ny;
+            for (auto line = first; line < last; ++line, ++j) {
+                if (j == ny) { ++i; j = 0; }
                 const bool has_w = i > 0, has_e = i + 1 < nx;
-                for (std::size_t j = 0; j < ny; ++j) {
-                    const bool has_s = j > 0, has_n = j + 1 < ny;
-                    const std::size_t base = (i * ny + j) * sy;
-                    const std::size_t c0_parity = (i + j) & 1U;
-                    if (has_w && has_e && has_s && has_n && nz >= 3) {
-                        simd::pressure_unpack_line(base, nz, sx, sy, c0_parity, bp, idp, cx, cy, cz, xp,
-                                                   out_scale, dst);
-                        continue;
-                    }
-                    for (std::size_t k = 0; k < nz; ++k) {
-                        const std::size_t p = base + k;
-                        if ((k & 1U) != c0_parity) {
-                            dst[p] = static_cast<double>(xp[p]) * out_scale;
-                        } else if (pin[p]) {
-                            dst[p] = 0.;
-                        } else {
-                            float sum = bp[p];
-                            if (has_w) sum += cx[p - sx] * xp[p - sx];
-                            if (has_e) sum += cx[p] * xp[p + sx];
-                            if (has_s) sum += cy[p - sy] * xp[p - sy];
-                            if (has_n) sum += cy[p] * xp[p + sy];
-                            if (k > 0) sum += cz[p - 1] * xp[p - 1];
-                            if (k + 1 < nz) sum += cz[p] * xp[p + 1];
-                            dst[p] = static_cast<double>(sum * idp[p]) * out_scale;
-                        }
+                const bool has_s = j > 0, has_n = j + 1 < ny;
+                const std::size_t base = (i * ny + j) * sy;
+                const std::size_t c0_parity = (i + j) & 1U;
+                if (has_w && has_e && has_s && has_n && nz >= 3) {
+                    simd::pressure_unpack_line(base, nz, sx, sy, c0_parity, bp, idp, cx, cy, cz, xp,
+                                               out_scale, dst);
+                    continue;
+                }
+                for (std::size_t k = 0; k < nz; ++k) {
+                    const std::size_t p = base + k;
+                    if ((k & 1U) != c0_parity) {
+                        dst[p] = static_cast<double>(xp[p]) * out_scale;
+                    } else if (pin[p]) {
+                        dst[p] = 0.;
+                    } else {
+                        float sum = bp[p];
+                        if (has_w) sum += cx[p - sx] * xp[p - sx];
+                        if (has_e) sum += cx[p] * xp[p + sx];
+                        if (has_s) sum += cy[p - sy] * xp[p - sy];
+                        if (has_n) sum += cy[p] * xp[p + sy];
+                        if (k > 0) sum += cz[p - 1] * xp[p - 1];
+                        if (k + 1 < nz) sum += cz[p] * xp[p + 1];
+                        dst[p] = static_cast<double>(sum * idp[p]) * out_scale;
                     }
                 }
             }
         };
-        if (par) pool.parallel_for(0, nx, 2, c0_and_unpack);
-        else c0_and_unpack(0, nx);
+        // Keep complete stencil lines and preserve the original FCG partitions.
+        const auto chunks = std::min(pool.reduction_partitions(), n / 4096);
+        if (orthogonalize && par && chunks > 1 && (nx * ny) % chunks == 0) {
+            return pool.parallel_reduce(0, n, 4096, OrthoDots{}, [&](std::size_t lo, std::size_t hi) {
+                c0_and_unpack(lo / nz, hi / nz);
+                return dots(lo, hi);
+            }, combine);
+        }
+        if (par) pool.parallel_for(0, nx * ny, 2 * ny, c0_and_unpack);
+        else c0_and_unpack(0, nx * ny);
+        return orthogonalize_all();
     }
 
     std::size_t nx_ = 0, ny_ = 0, nz_ = 0;

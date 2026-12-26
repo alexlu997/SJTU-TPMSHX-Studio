@@ -74,9 +74,9 @@ void fast_sub(double* dst, const double* a, const double* b,
 void fast_add(double* dst, const double* a, const double* b,
               std::size_t n, ThreadPool* pool = nullptr);
 double arnoldi_project(const Eigen::MatrixXd& V, int cols, Eigen::VectorXd& w,
-                       Eigen::VectorXd& h_out, ThreadPool* pool = nullptr);
+                       Eigen::VectorXd& h_out, ThreadPool* pool = nullptr,
+                       Eigen::VectorXd* correction = nullptr, bool use_saved = false);
 
-using GmresApplyA = std::function<void(const Eigen::VectorXd&, Eigen::VectorXd&)>;
 using GmresApplyPrecond = std::function<void(const double*, Eigen::VectorXd&)>;
 using GmresRebuildPrecond = std::function<void()>;
 using GmresCancelCheck = std::function<bool()>;
@@ -85,12 +85,13 @@ GmresStepOutcome solve_coupled_gmres(
     const Eigen::VectorXd& rhs,
     const GmresPolicy& policy,
     bool factor_is_reused,
-    const GmresApplyA& apply_a,
+    const SparseMatrix& matrix,
     const GmresApplyPrecond& apply_precond,
     const GmresRebuildPrecond& rebuild_precond,
     const GmresCancelCheck& is_cancelled,
     const GmresDiagnosticContext& diag_ctx = {},
     ThreadPool* pool = nullptr,
-    GmresWorkspace* workspace = nullptr);
+    GmresWorkspace* workspace = nullptr,
+    const std::int16_t* offsets = nullptr);
 
 }  // namespace tpmshx::model_h_coupled

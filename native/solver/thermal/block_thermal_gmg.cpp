@@ -313,7 +313,7 @@ void BlockThermalGmg::prepare_sou_f32(const SparseMatrix& active_sou, ThreadPool
 }
 
 void BlockThermalGmg::apply(const double* rhs_in, const SparseMatrix& active_sou,
-                            Eigen::VectorXd& out, ThreadPool& pool) {
+                            Eigen::VectorXd& out, ThreadPool& pool, const std::int16_t* offsets) {
     const std::size_t dof = static_cast<std::size_t>(dof_);
     out.resize(dof_);
 
@@ -340,7 +340,7 @@ void BlockThermalGmg::apply(const double* rhs_in, const SparseMatrix& active_sou
     auto compute_residual = [&]() {
         pool.parallel_for(0, dof, 4096, [&](std::size_t r_lo, std::size_t r_hi) {
             if (vals_f32) {
-                simd::csr_residual_f32_range(outer, inner, vals_f32, xp, bp_full, rp, r_lo, r_hi);
+                simd::csr_residual_f32_range(outer, inner, vals_f32, xp, bp_full, rp, r_lo, r_hi, offsets);
             } else {
                 for (std::size_t row = r_lo; row < r_hi; ++row) {
                     double ax = 0.;
@@ -574,25 +574,40 @@ bool BlockThermalGmg::finish_ilu0_and_probe(SubdomainIlu0& sd, std::vector<doubl
     std::vector<int> columns(lu_d.size() - static_cast<std::size_t>(m));
     sd.lu_val.resize(columns.size());
     int next = 0;
-    auto emit = [&](int start, int end) {
+    int largest = 0;
+    auto emit = [&](int start, int end, int row) {
         for (int k = start; k < end; ++k) {
+            largest = std::max(largest, std::abs(ci[k] - row));
             columns[next] = ci[k];
             sd.lu_val[next++] = static_cast<float>(lu_d[k]);
         }
     };
     for (int i = 0; i < m; ++i) {
         lower[i] = next;
-        emit(rp[i], dp[i]);
+        emit(rp[i], dp[i], i);
     }
     lower[m] = next;
     for (int i = m - 1; i >= 0; --i) {
         upper[i + 1] = next;
-        emit(dp[i] + 1, rp[i + 1]);
+        emit(dp[i] + 1, rp[i + 1], i);
     }
     upper[0] = next;
+    sd.col_offset.clear();
+    // A wide subdomain can exceed the signed 16-bit stencil radius.
+    if (largest <= std::numeric_limits<std::int16_t>::max()) {
+        sd.col_offset.resize(columns.size());
+        for (int i = 0; i < m; ++i) {
+            for (int k = lower[i]; k < lower[i + 1]; ++k)
+                sd.col_offset[k] = static_cast<std::int16_t>(columns[k] - i);
+            for (int k = upper[i + 1]; k < upper[i]; ++k)
+                sd.col_offset[k] = static_cast<std::int16_t>(columns[k] - i);
+        }
+        std::vector<int>().swap(sd.col_idx);
+    } else {
+        sd.col_idx.swap(columns);
+    }
     sd.row_ptr.swap(lower);
     sd.diag_pos.swap(upper);
-    sd.col_idx.swap(columns);
     sd.inv_diag.resize(static_cast<std::size_t>(m));
     for (int i = 0; i < m; ++i) sd.inv_diag[static_cast<std::size_t>(i)] = static_cast<float>(id_d[static_cast<std::size_t>(i)]);
     return true;
@@ -875,45 +890,13 @@ void BlockThermalGmg::solve_ras_from_ptr(const SubdomainIlu0& sd, const double* 
     loc.resize(static_cast<std::size_t>(m));
     float* x = loc.data();
 
-    // Single-pass gather into local contiguous float32 buffer; only run a rescaled
-    // fallback pass if extreme magnitudes risk float32 underflow/overflow.
-    double rhs_max = 0.;
-    if (ax == 0) {
-        const int r0 = static_cast<int>(ec0 * ny * nz) * P;
-        for (int i = 0; i < m; ++i) {
-            const double v = rhs_in[static_cast<Eigen::Index>(r0 + i)] * static_cast<double>(rs[i]);
-            rhs_max = std::max(rhs_max, std::abs(v));
-            x[i] = static_cast<float>(v);
-        }
-    } else if (ax == 1) {
-        const std::size_t line_len = nz * static_cast<std::size_t>(P);
-        int lr = 0;
-        for (std::size_t i = 0; i < nx; ++i) {
-            for (std::size_t j = ec0; j < ec1; ++j) {
-                const std::size_t g0 = (i * ny + j) * line_len;
-                for (std::size_t q = 0; q < line_len; ++q, ++lr) {
-                    const double v = rhs_in[static_cast<Eigen::Index>(g0 + q)] * static_cast<double>(rs[lr]);
-                    rhs_max = std::max(rhs_max, std::abs(v));
-                    x[lr] = static_cast<float>(v);
-                }
-            }
-        }
-    } else {
-        const std::size_t seg_len = d_ext * static_cast<std::size_t>(P);
-        const std::size_t z_stride = nz * static_cast<std::size_t>(P);
-        const std::size_t k_off = ec0 * static_cast<std::size_t>(P);
-        int lr = 0;
-        for (std::size_t i = 0; i < nx; ++i) {
-            for (std::size_t j = 0; j < ny; ++j) {
-                const std::size_t g0 = (i * ny + j) * z_stride + k_off;
-                for (std::size_t q = 0; q < seg_len; ++q, ++lr) {
-                    const double v = rhs_in[static_cast<Eigen::Index>(g0 + q)] * static_cast<double>(rs[lr]);
-                    rhs_max = std::max(rhs_max, std::abs(v));
-                    x[lr] = static_cast<float>(v);
-                }
-            }
-        }
-    }
+    // Each cut selects a contiguous segment from one or more equal strides.
+    const auto width = static_cast<std::size_t>(P) * (ax == 0 ? ny * nz : ax == 1 ? nz : 1);
+    const auto rows = ax == 0 ? 1 : ax == 1 ? nx : nx * ny;
+    const auto stride = width * (ax == 0 ? nx : ax == 1 ? ny : nz);
+    const auto length = d_ext * width;
+    const auto* source = rhs_in + ec0 * width;
+    const double rhs_max = simd::ras_gather(source, rows, stride, length, rs, x);
     double out_scale = omega;
     if (!std::isfinite(rhs_max) || rhs_max == 0.) {
         out_scale = 0.;
@@ -921,76 +904,16 @@ void BlockThermalGmg::solve_ras_from_ptr(const SubdomainIlu0& sd, const double* 
     } else if (rhs_max > 1e15 || rhs_max < 1e-15) {
         const double inv_s = 1. / rhs_max;
         out_scale = rhs_max * omega;
-        if (ax == 0) {
-            const int r0 = static_cast<int>(ec0 * ny * nz) * P;
-            for (int i = 0; i < m; ++i) {
-                x[i] = static_cast<float>(rhs_in[static_cast<Eigen::Index>(r0 + i)] * static_cast<double>(rs[i]) * inv_s);
+        for (std::size_t i = 0; i < rows; ++i)
+            for (std::size_t j = 0; j < length; ++j) {
+                const auto q = i * length + j;
+                x[q] = static_cast<float>(source[i * stride + j] * static_cast<double>(rs[q]) * inv_s);
             }
-        } else if (ax == 1) {
-            const std::size_t line_len = nz * static_cast<std::size_t>(P);
-            int lr = 0;
-            for (std::size_t i = 0; i < nx; ++i) {
-                for (std::size_t j = ec0; j < ec1; ++j) {
-                    const std::size_t g0 = (i * ny + j) * line_len;
-                    for (std::size_t q = 0; q < line_len; ++q, ++lr) {
-                        x[lr] = static_cast<float>(rhs_in[static_cast<Eigen::Index>(g0 + q)] * static_cast<double>(rs[lr]) * inv_s);
-                    }
-                }
-            }
-        } else {
-            const std::size_t seg_len = d_ext * static_cast<std::size_t>(P);
-            const std::size_t z_stride = nz * static_cast<std::size_t>(P);
-            const std::size_t k_off = ec0 * static_cast<std::size_t>(P);
-            int lr = 0;
-            for (std::size_t i = 0; i < nx; ++i) {
-                for (std::size_t j = 0; j < ny; ++j) {
-                    const std::size_t g0 = (i * ny + j) * z_stride + k_off;
-                    for (std::size_t q = 0; q < seg_len; ++q, ++lr) {
-                        x[lr] = static_cast<float>(rhs_in[static_cast<Eigen::Index>(g0 + q)] * static_cast<double>(rs[lr]) * inv_s);
-                    }
-                }
-            }
-        }
     }
-
-    simd::ras_ilu0_trisolve_f32(m, rp, ci, dp, lv, id, x);
-
-    auto write_seg = [&](const float* src_seg, double* dst_seg, std::size_t len) {
-        if (accumulate) {
-            for (std::size_t q = 0; q < len; ++q) dst_seg[q] += static_cast<double>(src_seg[q]) * out_scale;
-        } else {
-            for (std::size_t q = 0; q < len; ++q) dst_seg[q] = static_cast<double>(src_seg[q]) * out_scale;
-        }
-    };
-
-    if (ax == 0) {
-        const std::size_t plane_dof = ny * nz * static_cast<std::size_t>(P);
-        const std::size_t off = (sd.own_c0 - ec0) * plane_dof;
-        const std::size_t len = (sd.own_c1 - sd.own_c0) * plane_dof;
-        write_seg(x + off, dst + sd.own_c0 * plane_dof, len);
-    } else if (ax == 1) {
-        const std::size_t line_len = nz * static_cast<std::size_t>(P);
-        const std::size_t own_len = (sd.own_c1 - sd.own_c0) * line_len;
-        const std::size_t loc_off = (sd.own_c0 - ec0) * line_len;
-        const std::size_t loc_slab = d_ext * line_len;
-        for (std::size_t i = 0; i < nx; ++i) {
-            const std::size_t g0 = (i * ny + sd.own_c0) * line_len;
-            const std::size_t l0 = i * loc_slab + loc_off;
-            write_seg(x + l0, dst + g0, own_len);
-        }
-    } else {
-        const std::size_t own_len = (sd.own_c1 - sd.own_c0) * static_cast<std::size_t>(P);
-        const std::size_t z_stride = nz * static_cast<std::size_t>(P);
-        const std::size_t loc_stride = d_ext * static_cast<std::size_t>(P);
-        const std::size_t g_koff = sd.own_c0 * static_cast<std::size_t>(P);
-        const std::size_t l_koff = (sd.own_c0 - ec0) * static_cast<std::size_t>(P);
-        for (std::size_t i = 0; i < nx; ++i) {
-            for (std::size_t j = 0; j < ny; ++j) {
-                const std::size_t ij = i * ny + j;
-                write_seg(x + ij * loc_stride + l_koff, dst + ij * z_stride + g_koff, own_len);
-            }
-        }
-    }
+    if (sd.col_offset.empty()) simd::ras_ilu0_trisolve_f32(m, rp, ci, dp, lv, id, x);
+    else simd::ras_ilu0_trisolve_f32(m, rp, sd.col_offset.data(), dp, lv, id, x);
+    simd::ras_scatter(x + (sd.own_c0 - ec0) * width, dst + sd.own_c0 * width,
+                      rows, length, stride, (sd.own_c1 - sd.own_c0) * width, out_scale, accumulate);
 }
 
 void BlockThermalGmg::prepare_coarse_level(Level& lv, ThreadPool& pool) {

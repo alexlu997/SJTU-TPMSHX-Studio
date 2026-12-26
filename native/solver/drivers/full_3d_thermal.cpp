@@ -227,13 +227,18 @@ Full3DThermalEvidence ThermalRun::prepare(bool warm, std::size_t outer) {
         else if (!true_h)
             record_property_samples(e.property_sampling, s, sample_index, "thermal", "outer_property_state",
                                     outer ? "previous_thermal_return" : "inlet", nullptr, "frozen_capacity_temperature", {"energy_relation"});
-        if (model_h || cc) e.mass[s] = mass_faces(g, e.face_velocity[s], epsilon(s), flow.density_real);
+        if (model_h || cc) e.mass[s] = mass_faces(g, e.face_velocity[s], epsilon(s), flow.density_real, properties.pool);
         e.inlet_capacity[s] = inlet_capacity(g, a.direction, e.face_velocity[s], epsilon(s), flow.density_real, properties.inlet[s].cp);
-        if (control.variable_rho_cp && a.fluid == Fluid::air)
-            for (std::size_t p = 0; p < rho_cp[s].size(); ++p) {
-                const double sampled_cp = properties.evaluator.transport(a.fluid, warm ? temperature[s][p] : a.inlet_temperature, a.inlet_pressure).cp;
-                rho_cp[s][p] = flow.density_real[p] * sampled_cp;
-            }
+        if (control.variable_rho_cp && a.fluid == Fluid::air) {
+            properties.pool.parallel_for(0, rho_cp[s].size(), 8192, [&](std::size_t lo, std::size_t hi) {
+                PropertyEvaluator local;
+                const double cp = warm ? 0. : local.transport(a.fluid, a.inlet_temperature, a.inlet_pressure).cp;
+                for (std::size_t p = lo; p < hi; ++p) {
+                    const double sample = warm ? local.transport(a.fluid, temperature[s][p], a.inlet_pressure).cp : cp;
+                    rho_cp[s][p] = flow.density_real[p] * sample;
+                }
+            });
+        }
         if (control.variable_rho_cp && a.fluid == Fluid::air)
             ranges.property(s, "property", "property-refresh", "real-cell(x,y,z)-thermal-cp",
                             warm ? std::vector<std::size_t>{g.nx, g.ny, g.nz} : std::vector<std::size_t>{},
@@ -264,6 +269,7 @@ void ThermalRun::begin(std::size_t outer) {
             (mode == Full3DThermalMode::model_h || control.variable_rho_cp) ? 0. : properties.inlet[1].cp
         };
         const bool strict = (mode == Full3DThermalMode::model_h) ? strict_model_h(input) : true;
+        TPMSHX_TIMER(coarse_warm);
         warm_start_model_h_coarse(input, control, run.evidence, conductivity, hv, ccp, strict, temperature);
     }
     const bool uses_mh = uses_coupled_model_h_route(input, control);
@@ -388,9 +394,9 @@ void ThermalRun::start_enthalpy(const EnthalpyRunState* saved) {
     if (!saved) {
         for (std::size_t s = 0; s < 2; ++s) {
             auto faces = e.face_velocity[s];
-            detail::balance_outflow(g, side(s).direction, faces, multiply(epsilon(s), view(result.flow[s].density_real)));
+            detail::balance_outflow(g, side(s).direction, faces, multiply(epsilon(s), view(result.flow[s].density_real), &properties.pool));
             const auto projected = mac_projector.project_capacity_faces(g, epsilon(s), view(result.flow[s].density_real), views(faces), control.enthalpy.cpu_threads);
-            e.mass[s] = mass_faces(g, projected.velocity, epsilon(s), result.flow[s].density_real);
+            e.mass[s] = mass_faces(g, projected.velocity, epsilon(s), result.flow[s].density_real, properties.pool);
             if (const auto* error = port_check::energy_error(g, side(s), e.mass[s])) throw std::invalid_argument(error);
             e.enthalpy[s].resize(temperature[s].size());
         }
@@ -735,8 +741,8 @@ void finish_result(const Full3DInput& input, const Full3DControl& control,
         f.inlet_pressure = inlet_state(a, f);
         const auto port = inlet_pressure_state(sg, view(f.pressure), view(f.inlet_opening), view(f.outlet_opening), f.pressure_reference, a.inlet_pressure);
         result.pressure_drop[s] = port.realized_Pa - port.outlet_Pa;
-        const auto local_temperature = to_solver(g, a, view(temperature[s]));
-        const auto eps = to_solver(g, a, epsilon(s));
+        const auto local_temperature = to_solver(g, a, view(temperature[s]), &properties.pool);
+        const auto eps = to_solver(g, a, epsilon(s), &properties.pool);
         double mass_in = 0., mass_out = 0., signed_in = 0., signed_out = 0., weighted_t = 0., weighted_h = 0., plain_t = 0., plain_h = 0.;
         for (std::size_t i = 0; i < sg.nx; ++i)
             for (std::size_t k = 0; k < sg.nz; ++k) {

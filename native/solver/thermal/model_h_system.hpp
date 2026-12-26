@@ -92,7 +92,8 @@ private:
     GmresPolicy policy_;
 
     SparseMatrix active_sou_;
-    std::vector<double> base_sou_values_;
+    Eigen::VectorXd base_sou_values_;
+    Eigen::Matrix<std::int16_t, Eigen::Dynamic, 1> column_offsets_;
     bool base_matrix_built_ = false;
     Eigen::VectorXd row_scale_;
     Eigen::VectorXd scaled_buf_;

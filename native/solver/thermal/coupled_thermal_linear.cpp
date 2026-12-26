@@ -1,5 +1,4 @@
 #include "thermal/coupled_thermal_linear.hpp"
-#include "linalg/simd_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -94,22 +93,6 @@ GmresStepOutcome CoupledThermalLinearSolver::solve(
     }
     const int dof = static_cast<int>(jacobian.rows());
     scaled_buf_.resize(dof);
-    auto apply_a = [&](const Eigen::VectorXd& x, Eigen::VectorXd& out) {
-        if (pool.thread_count() > 1 && dof >= 16384) {
-            out.resize(dof);
-            const int* outer = jacobian.outerIndexPtr();
-            const int* inner = jacobian.innerIndexPtr();
-            const double* vals = jacobian.valuePtr();
-            const double* xp = x.data();
-            double* op = out.data();
-            pool.parallel_for(0, static_cast<std::size_t>(dof), 2048,
-                [&](std::size_t r_lo, std::size_t r_hi) {
-                    simd::csr_spmv_f64_range(outer, inner, vals, xp, op, r_lo, r_hi);
-                });
-        } else {
-            out.noalias() = jacobian * x;
-        }
-    };
     auto apply_precond = [&](const double* v, Eigen::VectorXd& out) {
         if (use_block_gmg_) {
             block_gmg_.apply(v, jacobian, out, pool);
@@ -123,7 +106,7 @@ GmresStepOutcome CoupledThermalLinearSolver::solve(
         }
     };
     auto out = solve_coupled_gmres(
-        rhs, policy, factor_reused, apply_a, apply_precond,
+        rhs, policy, factor_reused, jacobian, apply_precond,
         rebuild_fn, is_cancelled, diag, &pool, &gmres_ws_);
     if (static_cast<int>(out.krylov_steps) > policy.slow_invalidate_krylov) {
         invalidate(true);

@@ -1,6 +1,5 @@
 #include "tpmshx/kernel_timer.hpp"
 #include "thermal/model_h_system.hpp"
-#include "linalg/simd_kernels.hpp"
 #include "tpmshx/fluid_properties.hpp"
 
 #include <algorithm>
@@ -321,7 +320,7 @@ void CoupledModelHSystem::build_base_matrix() {
         }
     };
 
-    auto fill_cell_rows = [&](std::size_t p, RowAccum& acc_a, RowAccum& acc_b, RowAccum& acc_s) {
+    auto fill_cell_rows = [&](std::size_t p, RowAccum& acc_a, RowAccum& acc_b, RowAccum& acc_s, bool sort = true) {
         const auto c = mesh_.coord(p);
         const double vol = mesh_.volume(c);
         const double ha = side_a_.hv[p] * vol;
@@ -336,7 +335,7 @@ void CoupledModelHSystem::build_base_matrix() {
             acc_a.add(rs, -ha);
         }
         reserve_fluid_advection(acc_a, c, 0);
-        acc_a.sort();
+        if (sort) acc_a.sort();
 
         if (solve_b_) {
             const int rb = dof_index(p, 1);
@@ -347,7 +346,7 @@ void CoupledModelHSystem::build_base_matrix() {
                 acc_b.add(rs, -hb);
             }
             reserve_fluid_advection(acc_b, c, 1);
-            acc_b.sort();
+            if (sort) acc_b.sort();
         }
 
         acc_s.clear();
@@ -362,7 +361,7 @@ void CoupledModelHSystem::build_base_matrix() {
                 acc_s.add(dof_index(p, 1), -hb);
             }
         }
-        acc_s.sort();
+        if (sort) acc_s.sort();
     };
 
     active_sou_.resize(dof_, dof_);
@@ -371,7 +370,7 @@ void CoupledModelHSystem::build_base_matrix() {
         pool_.parallel_for(0, n_, 2048, [&](std::size_t lo, std::size_t hi) {
             RowAccum acc_a, acc_b, acc_s;
             for (std::size_t p = lo; p < hi; ++p) {
-                fill_cell_rows(p, acc_a, acc_b, acc_s);
+                fill_cell_rows(p, acc_a, acc_b, acc_s, false);
                 row_counts[static_cast<std::size_t>(dof_index(p, 0))] = acc_a.count;
                 if (solve_b_) row_counts[static_cast<std::size_t>(dof_index(p, 1))] = acc_b.count;
                 row_counts[static_cast<std::size_t>(dof_index(p, 2))] = acc_s.count;
@@ -381,6 +380,10 @@ void CoupledModelHSystem::build_base_matrix() {
         for (int c_nnz : row_counts) total_nnz += static_cast<std::size_t>(c_nnz);
         check_32bit_capacity(total_nnz);
         active_sou_.resizeNonZeros(static_cast<Eigen::Index>(total_nnz));
+        base_sou_values_.resize(static_cast<Eigen::Index>(total_nnz));
+        // The SOU stencil reaches at most two cells along any axis.
+        const bool pack = g_.ny * g_.nz <= (std::numeric_limits<std::int16_t>::max() - 2) / 6;
+        if (pack) column_offsets_.resize(static_cast<Eigen::Index>(total_nnz));
         int* outer = active_sou_.outerIndexPtr();
         int running = 0;
         for (int r = 0; r < dof_; ++r) {
@@ -396,7 +399,10 @@ void CoupledModelHSystem::build_base_matrix() {
                 const int pos = outer[row];
                 for (int i = 0; i < acc.count; ++i) {
                     inner[pos + i] = acc.entries[static_cast<std::size_t>(i)].first;
-                    vals[pos + i] = acc.entries[static_cast<std::size_t>(i)].second;
+                    if (pack) column_offsets_[pos + i] = static_cast<std::int16_t>(inner[pos + i] - row);
+                    const auto value = acc.entries[static_cast<std::size_t>(i)].second;
+                    vals[pos + i] = value;
+                    base_sou_values_[pos + i] = value;
                 }
             };
             for (std::size_t p = lo; p < hi; ++p) {
@@ -425,8 +431,8 @@ void CoupledModelHSystem::build_base_matrix() {
         active_sou_.finalize();
         active_sou_.makeCompressed();
         check_32bit_capacity(static_cast<std::size_t>(active_sou_.nonZeros()));
+        base_sou_values_ = Eigen::Map<const Eigen::VectorXd>(active_sou_.valuePtr(), active_sou_.nonZeros());
     }
-    base_sou_values_.assign(active_sou_.valuePtr(), active_sou_.valuePtr() + active_sou_.nonZeros());
     row_scale_.setOnes(dof_);
 }
 
@@ -1225,27 +1231,10 @@ GmresStepOutcome CoupledModelHSystem::solve_newton_direction(
         block_gmg_.prepare_sou_f32(active_sou_, pool_);
     }
     scaled_buf_.resize(dof_);
-    auto apply_a = [&](const Eigen::VectorXd& x, Eigen::VectorXd& out) {
-        TPMSHX_TIMER(thermal_mv);
-        if (pool_.thread_count() > 1 && dof_ >= 16384) {
-            out.resize(dof_);
-            const int* outer = active_sou_.outerIndexPtr();
-            const int* inner = active_sou_.innerIndexPtr();
-            const double* vals = active_sou_.valuePtr();
-            const double* xp = x.data();
-            double* op = out.data();
-            pool_.parallel_for(0, static_cast<std::size_t>(dof_), 2048,
-                [&](std::size_t r_lo, std::size_t r_hi) {
-                    simd::csr_spmv_f64_range(outer, inner, vals, xp, op, r_lo, r_hi);
-                });
-        } else {
-            out.noalias() = active_sou_ * x;
-        }
-    };
     auto apply_precond = [&](const double* v, Eigen::VectorXd& out) {
         TPMSHX_TIMER(thermal_pc);
         if (use_block_gmg_) {
-            block_gmg_.apply(v, active_sou_, out, pool_);
+            block_gmg_.apply(v, active_sou_, out, pool_, column_offsets_.data());
             return;
         }
         const Eigen::Map<const Eigen::VectorXd> v_map(v, dof_);
@@ -1269,8 +1258,8 @@ GmresStepOutcome CoupledModelHSystem::solve_newton_direction(
     }
 
     auto out = solve_coupled_gmres(
-        r, step_policy, factor_reused, apply_a, apply_precond, rebuild_precond,
-        is_cancelled, diag, &pool_, &gmres_ws_);
+        r, step_policy, factor_reused, active_sou_, apply_precond, rebuild_precond,
+        is_cancelled, diag, &pool_, &gmres_ws_, column_offsets_.data());
 
     if (!factor_reused && !out.rebuilt_in_step) {
         out.rebuilt_in_step = true;

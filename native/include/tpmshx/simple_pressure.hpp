@@ -70,7 +70,7 @@ void close_simple_outlet(int dimension, const GridView& grid,
 void apply_simple_y_boundary(int dimension, const GridView& grid,
                              const SimpleBoundaryView& boundary,
                              SimpleFacesView<double> velocity,
-                             ArrayView<const double> rho, ArrayView<const double> eps);
+                             ArrayView<const double> rho, ArrayView<const double> eps, ThreadPool* pool = nullptr);
 
 // Correct pressure and all interior face velocities, reset side-wall u/w,
 // then apply the current y boundaries. P and Pp are gauge pressure in Pa.
@@ -108,7 +108,7 @@ SimpleLegacyMass simple_legacy_mass_residual(int dimension, const GridView& grid
 void simple_face_mass_flux(int dimension, const GridView& grid,
                            SimpleFacesView<const double> velocity,
                            ArrayView<const double> rho_eps,
-                           SimpleFacesView<double> mass);
+                           SimpleFacesView<double> mass, ThreadPool* pool = nullptr);
 
 namespace detail {
 void correct_simple_pressure_unchecked(int dimension, const GridView& grid,

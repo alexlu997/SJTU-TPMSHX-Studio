@@ -391,7 +391,7 @@ struct Kernel {
                         };
                         int k = k0;
                         if (colors == 2 && interior<0>(i, j)) {
-                            for (; k < 2; k += 2) scalar(k);
+                            for (; k < 1; k += 2) scalar(k);
                             k = simd::momentum_line(line<0>(i, j), 0, k, consistent, alpha, loc, nullptr, nullptr);
                         }
                         for (; k < nz; k += colors) scalar(k);
@@ -413,7 +413,7 @@ struct Kernel {
                         };
                         int k = k0;
                         if (colors == 2 && interior<1>(i, j)) {
-                            for (; k < 2; k += 2) scalar(k);
+                            for (; k < 1; k += 2) scalar(k);
                             k = simd::momentum_line(line<1>(i, j), 1, k, consistent, alpha, loc, nullptr, nullptr);
                         }
                         for (; k < nz; k += colors) scalar(k);
@@ -425,7 +425,7 @@ struct Kernel {
         }
         // Python applies this boundary between the v and w sweeps.
         if (!ok) throw std::domain_error("nonfinite SIMPLE momentum arithmetic");
-        apply_simple_y_boundary(3,g,{read(s.inlet_velocity),{},open},mutable_velocities(s),read(s.density),m.epsilon);
+        apply_simple_y_boundary(3,g,{read(s.inlet_velocity),{},open},mutable_velocities(s),read(s.density),m.epsilon,pool);
         for (std::size_t sweep=0;sweep<sweeps;++sweep) for (int color=0;color<colors;++color) {
             auto run_w = [&](std::size_t i_lo, std::size_t i_hi) -> int {
                 int loc = 1;
@@ -464,7 +464,7 @@ struct Kernel {
                 if (i >= 1) for (int j=0; j<ny; ++j) {
                     int k = 0;
                     if (interior<0>(i, j)) {
-                        for (; k<2; ++k) acc(0, equation_u(i,j,k,false), u(i,j,k));
+                        for (; k<1; ++k) acc(0, equation_u(i,j,k,false), u(i,j,k));
                         int ok = 1;
                         k = simd::momentum_line(line<0>(i,j), 0, k, false, 1., ok, &a.num[0], &a.den[0]);
                     }
@@ -473,7 +473,7 @@ struct Kernel {
                 for (int j=1; j<ny; ++j) {
                     int k = 0;
                     if (interior<1>(i, j)) {
-                        for (; k<2; ++k) acc(1, equation_v(i,j,k,false), v(i,j,k));
+                        for (; k<1; ++k) acc(1, equation_v(i,j,k,false), v(i,j,k));
                         int ok = 1;
                         k = simd::momentum_line(line<1>(i,j), 1, k, false, 1., ok, &a.num[1], &a.den[1]);
                     }
@@ -748,7 +748,7 @@ bool Simple3DSolver::refresh_after_seed(const Simple3DMaterialView& m,const Simp
     if (control.ideal_gas) impl.density(m,s,control);
     if (!state_finite(m,s)) return false;
     const SimpleBoundaryView boundary{read(s.inlet_velocity),{},impl.opening()};
-    apply_simple_y_boundary(3,g,boundary,mutable_velocities(s),read(s.density),m.epsilon);
+    apply_simple_y_boundary(3,g,boundary,mutable_velocities(s),read(s.density),m.epsilon,&impl.pool);
     return state_finite(m,s);
 }
 bool Simple3DSolver::Impl::initialize() {
@@ -786,7 +786,7 @@ bool Simple3DSolver::Impl::step() {
         return detail::simple_mass_audit_unchecked(3,g,velocities(s),{impl.old_rho_eps.data(),impl.old_rho_eps.size()},impl.excluded(final),&impl.pool);
     };
     const auto finish=[&](SimpleStop reason) {
-        try { apply_simple_y_boundary(3,g,velocity_boundary,mutable_velocities(s),read(s.density),m.epsilon); }
+        try { apply_simple_y_boundary(3,g,velocity_boundary,mutable_velocities(s),read(s.density),m.epsilon,&impl.pool); }
         catch (const std::domain_error&) { nonfinite_result(result);return; }
         if (!state_finite(m,s)) { nonfinite_result(result);return; }
         result.mass=audit(true);result.momentum=run_residual(g,m,b,s,control.second_order_upwind,ueps,&impl.pool);result.post_closure_measured=true;
