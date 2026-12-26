@@ -39,6 +39,7 @@ _STRICT_ALLOWED = {
 }
 
 _DESKTOP_OPERATIONS = {
+    'history.compute_settings': ('tm1.applications.worker.compute_settings.compute_settings', ('action',)),
     'history.thread_list': ('tm1.applications.worker.history_store.history_thread_list', ()),
     'history.list': ('tm1.applications.worker.history_store.history_list', ('visibility',)),
     'history.lookup': ('tm1.applications.worker.history_store.history_lookup', ('request_id',)),
@@ -52,6 +53,7 @@ _DESKTOP_OPERATIONS = {
 }
 
 _DESKTOP_STRICT_ALLOWED = {
+    'history.compute_settings': {'action', 'choice', 'expected_revision'},
     'history.thread_list': set(),
     'history.list': {'visibility', 'limit', 'cursor'},
     'history.lookup': {'request_id'},
@@ -62,7 +64,7 @@ _DESKTOP_STRICT_ALLOWED = {
     'history.resume_check': {'job_id', 'row_version'},
     'history.set_hidden': {'job_id', 'hidden', 'row_version'},
     'history.submit': {
-        'request_id', 'kind', 'config', 'resolved', 'source',
+        'request_id', 'kind', 'config', 'resolved', 'source', 'cpu_limit', 'compute_meta',
         'grid_summary', 'preflight_warnings', 'parent_job_id', 'parent_row_version',
     },
 }
@@ -123,6 +125,13 @@ class Catalog:
             for key in self._required.get(name, ()):
                 if key not in value:
                     raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}.{key}: required', path=f'{part}.{key}')
+            if name == 'history.submit':
+                fields = {'cpu_limit', 'compute_meta'} & value.keys()
+                if ((fields and (len(fields) != 2 or any(value[k] is None for k in fields)))
+                        or (value.get('kind') == 'resume' and
+                            value.keys() - {'request_id', 'kind', 'parent_job_id', 'parent_row_version'})
+                        or (value.get('kind') == 'full' and value.keys() & {'parent_job_id', 'parent_row_version'})):
+                    raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Invalid submission arguments', path=part)
             if (allowed := self._strict_allowed.get(name)) is not None:
                 for key in sorted(set(value) - allowed):
                     raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}.{key}: unknown parameter', path=f'{part}.{key}')

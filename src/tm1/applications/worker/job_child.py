@@ -24,6 +24,7 @@ class RouteContext:
     job_directory: Path | None = None
     output_directory: Path | None = field(default=None, init=False)
     cause: Exception | None = field(default=None, init=False)
+    runtime: Callable[[dict], None] | None = None
 
     def lock_output(self, directory, *, new):
         self.locks.enter_context(hold_output_dir(directory, new=new, cli=self.cli))
@@ -162,6 +163,18 @@ def run(reader, writer, directory):
         control = replace(control, iteration=lambda label: channel.emit('iteration', dict(label=label)),
                           outer_iteration=lambda i, n: channel.emit('outer_iteration', dict(iteration=i, total=n)))
         context = RouteContext(control, paused, channel.emit, lifecycle, job_directory=directory)
+        if expected is not None:
+            from .compute_settings import require_capacity
+            try:
+                require_capacity(job['cpu_limit'])
+                if control.native_cpu_threads() != job['cpu_limit']:
+                    raise ValueError('Native thread limit differs.')
+            except (ProtocolError, ValueError):
+                publish(directory / 'terminal.json',
+                        failed('failed', 'history.cpu_unavailable', '当前可用线程不足，无法兑现原任务线程设置。'))
+                channel.terminal()
+                return 0
+            context.runtime = lambda data: channel.emit('runtime', data)
         try:
             outcome = catalog.handler(job['route'])(job['args'], context)
             if outcome['state'] == 'failed' and context.cause is not None:

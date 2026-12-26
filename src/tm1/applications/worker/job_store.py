@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+from time import monotonic_ns
 from uuid import uuid4
 
 from tm1.applications.protocol import VERSION
@@ -51,6 +52,12 @@ class Job:
         self.log = []
         self.latest = {}
         self.revoked = False
+        self.runtime = None
+        self.returned_ns = self.ready_ns = None
+        if 'compute_meta' in record:
+            self.runtime = dict(job_id=self.job_id, attempt_no=record['attempt_no'],
+                                mode=record['compute_meta']['mode'], cpu_limit=record['cpu_limit'],
+                                stage='preparing')
         self.values = {key: record[key] for key in ('job_id', 'route', 'cpu_limit', 'created_utc')}
         self.values.update(state=None, started_utc=None, ended_utc=None, child_pid=None, exit_code=None,
                            supported_actions=supported_actions(record['route'], record['args']),
@@ -106,10 +113,35 @@ class Job:
             self.fold(event)
         return event
 
+    def runtime_update(self, data):
+        if self.runtime is None:
+            return
+        if 'returned_ns' in data:
+            self.returned_ns = data['returned_ns']
+        for key in ('stage', 'solve_ms', 'effective_threads', 'result_id'):
+            if key in data:
+                self.runtime[key] = data[key]
+
+    def mark_ready(self, result_id):
+        if (self.runtime and self.state == 'completed' and self.returned_ns is not None
+                and result_id and result_id == self.runtime.get('result_id') and self.ready_ns is None):
+            self.ready_ns = monotonic_ns()
+            self.runtime['postprocess_ms'] = (self.ready_ns - self.returned_ns) / 1e6
+
     def snapshot(self):
         reclaim = self.directory / 'reclaim.json'
-        return dict(self.values, last_seq=len(self.log), latest=dict(self.latest),
+        snap = dict(self.values, last_seq=len(self.log), latest=dict(self.latest),
                     reclaim=read_json(reclaim) if reclaim.exists() else None)
+        if self.runtime:
+            runtime = dict(self.runtime)
+            if self.state in TERMINAL:
+                runtime['stage'] = 'failed' if self.state == 'interrupted' else self.state
+            if self.state != 'completed':
+                runtime.pop('result_id', None)
+            if self.ready_ns is not None:
+                runtime['ready_age_ms'] = (monotonic_ns() - self.ready_ns) / 1e6
+            snap['runtime'] = runtime
+        return snap
 
     def settle(self, exit_code=None):
         if self.state in TERMINAL:
@@ -156,8 +188,10 @@ class JobStore:
         self.jobs[job.job_id] = job
         self.keys[job.record['idempotency_key']] = job
 
-    def accept(self, key, route, args, cpu_limit, *, job_id=None):
+    def accept(self, key, route, args, cpu_limit, *, job_id=None, compute_meta=None, attempt_no=None):
         spec = dict(route=route, args=args, cpu_limit=cpu_limit)
+        if compute_meta is not None:
+            spec.update(compute_meta=compute_meta, attempt_no=attempt_no)
         if key in self.keys:
             job = self.keys[key]
             original = {k: job.record[k] for k in spec}

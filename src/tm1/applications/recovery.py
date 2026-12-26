@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
-from time import perf_counter
+from time import monotonic_ns, perf_counter
 from uuid import uuid4
 
 from tm1.run_control.cancellation import CancelledError
@@ -113,6 +113,8 @@ def _execute(config, directory, *, checkpoint_interval_s, case_id, control, prog
         else:
             context.lock_output(directory, new=True)
         extra = {} if mid_solve_checkpoint else {'mid_solve_checkpoint': False}
+        if getattr(context, 'runtime', None) is not None:
+            extra['runtime_event'] = context.runtime
         return _execute_locked(config, directory, checkpoint_interval_s, case_id, control, progress_cb,
                                pause_check, gui_provenance, saved_case, saved_state, resumed_from, evaluate, library,
                                **extra)
@@ -125,7 +127,7 @@ def _make_output(directory, *, new):
 
 def _execute_locked(config, directory, checkpoint_interval_s, case_id, control, progress_cb,
                     pause_check, gui_provenance, saved_case, saved_state, resumed_from, evaluate, library,
-                    *, mid_solve_checkpoint=True):
+                    *, mid_solve_checkpoint=True, runtime_event=None):
     checkpoint_file = directory / 'checkpoint.h5'
     recorded_interval = checkpoint_interval_s if mid_solve_checkpoint else None
     record = dict(format='native_run_v1', run_id=str(uuid4()), case_id=case_id,
@@ -176,15 +178,28 @@ def _execute_locked(config, directory, checkpoint_interval_s, case_id, control, 
             solver_control.check_cancelled()
             if pause_check is not None and pause_check():
                 raise PausedRun(checkpoint_file)
-        if mid_solve_checkpoint:
-            completed_result = run_case(case, solver_control, resume_state=saved_state,
-                                        checkpoint=checkpoint, checkpoint_due=due)
-        else:
+        if not mid_solve_checkpoint:
             solver_control.check_cancelled()
             if pause_check is not None and pause_check():
                 raise PausedRun(directory / 'case.h5')
-            completed_result = run_case(case, solver_control, resume_state=None,
-                                        checkpoint=None, checkpoint_due=None)
+        if runtime_event:
+            runtime_event(dict(stage='solving'))
+        started_ns = monotonic_ns()
+        try:
+            completed_result = run_case(case, solver_control, resume_state=saved_state,
+                                        checkpoint=checkpoint if mid_solve_checkpoint else None,
+                                        checkpoint_due=due if mid_solve_checkpoint else None)
+        finally:
+            returned_ns = monotonic_ns()
+            if runtime_event:
+                timing = dict(solve_ms=(returned_ns - started_ns) / 1e6)
+                if completed_result is not None:
+                    effective = completed_result.metadata['runtime_resources']['cpu_thread_limit']
+                    if effective != solver_control.cpu_threads:
+                        raise ValueError('The native CPU limit differs from the accepted limit.')
+                    timing.update(stage='writing', returned_ns=returned_ns, effective_threads=effective,
+                                  result_id=completed_result.result_id)
+                runtime_event(timing)
         settings = completed_result.metadata.get('effective_settings')
         if settings is not None:
             record['effective_settings'] = settings

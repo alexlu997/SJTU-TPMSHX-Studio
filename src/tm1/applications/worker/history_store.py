@@ -21,12 +21,16 @@ from uuid import uuid4
 
 from tm1.applications.protocol.framing import MAX_FRAME, ProtocolError, decode_json, encode
 from tm1.applications.worker.case_config import decode_desktop_config
+from tm1.applications.worker.compute_settings import (
+    MAX_THREADS, POLICY_VERSION, available_threads, freeze_compute, valid_meta,
+)
 from tm1.applications.worker.job_store import TERMINAL, compact, publish, utc_now
 from tm1.applications.worker.nu_policy import is_nu_only_applicability
 from tm1.file_io.output_lock import LockBusy, hold_lock
 
 SCHEMA_VERSION = 1
-RECORD_FORMAT = 'tm1.history-record/1'
+RECORD_FORMAT = 'tm1.history-record/2'
+LEGACY_FORMAT = 'tm1.history-record/1'
 VISIBILITY_FORMAT = 'tm1.history-visibility/1'
 FINGERPRINT_FORMAT = 'tm1.build-fingerprint/1'
 MAX_META_FILE_BYTES = 16 * 1024 * 1024
@@ -34,7 +38,6 @@ MAX_AUTHORIZED_SNAPSHOTS = 16
 MAX_LABEL_LEN = 200
 MAX_PAGE_LIMIT = 100
 DEFAULT_PAGE_LIMIT = 30
-DESKTOP_CPU_LIMIT = 1
 DESKTOP_CHECKPOINT_INTERVAL_S = 60
 
 _UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
@@ -335,8 +338,9 @@ def _full_request_digest(
     canon_res: dict[str, Any],
     clean_source: dict[str, Any],
     *,
-    cpu_limit: int = DESKTOP_CPU_LIMIT,
-    checkpoint_interval_s: int = DESKTOP_CHECKPOINT_INTERVAL_S,
+    cpu_limit: int,
+    checkpoint_interval_s: int,
+    compute_meta: dict | None,
 ) -> str:
     payload = {
         'kind': 'full',
@@ -346,7 +350,38 @@ def _full_request_digest(
         'cpu_limit': int(cpu_limit),
         'checkpoint_interval_s': int(checkpoint_interval_s),
     }
-    return hashlib.sha256(compact(payload).encode('utf-8')).hexdigest()
+    if compute_meta is not None:
+        payload['compute_meta'] = compute_meta
+    return _digest(payload)
+
+
+def _resume_digest(parent, *, cpu_limit, checkpoint_interval_s, compute_meta):
+    payload = dict(kind='resume', parent_job_id=parent, cpu_limit=cpu_limit,
+                   checkpoint_interval_s=checkpoint_interval_s)
+    if compute_meta is not None:
+        payload['compute_meta'] = compute_meta
+    return _digest(payload)
+
+
+def _resources(rec):
+    keys = ('cpu_limit', 'checkpoint_interval_s', 'compute_meta')
+    if isinstance(rec, dict):
+        if rec.get('format') == LEGACY_FORMAT and not rec.keys() & set(keys):
+            return dict(cpu_limit=1, checkpoint_interval_s=60, compute_meta=None)
+        if (rec.get('format') == RECORD_FORMAT and valid_meta(rec.get('compute_meta'))
+                and type(rec.get('cpu_limit')) is int and 1 <= rec['cpu_limit'] <= MAX_THREADS
+                and type(rec.get('checkpoint_interval_s')) is int
+                and 1 <= rec['checkpoint_interval_s'] <= 2**31 - 1):
+            return {key: rec[key] for key in keys}
+    raise ProtocolError(-32000, 'history.invalid', 'Invalid saved compute resources.')
+
+
+def _inherited(rec):
+    resources = _resources(rec)
+    if resources['compute_meta'] is None:
+        # A legacy run had a fixed one-thread budget.
+        resources['compute_meta'] = dict(mode='manual', policy_version=POLICY_VERSION)
+    return resources
 
 
 @contextmanager
@@ -1073,7 +1108,7 @@ class HistoryStore:
                 pass
         return info
 
-    def _settle_from_files(self, attempt_row: dict[str, Any], outcome: dict[str, Any]) -> None:
+    def _settle_from_files(self, attempt_row: dict[str, Any], outcome: dict[str, Any]) -> str | None:
         job_id = attempt_row['job_id']
         session_id = attempt_row['session_id']
         request_id = attempt_row['request_id']
@@ -1084,6 +1119,7 @@ class HistoryStore:
         info = self._extract_run_summary(session_id, request_id, state, converged)
         now = utc_now()
 
+        sealed = False
         # Update per-attempt history.json with terminal summary (rebuild evidence).
         jdir = self.job_dir(session_id, job_id)
         hpath = jdir / 'history.json'
@@ -1113,6 +1149,7 @@ class HistoryStore:
                         'error_message': err.get('message') if err else None,
                     }
                     publish(hpath, rec)
+                    sealed = bool(info['result_sha256'] and info.get('metrics_sha256'))
             except Exception:
                 pass
 
@@ -1167,6 +1204,7 @@ class HistoryStore:
                 )
         self._bump_revision(conn)
         conn.execute('COMMIT')
+        return info['result_id'] if sealed else None
 
     def on_job_settled(self, job: Any) -> None:
         pins = self._resume_pins.pop(job.job_id, None)
@@ -1181,7 +1219,7 @@ class HistoryStore:
             {'message': str(event['data']['message'])[:1024]} for event in job.log
             if event['type'] == 'warning' and event['data'].get('message')
         ][:256]
-        self._settle_from_files(dict(row), snap)
+        job.mark_ready(self._settle_from_files(dict(row), snap))
 
     def _listed_evidence(self, row, attempt):
         """Read one pinned submission. Only Nu candidates need the sealed metrics."""
@@ -1273,6 +1311,8 @@ class HistoryStore:
         preflight_warnings: Any = None,
         parent_job_id: str | None = None,
         parent_row_version: int | None = None,
+        cpu_limit: int | None = None,
+        compute_meta: dict | None = None,
     ) -> dict[str, Any]:
         req_id = _require_uuid(request_id, 'params.request_id')
         if kind not in ('full', 'resume'):
@@ -1300,16 +1340,24 @@ class HistoryStore:
             if g_summary and isinstance(g_summary.get('actual_shape'), list):
                 actual_shape = [int(x) for x in g_summary['actual_shape']]
             else:
-                s = canon_cfg['solver']
+                s = canon_res['solver']
                 actual_shape = [s['Nx'], s['Ny'], s['Nz']] if dim == 3 else [s['Nx'], s['Ny']]
-
-            req_digest = _full_request_digest(canon_cfg, canon_res, clean_source)
 
             existing = conn.execute('SELECT * FROM attempts WHERE request_id = ? OR idempotency_key = ?', (req_id, idempotency_key)).fetchone()
             if existing is not None:
-                if existing['request_digest'] != req_digest:
+                frozen = self._retry_resources(conn, existing, 'run.full')
+                if ((cpu_limit is not None or compute_meta is not None)
+                        and (type(cpu_limit) is not int or not valid_meta(compute_meta)
+                             or cpu_limit != frozen['cpu_limit'] or compute_meta != frozen['compute_meta'])):
+                    raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit resources differ.')
+                if existing['request_digest'] != _full_request_digest(canon_cfg, canon_res, clean_source, **frozen):
                     raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit request_id has different arguments.')
                 return self._existing_submit_reply(service, existing)
+
+            cpu_limit, compute_meta = freeze_compute(service, canon_res, cpu_limit, compute_meta)
+            interval = DESKTOP_CHECKPOINT_INTERVAL_S
+            frozen = dict(cpu_limit=cpu_limit, checkpoint_interval_s=interval, compute_meta=compute_meta)
+            req_digest = _full_request_digest(canon_cfg, canon_res, clean_source, **frozen)
 
             # Reserve job UUID and entry number before creating job files or spawning.
             job_id = str(uuid4())
@@ -1341,7 +1389,7 @@ class HistoryStore:
                 ) VALUES (?, ?, NULL, ?, 1, ?, ?, ?, ?, 'run.full', ?, ?, 'pending', ?, ?, ?)''',
                 (
                     job_id, job_id, number, req_id, idempotency_key, req_digest,
-                    self.session_id, DESKTOP_CPU_LIMIT, DESKTOP_CHECKPOINT_INTERVAL_S,
+                    self.session_id, cpu_limit, interval,
                     now, now, fp_json,
                 ),
             )
@@ -1352,11 +1400,12 @@ class HistoryStore:
             run_args = {
                 'config': canon_res,
                 'output_dir': str(out_dir),
-                'checkpoint_interval_s': DESKTOP_CHECKPOINT_INTERVAL_S,
+                'checkpoint_interval_s': interval,
             }
-            job, created = service.store.accept(idempotency_key, 'run.full', run_args, DESKTOP_CPU_LIMIT, job_id=job_id)
+            job, created = service.store.accept(idempotency_key, 'run.full', run_args, cpu_limit, job_id=job_id,
+                                                compute_meta=compute_meta, attempt_no=1)
             publish(job.directory / 'history.json', {
-                'format': RECORD_FORMAT,
+                'format': RECORD_FORMAT, **frozen,
                 'number': number,
                 'root_job_id': job_id,
                 'job_id': job_id,
@@ -1391,14 +1440,12 @@ class HistoryStore:
         # kind == 'resume'
         p_jid = _require_uuid(parent_job_id, 'params.parent_job_id')
         p_ver = _require_pos_int(parent_row_version, 'params.parent_row_version')
-        digest_payload = {
-            'kind': 'resume', 'parent_job_id': p_jid,
-            'cpu_limit': DESKTOP_CPU_LIMIT, 'checkpoint_interval_s': DESKTOP_CHECKPOINT_INTERVAL_S,
-        }
-        req_digest = hashlib.sha256(compact(digest_payload).encode('utf-8')).hexdigest()
+        if cpu_limit is not None or compute_meta is not None:
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'A resume inherits its original compute resources.')
         existing = conn.execute('SELECT * FROM attempts WHERE request_id = ? OR idempotency_key = ?', (req_id, idempotency_key)).fetchone()
         if existing is not None:
-            if existing['request_digest'] != req_digest:
+            frozen = self._retry_resources(conn, existing, 'run.resume')
+            if existing['request_digest'] != _resume_digest(p_jid, **frozen):
                 raise ProtocolError(-32000, 'job.idempotency_conflict', 'The resume request_id has different arguments.')
             return self._existing_submit_reply(service, existing)
 
@@ -1411,6 +1458,10 @@ class HistoryStore:
             entry = conn.execute('SELECT * FROM entries WHERE number = ?', (parent['number'],)).fetchone()
             parent_rec = _read_bounded_json(self.root, self.job_dir(parent['session_id'], p_jid) / 'history.json')
             self._verify_record_binding(conn, entry, parent, parent_rec, jid=p_jid)
+            frozen = _inherited(parent_rec)
+            cpu_limit, interval = frozen['cpu_limit'], frozen['checkpoint_interval_s']
+            compute_meta = frozen['compute_meta']
+            req_digest = _resume_digest(p_jid, **frozen)
             parent_ckpt = self.run_output_dir(parent['session_id'], parent['request_id']) / 'checkpoint.h5'
             _ensure_local_subtree(self.root, parent_ckpt)
 
@@ -1444,7 +1495,7 @@ class HistoryStore:
                 (
                     job_id, root_job_id, p_jid, number, next_attempt,
                     req_id, idempotency_key, req_digest, self.session_id,
-                    DESKTOP_CPU_LIMIT, DESKTOP_CHECKPOINT_INTERVAL_S, now, now, fp_json,
+                    cpu_limit, interval, now, now, fp_json,
                 ),
             )
             self._bump_revision(conn)
@@ -1453,11 +1504,12 @@ class HistoryStore:
             run_args = {
                 'checkpoint_file': str(parent_ckpt),
                 'output_dir': str(out_dir),
-                'checkpoint_interval_s': DESKTOP_CHECKPOINT_INTERVAL_S,
+                'checkpoint_interval_s': interval,
             }
-            job, created = service.store.accept(idempotency_key, 'run.resume', run_args, DESKTOP_CPU_LIMIT, job_id=job_id)
+            job, created = service.store.accept(idempotency_key, 'run.resume', run_args, cpu_limit, job_id=job_id,
+                                                compute_meta=compute_meta, attempt_no=next_attempt)
             publish(job.directory / 'history.json', {
-                'format': RECORD_FORMAT,
+                'format': RECORD_FORMAT, **frozen,
                 'number': number,
                 'root_job_id': root_job_id,
                 'job_id': job_id,
@@ -1489,6 +1541,15 @@ class HistoryStore:
                 'attempt_no': next_attempt,
                 'created': created,
             }
+
+    def _retry_resources(self, conn, attempt, route):
+        if attempt['route'] != route:
+            raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submission route differs.')
+        jid = attempt['job_id']
+        rec = _read_bounded_json(self.root, self.job_dir(attempt['session_id'], jid) / 'history.json')
+        entry = conn.execute('SELECT * FROM entries WHERE number = ?', (attempt['number'],)).fetchone()
+        self._verify_record_binding(conn, entry, attempt, rec, jid=jid)
+        return _resources(rec)
 
     def _existing_submit_reply(self, service: Any, row: sqlite3.Row) -> dict[str, Any]:
         job_id = row['job_id']
@@ -1631,6 +1692,60 @@ class HistoryStore:
             'index_revision': rev,
         }
 
+    def _verify_chain(self, conn, attempt, rec, config, resolved, source):
+        """Check the submission and each parent against the accepted executable job."""
+        root_id = attempt['root_job_id']
+        number = attempt['number']
+        inherited = _inherited(rec)
+        while True:
+            jid = attempt['job_id']
+            folder = self.job_dir(attempt['session_id'], jid)
+            with ExitStack() as pins:
+                _pin_members(pins, self.root, self._root_final_path, folder, ('history.json', 'job.json'))
+                disk = _read_bounded_json(self.root, folder / 'history.json')
+                job = _read_bounded_json(self.root, folder / 'job.json')
+            if rec is not None and compact(rec) != compact(disk):
+                raise ProtocolError(-32000, 'history.invalid', 'Submission evidence changed.', job_id=jid)
+            rec = disk
+            frozen = _resources(rec)
+            keys = ('job_id', 'parent_job_id', 'root_job_id', 'number', 'attempt_no', 'request_id',
+                    'idempotency_key', 'request_digest', 'session_id', 'route')
+            if (any(k not in rec or type(rec[k]) is not type(attempt[k]) or rec[k] != attempt[k] for k in keys)
+                    or attempt['number'] != number or attempt['root_job_id'] != root_id
+                    or any(frozen[k] != attempt[k] for k in ('cpu_limit', 'checkpoint_interval_s'))
+                    or _inherited(rec) != inherited or rec['idempotency_key'] != 'run-' + rec['request_id']
+                    or rec.get('config') != config or rec.get('resolved') != resolved or rec.get('source') != source):
+                raise ProtocolError(-32000, 'history.invalid', 'Saved submission disagrees with its chain.', job_id=jid)
+
+            args = dict(output_dir=str(self.run_output_dir(rec['session_id'], rec['request_id'])),
+                        checkpoint_interval_s=frozen['checkpoint_interval_s'])
+            parent = None
+            if rec['route'] == 'run.full' and jid == root_id and rec['attempt_no'] == 1 and rec['parent_job_id'] is None:
+                digest = _full_request_digest(config, resolved, source, **frozen)
+                args['config'] = resolved
+            elif rec['route'] == 'run.resume' and jid != root_id:
+                parent = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (rec['parent_job_id'],)).fetchone()
+                if parent is None or parent['attempt_no'] >= rec['attempt_no']:
+                    raise ProtocolError(-32000, 'history.invalid', 'Invalid resume parent.', job_id=jid)
+                digest = _resume_digest(parent['job_id'], **frozen)
+                args['checkpoint_file'] = str(self.run_output_dir(parent['session_id'], parent['request_id']) / 'checkpoint.h5')
+            else:
+                raise ProtocolError(-32000, 'history.invalid', 'Invalid history route or root.', job_id=jid)
+
+            if (digest != rec['request_digest'] or not isinstance(job, dict)
+                    or job.get('format') != 'tm1_job_v1'
+                    or any(job.get(k) != rec[k] for k in ('route', 'job_id', 'idempotency_key'))
+                    or type(job.get('cpu_limit')) is not int or job['cpu_limit'] != frozen['cpu_limit']
+                    or compact(job.get('args')) != compact(args)
+                    or (rec['format'] == RECORD_FORMAT and (
+                        compact(job.get('compute_meta')) != compact(frozen['compute_meta'])
+                        or type(job.get('attempt_no')) is not int or job['attempt_no'] != rec['attempt_no']))
+                    or (rec['format'] == LEGACY_FORMAT and ('compute_meta' in job or 'attempt_no' in job))):
+                raise ProtocolError(-32000, 'history.invalid', 'Invalid job or request digest.', job_id=jid)
+            if parent is None:
+                return
+            attempt, rec = parent, None
+
     def _verify_record_binding(
         self,
         conn: sqlite3.Connection,
@@ -1642,7 +1757,7 @@ class HistoryStore:
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[float]]:
         """Validate history.json structure and cryptographic binding to authoritative SQLite attempt evidence."""
         if (not isinstance(rec, dict)
-                or rec.get('format') != RECORD_FORMAT
+                or rec.get('format') not in (RECORD_FORMAT, LEGACY_FORMAT)
                 or rec.get('job_id') != jid
                 or rec.get('root_job_id') != entry['root_job_id']
                 or rec.get('session_id') != attempt['session_id']
@@ -1691,45 +1806,7 @@ class HistoryStore:
                 job_id=jid,
             )
 
-        if attempt['route'] == 'run.full':
-            expected_digest = _full_request_digest(
-                canon_cfg,
-                canon_res,
-                clean_source,
-                cpu_limit=int(attempt['cpu_limit']),
-                checkpoint_interval_s=int(attempt['checkpoint_interval_s']),
-            )
-            if expected_digest != attempt['request_digest']:
-                raise ProtocolError(
-                    -32000, 'history.invalid',
-                    'Saved config, resolved settings, or source disagrees with recorded submission digest.',
-                    job_id=jid,
-                )
-        elif attempt['route'] == 'run.resume':
-            if rec.get('parent_job_id') != attempt['parent_job_id']:
-                raise ProtocolError(-32000, 'history.invalid', 'Saved resume parent_job_id disagrees with index.', job_id=jid)
-            root_attempt = conn.execute(
-                'SELECT * FROM attempts WHERE job_id = ?',
-                (entry['root_job_id'],),
-            ).fetchone()
-            if root_attempt is None or root_attempt['route'] != 'run.full':
-                raise ProtocolError(-32000, 'history.invalid', 'Root submission evidence missing for resumed attempt.', job_id=jid)
-            expected_root_digest = _full_request_digest(
-                canon_cfg,
-                canon_res,
-                clean_source,
-                cpu_limit=int(root_attempt['cpu_limit']),
-                checkpoint_interval_s=int(root_attempt['checkpoint_interval_s']),
-            )
-            if expected_root_digest != root_attempt['request_digest']:
-                raise ProtocolError(
-                    -32000, 'history.invalid',
-                    'Inherited parameters disagree with root submission digest.',
-                    job_id=jid,
-                )
-        else:
-            raise ProtocolError(-32000, 'history.invalid', 'Unsupported history attempt route.', job_id=jid)
-
+        self._verify_chain(conn, attempt, rec, canon_cfg, canon_res, clean_source)
         return canon_cfg, canon_res, clean_source, inlets
 
     def parameters(self, *, job_id: str, row_version: int) -> dict[str, Any]:
@@ -1929,6 +2006,8 @@ class HistoryStore:
                     return deny('fingerprint.digest', reason=_DIFFERENT)
             field = 'history.config'
             _, resolved, _, _ = self._verify_record_binding(conn, entry, attempt, rec, jid=jid)
+            if attempt['cpu_limit'] > available_threads():
+                return deny('cpu_limit', reason='当前可用线程不足，已保留暂停点。')
             summary = rec['terminal_summary']
             field = 'terminal.state'
             if summary['state'] != 'paused' or _read_bounded_json(self.root, folder / 'terminal.json')['state'] != 'paused':
@@ -1959,6 +2038,10 @@ class HistoryStore:
                     return deny('tampered.' + key)
             field = 'run.state'
             run = _read_bounded_json(self.root, out / 'run.json')
+            if (type(run.get('requested_cpu_threads')) is not int
+                    or run['requested_cpu_threads'] != attempt['cpu_limit']
+                    or run.get('checkpoint_interval_s') != attempt['checkpoint_interval_s']):
+                return deny('run.resources')
             if run['state'] != 'paused':
                 return deny(field)
             for key in ('case_id', 'run_id'):
@@ -2022,19 +2105,34 @@ class HistoryStore:
                     if not jdir.is_dir() or _is_reparse_or_symlink(jdir) or _UUID_RE.fullmatch(jdir.name) is None:
                         continue
                     hpath = jdir / 'history.json'
-                    if hpath.is_file() and not _is_reparse_or_symlink(hpath):
-                        try:
+                    if hpath.exists() or _is_reparse_or_symlink(hpath):
+                        with ExitStack() as pins:
+                            _pin_members(pins, self.root, self._root_final_path, jdir, ('history.json', 'job.json'))
                             rec = _read_bounded_json(self.root, hpath)
-                            if isinstance(rec, dict) and rec.get('format') == RECORD_FORMAT and rec.get('job_id') == jdir.name:
-                                records.append(rec)
-                            else:
-                                skipped += 1
-                        except Exception:
-                            skipped += 1
+                        _resources(rec)
+                        if (rec.get('job_id') != jdir.name or rec.get('session_id') != sdir.name
+                                or type(rec.get('number')) is not int or rec['number'] < 1
+                                or type(rec.get('attempt_no')) is not int or rec['attempt_no'] < 1):
+                            raise ProtocolError(-32000, 'history.invalid', 'Invalid history record identity.')
+                        _require_uuid(rec.get('root_job_id'), 'root_job_id')
+                        _require_uuid(rec.get('request_id'), 'request_id')
+                        records.append(rec)
                     vpath = jdir / 'visibility.json'
                     parsed_vis = _read_visibility_file(self.root, vpath, jdir.name)
                     if parsed_vis is not None:
                         vis_map[jdir.name] = parsed_vis
+
+        if self._conn is not None:
+            prior = {row['job_id']: row for row in self._conn.execute('SELECT * FROM attempts')}
+            for rec in records:
+                row = prior.pop(rec['job_id'], None)
+                if row is not None:
+                    entry = self._conn.execute('SELECT * FROM entries WHERE number = ?', (row['number'],)).fetchone()
+                    if entry is None:
+                        raise ProtocolError(-32000, 'history.invalid', 'Missing history entry.')
+                    self._verify_record_binding(self._conn, entry, row, rec, jid=rec['job_id'])
+            if prior:
+                raise ProtocolError(-32000, 'history.invalid', 'A recorded submission is missing. The index was preserved.')
 
         # Group by logical number preserving original numbering and verify ALL visibility evidence
         # BEFORE creating or replacing the database so conflicts leave the prior DB untouched.
@@ -2074,9 +2172,7 @@ class HistoryStore:
                     s = cfg['solver']
                     shape = [s['Nx'], s['Ny'], s['Nz']] if dim == 3 else [s['Nx'], s['Ny']]
                 src = root_rec['source']
-                src_ref = src.get('id', src.get('label', '')) if src.get('kind') == 'template' else (
-                    f"#{src['number']}" if src.get('kind') == 'history' else src.get('label', '')
-                )
+                _, src_ref = _sanitize_source(src)
 
                 current_job_id = root_id
                 last_paused_job_id = None
@@ -2086,6 +2182,7 @@ class HistoryStore:
                 updated_utc = root_rec['created_utc']
 
                 for rec in group:
+                    frozen = _resources(rec)
                     tsum = rec.get('terminal_summary') or {}
                     st = tsum.get('state') or 'interrupted'
                     if st == 'completed':
@@ -2116,7 +2213,7 @@ class HistoryStore:
                         (
                             rec['job_id'], root_id, rec.get('parent_job_id'), num, int(rec['attempt_no']),
                             rec['request_id'], rec['idempotency_key'], rec['request_digest'], rec['session_id'],
-                            rec['route'], DESKTOP_CPU_LIMIT, DESKTOP_CHECKPOINT_INTERVAL_S, st,
+                            rec['route'], frozen['cpu_limit'], frozen['checkpoint_interval_s'], st,
                             rec['created_utc'], updated_utc, tsum.get('case_id'), tsum.get('run_id'),
                             tsum.get('result_id'), tsum.get('result_sha256'),
                             compact(tsum['checkpoint_meta']) if tsum.get('checkpoint_meta') is not None else None,
@@ -2140,6 +2237,10 @@ class HistoryStore:
                         entry_state, int(hidden), rver, compact(latest_fp),
                     ),
                 )
+                entry = new_conn.execute('SELECT * FROM entries WHERE number = ?', (num,)).fetchone()
+                for rec in group:
+                    attempt = new_conn.execute('SELECT * FROM attempts WHERE job_id = ?', (rec['job_id'],)).fetchone()
+                    self._verify_record_binding(new_conn, entry, attempt, rec, jid=rec['job_id'])
             new_conn.execute('COMMIT')
             new_conn.close()
         except Exception:

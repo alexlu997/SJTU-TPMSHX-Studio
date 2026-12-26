@@ -290,6 +290,9 @@ class Service:
         command.extend(('worker', '--job-child', str(job.directory)))
         group = None
         try:
+            if self.history is not None:
+                from .compute_settings import require_capacity
+                require_capacity(job.record['cpu_limit'])
             if os.name == 'nt':
                 group = WindowsJob()
                 options = dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **group.popen_options())
@@ -298,10 +301,11 @@ class Service:
             with (job.directory / 'child.log').open('ab') as log:
                 process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                                            bufsize=0, close_fds=True, **options)
-        except OSError as error:
+        except (OSError, ProtocolError) as error:
             if group is not None:
                 group.close()
-            outcome = failed('failed', 'worker.child_start_failed', str(error))
+            code = error.data['code'] if isinstance(error, ProtocolError) else 'worker.child_start_failed'
+            outcome = failed('failed', code, str(error))
             job.event('state', dict(outcome, ended_utc=utc_now(), exit_code=None))
             self._record_settled(job)
             return
@@ -348,6 +352,9 @@ class Service:
         elif method == 'child.event':
             if job.state != 'running' or params['type'] in ('state', 'control'):
                 child.close_input()
+                return
+            if params['type'] == 'runtime':
+                job.runtime_update(params['data'])
                 return
             self.notify(job.event(params['type'], params['data']))
 
