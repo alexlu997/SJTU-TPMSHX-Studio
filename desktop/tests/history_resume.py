@@ -111,6 +111,8 @@ def initial(ui, report):
     assert {x['direction'] for x in report['cases'] if x['dim'] == 3} >= {4, 5}
     # Keep a longer solve for cancellation, process termination and a second pause.
     ui.air()
+    ui.js("document.querySelectorAll('.counts input').forEach((e,i)=>edit(e,[128,36,36][i]))")
+    ui.until("text('footer').includes('128 × 36 × 36')&&button('开始计算')")
     job, _ = ui.solve()
     prompt(ui, RUNNING, report)
     ui.js("click('暂停')")
