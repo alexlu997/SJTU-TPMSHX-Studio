@@ -1,4 +1,4 @@
-#include "kernel_timer.hpp"
+#include "tpmshx/kernel_timer.hpp"
 #include "thermal/model_h_system.hpp"
 #include "linalg/simd_kernels.hpp"
 #include "tpmshx/fluid_properties.hpp"
@@ -744,14 +744,8 @@ Eigen::VectorXd CoupledModelHSystem::pack_residual(const PhysicalHeatLedger& led
 void CoupledModelHSystem::assemble_exact_jacobian(TemperatureStateView t) {
     TPMSHX_TIMER(assemble_exact_jacobian);
     ensure_base_matrix();
-    const std::size_t total_nnz = base_sou_values_.size();
-    if (pool_.thread_count() > 1 && total_nnz >= 65536) {
-        pool_.parallel_for(0, total_nnz, 16384, [&](std::size_t lo, std::size_t hi) {
-            std::copy_n(base_sou_values_.data() + lo, hi - lo, active_sou_.valuePtr() + lo);
-        });
-    } else {
-        std::copy_n(base_sou_values_.data(), total_nnz, active_sou_.valuePtr());
-    }
+    const auto* offsets = active_sou_.outerIndexPtr();
+    auto* values = active_sou_.valuePtr();
     const CoupledSideView* sides[]{&side_a_, &side_b_};
     const ArrayView<const double> temps[]{
         {t.a.data, t.a.size},
@@ -770,6 +764,9 @@ void CoupledModelHSystem::assemble_exact_jacobian(TemperatureStateView t) {
                         const auto& side = *sides[s];
                         const auto& coeff = *side.cp;
                         const int row = dof_index(p, s);
+                        // Only fluid rows change. Reset each row before adding its derivatives.
+                        const int start = offsets[row];
+                        std::copy_n(base_sou_values_.data() + start, offsets[row + 1] - start, values + start);
                         for (std::size_t axis = 0; axis < 3; ++axis) {
                             for (std::size_t sf = 0; sf < 2; ++sf) {
                                 auto fc = c;

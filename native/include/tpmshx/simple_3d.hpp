@@ -39,6 +39,7 @@ struct Simple3DControl {
     void* context = nullptr;
     std::size_t cpu_threads = 1;
     bool consistent_pressure_coupling = false;
+    std::size_t reduction_partitions = 0;
 };
 
 struct Simple3DResult {

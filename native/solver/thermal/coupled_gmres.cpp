@@ -330,20 +330,11 @@ GmresStepOutcome solve_coupled_gmres(
         int k = 0;
         for (; k < cycle_limit; ++k) {
             apply_precond(V.col(k).data(), z);
-            if (!fast_all_finite(z.data(), n_sz, pool)) {
-                // Non-finite preconditioner back-substitution always fails at once.
+            const bool finite = use_fgmres
+                ? fast_scale_copy_finite(Z.col(k).data(), z.data(), 1., n_sz, pool)
+                : fast_all_finite(z.data(), n_sz, pool);
+            if (!finite) {
                 throw std::domain_error("nonfinite coupled model-h preconditioner solve");
-            }
-            if (use_fgmres) {
-                if (pool && pool->thread_count() > 1 && n >= 32768) {
-                    double* zk = Z.col(k).data();
-                    const double* zp = z.data();
-                    pool->parallel_for(0, n_sz, 8192, [&](std::size_t lo, std::size_t hi) {
-                        std::copy_n(zp + lo, hi - lo, zk + lo);
-                    });
-                } else {
-                    Z.col(k) = z;
-                }
             }
             apply_a(z, w);
 

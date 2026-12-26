@@ -1,4 +1,4 @@
-#include "kernel_timer.hpp"
+#include "tpmshx/kernel_timer.hpp"
 #include "drivers/full_3d_internal.hpp"
 #include "tpmshx/port_check.hpp"
 #include "tpmshx/model_coefficients.hpp"
@@ -16,15 +16,16 @@ Values to_solver(const GridView& real, const Full3DSide& side, ArrayView<const d
     const auto rn = shape(real);
     const std::array<std::size_t, 3> sn{rn[side.solver_axes[0]], rn[side.solver_axes[1]], rn[side.solver_axes[2]]};
     Values out(field.size);
-    for (std::size_t i = 0; i < sn[0]; ++i)
-        for (std::size_t j = 0; j < sn[1]; ++j)
-            for (std::size_t k = 0; k < sn[2]; ++k) {
-                std::array<std::size_t, 3> p{};
-                p[side.solver_axes[0]] = i;
-                p[side.solver_axes[1]] = (side.direction % 2 ? sn[1] - 1 - j : j);
-                p[side.solver_axes[2]] = k;
-                out[index(sn, i, j, k)] = field[index(rn, p)];
-            }
+    const std::array<std::size_t, 3> stride{rn[1] * rn[2], rn[2], 1};
+    const auto di = stride[side.solver_axes[0]], dj = stride[side.solver_axes[1]], dk = stride[side.solver_axes[2]];
+    for (std::size_t i = 0; i < sn[0]; ++i) {
+        for (std::size_t j = 0; j < sn[1]; ++j) {
+            const auto r = i * di + (side.direction % 2 ? sn[1] - 1 - j : j) * dj;
+            const auto q = (i * sn[1] + j) * sn[2];
+            if (dk == 1) std::copy_n(field.data + r, sn[2], out.data() + q);
+            else for (std::size_t k = 0; k < sn[2]; ++k) out[q + k] = field[r + k * dk];
+        }
+    }
     return out;
 }
 
@@ -35,15 +36,16 @@ Values to_real(const GridView& real, const Full3DSide& side, ArrayView<const dou
     if (staggered_axis >= 0) ++rn[side.solver_axes[static_cast<std::size_t>(staggered_axis)]];
     const std::array<std::size_t, 3> sn{rn[side.solver_axes[0]], rn[side.solver_axes[1]], rn[side.solver_axes[2]]};
     Values out(field.size);
-    for (std::size_t i = 0; i < sn[0]; ++i)
-        for (std::size_t j = 0; j < sn[1]; ++j)
-            for (std::size_t k = 0; k < sn[2]; ++k) {
-                std::array<std::size_t, 3> p{};
-                p[side.solver_axes[0]] = i;
-                p[side.solver_axes[1]] = (side.direction % 2 ? sn[1] - 1 - j : j);
-                p[side.solver_axes[2]] = k;
-                out[index(rn, p)] = sign * field[index(sn, i, j, k)];
-            }
+    const std::array<std::size_t, 3> stride{rn[1] * rn[2], rn[2], 1};
+    const auto di = stride[side.solver_axes[0]], dj = stride[side.solver_axes[1]], dk = stride[side.solver_axes[2]];
+    for (std::size_t i = 0; i < sn[0]; ++i) {
+        for (std::size_t j = 0; j < sn[1]; ++j) {
+            const auto r = i * di + (side.direction % 2 ? sn[1] - 1 - j : j) * dj;
+            const auto q = (i * sn[1] + j) * sn[2];
+            if (dk == 1 && sign == 1.) std::copy_n(field.data + q, sn[2], out.data() + r);
+            else for (std::size_t k = 0; k < sn[2]; ++k) out[r + k * dk] = sign * field[q + k];
+        }
+    }
     return out;
 }
 
@@ -222,6 +224,7 @@ void bootstrap(const Full3DSide& a, const Full3DFlowState& geometry, Full3DFlowS
         controls.context = parent.context;
         controls.ordering = count >= 16384 ? Simple3DOrdering::red_black : Simple3DOrdering::natural;
         controls.cpu_threads = parent.cpu_threads;
+        controls.reduction_partitions = parent.reduction_partitions;
         controls.consistent_pressure_coupling = parent.consistent_pressure_coupling;
         if (controls.ideal_gas && controls.massflux_inlet) coarse.capture_massflux_target(view(c.fixed_inlet_massflux));
         trace.levels[level_index].child_selected = count > bootstrap_auto_cell_threshold;
@@ -433,6 +436,8 @@ Simple3DControl FlowRun::call_control(std::size_t s, std::size_t cap, const Full
     c.cpu_threads = (input.solve_b && !sequential_large_flow())
         ? std::max<std::size_t>(1, total_threads / 2)
         : total_threads;
+    // Pair the flow solves without changing the full-budget reduction tree.
+    if (large_flow()) c.reduction_partitions = total_threads;
     return c;
 }
 

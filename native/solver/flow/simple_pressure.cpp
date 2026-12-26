@@ -384,7 +384,7 @@ void detail::correct_simple_pressure_unchecked(int dimension, const GridView& g,
                              ArrayView<double> pressure, ArrayView<const double> correction,
                              SimpleFacesView<double> velocity, SimpleFacesView<const double> d,
                              ArrayView<const double> rho, ArrayView<const double> eps, double alpha_p,
-                             ThreadPool* pool) {
+                             ThreadPool* pool, double* saved_correction) {
     const std::size_t sx = g.ny * g.nz, sy = g.nz;
     auto run_range = [&](std::size_t i_lo, std::size_t i_hi) {
         for (std::size_t i = i_lo; i < i_hi; ++i) {
@@ -394,6 +394,7 @@ void detail::correct_simple_pressure_unchecked(int dimension, const GridView& g,
                 const std::size_t pz_base = (i * g.ny + j) * (sy + 1);
                 for (std::size_t k = 0; k < g.nz; ++k) {
                     const auto p = base + k;
+                    if (saved_correction) saved_correction[p] = correction[p];
                     if (!(j + 1 == g.ny && b.outlet_open[i * sy + k])) {
                         pressure[p] = finite(pressure[p] + alpha_p * correction[p]);
                     }

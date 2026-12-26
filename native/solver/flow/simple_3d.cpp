@@ -1,4 +1,4 @@
-#include "kernel_timer.hpp"
+#include "tpmshx/kernel_timer.hpp"
 #include "tpmshx/simple_3d.hpp"
 #include "tpmshx/model_coefficients.hpp"
 #include "tpmshx/simple_momentum.hpp"
@@ -99,7 +99,7 @@ double diffusion_conductance_right(double a,double b,double dl,double dr) {
 }
 struct Transport { double de,dw,dn,ds,dt,db,fe,fw,fn,fs,ft,fb; };
 struct Equation { double diagonal,rhs,compensation,predictor_diagonal,base_diagonal; };
-template <bool UniformEps>
+template <bool UniformEps, bool FirstOrder = false>
 struct Kernel {
     const GridView& g;const Simple3DMaterialView& m;const Simple3DBoundaryView& b;Simple3DStateView s;
     const int nx,ny,nz;const bool sou;
@@ -263,7 +263,7 @@ struct Kernel {
         const double drag=(speed<1e-10?ml/permeability:std::fma(rl*cf,speed,ml/permeability))*volume;
         const double base=((((((std::max(t.fe,0.)+t.de)+(t.dw+std::max(-t.fw,0.)))+std::max(t.fn,0.))+t.ds)+std::max(-t.fs,0.))+t.dn)+(((t.dt+std::max(t.ft,0.))+t.db)+std::max(-t.fb,0.));
         Equation e{base+drag,row_rhs(t,i+1<nx?u(i+1,j,k):0.,u(i-1,j,k),j<ny-1?u(i,j+1,k):0.,j>0?u(i,j-1,k):0.,k<nz-1?u(i,j,k+1):0.,k>0?u(i,j,k-1):0.,s.pressure[c(i-1,j,k)]-s.pressure[c(i,j,k)],g.dy[j]*g.dz[k]),0.,0.,base};
-        if (sou) {
+        if (!FirstOrder && sou) {
             e.rhs+=sou_axis(u(std::max(i-2,0),j,k),u(std::max(i-1,0),j,k),u(i,j,k),u(std::min(i+1,nx),j,k),u(std::min(i+2,nx),j,k),
                 i>2,i>1 && i+1<nx,i+2<=nx,i>1,t.fw,t.fe,g.dx,i,true)
                 +sou_axis(u(i,std::max(j-2,0),k),u(i,std::max(j-1,0),k),u(i,j,k),u(i,std::min(j+1,ny-1),k),u(i,std::min(j+2,ny-1),k),
@@ -273,7 +273,7 @@ struct Kernel {
         }
         if (predictor) {
             e.compensation=std::max(((t.fw+t.fs)-((t.fe+t.fn)+t.ft))+t.fb,0.);
-            if (sou) e.compensation+=sou_bound(u(std::max(i-1,0),j,k),u(i,j,k),u(std::min(i+1,nx),j,k),
+            if (!FirstOrder && sou) e.compensation+=sou_bound(u(std::max(i-1,0),j,k),u(i,j,k),u(std::min(i+1,nx),j,k),
                 i>1,i>1 && i+1<nx,t.fw,t.fe,g.dx,i,true)
                 +sou_bound(u(i,std::max(j-1,0),k),u(i,j,k),u(i,std::min(j+1,ny-1),k),
                 j>0 && j<ny-1,j>0 && j<ny-1,t.fs,t.fn,g.dy,j,false)
@@ -294,7 +294,7 @@ struct Kernel {
         const double drag=(speed<1e-10?ml/permeability:std::fma(rl*cf,speed,ml/permeability))*volume;
         const double base=(((std::max(t.fe,0.)+t.de)+(t.dw+std::max(-t.fw,0.)))+std::max(t.ft,0.)+std::max(-t.fb,0.))+((((t.dn+std::max(t.fn,0.))+t.ds)+std::max(-t.fs,0.))+t.dt+t.db);
         Equation e{base+drag,row_rhs_v(t,i<nx-1?v(i+1,j,k):0.,i>0?v(i-1,j,k):0.,v(i,j+1,k),v(i,j-1,k),k<nz-1?v(i,j,k+1):0.,k>0?v(i,j,k-1):0.,s.pressure[c(i,j-1,k)]-s.pressure[c(i,j,k)],g.dx[i]*g.dz[k]),0.,0.,base};
-        if (sou) {
+        if (!FirstOrder && sou) {
             e.rhs+=sou_axis(v(std::max(i-2,0),j,k),v(std::max(i-1,0),j,k),v(i,j,k),v(std::min(i+1,nx-1),j,k),v(std::min(i+2,nx-1),j,k),
                 i>1,i>0 && i<nx-1,i<nx-2,i>0 && i<nx-1,t.fw,t.fe,g.dx,i,false)
                 +sou_axis(v(i,std::max(j-2,0),k),v(i,std::max(j-1,0),k),v(i,j,k),v(i,std::min(j+1,ny),k),v(i,std::min(j+2,ny),k),
@@ -304,7 +304,7 @@ struct Kernel {
         }
         if (predictor) {
             e.compensation=std::max(((t.fw+t.fs)-((t.fe+t.fn)+t.ft))+t.fb,0.);
-            if (sou) e.compensation+=sou_bound(v(std::max(i-1,0),j,k),v(i,j,k),v(std::min(i+1,nx-1),j,k),
+            if (!FirstOrder && sou) e.compensation+=sou_bound(v(std::max(i-1,0),j,k),v(i,j,k),v(std::min(i+1,nx-1),j,k),
                 i>0 && i<nx-1,i>0 && i<nx-1,t.fw,t.fe,g.dx,i,false)
                 +sou_bound(v(i,std::max(j-1,0),k),v(i,j,k),v(i,std::min(j+1,ny),k),
                 j>1,j>1,t.fs,t.fn,g.dy,j,true)
@@ -325,7 +325,7 @@ struct Kernel {
         const double drag=(speed<1e-10?ml/permeability:std::fma(rl*cf,speed,ml/permeability))*volume;
         const double base=((((std::max(t.fe,0.)+t.de)+(t.dw+std::max(-t.fw,0.)))+t.dn)+(((std::max(t.fn,0.)+t.ds)+std::max(-t.fs,0.))+t.dt))+((std::max(t.ft,0.)+t.db)+std::max(-t.fb,0.));
         Equation e{base+drag,row_rhs(t,i<nx-1?w(i+1,j,k):0.,i>0?w(i-1,j,k):0.,j<ny-1?w(i,j+1,k):0.,j>0?w(i,j-1,k):0.,w(i,j,k+1),w(i,j,k-1),s.pressure[c(i,j,k-1)]-s.pressure[c(i,j,k)],g.dx[i]*g.dy[j]),0.,0.,base};
-        if (sou) {
+        if (!FirstOrder && sou) {
             e.rhs+=sou_axis(w(std::max(i-2,0),j,k),w(std::max(i-1,0),j,k),w(i,j,k),w(std::min(i+1,nx-1),j,k),w(std::min(i+2,nx-1),j,k),
                 i>1,i>0 && i<nx-1,i<nx-2,i>0 && i<nx-1,t.fw,t.fe,g.dx,i,false)
                 +sou_axis(w(i,std::max(j-2,0),k),w(i,std::max(j-1,0),k),w(i,j,k),w(i,std::min(j+1,ny-1),k),w(i,std::min(j+2,ny-1),k),
@@ -335,7 +335,7 @@ struct Kernel {
         }
         if (predictor) {
             e.compensation=std::max(((t.fw+t.fs)-((t.fe+t.fn)+t.ft))+t.fb,0.);
-            if (sou) e.compensation+=sou_bound(w(std::max(i-1,0),j,k),w(i,j,k),w(std::min(i+1,nx-1),j,k),
+            if (!FirstOrder && sou) e.compensation+=sou_bound(w(std::max(i-1,0),j,k),w(i,j,k),w(std::min(i+1,nx-1),j,k),
                 i>0 && i<nx-1,i>0 && i<nx-1,t.fw,t.fe,g.dx,i,false)
                 +sou_bound(w(i,std::max(j-1,0),k),w(i,j,k),w(i,std::min(j+1,ny-1),k),
                 j>0 && j<ny-1,j>0 && j<ny-1,t.fs,t.fn,g.dy,j,false)
@@ -458,12 +458,14 @@ bool is_uniform_eps(ArrayView<const double> eps) {
 void run_predict(const GridView& g,const Simple3DMaterialView& m,const Simple3DBoundaryView& b,
                  Simple3DStateView s,bool sou,bool uniform_eps,ArrayView<const unsigned char> open,
                  double alpha,std::size_t sweeps,Simple3DOrdering order,bool consistent=false,ThreadPool* pool=nullptr) {
-    if (uniform_eps) Kernel<true>(g,m,b,s,sou).predict(open,alpha,sweeps,order,consistent,pool);
+    if (uniform_eps && !sou) Kernel<true, true>(g,m,b,s,false).predict(open,alpha,sweeps,order,consistent,pool);
+    else if (uniform_eps) Kernel<true>(g,m,b,s,sou).predict(open,alpha,sweeps,order,consistent,pool);
     else Kernel<false>(g,m,b,s,sou).predict(open,alpha,sweeps,order,consistent,pool);
 }
 SimpleMomentumResidual run_residual(const GridView& g,const Simple3DMaterialView& m,
                                     const Simple3DBoundaryView& b,Simple3DStateView s,
                                     bool sou,bool uniform_eps,ThreadPool* pool=nullptr) {
+    if (uniform_eps && !sou) return Kernel<true, true>(g,m,b,s,false).residual(pool);
     if (uniform_eps) return Kernel<true>(g,m,b,s,sou).residual(pool);
     return Kernel<false>(g,m,b,s,sou).residual(pool);
 }
@@ -697,7 +699,7 @@ bool Simple3DSolver::Impl::initialize() {
     auto& impl=*this;const auto& g=grid;auto& call=*active;
     const auto& m=call.material;auto s=call.state;
     const auto& control=call.control;auto& result=call.result;
-    impl.pool.resize(std::max<std::size_t>(1, control.cpu_threads));
+    impl.pool.resize(std::max<std::size_t>(1, control.cpu_threads), control.reduction_partitions);
     result.pressure_clip_hits=impl.pressure_clip_hits;
     if (!state_finite(m,s)) { nonfinite_result(result);return true; }
     positive(read(s.density),"density");positive(m.temperature,"temperature");
@@ -767,7 +769,7 @@ bool Simple3DSolver::Impl::step() {
         } catch (const std::domain_error&) { nonfinite_result(result);return true; }
         if (assembled_ok) {
             TPMSHX_TIMER(pressure);
-            result.linear=impl.pressure.solve_structured_3d(impl.structured_pressure,linear);
+            result.linear=impl.pressure.solve_structured_3d(impl.structured_pressure,linear,std::move(result.linear.x));
             solved_structured=result.linear.success;
         }
     }
@@ -778,17 +780,20 @@ bool Simple3DSolver::Impl::step() {
         result.linear=impl.pressure.solve(*system,linear);
     }
     if (!result.linear.success) { result.stop=SimpleStop::pressure_failure;return true; }
-    if (impl.pool.thread_count()>1 && result.linear.x.size()>=16384) {
-        impl.pool.parallel_for(0,result.linear.x.size(),8192,[&](std::size_t lo,std::size_t hi) {
-            std::copy_n(result.linear.x.data()+lo,hi-lo,s.pressure_correction.data+lo);
-        });
-    } else {
-        std::copy(result.linear.x.begin(),result.linear.x.end(),s.pressure_correction.data);
+    // The pressure solve succeeded. Publish its correction during the velocity sweep.
+    const auto& x = result.linear.x;
+    try {
+        TPMSHX_TIMER(correct);
+        detail::correct_simple_pressure_unchecked(3,g,velocity_boundary,s.pressure,{x.data(),x.size()},
+            mutable_velocities(s),corrections(s),read(s.density),m.epsilon,control.alpha_pressure,
+            &impl.pool,s.pressure_correction.data);
+    } catch (const std::domain_error&) {
+        std::copy(x.begin(),x.end(),s.pressure_correction.data);
+        result.linear.x.clear();
+        nonfinite_result(result);
+        return true;
     }
     result.linear.x.clear();
-    try { detail::correct_simple_pressure_unchecked(3,g,velocity_boundary,s.pressure,read(s.pressure_correction),mutable_velocities(s),
-        corrections(s),read(s.density),m.epsilon,control.alpha_pressure,&impl.pool); }
-    catch (const std::domain_error&) { nonfinite_result(result);return true; }
     if (control.ideal_gas) {
         impl.density(m,s,control);
         if (!finite(s.density,&impl.pool) || !finite(s.inlet_velocity)) { nonfinite_result(result);return true; }
@@ -914,7 +919,7 @@ void Simple3DSolver::restore_active(const Simple3DMaterialView& m,const Simple3D
     Simple3DSolver restored(impl.grid,impl.opening());
     restored.restore(saved.owner);
     restored.impl_->active=std::make_unique<Impl::Active>(m,b,s,control,saved);
-    restored.impl_->pool.resize(std::max<std::size_t>(1, control.cpu_threads));
+    restored.impl_->pool.resize(std::max<std::size_t>(1, control.cpu_threads), control.reduction_partitions);
     restored.impl_->phase=SimplePhase::active;
     for(std::size_t i=0;i<10;++i)
         std::copy(saved.fields[i].begin(),saved.fields[i].end(),fields[i].data);

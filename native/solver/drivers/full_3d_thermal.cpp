@@ -1,4 +1,4 @@
-#include "kernel_timer.hpp"
+#include "tpmshx/kernel_timer.hpp"
 #include "drivers/full_3d_internal.hpp"
 #include "tpmshx/port_check.hpp"
 #include "tpmshx/conservative_energy.hpp"
@@ -103,35 +103,74 @@ void ThermalRun::heat_transfer(std::size_t s, bool warm) {
         observation.raw_max = observation.re_max = observation.pr_max = observation.temperature_max = -std::numeric_limits<double>::infinity();
     }
     if (local) properties.prefetch_parallel(s, temperature[s], control.enthalpy.cpu_threads);
-    for (std::size_t p = 0; p < hv[s].size(); ++p) {
-        auto property = properties.inlet[s];
-        if (local) property = properties.sample(s, p, temperature[s]);
-        if (current_flow_pressure) {
-            const double absolute = result.flow[s].pressure_real[p];
-            property.rho = absolute / (model_coefficients::envelope_r_air * temperature[s][p]);
+    // Parallel lanes read the completed prefetch. EOS observations remain in scan order.
+    auto& pool = properties.pool;
+    const bool parallel = pool.thread_count() > 1 && !uses_co2_eos(a.fluid) && !observation.available;
+    auto compute = [&](std::size_t lo, std::size_t hi, RangeObservation& raw, RangeObservation& source) {
+        for (std::size_t p = lo; p < hi; ++p) {
+            auto property = properties.inlet[s];
+            if (local) property = parallel ? properties.sampled_values[s][p] : properties.sample(s, p, temperature[s]);
+            if (current_flow_pressure) {
+                const double absolute = result.flow[s].pressure_real[p];
+                property.rho = absolute / (model_coefficients::envelope_r_air * temperature[s][p]);
+            }
+            const double speed = std::abs(std::sqrt(velocity[0][p] * velocity[0][p] + velocity[1][p] * velocity[1][p]
+                                                    + velocity[2][p] * velocity[2][p])) + 1e-12;
+            const double re = property.rho * speed * geo.hydraulic_diameter[p] / property.mu;
+            observe_range_value(raw, re, p);
+            observe_range_value(source, std::max(re, 1.), p);
+            if (a.fluid == Fluid::co2) observe_range_value(pr_range, property.pr, p);
+            const double raw_nu = fluid_nusselt(a.fluid, input.topology, std::max(re, 1.), property.pr,
+                                                geo.cell_length[p], geo.hydraulic_diameter[p], a.sco2_nusselt_multiplier);
+            const double nu = std::max(raw_nu, nusselt_floor(a.fluid));
+            if (observation.available) {
+                observation.floor_cells += raw_nu < nusselt_floor(a.fluid);
+                observation.raw_min = std::min(observation.raw_min, raw_nu);
+                observation.raw_max = std::max(observation.raw_max, raw_nu);
+                observation.re_min = std::min(observation.re_min, re);
+                observation.re_max = std::max(observation.re_max, re);
+                observation.pr_min = std::min(observation.pr_min, property.pr);
+                observation.pr_max = std::max(observation.pr_max, property.pr);
+                observation.temperature_min = std::min(observation.temperature_min, temperature[s][p]);
+                observation.temperature_max = std::max(observation.temperature_max, temperature[s][p]);
+            }
+            const double value = geo.area_density[p] * (nu * property.k / geo.hydraulic_diameter[p]);
+            hv[s][p] = value * hv_ratio[s];
         }
-        const double speed = std::abs(std::sqrt(velocity[0][p] * velocity[0][p] + velocity[1][p] * velocity[1][p]
-                                                + velocity[2][p] * velocity[2][p])) + 1e-12;
-        const double re = property.rho * speed * geo.hydraulic_diameter[p] / property.mu;
-        observe_range_value(raw_range, re, p);
-        observe_range_value(source_range, std::max(re, 1.), p);
-        if (a.fluid == Fluid::co2) observe_range_value(pr_range, property.pr, p);
-        const double raw_nu = fluid_nusselt(a.fluid, input.topology, std::max(re, 1.), property.pr,
-                                            geo.cell_length[p], geo.hydraulic_diameter[p], a.sco2_nusselt_multiplier);
-        const double nu = std::max(raw_nu, nusselt_floor(a.fluid));
-        if (observation.available) {
-            observation.floor_cells += raw_nu < nusselt_floor(a.fluid);
-            observation.raw_min = std::min(observation.raw_min, raw_nu);
-            observation.raw_max = std::max(observation.raw_max, raw_nu);
-            observation.re_min = std::min(observation.re_min, re);
-            observation.re_max = std::max(observation.re_max, re);
-            observation.pr_min = std::min(observation.pr_min, property.pr);
-            observation.pr_max = std::max(observation.pr_max, property.pr);
-            observation.temperature_min = std::min(observation.temperature_min, temperature[s][p]);
-            observation.temperature_max = std::max(observation.temperature_max, temperature[s][p]);
+    };
+    if (parallel) {
+        const auto lanes = pool.thread_count();
+        std::vector<RangeObservation> raw(lanes, raw_range), source(lanes, source_range);
+        std::vector<std::exception_ptr> errors(lanes);
+        pool.parallel_for_chunks(0, hv[s].size(), 4096, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
+            try { compute(lo, hi, raw[lane], source[lane]); }
+            catch (...) { errors[lane] = std::current_exception(); }
+        });
+        // Combine one snapshot. Strict comparisons keep the first index on ties.
+        auto append = [](RangeObservation& all, const RangeObservation& part) {
+            if (part.have_finite) {
+                if (!all.have_finite || part.minimum < all.minimum) {
+                    all.minimum = part.minimum;
+                    all.minimum_index = part.minimum_index;
+                }
+                if (!all.have_finite || part.maximum > all.maximum) {
+                    all.maximum = part.maximum;
+                    all.maximum_index = part.maximum_index;
+                }
+                all.have_finite = true;
+            }
+            all.low += part.low;
+            all.high += part.high;
+            all.size += part.size;
+            all.nonfinite += part.nonfinite;
+        };
+        for (std::size_t lane = 0; lane < lanes; ++lane) {
+            if (errors[lane]) std::rethrow_exception(errors[lane]);
+            append(raw_range, raw[lane]);
+            append(source_range, source[lane]);
         }
-        const double value = geo.area_density[p] * (nu * property.k / geo.hydraulic_diameter[p]);
-        hv[s][p] = value * hv_ratio[s];
+    } else {
+        compute(0, hv[s].size(), raw_range, source_range);
     }
     merge_range_observation(result.range_observations, std::move(raw_range));
     merge_range_observation(result.range_observations, std::move(source_range));
@@ -148,7 +187,7 @@ Full3DThermalEvidence ThermalRun::prepare(bool warm, std::size_t outer) {
     const bool cc = cell_centered;
     if (warm) ranges.temperature(temperature, "main", "real-cell(x,y,z)-warm");
     for (std::size_t s = 0; s < 2; ++s) if (active(s)) e.pressure[s] = result.flow[s].pressure_real;
-    if (!true_h) properties.check_water(temperature, e.pressure);
+    if (!true_h) properties.check_water(temperature, e.pressure[0], e.pressure[1]);
     for (const auto& t : temperature) if (!finite(t)) throw std::domain_error("nonfinite full 3D thermal warm start");
     for (std::size_t s = 0; s < 2; ++s) {
         heat_transfer(s, warm);
@@ -431,7 +470,7 @@ bool ThermalRun::advance() {
         record.thermal_converged = r.stop == EnthalpyStop::converged;
         record.thermal_iterations = r.iterations;
         record.thermal_residual = r.residual;
-        properties.check_water(temperature, e.pressure);
+        properties.check_water(temperature, e.pressure[0], e.pressure[1]);
         for (const auto& t : temperature) if (!finite(t)) throw std::domain_error("nonfinite full 3D true-h return");
         ranges.temperature(temperature, "main", "real-cell(x,y,z)-return");
         for (std::size_t s = 0; s < 2; ++s)
@@ -496,7 +535,7 @@ bool ThermalRun::advance() {
     const bool startup = mode == Full3DThermalMode::model_h
         && (input.a.fluid == Fluid::water || input.b.fluid == Fluid::water) && record.outer_index == 0;
     try {
-        properties.check_water(temperature, e.pressure);
+        properties.check_water(temperature, e.pressure[0], e.pressure[1]);
         for (const auto& t : temperature) if (!finite(t)) throw std::domain_error("nonfinite full 3D thermal return");
     } catch (const WaterStateError& error) {
         if (!startup || !std::all_of(temperature.begin(), temperature.end(), finite)) throw;
@@ -569,15 +608,18 @@ void ThermalRun::evaluate_properties(std::size_t outer, bool defer_a_density,
         if ((s == 0 && !control.variable_rho_cp) || (s == 1 && !(control.variable_rho_cp && a.fluid == Fluid::air && active(s)))) mask |= 1;
         observations.property(s, "property", "property-refresh", "real-cell(x,y,z)", {g.nx, g.ny, g.nz}, view(temperature[s]), mask);
         properties.prefetch_parallel(s, temperature[s], control.enthalpy.cpu_threads);
-        for (std::size_t p = 0; p < temperature[s].size(); ++p) {
-            const auto property = properties.sample(s, p, temperature[s]);
-            next_conductivity[s][p] = epsilon(s)[p] * property.k + dispersion[s];
-            if (s == 0 && control.variable_rho_cp && a.fluid != Fluid::air) {
-                next_rho_cp[s][p] = defer_a_density ? property.cp : result.flow[s].density_real[p] * property.cp;
-            } else if (!(control.variable_rho_cp && a.fluid == Fluid::air && active(s))) {
-                next_rho_cp[s][p] = property.rho * property.cp;
+        properties.pool.parallel_for(0, temperature[s].size(), 8192, [&](std::size_t lo, std::size_t hi) {
+            for (std::size_t p = lo; p < hi; ++p) {
+                const auto property = properties.pool.thread_count() > 1
+                        ? properties.sampled_values[s][p] : properties.sample(s, p, temperature[s]);
+                next_conductivity[s][p] = epsilon(s)[p] * property.k + dispersion[s];
+                if (s == 0 && control.variable_rho_cp && a.fluid != Fluid::air) {
+                    next_rho_cp[s][p] = defer_a_density ? property.cp : result.flow[s].density_real[p] * property.cp;
+                } else if (!(control.variable_rho_cp && a.fluid == Fluid::air && active(s))) {
+                    next_rho_cp[s][p] = property.rho * property.cp;
+                }
             }
-        }
+        });
     }
 }
 

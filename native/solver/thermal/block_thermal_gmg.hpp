@@ -162,7 +162,7 @@ private:
     std::vector<SubdomainIlu0> subdomains_;
     Eigen::PartialPivLU<Eigen::MatrixXd> coarse_lu_;
     Eigen::VectorXd coarse_rhs_, coarse_sol_;
-    std::vector<double> res_buf_, rhs_buf_;
+    std::vector<double> res_buf_;
     std::vector<float> sou_vals_f32_;
     bool sou_vals_f32_ready_ = false;
     bool coarse_ready_ = false;

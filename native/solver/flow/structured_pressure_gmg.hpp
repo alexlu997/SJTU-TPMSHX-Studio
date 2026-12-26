@@ -1,5 +1,5 @@
 #pragma once
-#include "kernel_timer.hpp"
+#include "tpmshx/kernel_timer.hpp"
 
 #include "linalg/simd_kernels.hpp"
 #include "tpmshx/pressure_candidate.hpp"
@@ -280,10 +280,10 @@ public:
     }
 
     SolveOutcome solve_pcg_structured(const StructuredPressure3D& s, double tol,
-                                      std::size_t max_iters, ThreadPool& pool) {
+                                      std::size_t max_iters, ThreadPool& pool, std::vector<double> scratch = {}) {
         return solve_pcg_arrays(s.nx, s.ny, s.nz, s.diag.data(),
                                 s.cx.data(), s.cy.data(), s.cz.data(),
-                                s.pin_mask.data(), s.rhs, tol, max_iters, pool);
+                                s.pin_mask.data(), s.rhs, tol, max_iters, pool, std::move(scratch));
     }
 
 private:
@@ -291,8 +291,9 @@ private:
                                   const double* dp, const double* cx, const double* cy,
                                   const double* cz, const unsigned char* pin,
                                   const std::vector<double>& rhs, double tol,
-                                  std::size_t max_iters, ThreadPool& pool) {
+                                  std::size_t max_iters, ThreadPool& pool, std::vector<double> scratch = {}) {
         SolveOutcome out;
+        out.x = std::move(scratch);
         const std::size_t n = nx * ny * nz;
         out.x.assign(n, 0.);
 
@@ -326,8 +327,7 @@ private:
         bool has_prev = false;
 
         for (std::size_t it = 1; it <= max_iters; ++it) {
-            spmv_raw(nx, ny, nz, dp, cx, cy, cz, pin, p_buf_, ap_buf_, pool);
-            const double pAp = dot(p_buf_, ap_buf_, pool);
+            const double pAp = spmv_raw(nx, ny, nz, dp, cx, cy, cz, pin, p_buf_, ap_buf_, pool, true);
             if (!std::isfinite(pAp) || pAp <= 0.) {
                 out.iterations = it;
                 return out;
@@ -780,54 +780,67 @@ private:
             [](double u, double v) { return u + v; });
     }
 
-    static void spmv_raw(std::size_t nx, std::size_t ny, std::size_t nz,
+    static double spmv_raw(std::size_t nx, std::size_t ny, std::size_t nz,
                          const double* dp, const double* cx, const double* cy,
                          const double* cz, const unsigned char* pin,
                          const std::vector<double>& x, std::vector<double>& out,
-                         ThreadPool& pool) {
+                         ThreadPool& pool, bool quadratic = false) {
         TPMSHX_TIMER(pressure_spmv);
         const std::size_t n = nx * ny * nz, sx = ny * nz, sy = nz;
         const double* xp = x.data();
         double* op = out.data();
 
-        auto run_spmv = [&](std::size_t i_lo, std::size_t i_hi) {
-            for (std::size_t i = i_lo; i < i_hi; ++i) {
-                const bool has_w = i > 0, has_e = i + 1 < nx;
-                for (std::size_t j = 0; j < ny; ++j) {
-                    const bool has_s = j > 0, has_n = j + 1 < ny;
-                    const std::size_t base = (i * ny + j) * sy;
-                    // Fast interior k-line when not on the pinned outlet plane (j < ny - 1).
-                    if (j + 1 < ny && has_w && has_e && has_s && nz >= 3) {
-                        {
-                            const std::size_t p = base;
-                            op[p] = dp[p] * xp[p] - cx[p - sx] * xp[p - sx] - cx[p] * xp[p + sx]
-                                  - cy[p - sy] * xp[p - sy] - cy[p] * xp[p + sy] - cz[p] * xp[p + 1];
-                        }
-                        simd::pressure_spmv_line_f64(base, nz, sx, sy, dp, cx, cy, cz, xp, op);
-                        {
-                            const std::size_t p = base + nz - 1;
-                            op[p] = dp[p] * xp[p] - cx[p - sx] * xp[p - sx] - cx[p] * xp[p + sx]
-                                  - cy[p - sy] * xp[p - sy] - cy[p] * xp[p + sy] - cz[p - 1] * xp[p - 1];
-                        }
-                        continue;
-                    }
-                    for (std::size_t k = 0; k < nz; ++k) {
-                        const std::size_t p = base + k;
-                        if (pin[p]) { op[p] = 0.; continue; }
-                        double sum = dp[p] * xp[p];
-                        if (has_w) sum -= cx[p - sx] * xp[p - sx];
-                        if (has_e) sum -= cx[p] * xp[p + sx];
-                        if (has_s) sum -= cy[p - sy] * xp[p - sy];
-                        if (has_n) sum -= cy[p] * xp[p + sy];
-                        if (k > 0) sum -= cz[p - 1] * xp[p - 1];
-                        if (k + 1 < nz) sum -= cz[p] * xp[p + 1];
-                        op[p] = sum;
-                    }
+        auto line = [&](std::size_t i, std::size_t j) {
+            const bool has_w = i > 0, has_e = i + 1 < nx;
+            const bool has_s = j > 0, has_n = j + 1 < ny;
+            const std::size_t base = (i * ny + j) * sy;
+            // Fast interior k-line when not on the pinned outlet plane (j < ny - 1).
+            if (j + 1 < ny && has_w && has_e && has_s && nz >= 3) {
+                {
+                    const std::size_t p = base;
+                    op[p] = dp[p] * xp[p] - cx[p - sx] * xp[p - sx] - cx[p] * xp[p + sx]
+                          - cy[p - sy] * xp[p - sy] - cy[p] * xp[p + sy] - cz[p] * xp[p + 1];
                 }
+                simd::pressure_spmv_line_f64(base, nz, sx, sy, dp, cx, cy, cz, xp, op);
+                {
+                    const std::size_t p = base + nz - 1;
+                    op[p] = dp[p] * xp[p] - cx[p - sx] * xp[p - sx] - cx[p] * xp[p + sx]
+                          - cy[p - sy] * xp[p - sy] - cy[p] * xp[p + sy] - cz[p - 1] * xp[p - 1];
+                }
+                return;
             }
+            for (std::size_t k = 0; k < nz; ++k) {
+                const std::size_t p = base + k;
+                if (pin[p]) { op[p] = 0.; continue; }
+                double sum = dp[p] * xp[p];
+                if (has_w) sum -= cx[p - sx] * xp[p - sx];
+                if (has_e) sum -= cx[p] * xp[p + sx];
+                if (has_s) sum -= cy[p - sy] * xp[p - sy];
+                if (has_n) sum -= cy[p] * xp[p + sy];
+                if (k > 0) sum -= cz[p - 1] * xp[p - 1];
+                if (k + 1 < nz) sum -= cz[p] * xp[p + 1];
+                op[p] = sum;
+            }
+        };
+        const auto chunks = std::min(pool.reduction_partitions(), n / 8192);
+        // Align with the original dot reduction. Do not split an FMA line between workers.
+        if (quadratic && chunks > 1 && (nx * ny) % chunks == 0) {
+            return pool.parallel_reduce(0, n, 8192, 0., [&](std::size_t lo, std::size_t hi) {
+                double acc = 0.;
+                for (std::size_t row = lo / nz; row < hi / nz; ++row) {
+                    line(row / ny, row % ny);
+                    for (std::size_t p = row * nz; p < (row + 1) * nz; ++p) acc += xp[p] * op[p];
+                }
+                return acc;
+            }, [](double u, double v) { return u + v; });
+        }
+        auto run_spmv = [&](std::size_t i_lo, std::size_t i_hi) {
+            for (std::size_t i = i_lo; i < i_hi; ++i)
+                for (std::size_t j = 0; j < ny; ++j) line(i, j);
         };
         if (pool.thread_count() > 1 && n >= 16384) pool.parallel_for(0, nx, 2, run_spmv);
         else run_spmv(0, nx);
+        return quadratic ? dot(x, out, pool) : 0.;
     }
 
     static void spmv_float(const FloatLevel& lv, const std::vector<float>& x, std::vector<float>& out,
@@ -983,6 +996,18 @@ private:
 
         // Right after sweeping color 1, every color-1 cell has identically zero
         // residual (b - A*x == 0), so only color-0 cells contribute to restriction.
+        const bool octets = cf[0] == 2 && cf[1] == 2 && cf[2] == 2;
+        auto add_interior = [&](float& sum, std::size_t p) {
+            if (pin[p]) return;
+            float ax = dp[p] * xp[p];
+            ax -= cx[p - sx] * xp[p - sx];
+            ax -= cx[p] * xp[p + sx];
+            ax -= cy[p - sy] * xp[p - sy];
+            ax -= cy[p] * xp[p + sy];
+            ax -= cz[p - 1] * xp[p - 1];
+            ax -= cz[p] * xp[p + 1];
+            sum += bp[p] - ax;
+        };
         auto run_restrict = [&](std::size_t I_lo, std::size_t I_hi) {
             for (std::size_t I = I_lo; I < I_hi; ++I) {
                 const std::size_t i0 = I * cf[0];
@@ -997,6 +1022,16 @@ private:
                         const std::size_t k0 = K * cf[2];
                         const std::size_t k1 = std::min(k0 + cf[2], nz);
                         float r_sum = 0.f;
+                        if (octets && i0 && j0 && k0 && i0 + 2 < nx && j0 + 2 < ny && k0 + 2 < nz) {
+                            // The block origin is even. Preserve the i, j, k order of color zero.
+                            const auto p = (i0 * ny + j0) * sy + k0;
+                            add_interior(r_sum, p);
+                            add_interior(r_sum, p + sy + 1);
+                            add_interior(r_sum, p + sx + 1);
+                            add_interior(r_sum, p + sx + sy);
+                            coarse.rhs[P] = r_sum;
+                            continue;
+                        }
                         for (std::size_t i = i0; i < i1; ++i) {
                             const bool has_w = i > 0, has_e = i + 1 < nx;
                             for (std::size_t j = j0; j < j1; ++j) {
@@ -1143,6 +1178,18 @@ private:
                         const float val = ec[P];
                         const std::size_t k0 = K * cf[2];
                         const std::size_t k1 = std::min(k0 + cf[2], nz);
+                        if (octets && i0 + 1 < nx && j0 + 1 < ny && k0 + 1 < nz) {
+                            const auto first = (i0 * ny + j0) * sy + k0;
+                            auto pair = [&](std::size_t p) {
+                                if (!pin[p]) x_out[p] += val;
+                                if (!pin[p + 1]) x_out[p + 1] += val;
+                            };
+                            pair(first);
+                            pair(first + sy);
+                            pair(first + sx);
+                            pair(first + sx + sy);
+                            continue;
+                        }
                         for (std::size_t i = i0; i < i1; ++i) {
                             for (std::size_t j = j0; j < j1; ++j) {
                                 const std::size_t base = (i * ny + j) * sy;

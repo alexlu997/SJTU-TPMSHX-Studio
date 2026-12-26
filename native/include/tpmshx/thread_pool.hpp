@@ -58,10 +58,15 @@ public:
         return workers_.size() + 1;
     }
 
-    void resize(std::size_t requested_threads) {
+    std::size_t reduction_partitions() const noexcept {
+        return std::max(thread_count(), reduction_partitions_);
+    }
+
+    void resize(std::size_t requested_threads, std::size_t partitions = 0) {
         std::lock_guard<std::mutex> dlock(dispatch_mutex_);
         const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency());
         const std::size_t target = std::clamp<std::size_t>(requested_threads, 1, hw);
+        reduction_partitions_ = std::min(hw, partitions);
         const std::size_t target_workers = target > 1 ? target - 1 : 0;
         if (target_workers == workers_.size()) return;
         shutdown_locked();
@@ -179,20 +184,17 @@ public:
                       MapChunk&& map_chunk, Reduce&& reduce) {
         if (end <= begin) return identity;
         const std::size_t total = end - begin;
-        const std::size_t threads = thread_count();
-        if (threads <= 1 || total <= min_chunk_size || active_pool_ == this) {
+        if (thread_count() <= 1 || total <= min_chunk_size || active_pool_ == this) {
             return map_chunk(begin, end);
         }
-        const std::size_t max_chunks = std::max<std::size_t>(1, total / std::max<std::size_t>(1, min_chunk_size));
-        const std::size_t num_chunks = std::min<std::size_t>(threads, max_chunks);
-        if (num_chunks <= 1) {
-            return map_chunk(begin, end);
-        }
+        const auto num_chunks = std::min(reduction_partitions(), total / std::max<std::size_t>(1, min_chunk_size));
+        if (num_chunks <= 1) return map_chunk(begin, end);
         std::vector<T> partials(num_chunks, identity);
-        parallel_for_chunks(begin, end, min_chunk_size,
-            [&](std::size_t c_begin, std::size_t c_end, std::size_t c_idx) {
-                partials[c_idx] = map_chunk(c_begin, c_end);
-            });
+        // A paired solve can have fewer lanes than logical partitions.
+        parallel_for(0, num_chunks, 1, [&](std::size_t lo, std::size_t hi) {
+            for (std::size_t i = lo; i < hi; ++i)
+                partials[i] = map_chunk(begin + total * i / num_chunks, begin + total * (i + 1) / num_chunks);
+        });
         T acc = identity;
         for (std::size_t i = 0; i < num_chunks; ++i) {
             acc = reduce(acc, partials[i]);
@@ -221,7 +223,7 @@ private:
         const std::size_t num_chunks = job->num_chunks;
         const std::size_t begin = job->begin;
         const std::size_t total = job->total;
-        while (true) {
+        while (job->next_chunk.load(std::memory_order_relaxed) < num_chunks) {
             const std::size_t idx = job->next_chunk.fetch_add(1, std::memory_order_relaxed);
             if (idx >= num_chunks) break;
             const std::size_t c_begin = begin + (total * idx) / num_chunks;
@@ -300,6 +302,7 @@ private:
 
     static inline thread_local ThreadPool* active_pool_ = nullptr;
 
+    std::size_t reduction_partitions_ = 0;
     std::mutex dispatch_mutex_;
     std::vector<std::thread> workers_;
     std::atomic<std::uint64_t> generation_{0};

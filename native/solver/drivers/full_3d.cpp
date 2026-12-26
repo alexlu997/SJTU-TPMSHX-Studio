@@ -21,7 +21,7 @@ struct Runtime {
     std::array<Values, 3> previous;
 
     Runtime(const Full3DInput& i, const Full3DControl& c)
-        : input(i), control(c), properties(i), ranges{i, result.range_observations},
+        : input(i), control(c), properties(i, c.enthalpy.cpu_threads), ranges{i, result.range_observations},
           flow(i, c, result, properties, ranges), thermal(i, c, result, properties, ranges) {}
 
     void initialize() {
@@ -711,12 +711,23 @@ Full3DPhase Full3DRun::advance_step(bool drain_flow, bool allow_checkpoint_pair,
             bool temperature_ok = outer > 0;
             for (std::size_t field = 0; field < 3; ++field) {
                 double delta = outer ? 0. : std::numeric_limits<double>::infinity();
-                if (outer)
-                    for (std::size_t p = 0; p < runtime.thermal.temperature[field].size(); ++p)
-                        delta = std::max(delta, std::abs(runtime.thermal.temperature[field][p] - runtime.previous[field][p]));
+                const auto& current = runtime.thermal.temperature[field];
+                auto& previous = runtime.previous[field];
+                if (outer) {
+                    delta = runtime.properties.pool.parallel_reduce(0, current.size(), 8192, 0.,
+                        [&](std::size_t lo, std::size_t hi) {
+                            double maximum = 0.;
+                            for (std::size_t p = lo; p < hi; ++p) {
+                                maximum = std::max(maximum, std::abs(current[p] - previous[p]));
+                                previous[p] = current[p];
+                            }
+                            return maximum;
+                        }, [](double a, double b) { return std::max(a, b); });
+                } else {
+                    previous = current;
+                }
                 record.temperature_change[field] = delta;
                 temperature_ok = temperature_ok && delta < control.outer_temperature_tolerance;
-                runtime.previous[field] = runtime.thermal.temperature[field];
             }
             record.inlet_pressure = {inlet_state(input.a, runtime.result.flow[0]),
                                      input.solve_b ? inlet_state(input.b, runtime.result.flow[1]) : std::nullopt};
@@ -730,8 +741,8 @@ Full3DPhase Full3DRun::advance_step(bool drain_flow, bool allow_checkpoint_pair,
                 impl_->phase = Full3DPhase::ready_to_finish;
                 return;
             }
-            const std::array<Values, 2> absolute{runtime.result.flow[0].pressure_real, runtime.result.flow[1].pressure_real};
-            runtime.properties.check_water(runtime.thermal.temperature, absolute);
+            runtime.properties.check_water(runtime.thermal.temperature, runtime.result.flow[0].pressure_real,
+                                            runtime.result.flow[1].pressure_real);
             runtime.flow.refresh(0, outer, record.inlet_pressure[0], runtime.thermal.temperature[0]);
             impl_->phase = Full3DPhase::post_flow_a;
         };

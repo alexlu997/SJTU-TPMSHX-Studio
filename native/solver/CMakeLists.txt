@@ -214,6 +214,13 @@ if(APPLE)
 endif()
 target_compile_options(tpmshx_simple PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
 
+if(MSVC)
+    # Keep SIMD dispatch and strict capture math in separate translation units.
+    set_property(TARGET tpmshx_simple tpmshx_pressure tpmshx_coupled_thermal
+        tpmshx_model_h_3d tpmshx_enthalpy tpmshx_full_3d tpmshx_solver_stage _tm1_solver
+        PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+endif()
+
 set(warning_targets tpmshx_simd_kernels tpmshx_coupled_thermal tpmshx_run_state tpmshx_energy tpmshx_models tpmshx_temperature
     tpmshx_quick_design tpmshx_solver_stage tpmshx_enthalpy tpmshx_model_h_2d tpmshx_model_h_3d
     tpmshx_mac_projection tpmshx_pressure_reference tpmshx_full_3d tpmshx_refinement_2d

@@ -1,4 +1,4 @@
-#include "kernel_timer.hpp"
+#include "tpmshx/kernel_timer.hpp"
 #include "tpmshx/model_h_3d.hpp"
 #include "thermal/coupled_newton_loop.hpp"
 #include "thermal/model_h_common.hpp"
@@ -527,7 +527,7 @@ struct ModelHRun3D::Impl {
                 next_ledger = std::move(cur_ledger);
                 step_change = 0.;
             } else {
-                const Eigen::VectorXd saved_t = pack(t, solve_b);
+                const auto& saved_t = previous;
                 constexpr double min_alpha = model_h_common::coupled_line_search_min_alpha;
                 const auto ls_status = coupled_newton::backtrack_alpha(
                     control.step_limit, min_alpha, 64, [&](int, double alpha) {
@@ -615,7 +615,7 @@ struct ModelHRun3D::Impl {
 
             const double q = compute_qb();
             result.q_b = q;
-            const auto current = pack(t, solve_b);
+            auto current = pack(t, solve_b);
             if (have_q
                 && std::abs(q - previous_q) / std::max({std::abs(q), std::abs(previous_q), 1.0}) < control.q_relative_tolerance
                 && (current - previous).cwiseAbs().maxCoeff() < control.temperature_tolerance) {
@@ -653,7 +653,7 @@ struct ModelHRun3D::Impl {
 
             previous_q = q;
             have_q = true;
-            previous = current;
+            previous = std::move(current);
             last_alpha_accepted_ = alpha_accepted;
             cached_cur_ledger_ = std::move(next_ledger);
             if (result.iterations == control.max_iterations) {

@@ -208,9 +208,12 @@ struct TransportProperties {
     std::array<FluidProperties, 2> inlet;
     std::array<Values, 2> sampled_temperature;
     std::array<std::vector<FluidProperties>, 2> sampled_values;
-    explicit TransportProperties(const Full3DInput& i) : input(i) {}
+    ThreadPool pool;
+    TransportProperties(const Full3DInput& i, std::size_t threads) : input(i),
+        pool(i.geometry.grid.nx * i.geometry.grid.ny * i.geometry.grid.nz >= 8192
+                 ? std::min<std::size_t>(threads, 16) : 1) {}
     const Full3DSide& side(std::size_t s) const { return s ? input.b : input.a; }
-    void check_water(const std::array<Values, 3>& temperature, const std::array<Values, 2>& pressure);
+    void check_water(const std::array<Values, 3>& temperature, const Values& pa, const Values& pb);
     void prefetch_parallel(std::size_t s, const Values& temperature, std::size_t cpu_threads);
     const FluidProperties& sample(std::size_t s, std::size_t p, const Values& temperature);
 };
@@ -229,9 +232,14 @@ struct FlowRun {
     FlowRun(const Full3DInput& i, const Full3DControl& c, Full3DResult& r,
             TransportProperties& p, RangeRecorder& observations);
 
-    bool sequential_large_flow() const {
+    bool large_flow() const {
         const auto& g = input.geometry.grid;
         return input.solve_b && g.nx * g.ny * g.nz >= 32768 && control.enthalpy.cpu_threads >= 4;
+    }
+
+    bool sequential_large_flow() const {
+        return large_flow() && (control.enthalpy.cpu_threads != 16 || control.simple.progress ||
+                                std::thread::hardware_concurrency() < 16);
     }
 
     Simple3DControl call_control(std::size_t s, std::size_t cap, const Full3DFlowState&) const;

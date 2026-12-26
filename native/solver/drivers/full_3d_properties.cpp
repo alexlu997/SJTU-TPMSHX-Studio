@@ -168,11 +168,22 @@ void RangeRecorder::bulk(const std::array<FluidProperties, 2>& inlet) {
         }
 }
 
-void TransportProperties::check_water(const std::array<Values, 3>& t, const std::array<Values, 2>& pressure) {
-    for (std::size_t s = 0; s < 2; ++s)
-        if (side(s).fluid == Fluid::water)
-            for (std::size_t p = 0; p < t[s].size(); ++p)
-                evaluator.check_water(t[s][p], (s == 0 || input.solve_b) ? pressure[s][p] : side(s).inlet_pressure);
+void TransportProperties::check_water(const std::array<Values, 3>& t, const Values& pa, const Values& pb) {
+    for (std::size_t s = 0; s < 2; ++s) {
+        if (side(s).fluid != Fluid::water) continue;
+        const auto& pressure = s == 0 ? pa : pb;
+        std::vector<std::exception_ptr> errors(pool.thread_count());
+        pool.parallel_for_chunks(0, t[s].size(), 8192, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
+            try {
+                PropertyEvaluator local;
+                for (std::size_t p = lo; p < hi; ++p)
+                    local.check_water(t[s][p], (s == 0 || input.solve_b) ? pressure[p] : side(s).inlet_pressure);
+            } catch (...) {
+                errors[lane] = std::current_exception();
+            }
+        });
+        for (const auto& error : errors) if (error) std::rethrow_exception(error);
+    }
 }
 
 void TransportProperties::prefetch_parallel(std::size_t s, const Values& temperature, std::size_t cpu_threads) {
@@ -184,10 +195,10 @@ void TransportProperties::prefetch_parallel(std::size_t s, const Values& tempera
         sampled.assign(n, std::numeric_limits<double>::quiet_NaN());
         values.resize(n);
     }
+    if (std::equal(sampled.begin(), sampled.end(), temperature.begin())) return;
     const Fluid fl = side(s).fluid;
     const double p_in = side(s).inlet_pressure;
     const std::size_t lanes = std::min<std::size_t>(std::max<std::size_t>(1, cpu_threads), 16);
-    ThreadPool pool(lanes);
     EosPtTable table;
     if (uses_co2_eos(fl)) {
         double t_min = std::numeric_limits<double>::infinity(), t_max = -std::numeric_limits<double>::infinity();

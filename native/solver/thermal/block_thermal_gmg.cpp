@@ -1,4 +1,4 @@
-#include "kernel_timer.hpp"
+#include "tpmshx/kernel_timer.hpp"
 #include "thermal/block_thermal_gmg.hpp"
 #include "linalg/simd_kernels.hpp"
 
@@ -334,15 +334,8 @@ void BlockThermalGmg::apply(const double* rhs_in, const SparseMatrix& active_sou
         ? sou_vals_f32_.data() : nullptr;
     const double* xp = out.data();
     double* rp = res_buf_.data();
-    rhs_buf_.resize(dof);
-    double* bp_full = rhs_buf_.data();
-    if (pool.thread_count() > 1 && dof >= 32768) {
-        pool.parallel_for(0, dof, 8192, [&](std::size_t lo, std::size_t hi) {
-            for (std::size_t row = lo; row < hi; ++row) bp_full[row] = rhs_in[row];
-        });
-    } else {
-        for (std::size_t row = 0; row < dof; ++row) bp_full[row] = rhs_in[row];
-    }
+    // GMRES passes a basis column or a separate work vector. Only out is mutable.
+    const double* bp_full = rhs_in;
 
     auto compute_residual = [&]() {
         pool.parallel_for(0, dof, 4096, [&](std::size_t r_lo, std::size_t r_hi) {

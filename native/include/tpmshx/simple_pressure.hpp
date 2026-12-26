@@ -120,7 +120,8 @@ void correct_simple_pressure_unchecked(int dimension, const GridView& grid,
                                        ArrayView<const double> rho,
                                        ArrayView<const double> eps,
                                        double alpha_p,
-                                       ThreadPool* pool = nullptr);
+                                       ThreadPool* pool = nullptr,
+                                       double* saved_correction = nullptr);
 SimpleMassAudit simple_mass_audit_unchecked(int dimension, const GridView& grid,
                                             SimpleFacesView<const double> velocity,
                                             ArrayView<const double> rho_eps,

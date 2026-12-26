@@ -84,7 +84,8 @@ public:
     PressureResult solve(const PressureSystem&, const PressureControl& = {});
     // Direct structured 3D solve bypassing CSR assembly/validation/unpack.
     // Returns success=false without throwing if GMG fails so caller can fall back to CSR.
-    PressureResult solve_structured_3d(const StructuredPressure3D&, const PressureControl& = {});
+    PressureResult solve_structured_3d(const StructuredPressure3D&, const PressureControl& = {},
+                                       std::vector<double> scratch = {});
     PressureState snapshot() const;
     void restore(const PressureState&);
     // Copy the live ordering, hierarchy and work arrays for an independent stream.

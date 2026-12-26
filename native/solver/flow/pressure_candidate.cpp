@@ -466,7 +466,7 @@ void PressureCandidate::restore(const PressureState& state) {
 }
 
 PressureResult PressureCandidate::solve_structured_3d(
-        const StructuredPressure3D& s, const PressureControl& control) {
+        const StructuredPressure3D& s, const PressureControl& control, std::vector<double> scratch) {
     PressureResult result;
     result.rebuild_count = impl_->rebuild_count;
     const std::size_t n = s.nx * s.ny * s.nz;
@@ -545,7 +545,7 @@ PressureResult PressureCandidate::solve_structured_3d(
     }
 
     const auto s0 = Clock::now();
-    auto pcg = impl_->gmg.solve_pcg_structured(s, control.relative_tolerance, 150, active_pool);
+    auto pcg = impl_->gmg.solve_pcg_structured(s, control.relative_tolerance, 150, active_pool, std::move(scratch));
     result.iterations = pcg.iterations;
     result.hierarchy_bytes = impl_->gmg.bytes();
     result.solve_seconds = seconds(s0);
