@@ -263,6 +263,8 @@ struct EnthalpyRun::Impl {
                 const auto& inp = sides[s]->input;
                 if (inp.conductivity_source != ConductivitySource::local_eos) {
                     const auto& fk = anchor.inputs[3 * s + 2];
+                    if (fk.size() != n)
+                        throw std::invalid_argument("true-h array length does not match grid");
                     for (std::size_t p = 0; p < n; ++p) {
                         if (fk[p] != inp.effective_conductivity[p])
                             throw std::invalid_argument("saved HEOS factor conductivity differs");
@@ -271,8 +273,6 @@ struct EnthalpyRun::Impl {
             }
         };
         if (saved.coarse_factor) {
-            if (result.iterations <= 1)
-                throw std::invalid_argument("invalid saved HEOS coarse factor");
             check_factor_k(*saved.coarse_factor);
             restore_factor(*saved.coarse_factor);
         }
@@ -373,14 +373,20 @@ struct EnthalpyRun::Impl {
             const double dt_tol = 4.0 * std::numeric_limits<double>::epsilon() * max_t_mag;
             if (!result.temperature_update || std::abs(*result.temperature_update - expected_dt) > dt_tol)
                 throw std::invalid_argument("saved energy temperature update differs");
-            if (saved.factor) {
+            auto verify_factor_anchor = [&](const EnthalpyFactorState& anchor, const char* err_msg) {
                 for (std::size_t s = 0; s < 2; ++s) {
                     verify_side_properties(s, prev.data() + s * n,
-                        saved.factor->inputs[3 * s].data(),
-                        saved.factor->inputs[3 * s + 1].data(),
-                        saved.factor->inputs[3 * s + 2].data(),
-                        nullptr, pt_table_[s].valid(), "saved HEOS factor anchor differs");
+                        anchor.inputs[3 * s].data(),
+                        anchor.inputs[3 * s + 1].data(),
+                        anchor.inputs[3 * s + 2].data(),
+                        nullptr, pt_table_[s].valid(), err_msg);
                 }
+            };
+            if (saved.coarse_factor) {
+                verify_factor_anchor(*saved.coarse_factor, "saved HEOS coarse factor anchor differs");
+            }
+            if (saved.factor) {
+                verify_factor_anchor(*saved.factor, "saved HEOS factor anchor differs");
             }
         }
         // A saved audit contains the totals. Reconstruct the Newton right-hand side too.
@@ -1183,6 +1189,15 @@ struct EnthalpyRun::Impl {
         const auto& r=saved.result;
         if ((!saved.factor && (saved.coarse_factor || saved.factor_valid)) || (saved.factor && !r.iterations))
             throw std::invalid_argument("invalid saved HEOS factors");
+        auto validate_factor = [&](const EnthalpyFactorState& anchor) {
+            for (std::size_t s = 0; s < 2; ++s) {
+                check(view(anchor.inputs[3 * s]), n);
+                coefficient(view(anchor.inputs[3 * s + 1]), n, true);
+                coefficient(view(anchor.inputs[3 * s + 2]), n, false);
+            }
+        };
+        if (saved.factor) validate_factor(*saved.factor);
+        if (saved.coarse_factor) validate_factor(*saved.coarse_factor);
         for(const auto& field:saved.fields)check(view(field),n);
         if(r.algorithm!=control.algorithm || r.reference_independent_update!=control.reference_independent_update
             || r.stop!=EnthalpyStop::cancelled

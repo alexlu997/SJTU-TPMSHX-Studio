@@ -499,3 +499,112 @@ def test_large_2d_true_enthalpy_co2_n_ge_8192():
     assert perf.metrics['Q'].value > 0.0
     assert perf.metrics['energy_imbalance_rel'].value < 1e-8
     assert_selected_enthalpy(res)
+
+
+@pytest.mark.parametrize('shape,ts_init,expect_coarse,run_to_end', [
+    ((31, 16, 16), None, False, True),
+    ((32, 16, 16), None, True, True),
+    ((32, 32, 16), None, True, True),
+    ((200, 50, 50), 800.0, True, False),
+])
+def test_step1_dual_anchor_self_snapshot_resume(monkeypatch, tmp_path, shape, ts_init, expect_coarse, run_to_end):
+    """P5S-R2a: legitimate step-1 dual-anchor (SOU fine + FOU coarse) self-snapshots resume cleanly."""
+    from contextlib import closing
+    from tm1.data_types.compute_config import (
+        ComputeConfig,
+        ExtrapPolicy,
+        FluidConfig,
+        GeometryConfig,
+        PartialBCConfig,
+        SolverConfig,
+    )
+    from tm1.data_types.solver_checkpoint import SolverCheckpoint
+    from tm1.file_io.solver_checkpoint_io import load_solver_checkpoint, save_solver_checkpoint
+    from tm1.preprocess.api import prepare_case
+    from tm1.solvers.api import run_case
+
+    class _Step1Verified(Exception):
+        pass
+
+    cc = ComputeConfig(
+        geometry=GeometryConfig(
+            tpms='Gyroid', L_dom_m=0.182, H_dom_m=0.042, Lz_m=0.042,
+            L_cell_mm=7.0, t_wall_mm=0.5, k_s_W_mK=16.0,
+        ),
+        fluid_A=FluidConfig(type='co2', u_mps=0.4, T_in_K=350.0, P_in_Pa=8.0e6),
+        fluid_B=FluidConfig(type='air', u_mps=30.0, T_in_K=1250.0, P_in_Pa=0.15e6),
+        bc_A=PartialBCConfig(dir=0, in_ctr=0.021, in_w=0.042, out_ctr=0.021, out_w=0.042),
+        bc_B=PartialBCConfig(dir=3, in_ctr=0.146, in_w=0.042, out_ctr=0.036, out_w=0.042),
+        solver=SolverConfig(Nx=shape[0], Ny=shape[1], Nz=shape[2], T_s_init_K=ts_init),
+        extrap=ExtrapPolicy(allow=False),
+    )
+    case = prepare_case(cc, case_id=f'p5r2a_{shape[0]}x{shape[1]}x{shape[2]}')
+    init = stage.StageDriver.__init__
+
+    def install(driver, *args, **kwargs):
+        init(driver, *args, **kwargs)
+        typ = driver.run_type
+
+        def inspect_and_resume(*params):
+            saved = None
+            ref_cap = None
+            with closing(typ(*params)) as direct:
+                outer, inner = -1, 0
+                while direct.phase not in (3, 4, 5):
+                    before = direct.phase
+                    after = direct.advance()
+                    if before == 1 and after == 8:
+                        outer, inner = outer + 1, 0
+                    if before == 8:
+                        inner += 1
+                    if outer == 0 and inner == 1 and after == 8:
+                        saved = direct.snapshot()
+                        if not run_to_end:
+                            break
+                if run_to_end:
+                    ref_cap = direct.take_result(False)
+                    assert ref_cap['converged']
+            assert saved is not None
+            eth = 'state.thermal.value.enthalpy.value.'
+            assert int(saved[eth + 'result.iterations'][0]) == 1
+            assert int(saved[eth + 'factor_valid'][0]) == 1
+            assert int(saved[eth + 'factor.value.second_order'][0]) == 1
+            assert bool(saved[eth + 'coarse_factor.present'][0]) is expect_coarse
+            if expect_coarse:
+                assert int(saved[eth + 'coarse_factor.value.second_order'][0]) == 0
+
+            ckpt_path = tmp_path / f'r2a_{shape[0]}.h5'
+            save_solver_checkpoint(SolverCheckpoint(
+                str(tmp_path / 'case.h5'), case.case_id, case.model_refs, saved, 'full_3d_continuation_v1'
+            ), ckpt_path)
+            reloaded = stage.stage_capture.state_dict(load_solver_checkpoint(ckpt_path).native_state)
+
+            for source in (saved, reloaded):
+                for target_threads in (16, 8, 1):
+                    with closing(typ(*params[:4], target_threads, *params[5:-1], source)) as moved:
+                        assert moved.phase == 8
+                        if run_to_end:
+                            moved.drive()
+                            cap = moved.take_result(False)
+                            assert cap['converged']
+                            if target_threads == 16:
+                                _compare_capture(ref_cap, cap)
+                            else:
+                                np.testing.assert_allclose(cap['duty'], ref_cap['duty'], rtol=1e-5, atol=1e-5)
+                        else:
+                            moved.advance()
+
+            # Tampered snapshots must still be rejected.
+            tamper_key = eth + ('coarse_factor.value.inputs.1' if expect_coarse else 'factor.value.inputs.1')
+            tampered = dict(saved)
+            tampered[tamper_key] = saved[tamper_key] * 1.4
+            with pytest.raises(driver.module.VolumeError):
+                typ(*params[:-1], tampered)
+            raise _Step1Verified
+
+        driver.run_type = inspect_and_resume
+
+    monkeypatch.setattr(stage.StageDriver, '__init__', install)
+    ctrl = RunControl(cpu_threads=16, native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
+    with pytest.raises(_Step1Verified):
+        run_case(case, ctrl)

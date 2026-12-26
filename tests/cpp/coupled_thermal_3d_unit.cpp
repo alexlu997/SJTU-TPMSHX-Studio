@@ -879,6 +879,176 @@ void test_enthalpy_run_direct_restore_physics_rejection() {
     { auto b = saved; b.result.temperature_update = *b.result.temperature_update + 1e-9; expect_reject(std::move(b), "temperature_update"); }
     { auto b = saved; b.result.final_audit->equation_ratio = std::nextafter(b.result.final_audit->equation_ratio, 1.0); expect_reject(std::move(b), "equation_ratio"); }
     { auto b = saved; b.result.q_a += 1e-6; expect_reject(std::move(b), "q_a"); }
+    {
+        // iterations == 0 must still reject any saved factor.
+        auto b = saved;
+        b.result.iterations = 0;
+        b.result.temperature_update.reset();
+        b.result.final_audit.reset();
+        b.acceleration.x.clear();
+        b.acceleration.r.clear();
+        expect_reject(std::move(b), "iter0_with_factor");
+    }
+}
+
+void test_enthalpy_run_step1_dual_anchor_and_factor_validation() {
+    // P5S-R2a + P5S-R2b:
+    // 1) nx=32 (n=8192) with warm_solid=true at 1050 K / 1200 K legitimately produces
+    //    iterations==1 with both fine SOU factor and coarse FOU factor; direct restore
+    //    must accept it across 1/8/16 threads and converge bit-identically on same thread.
+    // 2) Factor array length/finiteness/domain must be validated before any indexing for
+    //    prepared and outer_transport conductivity sources across both sides and anchors.
+    constexpr std::size_t nx = 32, ny = 16, nz = 16;
+    constexpr std::size_t n = nx * ny * nz;
+    std::vector<double> dx(nx, 0.004), dy(ny, 0.002), dz(nz, 0.002);
+    const tpmshx::GridView grid{nx, ny, nz, cview(dx), cview(dy), cview(dz)};
+    std::vector<double> eps(n, 0.5), hv_a(n, 4.0e4), hv_b(n, 8.0e4), ks(n, 16.0);
+    std::vector<double> pa(n, 10.0e6), pb(n, 0.2e6);
+    std::vector<double> keff_a(n, 0.05), keff_b(n, 0.30);
+    std::vector<double> mxa((nx + 1) * ny * nz, 0.02 / static_cast<double>(ny * nz));
+    std::vector<double> mxb((nx + 1) * ny * nz, -0.05 / static_cast<double>(ny * nz));
+    std::vector<double> my(nx * (ny + 1) * nz, 0.0), mz(nx * ny * (nz + 1), 0.0);
+
+    auto make_sides = [&](tpmshx::ConductivitySource src_a, tpmshx::ConductivitySource src_b) {
+        tpmshx::EnthalpySideView sa{};
+        sa.fluid = tpmshx::Fluid::sco2;
+        sa.energy = tpmshx::EnergyRelation::eos_h_TP;
+        sa.conductivity_source = src_a;
+        sa.inlet_direction = 0;
+        sa.inlet_temperature = 380.0;
+        sa.inlet_pressure = 10.0e6;
+        sa.pressure = cview(pa);
+        sa.epsilon = cview(eps);
+        sa.hv = cview(hv_a);
+        if (src_a != tpmshx::ConductivitySource::local_eos) sa.effective_conductivity = cview(keff_a);
+        sa.mass_x = cview(mxa);
+        sa.mass_y = cview(my);
+        sa.mass_z = cview(mz);
+
+        tpmshx::EnthalpySideView sb{};
+        sb.fluid = tpmshx::Fluid::water;
+        sb.energy = tpmshx::EnergyRelation::integral_cp_T;
+        sb.conductivity_source = src_b;
+        sb.inlet_direction = 1;
+        sb.inlet_temperature = 300.0;
+        sb.inlet_pressure = 0.2e6;
+        sb.pressure = cview(pb);
+        sb.epsilon = cview(eps);
+        sb.hv = cview(hv_b);
+        if (src_b != tpmshx::ConductivitySource::local_eos) sb.effective_conductivity = cview(keff_b);
+        sb.mass_x = cview(mxb);
+        sb.mass_y = cview(my);
+        sb.mass_z = cview(mz);
+        return std::pair{sa, sb};
+    };
+
+    // Part 1 (P5S-R2a): warm_solid=true at 340 K (control), 1050 K, and 1200 K.
+    const auto [sa_loc, sb_loc] = make_sides(tpmshx::ConductivitySource::local_eos,
+                                             tpmshx::ConductivitySource::local_eos);
+    for (const double ts_init : {340.0, 1050.0, 1200.0}) {
+        tpmshx::EnthalpyControl ctrl = tpmshx::full_enthalpy_control(30);
+        ctrl.cpu_threads = 8;
+        std::vector<double> ha(n), hb(n), ta(n, 380.0), tb(n, 300.0), ts(n, ts_init);
+        tpmshx::EnthalpyStateView st{mview(ha), mview(hb), mview(ta), mview(tb), mview(ts), false, false, true};
+        tpmshx::EnthalpyRun direct(grid, sa_loc, sb_loc, cview(ks), st, ctrl);
+        direct.advance();
+        if (direct.phase() != tpmshx::EnthalpyPhase::active) {
+            throw std::runtime_error("Expected active phase after step 1 for ts_init=" + std::to_string(ts_init));
+        }
+        const auto saved = direct.snapshot();
+        if (saved.result.iterations != 1 || !saved.factor || !saved.factor_valid) {
+            throw std::runtime_error("Unexpected step-1 snapshot factor state");
+        }
+        if (ts_init >= 1000.0) {
+            if (!saved.factor->second_order || !saved.coarse_factor || saved.coarse_factor->second_order) {
+                throw std::runtime_error("Expected step-1 dual-anchor (SOU fine + FOU coarse) at ts_init="
+                                         + std::to_string(ts_init));
+            }
+        }
+        while (direct.phase() == tpmshx::EnthalpyPhase::active) direct.advance();
+        const auto ref_res = direct.take_result();
+        if (ref_res.stop != tpmshx::EnthalpyStop::converged) {
+            throw std::runtime_error("Direct warm-solid run did not converge at ts_init=" + std::to_string(ts_init));
+        }
+
+        for (const std::size_t target_threads : {std::size_t{1}, std::size_t{8}, std::size_t{16}}) {
+            auto rctrl = ctrl;
+            rctrl.cpu_threads = target_threads;
+            std::vector<double> ha2(n), hb2(n), ta2(n), tb2(n), ts2(n);
+            tpmshx::EnthalpyStateView st2{mview(ha2), mview(hb2), mview(ta2), mview(tb2), mview(ts2), false, false, true};
+            tpmshx::EnthalpyRun resumed(grid, sa_loc, sb_loc, cview(ks), st2, rctrl, saved);
+            if (resumed.phase() != tpmshx::EnthalpyPhase::active) {
+                throw std::runtime_error("Restored step-1 dual-anchor run was not active");
+            }
+            while (resumed.phase() == tpmshx::EnthalpyPhase::active) resumed.advance();
+            const auto res2 = resumed.take_result();
+            if (res2.stop != tpmshx::EnthalpyStop::converged) {
+                throw std::runtime_error("Restored step-1 dual-anchor run did not converge");
+            }
+            if (target_threads == ctrl.cpu_threads) {
+                if (res2.iterations != ref_res.iterations || res2.q_a != ref_res.q_a || res2.q_b != ref_res.q_b
+                    || ta2 != ta || tb2 != tb || ts2 != ts) {
+                    throw std::runtime_error("Same-thread restored step-1 dual-anchor run differed from direct");
+                }
+            }
+        }
+
+        // Layer-1 must still reject tampered step-1 coarse_factor anchor.
+        if (saved.coarse_factor) {
+            auto bad = saved;
+            bad.coarse_factor->inputs[1][0] *= 1.4;
+            std::vector<double> ha2(n), hb2(n), ta2(n), tb2(n), ts2(n);
+            tpmshx::EnthalpyStateView st2{mview(ha2), mview(hb2), mview(ta2), mview(tb2), mview(ts2), false, false, true};
+            bool rejected = false;
+            try {
+                tpmshx::EnthalpyRun r(grid, sa_loc, sb_loc, cview(ks), st2, ctrl, bad);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            if (!rejected) throw std::runtime_error("Step-1 tampered coarse_factor cp was accepted");
+        }
+    }
+
+    // Part 2 (P5S-R2b): validate all 6 arrays of fine and coarse factor anchors before indexing
+    // for both prepared and outer_transport conductivity sources on both sides A and B.
+    for (const auto src : {tpmshx::ConductivitySource::prepared, tpmshx::ConductivitySource::outer_transport}) {
+        const auto [sa_ext, sb_ext] = make_sides(src, src);
+        tpmshx::EnthalpyControl ctrl = tpmshx::full_enthalpy_control(30);
+        ctrl.cpu_threads = 4;
+        std::vector<double> ha(n), hb(n), ta(n, 380.0), tb(n, 300.0), ts(n, 1050.0);
+        tpmshx::EnthalpyStateView st{mview(ha), mview(hb), mview(ta), mview(tb), mview(ts), false, false, true};
+        tpmshx::EnthalpyRun run(grid, sa_ext, sb_ext, cview(ks), st, ctrl);
+        run.advance();
+        const auto saved = run.snapshot();
+        if (!saved.factor || !saved.coarse_factor) {
+            throw std::runtime_error("Expected both fine and coarse factors for R2b validation test");
+        }
+        auto expect_bad = [&](tpmshx::EnthalpyRunState broken, const char* label) {
+            std::vector<double> ha2(n), hb2(n), ta2(n), tb2(n), ts2(n);
+            tpmshx::EnthalpyStateView st2{mview(ha2), mview(hb2), mview(ta2), mview(tb2), mview(ts2), false, false, true};
+            bool rejected = false;
+            try {
+                tpmshx::EnthalpyRun restored(grid, sa_ext, sb_ext, cview(ks), st2, ctrl, broken);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            if (!rejected) throw std::runtime_error(std::string("R2b failed to reject ") + label);
+        };
+        for (const bool use_coarse : {false, true}) {
+            for (std::size_t s = 0; s < 2; ++s) {
+                for (std::size_t slot = 0; slot < 3; ++slot) {
+                    const std::size_t idx = 3 * s + slot;
+                    { auto b = saved; (use_coarse ? b.coarse_factor : b.factor)->inputs[idx].clear(); expect_bad(std::move(b), "empty"); }
+                    { auto b = saved; (use_coarse ? b.coarse_factor : b.factor)->inputs[idx].resize(n - 1); expect_bad(std::move(b), "short"); }
+                    { auto b = saved; (use_coarse ? b.coarse_factor : b.factor)->inputs[idx].push_back(1.0); expect_bad(std::move(b), "long"); }
+                    { auto b = saved; (use_coarse ? b.coarse_factor : b.factor)->inputs[idx][0] = std::numeric_limits<double>::quiet_NaN(); expect_bad(std::move(b), "nan"); }
+                }
+                { auto b = saved; (use_coarse ? b.coarse_factor : b.factor)->inputs[3 * s + 1][0] = 0.0; expect_bad(std::move(b), "nonpositive_cp"); }
+                { auto b = saved; (use_coarse ? b.coarse_factor : b.factor)->inputs[3 * s + 2][0] = -1.0; expect_bad(std::move(b), "negative_k"); }
+                { auto b = saved; (use_coarse ? b.coarse_factor : b.factor)->inputs[3 * s + 2][0] += 1e-6; expect_bad(std::move(b), "tampered_ext_k"); }
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -895,7 +1065,8 @@ int main() {
         test_co2_single_phase_box_and_saturation_table_rejection();
         test_coupled_gmres_ill_conditioned_dgks_07();
         test_enthalpy_run_direct_restore_physics_rejection();
-        std::cout << "Coupled thermal 3D unit: Krylov, isothermal, Air/Water, crossflow, SOU Jacobian FD, Block-GMG reuse, supercritical CO2 EOS, saturation rejection, and direct restore guards passed\n";
+        test_enthalpy_run_step1_dual_anchor_and_factor_validation();
+        std::cout << "Coupled thermal 3D unit: Krylov, isothermal, Air/Water, crossflow, SOU Jacobian FD, Block-GMG reuse, supercritical CO2 EOS, saturation rejection, direct restore guards, step-1 dual-anchor restore, and factor array pre-validation passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
