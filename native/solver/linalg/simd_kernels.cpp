@@ -801,18 +801,35 @@ double arnoldi_axpy_sqnorm_f64_range(const double* V, std::size_t col_stride, co
             // Reuse the same tile while the basis columns still fit in cache.
             // Keep each dot product in its original four FMA lanes across tiles.
             if (next) {
-                for (int group = 0; group < cols; group += 4) {
-                    const int count = std::min(4, cols - group);
-                    __m256d dots[4];
-                    for (int c = 0; c < count; ++c) dots[c] = _mm256_loadu_pd(next + 4 * (group + c));
+                int group = 0;
+                for (; group + 4 <= cols; group += 4) {
+                    const double* v0 = V + static_cast<std::size_t>(group + 0) * col_stride;
+                    const double* v1 = v0 + col_stride;
+                    const double* v2 = v1 + col_stride;
+                    const double* v3 = v2 + col_stride;
+                    __m256d d0 = _mm256_loadu_pd(next + 4 * (group + 0));
+                    __m256d d1 = _mm256_loadu_pd(next + 4 * (group + 1));
+                    __m256d d2 = _mm256_loadu_pd(next + 4 * (group + 2));
+                    __m256d d3 = _mm256_loadu_pd(next + 4 * (group + 3));
                     for (auto q = start; q < end; q += 4) {
                         const auto wi = _mm256_loadu_pd(w + q);
-                        for (int c = 0; c < count; ++c) {
-                            const auto* v = V + static_cast<std::size_t>(group + c) * col_stride + q;
-                            dots[c] = _mm256_fmadd_pd(_mm256_loadu_pd(v), wi, dots[c]);
-                        }
+                        d0 = _mm256_fmadd_pd(_mm256_loadu_pd(v0 + q), wi, d0);
+                        d1 = _mm256_fmadd_pd(_mm256_loadu_pd(v1 + q), wi, d1);
+                        d2 = _mm256_fmadd_pd(_mm256_loadu_pd(v2 + q), wi, d2);
+                        d3 = _mm256_fmadd_pd(_mm256_loadu_pd(v3 + q), wi, d3);
                     }
-                    for (int c = 0; c < count; ++c) _mm256_storeu_pd(next + 4 * (group + c), dots[c]);
+                    _mm256_storeu_pd(next + 4 * (group + 0), d0);
+                    _mm256_storeu_pd(next + 4 * (group + 1), d1);
+                    _mm256_storeu_pd(next + 4 * (group + 2), d2);
+                    _mm256_storeu_pd(next + 4 * (group + 3), d3);
+                }
+                for (; group < cols; ++group) {
+                    const double* vg = V + static_cast<std::size_t>(group) * col_stride;
+                    __m256d dg = _mm256_loadu_pd(next + 4 * group);
+                    for (auto q = start; q < end; q += 4) {
+                        dg = _mm256_fmadd_pd(_mm256_loadu_pd(vg + q), _mm256_loadu_pd(w + q), dg);
+                    }
+                    _mm256_storeu_pd(next + 4 * group, dg);
                 }
             }
         }

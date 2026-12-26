@@ -559,6 +559,20 @@ void test_co2_single_phase_box_and_saturation_table_rejection() {
             throw std::runtime_error("PropertyEvaluator::transport accepted saturated CO2 point");
         }
     }
+    // P5S-R1 inter-column pressure & P5S-R4 32768-cell single-pressure transport cross-phase check.
+    {
+        constexpr double p_inter = 5987000.0;
+        const double t_lo_r4 = 291.31;
+        const double t_hi_r4 = 291.31 + 0.892 * 14.0;
+        if (tbl.build_energy(tpmshx::Fluid::co2, tpmshx::EnergyRelation::eos_h_TP,
+                             t_sat - 10.0, t_sat + 10.0, 5.95e6, 6.05e6, pool, 1025, 9)
+            || tbl.build_energy(tpmshx::Fluid::co2, tpmshx::EnergyRelation::eos_h_TP,
+                                t_sat - 10.0, t_sat + 10.0, 5.50e6, 6.50e6, pool, 513, 9)
+            || tbl.build_transport(tpmshx::Fluid::co2, t_lo_r4, t_hi_r4, p_sat_probe, p_sat_probe, pool, 513, 1)
+            || tpmshx::is_certified_single_phase_co2_box(tpmshx::Fluid::co2, t_sat - 1.0, t_sat + 1.0, p_inter, p_inter)) {
+            throw std::runtime_error("Inter-column or wide-span saturation-crossing CO2 table was accepted");
+        }
+    }
 
     // P5S-R3: verify 513x9 sCO2 transport table stays within 1e-3 max relative error
     // across the near-pseudocritical box 300-320 K x 7.901-8.059 MPa (4141 points).
@@ -569,9 +583,9 @@ void test_co2_single_phase_box_and_saturation_table_rejection() {
         }
         tpmshx::PropertyEvaluator prop_eval;
         double max_rho_rel = 0.0, max_mu_rel = 0.0;
-        for (int i = 0; i <= 100; i += 5) {
+        for (int i = 0; i <= 100; ++i) {
             const double T = 304.0 + 0.06 * static_cast<double>(i);
-            for (int j = 0; j <= 40; j += 2) {
+            for (int j = 0; j <= 40; ++j) {
                 const double P = 7901000.0 + 3950.0 * static_cast<double>(j);
                 tpmshx::FluidProperties approx{};
                 if (!t_tbl.lookup_transport(T, P, approx)) {
@@ -680,6 +694,111 @@ void test_co2_single_phase_box_and_saturation_table_rejection() {
             }
         }
     }
+    // Wide pressure span (>2%, 5.5-6.5 MPa) relaxed intermediate step must also reject saturated CO2.
+    {
+        constexpr std::size_t nx = 32, ny = 16, nz = 8;
+        constexpr std::size_t n = nx * ny * nz;
+        std::vector<double> dx(nx, 0.001), dy(ny, 0.001), dz(nz, 0.001);
+        const tpmshx::GridView grid{nx, ny, nz, cview(dx), cview(dy), cview(dz)};
+        std::vector<double> eps(n, 0.5), hv(n, 1.0e4), ks(n, 16.0);
+        std::vector<double> p_co2(n, 6.50e6), p_wat(n, 0.2e6);
+        p_co2[0] = 5.50e6;
+        p_co2[42] = p_sat_probe;
+        std::vector<double> mx_pos((nx + 1) * ny * nz, 1.0e-4), mx_neg((nx + 1) * ny * nz, -1.0e-4);
+        std::vector<double> my(nx * (ny + 1) * nz, 0.0), mz(nx * ny * (nz + 1), 0.0);
+        tpmshx::EnthalpySideView s_co2{};
+        s_co2.fluid = tpmshx::Fluid::co2;
+        s_co2.energy = tpmshx::EnergyRelation::eos_h_TP;
+        s_co2.conductivity_source = tpmshx::ConductivitySource::local_eos;
+        s_co2.inlet_direction = 0;
+        s_co2.inlet_temperature = t_sat + 10.0;
+        s_co2.inlet_pressure = 6.50e6;
+        s_co2.pressure = cview(p_co2);
+        s_co2.epsilon = cview(eps);
+        s_co2.hv = cview(hv);
+        s_co2.mass_x = cview(mx_pos);
+        s_co2.mass_y = cview(my);
+        s_co2.mass_z = cview(mz);
+        tpmshx::EnthalpySideView s_wat{};
+        s_wat.fluid = tpmshx::Fluid::water;
+        s_wat.energy = tpmshx::EnergyRelation::integral_cp_T;
+        s_wat.conductivity_source = tpmshx::ConductivitySource::local_eos;
+        s_wat.inlet_direction = 1;
+        s_wat.inlet_temperature = t_sat - 10.0;
+        s_wat.inlet_pressure = 0.2e6;
+        s_wat.pressure = cview(p_wat);
+        s_wat.epsilon = cview(eps);
+        s_wat.hv = cview(hv);
+        s_wat.mass_x = cview(mx_neg);
+        s_wat.mass_y = cview(my);
+        s_wat.mass_z = cview(mz);
+        tpmshx::EnthalpyControl ctrl = tpmshx::full_enthalpy_control(3);
+        ctrl.cpu_threads = 4;
+        ctrl.skip_final_heos_refresh = true;
+        std::vector<double> ha(n), hb(n), ta(n, t_sat + 10.0), tb(n, t_sat - 10.0), ts(n, t_sat);
+        ta[42] = t_sat;
+        tpmshx::EnthalpyStateView st{mview(ha), mview(hb), mview(ta), mview(tb), mview(ts), true, true, false};
+        bool rejected = false;
+        try {
+            tpmshx::EnthalpyRun run(grid, s_co2, s_wat, cview(ks), st, ctrl);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        if (!rejected) {
+            throw std::runtime_error("Wide-span relaxed EnthalpyRun accepted saturated CO2 cell");
+        }
+    }
+}
+
+void test_coupled_gmres_ill_conditioned_dgks_07() {
+    // P5S-R6: exercise multi-threaded cache_dots + DGKS 0.7 on a stiff non-symmetric n=16384 matrix.
+    constexpr int n = 16384;
+    std::vector<Eigen::Triplet<double>> trips;
+    trips.reserve(static_cast<std::size_t>(n) * 3);
+    for (int i = 0; i < n; ++i) {
+        const double diag = 4.0 + 9996.0 * (static_cast<double>(i % 64) / 63.0);
+        trips.emplace_back(i, i, diag);
+        if (i > 0) trips.emplace_back(i, i - 1, -0.45 * diag);
+        if (i + 1 < n) trips.emplace_back(i, i + 1, 0.25 * diag);
+    }
+    tpmshx::model_h_coupled::SparseMatrix A(n, n);
+    A.setFromTriplets(trips.begin(), trips.end());
+    A.makeCompressed();
+
+    Eigen::VectorXd x_true(n);
+    for (int i = 0; i < n; ++i) {
+        x_true[i] = std::sin(0.017 * static_cast<double>(i + 1)) + 0.1 * std::cos(0.31 * static_cast<double>(i));
+    }
+    const Eigen::VectorXd rhs = A * x_true;
+    Eigen::VectorXd inv_diag(n);
+    for (int i = 0; i < n; ++i) inv_diag[i] = 1.0 / A.coeff(i, i);
+
+    tpmshx::model_h_coupled::GmresPolicy pol;
+    pol.restart = 25;
+    pol.max_krylov = 250;
+    pol.mid_rebuild_krylov = 125;
+    pol.slow_invalidate_krylov = 250;
+    pol.true_residual_limit = 1e-8;
+
+    tpmshx::ThreadPool pool(4);
+    tpmshx::model_h_coupled::GmresWorkspace ws;
+    const auto out = tpmshx::model_h_coupled::solve_coupled_gmres(
+        rhs, pol, false, A,
+        [&](const double* in, Eigen::VectorXd& z) {
+            z.resize(n);
+            for (int i = 0; i < n; ++i) z[i] = in[i] * inv_diag[i];
+        },
+        []() {}, []() { return false; },
+        tpmshx::model_h_coupled::GmresDiagnosticContext{"unit", 1}, &pool, &ws, nullptr);
+    const double exact_rel = (rhs - A * out.delta).norm() / rhs.norm();
+    if (!(exact_rel <= 1e-8) || !(out.true_residual <= 1e-8) || !out.delta.allFinite()) {
+        throw std::runtime_error("Ill-conditioned GMRES DGKS 0.7 failed true residual check: "
+                                 + std::to_string(exact_rel));
+    }
+    const double err = (out.delta - x_true).norm() / x_true.norm();
+    if (!(err < 1e-7)) {
+        throw std::runtime_error("Ill-conditioned GMRES solution accuracy degraded: " + std::to_string(err));
+    }
 }
 
 void test_enthalpy_run_direct_restore_physics_rejection() {
@@ -774,6 +893,7 @@ int main() {
         test_block_thermal_gmg_skew_sou_and_coarse_reuse();
         test_supercritical_co2_eos_range_bit_exact();
         test_co2_single_phase_box_and_saturation_table_rejection();
+        test_coupled_gmres_ill_conditioned_dgks_07();
         test_enthalpy_run_direct_restore_physics_rejection();
         std::cout << "Coupled thermal 3D unit: Krylov, isothermal, Air/Water, crossflow, SOU Jacobian FD, Block-GMG reuse, supercritical CO2 EOS, saturation rejection, and direct restore guards passed\n";
         return 0;

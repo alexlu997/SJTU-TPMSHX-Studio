@@ -463,3 +463,39 @@ def test_local_pressure_sco2_9col_continuity_and_threads(monkeypatch):
     monkeypatch.setenv('TPMSHX_SCO2_COMPRESSIBLE', '0')
     dp_off, q_off = run_point(3.3, 16)
     assert abs(dp_16 - dp_off) > 1000.0 and q_off > 0.0
+
+
+def test_large_2d_true_enthalpy_co2_n_ge_8192():
+    """P5S-R6: real large 2D true-enthalpy sCO2-water solve (n=8192, 3n=24576 >= 16384)."""
+    from tests.python.native.full_thermal_reference import assert_selected_enthalpy
+    from tm1.data_types.compute_config import (
+        ComputeConfig,
+        FluidConfig,
+        GeometryConfig,
+        PartialBCConfig,
+        SolverConfig,
+    )
+    from tm1.postprocess.api import evaluate
+    from tm1.preprocess.prepare_2d import prepare_case
+    from tm1.solvers.api import run_case
+
+    cc = ComputeConfig(
+        geometry=GeometryConfig(
+            tpms='Gyroid', L_dom_m=0.182, H_dom_m=0.042,
+            L_cell_mm=7.0, t_wall_mm=0.5, k_s_W_mK=16.0,
+        ),
+        fluid_A=FluidConfig(type='sco2', u_mps=0.5, T_in_K=400.0, P_in_Pa=10.0e6),
+        fluid_B=FluidConfig(type='water', u_mps=0.3, T_in_K=300.0, P_in_Pa=0.2e6),
+        bc_A=PartialBCConfig(dir=0, in_ctr=0.021, in_w=0.042, out_ctr=0.021, out_w=0.042),
+        bc_B=PartialBCConfig(dir=1, in_ctr=0.021, in_w=0.042, out_ctr=0.021, out_w=0.042),
+        solver=SolverConfig(Nx=256, Ny=32, Nz=1, max_outer_ltne=8, max_iter_simple=1500),
+    )
+    case = prepare_case(cc, case_id='p5r6_2d_8192')
+    ctrl = RunControl(cpu_threads=8, native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
+    res = run_case(case, ctrl)
+    perf = evaluate(res)
+    assert res.run_status['converged']
+    assert perf.qualification['physical']['status'] == 'passed'
+    assert perf.metrics['Q'].value > 0.0
+    assert perf.metrics['energy_imbalance_rel'].value < 1e-8
+    assert_selected_enthalpy(res)
