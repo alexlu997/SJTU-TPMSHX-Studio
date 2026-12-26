@@ -19,7 +19,7 @@ def run_design(
     refine: bool = False, rho_s: float = RHO_S, k_s: float = K_STEEL, prop_model: str = DEFAULT_PROP_MODEL,
     height: float | None = None, max_span_m: float | None = None, max_length_m: float | None = None,
     df_mode: str = 'cfd_smooth', n_jobs: int | None = 1, control: RunControl | None = None,
-    completed: list | None = None, provenance: dict | None = None,
+    completed: list | None = None, provenance: dict | None = None, progress=None,
 ) -> tuple[list[Design], Design | None]:
     if provenance is not None:
         provenance.update(source_context())
@@ -42,7 +42,10 @@ def run_design(
             raise ValueError('cell is required in fixed mode')
         control.check_cancelled()
         design = sizing.size_fixed_cell(cases, *cell, arrangement, **common, **bound_kwargs)
-        results.append(design); control.check_cancelled()
+        results.append(design)
+        if progress:
+            progress('screening', 1, 1)
+        control.check_cancelled()
         return results, (design if design.feasible else None)
 
     try:
@@ -53,15 +56,22 @@ def run_design(
             nd = nodes or select.NODES
             combos = [(topo, l, t) for topo in nd["topo"] for l in nd["l"] for t in nd["t"]]
             study_kwargs['_study_drag_basis'] = resolve_study_drag_basis(cases, combos, df_mode=df_mode)
+        if progress:
+            study_kwargs['progress'] = progress
         selected, best = select.enumerate_select(cases, arrangement, nodes, n_jobs=n_jobs, completed=results, **common, **study_kwargs)
         if selected is not results:
             results[:] = selected
         if refine and best is not None:
             control.check_cancelled()
+            study_kwargs.pop('progress', None)
+            if progress:
+                progress('refine', len(results), None)
             from . import optimize
             refined = optimize.warm_start_joint(cases, best, arrangement, **common, **study_kwargs)
             if refined is not best and refined.feasible and refined.V < best.V:
                 results.append(refined); best = refined
+            if progress:
+                progress('refined', len(results), None)
         control.check_cancelled()
     except select.SelectionCancelled as exc:
         if exc.results is not results:
@@ -115,7 +125,7 @@ def _publish_workbook(path, designs, best, cases, termination_reason, *, verific
     return dict(workbook=str(path))
 
 def _record_options(args):
-    return {k: v for k, v in args.items() if k not in ('cases_file', 'output_dir', 'workbook_file', 'record_file')}
+    return {k: v for k, v in args.items() if k not in ('inline_cases', 'cases_file', 'output_dir', 'workbook_file', 'record_file')}
 
 def _resolve_screening_drag_basis(designs, args) -> tuple[str, bool, str]:
     if not designs:
@@ -168,13 +178,18 @@ def _run_verification_3d(designs, cases, args, control, *, artifact_dir=None):
                     fine_grid=None, coarse_max_cells=None, fine_max_cells=None, fine_check=True, max_fine_checks=None,
                     fine_metric_tol=FINE_METRIC_TOL, fine_dp_metric_tol=FINE_DP_METRIC_TOL, allow_low_re_corners=False,
                     max_low_re_heat_share=DEFAULT_MAX_LOW_RE_HEAT_SHARE, allow_df_speed_admission=False, allow_calibration_transfer=None)
+    if 'selected_index' in spec:
+        index = spec['selected_index']
+        if type(index) is not int or not 0 <= index < len(designs) or not designs[index].feasible or spec.get('top_k') != 1:
+            raise ValueError('Select one feasible screening row.')
+        designs = [designs[index]]
     return verify_candidates_3d(designs, cases, df_mode=verify_df_mode, k_s=args['k_s_W_mK'], rho_s=args['rho_s_kg_m3'],
                                 control=control, artifact_dir=artifact_dir, **{k: spec.get(k, v) for k, v in defaults.items()})
 
 def _verify_screening(args, directory, control):
     from . import record
     saved = record.read(args['screening_record'])
-    if saved['termination_reason'] != 'completed':
+    if saved['termination_reason'] != 'completed' or saved.get('partial'):
         raise ValueError('3D 复核需要完整的快速设计记录')
     inputs = saved['inputs']
     designs, cases = [record.design(r) for r in saved['rows']], [record.design_case(r) for r in inputs['cases']]
@@ -204,7 +219,15 @@ def search(args, context):
             return _verify_screening(args, directory, control)
         if output_dir is None and (rf := args.get('record_file')) is not None and Path(rf).name != record.FILE_NAME:
             raise ValueError(f'record_file filename must be {record.FILE_NAME!r} so records.read_record can open it (got {Path(rf).name!r})')
-        cases = load_cases(args['cases_file'])
+        callbacks = {}
+        if 'inline_cases' in args:
+            cases = [record.design_case(row) for row in args['inline_cases']]
+            if not cases or len({c.case for c in cases}) != len(cases):
+                raise ValueError('Supply unique conditions.')
+            callbacks['progress'] = lambda stage, done, budget: context.emit(
+                'update', dict(stage=stage, n_evaluated=done, design_budget=budget, conditions_total=len(cases)))
+        else:
+            cases = load_cases(args['cases_file'])
         if (spec := args.get('verify_3d')) and spec.get('enabled', True):
             req_quick, req_verify = args.get('df_mode') or 'cfd_smooth', spec.get('df_mode')
             if req_verify is not None and req_verify != req_quick:
@@ -212,7 +235,7 @@ def search(args, context):
             from .verify_3d import _validate_unique_case_ids
             _validate_unique_case_ids(cases)
         control.check_cancelled()
-        designs, best = run_design(cases, **_arguments(args), control=control, completed=designs, provenance=provenance)
+        designs, best = run_design(cases, **_arguments(args), control=control, completed=designs, provenance=provenance, **callbacks)
         verification = _run_verification_3d(designs, cases, args, control)
     except CancelledError as stopped:
         context.cause, state = stopped, 'cancelled'

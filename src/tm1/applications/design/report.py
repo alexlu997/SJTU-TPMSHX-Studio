@@ -1,7 +1,6 @@
 from __future__ import annotations
 import math
 from pathlib import Path
-import pandas as pd
 
 from tm1.file_io.file_set import staged_files
 from .select import pareto_tags
@@ -124,6 +123,7 @@ def verification_3d_rows(verification_3d) -> list:
 def write_xlsx(path, results, *, partial=False, termination_reason='cancelled', verification_3d=None) -> tuple:
     tags = pareto_tags(results)
     if partial: tags = {k: [f'已完成候选内 {tag}' for tag in v] for k, v in tags.items()}
+    import pandas as pd
     df_s = pd.DataFrame(summary_rows(results, tags))
     if not df_s.empty: df_s = df_s.sort_values(["可行", "V_L"], ascending=[True, True])
     det = detail_rows(results)

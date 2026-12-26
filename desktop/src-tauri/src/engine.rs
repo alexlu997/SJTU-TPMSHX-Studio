@@ -504,6 +504,7 @@ pub struct Worker {
     session: PathBuf,
     seq: u64,
     pub hello: Value,
+    pub study_ops: Vec<String>,
     pub cases: Vec<Value>,
     pub validated: Option<(u32, Value)>,
     pub trial: Option<(u32, Value)>,
@@ -613,6 +614,12 @@ impl Worker {
         {
             return Err("计算协议不匹配".into());
         }
+        service.study_ops = operations
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|name| name.starts_with("study."))
+            .map(str::to_owned)
+            .collect();
         service.exchange = Some(Arc::new(
             service._root.session(
                 hello["field_exchange_session"]
@@ -645,6 +652,7 @@ impl Worker {
             session,
             seq: 0,
             hello: Value::Null,
+            study_ops: Vec::new(),
             cases: Vec::new(),
             validated: None,
             trial: None,
@@ -753,7 +761,23 @@ impl Worker {
         }
         Ok(hash.to_owned())
     }
-    async fn rpc(&mut self, method: &str, params: Value) -> Reply<Value> {
+    pub fn study_session(&self) -> Reply<String> {
+        self.session
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned)
+            .ok_or_else(|| OFFLINE.to_owned())
+    }
+    pub fn study_owner(&self) -> &'static str {
+        if self.active() {
+            "run"
+        } else if self.job["state"] == "paused" {
+            "run_paused"
+        } else {
+            "idle"
+        }
+    }
+    pub(crate) async fn rpc(&mut self, method: &str, params: Value) -> Reply<Value> {
         self.reap_direct().await?;
         self.request(method, params).await
     }
@@ -831,6 +855,13 @@ impl Worker {
         }
         self.connected = true;
         if let Some(error) = reply.get("error") {
+            if method.starts_with("study.") {
+                let business = &error["data"]["details"]["study"];
+                if business.is_object() {
+                    return Ok(json!({"study_error":business}));
+                }
+                return Ok(json!({"study_error":crate::study::error("invalid")}));
+            }
             let code = error["data"]["code"].as_str().unwrap_or("internal.error");
             if matches!(
                 method,

@@ -236,7 +236,7 @@ fn acquire(root: PathBuf, mode: &'static str, opts: Options) -> Reply<WorkspaceG
     }
     let v1 = root.join("v1");
     pins.push(directory(&v1)?);
-    for name in ["webview", "runs", "exchange", "tmp"] {
+    for name in ["webview", "runs", "exchange", "tmp", "studies"] {
         pins.push(directory(&v1.join(name))?)
     }
     let id = format!(

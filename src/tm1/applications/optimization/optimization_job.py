@@ -144,7 +144,8 @@ def parametric_study_arguments(config, rows, parametric_space, parametric_requir
 
 
 class LiveReports:
-    def __init__(self, job_directory, emit):
+    def __init__(self, job_directory, emit, *, desktop=False):
+        self.desktop = desktop
         self.directory = job_directory / 'live'
         self.directory.mkdir()
         self.emit = emit
@@ -210,6 +211,9 @@ class LiveReports:
             n_usable=report['n_usable'], n_failed=len(failed_rows), n_pareto=len(report['pareto_indices']),
             reasons=[r[:240] for r in list(dict.fromkeys(reasons))[-20:]], report_rev=rev, report_file='live/' + name,
         )
+        if self.desktop:
+            from .study_view import live
+            self.summary.update(live(report))
         for p in self.directory.glob('report-*.json'):
             if int(p.stem.removeprefix('report-')) < rev - 2:
                 try:
@@ -272,7 +276,7 @@ def _search(run, args, context):
     control = context.control
     updates = nullcontext()
     if context.job_directory is not None:
-        updates = LiveReports(context.job_directory, context.emit)
+        updates = LiveReports(context.job_directory, context.emit, desktop=getattr(context, 'desktop_study', False))
         control = replace(control, progress=lambda pct: (context.emit('progress', dict(percent=pct)), context.control.report_progress(pct)))
     try:
         try:
@@ -358,6 +362,9 @@ def fine_check(args, context):
         err = FileExistsError(f'The fine-check output directory exists: {target_dir}')
         context.cause = err
         return failed_outcome('job.output_exists', err)
+    if out_raw is not None and _saved_study_format(study_dir / 'optimization.json') == 'optimization_v1':
+        from .continuous_check import recompute
+        return recompute(study_dir, target_dir, args, context)
     design_index = args.get('design_index')
     mode = args.get('mode') or ('single' if design_index is not None else 'auto')
     if (mode == 'single') != (design_index is not None):
@@ -424,7 +431,7 @@ def stopped_search(output_dir, exc):
     return report
 
 
-def _load_parametric_design(directory: Path, report: dict, design_index: int, current_config, *, condition_id: str | None, grid: str | None):
+def _load_parametric_design(directory: Path, report: dict, design_index: int, current_config, *, condition_id: str | None, grid: str | None, requested_variant=None):
     from tm1.data_types.numeric_inputs import reject_boolean
     from .parametric_fine_check import (
         _reconstruct_space_and_policy, _space_with_rounded_ports, audit_fine_check_evidence,
@@ -462,7 +469,7 @@ def _load_parametric_design(directory: Path, report: dict, design_index: int, cu
         ff = tuple(int(v) for v in fc_doc['fine_fixed_port_x_cells']) if fc_doc.get('fine_fixed_port_x_cells') is not None else None
         expected_conds, variant = build_fine_condition_configs(rounded_space, rnd['rounded_x_decision'], fg, ff), 'rounded'
     else:
-        if rnd and rnd.get('analytic_feasible') and rnd.get('rounded_x_decision') is not None and isinstance(rnd.get('coarse_rounded_directory'), str):
+        if requested_variant != 'raw' and rnd and rnd.get('analytic_feasible') and rnd.get('rounded_x_decision') is not None and isinstance(rnd.get('coarse_rounded_directory'), str):
             rc_dir = directory / rnd['coarse_rounded_directory']
             if (rc_dir / 'batch.json').is_file():
                 rc_conds = [c for c in read_json(rc_dir / 'batch.json').get('conditions', ()) if c.get('condition_id') == condition_id]
@@ -470,6 +477,8 @@ def _load_parametric_design(directory: Path, report: dict, design_index: int, cu
                     use_rounded_coarse, batch_dir, expected_conds, variant = True, rc_dir, rounded_space.build_condition_configs(rnd['rounded_x_decision']), 'rounded'
         if not use_rounded_coarse:
             batch_dir, expected_conds, variant = directory / candidate['directory'], space.build_condition_configs(candidate['x_decision']), 'raw'
+    if requested_variant is not None and requested_variant != variant:
+        raise ValueError('The selected design variant has no evidence.')
     exp_match = [item for item in expected_conds if item[0] == condition_id]
     if len(exp_match) != 1:
         raise ValueError(f'could not resolve condition {condition_id!r} for design {design_index}')

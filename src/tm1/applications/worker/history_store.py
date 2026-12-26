@@ -681,7 +681,7 @@ def _sanitize_source(raw: Any) -> tuple[dict[str, Any], str]:
     if not isinstance(raw, dict):
         raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source: expected object', path='params.source')
     kind = raw.get('kind')
-    if kind not in ('template', 'file', 'history', 'report'):
+    if kind not in ('template', 'file', 'history', 'report', 'study'):
         raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.kind: invalid source kind', path='params.source.kind')
     label = raw.get('label')
     if type(label) is not str or not label.strip() or len(label) > MAX_LABEL_LEN:
@@ -689,7 +689,12 @@ def _sanitize_source(raw: Any) -> tuple[dict[str, Any], str]:
     clean_label = label.strip()
     ref = ''
     out: dict[str, Any] = {'kind': kind, 'label': clean_label}
-    if kind == 'report':
+    if kind == 'study':
+        from .study_protocol import validate
+        validate(raw, 'Origin', 'source')
+        out = dict(raw)
+        ref = raw['pick']['key']['ref']['study_id']
+    elif kind == 'report':
         ref = _require_uuid(raw.get('id'), 'params.source.id')
         out['id'] = ref
         extra = set(raw) - {'kind', 'label', 'id'}
@@ -1352,6 +1357,8 @@ class HistoryStore:
             canon_cfg = cfg_obj.to_dict()
             canon_res = res_obj.to_dict()
             clean_source, source_ref = _sanitize_source(source)
+            if clean_source['kind'] == 'study':
+                clean_source['label'] = '研究构型' if _digest(canon_cfg) == clean_source['config_sha256'] else '基于研究修改'
             warnings_list = []
             if preflight_warnings is not None:
                 if not isinstance(preflight_warnings, list) or len(preflight_warnings) > 256:
@@ -1385,6 +1392,10 @@ class HistoryStore:
                     raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit request_id has different arguments.')
                 return self._existing_submit_reply(service, existing)
 
+            if getattr(service, 'studies', None) is not None:
+                service.ensure_idle()
+                if clean_source['kind'] == 'study':
+                    service.studies.check_origin(clean_source)
             cpu_limit, compute_meta = freeze_compute(service, canon_res, cpu_limit, compute_meta)
             interval = DESKTOP_CHECKPOINT_INTERVAL_S
             frozen = dict(cpu_limit=cpu_limit, checkpoint_interval_s=interval, compute_meta=compute_meta)
@@ -1480,6 +1491,8 @@ class HistoryStore:
                 raise ProtocolError(-32000, 'job.idempotency_conflict', 'The resume request_id has different arguments.')
             return self._existing_submit_reply(service, existing)
 
+        if getattr(service, 'studies', None) is not None:
+            service.ensure_idle()
         with ExitStack() as pins:
             check = self._check_resume(p_jid, p_ver, pins)
             if not check['allowed']:
@@ -1900,11 +1913,12 @@ class HistoryStore:
         with self._auth_lock:
             self._authorized.pop(job_id, None)
 
-    def open_result(self, *, job_id: str, row_version: int) -> dict[str, Any]:
+    def open_result(self, *, job_id: str, row_version: int, study_result_id=None) -> dict[str, Any]:
         jid = _require_uuid(job_id, 'params.job_id')
         ver = _require_pos_int(row_version, 'params.row_version')
         # Revoke any stale authorization for this job before re-validating.
-        self.revoke_authorization(jid)
+        if study_result_id is None:
+            self.revoke_authorization(jid)
         conn = self._db()
         attempt = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (jid,)).fetchone()
         if attempt is None:
@@ -1941,6 +1955,12 @@ class HistoryStore:
             raise ProtocolError(-32000, 'result.identity_mismatch', 'Saved result_id disagrees with history index.', job_id=jid)
         if attempt['case_id'] and isinstance(run_meta, dict) and run_meta.get('case_id') != attempt['case_id']:
             raise ProtocolError(-32000, 'result.identity_mismatch', 'Saved case_id disagrees with history index.', job_id=jid)
+        if study_result_id is not None:
+            if not attempt['result_sha256'] or attempt['result_id'] != study_result_id:
+                raise ProtocolError(-32000, 'result.invalid', 'The archived result changed.')
+            return dict(session_id=session_id, request_id=request_id, result_id=result_id, config=canon_res,
+                        case_id=run_meta['case_id'], result_sha256=attempt['result_sha256'],
+                        metrics_sha256=(rec.get('terminal_summary') or {}).get('metrics_sha256'))
         actual_sha = _sha256_file(self.root, res_path)
         if attempt['result_sha256'] and actual_sha != attempt['result_sha256']:
             raise ProtocolError(-32000, 'result.invalid', 'Saved results.h5 digest disagrees with recorded archive.', job_id=jid)

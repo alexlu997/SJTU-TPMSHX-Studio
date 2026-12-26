@@ -111,6 +111,10 @@ class Catalog:
         strict = dict(_STRICT_ALLOWED)
         if desktop_history:
             ops.pop('job.submit', None)
+            ops.pop('optimization.load_design')
+            for op in ('caps', 'list', 'open', 'detail', 'submit', 'status', 'lookup', 'control', 'publish_ack'):
+                ops['study.' + op] = ('tm1.applications.worker.study_api.dispatch', ('request',))
+                strict['study.' + op] = {'request'}
             ops.update(_DESKTOP_OPERATIONS)
             strict.update(_DESKTOP_STRICT_ALLOWED)
         self.operations = sorted(ops)
@@ -123,12 +127,17 @@ class Catalog:
     def validate(self, name, part, value):
         if name not in self._required and name not in _ROUTES:
             raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}: unknown operation {name}', path=part)
+        if name == 'study.lookup' and part == 'result' and value is None:
+            return
         if not isinstance(value, dict):
             raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}: expected object', path=part)
         if part == 'params':
             for key in self._required.get(name, ()):
                 if key not in value:
                     raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}.{key}: required', path=f'{part}.{key}')
+            if name.startswith('study.'):
+                from tm1.applications.worker.study_protocol import validate_request
+                validate_request(name, value['request'])
             if name == 'history.submit':
                 fields = {'cpu_limit', 'compute_meta'} & value.keys()
                 meta = value.get('compute_meta')

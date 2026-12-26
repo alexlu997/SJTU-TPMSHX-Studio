@@ -1,0 +1,338 @@
+"""Check the closed desktop study protocol before dispatch."""
+
+import json
+import math
+from pathlib import Path
+import re
+import struct
+from uuid import UUID
+
+from tm1.applications.protocol.framing import ProtocolError
+
+CONTRACT = "tm1.desktop-study/1"
+SCHEMA = json.loads(
+    Path(__file__).with_name("study_v1.json").read_text(encoding="utf-8")
+)
+LIMITS = dict(
+    max_export_points=1_000_000,
+    quick_combinations=1024,
+    design_budget=1024,
+    conditions=4,
+    control_axis=32,
+    decision_dim=1024,
+)
+MESSAGES = dict(
+    invalid="请核对输入、单位及字段范围。",
+    unsupported="此构型不支持该操作。",
+    missing_dependency="缺少离线优化依赖，请安装完整版本或明确选择 Sobol 采样。",
+    busy="计算资源正在使用，请稍后重试。",
+    stale_revision="研究结果已更新，请刷新后重新选择方案。",
+    stale_source="来源已变化，请重新选择。",
+    request_conflict="请求编号已用于其他操作。",
+    action_unsupported="当前阶段不支持该操作。",
+    not_found="未找到指定研究或任务。",
+    not_ready="研究尚未完成核验。",
+    build_changed="求解器或优化依赖已变化，请新建研究。",
+    capacity="当前计算资源或请求预算不足。",
+    evidence_invalid="研究证据缺失或校验失败，请重新核对。",
+    point_limit="采样点数超过一百万。",
+    depth_required="二维构型需要正的建模拉伸深度。",
+    path_denied="文件位置或类型不符合要求。",
+    disk_full="磁盘可用空间不足。",
+    io="读写研究文件失败。",
+    publish_unknown="发布结果待核对，请勿重复导出。",
+    internal="研究任务失败，请检查输入和研究记录。",
+)
+
+
+def problem(code, field=None, revision=None):
+    return dict(
+        code=code,
+        message_zh=MESSAGES[code],
+        field=field,
+        current_revision=revision,
+        retryable=code
+        in ("busy", "stale_revision", "stale_source", "not_ready", "disk_full"),
+    )
+
+
+def reject(code="invalid", field=None, revision=None):
+    err = problem(code, field, revision)
+    raise ProtocolError(-32000, "study." + code, err["message_zh"], study=err)
+
+
+def is_id(x):
+    try:
+        return isinstance(x, str) and str(UUID(x)) == x and UUID(x).version == 4
+    except ValueError:
+        return False
+
+
+def validate(value, spec, path):
+    if isinstance(spec, dict):
+        if not isinstance(value, dict):
+            reject(field=path)
+        fields = spec.copy()
+        while tag := next((k for k in fields if k.startswith("@")), None):
+            key = tag[1:]
+            pick = value.get(key)
+            choices = fields.pop(tag)
+            if not isinstance(pick, str) or pick not in choices:
+                reject(field=path + "." + key)
+            fields.update(choices[pick])
+            fields[key] = "=" + pick
+        if set(value) - {k.removesuffix("?") for k in fields}:
+            reject(field=path)
+        for name, sub in fields.items():
+            key = name.removesuffix("?")
+            if key in value:
+                validate(value[key], sub, path + "." + key)
+            elif name == key:
+                reject(field=path + "." + key)
+        return
+    if spec in SCHEMA:
+        return validate(value, SCHEMA[spec], path)
+    if spec.endswith("?"):
+        if value is not None:
+            validate(value, spec[:-1], path)
+        return
+    if spec.startswith("Map:"):
+        if not isinstance(value, dict) or not 1 <= len(value) <= 4:
+            reject(field=path)
+        for k, v in value.items():
+            validate(k, "Name", path)
+            validate(v, spec[4:], path + "." + k)
+        return
+    if spec in ("Grid", "Range") or spec.endswith("[]"):
+        if not isinstance(value, list) or not 1 <= len(value) <= 1024:
+            reject(field=path)
+        if spec == "Grid" and len(value) != 3 or spec == "Range" and len(value) != 2:
+            reject(field=path)
+        for i, v in enumerate(value):
+            validate(v, {"Grid": "N", "Range": "F"}.get(spec, spec[:-2]), f"{path}.{i}")
+        return
+    if spec == "Case":
+        from .case_config import decode_desktop_config
+
+        try:
+            decode_desktop_config(value)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            reject(field=path)
+        return
+    if spec in ("N", "I", "Version"):
+        ok = (
+            type(value) is int
+            and (spec != "I") <= value <= 2**53 - 1
+            and (spec != "Version" or value == 1)
+        )
+    elif spec in ("P", "F"):
+        ok = (
+            type(value) in (int, float)
+            and math.isfinite(value)
+            and (spec == "F" or value > 0)
+        )
+    elif spec == "B":
+        ok = type(value) is bool
+    elif spec == "ID":
+        ok = is_id(value)
+    elif spec == "H":
+        ok = isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+    elif spec in ("Name", "S"):
+        ok = (
+            isinstance(value, str)
+            and 1 <= len(value) <= (64 if spec == "Name" else 240)
+            and value.strip() == value
+            and value.isprintable()
+            and not set(value) & set("/\\")
+            and value not in ("__proto__", "constructor", "prototype", ".", "..")
+        )
+    else:
+        ok = value in spec.removeprefix("=").split("|")
+    if not ok:
+        reject(field=path)
+
+
+def desktop_frames(reader):
+    """Reject duplicate keys before the desktop decoder discards them."""
+    from tm1.applications.protocol.framing import MAX_FRAME, _finite, _integer
+    from .study_security import unique
+
+    buffer = bytearray()
+    while chunk := reader.read(65536):
+        buffer.extend(chunk)
+        while len(buffer) >= 4:
+            (size,) = struct.unpack_from(">I", buffer)
+            if size > MAX_FRAME or not size:
+                raise ProtocolError(-32600, "protocol.bad_frame", "帧长度无效。")
+            if len(buffer) < size + 4:
+                break
+            raw = bytes(buffer[4 : 4 + size])
+            del buffer[: 4 + size]
+            try:
+                yield json.loads(
+                    raw.decode("utf-8"),
+                    object_pairs_hook=unique,
+                    parse_int=_integer,
+                    parse_float=_finite,
+                    parse_constant=_finite,
+                )
+            except (ValueError, RecursionError):
+                try:
+                    envelope = json.loads(raw.decode("utf-8"))
+                    if isinstance(envelope, dict) and str(
+                        envelope.get("method")
+                    ).startswith("study."):
+                        yield dict(
+                            jsonrpc="2.0",
+                            id=envelope.get("id"),
+                            method=envelope["method"],
+                            params=dict(request=None),
+                        )
+                        continue
+                except (ValueError, RecursionError):
+                    pass
+                raise ProtocolError(
+                    -32700, "protocol.bad_frame", "请求包含重复字段或无效数值。"
+                ) from None
+    if buffer:
+        raise ProtocolError(-32600, "protocol.bad_frame", "帧数据不完整。")
+
+
+def validate_request(method, req):
+    try:
+        if (
+            len(
+                json.dumps(
+                    req, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                ).encode()
+            )
+            > 256 * 1024
+        ):
+            reject("capacity")
+        if method == "study.publish_ack":
+            validate(req, "Ack", "request")
+            return
+        validate(req, "Request", "request")
+        op = req["op"]
+        if method != "study." + op or req.get("limit", 1) > (
+            50 if op == "list" else 100
+        ):
+            reject()
+        if op == "submit":
+            _task(req["task"])
+    except ProtocolError:
+        raise
+    except (ValueError, TypeError, OverflowError, RecursionError, KeyError):
+        reject()
+
+
+def _task(t):
+    kind = t["kind"]
+    if "base" in t and t["base"]["revision"] >= 2**32:
+        reject(field="task.base.revision")
+    for key in ("coarse_grid", "fine_grid"):
+        if t.get(key) and (min(t[key]) < 2 or math.prod(t[key]) > 10_000_000):
+            reject("capacity", "task." + key)
+    if kind == "preview":
+        sample = t["sample"]
+        if math.prod(sample["counts"]) > LIMITS["max_export_points"]:
+            reject("point_limit", "task.sample.counts")
+        if sample["sampling"] == "boundaries" and min(sample["counts"][:2]) < 2:
+            reject(field="task.sample.counts")
+    if kind in ("quick", "parametric"):
+        parent = t.get("parametric_space", t)
+        from tm1.applications.design.verify_3d import normalize_port_template
+
+        template = normalize_port_template(parent["port_template"])
+        if (
+            template["kind"] == "shanghai_staggered"
+            and parent["arrangement"] != "cross"
+        ):
+            reject(field="task.arrangement")
+    if kind == "quick":
+        rows = t["cases"]
+        if len(rows) > 4 or len({r["case"] for r in rows}) != len(rows):
+            reject(field="task.cases")
+        for r in rows:
+            if (
+                (r["Q_W"] is None) == (r["dT_hot_K"] is None)
+                or r["T_in_hot_K"] <= r["T_in_cold_K"]
+                or max(r["dP_hot_limit_frac"], r["dP_cold_limit_frac"]) > 1
+            ):
+                reject(field="task.cases")
+        if t["mode"] == "fixed" and t["refine"]:
+            reject(field="task.refine")
+        if math.prod(map(len, t.get("nodes", {}).values())) > 1024:
+            reject("capacity", "task.nodes")
+    if kind not in ("parametric", "continuous"):
+        return
+    s = t["search"]
+    if (
+        s["n_init"] + s["n_iter"] * s["q_batch"] > 1024
+        or s["q_batch"] > 1024
+        or s["seed"] >= 2**31
+    ):
+        reject("capacity", "task.search")
+    ids = (
+        [c["condition_id"] for c in t["conditions"]] if t["conditions"] else ["current"]
+    )
+    if (
+        len(ids) > 4
+        or len(set(ids)) != len(ids)
+        or any(c["T_in_A_K"] <= c["T_in_B_K"] for c in t["conditions"] or [])
+    ):
+        reject(field="task.conditions")
+    req = t.get("parametric_requirements") or t.get("mass_requirements")
+    if req and set(req["conditions"]) != set(ids):
+        reject(field="task.conditions")
+    mode = t.get("objective_mode") or req["objective_mode"]
+    if s["method"] not in (
+        "sobol",
+        "qlognehvi" if mode == "pareto_q_dp" else "qlognei",
+    ):
+        reject(field="task.search.method")
+    cfg = t["base"]["config"]
+    volume = cfg["solver"]["Nz"] >= 2
+    if kind == "continuous":
+        f = t["field_spec"]
+        dims = [f["n_ctrl_x"], f["n_ctrl_y"], f.get("n_ctrl_z", 1)]
+        if (
+            (mode == "min_mass") != (req is not None)
+            or volume != ("n_ctrl_z" in f)
+            or f["spline_order"] > 3
+        ):
+            reject(field="task.field_spec")
+        if f["symmetric_y"]:
+            dims[1] = (dims[1] + 1) // 2
+        if f["n_ctrl_y"] > 32 or max(dims) > 32 or 2 * math.prod(dims) > 1024:
+            reject("capacity", "task.field_spec")
+    else:
+        space = t["parametric_space"]
+        variables = space["variables"]
+        if (
+            not volume
+            or cfg["geometry"].get("delta_levelset", 0) != 0
+            or not 2 <= len(variables) <= 8
+            or len(set(variables)) != len(variables)
+            or len(variables) != len(space["bounds"])
+        ):
+            reject(field="task.parametric_space")
+        sizes = {"L_dom_m", "H_dom_m", "Lz_m"}
+        if (
+            mode == "min_volume"
+            and not sizes.intersection(variables)
+            or mode == "min_mass"
+            and not (sizes | {"L_cell_mm", "t_wall_mm"}).intersection(variables)
+            or space["port_template"]["kind"] != "partial_template"
+            and set(variables) & {"w_frac", "in_ctr_frac", "out_ctr_frac"}
+        ):
+            reject(field="task.parametric_space.variables")
+        heat = ["Q_min_W" in c for c in req["conditions"].values()]
+        if (
+            any(heat) != all(heat)
+            or mode != "pareto_q_dp"
+            and not all(heat)
+            or all(heat)
+            and "Q_ref_W" in req
+        ):
+            reject(field="task.parametric_requirements")

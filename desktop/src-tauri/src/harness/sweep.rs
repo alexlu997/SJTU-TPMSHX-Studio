@@ -1390,6 +1390,9 @@ pub struct SweepRuntimeSnapshot {
 
 #[derive(Default)]
 pub struct SweepLease {
+    pub study: Option<crate::study::Lease>,
+    pub retiring_study: bool,
+    pub closing: bool,
     pub active: Option<SweepRuntimeSnapshot>,
     pub frozen_for_close: bool,
     pub stop_requested: bool,
@@ -1417,6 +1420,10 @@ impl SweepLease {
             .is_some_and(|s| matches!(s.state.as_str(), "running" | "stopping"))
     }
 
+    pub fn occupied(&self) -> bool {
+        self.closing || self.is_active() || self.study.is_some()
+    }
+
     pub fn active_thread(&self) -> Option<&str> {
         self.active
             .as_ref()
@@ -1425,7 +1432,7 @@ impl SweepLease {
     }
 
     pub fn try_begin(&mut self, approved: &ApprovedSweep) -> Reply<SweepRuntimeSnapshot> {
-        if self.is_active() {
+        if self.occupied() {
             return Err("当前已有正在进行的参数扫描，请先等待完成或停止扫描".into());
         }
         self.next_seq = self.next_seq.saturating_add(1);
@@ -1466,6 +1473,7 @@ impl SweepLease {
     }
 
     pub fn freeze_for_close(&mut self) -> Option<&'static str> {
+        self.closing = true;
         if self.is_active() {
             self.frozen_for_close = true;
             Some(SWEEP_CLOSE_PROMPT)
@@ -1475,6 +1483,7 @@ impl SweepLease {
     }
 
     pub fn unfreeze_after_cancel_close(&mut self) {
+        self.closing = false;
         self.frozen_for_close = false;
     }
 

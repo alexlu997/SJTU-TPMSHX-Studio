@@ -2530,6 +2530,7 @@ fn sweep_linspace_gate_journal_lease_and_guards() {
     // 4) Session-level SweepLease mutex, close-gap freeze/unfreeze, monotonic seq, and targeted stop.
     let mut lease = SweepLease::default();
     assert!(!lease.is_active());
+    crate::study::race_sweep(&approved);
     let snap = lease.try_begin(&approved).unwrap();
     assert_eq!(snap.total, 2);
     assert!(snap.seq >= 1);

@@ -1,0 +1,741 @@
+use crate::{
+    block::Pinned,
+    engine::{Reply, Worker},
+    save,
+    study::{self, fail, ok},
+    workspace::{self, paths},
+    Session,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
+};
+use tauri::Manager;
+use windows::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::HWND,
+        System::{Com::*, SystemInformation::GetSystemTime},
+        UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
+    },
+};
+use windows_sys::Win32::{
+    Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
+    Storage::FileSystem::*,
+};
+
+const NAMES: [&str; 7] = [
+    "Lfield.csv",
+    "tfield.csv",
+    "geometry.csv",
+    "controls.csv",
+    "ports.csv",
+    "ntop_mapping.json",
+    "provenance.json",
+];
+const DENIED: &str = "path_denied";
+const UNKNOWN: &str = "publish_unknown";
+const IO: &str = "io";
+
+#[derive(Default)]
+pub struct Publications {
+    pub(crate) cancelled: HashMap<String, Value>,
+    published: HashMap<String, (u32, String, Intent)>,
+    failures: HashMap<String, &'static str>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Member {
+    name: String,
+    bytes: u64,
+    sha256: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    job: Value,
+    parent: PathBuf,
+    parent_id: [u32; 3],
+    folder_id: [u32; 3],
+    folder_label: String,
+    staging: String,
+    plan_sha256: String,
+    files: Vec<Member>,
+}
+
+fn identity(dir: &Pinned) -> Reply<[u32; 3]> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if !save::local_handle(dir.file())
+        || unsafe { GetFileInformationByHandle(dir.file().as_raw_handle(), &mut info) } == 0
+    {
+        return Err(DENIED.into());
+    }
+    Ok([
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ])
+}
+
+fn verify_parent(parent: &Path, protected: &[&Path]) -> Reply<Vec<Pinned>> {
+    let raw = parent.to_str().ok_or(DENIED)?;
+    if raw.split(['\\', '/']).any(|c| matches!(c, "." | "..")) {
+        return Err(DENIED.into());
+    }
+    let mut pins = workspace::pin_chain(parent).map_err(|_| DENIED)?;
+    if pins.is_empty() {
+        pins.push(Pinned::new(parent.to_owned()).map_err(|_| DENIED)?);
+    }
+    let actual = pins.last().unwrap().absolute_name()?;
+    if actual.to_string_lossy().to_uppercase() != raw.replace('/', "\\").to_uppercase() {
+        return Err(DENIED.into());
+    }
+    for root in protected {
+        let pin = Pinned::new(root.to_path_buf())?;
+        let id = identity(&pin)?;
+        for dir in &pins {
+            if identity(dir)? == id {
+                return Err(DENIED.into());
+            }
+        }
+    }
+    Ok(pins)
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+pub struct Destination {
+    path: PathBuf,
+    _pins: Vec<Pinned>,
+}
+pub fn destination(path: PathBuf) -> Reply<Destination> {
+    let exe = std::env::current_exe().map_err(io_error)?;
+    let pins = verify_parent(&path, &[&paths().root, exe.parent().unwrap()])?;
+    Ok(Destination { path, _pins: pins })
+}
+
+fn token() -> Reply<String> {
+    let mut bytes = [0u8; 32];
+    if unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    } != 0
+    {
+        return Err(IO.into());
+    }
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+fn label() -> Reply<String> {
+    let t = unsafe { GetSystemTime() };
+    Ok(format!(
+        "TM1-nTop-{:04}{:02}{:02}T{:02}{:02}{:02}Z-{}",
+        t.wYear,
+        t.wMonth,
+        t.wDay,
+        t.wHour,
+        t.wMinute,
+        t.wSecond,
+        workspace::uuid()?
+    ))
+}
+fn valid_label(s: &str) -> bool {
+    s.is_ascii()
+        && s.len() == 62
+        && s.starts_with("TM1-nTop-")
+        && s[9..17].bytes().all(|b| b.is_ascii_digit())
+        && &s[17..18] == "T"
+        && s[18..24].bytes().all(|b| b.is_ascii_digit())
+        && &s[24..26] == "Z-"
+        && study::id(&s[26..])
+}
+fn members(staged: &Value) -> Reply<Vec<Member>> {
+    let files: Vec<Member> = serde_json::from_value(staged["files"].clone()).map_err(|_| IO)?;
+    let mut total = 0;
+    if !staged["plan_sha256"].as_str().is_some_and(study::hash) || files.len() != NAMES.len() {
+        return Err(IO.into());
+    }
+    for (name, m) in NAMES.iter().zip(&files) {
+        if m.name != *name
+            || m.bytes == 0
+            || !study::hash(&m.sha256)
+            || m.bytes > 512 * 1024 * 1024 - total
+        {
+            return Err(IO.into());
+        }
+        total += m.bytes;
+    }
+    Ok(files)
+}
+fn exact(dir: &Path) -> Reply<()> {
+    let mut entries = fs::read_dir(dir).map_err(|_| IO)?;
+    let mut count = 0;
+    for entry in entries.by_ref() {
+        let name = entry.map_err(|_| IO)?.file_name();
+        if !NAMES.contains(&name.to_str().ok_or(IO)?) {
+            return Err(IO.into());
+        }
+        count += 1;
+    }
+    if count != 7 {
+        return Err(IO.into());
+    }
+    Ok(())
+}
+fn io_error(e: std::io::Error) -> String {
+    if matches!(e.raw_os_error(), Some(39 | 112)) {
+        "disk_full"
+    } else {
+        IO
+    }
+    .into()
+}
+fn create(p: &Path) -> Reply<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(p)
+        .map_err(io_error)
+}
+fn transfer(file: &mut File, m: &Member, mut dest: Option<File>) -> Reply<()> {
+    if file.metadata().map_err(io_error)?.len() != m.bytes {
+        return Err(IO.into());
+    }
+    let mut digest = Sha256::new();
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut read = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(io_error)?;
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+        if read > m.bytes {
+            return Err(IO.into());
+        }
+        digest.update(&buf[..n]);
+        if let Some(ref mut dst) = dest {
+            dst.write_all(&buf[..n]).map_err(io_error)?
+        }
+    }
+    if read != m.bytes || hex(&digest.finalize()) != m.sha256 {
+        return Err(IO.into());
+    }
+    if let Some(dst) = dest {
+        dst.sync_all().map_err(io_error)?
+    }
+    Ok(())
+}
+fn check_files(pin: &Pinned, files: &[Member]) -> Reply<()> {
+    let path = pin.absolute_name()?;
+    exact(&path)?;
+    let mut handles = vec![];
+    for m in files {
+        let mut f = pin.open_leaf(&m.name)?;
+        transfer(&mut f, m, None)?;
+        handles.push(f);
+    }
+    exact(&path)
+}
+fn write_record(journal: &Path, name: &str, record: &Intent) -> Reply<()> {
+    let mut file = create(&journal.join(name))?;
+    file.write_all(&serde_json::to_vec(record).map_err(|_| IO)?)
+        .map_err(io_error)?;
+    file.sync_all().map_err(io_error)
+}
+fn read_record(journal: &Pinned, name: &str, job: &Value) -> Reply<Intent> {
+    let data = journal.read_bounded(name)?;
+    let r: Intent = serde_json::from_slice(&data).map_err(|_| UNKNOWN)?;
+    if r.job != *job
+        || !valid_label(&r.folder_label)
+        || !r.staging.starts_with(".tm1-")
+        || !study::id(&r.staging[5..])
+    {
+        return Err(UNKNOWN.into());
+    }
+    members(&json!({"files":r.files,"plan_sha256":r.plan_sha256}))?;
+    Ok(r)
+}
+impl Intent {
+    fn verified(&self, protected: &[&Path]) -> Reply<Vec<Pinned>> {
+        let mut pins = verify_parent(&self.parent, protected)?;
+        if identity(pins.last().unwrap())? != self.parent_id {
+            return Err(UNKNOWN.into());
+        }
+        let target = Pinned::new(self.parent.join(&self.folder_label))?;
+        if identity(&target)? != self.folder_id
+            || target.absolute_name()?.file_name() != Some(self.folder_label.as_ref())
+        {
+            return Err(UNKNOWN.into());
+        }
+        check_files(&target, &self.files)?;
+        pins.push(target);
+        Ok(pins)
+    }
+    fn receipt(&self, reveal: Option<&str>) -> Value {
+        json!({"request_id":self.job["request_id"],"folder_label":self.folder_label,"plan_sha256":self.plan_sha256,
+            "provenance_sha256":self.files[6].sha256,"files":self.files,"reveal_token":reveal,"warnings_zh":[]})
+    }
+}
+
+fn commit(
+    source: &Path,
+    parent: &Path,
+    journal: &Path,
+    snap: &Value,
+    protected: &[&Path],
+    name: String,
+) -> Reply<Intent> {
+    let staged = &snap["staged"];
+    let files = members(staged)?;
+    if !valid_label(&name) {
+        return Err(DENIED.into());
+    }
+    let pins = verify_parent(parent, protected)?;
+    let parent_pin = pins.last().unwrap();
+    let src = workspace::pin_chain(source)?;
+    let out = src.last().ok_or(IO)?;
+    exact(source)?;
+    let mut inputs = Vec::new();
+    for m in &files {
+        inputs.push(out.open_leaf(&m.name)?)
+    }
+    let staging = format!(".tm1-{}", workspace::uuid()?);
+    let path = parent.join(&staging);
+    fs::create_dir(&path).map_err(io_error)?;
+    let dir = Pinned::for_rename(path.clone())?;
+    if dir.absolute_name()? != parent_pin.absolute_name()?.join(&staging) {
+        return Err(DENIED.into());
+    }
+    let intent = Intent {
+        job: snap["job"].clone(),
+        parent: parent.to_path_buf(),
+        parent_id: identity(parent_pin)?,
+        folder_id: identity(&dir)?,
+        folder_label: name,
+        staging,
+        plan_sha256: staged["plan_sha256"].as_str().unwrap().into(),
+        files,
+    };
+    if intent.parent_id[0] != intent.folder_id[0] {
+        return Err(DENIED.into());
+    }
+    write_record(journal, "intent.json", &intent)?;
+    for (m, f) in intent.files.iter().zip(&mut inputs) {
+        transfer(f, m, Some(create(&path.join(&m.name))?))?;
+    }
+    check_files(&dir, &intent.files)?;
+    exact(source)?;
+    let dest = parent.join(&intent.folder_label);
+    save::publish(dir.file(), &dest, false).map_err(|_| {
+        if dest.symlink_metadata().is_ok() {
+            "destination_exists"
+        } else {
+            IO
+        }
+    })?;
+    drop(dir);
+    let _pins = intent.verified(protected).map_err(|_| UNKNOWN)?;
+    write_record(journal, "receipt.json", &intent).map_err(|_| UNKNOWN)?;
+    Ok(intent)
+}
+fn journal(job: &Value, init: bool) -> Reply<(PathBuf, Vec<Pinned>)> {
+    let id = job["request_id"]
+        .as_str()
+        .filter(|s| study::id(s))
+        .ok_or(IO)?;
+    let dir = paths().v1.join("studies").join("_exports");
+    let mut pins = workspace::pin_chain(dir.parent().unwrap())?;
+    if init {
+        pins.push(workspace::directory(&dir)?);
+        fs::create_dir(dir.join(id)).map_err(io_error)?;
+    } else {
+        pins.push(Pinned::new(dir.clone())?)
+    }
+    pins.push(Pinned::new(dir.join(id))?);
+    Ok((dir.join(id), pins))
+}
+fn reconcile(journal: &Pinned, job: &Value, staged: &Value, protected: &[&Path]) -> Reply<Intent> {
+    let intent = read_record(journal, "intent.json", job)?;
+    if staged["plan_sha256"] != intent.plan_sha256 || intent.files != members(staged)? {
+        return Err(UNKNOWN.into());
+    }
+    let _pins = intent.verified(protected)?;
+    let dir = journal.absolute_name()?;
+    if dir.join("receipt.json").try_exists().map_err(io_error)? {
+        if read_record(journal, "receipt.json", job)? != intent {
+            return Err(UNKNOWN.into());
+        }
+    } else {
+        write_record(&dir, "receipt.json", &intent)?
+    }
+    Ok(intent)
+}
+fn ack(snap: &Value, outcome: &str) -> Value {
+    let s = &snap["staged"];
+    json!({"v":1,"job":snap["job"],"plan_sha256":s["plan_sha256"],"outcome":outcome,
+        "provenance_sha256":if outcome=="published"{s["files"][6]["sha256"].clone()}else{Value::Null}})
+}
+pub async fn recover(w: &mut Worker) -> Reply<()> {
+    if !w.study_ops.iter().any(|x| x == "study.publish_ack") {
+        return Ok(());
+    }
+    let caps = study::rpc(w, "study.caps", &json!({"v":1,"op":"caps"})).await?;
+    if caps["data"]["owner"] != "publishing" {
+        return Ok(());
+    }
+    let key = &caps["data"]["active"];
+    let status = study::rpc(w, "study.status", &json!({"v":1,"op":"status","job":key})).await?;
+    let snap = status["data"].clone();
+    if snap["job"] != *key || snap["state"] != "publishing" {
+        return Err(engine_error());
+    }
+    let task = snap.clone();
+    let success = tauri::async_runtime::spawn_blocking(move || -> Reply<Intent> {
+        let exe = std::env::current_exe().map_err(io_error)?;
+        let (_, pins) = journal(&task["job"], false)?;
+        reconcile(
+            pins.last().unwrap(),
+            &task["job"],
+            &task["staged"],
+            &[&paths().root, exe.parent().unwrap()],
+        )
+    })
+    .await
+    .is_ok_and(|r| r.is_ok());
+    let result = study::rpc(
+        w,
+        "study.publish_ack",
+        &ack(&snap, if success { "published" } else { "unknown" }),
+    )
+    .await?;
+    if result["ok"] != true {
+        return Err(engine_error());
+    }
+    Ok(())
+}
+fn engine_error() -> String {
+    crate::engine::OFFLINE.into()
+}
+
+pub async fn publish(
+    session: &Session,
+    generation: u32,
+    sid: String,
+    snap: Value,
+    parent: Option<Destination>,
+    permit: tokio::sync::MutexGuard<'_, ()>,
+) {
+    let task = snap.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || -> Reply<Intent> {
+        if !sid
+            .rsplit_once('-')
+            .is_some_and(|(id, pid)| study::id(id) && pid.parse::<u32>().is_ok())
+        {
+            return Err(IO.into());
+        }
+        let (dir, _pins) = journal(&task["job"], true)?;
+        let source = paths()
+            .v1
+            .join("tmp")
+            .join(sid)
+            .join(task["job"]["request_id"].as_str().unwrap())
+            .join("out");
+        let exe = std::env::current_exe().map_err(io_error)?;
+        let selected = parent.ok_or(DENIED)?;
+        commit(
+            &source,
+            &selected.path,
+            &dir,
+            &task,
+            &[&paths().root, exe.parent().unwrap()],
+            label()?,
+        )
+    })
+    .await;
+    drop(permit);
+    let outcome = match result {
+        Ok(Ok(intent)) => {
+            if let Ok(reveal) = token() {
+                session.exports.lock().unwrap().published.insert(
+                    intent.job["request_id"].as_str().unwrap().into(),
+                    (generation, reveal, intent),
+                );
+            }
+            "published"
+        }
+        Ok(Err(e)) if e != UNKNOWN => {
+            let code = match e.as_str() {
+                "disk_full" => "disk_full",
+                "destination_exists" => "destination_exists",
+                "path_denied" => DENIED,
+                _ => IO,
+            };
+            session
+                .exports
+                .lock()
+                .unwrap()
+                .failures
+                .insert(snap["job"]["request_id"].as_str().unwrap().into(), code);
+            "aborted"
+        }
+        _ => "unknown",
+    };
+    if let Ok(mut w) = session.current(generation).await {
+        let _ = study::rpc(&mut w, "study.publish_ack", &ack(&snap, outcome)).await;
+    }
+}
+
+pub fn merge(session: &Session, generation: u32, value: &mut Value) {
+    if value["data"]["kind"] == "export" && value["data"]["state"] == "failed" {
+        if let Some(id) = value["data"]["job"]["request_id"].as_str() {
+            if let Some(code) = session.exports.lock().unwrap().failures.get(id) {
+                value["data"]["error"] = study::error(code);
+            }
+        }
+    }
+    if value["data"]["kind"] != "export" || value["data"]["state"] != "completed" {
+        return;
+    }
+    let job = &value["data"]["job"];
+    let Some(id) = job["request_id"].as_str() else {
+        return;
+    };
+    let live = session.exports.lock().unwrap().published.get(id).cloned();
+    let receipt = if let Some((g, token, intent)) = live.filter(|(_, _, i)| i.job == *job) {
+        Some(intent.receipt((g == generation).then_some(token.as_str())))
+    } else {
+        journal(job, false)
+            .and_then(|(_, pins)| read_record(pins.last().unwrap(), "receipt.json", job))
+            .ok()
+            .map(|i| i.receipt(None))
+    };
+    if let Some(data) = receipt {
+        value["data"]["result"] = json!({"type":"export","value":data})
+    } else {
+        value["data"]["state"] = json!("failed");
+        value["data"]["error"] = study::error(UNKNOWN)
+    }
+}
+fn choose(owner: isize) -> windows::core::Result<Option<PathBuf>> {
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
+        }
+    }
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _apt = Apartment;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_PICKFOLDERS
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_NOCHANGEDIR
+                | FOS_NODEREFERENCELINKS
+                | FOS_DONTADDTORECENT,
+        )?;
+        dialog.SetTitle(w!("选择 nTop 逆向包的上级文件夹"))?;
+        if let Err(err) = dialog.Show(Some(HWND(owner as _))) {
+            if err.code().0 as u32 == 0x800704c7 {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = name.to_string();
+        CoTaskMemFree(Some(name.0.cast()));
+        Ok(Some(PathBuf::from(path?)))
+    }
+}
+
+#[tauri::command]
+pub async fn ntop_save(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    generation: u32,
+    request: Value,
+) -> Reply<Value> {
+    let session = app.state::<Session>();
+    if !study::generation_ok(&session, generation) {
+        return Ok(fail("stale_generation"));
+    }
+    if let Err(code) = study::validate(&request, "Save") {
+        return Ok(fail(code));
+    }
+    let rid = request["request_id"].as_str().unwrap();
+    let Ok(_dialog) = session.dialog.try_lock() else {
+        return Ok(fail("busy"));
+    };
+    if let Some(old) = session.exports.lock().unwrap().cancelled.get(rid) {
+        return Ok(if old == &request {
+            ok(Value::Null)
+        } else {
+            fail("request_conflict")
+        });
+    }
+    let req = json!({"v":1,"op":"submit","request_id":rid,"task":{"kind":"export",
+        "preview_token":request["preview_token"],"plan_sha256":request["plan_sha256"]}});
+    {
+        let mut w = session.current(generation).await?;
+        let prior = study::rpc(
+            &mut w,
+            "study.lookup",
+            &json!({"v":1,"op":"lookup","request_id":rid}),
+        )
+        .await?;
+        if prior["ok"] != true {
+            return Ok(prior);
+        }
+        if !prior["data"].is_null() {
+            drop(w);
+            return study::start(app.clone(), generation, req, None).await;
+        }
+        let gate = session.sweep.lock().unwrap();
+        if gate.closing {
+            return Ok(fail("closing"));
+        }
+        if w.close_prompt().is_some() || gate.occupied() {
+            return Ok(fail("busy"));
+        }
+    }
+    let owner = window.hwnd().map_err(|_| IO)?.0 as isize;
+    let path = tauri::async_runtime::spawn_blocking(move || choose(owner)).await;
+    let parent = match path {
+        Ok(Ok(Some(path))) => path,
+        Ok(Ok(None)) => {
+            session
+                .exports
+                .lock()
+                .unwrap()
+                .cancelled
+                .insert(rid.into(), request);
+            return Ok(ok(Value::Null));
+        }
+        _ => return Ok(fail(DENIED)),
+    };
+    if !study::generation_ok(&session, generation) {
+        return Ok(fail("stale_generation"));
+    }
+    let Ok(parent) = destination(parent) else {
+        return Ok(fail(DENIED));
+    };
+    study::start(app.clone(), generation, req, Some(parent)).await
+}
+#[tauri::command]
+pub async fn ntop_reveal(app: tauri::AppHandle, generation: u32, request: Value) -> Reply<Value> {
+    let session = app.state::<Session>();
+    if !study::generation_ok(&session, generation) {
+        return Ok(fail("stale_generation"));
+    }
+    if let Err(code) = study::validate(&request, "Reveal") {
+        return Ok(fail(code));
+    }
+    let intent = session
+        .exports
+        .lock()
+        .unwrap()
+        .published
+        .values()
+        .find(|(g, t, _)| *g == generation && request["reveal_token"] == *t)
+        .map(|(_, _, i)| i.clone());
+    let Some(intent) = intent else {
+        return Ok(fail("stale_source"));
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || -> Reply<bool> {
+        let exe = std::env::current_exe().map_err(io_error)?;
+        let _pins = intent.verified(&[&paths().root, exe.parent().unwrap()])?;
+        let name: Vec<u16> = intent
+            .parent
+            .join(&intent.folder_label)
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        if !study::generation_ok(&app.state::<Session>(), generation) {
+            return Ok(false);
+        }
+        let value = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        Ok(value.0 as isize > 32)
+    })
+    .await;
+    Ok(if matches!(result, Ok(Ok(true))) {
+        ok(json!({"shown":true}))
+    } else {
+        fail("stale_source")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn directory_commit_recovery_and_no_replace() {
+        let root = std::env::temp_dir().join(workspace::uuid().unwrap());
+        fs::create_dir(&root).unwrap();
+        let src = root.join("source");
+        let external = root.join("外部");
+        let log = root.join("record");
+        let crash = root.join("crash");
+        let second = root.join("second");
+        for p in [&src, &external, &log, &crash, &second] {
+            fs::create_dir(p).unwrap()
+        }
+        let files:Vec<_>=NAMES.iter().map(|name|{
+            fs::write(src.join(name),name.as_bytes()).unwrap();
+            json!({"name":name,"bytes":name.len(),"sha256":hex(&Sha256::digest(name.as_bytes()))})
+        }).collect();
+        let snap = json!({"job":{"job_id":workspace::uuid().unwrap(),"request_id":workspace::uuid().unwrap()},
+            "staged":{"files":files,"plan_sha256":token().unwrap()}});
+        let name = label().unwrap();
+        assert!(valid_label(&name));
+        assert!(verify_parent(&external, &[&root]).is_err());
+        assert!(verify_parent(&root.join(".\\外部"), &[]).is_err());
+        let published = commit(&src, &external, &log, &snap, &[&src], name.clone()).unwrap();
+        assert_eq!(
+            commit(&src, &external, &second, &snap, &[], name.clone()).unwrap_err(),
+            "destination_exists"
+        );
+        write_record(&crash, "intent.json", &published).unwrap();
+        let j = Pinned::new(crash).unwrap();
+        let recovered = reconcile(&j, &snap["job"], &snap["staged"], &[]).unwrap();
+        assert_eq!(recovered, published);
+        assert_eq!(
+            read_record(&j, "receipt.json", &snap["job"]).unwrap(),
+            published
+        );
+        fs::write(external.join(name).join(NAMES[0]), b"corrupt").unwrap();
+        assert!(reconcile(&j, &snap["job"], &snap["staged"], &[]).is_err());
+        assert!(published.verified(&[]).is_err());
+        fs::hard_link(src.join(NAMES[0]), root.join("extra")).unwrap();
+        assert!(commit(&src, &external, &log, &snap, &[], label().unwrap()).is_err());
+        assert!(study::validate(
+            &json!({"v":1,"reveal_token":token().unwrap(),"path":"free"}),
+            "Reveal"
+        )
+        .is_err());
+    }
+}

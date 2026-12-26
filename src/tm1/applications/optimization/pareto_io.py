@@ -50,7 +50,7 @@ def _write_table_export(path, sheets, meta_rows):
                 wb.close()
 
 
-def _export_parametric_pareto_data(report, path, *, study_dir=None):
+def audited_parametric_data(report, study_dir):
     from .parametric_fine_check import (
         FineCheckEvidenceError, RECOMMENDATION_TRACKS, VERIFICATION_COVERAGES,
         audit_fine_check_evidence, expected_study_recommendation_summary,
@@ -73,14 +73,21 @@ def _export_parametric_pareto_data(report, path, *, study_dir=None):
     if not isinstance(history, list) or mode not in ('pareto_q_dp', 'min_mass', 'min_volume'):
         raise ValueError(f'Invalid parametric optimization report or mode: {mode!r}')
 
-    audited_coarse = audit['audited_coarse_evidence']
-    fine_checks = {str(k): v for k, v in audit['audited_fine_checks'].items()}
     rec = audit['recommendation_summary'] or expected_study_recommendation_summary(disk_report)
     cov = report.get('verification_coverage', rec['verification_coverage'])
     track = report.get('recommendation_track', rec['recommendation_track'])
     if cov not in VERIFICATION_COVERAGES or cov != rec['verification_coverage'] or track not in RECOMMENDATION_TRACKS or track != rec['recommendation_track']:
         raise ValueError(f'Inconsistent verification_coverage/recommendation_track: {cov!r}/{track!r}')
 
+    return audit, rec
+
+
+def _export_parametric_pareto_data(report, path, *, study_dir=None):
+    audit, rec = audited_parametric_data(report, study_dir)
+    history, mode = report['history'], report['objective_mode']
+    audited_coarse = audit['audited_coarse_evidence']
+    fine_checks = {str(k): v for k, v in audit['audited_fine_checks'].items()}
+    cov, track = rec['verification_coverage'], rec['recommendation_track']
     coarse_front = set(report.get('coarse_pareto_indices', rec['coarse_pareto_indices']))
     formal_front = set(report.get('formal_coarse_pareto_indices', rec['formal_coarse_pareto_indices']))
     verified_front = set(report.get('verified_pareto_indices', rec['verified_pareto_indices']))

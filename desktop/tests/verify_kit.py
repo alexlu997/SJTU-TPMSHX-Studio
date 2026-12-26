@@ -20,7 +20,8 @@ REPORTS = OUTPUT / 'reports'
 
 
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def inventory(root):
@@ -49,8 +50,20 @@ def main():
     source = inventory(SOURCE)
     assert source and inventory(dest) == source
     for member in source:
-        assert not any(p.lower().startswith(('coolprop', 'pyvista', 'vtk', 'scipy', 'native-deps'))
-                       or p in {'pack.py', '__pycache__', 'tables', 'runs', 'webview'} for p in member.parts), member
+        parts = member.parts
+        if parts[:2] == ('engine', 'python'):
+            assert not parts[2].lower().startswith(('coolprop', 'pyvista', 'vtk', 'pandas')), member
+        else:
+            assert not any(p.lower().startswith('native-deps') or p in {'pack.py', 'tables', 'runs', 'webview'}
+                           for p in parts), member
+        assert '__pycache__' not in parts, member
+    deps = json.loads((dest / 'engine/python-packages.json').read_text(encoding='utf-8'))
+    assert deps['scipy'] == '1.18.1'
+    hashes = json.loads((dest / 'engine/wheel-hashes.json').read_text(encoding='utf-8'))
+    assert {p.relative_to('engine/python').as_posix(): digest for p, digest in source.items()
+            if p.is_relative_to('engine/python')} == hashes
+    if 'torch' in deps:
+        assert deps['torch'].endswith('+cpu') and {'botorch', 'gpytorch', 'linear_operator'} <= deps.keys()
     print('All installed files match the stage:', len(source), flush=True)
     exe = lab.command[0]
     start = perf_counter()
@@ -93,7 +106,7 @@ def main():
                      f"source changes {info['source_changes']}, SHA-256 `{info['sha256']}`")
     lines.extend(['', f"Geometry ABI {embedded['geometry_abi']}. Embedded distributions: " + ', '.join(embedded['packages']) + '.',
                   'No import spec or staged package for ' + ', '.join(embedded['absent']) + '.',
-                  'NumPy ships its own libscipy_openblas64 DLL. This BLAS library is not the SciPy Python package.',
+                  'The embedded interpreter imports SciPy. See engine/python-packages.json for the CPU optimizer dependencies.',
                   'No preset property tables. All session table folders and the exchange directory were empty after exit.',
                   '', '## Checks', '',
                   f'Hidden WebView2 self-check: {elapsed:.2f} s. Raw data: `{lab.v1 / "self-check.json"}`.',

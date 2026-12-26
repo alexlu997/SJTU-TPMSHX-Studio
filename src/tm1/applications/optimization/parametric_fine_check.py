@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from tm1.file_io.file_snapshot import copy_tree
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
@@ -145,7 +146,7 @@ def _snapshot_study_readonly_to_staging(source_dir: Path, destination_dir: Path)
     in_before = src_in.read_bytes()
     rep_before = src_rep.read_bytes()
     try:
-        shutil.copytree(
+        copy_tree(
             src,
             stage_dir,
             copy_function=copy_saved_file,

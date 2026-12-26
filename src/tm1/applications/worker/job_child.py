@@ -131,6 +131,7 @@ def run(reader, writer, directory):
                     failed('interrupted', 'worker.child_not_started', 'The parent ended before child.start'))
             return 0
         expected = host.pop('desktop_digest', None)
+        study = host.pop('study', False)
         build = host.pop('resume_build', None)
         if expected is not None:
             from types import SimpleNamespace
@@ -177,7 +178,11 @@ def run(reader, writer, directory):
                 return 0
             context.runtime = lambda data: channel.emit('runtime', data)
         try:
-            outcome = catalog.handler(job['route'])(job['args'], context)
+            if study and expected is not None:
+                from .study_api import execute
+                outcome = execute(job, context, build)
+            else:
+                outcome = catalog.handler(job['route'])(job['args'], context)
             if outcome['state'] == 'failed' and context.cause is not None:
                 traceback.print_exception(context.cause)
         except Exception as error:

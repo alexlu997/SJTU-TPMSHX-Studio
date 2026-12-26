@@ -39,17 +39,17 @@ pub async fn submit(
     abort: Option<&Abort>,
 ) -> Reply<Value> {
     let mut w = session.current(generation).await?;
-    if session.sweep.lock().unwrap().is_active() {
-        return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
-    }
     if w.close_prompt().is_some() {
         return Err("请先处理当前计算任务".into());
     }
     if let Some(cancel) = abort {
         cancel.check()?
     }
-    prepare(root, row, &intent)?;
-    session.set_prompt(generation, Some(RUNNING_CLOSE));
+    session.reserve_run(generation, RUNNING_CLOSE)?;
+    if let Err(e) = prepare(root, row, &intent) {
+        session.set_prompt(generation, w.close_prompt());
+        return Err(e);
+    }
     let result = w
         .report_submit(
             &intent.request,
