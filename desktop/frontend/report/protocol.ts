@@ -255,6 +255,9 @@ export function checkView(view:SweepView,key:SweepKey,generation:number,approved
   }
   return view
 }
+export function evidenceKey(set:Pick<FactSet,'seq'|'id'>){
+  return set.seq+':'+set.id
+}
 export function evidenceIndex(blocks:Block[]){
   const sets=blocks.flatMap(b=>b.kind==='evidence'?[b.set]:[])
   const sweeps=new Map<string,SweepBlock>(),requests=new Map<string,string>(),jobs=new Map<string,string>()

@@ -12,7 +12,7 @@ import type {Preferences} from './SweepCharts'
 import {Sweep} from './Sweep'
 import {Composer} from './Composer'
 import {Proposal} from './Proposal'
-import {checkView,currentCard,evidenceIndex,project,sweepKey,verificationQueue,verifiedPoints,
+import {checkView,currentCard,evidenceIndex,evidenceKey,project,sweepKey,verificationQueue,verifiedPoints,
   type Document,type InspectSweep,type SweepReading,type SweepView} from './protocol'
 import {call} from '../bridge'
 import type {FactSet,FactRef} from './protocol'
@@ -237,7 +237,7 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
     const key=block.seq
     if(block.kind==='evidence'){
       const set=block.set
-      return set.origin==='binding'?null:<Compare key={set.id} set={set} narrow={narrow} checked={checked[set.id]}
+      return set.origin==='binding'?null:<Compare key={evidenceKey(set)} set={set} narrow={narrow} checked={checked[evidenceKey(set)]}
         focus={focus?.fact_set_id===set.id?focus:undefined} inspect={inspect} retry={retry}
         compare={busy||locked||flow.card||flow.sweepCard?undefined:flow.compare}/>
     }
@@ -245,7 +245,7 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
       if(index.requests.has(block.binding.request_id)||index.jobs.has(block.binding.job_id))return null
       const bindingSet=sets.find(s=>s.origin==='binding'&&s.runs[0].job_id===block.binding.job_id)
       return <Result key={doc?.id+':'+key+':'+(bindingSet?.id??'')}
-        evidence={bindingSet} checked={bindingSet&&checked[bindingSet.id]} recheck={retry}
+        evidence={bindingSet} checked={bindingSet&&checked[evidenceKey(bindingSet)]} recheck={retry}
         proof={bindingSet?.runs[0]}
         focus={bindingSet&&focus?.fact_set_id===bindingSet.id?focus:undefined}
         seal={!busy&&!sweepOnCurrent&&!locked&&!flow.card&&!flow.sweepCard&&(!current?.health||current.health==='ok')?flow.seal:undefined} binding={block.binding} entries={rail.list.items} job={job} view={view} control={control}/>
@@ -270,7 +270,7 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
     return <div key={key} data-speech={block.kind} data-sources={sources||undefined}>{block.kind==='assistant'&&<small>AI 文本 · 未核验</small>}{block.segments?.map((part,j)=>{
       if('text' in part)return part.text
       const link=part.reference
-      const set=sets.find(s=>s.seq===link.seq&&s.seq<key&&checked[s.id])
+      const set=sets.find(s=>s.seq===link.seq&&s.seq<key&&checked[evidenceKey(s)])
       const sweep=set&&index.owner.get(set.seq)
       const projection=sweep&&readings[sweep]?.view
       const point=projection&&verifiedPoints(projection).find(p=>p.sample.source.seq===link.seq)
@@ -293,6 +293,8 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
     let alive=true
     const {id,hash}=doc
     const {sets,bySeq,owner,sweeps}=index
+    const byKey=new Map(sets.map(s=>[evidenceKey(s),s]))
+    const queueKey=(s:FactSet)=>owner.get(s.seq)??evidenceKey(s)
     function publish(checked:Checks['checked'],readings:Checks['readings']={}){
       if(alive)mark(old=>old?.scope===scope?{scope,checked:{...old.checked,...checked},readings:{...old.readings,...readings}}:
         {scope,checked,readings})
@@ -308,25 +310,25 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
           const checks:Checks['checked']={}
           for(const {sample} of verifiedPoints(view)){
             if(owner.get(sample.source.seq)!==key)throw Error('证据冲突，请核对原件')
-            checks[sample.source.fact_set_id]=true
+            checks[evidenceKey({seq:sample.source.seq,id:sample.source.fact_set_id})]=true
           }
           publish(checks,{[key]:{view}})
         }catch(e){publish({},{[key]:{error:String(e)}})}
         return
       }
-      const set=bySeq.get(Number(key))
+      const set=byKey.get(key)
       if(!set)return
       try{
         const v=await call<FactSet>('report_verify',{id,hash,seq:set.seq},generation)
-        publish({[set.id]:v.id===set.id&&v.seq===set.seq&&v.thread_id===id})
-      }catch{publish({[set.id]:false})}
+        publish({[key]:v.id===set.id&&v.seq===set.seq&&v.thread_id===id})
+      }catch{publish({[key]:false})}
     }
     const queue=verificationQueue(key=>serial.current=serial.current.then(()=>verify(key)))
     function enqueue(node:HTMLElement){
       if(node.dataset.sweep&&sweeps.has(node.dataset.sweep))queue.add(node.dataset.sweep,true)
       for(const token of [node.dataset.evidence,node.dataset.sources].join(' ').split(/\s+/)){
-        const seq=Number(token)
-        if(bySeq.has(seq))queue.add(owner.get(seq)??String(seq),true)
+        const source=bySeq.get(Number(token))
+        if(source)queue.add(queueKey(source),true)
       }
     }
     const observer=typeof IntersectionObserver==='undefined'?undefined:new IntersectionObserver(entries=>{
@@ -341,7 +343,7 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
     observe()
     if(sets.length<=20||!observer){
       for(const id of sweeps.keys())queue.add(id)
-      for(const set of sets)queue.add(owner.get(set.seq)??String(set.seq))
+      for(const set of sets)queue.add(queueKey(set))
     }
     const changes=new MutationObserver(records=>{
       for(const record of records){

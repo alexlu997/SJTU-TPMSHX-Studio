@@ -11,7 +11,7 @@ const server=await createServer({root,configFile:false,server:{middlewareMode:tr
 globalThis.window=new EventTarget()
 after(()=>{delete globalThis.window;return server.close()})
 const load=name=>server.ssrLoadModule('/frontend/'+name)
-const {checkView,evidenceIndex,project,qualified,sweepKey,trendKeys,usable,verificationQueue}=await load('report/protocol.ts')
+const {checkView,evidenceIndex,evidenceKey,project,qualified,sweepKey,trendKeys,usable,verificationQueue}=await load('report/protocol.ts')
 const {SweepCharts,chartPosition,defaults}=await load('report/SweepCharts.tsx')
 const {addStep}=await load('report/ToolTrace.tsx')
 const {copiedAnswer}=await load('report/FactLink.tsx')
@@ -139,8 +139,10 @@ test('tool events are scoped and omit raw input, repeated terminals and unknown 
 test('copy formats only verified preceding references and host scrubbed text',()=>{
   const s=points[0].sample
   const block={kind:'assistant',seq:42,text:'hidden',segments:[{text:'比较 '},{reference:{...s.source,metric:'Q'}}]}
-  assert.match(copiedAnswer({block,sets,checked:{set0:true}}),/#2 换热量 10.00 W\/m/)
-  for(const [seq,checked] of [[42,{}],[9,{set0:true}]]){
+  assert.match(copiedAnswer({block,sets,checked:{[evidenceKey(sets[0])]:true}}),/#2 换热量 10.00 W\/m/)
+  const other={...sets[0],seq:22}
+  assert.match(copiedAnswer({block,sets,checked:{[evidenceKey(other)]:true}}),/引用未核验/)
+  for(const [seq,checked] of [[42,{}],[9,{[evidenceKey(sets[0])]:true}]]){
     const text=copiedAnswer({block:{...block,seq},sets,checked})
     assert.match(text,/引用未核验/)
     assert.doesNotMatch(text,/hidden|set0|job0|W\/m/)

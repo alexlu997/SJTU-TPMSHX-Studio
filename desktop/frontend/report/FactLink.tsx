@@ -2,7 +2,7 @@ import {useState} from 'react'
 import {ArrowUpRight,Copy} from 'lucide-react'
 import type {Metric} from '../data'
 import {heat,pressure} from '../data'
-import {resolveFact,type Block,type FactRef,type FactSet} from './protocol'
+import {evidenceKey,resolveFact,type Block,type FactRef,type FactSet} from './protocol'
 
 export type Inspect=(set:FactSet,column:number,metric?:string)=>void
 export const metricName:Record<string,string>={Q:'换热量',dP_A:'A 侧压降',dP_B:'B 侧压降',T_out_A:'A 侧出口温度',T_out_B:'B 侧出口温度',
@@ -31,7 +31,7 @@ export function copiedAnswer({block,sets,checked}:AnswerProps){
   const text=block.segments?.map(part=>{
     if('text' in part)return part.text
     const ref=part.reference
-    const set=sets.find(s=>s.seq===ref.seq&&s.seq<block.seq&&checked[s.id])
+    const set=sets.find(s=>s.seq===ref.seq&&s.seq<block.seq&&checked[evidenceKey(s)])
     const m=set&&resolveFact(set,ref)
     return set&&m?'#'+set.runs[ref.column].number+' '+metricName[ref.metric]+' '+formatMetric(m):'引用未核验'
   }).join('')??block.text
