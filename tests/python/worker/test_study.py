@@ -370,6 +370,8 @@ def test_objective_modes(tmp_path, kind, mode, dim):
         if native["n_evaluated"] < 4:
             assert native["stop_reason"] == "mass_lower_bound"
         assert opened["item"]["mode"] == mode
+        if mode != "pareto_q_dp":
+            assert opened["front_order"] == opened["verified_order"] == []
         if dim == 2:
             key = opened["rows"]["items"][0]["key"]
             pick = call(client, "detail", key=key)["choices"][0]["pick"]
@@ -696,3 +698,316 @@ def test_forged_preview_and_cancel(tmp_path):
         opened = view(client, result)
         assert opened["partial"] and not opened["can_resume"] and opened["ref"] is None
         assert call(client, "caps")["owner"] == "idle"
+
+
+def test_rounding_pressure_flip(tmp_path):
+    task = optimization()
+    task["parametric_requirements"]["conditions"]["current"]["dP_B_max_Pa"] = 2900
+    with desktop_worker(tmp_path, f"{uuid4()}-1") as (client, _):
+        first = view(client, wait(client, submit(client, task)))
+        assert first["points"][0]["layers"]["rounded"] is None
+        fine = dict(
+            kind="fine",
+            key=first["rows"]["items"][0]["key"],
+            recommendation_revision=first["recommendation_revision"],
+            fine_grid=[16, 12, 8],
+        )
+        opened = view(client, wait(client, submit(client, fine)))
+        point = opened["points"][0]
+        marks = point["layers"]
+        assert (
+            marks["raw"]["front"]
+            and marks["raw"]["feasible"]
+            and marks["raw"]["formal_eligible"]
+        )
+        assert not any(marks["rounded"].values())
+        assert marks["fine"] is None and point["fine"] is None
+        assert point["raw"]["x"] < 1 < point["rounded"]["x"]
+        assert point["mark"]["check"] == "flipped"
+        detail = call(client, "detail", key=point["key"])
+        rounded = next(e for e in detail["metrics"] if e["variant"] == "rounded")
+        pressure = next(
+            m for m in rounded["metrics"] if m["key"] in ("dP_B", "dP_B_Pa")
+        )
+        assert pressure["limit"] == 2900 and pressure["unit"] == "Pa"
+        assert pressure["residual"] == pytest.approx(point["rounded"]["x"] - 1)
+
+
+def test_layer_marks_and_native_relative_residuals():
+    from tm1.applications.optimization.study_view import layer_mark, metrics
+
+    raw, rounded, fine = [
+        layer_mark(
+            dict(feasible=ok), dict(formal_eligible=False, exploration_eligible=ok)
+        )
+        for ok in (False, True, False)
+    ]
+    assert not raw["feasible"] and rounded["feasible"] and not fine["feasible"]
+    assert rounded["exploration_eligible"] and not rounded["front"]
+    assert layer_mark(None, None, front=True) is None
+    values = dict(
+        Q_W=338,
+        dP_A_Pa=210,
+        dP_B_Pa=100,
+        residuals=dict(
+            heat_shortfall=-2.37982355, pressure_excess_A=0.05, pressure_excess_B=0.0
+        ),
+    )
+    limits = dict(Q_min_W=100, dP_A_max_Pa=200, dP_B_max_Pa=100)
+    assert [m["residual"] for m in metrics(values, limits)] == [-2.37982355, 0.05, 0.0]
+    assert metrics(dict(values, residuals={}), limits)[0]["residual"] is None
+    assert metrics(dict(dP_B_Pa=0), limits)[0]["residual"] == -1
+    missing = metrics(dict(dP_B_Pa=None), limits)[0]
+    assert (
+        missing["unit"] == "Pa"
+        and missing["limit"] == 100
+        and missing["residual"] is None
+    )
+
+
+def _listed(client):
+    deadline = monotonic() + 30
+    while True:
+        items = call(client, "list", limit=20, cursor=None)["items"]
+        if all(item["integrity"] != "unchecked" for item in items):
+            return {item["study_id"]: item for item in items}
+        assert monotonic() < deadline
+        sleep(0.05)
+
+
+def test_study_isolates_manifest_and_request_damage(tmp_path):
+    with desktop_worker(tmp_path, f"{uuid4()}-1") as (client, _):
+        good = wait(client, submit(client, optimization()))
+        bad = wait(client, submit(client, quick()))
+        studies = tmp_path / "v1/studies"
+        folder = studies / bad["study_id"]
+        manifest = folder / "manifest.json"
+        original = manifest.read_bytes()
+        m = json.loads(original)
+        for patch in (
+            dict(updated_utc=None),
+            dict(updated_utc="2026-02-30T00:00:00Z"),
+            dict(state="bad-state"),
+            dict(label_zh={}),
+            dict(mode="bad"),
+            dict(integrity="broken"),
+            dict(last_attempt_id=str(uuid4())),
+            dict(head=dict(m["head"], evidence_sha256="0" * 64)),
+            dict(attempts=[dict(m["attempts"][0], kind="fine")]),
+        ):
+            manifest.write_text(json.dumps(dict(m, **patch)), encoding="utf-8")
+            page = _listed(client)
+            assert page[good["study_id"]]["integrity"] == "valid"
+            isolated = page[bad["study_id"]]
+            assert isolated["integrity"] == "invalid" and isolated["diagnostic_zh"]
+            assert isinstance(isolated["label_zh"], str)
+        manifest.write_bytes(original)
+        assert _listed(client)[bad["study_id"]]["integrity"] == "valid"
+    ledger = studies / "_requests" / (bad["job"]["request_id"] + ".json")
+    report = folder / "attempts" / bad["attempt_id"] / "out/quick_design.json"
+    saved = ledger.read_bytes(), report.read_bytes()
+    for i, (damage_ledger, damage_report) in enumerate(
+        [(True, False), (False, True), (True, True)], 2
+    ):
+        ledger.write_bytes(b"{" if damage_ledger else saved[0])
+        report.write_bytes(b"{" if damage_report else saved[1])
+        with desktop_worker(tmp_path, f"{uuid4()}-{i}") as (client, _):
+            page = _listed(client)
+            assert page[bad["study_id"]]["integrity"] == "invalid"
+            assert page[good["study_id"]]["integrity"] == "valid"
+            assert (
+                rejected(
+                    client,
+                    "open",
+                    study_id=bad["study_id"],
+                    attempt_id=None,
+                    revision=bad["revision"],
+                    cursor=None,
+                    limit=5,
+                )
+                == "evidence_invalid"
+            )
+            assert view(client, good)["points"]
+        assert ledger.read_bytes() == (b"{" if damage_ledger else saved[0])
+        assert report.read_bytes() == (b"{" if damage_report else saved[1])
+
+
+def test_old_attempt_audit_does_not_lock_valid_head(tmp_path):
+    with desktop_worker(tmp_path, f"{uuid4()}-1") as (client, _):
+        old = wait(client, submit(client, quick()))
+        key = view(client, old)["rows"]["items"][1]["key"]
+        check = dict(
+            kind="quick_verify", key=key, coarse_grid=[8, 6, 4], fine_grid=[16, 12, 8]
+        )
+        current = wait(client, submit(client, check))
+    ledger = tmp_path / "v1/studies/_requests" / (old["job"]["request_id"] + ".json")
+    ledger.rename(ledger.with_suffix(".saved"))
+    with desktop_worker(tmp_path, f"{uuid4()}-2") as (client, _):
+        assert _listed(client)[old["study_id"]]["integrity"] == "valid"
+        assert view(client, current)["ref"]["attempt_id"] == current["attempt_id"]
+        assert (
+            rejected(
+                client,
+                "open",
+                study_id=old["study_id"],
+                attempt_id=old["attempt_id"],
+                revision=current["revision"],
+                cursor=None,
+                limit=2,
+            )
+            == "evidence_invalid"
+        )
+
+
+def test_unfinished_or_missing_audit_never_confers_integrity():
+    from concurrent.futures import Future
+    from tm1.applications.worker.study_store import StudyStore
+
+    store = StudyStore.__new__(StudyStore)
+    m = dict(study_id=str(uuid4()))
+    key = (m["study_id"], str(uuid4()))
+    store.audits = {}
+    assert store.integrity(m, key[1]) == "unchecked"
+    store.audits[key] = future = Future()
+    assert store.integrity(m, key[1]) == "unchecked"
+    future.set_exception(ValueError("damaged"))
+    assert store.integrity(m, key[1]) == "invalid"
+
+
+def test_partial_quick_projection_cannot_authorize_actions(tmp_path):
+    with desktop_worker(tmp_path, f"{uuid4()}-1") as (client, _):
+        task = quick()
+        task["nodes"].update(
+            L_cell_mm=[6 + 0.04 * i for i in range(16)],
+            t_wall_mm=[0.4 + 0.005 * i for i in range(8)],
+        )
+        snap = submit(client, task)
+        deadline = monotonic() + 40
+        while ((snap.get("progress") or {}).get("n_evaluated") or 0) < 2:
+            assert not snap["settled"] and monotonic() < deadline
+            sleep(0.03)
+            snap = call(client, "status", job=snap["job"])
+        call(client, "control", job=snap["job"], action="cancel")
+        result = wait(client, snap, "cancelled")
+        q = dict(
+            study_id=result["study_id"],
+            attempt_id=result["attempt_id"],
+            revision=result["revision"],
+            limit=1,
+            cursor=None,
+        )
+        opened = call(client, "open", **q)
+        projection = opened["projection_ref"]
+        assert opened["partial"] and opened["ref"] is None and not opened["can_resume"]
+        key = opened["rows"]["items"][0]["key"]
+        assert key["ref"] == projection and opened["rows"]["next_cursor"]
+        q["cursor"] = opened["rows"]["next_cursor"]
+        second = call(client, "open", **q)
+        assert (
+            second["projection_ref"] == projection
+            and second["rows"]["items"][0]["key"] != key
+        )
+        detail = call(client, "detail", key=key)
+        assert not detail["choices"] and not detail["verify"]["enabled"]
+        pick = dict(key=key, condition_id="1", grid="screening", variant="screening")
+        for action in (
+            dict(kind="quick_verify", key=key, coarse_grid=None, fine_grid=None),
+            dict(kind="load", pick=pick, base=base()),
+            dict(
+                kind="preview",
+                source=dict(kind="candidate", pick=pick),
+                sample=dict(
+                    counts=[2, 3, 4], sampling="boundaries", extrusion_depth_mm=None
+                ),
+            ),
+            dict(kind="resume", ref=projection),
+        ):
+            assert (
+                rejected(client, "submit", task=action, request_id=str(uuid4()))
+                == "not_ready"
+            )
+        q["revision"] -= 1
+        assert rejected(client, "open", **q) == "stale_revision"
+    with desktop_worker(tmp_path, f"{uuid4()}-2") as (client, _):
+        assert _listed(client)[result["study_id"]]["integrity"] == "valid"
+        assert view(client, result)["projection_ref"] == projection
+
+
+def test_failed_successor_preserves_head_and_its_own_empty_projection(tmp_path):
+    with desktop_worker(tmp_path, f"{uuid4()}-1") as (client, _):
+        first = wait(client, submit(client, quick()))
+        key = view(client, first)["rows"]["items"][1]["key"]
+        # The fine grid does not refine the coarse grid.
+        task = dict(
+            kind="quick_verify", key=key, coarse_grid=[8, 6, 4], fine_grid=[8, 6, 4]
+        )
+        failed = wait(client, submit(client, task), "failed")
+        head = view(client, failed)
+        assert head["ref"]["attempt_id"] == first["attempt_id"]
+        empty = call(
+            client,
+            "open",
+            study_id=first["study_id"],
+            attempt_id=failed["attempt_id"],
+            revision=failed["revision"],
+            limit=1,
+            cursor=None,
+        )
+        assert empty["item"]["head"] == head["ref"]
+        assert empty["projection_ref"]["attempt_id"] == failed["attempt_id"]
+        assert empty["ref"] is None and empty["partial"] and not empty["rows"]["items"]
+        assert rejected(client, "detail", key=key) == "stale_revision"
+
+
+def test_projection_uses_independent_audited_layers(monkeypatch):
+    from tm1.applications.optimization import pareto_io, study_view
+
+    row = dict(index=0, directory="design_0000", status="completed", feasible=True)
+    report = dict(
+        format="optimization_parametric_v1",
+        status="completed",
+        history=[row],
+        objective_mode="pareto_q_dp",
+        parametric_requirements=dict(has_q_min=False),
+        pareto_indices=[],
+        n_usable=1,
+        conditions=[],
+    )
+    monkeypatch.setattr(
+        study_view,
+        "read",
+        lambda p, *args: report if p.name == "optimization.json" else {},
+    )
+    monkeypatch.setattr(study_view, "batch_conditions", lambda *args: ())
+
+    def summary(ok):
+        return dict(formal_eligible=False, exploration_eligible=ok)
+
+    def obj(ok):
+        return dict(feasible=ok, U=302, R=0.9 if ok else 1.1)
+
+    coarse = dict(objectives=obj(False), stage_summary=summary(False))
+    check = dict(
+        rounding=dict(rounded_coarse_objectives=obj(True)),
+        coarse_summary=summary(True),
+        fine_objectives=obj(False),
+        fine_summary=summary(False),
+    )
+    audit = dict(audited_coarse_evidence={0: coarse}, audited_fine_checks={0: check})
+    rec = dict(
+        recommendation_track="none",
+        verification_coverage="complete",
+        point_statuses={0: "flipped"},
+    )
+    monkeypatch.setattr(
+        pareto_io, "audited_parametric_data", lambda *args: (audit, rec)
+    )
+    view = study_view.optimization_view(Path(), optimization(), "completed")
+    point = view["points"][0]
+    flags = point["layers"]
+    for name, expected in (("raw", False), ("rounded", True), ("fine", False)):
+        assert (
+            flags[name]["feasible"] is flags[name]["exploration_eligible"] is expected
+        )
+        assert flags[name]["formal_eligible"] is False and not flags[name]["front"]
+    assert not view["front_order"] and not view["verified_order"]

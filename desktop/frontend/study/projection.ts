@@ -106,14 +106,25 @@ export function validReceipt(r:Receipt,id:string,plan:string) {
     r.provenance_sha256===r.files[6].sha256
 }
 
-export type ChartPoint = {index:number;xy:XY|null;feasible:boolean|null;front:boolean;checked:boolean;flipped:boolean}
+export type ChartPoint = {
+  index:number;xy:XY|null;feasible:boolean|null;front:boolean;checked:boolean;flipped:boolean
+  formal?:boolean|null;exploration?:boolean|null;formalFront?:boolean;explorationFront?:boolean;recommended?:boolean
+}
+export function frontOrder(view:View,layer:Layer){
+  if(view.item.mode!=='pareto_q_dp'||layer==='rounded')return []
+  return layer==='fine'?view.verified_order:view.front_order
+}
 export function projectDots(dots:Dot[],layer:Layer):ChartPoint[] {
-  return dots.map(({key,mark,...locations})=>({
-    index:key.index,xy:locations[layer],feasible:mark.feasible,
-    front:layer==='fine'?mark.verified_front:layer==='raw'?mark.coarse_front:mark.formal_front,
-    checked:!!mark.check&&['passed_formal','passed_exploration','flipped','fine_failed_physical','recomputed'].includes(mark.check),
-    flipped:mark.check==='flipped'
-  }))
+  return dots.map(dot=>{
+    const {key,mark}=dot,xy=dot[layer],flags=xy&&dot.layers[layer]
+    return {
+      index:key.index,xy,feasible:flags?.feasible??null,front:!!flags?.front,
+      formal:flags?.formal_eligible,exploration:flags?.exploration_eligible,formalFront:!!flags?.formal_front,explorationFront:!!flags?.exploration_front,
+      recommended:!!flags&&layer==='fine'&&mark.recommended,
+      checked:!!flags&&!!mark.check&&['passed_formal','passed_exploration','flipped','fine_failed_physical','recomputed'].includes(mark.check),
+      flipped:!!flags&&mark.check==='flipped'
+    }
+  })
 }
 export function scale(values:number[],start:number,end:number,count:number){
   const lo=Math.min(...values),hi=Math.max(...values)

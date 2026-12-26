@@ -385,7 +385,10 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
             result["data"]["owner"] = json!(owner);
         }
     }
-    if result["data"]["settled"] == true {
+    if result["ok"] == true
+        && result["data"]["settled"] == true
+        && result["data"]["kind"] != "export"
+    {
         let job = &result["data"]["job"];
         let mut gate = session.sweep.lock().unwrap();
         if !gate.retiring_study
@@ -451,7 +454,10 @@ pub async fn start(
         }
         if first["ok"] == true && first["data"]["settled"] == false {
             let job = first["data"]["job"].clone();
-            drive(&session, &lease, job, parent).await;
+            if drive(&session, &lease, job, parent).await.is_err() {
+                disconnect_for_recovery(&session, &lease).await;
+                return;
+            }
         }
         release(&session, &lease);
     });
@@ -518,34 +524,72 @@ async fn drive(
     lease: &Lease,
     job: Value,
     parent: Option<ntop_save::Destination>,
-) {
+) -> Reply<()> {
     let request = json!({"v":1,"op":"status","job":job});
+    let mut errors = 0;
     loop {
         tokio::time::sleep(Duration::from_millis(350)).await;
-        let Ok(mut w) = session.current(lease.generation).await else {
-            return;
-        };
+        let mut w = session.current(lease.generation).await?;
         if session.sweep.lock().unwrap().study.as_ref() != Some(lease) {
-            return;
+            return Ok(());
         }
-        let Ok(status) = rpc(&mut w, "study.status", &request).await else {
-            return;
-        };
+        let status = rpc(&mut w, "study.status", &request).await?;
         let snap = &status["data"];
-        if snap["job"] != job {
+        if status["ok"] != true || snap["job"] != job || !snap["settled"].is_boolean() {
+            errors += 1;
+            if errors >= 3 {
+                return Err(OFFLINE.into());
+            }
             continue;
         }
+        errors = 0;
         if snap["settled"] == true {
-            return;
+            return Ok(());
         }
         if snap["state"] == "publishing" {
-            let Ok(sid) = w.study_session() else { return };
+            let sid = w.study_session()?;
             let permit = session.publication.lock().await;
+            {
+                let gate = session.sweep.lock().unwrap();
+                if gate.retiring_study || gate.study.as_ref() != Some(lease) {
+                    return Ok(());
+                }
+            }
             drop(w);
-            ntop_save::publish(session, lease.generation, sid, snap.clone(), parent, permit).await;
-            return;
+            return ntop_save::publish(session, lease, sid, snap.clone(), parent, permit).await;
         }
     }
+}
+
+// The monitor reports disconnection. Keep the exact lease until a new Worker reconciles it.
+async fn disconnect_for_recovery(session: &Session, owner: &Lease) {
+    let mut slot = session.worker.lock().await;
+    if !session
+        .sweep
+        .lock()
+        .unwrap()
+        .study
+        .as_ref()
+        .is_some_and(|active| owner.owns(active))
+    {
+        return;
+    }
+    if let Some(w) = slot.as_mut().filter(|w| w.generation == owner.generation) {
+        let _ = w.confirm_exit().await;
+    }
+}
+
+pub async fn recover(session: &Session, worker: &mut Worker) -> Reply<()> {
+    let old = session.sweep.lock().unwrap().study.clone();
+    let _permit = session.publication.lock().await;
+    ntop_save::recover(session, worker).await?;
+    if let Some(owner) = old {
+        if owner.generation == worker.generation {
+            return Err(OFFLINE.into());
+        }
+        release(session, &owner);
+    }
+    Ok(())
 }
 
 async fn retire(session: &Session, owner: &Lease) {
@@ -572,6 +616,13 @@ async fn retire(session: &Session, owner: &Lease) {
     }
     gate.retiring_study = false;
 }
+fn may_exit(session: &Session, owner: &Lease) -> bool {
+    let gate = session.sweep.lock().unwrap();
+    let generation = session.active_generation.load(Ordering::Acquire);
+    gate.closing
+        && (generation == 0 || generation == owner.generation)
+        && gate.study.as_ref().is_none_or(|a| owner.owns(a))
+}
 pub fn close(app: tauri::AppHandle, owner: Lease) {
     tauri::async_runtime::spawn(async move {
         let session = app.state::<Session>();
@@ -582,7 +633,7 @@ pub fn close(app: tauri::AppHandle, owner: Lease) {
                 let Some(active) = current.filter(|s| owner.owns(s)) else {
                     return;
                 };
-                if !sent && active.job.is_some() {
+                if active.cancellable && !sent && active.job.is_some() {
                     let Ok(mut w) = session.current(active.generation).await else {
                         return;
                     };
@@ -600,9 +651,15 @@ pub fn close(app: tauri::AppHandle, owner: Lease) {
             .await
             .is_err()
         {
-            retire(&session, &owner).await;
+            if owner.cancellable {
+                retire(&session, &owner).await;
+            } else {
+                disconnect_for_recovery(&session, &owner).await;
+            }
         }
-        if session.sweep.lock().unwrap().closing {
+        // Do not exit while a blocking rename or target verification is in progress.
+        let _permit = session.publication.lock().await;
+        if may_exit(&session, &owner) {
             app.exit(0)
         }
     });
@@ -662,6 +719,7 @@ mod tests {
             drive(s, &lease, job.clone(), parent),
         )
         .await
+        .unwrap()
         .unwrap();
         release(s, &lease);
         let mut w = s.current(g).await.unwrap();
@@ -678,13 +736,137 @@ mod tests {
         result["data"].take()
     }
 
+    enum AckFault {
+        TransientWrite,
+        Restart,
+        LostReply,
+    }
+    async fn interrupted_publication(s: &Session, pick: &Value, fault: AckFault) {
+        use std::fs;
+        let generation = s.active_generation.load(Ordering::Acquire);
+        let transient = matches!(fault, AckFault::TransientWrite);
+        let preview = run(
+            s,
+            generation,
+            json!({"kind":"preview","source":{"kind":"candidate","pick":pick},
+            "sample":{"counts":[3,3,3],"sampling":"cell_centres","extrusion_depth_mm":null}}),
+            None,
+        )
+        .await;
+        let plan = &preview["result"]["value"];
+        let req = json!({"v":1,"op":"submit","request_id":crate::workspace::uuid().unwrap(),
+            "task":{"kind":"export","plan_sha256":plan["plan_sha256"],"preview_token":plan["preview_token"]}});
+        let mut lease = Lease::new(generation, &req);
+        let accepted = admit(s, &mut lease, &req).await.unwrap();
+        let job = &accepted["data"]["job"];
+        assert_eq!(accepted["ok"], true, "{accepted}");
+        let status = json!({"v":1,"op":"status","job":job});
+        let staged = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let mut w = s.current(generation).await.unwrap();
+                let snap = rpc(&mut w, "study.status", &status).await.unwrap();
+                assert_eq!(snap["data"]["settled"], false, "{snap}");
+                if snap["data"]["state"] == "publishing" {
+                    break snap["data"].clone();
+                }
+                drop(w);
+                tokio::time::sleep(Duration::from_millis(70)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let acknowledgement = json!({"v":1,"job":job,"plan_sha256":plan["plan_sha256"],
+            "outcome":"published","provenance_sha256":staged["staged"]["files"][6]["sha256"]});
+        let requests = crate::workspace::paths().v1.join("studies/_requests");
+        let ledger = requests.join(format!("{}.json", lease.request));
+        let original = fs::metadata(&ledger).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&ledger, readonly).unwrap();
+        let parent = std::env::temp_dir().join(crate::workspace::uuid().unwrap());
+        fs::create_dir(&parent).unwrap();
+        let destination = ntop_save::destination(parent.clone()).unwrap();
+        let restore = async {
+            if transient {
+                let prefix = format!(".{}.json-", lease.request);
+                let failed_write = tokio::time::timeout(Duration::from_secs(8), async {
+                    while !fs::read_dir(&requests).unwrap().any(|f| {
+                        f.unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(&prefix)
+                    }) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                })
+                .await;
+                fs::set_permissions(&ledger, original.clone()).unwrap();
+                failed_write.unwrap();
+                assert!(s
+                    .reserve_run(generation, crate::engine::RUNNING_CLOSE)
+                    .is_err());
+            }
+        };
+        let (result, ()) = tokio::join!(drive(s, &lease, job.clone(), Some(destination)), restore);
+        let mut worker = if transient {
+            result.unwrap();
+            release(s, &lease);
+            s.worker.lock().await.take().unwrap()
+        } else {
+            fs::set_permissions(&ledger, original).unwrap();
+            assert!(result.is_err());
+            if matches!(fault, AckFault::LostReply) {
+                // Persist the ack but discard the reply before host recovery.
+                let mut w = s.current(generation).await.unwrap();
+                let _ = rpc(&mut w, "study.publish_ack", &acknowledgement)
+                    .await
+                    .unwrap();
+                let saved: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+                assert_eq!(saved["ack"], acknowledgement);
+                assert_eq!(saved["settled"], true);
+            }
+            disconnect_for_recovery(s, &lease).await;
+            let mut old = s.worker.lock().await.take().unwrap();
+            old.confirm_exit().await.unwrap();
+            assert!(s
+                .reserve_run(generation, crate::engine::RUNNING_CLOSE)
+                .is_err());
+            drop(old);
+            let mut next = Worker::start(&s.watch).await.unwrap();
+            recover(s, &mut next).await.unwrap();
+            assert_ne!(next.generation, generation);
+            s.active_generation
+                .store(next.generation, Ordering::Release);
+            next
+        };
+        assert!(s.sweep.lock().unwrap().study.is_none());
+        let reply = rpc(&mut worker, "study.status", &status).await.unwrap();
+        assert_eq!(reply["data"]["state"], "completed", "{reply}");
+        assert_eq!(
+            rpc(&mut worker, "study.publish_ack", &acknowledgement)
+                .await
+                .unwrap(),
+            reply
+        );
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        let target = fs::read_dir(&parent)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read_dir(target).unwrap().count(), 7);
+        *s.worker.lock().await = Some(worker);
+    }
+
     #[tokio::test]
     #[ignore = "requires a configured Python interpreter and published native libraries"]
     async fn study_real_worker_publication() {
         let s = Session::default();
         let mut w = Worker::start(&s.watch).await.unwrap();
         let g = w.generation;
-        ntop_save::recover(&mut w).await.unwrap();
+        ntop_save::recover(&s, &mut w).await.unwrap();
         s.active_generation.store(g, Ordering::Release);
         *s.worker.lock().await = Some(w);
         let mut q: Value = serde_json::from_str(include_str!(
@@ -717,11 +899,63 @@ mod tests {
             .join(fields["folder_label"].as_str().unwrap())
             .join("provenance.json")
             .is_file());
+        for fault in [
+            AckFault::TransientWrite,
+            AckFault::Restart,
+            AckFault::LostReply,
+        ] {
+            interrupted_publication(&s, &pick, fault).await;
+        }
         s.stop(Duration::from_secs(6)).await;
         let mut cold = ok(receipt.clone());
         ntop_save::merge(&Session::default(), g + 1, &mut cold);
         assert!(cold["data"]["result"]["value"]["reveal_token"].is_null());
         assert_eq!(cold["data"]["result"]["value"]["files"], fields["files"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a configured Python interpreter and published native libraries"]
+    async fn persistent_status_errors_retire_only_the_old_generation() {
+        let s = Session::default();
+        let worker = Worker::start(&s.watch).await.unwrap();
+        let g = worker.generation;
+        s.active_generation.store(g, Ordering::Release);
+        *s.worker.lock().await = Some(worker);
+        let req = json!({"request_id":crate::workspace::uuid().unwrap(),"task":{"kind":"export"}});
+        let mut lease = Lease::new(g, &req);
+        lease.job = Some(crate::workspace::uuid().unwrap());
+        let job = json!({"job_id":lease.job,"request_id":lease.request});
+        reserve(&s, &lease).unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), drive(&s, &lease, job, None))
+            .await
+            .unwrap();
+        assert!(status.is_err());
+        disconnect_for_recovery(&s, &lease).await;
+        assert!(s.current(g).await.is_err());
+        assert!(s.sweep.lock().unwrap().study.is_some());
+        s.worker
+            .lock()
+            .await
+            .take()
+            .unwrap()
+            .confirm_exit()
+            .await
+            .unwrap();
+        let mut next = Worker::start(&s.watch).await.unwrap();
+        recover(&s, &mut next).await.unwrap();
+        s.active_generation
+            .store(next.generation, Ordering::Release);
+        let other = Lease::new(next.generation, &req);
+        *s.worker.lock().await = Some(next);
+        reserve(&s, &other).unwrap();
+        s.sweep.lock().unwrap().freeze_for_close();
+        assert!(may_exit(&s, &other));
+        assert!(!may_exit(&s, &lease));
+        retire(&s, &lease).await;
+        disconnect_for_recovery(&s, &lease).await;
+        assert!(s.current(other.generation).await.is_ok());
+        assert_eq!(s.sweep.lock().unwrap().study.as_ref(), Some(&other));
+        s.stop(Duration::from_secs(4)).await;
     }
 
     #[tokio::test]

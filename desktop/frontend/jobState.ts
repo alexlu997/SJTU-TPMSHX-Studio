@@ -4,16 +4,23 @@ export type Control='pause'|'cancel'
 export const activeJob=(job?:Job)=>job?.state==='submitted'||job?.state==='running'
 
 // One receiver owns one attempt. A command can observe completion before a poll.
-export function jobReceiver(generation:number,initial:Job,start:number,publish:(job:Job)=>void){
+export function jobReceiver(generation:number,initial:Job,start:number,publish:(job:Job)=>void,parent?:Job){
   let current:Job|undefined
   let lastRequest=-1
-  let finish!:(value:{job:Job;request:number;received:number})=>void
+  let finish!:(value:{job:Job;request:number;received:number;restored?:Job})=>void
   const done=new Promise<Parameters<typeof finish>[0]>(resolve=>{finish=resolve})
   function accept(id:number,next:Job,request:number,received:number){
     const r=next.runtime,prev=current?.runtime
     if(id!==generation||next.id!==initial.id||r&&r.job_id!==initial.id||current&&!activeJob(current))return false
     if(prev&&(!r||r.attempt_no!==prev.attempt_no))return false
     if(prev?.seq!==undefined&&(r?.seq===undefined||r.seq<prev.seq))return false
+    const restored=next.recovery?.parent
+    const failed=['failed','cancelled','interrupted'].includes(next.state)
+    if(parent&&failed&&!restored)return false
+    if(next.recovery&&(!parent||parent.state!=='paused'||!restored||restored.state!=='paused'||
+      restored.id!==parent.id||restored.id===initial.id||restored.recovery||
+      restored.runtime&&restored.runtime.job_id!==parent.id||restored.runtime?.attempt_no!==parent.runtime?.attempt_no||
+      !next.resumeFailed||next.recovery.reason!==next.state||!failed))return false
     const same=r?.seq===prev?.seq
     if(current&&activeJob(next)&&same&&(request<lastRequest||current.state==='running'&&next.state==='submitted'||
       prev?.pause_requested&&!r?.pause_requested||prev?.cancel_requested&&!r?.cancel_requested))return false
@@ -25,8 +32,8 @@ export function jobReceiver(generation:number,initial:Job,start:number,publish:(
     lastRequest=request
     current={...next,started:start,contact:received,changed:updated,
       sending:activeJob(next)?current?.sending:undefined,controlError:activeJob(next)?current?.controlError:undefined}
-    publish(current)
-    if(!activeJob(current))finish({job:current,request,received})
+    publish(restored??current)
+    if(!activeJob(current))finish({job:current,request,received,restored})
     return true
   }
   function sending(action?:Control,error?:string){

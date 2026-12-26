@@ -28,7 +28,7 @@ export type JobRuntime = {
   stage:'preparing'|'solving'|'writing'|'completed'|'paused'|'cancelled'|'failed'
   solve_ms?:number; postprocess_ms?:number; ready_age_ms?:number
 }
-export type Job = { started?:number; changed?:number; contact?:number; sending?:'pause'|'cancel'; controlError?:string; id:string; state:string; resumeFailed?:boolean; warnings:{message:string}[]; progress:number|null; error?:string; runtime?:JobRuntime }
+export type Job = { started?:number; changed?:number; contact?:number; sending?:'pause'|'cancel'; controlError?:string; id:string; state:string; resumeFailed?:boolean; recovery?:{reason:'cancelled'|'interrupted'|'failed';parent:Job}; warnings:{message:string}[]; progress:number|null; error?:string; runtime?:JobRuntime }
 export type FirstFrame = {
   generation:number; job_id:string; result_id:string; view_epoch:number; field:'Ts'; mode:0
   submitted_ms:number; raf_ms:number; visible:boolean

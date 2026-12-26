@@ -48,6 +48,13 @@ pub struct Publications {
     pub(crate) cancelled: HashMap<String, Value>,
     published: HashMap<String, (u32, String, Intent)>,
     failures: HashMap<String, &'static str>,
+    pending: Option<Pending>,
+}
+#[derive(Clone)]
+struct Pending {
+    owner: study::Lease,
+    snap: Value,
+    confirmation: Value,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -387,22 +394,53 @@ fn ack(snap: &Value, outcome: &str) -> Value {
     json!({"v":1,"job":snap["job"],"plan_sha256":s["plan_sha256"],"outcome":outcome,
         "provenance_sha256":if outcome=="published"{s["files"][6]["sha256"].clone()}else{Value::Null}})
 }
-pub async fn recover(w: &mut Worker) -> Reply<()> {
-    if !w.study_ops.iter().any(|x| x == "study.publish_ack") {
-        return Ok(());
-    }
-    let caps = study::rpc(w, "study.caps", &json!({"v":1,"op":"caps"})).await?;
-    if caps["data"]["owner"] != "publishing" {
-        return Ok(());
-    }
-    let key = &caps["data"]["active"];
-    let status = study::rpc(w, "study.status", &json!({"v":1,"op":"status","job":key})).await?;
-    let snap = status["data"].clone();
-    if snap["job"] != *key || snap["state"] != "publishing" {
-        return Err(engine_error());
-    }
-    let task = snap.clone();
-    let success = tauri::async_runtime::spawn_blocking(move || -> Reply<Intent> {
+fn confirmed(reply: &Value, confirmation: &Value) -> bool {
+    let data = &reply["data"];
+    reply["ok"] == true
+        && data["job"] == confirmation["job"]
+        && data["kind"] == "export"
+        && data["settled"] == true
+        && data["state"]
+            == if confirmation["outcome"] == "published" {
+                "completed"
+            } else {
+                "failed"
+            }
+}
+
+// Only the acknowledgement is repeatable. Never retry the file transaction.
+async fn confirm(w: &mut Worker, confirmation: &Value) -> Reply<()> {
+    let query = json!({"v":1,"op":"status","job":confirmation["job"]});
+    let exchange = async {
+        for delay in [0, 150, 400, 900] {
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            let reply = study::rpc(w, "study.publish_ack", confirmation).await?;
+            if confirmed(&reply, confirmation) {
+                return Ok(());
+            }
+            let status = study::rpc(w, "study.status", &query).await?;
+            if confirmed(&status, confirmation) {
+                return Ok(());
+            }
+            if status["ok"] == true
+                && (status["data"]["job"] != confirmation["job"]
+                    || status["data"]["state"] != "publishing"
+                    || status["data"]["settled"] != false)
+            {
+                break;
+            }
+        }
+        Err(engine_error())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(6), exchange)
+        .await
+        .map_err(|_| engine_error())?
+}
+
+async fn verified_target(task: Value) -> bool {
+    tauri::async_runtime::spawn_blocking(move || -> Reply<Intent> {
         let exe = std::env::current_exe().map_err(io_error)?;
         let (_, pins) = journal(&task["job"], false)?;
         reconcile(
@@ -413,17 +451,61 @@ pub async fn recover(w: &mut Worker) -> Reply<()> {
         )
     })
     .await
-    .is_ok_and(|r| r.is_ok());
-    let result = study::rpc(
-        w,
-        "study.publish_ack",
-        &ack(&snap, if success { "published" } else { "unknown" }),
-    )
-    .await?;
-    if result["ok"] != true {
+    .is_ok_and(|r| r.is_ok())
+}
+
+pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
+    let pending = session.exports.lock().unwrap().pending.clone();
+    if !w.study_ops.iter().any(|x| x == "study.publish_ack") {
+        return if pending.is_some() {
+            Err(engine_error())
+        } else {
+            Ok(())
+        };
+    }
+    let caps = study::rpc(w, "study.caps", &json!({"v":1,"op":"caps"})).await?;
+    if caps["ok"] != true || caps["data"]["owner"] == "recovering" {
         return Err(engine_error());
     }
-    Ok(())
+    if let Some(p) = pending {
+        if session.sweep.lock().unwrap().study.as_ref() != Some(&p.owner) {
+            return Err(engine_error());
+        }
+        let query = json!({"v":1,"op":"status","job":p.snap["job"]});
+        let status = study::rpc(w, "study.status", &query).await?;
+        if status["ok"] != true || status["data"]["job"] != p.snap["job"] {
+            return Err(engine_error());
+        }
+        if p.confirmation["outcome"] == "published" && !verified_target(p.snap.clone()).await {
+            return Err("已发布的文件未通过复核，请核对原目标后重新连接，请勿重复导出。".into());
+        }
+        if !confirmed(&status, &p.confirmation) {
+            if caps["data"]["active"] != p.snap["job"]
+                || status["data"]["state"] != "publishing"
+                || status["data"]["staged"] != p.snap["staged"]
+            {
+                return Err(engine_error());
+            }
+            confirm(w, &p.confirmation).await?;
+        }
+        session.exports.lock().unwrap().pending = None;
+        return Ok(());
+    }
+    if caps["data"]["owner"] != "publishing" {
+        return Ok(());
+    }
+    let key = &caps["data"]["active"];
+    let status = study::rpc(w, "study.status", &json!({"v":1,"op":"status","job":key})).await?;
+    let snap = &status["data"];
+    if status["ok"] != true
+        || snap["job"] != *key
+        || snap["state"] != "publishing"
+        || snap["settled"] != false
+    {
+        return Err(engine_error());
+    }
+    let success = verified_target(snap.clone()).await;
+    confirm(w, &ack(snap, if success { "published" } else { "unknown" })).await
 }
 fn engine_error() -> String {
     crate::engine::OFFLINE.into()
@@ -431,12 +513,13 @@ fn engine_error() -> String {
 
 pub async fn publish(
     session: &Session,
-    generation: u32,
+    owner: &study::Lease,
     sid: String,
     snap: Value,
     parent: Option<Destination>,
     permit: tokio::sync::MutexGuard<'_, ()>,
-) {
+) -> Reply<()> {
+    let generation = owner.generation;
     let task = snap.clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> Reply<Intent> {
         if !sid
@@ -464,7 +547,6 @@ pub async fn publish(
         )
     })
     .await;
-    drop(permit);
     let outcome = match result {
         Ok(Ok(intent)) => {
             if let Ok(reveal) = token() {
@@ -492,9 +574,21 @@ pub async fn publish(
         }
         _ => "unknown",
     };
-    if let Ok(mut w) = session.current(generation).await {
-        let _ = study::rpc(&mut w, "study.publish_ack", &ack(&snap, outcome)).await;
+    let confirmation = ack(&snap, outcome);
+    session.exports.lock().unwrap().pending = Some(Pending {
+        owner: owner.clone(),
+        snap,
+        confirmation: confirmation.clone(),
+    });
+    // Reconnection locks the Worker before the publication guard.
+    drop(permit);
+    let mut w = session.current(generation).await?;
+    if session.sweep.lock().unwrap().study.as_ref() != Some(owner) {
+        return Err(engine_error());
     }
+    confirm(&mut w, &confirmation).await?;
+    session.exports.lock().unwrap().pending = None;
+    Ok(())
 }
 
 pub fn merge(session: &Session, generation: u32, value: &mut Value) {
@@ -692,6 +786,29 @@ pub async fn ntop_reveal(app: tauri::AppHandle, generation: u32, request: Value)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_settled_matching_ack_or_status_confirms_publication() {
+        let job = json!({"job_id":"j","request_id":"r"});
+        let pending = json!({"job":job,"outcome":"published"});
+        let good = ok(json!({"job":job,"settled":true,"state":"completed","kind":"export"}));
+        assert!(confirmed(&good, &pending));
+        assert!(!confirmed(&study::fail("io"), &pending));
+        for key in ["job_id", "request_id"] {
+            let mut wrong = good.clone();
+            wrong["data"]["job"][key] = json!("other");
+            assert!(!confirmed(&wrong, &pending));
+        }
+        for (k, v) in [
+            ("state", json!("failed")),
+            ("settled", json!(false)),
+            ("kind", json!("quick")),
+        ] {
+            let mut wrong = good.clone();
+            wrong["data"][k] = v;
+            assert!(!confirmed(&wrong, &pending));
+        }
+    }
+
     #[test]
     fn directory_commit_recovery_and_no_replace() {
         let root = std::env::temp_dir().join(workspace::uuid().unwrap());

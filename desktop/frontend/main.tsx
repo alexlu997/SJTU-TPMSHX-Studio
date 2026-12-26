@@ -394,9 +394,11 @@ function App() {
     if(readingBlocked||paused&&flow.sweepBusy)return
     if(paused){
       setChoosing(true)
-      try{await call('job',{action:'detach'})}
+      const current=epoch.current
+      try{await call('job',{action:'detach',expectedJobId:job.id},session?.generation)}
       catch(e){setErr(String(e));return}
       finally{setChoosing(false)}
+      if(current!==epoch.current)return
       setJob(undefined)
       setOrigin(undefined)
     }
@@ -425,7 +427,7 @@ function App() {
     if(editing&&!blocking)editor.cancel(()=>{})
     const start=performance.now()
     const resumed=row??(paused?origin:undefined)
-    if(!submitted&&!resumed&&(!ready||!snapshot||!source||!grid))return
+    if(!submitted&&!resumed&&!paused&&(!ready||!snapshot||!source||!grid))return
     const current=epoch.current
     setBusy(true)
     setErr('')
@@ -437,13 +439,13 @@ function App() {
     try {
       setMsg(paused||resumed?'正在恢复…':'正在预检…')
       if (!paused) setJob(undefined)
-      const initial = submitted??(paused ? await call<Job>('job', {action:'resume'}) :
+      const initial = submitted??(paused ? await call<Job>('job', {action:'resume',expectedJobId:job.id},session.generation) :
         resumed ? await call<Job>('history_resume',reference(resumed)) :
         await call<Job>('simulate', {config:snapshot!.config,revision:snapshot!.revision,
           source:submissionSource(source!,snapshot!.config)}))
       if(current!==epoch.current)return
       const generation=session.generation
-      const receiver=jobReceiver(generation,initial,start,setJob)
+      const receiver=jobReceiver(generation,initial,start,setJob,paused&&!submitted?job:undefined)
       const live=()=>current===epoch.current&&controller.current===send
       async function request(action:Control|'status'){
         const requested=performance.now()
@@ -462,7 +464,7 @@ function App() {
         if(!live())return
         if(receiver.active())await Promise.race([receiver.done,request('status')])
       }
-      const {job:s,request:requested,received}=await receiver.done
+      const {job:s,request:requested,received,restored}=await receiver.done
       if(!live())return
       controller.current=undefined
       const r=runtime(s)
@@ -474,6 +476,14 @@ function App() {
       }
       const visibility=resumed?.hidden?'hidden':'visible'
       const refresh=()=>void rail.refresh(visibility,false,resumed?.root_job_id)
+      if(restored){
+        setOrigin(resumed)
+        setDetail(undefined)
+        setMsg('已暂停 · 可恢复')
+        setErr(s.state==='cancelled'?'已取消续算，原暂停点已保留。':'续算未完成，原暂停点已保留。请核查后重试。')
+        refresh()
+        return
+      }
       const entry=s.state==='completed'&&!submitted||s.state==='paused'||resumed?await rail.locate(s.id,resumed):undefined
       if(current!==epoch.current)return
       if(submitted){
@@ -515,7 +525,6 @@ function App() {
         refresh()
         setOrigin(entry)
         setMsg('已暂停 · 可恢复')
-        if (s.resumeFailed) setErr('恢复未完成，已保留原检查点。请核查后重试。')
       } else {
         refresh()
         if(s.state==='cancelled')setMsg('已取消')

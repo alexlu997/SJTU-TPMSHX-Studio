@@ -242,17 +242,28 @@ export async function reveal(generation:number,reveal_token:string) {
 
 export async function readView(generation:number,item:Tiny,attempt_id:string|null,live:()=>boolean){
   let view:View|undefined
-  const seen=new Set<string>()
+  const seen=new Set<string>(),indices=new Set<number>()
   let cursor:string|null=null
   do{
     const page:View=await study(generation,{op:'open',study_id:item.study_id,revision:item.revision,attempt_id,limit:50,cursor})
     if(!live())return
+    const projection=page.projection_ref
+    ref(projection)
     requireValue(page.item.study_id===item.study_id&&page.item.revision===item.revision&&
-      (!attempt_id||attempt_id===page.attempt_id)&&(!page.ref||page.ref.study_id===item.study_id&&page.ref.attempt_id===page.attempt_id&&page.ref.revision===item.revision)&&
-      page.rows.items.every(row=>sameRef(row.key.ref,page.ref))&&page.points.every(dot=>sameRef(dot.key.ref,page.ref)),'研究证据')
+      (!attempt_id||attempt_id===page.attempt_id)&&projection.study_id===item.study_id&&
+      projection.attempt_id===page.attempt_id&&projection.revision===item.revision&&
+      (page.ref?sameRef(page.ref,projection):page.partial&&!page.can_resume&&page.attempt_state!=='completed')&&
+      page.points.every(dot=>sameRef(dot.key.ref,projection)&&dot.layers&&
+        (['raw','rounded','fine'] as const).every(layer=>!dot[layer]||dot.layers[layer])),'研究证据')
+    for(const row of page.rows.items){
+      key(row.key)
+      requireValue(!indices.has(row.key.index)&&sameRef(row.key.ref,projection),'研究证据')
+      indices.add(row.key.index)
+    }
     if(!view){view=page;attempt_id=view.attempt_id}
     else{
-      requireValue(sameRef(view.ref,page.ref),'研究分页版本')
+      requireValue(sameRef(view.projection_ref,projection)&&!!view.ref===!!page.ref&&
+        view.attempt_state===page.attempt_state&&view.partial===page.partial,'研究分页版本')
       view.rows.items.push(...page.rows.items)
     }
     cursor=page.rows.next_cursor

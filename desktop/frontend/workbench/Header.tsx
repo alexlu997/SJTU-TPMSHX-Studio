@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
 import {Settings2,Box, Check, ChevronDown, FileInput, Save, FolderOpen, PanelRight, Play} from 'lucide-react'
+import {activeJob} from '../jobState'
 import {JobStatus,StopCalculation} from '../StopCalculation'
 import {fieldGate} from '../diagnostics'
 import {TopBar} from '../TopBar'
@@ -37,7 +38,7 @@ type Props = {
 export function Header({settings,timing,change,undoSwitch,session, source, config, dirty, file, project, setProject, reset, record, selection, job, busy, ready,
   message, history, panel, setPanel, run, detach, control, files}: Props) {
   const paused = job?.state === 'paused'
-  const running = busy && job && ['submitted','running'].includes(job.state)
+  const running = busy && job && activeJob(job)
   const f = selection?.field
   const dimension=config?.solver.Nz===1?'2D':'3D'
   const changed=config&&source?.kind==='template'&&(source.baseline.solver.Nz>1)!==(config.solver.Nz>1)
@@ -104,7 +105,7 @@ export function Header({settings,timing,change,undoSwitch,session, source, confi
     {selection ? null :
       running ? <StopCalculation job={job} key={job.id} control={control}/> : record ? null : <>
         {paused&&<button disabled={busy} onClick={detach} title="保留暂停点，解除草稿锁定">返回草稿</button>}
-        <button className="primary" disabled={!ready || busy} title={paused?undefined:'开始计算 · Ctrl+Enter'} aria-keyshortcuts={paused?undefined:'Control+Enter'} onClick={run}><Play/>{paused ? '恢复计算' : '开始计算'}</button></>}
+        <button className="primary" disabled={(!paused&&!ready)||busy} title={paused?undefined:'开始计算 · Ctrl+Enter'} aria-keyshortcuts={paused?undefined:'Control+Enter'} onClick={run}><Play/>{paused ? '恢复计算' : '开始计算'}</button></>}
     {history?<div className="bar-more">
       <button ref={moreButton} aria-expanded={more} onClick={()=>expand(!more)}>更多<ChevronDown/></button>
       {more&&<div className="menu" onClick={()=>expand(false)}>{undo}{extras}</div>}

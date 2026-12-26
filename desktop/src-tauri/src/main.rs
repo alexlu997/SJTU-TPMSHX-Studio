@@ -151,7 +151,16 @@ async fn monitor(app: tauri::AppHandle, generation: u32) {
             return;
         }
         if !w.alive() {
-            slot.take();
+            if !session
+                .sweep
+                .lock()
+                .unwrap()
+                .study
+                .as_ref()
+                .is_some_and(|s| s.generation == generation)
+            {
+                slot.take();
+            }
             let _ = session.active_generation.compare_exchange(
                 generation,
                 0,
@@ -181,19 +190,31 @@ async fn bench_replay(generation: u32, session: State<'_, Session>) -> Reply<Val
 async fn connect(app: tauri::AppHandle, session: State<'_, Session>) -> Reply<Value> {
     let mut service = session.worker.lock().await;
     if !service.as_mut().is_some_and(Worker::alive) {
+        if session.sweep.lock().unwrap().closing {
+            return Err("工作台正在关闭。".into());
+        }
+        if let Some(old) = service.as_mut() {
+            old.confirm_exit().await?;
+        }
         service.take();
         session
             .active_generation
             .store(0, std::sync::atomic::Ordering::Release);
         session.set_prompt(0, None);
         let mut worker = Worker::start(&session.watch).await?;
-        {
-            let _permit = session.publication.lock().await;
-            ntop_save::recover(&mut worker).await?;
+        if let Err(error) = study::recover(&session, &mut worker).await {
+            worker.confirm_exit().await?;
+            return Err(error);
         }
-        session
-            .active_generation
-            .store(worker.generation, std::sync::atomic::Ordering::Release);
+        {
+            let gate = session.sweep.lock().unwrap();
+            if gate.closing {
+                return Err("工作台正在关闭。".into());
+            }
+            session
+                .active_generation
+                .store(worker.generation, std::sync::atomic::Ordering::Release);
+        }
         tauri::async_runtime::spawn(monitor(app, worker.generation));
         *service = Some(worker);
     }
@@ -223,6 +244,9 @@ async fn job(
     expected_job_id: Option<String>,
     session: State<'_, Session>,
 ) -> Reply<Value> {
+    if matches!(action.as_str(), "resume" | "detach") && expected_job_id.is_none() {
+        return Err("请选择当前暂停任务。".into());
+    }
     let mut worker = session.current(generation).await?;
     if action == "resume" {
         session.reserve_run(generation, engine::RUNNING_CLOSE)?;
@@ -675,16 +699,19 @@ fn main() {
                 ..
             } => {
                 // Freeze sweep point dispatch BEFORE prompting so no next point can fire in the gap.
-                let sweep_prompt = session.sweep.lock().unwrap().freeze_for_close();
-                let study = session.sweep.lock().unwrap().study.clone();
-                if study.as_ref().is_some_and(|s| !s.cancellable) {
-                    api.prevent_close();
-                    session.sweep.lock().unwrap().unfreeze_after_cancel_close();
-                    return;
-                }
+                let (sweep_prompt, study) = {
+                    let mut gate = session.sweep.lock().unwrap();
+                    if gate.closing && gate.study.is_some() {
+                        api.prevent_close();
+                        return;
+                    }
+                    (gate.freeze_for_close(), gate.study.clone())
+                };
                 let prompt = study
                     .as_ref()
-                    .map(|_| engine::RUNNING_CLOSE)
+                    .map(|lease| if lease.cancellable { engine::RUNNING_CLOSE } else {
+                        "研究任务正在收尾。关闭后请重新核对任务和导出结果，避免重复发布。确定关闭？"
+                    })
                     .or(sweep_prompt)
                     .or_else(|| {
                         session.worker.try_lock().map_or_else(
@@ -817,6 +844,41 @@ mod tests {
             assert!(!file.exists());
             assert!(service.consume_group(id, true).await.is_err());
         }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a configured Python interpreter and published native libraries"]
+    async fn cancelled_child_returns_to_the_same_draft() {
+        let mut worker = Worker::start(&tree::Watch::default()).await.unwrap();
+        let first = run_case(&mut worker, engine::fixture("air-2d"))
+            .await
+            .unwrap();
+        let parent = first["id"].as_str().unwrap().to_owned();
+        worker.control("pause", Some(parent.clone())).await.unwrap();
+        assert_eq!(terminal(&mut worker).await["state"], "paused");
+        for _ in 0..2 {
+            let next = worker
+                .control("resume", Some(parent.clone()))
+                .await
+                .unwrap();
+            let child = next["id"].as_str().unwrap().to_owned();
+            worker.control("cancel", Some(child.clone())).await.unwrap();
+            for index in 0..200 {
+                let status = worker.control("status", Some(child.clone())).await.unwrap();
+                assert_eq!(status["id"], child);
+                if status["state"] == "cancelled" {
+                    assert_eq!(status["recovery"]["parent"]["id"], parent);
+                    break;
+                }
+                assert!(index < 199, "{status}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(worker.job_id(), Some(parent.as_str()));
+        }
+        worker.control("detach", Some(parent)).await.unwrap();
+        run_case(&mut worker, engine::fixture("air-2d"))
+            .await
+            .unwrap();
+        assert_eq!(terminal(&mut worker).await["state"], "completed");
     }
     #[tokio::test]
     #[ignore = "requires a configured Python interpreter and published native libraries"]

@@ -352,3 +352,31 @@ if(process.env.TM1_UI_CPU_SAMPLE==='1')test('sample one million vertices and thr
     for(let p=0;p<3;p++)raster(contexts[p],f,p,k,f,true,'Turbo',[0,1],w,w/4)
   })
 })
+
+test('only the active child can hand the draft back once, even if cancel wins the poll',async()=>{
+  const parent={id:'A',state:'paused',runtime:{job_id:'A',attempt_no:1}}
+  const initial={id:'B',state:'running',runtime:{job_id:'B',attempt_no:3,seq:1}}
+  for(const state of ['cancelled','failed','interrupted']){
+    const values=[],r=jobReceiver(7,initial,0,j=>values.push(j),parent)
+    assert.ok(r.accept(7,initial,1,2))
+    const terminal={...initial,state,resumeFailed:true,recovery:{reason:state,parent}}
+    assert.equal(r.accept(6,terminal,2,3),false)
+    assert.equal(r.accept(7,{...terminal,recovery:undefined},2,3),false)
+    for(const wrong of [{...parent,id:'C'},{...parent,state:'running'},{...parent,runtime:initial.runtime}]){
+      assert.equal(r.accept(7,{...terminal,recovery:{reason:state,parent:wrong}},2,3),false)
+    }
+    assert.equal(r.accept(7,parent,2,3),false)
+    assert.equal(r.accept(7,{...terminal,recovery:{reason:'completed',parent}},2,3),false)
+    assert.ok(r.accept(7,terminal,3,4))
+    assert.equal((await r.done).job.state,state)
+    assert.equal((await r.done).restored.id,'A')
+    assert.equal(r.active(),false)
+    assert.equal(r.accept(7,initial,2,5),false)
+    assert.equal(r.accept(7,terminal,4,6),false)
+    assert.deepEqual(values.map(x=>x.id),['B','A'])
+    const archived=jobReceiver(7,initial,0,()=>{})
+    assert.equal(archived.accept(7,terminal,1,2),false)
+    assert.ok(archived.accept(7,{...terminal,recovery:undefined},2,3))
+    assert.equal((await archived.done).restored,undefined)
+  }
+})

@@ -68,12 +68,26 @@ def metrics(values, limits=None):
         "dP_A": "dP_A_max_Pa",
         "dP_B": "dP_B_max_Pa",
     }
+    native = (values or {}).get("residuals")
+    if isinstance(native, list):
+        from .mass_design import CONSTRAINT_KEYS
+
+        native = dict(
+            zip(values.get("constraint_keys", CONSTRAINT_KEYS), native, strict=True)
+        )
+    residual_keys = {
+        "Q_W": "heat_shortfall",
+        "dP_A_Pa": "pressure_excess_A",
+        "dP_B_Pa": "pressure_excess_B",
+    }
     result = []
     for k, v in (values or {}).items():
         if isinstance(v, dict) and "spec" in v and "value" in v:
             unit = v["spec"]["unit"]
             v = v["value"] if v["status"] == "available" else None
-        elif type(v) in (int, float) and k != "case":
+        elif (type(v) in (int, float) and k != "case") or (
+            v is None and k in residual_keys
+        ):
             unit = next(
                 (
                     u
@@ -87,11 +101,12 @@ def metrics(values, limits=None):
         limit = (limits or {}).get(keys.get(k))
         if k == "Q_W" and "Q_W" in (limits or {}):
             limit = limits["Q_W"]
-        residual = (
-            (1 - v / limit if k.startswith("Q") else v / limit - 1)
-            if limit and number(v) is not None
-            else None
-        )
+        residual = None
+        if limit and number(v) is not None:
+            if isinstance(native, dict) and k in residual_keys:
+                residual = number(native.get(residual_keys[k]))
+            else:
+                residual = 1 - v / limit if k.startswith("Q") else v / limit - 1
         result.append(metric(k, v, unit, limit, residual))
     return result
 
@@ -386,6 +401,28 @@ def xy(obj, ax):
     return dict(x=x, y=y) if number(x) is not None and number(y) is not None else None
 
 
+def layer_mark(
+    obj,
+    summary,
+    *,
+    front=False,
+    formal_front=False,
+    exploration_front=False,
+    feasible=None,
+):
+    if not obj:
+        return None
+    summary = summary or {}
+    return dict(
+        feasible=obj.get("feasible", feasible),
+        formal_eligible=summary.get("formal_eligible"),
+        exploration_eligible=summary.get("exploration_eligible"),
+        front=front,
+        formal_front=formal_front,
+        exploration_front=exploration_front,
+    )
+
+
 def live(report):
     ax = axes(report)
     front = set(report["pareto_indices"])
@@ -488,16 +525,48 @@ def optimization_view(folder, original, state):
         ok = complete and state == "completed"
         fc = audit.get("audited_fine_checks", {}).get(i) or checks.get(str(i)) or {}
         rnd = fc.get("rounding") or {}
-        coarse = audit.get("audited_coarse_evidence", {}).get(i) or cand
+        coarse = audit["audited_coarse_evidence"].get(i) if param and complete else cand
+        if coarse is None:
+            reject("evidence_invalid")
         obj = coarse.get("objectives") or {}
+        raw = layer_mark(
+            obj if complete else None,
+            coarse.get("stage_summary"),
+            feasible=None if param else cand.get("feasible"),
+            front=i in front,
+            formal_front=i in rec.get("formal_coarse_pareto_indices", []),
+            exploration_front=i in rec.get("exploration_coarse_pareto_indices", []),
+        )
+        rounded_obj = rnd.get("rounded_coarse_objectives")
+        fine_obj = fc.get("fine_objectives")
+        fine_checks = fc.get("fine_constraint_checks")
+        # Continuous mass checks store feasibility per condition.
+        fine_feasible = (
+            all(c["feasible"] for c in fine_checks.values())
+            if not param and fine_checks
+            else None
+        )
+        marks = dict(
+            raw=raw,
+            rounded=layer_mark(rounded_obj, fc.get("coarse_summary")),
+            fine=layer_mark(
+                fine_obj,
+                fc.get("fine_summary"),
+                front=i in verified,
+                formal_front=i in rec.get("formal_verified_pareto_indices", []),
+                exploration_front=i
+                in rec.get("exploration_verified_pareto_indices", []),
+                feasible=fine_feasible,
+            ),
+        )
         flags = mark(
-            feasible=cand.get("feasible"),
+            feasible=raw and raw["feasible"],
             coarse_front=i in front,
             formal_front=i in rec.get("formal_coarse_pareto_indices", []),
             verified_front=i in verified,
             recommended=i in rec.get("recommended_indices", []),
-            formal_eligible=cand.get("coarse_formal_eligible"),
-            exploration_eligible=cand.get("coarse_exploration_eligible"),
+            formal_eligible=raw and raw["formal_eligible"],
+            exploration_eligible=raw and raw["exploration_eligible"],
             check="recomputed"
             if str(i) in checks
             else rec.get("point_statuses", {}).get(i),
@@ -550,8 +619,9 @@ def optimization_view(folder, original, state):
                 key=row["key"],
                 mark=flags,
                 raw=xy(obj, ax) if complete else None,
-                rounded=xy(rnd.get("rounded_coarse_objectives"), ax),
-                fine=xy(fc.get("fine_objectives"), ax),
+                rounded=xy(rounded_obj, ax),
+                fine=xy(fine_obj, ax),
+                layers=marks,
             )
         )
         layers = [
@@ -623,6 +693,8 @@ def optimization_view(folder, original, state):
         ("front_order", front, "raw"),
         ("verified_order", verified, "fine"),
     ]:
+        if ax[0]["key"] == "max_violation":
+            continue
         view[name] = sorted(
             [i for i in indices if view["points"][i][layer]],
             key=lambda i: view["points"][i][layer]["x"],

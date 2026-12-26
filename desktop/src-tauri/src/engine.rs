@@ -493,13 +493,23 @@ struct CompletedRun {
     order: u64,
 }
 
+enum ResumeOrigin {
+    Archive,
+    Draft {
+        parent: Value,
+        out: PathBuf,
+        child: String,
+    },
+}
+
 pub struct Worker {
     child: Child,
     tree: Arc<Tree>,
     pub generation: u32,
     deadline: Duration,
     replay: Option<Value>,
-    resume_origin: Option<Value>,
+    resume_origin: Option<ResumeOrigin>,
+    resume_terminal: Option<Value>,
     inlets_k: Option<[f64; 2]>,
     session: PathBuf,
     seq: u64,
@@ -648,6 +658,7 @@ impl Worker {
             deadline: Duration::from_secs(60),
             replay: None,
             resume_origin: None,
+            resume_terminal: None,
             inlets_k: None,
             session,
             seq: 0,
@@ -722,6 +733,7 @@ impl Worker {
         self.completed.clear();
         self.job = Value::Null;
         self.resume_origin = None;
+        self.resume_terminal = None;
         self.inlets_k = None;
         self.report = Value::Null;
         self.exchange.take();
@@ -1357,15 +1369,32 @@ impl Worker {
         }
         args["request_id"] = json!(key);
         let parent = args["parent_job_id"].clone();
+        if resume
+            && archived.is_none()
+            && (parent != self.job["job_id"] || self.job["state"] != "paused")
+        {
+            return Err("暂停任务不匹配".into());
+        }
         let mut submitted = self.rpc("history.submit", args).await?;
         if submitted["created"] != true || !submitted["job"]["job_id"].is_string() {
             return Err("计算请求标识不匹配".into());
         }
+        self.resume_terminal = None;
         self.resume_origin = if archived.is_some() {
             self.report = json!({"warnings":[]});
-            Some(json!({"job_id":parent,"archived":true}))
+            Some(ResumeOrigin::Archive)
+        } else if resume {
+            let child = submitted["job"]["job_id"].as_str().unwrap();
+            if parent == child {
+                return Err("续算任务标识重复".into());
+            }
+            Some(ResumeOrigin::Draft {
+                parent: self.job.take(),
+                out: self.out.clone(),
+                child: child.to_owned(),
+            })
         } else {
-            resume.then(|| self.job.take())
+            None
         };
         self.receive_job(submitted["job"].take());
         self.inlets_k = Some(temperatures);
@@ -1386,26 +1415,30 @@ impl Worker {
     }
     fn project_status(&mut self, consume_ready: bool) -> Value {
         if !self.active() {
-            if let Some(mut paused) = self.resume_origin.take() {
-                if matches!(
-                    self.job["state"].as_str(),
-                    Some("failed" | "interrupted" | "cancelled")
-                ) {
-                    if paused["archived"] == true {
-                        // SQLite keeps the parent. Do not adopt its pause as the active draft.
+            let origin = self.resume_origin.take();
+            if matches!(
+                self.job["state"].as_str(),
+                Some("failed" | "interrupted" | "cancelled")
+            ) {
+                match origin {
+                    Some(ResumeOrigin::Archive) => {
                         self.inlets_k = None;
                         self.job["resume_failed"] = json!(true);
-                    } else {
-                        paused["resume_failed"] = json!(true);
-                        if let Some(dir) = paused["outputs"]["checkpoint"]
-                            .as_str()
-                            .and_then(|s| Path::new(s).parent())
-                        {
-                            self.out = dir.to_owned();
-                        }
-                        self.job = paused;
-                        self.job_updated = Instant::now();
                     }
+                    Some(ResumeOrigin::Draft { parent, out, child })
+                        if self.job["job_id"] == child =>
+                    {
+                        let mut terminal = self.wire_status(consume_ready);
+                        terminal["resumeFailed"] = json!(true);
+                        self.out = out;
+                        self.receive_job(parent);
+                        terminal["recovery"] =
+                            json!({"reason":terminal["state"],"parent":self.wire_status(false)});
+                        // A control reply and an in-flight poll can arrive in either order.
+                        self.resume_terminal = Some(terminal.clone());
+                        return terminal;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1425,6 +1458,9 @@ impl Worker {
                 );
             }
         }
+        self.wire_status(consume_ready)
+    }
+    fn wire_status(&mut self, consume_ready: bool) -> Value {
         let mut status = json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"].is_object().then(||diagnostic(&self.job["error"],true)),"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"]});
         if let Some(mut runtime) = job_runtime(&self.job) {
             runtime["worker_updated_ms"] = json!(self.job_updated.elapsed().as_millis() as u64);
@@ -1439,6 +1475,15 @@ impl Worker {
     }
     pub async fn control(&mut self, action: &str, expected_job_id: Option<String>) -> Reply<Value> {
         if expected_job_id.is_some() && expected_job_id.as_deref() != self.job_id() {
+            if action == "status" {
+                if let Some(reply) = &self.resume_terminal {
+                    if reply["id"].as_str() == expected_job_id.as_deref()
+                        && reply["recovery"]["parent"]["id"] == self.job["job_id"]
+                    {
+                        return Ok(reply.clone());
+                    }
+                }
+            }
             return Err("任务标识冲突，当前任务已改变，请刷新后重试".into());
         }
         if self.job.is_null() {
@@ -1447,6 +1492,7 @@ impl Worker {
         if action == "detach" && self.job["state"] == "paused" {
             self.job = Value::Null;
             self.resume_origin = None;
+            self.resume_terminal = None;
             self.inlets_k = None;
             return Ok(Value::Null);
         }
@@ -1972,6 +2018,14 @@ impl Worker {
             .map_err(io_error)?;
         Ok(())
     }
+    pub async fn confirm_exit(&mut self) -> Reply<()> {
+        self.disconnect();
+        timeout(Duration::from_secs(2), self.child.wait())
+            .await
+            .map_err(|_| OFFLINE)?
+            .map_err(io_error)?;
+        Ok(())
+    }
     pub async fn shutdown(&mut self) {
         self.exchange.take();
         let _ = timeout(Duration::from_secs(7), async {
@@ -2219,7 +2273,7 @@ mod tests {
         let mut cfg = fixture("air-3d");
         cfg["fluid_A"]["T_in_K"] = json!(392.75);
         w.inlets_k = Some(inlets(&cfg).unwrap());
-        w.resume_origin = Some(json!({"state":"paused"}));
+        w.resume_origin = Some(ResumeOrigin::Archive);
         w.job = json!({"job_id":"resumed","state":"completed"});
         w.status();
         assert_eq!(w.completed["first"].inlets_k, [422., 322.]);
@@ -2240,20 +2294,30 @@ mod tests {
         let mut w = mock_worker();
         complete(&mut w, "old", true);
         for state in ["failed", "cancelled", "interrupted"] {
-            w.job = json!({"state":state});
-            w.resume_origin = Some(
-                json!({"state":"paused","job_id":"original","outputs":{"checkpoint":"saved.h5"}}),
-            );
-            let restored = w.status();
-            assert!(
-                restored["id"] == "original"
-                    && restored["resumeFailed"] == true
-                    && w.close_prompt() == Some(PAUSED_CLOSE)
-            );
+            w.job = json!({"job_id":"child","state":state});
+            w.resume_origin = Some(ResumeOrigin::Draft {
+                parent: json!({"state":"paused","job_id":"original","outputs":{"checkpoint":"saved.h5"}}),
+                out: PathBuf::from("run-original"),
+                child: "child".into(),
+            });
+            let terminal = w.status();
+            assert_eq!(terminal["id"], "child");
+            assert_eq!(terminal["state"], state);
+            assert_eq!(terminal["recovery"]["reason"], state);
+            assert_eq!(terminal["recovery"]["parent"]["id"], "original");
+            assert_eq!(terminal["recovery"]["parent"]["state"], "paused");
+            assert_eq!(w.close_prompt(), Some(PAUSED_CLOSE));
             assert_eq!(w.job["outputs"]["checkpoint"], "saved.h5");
-            w.control("detach", None).await.unwrap();
+            assert_eq!(w.out, PathBuf::from("run-original"));
+            assert_eq!(
+                w.control("status", Some("child".into())).await.unwrap(),
+                terminal
+            );
+            assert!(w.control("detach", Some("child".into())).await.is_err());
+            w.control("detach", Some("original".into())).await.unwrap();
+            assert!(w.control("status", Some("child".into())).await.is_err());
             assert_eq!(w.close_prompt(), None);
-            w.resume_origin = Some(json!({"archived":true,"job_id":"parent"}));
+            w.resume_origin = Some(ResumeOrigin::Archive);
             w.job = json!({"job_id":"child","state":state});
             assert_eq!(w.status()["resumeFailed"], true);
             assert_eq!(w.close_prompt(), None);

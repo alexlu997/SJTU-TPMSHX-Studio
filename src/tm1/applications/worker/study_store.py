@@ -1,11 +1,12 @@
 """Serialize study admission and reconcile durable attempts after a restart."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
 import os
+import re
 import secrets
 import traceback
 from uuid import uuid4
@@ -38,6 +39,21 @@ META = ("accepted", "evidence", "view")
 
 def now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def utc(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,6})?Z",
+        value,
+    ):
+        reject("evidence_invalid")
+    return datetime.fromisoformat(value)
+
+
+def objective_mode(original):
+    return original.get("objective_mode") or original.get(
+        "parametric_requirements", {}
+    ).get("objective_mode")
 
 
 def software(build):
@@ -189,6 +205,7 @@ class StudyStore:
         self.results = {}
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="study-audit")
         self.audits = {}
+        self.invalid_requests = set()
         self.pending = []
         self.reconcile()
 
@@ -224,6 +241,8 @@ class StudyStore:
                 os.replace(temp, path)
 
     def request(self, rid):
+        if rid in self.invalid_requests:
+            reject("evidence_invalid")
         path = self.requests / (rid + ".json")
         if not path.exists():
             return None
@@ -254,7 +273,67 @@ class StudyStore:
         m = self.get(path)
         if m["format"] != CONTRACT or m["study_id"] != sid or m["family"] not in LABELS:
             reject("evidence_invalid")
+        utc(m["updated_utc"])
+        validate(m["label_zh"], "S", "label_zh")
+        family = m["family"]
+        modes = {
+            "quick": (None,),
+            "parametric": ("pareto_q_dp", "min_mass", "min_volume"),
+            "continuous": ("pareto_q_dp", "min_mass"),
+        }
+        if (
+            m["mode"] not in modes[family]
+            or m["state"] not in TERMINAL | {"submitted"}
+            or m["integrity"] not in ("unchecked", "valid", "invalid")
+            or not isinstance(m["attempts"], list)
+            or len(m["attempts"]) > 50
+        ):
+            reject("evidence_invalid")
         validate(m["last_attempt_id"], "ID", "last_attempt_id")
+        allowed = (
+            {family, "quick_verify"}
+            if family == "quick"
+            else {family, "fine", "resume"}
+        )
+        attempts = {}
+        for row in m["attempts"]:
+            validate(row["attempt_id"], "ID", "attempt_id")
+            utc(row["updated_utc"])
+            if (
+                set(row) != {"attempt_id", "kind", "state", "updated_utc"}
+                or row["attempt_id"] in attempts
+                or row["kind"] not in allowed
+                or row["state"] not in TERMINAL
+                or (family == "quick" and row["state"] == "paused")
+            ):
+                reject("evidence_invalid")
+            attempts[row["attempt_id"]] = row
+        if m["state"] == "submitted":
+            if m["last_attempt_id"] in attempts:
+                reject("evidence_invalid")
+            accepted = self.get(
+                path.parent / "attempts" / m["last_attempt_id"] / "accepted.json"
+            )
+            if (
+                accepted["study_id"] != sid
+                or accepted["attempt_id"] != m["last_attempt_id"]
+                or accepted["revision"] != m["revision"]
+                or accepted["kind"] not in allowed
+            ):
+                reject("evidence_invalid")
+        elif (
+            not attempts
+            or m["attempts"][0]["attempt_id"] != m["last_attempt_id"]
+            or m["attempts"][0]["state"] != m["state"]
+            or m["attempts"][0]["updated_utc"] != m["updated_utc"]
+        ):
+            reject("evidence_invalid")
+        head = next(
+            (a for a in attempts.values() if a["state"] in ("completed", "paused")),
+            None,
+        )
+        if m["head_attempt_id"] != (head and head["attempt_id"]):
+            reject("evidence_invalid")
         validate(m["revision"], "N", "revision")
         if m["head"] is not None:
             validate(m["head"], "Ref", "head")
@@ -287,30 +366,95 @@ class StudyStore:
             )
         }
 
-    def audit(self, folder):
-        _, _, e, _ = checked_view(self.root, self.final, folder)
+    def audit(self, sid, aid):
+        folder = self.base / sid / "attempts" / aid
+        c, a, e, _ = checked_view(self.root, self.final, folder)
+        if (
+            a["study_id"] != sid
+            or a["attempt_id"] != aid
+            or a["format"] != CONTRACT
+            or c["state"] not in TERMINAL
+            or a["input_sha256"] != digest(a["task"])
+            or a["task"]["kind"] != a["kind"]
+        ):
+            reject("evidence_invalid")
+        validate(a["job"], "Job", "job")
+        validate(a["revision"], "N", "revision")
         if e["files"]:
             with pinned_tree(self.root, folder / "out", e["files"]):
                 pass
-        return True
+        elif c["state"] in ("completed", "paused"):
+            reject("evidence_invalid")
+        return c, a
+
+    def schedule(self, m):
+        for row in m["attempts"]:
+            key = (m["study_id"], row["attempt_id"])
+            if key not in self.audits:
+                self.audits[key] = self.pool.submit(self.audit, *key)
+
+    def integrity(self, m, aid):
+        sid = m["study_id"]
+        audit = self.audits.get((sid, aid))
+        if audit is None or not audit.done():
+            return "unchecked"
+        try:
+            c, a = audit.result()
+            folder = self.base / sid / "attempts" / aid
+            row = next(r for r in m["attempts"] if r["attempt_id"] == aid)
+            ledger = self.request(a["job"]["request_id"])
+            if (
+                self.get(folder / "commit.json") != c
+                or c["state"] != row["state"]
+                or c["updated_utc"] != row["updated_utc"]
+                or a["original"]["kind"] != m["family"]
+                or objective_mode(a["original"]) != m["mode"]
+                or a["kind"] != row["kind"]
+                or a["revision"] >= m["revision"]
+                or (aid == m["last_attempt_id"] and a["revision"] + 1 != m["revision"])
+                or (
+                    aid == m["head_attempt_id"]
+                    and c["evidence_sha256"] != m["head"]["evidence_sha256"]
+                )
+                or not ledger
+                or ledger["settled"] is not True
+                or ledger["state"] != c["state"]
+                or ledger["revision"] != a["revision"] + 1
+                or any(
+                    ledger[k] != a[k]
+                    for k in (
+                        "job",
+                        "study_id",
+                        "attempt_id",
+                        "kind",
+                        "intent",
+                        "session_id",
+                    )
+                )
+            ):
+                return "invalid"
+        except Exception:
+            return "invalid"
+        return "valid"
+
+    def item(self, m, aid=None):
+        item = self.tiny(m)
+        target = aid or m["head_attempt_id"] or m["last_attempt_id"]
+        item["integrity"] = self.integrity(m, target)
+        if item["integrity"] == "invalid":
+            item["diagnostic_zh"] = "尝试记录、请求账本或原件核验失败，已隔离。"
+        return item
 
     def reconcile(self):
         self.pending = []
         for path in self.requests.glob("*.json"):
             if not is_id(path.stem):
                 continue
-            r = None
             try:
                 r = self.request(path.stem)
                 jid = r["job"]["job_id"]
                 self.jobs[jid] = path.stem
                 if r["settled"]:
-                    if (
-                        r["study_id"]
-                        and r["state"] in ("completed", "paused")
-                        and jid not in self.audits
-                    ):
-                        self.audits[jid] = self.pool.submit(self.audit, self.folder(r))
                     continue
                 if r["state"] == "publishing":
                     self.active = r["job"]
@@ -344,15 +488,16 @@ class StudyStore:
             except LockBusy:
                 self.pending.append(path.stem)
             except Exception:
+                # Keep the failed request intact and do not poll it as an active job.
+                self.invalid_requests.add(path.stem)
                 traceback.print_exc()
-                if r and not r.get("settled"):
-                    r.update(
-                        state="interrupted",
-                        settled=True,
-                        error=problem("evidence_invalid"),
-                        seq=r["seq"] + 1,
-                    )
-                    self.save(r)
+        # A damaged or missing request must not hide a committed attempt.
+        for folder in self.base.iterdir():
+            if is_id(folder.name):
+                try:
+                    self.schedule(self.manifest(folder.name))
+                except Exception:
+                    traceback.print_exc()
 
     def check_origin(self, source):
         if digest(dict(source, label="研究构型")) not in self.origins:
@@ -382,21 +527,13 @@ class StudyStore:
                 continue
             try:
                 m = self.manifest(folder.name)
-                item = self.tiny(m)
-                if m["head"]:
-                    head = (
-                        self.base / folder.name / "attempts" / m["head"]["attempt_id"]
-                    )
-                    job = self.get(head / "accepted.json")["job"]["job_id"]
-                    audit = self.audits.get(job)
-                    if audit is not None:
-                        item["integrity"] = (
-                            "unchecked"
-                            if not audit.done()
-                            else ("invalid" if audit.exception() else "valid")
-                        )
+                self.schedule(m)
+                item = self.item(m)
+                sort_time = utc(m["updated_utc"])
             except Exception:
+                sort_time = datetime.min.replace(tzinfo=timezone.utc)
                 item = dict(
+                    diagnostic_zh="研究索引损坏，无法核对尝试记录。",
                     study_id=folder.name,
                     family="quick",
                     mode=None,
@@ -408,37 +545,49 @@ class StudyStore:
                     label_zh="损坏的研究记录",
                     integrity="invalid",
                 )
-            items.append(item)
-        items.sort(key=lambda m: (m["updated_utc"], m["study_id"]), reverse=True)
-        return self.page(items, q["cursor"], q["limit"], digest(items))
+            items.append((sort_time, folder.name, item))
+        items.sort(reverse=True)
+        rows = [item for _, _, item in items]
+        # An audit can finish between pages without changing the manifest order.
+        identity = digest([(r["study_id"], r["revision"]) for r in rows])
+        return self.page(rows, q["cursor"], q["limit"], identity)
 
     def view(self, sid, aid, rev, expected=None):
         m = self.manifest(sid, rev)
         aid = aid or m["head_attempt_id"] or m["last_attempt_id"]
         validate(aid, "ID", "attempt_id")
         folder = self.base / sid / "attempts" / aid
-        if not (folder / "commit.json").exists():
+        if not any(row["attempt_id"] == aid for row in m["attempts"]):
             reject("not_ready")
-        commit, a, e, view = checked_view(self.root, self.final, folder, expected)
-        if a["study_id"] != sid or a["attempt_id"] != aid:
+        self.schedule(m)
+        item = self.item(m, aid)
+        if item["integrity"] != "valid":
+            reject(
+                "not_ready" if item["integrity"] == "unchecked" else "evidence_invalid"
+            )
+        commit, a, e, view = checked_view(self.root, self.final, folder)
+        if commit != self.audits[(sid, aid)].result()[0]:
             reject("evidence_invalid")
-        audit = self.audits.get(a["job"]["job_id"])
-        if audit:
-            if not audit.done():
-                reject("not_ready")
-            if audit.exception():
-                reject("evidence_invalid")
-        ref = dict(
+        state = commit["state"]
+        usable = state in ("completed", "paused") and bool(e["files"])
+        projection = dict(
             study_id=sid,
             attempt_id=aid,
             revision=rev,
-            evidence_sha256=commit["evidence_sha256"],
+            evidence_sha256=commit["evidence_sha256" if usable else "view_sha256"],
         )
-        bind(view, ref)
-        state = commit["state"]
+        if expected is not None and expected != projection["evidence_sha256"]:
+            reject("stale_source")
+        bind(view, projection)
+        ref = projection if usable else None
+        if not usable:
+            for detail in view["details"]:
+                detail["choices"] = []
+                detail["verify"] = dict(enabled=False, reason_zh="未完成记录仅供查看。")
         view.update(
-            item=self.tiny(m),
-            ref=ref if e["files"] else None,
+            item=item,
+            ref=ref,
+            projection_ref=projection,
             attempt_id=aid,
             attempt_state=state,
             can_resume=state == "paused"
@@ -453,7 +602,7 @@ class StudyStore:
     def open(self, q):
         view, _ = self.view(q["study_id"], q["attempt_id"], q["revision"])
         rows = [d["row"] for d in view.pop("details")]
-        identity = (q["study_id"], view["attempt_id"], q["revision"])
+        identity = view["projection_ref"]
         limit = q["limit"]
         while True:
             view["rows"] = self.page(rows, q["cursor"], limit, identity)
@@ -511,6 +660,8 @@ class StudyStore:
                 ref["revision"],
                 ref["evidence_sha256"],
             )
+            if view["ref"] != ref:
+                reject("not_ready")
             original = parent["original"]
             if persistent:
                 if parent["software"] != self.software:
@@ -607,9 +758,7 @@ class StudyStore:
             if ref:
                 m = self.manifest(sid, revision - 1)
             else:
-                mode = original.get("objective_mode") or original.get(
-                    "parametric_requirements", {}
-                ).get("objective_mode")
+                mode = objective_mode(original)
                 m = dict(
                     format=CONTRACT,
                     study_id=sid,
@@ -737,6 +886,18 @@ class StudyStore:
                 elif r["kind"] == "load" and value["mode"] == "editable":
                     self.origins.add(digest(value["source"]))
         self.save(r)
+        if r["study_id"]:
+            key = (r["study_id"], r["attempt_id"])
+            if recovered:
+                self.audits[key] = self.pool.submit(self.audit, *key)
+            else:
+                audit = Future()
+                self.audits[key] = audit
+                try:
+                    audit.set_result(self.audit(*key))
+                except Exception as exc:
+                    audit.set_exception(exc)
+                    traceback.print_exc()
         self.active = None if r["settled"] else r["job"]
 
     def commit(self, r, folder, data, recovered):
@@ -762,7 +923,9 @@ class StudyStore:
                     pass
                 r["error"] = None
         else:
-            if r["state"] in ("completed", "paused"):
+            if r["state"] in ("completed", "paused") or (data.get("summary") or {}).get(
+                "partial_view"
+            ):
                 for name in META:
                     if (
                         _sha256_file_raw(folder / (name + ".json"))
@@ -772,9 +935,15 @@ class StudyStore:
             else:
                 from tm1.applications.optimization.study_view import empty_view
 
-                if not (folder / "view.json").exists():
-                    self.put(folder / "view.json", empty_view(None))
-                self.put(folder / "evidence.json", dict(files=[]))
+                for name, doc in (
+                    ("view.json", empty_view(None)),
+                    ("evidence.json", dict(files=[])),
+                ):
+                    path = folder / name
+                    if not path.exists():
+                        self.put(path, doc, exclusive=True)
+                    elif self.get(path) != doc:
+                        reject("evidence_invalid")
             if recovered and r["state"] in ("completed", "paused"):
                 e = self.get(folder / "evidence.json")
                 with pinned_tree(self.root, folder / "out", e["files"]):
@@ -798,6 +967,14 @@ class StudyStore:
                 updated_utc=c["updated_utc"],
                 integrity="valid",
             )
+            previous_head = next(
+                (
+                    row
+                    for row in m["attempts"]
+                    if row["attempt_id"] == m["head_attempt_id"]
+                ),
+                None,
+            )
             m["attempts"] = [
                 dict(
                     attempt_id=aid,
@@ -807,6 +984,14 @@ class StudyStore:
                 ),
                 *m["attempts"][:49],
             ]
+            if (
+                c["state"] not in ("paused", "completed")
+                and m["head"]
+                and not any(
+                    row["attempt_id"] == m["head_attempt_id"] for row in m["attempts"]
+                )
+            ):
+                m["attempts"][-1] = previous_head
             if c["state"] in ("paused", "completed"):
                 m.update(
                     head_attempt_id=aid,
@@ -915,4 +1100,10 @@ class StudyStore:
             effective_threads=r["cpu_limit"] if r["state"] != "submitted" else None,
             result=r.get("result") or self.results.get(r["job"]["request_id"]),
         )
+        if r["study_id"] and r["settled"] and dto["result"]:
+            try:
+                m = self.manifest(r["study_id"])
+                dto["result"] = dict(type="record", item=self.item(m, r["attempt_id"]))
+            except Exception:
+                dto["result"] = None
         return dto

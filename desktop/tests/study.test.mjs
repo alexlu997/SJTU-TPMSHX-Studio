@@ -133,3 +133,45 @@ test('single point, all negative and infeasible, extremes and full point budget 
     for(const d of layout.dots)assert.ok(Number.isFinite(d.cx)&&Number.isFinite(d.cy)&&d.cx>=85&&d.cx<590&&d.cy>=19&&d.cy<190)
   }
 })
+
+test('layer qualification, front and accessible labels follow each measured layer',async()=>{
+  const {pointLabel}=await load('study/ParetoChart.tsx')
+  const yes={feasible:true,formal_eligible:true,exploration_eligible:false,front:true,formal_front:true}
+  const no={feasible:false,formal_eligible:false,exploration_eligible:false,front:false,formal_front:false}
+  const dot={...points[2],layers:{raw:yes,rounded:no,fine:null},fine:null}
+  const label=layer=>pointLabel(P.projectDots([dot],layer)[0])
+  assert.match(label('raw'),/^可行 · 正式前沿 · 正式资格/)
+  assert.equal(label('rounded'),'不可行 · 已复核 · 翻转')
+  assert.equal(label('fine'),'此层无有效值')
+  dot.layers={raw:no,rounded:{...yes,front:false,formal_front:false},fine:no}
+  dot.fine={x:2,y:5}
+  assert.match(label('rounded'),/^可行 · 正式资格/)
+  assert.doesNotMatch(label('rounded'),/前沿/)
+  assert.match(label('fine'),/^不可行/)
+  for(const mode of ['min_mass','min_volume'])for(const layer of ['raw','rounded','fine']){
+    assert.deepEqual(P.frontOrder({...view,item:{...view.item,mode}},layer),[])
+  }
+  assert.deepEqual(P.frontOrder(view,'rounded'),[])
+  assert.deepEqual(P.frontOrder(view,'fine'),view.verified_order)
+})
+
+test('limits keep units and native residuals retain sign, zero and missing values across conditions',async()=>{
+  const {renderToStaticMarkup}=await import('react-dom/server')
+  const {MetricList,EvidenceList}=await load('study/StudyWorkspace.tsx')
+  for(const [unit,limit,residual,shown] of [['Pa',2900,0.0322884007,'0.032288'],['W',100,-2.37982355,'-2.3798'],['Pa',100,0,'0'],['W',10,null,'无有效值']]){
+    const markup=renderToStaticMarkup(MetricList({items:[{unit,limit,residual,value:0}]}))
+    assert.ok(markup.includes('限值 '+limit+' '+unit+' · 相对约束残差（无量纲）'+shown+'</small>'),markup)
+  }
+  const items=['甲','乙'].map((condition_id,i)=>({condition_id,grid:'coarse',variant:'rounded',eligible:false,reasons_zh:[],
+    metrics:[{unit:i?'W':'Pa',limit:i?100:2900,residual:i?-2.38:0.0323,value:i?338:2993}]}))
+  const multi=renderToStaticMarkup(EvidenceList({items}))
+  assert.match(multi,/工况 甲.*2900 Pa.*无量纲）0.0323.*工况 乙.*100 W.*无量纲）-2.38/)
+})
+
+test('history keeps a damaged label out of the React tree',async()=>{
+  const {renderToStaticMarkup}=await import('react-dom/server')
+  const {StudyHistory}=await load('study/StudyHistory.tsx')
+  const items=[view.item,{...view.item,study_id:job.job_id,state:'bad-state',label_zh:{},integrity:'invalid'}]
+  const markup=renderToStaticMarkup(StudyHistory({study:{reading:{},state:{list:{items}}},close(){}}))
+  assert.ok(markup.includes('损坏的研究记录')&&markup.includes('证据损坏，已隔离')&&markup.includes(view.item.label_zh))
+})

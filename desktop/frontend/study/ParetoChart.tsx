@@ -3,17 +3,19 @@ import {chartLayout, format, tooltipPosition, type ChartPoint} from './projectio
 import type {Axis} from './types'
 
 type Props={
-  points:ChartPoint[];axes:[Axis,Axis];order:number[];selected?:number;choose?:(index:number)=>void
+  layerLabel?:string;points:ChartPoint[];axes:[Axis,Axis];order:number[];selected?:number;choose?:(index:number)=>void
 }
 const axisLabel=(a:Axis)=>a.label_zh+' / '+a.unit+'（越'+(a.better==='min'?'小':'大')+'越好）'
-export const pointLabel=(p:ChartPoint)=>[p.feasible===null?'未设约束':p.feasible?'可行':'不可行',
-  p.front&&'前沿',p.checked&&'已复核',p.flipped&&'翻转'].filter(Boolean).join(' · ')
+export const pointLabel=(p:ChartPoint)=>!p.xy?'此层无有效值':[
+  p.feasible===null?'未设约束':p.feasible?'可行':'不可行',
+  p.formalFront?'正式前沿':p.explorationFront?'探索前沿':p.front&&'前沿',p.formal&&'正式资格',p.exploration&&'探索资格',
+  p.checked&&'已复核',p.flipped&&'翻转',p.recommended&&'推荐'].filter(Boolean).join(' · ')
 
 function SymbolMark({p,selected}:{p:ChartPoint;selected?:boolean}){
   return <>
     {p.feasible===false?<path stroke="var(--text-muted)" strokeWidth="2" d="M-4 -4L4 4M-4 4L4 -4"/>:
       <circle r="4" stroke="var(--accent-focus)" strokeWidth="1.6" fill={p.feasible?'var(--accent-main)':'var(--surface-input)'}/>}
-    {p.front&&<path stroke="var(--ok)" strokeWidth="1.6" fill="none" d="M0 -8L8 0L0 8L-8 0Z"/>}
+    {(p.front||p.formalFront||p.explorationFront)&&<path stroke="var(--ok)" strokeWidth="1.6" fill="none" d="M0 -8L8 0L0 8L-8 0Z"/>}
     {p.checked&&<circle stroke="var(--accent-focus)" strokeWidth="1.3" fill="none" r="10"/>}
     {p.flipped&&<g transform="translate(9 -9)"><path d="M0 -6L6 5H-6Z" fill="var(--err)"/><path d="M0 -3V1M0 2V3.5" stroke="white" strokeWidth="1.6"/></g>}
     {selected&&<rect x="-13" y="-13" width="26" height="26" rx="3" fill="none" stroke="var(--text-primary)" strokeWidth="2"/>}
@@ -21,7 +23,7 @@ function SymbolMark({p,selected}:{p:ChartPoint;selected?:boolean}){
 }
 const legend:Partial<ChartPoint>[]=[{feasible:true},{feasible:false},{feasible:null},{front:true},{checked:true},{flipped:true}]
 
-export function ParetoChart({points,axes,order,selected,choose}:Props){
+export function ParetoChart({points,axes,order,selected,choose,layerLabel='实时点'}:Props){
   const box=useRef<HTMLDivElement>(null)
   const [{width,height},size]=useState({width:460,height:220})
   const [hover,setHover]=useState<number>(),[stop,tab]=useState<number>()
@@ -69,7 +71,7 @@ export function ParetoChart({points,axes,order,selected,choose}:Props){
           </g>)}
           {plot.lines.map(([a,b],i)=><line key={i} x1={a.cx} x2={b.cx} y1={a.cy} y2={b.cy} stroke="var(--ok)" strokeWidth="1.5"/>)}
           {plot.dots.map((p,i)=><g key={p.index} data-point={p.index} tabIndex={focus===p.index?0:-1} role={choose?'button':'img'}
-            aria-label={'方案 '+p.index+'，'+pointLabel(p)+'，'+axes[0].label_zh+' '+p.xy.x+' '+axes[0].unit+'，'+
+            aria-label={layerLabel+'，方案 '+p.index+'，'+pointLabel(p)+'，'+axes[0].label_zh+' '+p.xy.x+' '+axes[0].unit+'，'+
               axes[1].label_zh+' '+p.xy.y+' '+axes[1].unit+'，同坐标 '+p.group.length+' 项'}
             aria-pressed={choose?selected===p.index:undefined} transform={'translate('+p.cx+' '+p.cy+')'}
             onFocus={()=>{setHover(p.index);tab(p.index)}} onBlur={()=>setHover(undefined)}
