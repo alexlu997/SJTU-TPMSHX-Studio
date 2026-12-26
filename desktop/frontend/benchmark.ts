@@ -1,6 +1,6 @@
 import {invoke} from '@tauri-apps/api/core'
-import {call,fieldTimings as marks} from './bridge'
-import {phases,type Field} from './data'
+import {benchRun,call,connection,fieldTimings as marks} from './bridge'
+import {phases,type Field,type FirstFrame} from './data'
 import {transfers} from './mesh'
 import {fieldCodes} from './recolor'
 import {groupTransfers} from './fieldGroups'
@@ -17,6 +17,7 @@ function visible(){
 async function wait(check:()=>unknown,label:string){
   const start=now()
   while(!check()){
+    if(interrupted)visible()
     const error=q('[role=alert]')||q('.scene-status:not([role])')
     if(error&&!error.textContent?.includes('正在提取'))throw Error(error.textContent||label)
     if(now()-start>90000)throw Error(label+'超时')
@@ -73,18 +74,19 @@ function checkScalePhase(field:string,domain:string){
 async function recolor(detail:string){
   // Lock A to measure field changes on one geometry, including cross-phase projections.
   await setting('晶格相','流体 A')
-  const before={...transfers},intervals:number[]=[]
+  const before={...transfers},intervals:number[]=[],kernelMs:number[]=[]
   // Start and finish on Ta, with a separate cold switch to Ts.
   for(let i=0;i<21;i++){
     const index=2-i%3,code=fieldCodes[index]
     intervals.push(await latency(()=>click(phases[index],'.tools'),()=>scene(1,code)&&transfers.displayField===code))
+    kernelMs.push(marks.projectMs)
     checkScalePhase('ABS'[index],'A')
   }
   // Include any delayed mesh request in the counters, not in the timings.
   await new Promise(resolve=>setTimeout(resolve,200))
   await setting('晶格相','跟随')
   const firstMs=intervals.shift()!,sorted=intervals.slice().sort((a,b)=>a-b)
-  return {detail,firstMs,intervals,medianMs:(sorted[9]+sorted[10])/2,p95Ms:sorted[18],maxMs:sorted[19],
+  return {detail,firstMs,intervals,kernelMs,medianMs:(sorted[9]+sorted[10])/2,p95Ms:sorted[18],maxMs:sorted[19],
     described:transfers.described-before.described,opened:transfers.opened-before.opened,consumed:transfers.consumed-before.consumed,
     rebuilds:transfers.geometryRebuilds-before.geometryRebuilds,recolors:transfers.recolorCount-before.recolorCount}
 }
@@ -136,6 +138,78 @@ async function soak(){
   }
   return rows
 }
+type Full={shape:number[];runs:number}
+function clearRun(){delete benchRun.completed;delete benchRun.loaded}
+async function realRun(shape:number[]){
+  let first:FirstFrame|undefined
+  const listen=(event:Event)=>{first??=(event as CustomEvent<FirstFrame>).detail}
+  window.addEventListener('tm1-first-frame',listen)
+  clearRun()
+  try{
+    visible()
+    const t0=now()
+    click('开始计算','header')
+    await wait(()=>first,'可见首帧')
+    visible()
+    const {completed,loaded}=benchRun
+    if(!completed||!loaded||!first)throw Error('缺少求解完成或首帧记录')
+    const {generation,job,t_req,t4}=completed,{runtime}=job
+    const {submitted_ms,raf_ms,view_epoch}=first
+    if(generation!==connection()||first.generation!==generation||!first.visible||
+       job.id!==first.job_id||job.id!==loaded.job_id||loaded.result_id!==first.result_id||
+       runtime?.job_id!==job.id||runtime.stage!=='completed'||runtime.attempt_no!==loaded.attempt_no||
+       runtime.result_id!==first.result_id||first.mode!==0||first.field!=='Ts'||
+       scene(0,'Ts')?.querySelector('canvas')?.dataset.epoch!==String(view_epoch)||transfers.pending||transfers.errors||
+       shape.join()!==loaded.shape.join()||loaded.topology!=='Gyroid'||!loaded.converged||
+       !(t0<=t_req&&t_req<=t4&&t4<=submitted_ms&&submitted_ms<=raf_ms))throw Error('运行身份、网格、收敛或首帧时序不一致')
+    const {postprocess_ms,ready_age_ms,solve_ms}=runtime
+    if(postprocess_ms===undefined||ready_age_ms===undefined||solve_ms===undefined)throw Error('缺少求解后计时，无法判定首帧')
+    const readyUpperMs=ready_age_ms+(raf_ms-t_req)
+    const input=now(),triangles=window.tm1Rotate!()
+    await frame();visible()
+    if(!triangles)throw Error('首帧旋转失败')
+    return {first,runtime,loaded,t0,t_req,t4,clickToCompletedMs:t4-t0,clickToFrameMs:raf_ms-t0,
+      completedToSubmitMs:submitted_ms-t4,submitToFrameMs:raf_ms-submitted_ms,
+      readyLowerMs:raf_ms-t4,readyUpperMs,postSolveUpperMs:postprocess_ms+readyUpperMs,statusRpcMs:t4-t_req,
+      inputMs:now()-input,triangles,viewport:viewport(),marks:{...marks},rust:await sample()}
+  }finally{window.removeEventListener('tm1-first-frame',listen)}
+}
+
+async function largeGrid({shape,runs}:Full,report:Record<string,unknown>){
+  const inputs=document.querySelectorAll<HTMLInputElement>('.counts input')
+  if(inputs.length!==3)throw Error('无法设置三维网格')
+  for(const [i,input] of inputs.entries()){
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(input,String(shape[i]))
+    input.dispatchEvent(new Event('input',{bubbles:true}))
+  }
+  const ready=()=>q('footer')?.textContent?.includes(shape.join(' × '))&&q('header .primary:not(:disabled)')&&q('.plan svg')
+  const rows:Awaited<ReturnType<typeof realRun>>[]=[]
+  report.runs=rows
+  for(let i=0;i<runs;i++){
+    if(i)q('nav button.setup')!.click()
+    await wait(ready,'上海手动网格')
+    const row=await realRun(shape)
+    if(rows.some(r=>r.first.job_id===row.first.job_id||r.first.result_id===row.first.result_id))throw Error('重复使用了旧结果')
+    rows.push(row)
+  }
+  click('流体 A','.tools');await wait(()=>scene(0,'Ta'),'流体 A')
+  report.mesh=await lattice('Ta')
+  const switches:unknown[]=[]
+  report.recolor=switches
+  for(const detail of ['低','中','高']){
+    if(detail!=='低'){
+      const count=transfers.consumed
+      await setting('精细度',detail)
+      await wait(()=>scene(1,'Ta')&&transfers.consumed>count,'精细度')
+    }
+    const triangles=Number(q('[data-triangles]')?.dataset.triangles),planMs=marks.planMs
+    const row=await recolor(detail)
+    switches.push({...row,triangles,planMs,rust:await sample()})
+    if(!triangles||row.p95Ms>=100||row.described||row.opened||row.consumed||row.rebuilds||
+       row.recolors!==21||transfers.pending||transfers.errors)throw Error(detail+'精细度重着色未通过')
+  }
+}
+
 export async function run(replay:()=>Promise<Field>){
   const report:Record<string,unknown>={passed:false,userAgent:navigator.userAgent}
   try{
@@ -143,8 +217,13 @@ export async function run(replay:()=>Promise<Field>){
     window.addEventListener('blur',()=>{interrupted=true})
     document.addEventListener('visibilitychange',()=>{interrupted=true})
     report.startup=await sample()
-    const monitor=await invoke<{mode:string}>('bench_monitor');report.monitor=monitor
-    if(monitor.mode!=='startup'){
+    const monitor=await invoke<{mode:string;full?:Full}>('bench_monitor');report.monitor=monitor
+    if(monitor.full){
+      q('.project>button')!.click();await wait(()=>q('.menu button'),'预设')
+      q('[data-template-id="shanghai-3d"]')!.click()
+      await wait(()=>q('footer')?.textContent?.includes('53 × 24 × 24')&&q('.plan svg'),'上海三维')
+      await largeGrid(monitor.full,report)
+    }else if(monitor.mode!=='startup'){
       if(monitor.mode==='job'){
         const f=await replay();report.job={id:f.job_id,result:f.result_id,shape:f.shape,converged:f.converged,inletsK:f.inletsK,metrics:f.metrics}
       }else{
@@ -209,6 +288,9 @@ export async function run(replay:()=>Promise<Field>){
       }
     }
     visible();report.passed=true
-  }catch(error){report.error=String(error)}
+  }catch(error){
+    report.error=String(error);report.interrupted=interrupted;report.last=benchRun
+    report.marks={...marks}
+  }
   await invoke('record_bench',{report})
 }

@@ -226,9 +226,25 @@ pub fn bench_monitor(window: tauri::WebviewWindow) -> Reply<Value> {
             && settings.dmDisplayFrequency > 1)
             .then_some(settings.dmDisplayFrequency)
     });
-    Ok(
-        json!({"name":monitor.name(),"hz":hz,"scale":monitor.scale_factor(),"size":monitor.size(),"mode":mode()}),
-    )
+    let mut report = json!({"name":monitor.name(),"hz":hz,"scale":monitor.scale_factor(),"size":monitor.size(),"mode":mode()});
+    // The launcher can select only a real Shanghai scene in an isolated lab.
+    if let Ok(grid) = std::env::var("TM1_BENCH_500K") {
+        if mode() != "scene" || paths().mode != "test" {
+            return Err("大网格基准必须使用独立的三维测试工作区".into());
+        }
+        let shape = match grid.as_str() {
+            "200x50x50" => [200, 50, 50],
+            "208x49x49" => [208, 49, 49],
+            _ => return Err("大网格基准尺寸无效".into()),
+        };
+        let runs = std::env::var("TM1_BENCH_RUNS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| (1..=101).contains(&n))
+            .ok_or("大网格基准次数无效")?;
+        report["full"] = json!({"shape":shape,"runs":runs});
+    }
+    Ok(report)
 }
 #[tauri::command]
 pub fn record_bench(app: tauri::AppHandle, report: Value) -> Reply<()> {
