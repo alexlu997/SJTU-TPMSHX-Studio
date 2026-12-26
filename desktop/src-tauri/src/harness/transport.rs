@@ -36,12 +36,6 @@ impl Abort {
     pub fn cancel(&self) {
         self.stopped.store(true, Ordering::Release)
     }
-    pub fn bounded(&self, limit: Duration) -> Self {
-        Self {
-            stopped: self.stopped.clone(),
-            deadline: self.deadline.min(Instant::now() + limit),
-        }
-    }
     pub fn check(&self) -> Reply<()> {
         if self.stopped.load(Ordering::Acquire) {
             Err(CANCEL.into())

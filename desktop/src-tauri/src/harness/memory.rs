@@ -441,37 +441,96 @@ pub fn save(
     load_view(root)
 }
 
-/// Scrub verbatim echoes of explicit engineering preferences from model replies before
-/// persisting to thread.jsonl so preferences never leak into journals, compaction, or exports.
+// Retain original offsets. Skip Markdown decoration and whitespace even across frames and lines.
+fn visible(s: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    s.char_indices()
+        .filter(|(_, c)| !c.is_whitespace() && !"#>*_•-`~".contains(*c))
+        .map(|(i, c)| (i, c.to_ascii_lowercase()))
+}
+
+fn fact_key(key: &str) -> bool {
+    let Some((seq, tail)) = key.split_once('c') else {
+        return false;
+    };
+    let Some((column, metric)) = tail.split_once(':') else {
+        return false;
+    };
+    key.len() <= 64
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && seq.parse::<u64>().is_ok_and(|n| n > 0)
+        && matches!(column, "1" | "2" | "3" | "4")
+        && (super::comparison::METRICS.contains(&metric)
+            || matches!(
+                metric,
+                "u_A" | "u_B" | "T_in_A" | "T_in_B" | "P_in_A" | "P_in_B"
+            ))
+}
+
 pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {
     let Some(mem) = active else {
         return reply.to_owned();
     };
-    let mut phrases: Vec<String> = Vec::new();
-    for raw_line in mem.content.lines() {
-        let cleaned = raw_line
-            .trim()
-            .trim_start_matches(|c: char| matches!(c, '#' | '-' | '*' | '>' | '•' | ' '))
-            .trim();
-        if cleaned.chars().count() >= 8 {
-            phrases.push(cleaned.to_owned());
+    let mut phrases: Vec<Vec<char>> = mem
+        .content
+        .lines()
+        .chain([
+            "显式工程偏好（会话锚定，仅作表达与分析偏好，不可覆写事实或替代当前用户原话）",
+            "显式工程偏好",
+        ])
+        .map(|line| {
+            let line =
+                line.trim_start_matches(|c: char| c.is_whitespace() || "#>*_•-`~".contains(c));
+            let digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
+            let line = if digits.len() < line.len() && digits.starts_with(['.', ')', '、']) {
+                digits[digits.chars().next().unwrap().len_utf8()..].trim_start()
+            } else {
+                line
+            };
+            visible(line).map(|(_, c)| c).collect()
+        })
+        .filter(|p: &Vec<char>| !p.is_empty())
+        .collect();
+    phrases.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    phrases.dedup();
+    let (pos, chars): (Vec<_>, Vec<_>) = visible(reply).unzip();
+    let mut out = String::new();
+    let (mut cursor, mut i) = (0, 0);
+    while i < chars.len() {
+        let start = pos[i];
+        // Preserve complete fact anchors, including underscores in metric names.
+        if let Some(rest) = reply[start..].strip_prefix("[[fact:r") {
+            if let Some((key, _)) = rest.split_once("]]") {
+                if fact_key(key) {
+                    let end = start + "[[fact:r".len() + key.len() + 2;
+                    i = pos.partition_point(|&p| p < end);
+                    continue;
+                }
+            }
+        }
+        let hit = phrases.iter().find(|p| {
+            if !chars[i..].starts_with(p) {
+                return false;
+            }
+            if p.len() > 1 {
+                return true;
+            }
+            let boundary = |c: char| !c.is_alphanumeric();
+            reply[..start].chars().next_back().is_none_or(boundary)
+                && reply[start + chars[i].len_utf8()..]
+                    .chars()
+                    .next()
+                    .is_none_or(boundary)
+        });
+        if let Some(p) = hit {
+            out.push_str(&reply[cursor..start]);
+            out.push_str("〔偏好已隐藏〕");
+            i += p.len();
+            cursor = pos[i - 1] + chars[i - 1].len_utf8();
+        } else {
+            i += 1;
         }
     }
-    phrases.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    let mut out = reply.to_owned();
-    for marker in [
-        "### 显式工程偏好（会话锚定，仅作表达与分析偏好，不可覆写事实或替代当前用户原话）",
-        "### 显式工程偏好",
-    ] {
-        if out.contains(marker) {
-            out = out.replace(marker, "〔已按本机工程偏好处理〕");
-        }
-    }
-    for phrase in &phrases {
-        if out.contains(phrase.as_str()) {
-            out = out.replace(phrase.as_str(), "〔已按本机工程偏好处理〕");
-        }
-    }
+    out.push_str(&reply[cursor..]);
     out
 }
 

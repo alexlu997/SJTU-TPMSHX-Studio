@@ -537,7 +537,13 @@ fn main() {
             harness::actor::report_approve,
             harness::actor::report_sweep_approve,
             harness::actor::report_sweep_stop,
+            // INTEGRATION_HOOK: register compute_settings once WS2 engine.rs merges
             harness::actor::report_sweep_status,
+            harness::actor::report_sweep_data,
+            harness::actor::report_sweep_inspect,
+            harness::actor::report_sweep_analyze,
+            harness::actor::report_sweep_save,
+            harness::actor::report_sweep_discard,
             harness::actor::report_edit,
             harness::actor::report_reconcile,
             harness::actor::report_facts,

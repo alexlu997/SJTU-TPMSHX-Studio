@@ -24,75 +24,15 @@ pub fn automatic(p: &Proposal) -> bool {
             .iter()
             .all(|side| matches!(snap["config"][side]["type"].as_str(), Some("air" | "water")))
 }
-pub fn preset_explicitly_named(preset: &str, user_text: &str) -> bool {
-    let lower = user_text.to_ascii_lowercase();
-    // Reject negation contexts so phrases like "不要用 air-2d" never auto-submit.
-    for neg in [
-        "不要",
-        "不用",
-        "别用",
-        "勿用",
-        "而非",
-        "而不是",
-        "不是",
-        "don't use",
-        "do not use",
-        "not ",
-    ] {
-        if lower.contains(neg) {
-            return false;
-        }
-    }
-    let has_2d = lower.contains("2d") || user_text.contains("二维");
-    let has_3d = lower.contains("3d") || user_text.contains("三维");
-    let mentions_shanghai = user_text.contains("上海");
-    let mentions_water = user_text.contains("水") || lower.contains("water");
-    let mentions_air = user_text.contains("空气") || lower.contains("air");
-
-    let mut matched: Option<&'static str> = None;
-    let candidates = [
-        (
-            "shanghai-2d",
-            lower.contains("shanghai-2d") || (mentions_shanghai && has_2d),
-        ),
-        (
-            "shanghai-3d",
-            lower.contains("shanghai-3d") || (mentions_shanghai && has_3d),
-        ),
-        (
-            "air-2d",
-            lower.contains("air-2d")
-                || (mentions_air && has_2d && !mentions_shanghai && !mentions_water),
-        ),
-        (
-            "air-3d",
-            lower.contains("air-3d")
-                || (mentions_air && has_3d && !mentions_shanghai && !mentions_water),
-        ),
-    ];
-    for (id, hit) in candidates {
-        if hit {
-            if matched.is_some() {
-                // Ambiguous: multiple presets matched in the same prompt.
-                return false;
-            }
-            matched = Some(id);
-        }
-    }
-    matched == Some(preset)
-}
-// When explicit engineering preferences are active, require the current user message
-// to uniquely name the preset positively and provide at least one user-quoted change
-// before allowing automatic submission.
 pub fn automatic_with_memory(p: &Proposal, user_text: &str, memory_active: bool) -> bool {
-    if !automatic(p) {
-        return false;
-    }
-    if !memory_active {
-        return true;
-    }
-    let has_user_quote = p.sources.values().any(|s| s["origin"] == "你说的");
-    has_user_quote && preset_explicitly_named(&p.preset, user_text)
+    let changed = p.sources.values().any(|s| s["origin"] == "你说的");
+    automatic(p)
+        && (!memory_active || changed)
+        && !p.sources.values().any(|s| s["origin"] == "你改的")
+        && super::instruction::Instruction::parse(user_text).is_ok_and(|w| {
+            w.auto(&p.preset, changed)
+                && (changed || w.cover(&p.snapshot["config"], &[], None).is_ok())
+        })
 }
 pub struct Pending {
     pub card: Proposal,

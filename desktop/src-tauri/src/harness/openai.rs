@@ -1,5 +1,4 @@
 use super::{
-    deepseek,
     profile::{Protocol, Service},
     sse::{object, Frame},
     transport::{INVALID, LIMIT},
@@ -209,7 +208,7 @@ impl Decoder {
     fn responses(&mut self, v: &Value) -> Reply<()> {
         if !v["sequence_number"].is_null() || self.sequence.is_some() {
             let seq = v["sequence_number"].as_u64().ok_or(INVALID)?;
-            if self.sequence.is_some_and(|n| n + 1 != seq) {
+            if self.sequence.is_some_and(|n| n.checked_add(1) != Some(seq)) {
                 return Err(INVALID.into());
             }
             self.sequence = Some(seq);
@@ -282,6 +281,12 @@ impl Decoder {
                             if it["role"] != "assistant" {
                                 return Err(INVALID.into());
                             }
+                            if !self.id.is_empty()
+                                && !self.items.iter().any(|item| item["role"] == "assistant")
+                            {
+                                // The provider inserts the cleaned text after it checks the complete response.
+                                self.items.push(json!({"role":"assistant","content":null}));
+                            }
                             for c in it["content"].as_array().ok_or(INVALID)? {
                                 if c["type"] != "output_text" {
                                     return Err(INVALID.into());
@@ -321,8 +326,7 @@ impl Decoder {
         } else {
             let args = object(self.args.as_bytes())?;
             if s.protocol == Protocol::OpenaiChatCompletions {
-                let mut msg = json!({"role":"assistant","content":self.text,"tool_calls":[{"id":self.id,"type":"function","function":{"name":self.name,"arguments":self.args}}]});
-                deepseek::replay(s, &mut msg, &self.reason);
+                let msg = json!({"role":"assistant","content":self.text,"tool_calls":[{"id":self.id,"type":"function","function":{"name":self.name,"arguments":self.args}}]});
                 self.items.push(msg)
             }
             Some(Call {

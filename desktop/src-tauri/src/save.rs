@@ -17,6 +17,8 @@ use windows_sys::Win32::{Storage::FileSystem::*, UI::Controls::Dialogs::*};
 pub enum SaveKind {
     CaseJson,
     ResultPng,
+    SweepSvg,
+    SweepPng,
     MetricsCsv,
     ReportHtml,
     ReportMarkdown { embed_png: bool },
@@ -25,6 +27,8 @@ impl SaveKind {
     pub(crate) fn info(self) -> (&'static str, &'static str, usize) {
         match self {
             Self::CaseJson => ("json", "算例 JSON", 1 << 20),
+            Self::SweepSvg => ("svg", "扫描图 SVG", 2 << 20),
+            Self::SweepPng => ("png", "扫描图 PNG", 16 << 20),
             Self::ResultPng => ("png", "场图 PNG", 16 << 20),
             Self::ReportHtml => ("html", "报告 HTML", 32 << 20),
             Self::ReportMarkdown { embed_png } => (

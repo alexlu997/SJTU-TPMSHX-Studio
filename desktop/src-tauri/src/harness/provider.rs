@@ -59,6 +59,19 @@ pub fn turn(
     req: &TurnRequest<'_>,
     emit: &mut dyn FnMut(&str),
 ) -> Reply<Answer> {
+    turn_with_memory(t, s, key, abort, req, None, emit)
+}
+
+pub fn turn_with_memory(
+    t: &dyn Transport,
+    s: &Service,
+    key: &Secret,
+    abort: &Abort,
+    req: &TurnRequest<'_>,
+    memory: Option<&super::context::MemorySnapshot>,
+    emit: &mut dyn FnMut(&str),
+) -> Reply<Answer> {
+    abort.check()?;
     if req.tools_enabled {
         s.check_turn_protocol()?;
     }
@@ -94,6 +107,9 @@ pub fn turn(
         }
         messages.extend(req.messages.iter().cloned());
         payload["messages"] = json!(messages);
+        if req.tools_enabled && s.provider_id == "deepseek" {
+            payload["thinking"] = json!({"type":"disabled"});
+        }
         if let Some(level) = effort {
             payload["reasoning_effort"] = json!(level);
         }
@@ -131,12 +147,13 @@ pub fn turn(
                 d.frame(s.protocol, frame)?;
                 // Hold back one key length so a token split across deltas cannot escape.
                 let mut end = d.text.len().saturating_sub(key.bytes().len().max(3));
-                if end > shown {
+                if end > shown && memory.is_none() {
                     check(&d.text[shown..])?;
                     while !d.text.is_char_boundary(end) {
                         end -= 1
                     }
                     if end > shown {
+                        abort.check()?;
                         emit(&d.text[shown..end]);
                         shown = end
                     }
@@ -147,8 +164,32 @@ pub fn turn(
     )?;
     abort.check()?;
     stream.end()?;
-    let answer = d.end(s)?;
+    let mut answer = d.end(s)?;
     check(&answer.text)?;
+    for item in &mut answer.replay {
+        if item["role"] == "assistant" {
+            item["content"] = Value::Null;
+        }
+        check(&item.to_string())?;
+    }
+    if let Some(mem) = memory {
+        let scrub = |s: &str| super::memory::scrub_echo(s, Some(mem));
+        if let Some(call) = &answer.call {
+            // Keep provider identifiers and arguments exact or reject the entire response.
+            let fields = json!([call.name, call.id, call.args, answer.replay]).to_string();
+            if scrub(&fields) != fields {
+                return Err("模型响应包含疑似敏感内容".into());
+            }
+        }
+        answer.text = scrub(&answer.text);
+        check(&answer.text)?;
+    }
+    for item in &mut answer.replay {
+        if item["role"] == "assistant" {
+            item["content"] = json!(answer.text);
+        }
+    }
+    abort.check()?;
     if shown < answer.text.len() {
         emit(&answer.text[shown..])
     }

@@ -49,12 +49,12 @@ fn service() -> crate::harness::profile::Entry {
         .unwrap()
         .clone();
     entry.service.models.push(Model {
-        id: "deepseek-reasoner".into(),
-        display_name: "deepseek-reasoner".into(),
-        reasoning: true,
+        id: "deepseek-chat".into(),
+        display_name: "deepseek-chat".into(),
+        reasoning: false,
         reasoning_effort: None,
     });
-    entry.service.model = "deepseek-reasoner".into();
+    entry.service.model = "deepseek-chat".into();
     entry
 }
 fn secret() -> Secret {
@@ -83,7 +83,7 @@ fn completion_and_thinking() {
     })
     .unwrap();
     a.follow(&mut input, &s, &json!([])).unwrap();
-    assert_eq!(input[0]["reasoning_content"], PRIVATE);
+    assert!(input[0].get("reasoning_content").is_none());
     let b = provider::turn(&net, &s, &secret(), &token, &req(&input), &mut |s| {
         emit.push_str(s)
     })
@@ -91,7 +91,8 @@ fn completion_and_thinking() {
     assert_eq!(emit, "回答中文问题");
     assert_eq!(b.text, emit);
     let log = net.1.lock().unwrap();
-    assert_eq!(log[1]["messages"][0]["reasoning_content"], PRIVATE);
+    assert!(!log[1].to_string().contains(PRIVATE));
+    assert_eq!(log[0]["thinking"]["type"], "disabled");
     assert_eq!(log[0]["stream_options"], json!({"include_usage": true}));
     for request in &*log {
         assert_eq!(request["tools"].as_array().unwrap().len(), 8);
@@ -384,12 +385,18 @@ pub(crate) async fn real_report(worker: Worker) {
     let generation = worker.generation;
     let (validated, trial) = (worker.validated.clone(), worker.trial.clone());
     let session = Session::default();
+    session
+        .active_generation
+        .store(generation, std::sync::atomic::Ordering::Release);
     *session.worker.lock().await = Some(worker);
     let root = paths().v1.join("threads");
     let mut row = journal::create(&root).unwrap();
     let net = Arc::new(Fake::new(vec![
         tool("list_presets", "{}"),
-        tool("propose_case", &args().to_string()),
+        chat(
+            json!({"content":"已按上海二维算例整理入口条件。"}),
+            Value::Null,
+        ) + &tool("propose_case", &args().to_string()),
     ]));
     let mut turn = Turn {
         session: &session,
@@ -400,6 +407,7 @@ pub(crate) async fn real_report(worker: Worker) {
         abort: Abort::new(),
         net: net.clone(),
         emit: Arc::new(|_| {}),
+        trace: Arc::new(|_| {}),
     };
     let mut gate = Gate::default();
     let msg = Message {
@@ -427,10 +435,7 @@ pub(crate) async fn real_report(worker: Worker) {
     assert_eq!(config["fluid_A"]["u_mps"], 22.);
     assert_eq!(config["fluid_B"]["T_in_K"], 300.15);
     assert_eq!(p["snapshot"]["grid"]["actual_shape"], json!([132, 31]));
-    assert_eq!(
-        net.1.lock().unwrap()[1]["messages"][2]["reasoning_content"],
-        PRIVATE
-    );
+    assert!(!net.1.lock().unwrap()[1].to_string().contains(PRIVATE));
     let mut w = session.current(generation).await.unwrap();
     assert_eq!(w.validated, validated);
     assert_eq!(w.trial, trial);
@@ -526,6 +531,10 @@ pub(crate) async fn real_report(worker: Worker) {
     let ctx = context::build(&row, &[], None, None).unwrap();
     assert!(!ctx.instructions.is_empty());
     assert!(ctx.messages.len() >= 2);
+    assert!(ctx
+        .messages
+        .iter()
+        .any(|m| m["role"] == "assistant" && m["content"] == "已按上海二维算例整理入口条件。"));
     drop(w);
     for (name, params) in [
         ("submit_run", json!({"approved":true})),
@@ -746,7 +755,7 @@ fn journal_projection() {
     )
 }
 
-fn sample_run(number: u64, q: f64, dp_a: f64, nu_only: bool) -> Value {
+pub(crate) fn sample_run(number: u64, q: f64, dp_a: f64, nu_only: bool) -> Value {
     let hex = format!("{:064x}", number);
     let job_id = format!("00000000-0000-4000-8000-{:012x}", number);
     let result_id = format!("11111111-1111-4111-8111-{:012x}", number);
@@ -1052,8 +1061,7 @@ fn chat_usage_parsing_for_deepseek_openai_and_custom() {
     )
     .is_err());
 
-    // Even if a DeepSeek reasoning model was imported without the reasoning flag,
-    // any non-empty reasoning_content received in the same tool turn is replayed.
+    // Ignore unexpected private deltas in non-thinking mode.
     let mut unlabeled = service().service;
     unlabeled.models[0].reasoning = false;
     unlabeled.model = unlabeled.models[0].id.clone();
@@ -1071,7 +1079,9 @@ fn chat_usage_parsing_for_deepseek_openai_and_custom() {
         &mut |_| {},
     )
     .unwrap();
-    assert_eq!(ans_r.replay[0]["reasoning_content"], PRIVATE);
+    assert!(ans_r.replay[0].get("reasoning_content").is_none());
+    unlabeled.model = "deepseek-reasoner".into();
+    assert!(unlabeled.check_turn_protocol().is_err());
 }
 
 #[test]
@@ -1161,7 +1171,10 @@ fn reasoning_effort_protocol_and_validation() {
     assert!(req_none.get("include").is_none());
 
     // Chat Completions sends top-level reasoning_effort when set, omits when None.
-    let mut s_ds = service().service;
+    let mut s_ds = s_oai.clone();
+    s_ds.protocol = Protocol::OpenaiChatCompletions;
+    s_ds.models[0].id = "o3".into();
+    s_ds.model = "o3".into();
     s_ds.models[0].reasoning_effort = Some("high".into());
     let net_chat = Fake::new(vec![
         chat(json!({"content":"done"}), json!("stop")) + "data: [DONE]\n\n",
@@ -1746,7 +1759,7 @@ fn memory_lifecycle_guards_and_auto_solve_policy() {
         }),
         proposal_hash: "d".repeat(64),
     };
-    assert!(policy::automatic_with_memory(
+    assert!(!policy::automatic_with_memory(
         &card,
         "跑一个默认算例",
         false
@@ -1839,7 +1852,7 @@ fn sweep_linspace_gate_journal_lease_and_guards() {
                 field: "a_velocity".into(),
                 quote: "25 m/s".into(),
             }],
-            Some(prompt),
+            prompt,
         )
         .unwrap_err();
         assert!(
@@ -1906,45 +1919,24 @@ fn sweep_linspace_gate_journal_lease_and_guards() {
     assert!(!context::safe("Bearer\u{00A0}secret-token"));
     assert!(!context::safe("s\u{212A}-secret"));
     assert!(context::safe("Bearer "));
-    let mut rem = "温度 25 ℃，速度 15、20 m/s".to_owned();
-    assert!(
-        sweep::consume_quote_or_shared(&mut rem, "温度 25 ℃，速度 15、20 m/s", "25 m/s").is_err()
-    );
-    assert!(
-        sweep::consume_quote_or_shared(&mut rem, "温度 25 ℃，速度 15、20 m/s", "15 ℃").is_err()
-    );
-    assert!(
-        sweep::consume_quote_or_shared(&mut rem, "温度 25 ℃，速度 15、20 m/s", "15 m/s").is_ok()
-    );
-    assert!(
-        sweep::consume_quote_or_shared(&mut rem, "温度 25 ℃，速度 15、20 m/s", "20 m/s").is_ok()
-    );
-    assert!(sweep::ensure_no_unconsumed_quantities(&rem, "温度 25 ℃，速度 15、20 m/s").is_err());
-    assert!(sweep::consume_quote_or_shared(&mut rem, "温度 25 ℃，速度 15、20 m/s", "25 ℃").is_ok());
-    assert!(sweep::ensure_no_unconsumed_quantities(&rem, "温度 25 ℃，速度 15、20 m/s").is_ok());
-
-    // Compact unit without space ("20m/s") must not be skipped!
-    let compact_src = "用上海 2D 扫 15m/s、20m/s、25m/s";
-    let mut compact_rem = compact_src.to_owned();
-    assert!(sweep::consume_quote_or_shared(&mut compact_rem, compact_src, "15 m/s").is_ok());
-    assert!(sweep::consume_quote_or_shared(&mut compact_rem, compact_src, "25 m/s").is_ok());
-    assert!(sweep::ensure_no_unconsumed_quantities(&compact_rem, compact_src).is_err());
-
-    // Clause-level side affinity rejects sweeping B-side as a_velocity.
-    let b_side_prompt = "用上海 2D 把 B 侧速度按 15、20 m/s 扫一下";
-    let mut b_rem = b_side_prompt.to_owned();
-    let span_15 = sweep::consume_quote_or_shared(&mut b_rem, b_side_prompt, "15 m/s").unwrap();
-    let mut links = Vec::new();
-    assert!(sweep::check_local_affinity(b_side_prompt, span_15, "a_velocity", &mut links).is_err());
-    assert!(sweep::check_local_affinity(b_side_prompt, span_15, "b_velocity", &mut links).is_ok());
-
-    // Dropped middle item "20" in "15、20、25 m/s" must be caught.
-    let orig_list = "用上海 2D 扫速度 15、20、25 m/s";
-    let mut rem_list = orig_list.to_owned();
-    assert!(sweep::consume_quote_or_shared(&mut rem_list, orig_list, "15 m/s").is_ok());
-    assert!(sweep::consume_quote_or_shared(&mut rem_list, orig_list, "25 m/s").is_ok());
-    assert!(sweep::ensure_no_unconsumed_quantities(&rem_list, orig_list).is_err());
-
+    let check = |s: &str, f: &str, q: &[&str]| {
+        crate::harness::instruction::Instruction::parse(s)
+            .and_then(|w| w.cover(&cfg, &[], Some((f, q, false))).map(|_| ()))
+    };
+    for text in [
+        "用上海 2D 扫 A 侧速度 15m/s、20m/s、25m/s",
+        "用上海 2D A侧速度15、20、25 m/s",
+    ] {
+        assert!(check(text, "a_velocity", &["15 m/s", "25 m/s"]).is_err());
+        assert!(check(text, "b_velocity", &["15 m/s", "20 m/s", "25 m/s"]).is_err());
+        assert!(check(text, "a_velocity", &["15 m/s", "20 m/s", "25 m/s"]).is_ok());
+    }
+    assert!(check(
+        "A侧温度 25 ℃，速度 15、20 m/s",
+        "a_velocity",
+        &["25 m/s", "15 m/s", "20 m/s"]
+    )
+    .is_err());
     // Explicit counts (Arabic + Chinese, including >8 & "共十二"), while ignoring ordinals ("第一点做基准").
     assert_eq!(
         sweep::extract_explicit_counts("扫 15～25 m/s，12 个点"),
@@ -2350,4 +2342,1169 @@ fn sweep_linspace_gate_journal_lease_and_guards() {
     let table = ledger::ledger_table(&row, &[ev_seq]).unwrap();
     assert!(table.contains("cell=6mm wall=0.6mm"));
     assert!(table.contains("m=0.025kg/s"));
+}
+
+fn change(field: &str, q: &str) -> crate::harness::proposal::Change {
+    crate::harness::proposal::Change {
+        field: field.into(),
+        quote: q.into(),
+    }
+}
+fn check_case(pid: &str, text: &str, pairs: &[(&str, &str)]) -> Result<Value, String> {
+    use crate::harness::{instruction::Instruction, proposal};
+    let mut config = crate::engine::fixture(pid);
+    Instruction::parse(text)?.base(Some(pid), None)?;
+    let mut sources = Default::default();
+    let changes: Vec<_> = pairs.iter().map(|(f, q)| change(f, q)).collect();
+    proposal::assign(&mut config, &mut sources, &changes, text)?;
+    for proof in sources.values() {
+        let start = proof["start_byte"].as_u64().unwrap() as usize;
+        let end = proof["end_byte"].as_u64().unwrap() as usize;
+        assert_eq!(proof["quote"], text[start..end]);
+        assert_eq!(proof["origin"], "你说的");
+    }
+    Ok(config)
+}
+#[test]
+fn p1_01_02_named_preset_auto_only() {
+    let mut p = crate::harness::proposal::Proposal {
+        preset: "air-2d".into(),
+        sources: Default::default(),
+        snapshot: json!({"grid":{"cell_count":3388},"config":crate::engine::fixture("air-2d"),"report":{"warnings":[]}}),
+        proposal_hash: String::new(),
+    };
+    let t = "用空气二维预设直接计算";
+    assert!(policy::automatic_with_memory(&p, t, false));
+    assert!(!policy::automatic_with_memory(&p, t, true));
+    for s in [
+        "用预设直接计算",
+        "用空气二维生成算例",
+        "不要用空气二维预设直接计算",
+        "用空气三维预设直接计算",
+        "空气二维 50 万格",
+        "先解释空气二维的计算方法",
+        "用空气2D把B侧换成sCO2直接计算",
+    ] {
+        assert!(!policy::automatic_with_memory(&p, s, false), "{s}");
+    }
+    p.preset = "air-3d".into();
+    p.snapshot["report"]["warnings"] = json!([{}, {}]);
+    assert!(!policy::automatic_with_memory(
+        &p,
+        "用空气三维预设直接计算",
+        false
+    ));
+}
+#[test]
+fn p1_03_04_05_longest_fluid_and_side_coverage() {
+    let text = "用空气2D把B侧换成sCO2";
+    for wrong in [
+        &[][..],
+        &[("a_fluid", "sCO2")],
+        &[("b_fluid", "CO2")],
+        &[("b_fluid", "co2")],
+    ] {
+        assert!(check_case("air-2d", text, wrong).is_err());
+    }
+    assert!(check_case("shanghai-2d", text, &[("b_fluid", "sCO2")]).is_err());
+    let air = check_case("air-2d", text, &[("b_fluid", "sCO2")]).unwrap();
+    assert_eq!(air["fluid_B"]["P_in_Pa"], 101325.);
+    for (id, aliases) in [
+        (
+            "sco2",
+            &[
+                "sCO₂",
+                "sCO2",
+                "SCO2",
+                "sco2",
+                "超临界CO2",
+                "超临界 CO₂",
+                "超临界二氧化碳",
+            ][..],
+        ),
+        ("co2", &["CO₂", "CO2", "co2", "二氧化碳"][..]),
+    ] {
+        for alias in aliases {
+            for (gap, unit_gap) in [("，", " "), (" ", "")] {
+                let t = format!(
+                    "用上海 3D 几何把 B 侧换成 {alias}{gap}10{unit_gap}MPa，360{unit_gap}K"
+                );
+                let good = [
+                    ("b_temperature", "360 K"),
+                    ("b_fluid", *alias),
+                    ("b_pressure", "10 MPa"),
+                ];
+                let cfg = check_case("shanghai-3d", &t, &good).unwrap();
+                assert_eq!(
+                    cfg["fluid_A"],
+                    crate::engine::fixture("shanghai-3d")["fluid_A"]
+                );
+                assert_eq!(cfg["fluid_B"]["type"], id);
+                assert_eq!(cfg["fluid_B"]["P_in_Pa"], 1e7);
+                assert_eq!(cfg["fluid_B"]["T_in_K"], 360.);
+                for bad in [
+                    [("a_temperature", "360 K"), good[1], good[2]],
+                    [good[0], good[1], ("a_pressure", "10 MPa")],
+                    [good[0], good[1], ("b_pressure", "10000 kPa")],
+                ] {
+                    assert!(check_case("shanghai-3d", &t, &bad).is_err())
+                }
+                assert!(check_case("shanghai-3d", &t, &good[..2]).is_err());
+            }
+        }
+    }
+    for bad in ["chair", "wastewater", "SCO20", "sCO₂"] {
+        assert!(check_case(
+            "air-2d",
+            &format!("用空气2D B侧换成{bad}"),
+            &[("b_fluid", if bad == "sCO₂" { "CO₂" } else { "air" })]
+        )
+        .is_err());
+    }
+}
+#[test]
+fn p1_06_07_conflicts_and_unsupported_constraints() {
+    for t in [
+        "不要用上海 2D",
+        "上海二维还是空气三维",
+        "上海2D 3D",
+        "上海 2D + air-2d",
+        "上海二维 B 侧换水",
+        "上海二维改为Diamond",
+        "上海二维外域 182×42 mm",
+        "上海二维，50 万格",
+        "200×50×50",
+        "入口 100 bar",
+        "上海二维 200kPa",
+        "上海二维 A 侧总质量流量",
+    ] {
+        assert!(check_case("shanghai-2d", t, &[]).is_err(), "{t}")
+    }
+    assert!(check_case("shanghai-2d", "B 侧改水", &[("a_fluid", "水")]).is_err());
+    assert!(check_case(
+        "shanghai-2d",
+        "B 侧速度 1m/s，质量流量 1kg/s",
+        &[("b_velocity", "1m/s"), ("b_mass", "1kg/s")]
+    )
+    .is_err());
+    assert!(check_case("shanghai-2d", "壁厚0.6mm", &[("cell", "0.6 mm")]).is_err());
+}
+#[test]
+fn p1_08_range_count_and_step() {
+    use crate::harness::{instruction::Instruction, sweep};
+    for text in [
+        "分别计算 15、20、25 m/s",
+        "15 TO 25 m/s",
+        "速度 15 20 25 m/s",
+    ] {
+        assert!(check_case("shanghai-2d", text, &[("a_velocity", "25m/s")]).is_err())
+    }
+    let cfg = crate::engine::fixture("shanghai-2d");
+    let check = |text: &str, data: Value| {
+        let words = Instruction::parse(text)?;
+        let input = serde_json::from_value::<sweep::SweepInput>(data).unwrap();
+        sweep::check_input(&words, text, &input, &cfg).map(|v| v.0)
+    };
+    let args = json!({"base_kind":"preset","preset":"shanghai-2d","parameter":"a_velocity","mode":"linspace","count":3,"start_quote":"15m/s","end_quote":"25 m/s"});
+    let text = "上海 2D A 侧速度 15 TO 25 m/s，3 个点";
+    assert_eq!(
+        check(text, args.clone()).unwrap(),
+        ["15 m/s", "20 m/s", "25 m/s"]
+    );
+    for n in [0, 2, 9] {
+        let mut bad = args.clone();
+        bad["count"] = json!(n);
+        assert!(check(text, bad).is_err())
+    }
+    assert!(check("A侧速度15、25m/s，3 个点", args.clone()).is_err());
+    let truncated = json!({"base_kind":"preset","preset":"shanghai-2d","parameter":"a_velocity","mode":"values","quotes":["15m/s","25 m/s"]});
+    assert!(check("A侧速度15 TO 25m/s", truncated).is_err());
+    let mut step = args;
+    step["step_quote"] = json!("5 m/s");
+    assert!(check(&format!("{text}，步长5m/s"), step.clone()).is_err());
+    step["count"] = Value::Null;
+    assert!(check(&format!("{text}，步长5m/s"), step.clone()).is_err());
+    assert_eq!(check("A侧速度15到25m/s，步长5m/s", step).unwrap().len(), 3);
+    for quotes in [
+        json!(["15m/s", "25m/s"]),
+        json!(["15m/s", "15m/s"]),
+        json!(["20m/s", "15m/s", "25m/s"]),
+    ] {
+        let bad = json!({"base_kind":"preset","preset":"shanghai-2d","parameter":"a_velocity","mode":"values","quotes":quotes});
+        assert!(check("A侧速度15、20、25m/s", bad).is_err());
+    }
+}
+#[test]
+fn p1_09_no_fixed_hot_side_or_ambiguous_subject() {
+    let text = "上海 2D A侧温度350K，B侧温度350K";
+    let cfg = check_case(
+        "shanghai-2d",
+        text,
+        &[("b_temperature", "350K"), ("a_temperature", "350 K")],
+    )
+    .unwrap();
+    assert_eq!(cfg["fluid_A"]["T_in_K"], cfg["fluid_B"]["T_in_K"]);
+    assert!(check_case(
+        "air-2d",
+        "空气 2D，空气温度 350K",
+        &[("b_temperature", "350K")]
+    )
+    .is_err());
+    assert!(check_case("shanghai-2d", "热侧温度 350K", &[("a_temperature", "350K")]).is_err());
+    let mut reversed = crate::engine::fixture("shanghai-2d");
+    reversed["fluid_B"]["T_in_K"] = json!(560.);
+    let ins = crate::harness::instruction::Instruction::parse("热侧速度 20 m/s").unwrap();
+    assert!(ins
+        .cover(&reversed, &[change("b_velocity", "20 m/s")], None)
+        .is_ok());
+    assert!(ins
+        .cover(&reversed, &[change("a_velocity", "20 m/s")], None)
+        .is_err());
+    assert!(ins.check_final(&reversed, &cfg).is_err());
+    assert!(ins
+        .check_final(&reversed, &crate::engine::fixture("shanghai-2d"))
+        .is_err());
+}
+#[test]
+fn p1_10_11_fixed_inputs_and_variable_do_not_overlap() {
+    use crate::harness::{instruction::Instruction, sweep};
+    assert!(check_case(
+        "air-2d",
+        "空气2D A侧质量流量 0.2 kg/s",
+        &[("a_mass", "0.2kg/s")]
+    )
+    .is_err());
+    let base = "上海二维 A侧换成 sCO₂，10MPa，360K，速度0.3m/s";
+    let cfg = check_case(
+        "shanghai-2d",
+        base,
+        &[
+            ("a_fluid", "sCO₂"),
+            ("a_pressure", "10 MPa"),
+            ("a_temperature", "360 K"),
+            ("a_velocity", "0.3m/s"),
+        ],
+    )
+    .unwrap();
+    let text = format!("{base}，扫 B 侧入口温度 320、330 K");
+    let words = Instruction::parse(&text).unwrap();
+    let fixed = [
+        change("a_temperature", "360K"),
+        change("a_pressure", "10 MPa"),
+        change("a_velocity", "0.3 m/s"),
+        change("a_fluid", "sCO₂"),
+    ];
+    let scan = Some(("b_temperature", &["320 K", "330K"][..], false));
+    assert!(words.cover(&cfg, &fixed, scan).is_ok());
+    assert!(words.cover(&cfg, &fixed[..3], scan).is_err());
+    assert!(words
+        .cover(
+            &cfg,
+            &fixed,
+            Some(("b_temperature", &["360 K", "330K"], false))
+        )
+        .is_err());
+    let bad=serde_json::from_value::<sweep::SweepInput>(json!({"base_kind":"preset","preset":"air-2d","mode":"linspace","parameter":"topology","start_quote":"Gyroid","end_quote":"Diamond","count":2})).unwrap();
+    assert!(sweep::check_input(&words, &text, &bad, &cfg).is_err());
+}
+#[test]
+fn p1_12_history_base_identity() {
+    use crate::harness::instruction::Instruction;
+    let ins = Instruction::parse("以 #12 为基准，扫 A 侧速度 15、20m/s").unwrap();
+    assert!(ins.base(None, Some(12)).is_ok());
+    assert!(ins.base(None, Some(1)).is_err());
+    assert!(ins.base(Some("air-2d"), None).is_err());
+    assert!(Instruction::parse("以 #12、#14 为基准").is_err());
+}
+
+#[tokio::test]
+#[ignore = "Requires the local Python Worker and published native libraries"]
+async fn ws3_archive() {
+    use crate::harness::{export, memory, proposal, sweep, sweep_chart, sweep_data};
+    let session = Session::default();
+    let worker = Worker::start(&session.watch).await.unwrap();
+    let generation = worker.generation;
+    session
+        .active_generation
+        .store(generation, std::sync::atomic::Ordering::Release);
+    *session.worker.lock().await = Some(worker);
+    let root = paths().v1.join("threads");
+    let traces = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let out = traces.clone();
+    let mut turn = Turn {
+        session: &session,
+        generation,
+        root: &root,
+        entry: service(),
+        key: Arc::new(secret()),
+        abort: Abort::new(),
+        net: Arc::new(Fake::new(vec![])),
+        emit: Arc::new(|_| {}),
+        trace: Arc::new(move |v| out.lock().unwrap().push(v)),
+    };
+    let mut gate = Gate::default();
+    let sweeps = tokio::sync::Mutex::new(sweep::SweepGate::default());
+    let mut memory = memory::LoadedMemory {
+        snapshot: None,
+        fingerprint: "disabled".into(),
+        enabled: false,
+        bytes: 0,
+        warning: None,
+    };
+    let mut row = journal::create(&root).unwrap();
+    let mut msg = Message {
+        id: row.id.clone(),
+        hash: row.hash.clone(),
+        request_id: uuid().unwrap(),
+        provider_id: "deepseek".into(),
+        text: "用空气二维预设直接计算".into(),
+        references: vec![],
+        direct: true,
+    };
+    let count = async || {
+        session
+            .current(generation)
+            .await
+            .unwrap()
+            .history_list("visible".into(), None, None)
+            .await
+            .unwrap()["total"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = count().await;
+    // Crossing the threshold with one read tool must send exactly two requests.
+    let mut pending = journal::create(&root).unwrap();
+    document::record(
+        &root,
+        &mut pending,
+        vec![sample_run(1, 1., 3., false)],
+        "binding",
+    )
+    .unwrap();
+    for i in 0..6 {
+        journal::record(
+            &root,
+            &mut pending,
+            Kind::User,
+            json!({"text":format!("历史问题{i}")}),
+        )
+        .unwrap();
+    }
+    let read = Arc::new(Fake::new(vec![
+        tool("list_presets", "{}"),
+        chat(json!({"content":"已核对"}), json!("stop")) + "data: [DONE]\n\n",
+    ]));
+    turn.net = read.clone();
+    let read_message = Message {
+        id: pending.id.clone(),
+        hash: pending.hash.clone(),
+        request_id: uuid().unwrap(),
+        provider_id: "deepseek".into(),
+        text: "查看预设".into(),
+        references: vec![],
+        direct: false,
+    };
+    turn.run_tracked(
+        &mut pending,
+        &mut gate,
+        None,
+        &read_message,
+        Some(50_000),
+        None,
+        &memory,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.1.lock().unwrap().len(), 2);
+    assert_eq!(
+        compaction::latest(&pending).unwrap().unwrap().1.mode,
+        "deterministic_only"
+    );
+    let air = json!({"preset":"air-2d","changes":[]});
+    turn.net = Arc::new(Fake::new(vec![tool("propose_case", &air.to_string())]));
+    let answer = turn.run(&mut row, &mut gate, &msg).await.unwrap();
+    let key = answer["request_id"].as_str().unwrap();
+    assert_eq!(
+        row.events
+            .iter()
+            .filter(|e| e.kind == Kind::Approved)
+            .count(),
+        1
+    );
+    assert_eq!(
+        row.events
+            .iter()
+            .filter(|e| e.kind == Kind::Binding)
+            .count(),
+        1
+    );
+    assert_eq!(traces.lock().unwrap().last().unwrap()["phase"], "ok");
+    let mut w = session.current(generation).await.unwrap();
+    assert_eq!(crate::tests::terminal(&mut w).await["state"], "completed");
+    let hit = w.report_lookup(key).await.unwrap();
+    let r = crate::harness::facts::Reference {
+        job_id: hit["job_id"].as_str().unwrap().into(),
+        number: hit["number"].as_u64().unwrap(),
+        row_version: hit["row_version"].as_u64().unwrap(),
+        expected_result_id: None,
+        expected_sha256: None,
+    };
+    let air_run = r.read(&mut w).await.unwrap();
+    assert_eq!(air_run["eligibility"], "eligible");
+    assert_eq!(
+        format!("{:.2}", air_run["metrics"]["Q"]["value"].as_f64().unwrap()),
+        "31145.09"
+    );
+    drop(w);
+    assert_eq!(count().await, before + 1);
+    let mut cases = vec![
+        (
+            "用空气三维预设直接计算".to_owned(),
+            json!({"preset":"air-3d","changes":[]}),
+            true,
+        ),
+        ("用空气二维预设直接计算".into(), air.clone(), true),
+        ("用空气2D把B侧换成sCO2".into(), air.clone(), false),
+        (
+            "用空气2D把B侧换成sCO2".into(),
+            json!({"preset":"air-2d","changes":[{"field":"b_fluid","quote":"sCO2"}]}),
+            false,
+        ),
+        (
+            "用空气2D把B侧换成sCO2".into(),
+            json!({"preset":"air-2d","changes":[{"field":"a_fluid","quote":"sCO2"}]}),
+            false,
+        ),
+        (
+            "用空气2D把B侧换成sCO2".into(),
+            json!({"preset":"air-2d","changes":[{"field":"b_fluid","quote":"CO2"}]}),
+            false,
+        ),
+        (
+            "用上海 3D 几何把 B 侧换成 sCO2，10 MPa，360 K".into(),
+            json!({"preset":"shanghai-3d","changes":[{"field":"b_fluid","quote":"sCO2"},{"field":"b_temperature","quote":"360 K"}]}),
+            false,
+        ),
+    ];
+    for alias in [
+        "sCO₂",
+        "sCO2",
+        "SCO2",
+        "sco2",
+        "超临界CO2",
+        "超临界 CO₂",
+        "超临界二氧化碳",
+        "CO₂",
+        "CO2",
+        "co2",
+        "二氧化碳",
+    ] {
+        cases.push((format!("用上海 3D 几何把 B 侧换成 {alias}，10MPa，360K"),json!({"preset":"shanghai-3d","changes":[{"field":"b_fluid","quote":alias},{"field":"b_temperature","quote":"360 K"},{"field":"b_pressure","quote":"10 MPa"}]}),true));
+    }
+    for t in [
+        "上海 3D，50 万格",
+        "200×50×50",
+        "入口 100 bar",
+        "外域182×42 mm",
+        "不要用上海 2D",
+        "上海二维还是空气三维",
+        "分别计算 15、20、25 m/s",
+        "15 TO 25 m/s",
+        "速度 15 20 25 m/s",
+    ] {
+        cases.push((
+            t.into(),
+            json!({"preset":"shanghai-3d","changes":[]}),
+            false,
+        ))
+    }
+    println!(
+        "WS3 air Q=31145.09 W/m eligible, exactly one binding. Checking {} more proposals.",
+        cases.len()
+    );
+    for (i, (question, params, valid)) in cases.into_iter().enumerate() {
+        row = journal::create(&root).unwrap();
+        msg.id = row.id.clone();
+        msg.hash = row.hash.clone();
+        msg.text = question;
+        msg.request_id = uuid().unwrap();
+        memory.snapshot = (i == 1).then(|| context::MemorySnapshot {
+            content: "单位统一".into(),
+        });
+        turn.net = Arc::new(Fake::new(vec![tool("propose_case", &params.to_string())]));
+        let result = turn
+            .run_tracked(
+                &mut row,
+                &mut gate,
+                Some(&sweeps),
+                &msg,
+                None,
+                None,
+                &memory,
+            )
+            .await;
+        assert_eq!(result.is_ok(), valid, "{i} {:?}", result.as_ref().err());
+        assert!(!row
+            .events
+            .iter()
+            .any(|e| matches!(e.kind, Kind::Binding | Kind::Approved)));
+        assert_eq!(
+            row.events
+                .iter()
+                .filter(|e| e.kind == Kind::Proposal)
+                .count(),
+            usize::from(valid)
+        );
+        if valid {
+            let data = result.unwrap();
+            assert!(data["token"].is_string());
+            let snapshot = &data["proposal"]["snapshot"];
+            if i == 0 {
+                assert_eq!(snapshot["report"]["warnings"].as_array().unwrap().len(), 2)
+            }
+            if i >= 7 {
+                assert_eq!(snapshot["config"]["fluid_B"]["P_in_Pa"], 1e7);
+                assert_eq!(snapshot["config"]["fluid_B"]["T_in_K"], 360.);
+                assert_eq!(
+                    snapshot["config"]["fluid_B"]["type"],
+                    if i < 14 { "sco2" } else { "co2" }
+                );
+            }
+        }
+        assert_eq!(
+            traces.lock().unwrap().last().unwrap()["phase"],
+            if valid { "awaiting_approval" } else { "error" }
+        );
+    }
+    assert_eq!(count().await, before + 1);
+    let mut w = session.current(generation).await.unwrap();
+    let parse = |args: Value| serde_json::from_value::<sweep::SweepInput>(args).unwrap();
+    let history = json!({"base_kind":"run","base_run":r.number,"parameter":"a_velocity","mode":"values","quotes":["12m/s","14m/s"]});
+    let question = format!("以 #{} 为基准，扫 A 侧速度 12、14m/s", r.number);
+    assert!(
+        sweep::propose(&mut w, parse(history.clone()), &question, &[])
+            .await
+            .is_err()
+    );
+    let mut stale = r.clone();
+    stale.row_version += 1;
+    assert!(
+        sweep::propose(&mut w, parse(history.clone()), &question, &[stale])
+            .await
+            .is_err()
+    );
+    let valid = sweep::propose(&mut w, parse(history), &question, &[r.clone()])
+        .await
+        .unwrap();
+    assert!(!valid.auto_grid);
+    assert_eq!(valid.points[0].view.actual_shape, [121, 28]);
+    for (t, field, quotes) in [
+        (
+            "空气二维，扫 A 侧总质量流量 1、2 kg/s",
+            "a_mass",
+            json!(["1kg/s", "2kg/s"]),
+        ),
+        (
+            "空气二维，扫 B 侧工质 列表 空气、sCO2",
+            "b_fluid",
+            json!(["空气", "sCO2"]),
+        ),
+        (
+            "空气二维，扫 A 侧速度 10、10 m/s",
+            "a_velocity",
+            json!(["10m/s", "10m/s"]),
+        ),
+    ] {
+        let data = json!({"base_kind":"preset","preset":"air-2d","parameter":field,"mode":"values","quotes":quotes});
+        assert!(sweep::propose(&mut w, parse(data), t, &[]).await.is_err());
+    }
+    let t = "上海二维 A侧换成 sCO₂，10MPa，360K，速度0.3m/s，扫 B 侧入口温度 320、330 K";
+    let base = json!([{"field":"a_fluid","quote":"sCO₂"},{"field":"a_temperature","quote":"360 K"},{"field":"a_pressure","quote":"10 MPa"},{"field":"a_velocity","quote":"0.3 m/s"}]);
+    let mut params = json!({"base_kind":"preset","preset":"shanghai-2d","base_changes":base,"parameter":"b_temperature","mode":"values","quotes":["320 K","330 K"]});
+    let gas = sweep::propose(&mut w, parse(params.clone()), t, &[])
+        .await
+        .unwrap();
+    for pt in gas.points {
+        assert_eq!(pt.snapshot["config"]["fluid_A"]["type"], "sco2")
+    }
+    params["base_changes"].as_array_mut().unwrap().remove(0);
+    assert!(sweep::propose(&mut w, parse(params), t, &[]).await.is_err());
+    drop(w);
+    assert_eq!(count().await, before + 1);
+
+    row = journal::create(&root).unwrap();
+    msg.id = row.id.clone();
+    msg.hash = row.hash.clone();
+    msg.request_id = uuid().unwrap();
+    msg.text = "用空气 2D 扫描 A 侧速度 10、11、12、13、14、15、16、17 m/s".into();
+    let params = json!({"base_kind":"preset","preset":"air-2d","mode":"values","parameter":"a_velocity","quotes":(10..=17).map(|n|format!("{n}m/s")).collect::<Vec<_>>()});
+    turn.net = Arc::new(Fake::new(vec![tool("propose_sweep", &params.to_string())]));
+    let offered = turn
+        .run_tracked(
+            &mut row,
+            &mut gate,
+            Some(&sweeps),
+            &msg,
+            None,
+            None,
+            &memory,
+        )
+        .await
+        .unwrap();
+    assert_eq!(count().await, before + 1);
+    let id = offered["sweep"]["sweep_id"].as_str().unwrap();
+    let hash = offered["sweep"]["sweep_hash"].as_str().unwrap();
+    let approved = sweeps
+        .lock()
+        .await
+        .consume(
+            &row,
+            generation,
+            id,
+            hash,
+            offered["sweep_token"].as_str().unwrap(),
+            vec![1, 3, 6],
+            "stop_on_error".into(),
+        )
+        .unwrap();
+    journal::record(&root,&mut row,Kind::Sweep,json!({"format":"Sweep/v1","sweep_id":id,"sweep_hash":hash,"phase":"approved","failure_policy":"stop_on_error","selected_indices":approved.selected_indices,"point_requests":approved.point_requests})).unwrap();
+    let mut cuts = vec![row.seq - 1, row.seq];
+    for (p, idx) in approved.selected_indices.iter().enumerate() {
+        let plan = &approved.plan.points[*idx];
+        let req = &approved.point_requests[p];
+        journal::record(
+            &root,
+            &mut row,
+            Kind::Approved,
+            json!({"request_id":req,"proposal_hash":plan.view.proposal_hash,"automatic":false}),
+        )
+        .unwrap();
+        cuts.push(row.seq);
+        let mut w = session.current(generation).await.unwrap();
+        let job = w
+            .report_submit(req, &row.id, &plan.snapshot, None)
+            .await
+            .unwrap();
+        assert_eq!(crate::tests::terminal(&mut w).await["state"], "completed");
+        submission::reconcile(&mut w, &root, &mut row, 0)
+            .await
+            .unwrap();
+        let seq = row.seq;
+        assert!(row.events.last().unwrap().kind == Kind::Evidence);
+        submission::reconcile(&mut w, &root, &mut row, 0)
+            .await
+            .unwrap();
+        assert_eq!(row.seq, seq);
+        assert_eq!(job["number"], before + 2 + p as u64);
+        cuts.extend([seq - 1, seq]);
+    }
+    assert_eq!(count().await, before + 4);
+    let actor = super::HarnessActor::default();
+    let mut key = sweep_data::Key {
+        id: row.id.clone(),
+        hash: row.hash.clone(),
+        through_seq: row.seq,
+        sweep_id: id.into(),
+        sweep_hash: hash.into(),
+    };
+    let lab = paths().v1.join("ws3-evidence");
+    std::fs::create_dir(&lab).unwrap();
+    for (i, cut) in cuts.iter().enumerate() {
+        key.through_seq = *cut;
+        let data = actor.project(&session, generation, &key).await;
+        if i == 0 {
+            assert!(data.is_err());
+            continue;
+        }
+        let data = data.unwrap();
+        assert_eq!(data.verified.len(), (i - 1) / 3);
+        if data.verified.len() == 1 {
+            assert!(data.analysis(&row, None).is_err());
+            assert!(data.view["plots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["available"] == false));
+            std::fs::write(lab.join("single.json"), data.view.to_string()).unwrap();
+        }
+    }
+    let p = actor.project(&session, generation, &key).await.unwrap();
+    assert_eq!(p.view["points"][1]["index"], 3);
+    assert_eq!(p.view["points"][1]["sample"]["x"]["value"], 13.);
+    assert_eq!(p.view["plots"].as_array().unwrap().len(), 7);
+    assert!(p.fresh(&"0".repeat(64)).is_err());
+    assert!(p.sample(0).is_err());
+    let run = p.sample(3).unwrap();
+    let mut w = session.current(generation).await.unwrap();
+    let opened = w
+        .open_bound(
+            run["job_id"].as_str().unwrap().into(),
+            run["row_version"].as_u64().unwrap(),
+            Some(run),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened["config"]["fluid_A"]["u_mps"], 13.);
+    drop(w);
+    // Alter copies of decoded events only. The on-disk hash chain stays intact.
+    for kind in [Kind::Binding, Kind::Evidence, Kind::Approved] {
+        let mut copy = journal::open_latest(&root, &key.id).unwrap();
+        let mut duplicate = copy.events.iter().find(|e| e.kind == kind).unwrap().clone();
+        duplicate.seq = copy.seq + 1;
+        copy.events.push(duplicate);
+        copy.seq += 1;
+        assert!(sweep_data::Index::read(&copy, copy.seq).is_err());
+    }
+    for (kind, field, bad) in [
+        (Kind::Evidence, "thread_id", json!(uuid().unwrap())),
+        (Kind::Approved, "proposal_hash", json!("0".repeat(64))),
+        (Kind::Binding, "number", json!(999)),
+        (Kind::Approved, "automatic", json!(true)),
+    ] {
+        let mut copy = journal::open_latest(&root, &key.id).unwrap();
+        let event = copy.events.iter_mut().find(|e| e.kind == kind).unwrap();
+        let mut data = journal::data(event).unwrap();
+        data[field] = bad;
+        event.payload = Some(data.to_string());
+        assert!(sweep_data::Index::read(&copy, copy.seq).is_err());
+    }
+    let mut tampered = key.clone();
+    tampered.hash = "0".repeat(64);
+    assert!(actor
+        .project(&session, generation, &tampered)
+        .await
+        .is_err());
+    let choice = sweep_chart::Choice::Tradeoff {
+        pressure_side: "A".into(),
+    };
+    for (format, file) in [
+        (sweep_chart::Format::Png, "chart.png"),
+        (sweep_chart::Format::Svg, "chart.svg"),
+    ] {
+        let (bytes, _) = sweep_chart::render(&p.view, &choice, format).unwrap();
+        std::fs::write(lab.join(file), bytes).unwrap();
+    }
+    for (format, embed, file) in [
+        ("html", false, "export.html"),
+        ("markdown", false, "export.md"),
+        ("markdown", true, "embed.md"),
+    ] {
+        let opts = json!({"id":key.id,"hash":key.hash,"through_seq":key.through_seq,"format":format,"include_prompts":false,"include_ai_notes":false,"include_incomplete_appendix":false,"embed_png":embed,"charts":[{"sweep_id":id,"sweep_hash":hash,"choice":choice,"view_digest":p.view["view_digest"]}]});
+        if format == "html" {
+            let mut duplicate = opts.clone();
+            duplicate["charts"]
+                .as_array_mut()
+                .unwrap()
+                .push(opts["charts"][0].clone());
+            let mut stale = opts.clone();
+            stale["charts"][0]["view_digest"] = json!("0".repeat(64));
+            let mut truncated = opts.clone();
+            truncated["through_seq"] = json!(cuts[0]);
+            for bad in [duplicate, stale, truncated] {
+                assert!(export::freeze(
+                    &root,
+                    journal::open_latest(&root, &key.id).unwrap(),
+                    serde_json::from_value(bad).unwrap(),
+                    &session,
+                    generation
+                )
+                .await
+                .is_err());
+            }
+        }
+        let result = export::freeze(
+            &root,
+            journal::open_latest(&root, &key.id).unwrap(),
+            serde_json::from_value(opts.clone()).unwrap(),
+            &session,
+            generation,
+        )
+        .await
+        .unwrap();
+        result.ready().unwrap();
+        let text = String::from_utf8(result.bytes).unwrap();
+        assert_eq!(
+            text.contains("data:image/png;base64,"),
+            format == "html" || embed
+        );
+        for forbidden in [
+            "<script",
+            "<svg",
+            "https://",
+            "http://",
+            PRIVATE,
+            "report-tool-step",
+        ] {
+            assert!(!text.contains(forbidden))
+        }
+        assert_eq!(result.meta["charts"], 1);
+        std::fs::write(lab.join(file), text).unwrap();
+        if format == "html" {
+            std::fs::write(lab.join("options.json"), opts.to_string()).unwrap()
+        }
+    }
+    let traces = traces.lock().unwrap().clone();
+    std::fs::write(lab.join("trace.json"), json!(traces).to_string()).unwrap();
+    std::fs::write(lab.join("view.json"), p.view.to_string()).unwrap();
+    println!("WS3 evidence {}", lab.display());
+    assert!(
+        !std::fs::read_to_string(root.join(&row.id).join("thread.jsonl"))
+            .unwrap()
+            .contains("ToolStep")
+    );
+    let first = p.sample(1).unwrap();
+    let untrusted = proposal::digest(first).unwrap();
+    let (prompt, claims, _) = p.analysis(&row, None).unwrap();
+    let body = json!(prompt.messages).to_string();
+    assert!(!body.contains(&untrusted) && !body.contains(&r.job_id));
+    assert!(!claims.contains(&json!({"seq":1,"column":0,"metric":"Q"})));
+
+    // Only manipulate archives in this test's private workspace. Restore before assertions.
+    let archive = std::fs::read_dir(paths().v1.join("runs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|d| d.path().join(format!("run-{}", approved.point_requests[2])))
+        .find(|path| path.is_dir())
+        .unwrap();
+    let result_path = archive.join("results.h5");
+    let missing = archive.join("missing.h5");
+    std::fs::rename(&result_path, &missing).unwrap();
+    let partial = actor.project(&session, generation, &key).await;
+    std::fs::rename(&missing, &result_path).unwrap();
+    let partial = partial.unwrap();
+    assert_eq!(partial.view["points"][2]["status"], "unavailable");
+    assert!(partial.view["points"][2].get("sample").is_none());
+    assert!(partial.sample(6).is_err());
+    assert!(partial
+        .fresh(p.view["view_digest"].as_str().unwrap())
+        .is_err());
+    assert_eq!(partial.verified.len(), 2);
+    std::fs::write(lab.join("partial.json"), partial.view.to_string()).unwrap();
+    let metrics = archive.join("metrics.json");
+    let clean = std::fs::read(&metrics).unwrap();
+    std::fs::write(&metrics, [&clean[..], b" "].concat()).unwrap();
+    let corrupt = actor.project(&session, generation, &key).await;
+    std::fs::write(&metrics, clean).unwrap();
+    assert!(corrupt.is_err());
+    let stale_run = p.sample(6).unwrap();
+    let gap_seq = p.view["points"][2]["sample"]["source"]["seq"]
+        .as_u64()
+        .unwrap();
+    let first_seq = p.view["points"][0]["sample"]["source"]["seq"]
+        .as_u64()
+        .unwrap();
+    let user = "旧消息私密备注";
+    journal::record(&root, &mut row, Kind::User, json!({"text":user})).unwrap();
+    document::record(
+        &root,
+        &mut row,
+        vec![air_run.clone(), stale_run.clone()],
+        "local",
+    )
+    .unwrap();
+    let (prompt, claims, text) = partial.analysis(&row, None).unwrap();
+    msg.text = text;
+    let answer = format!("[[fact:r{first_seq}c1:Q]] [[fact:r{gap_seq}c1:Q]]");
+    let net = Arc::new(Fake::new(vec![
+        tool(
+            "get_run_result",
+            &json!({"number":first["number"]}).to_string(),
+        ),
+        chat(json!({"content":answer}), json!("stop")) + "data: [DONE]\n\n",
+    ]));
+    turn.net = net.clone();
+    let visible = turn
+        .respond(
+            &mut row,
+            &mut gate,
+            None,
+            &msg,
+            None,
+            prompt,
+            claims,
+            None,
+            &memory,
+            Some(&partial),
+        )
+        .await
+        .unwrap();
+    assert!(visible["text"].as_str().unwrap().contains("引用未核验"));
+    let answer = journal::data(row.events.last().unwrap()).unwrap();
+    assert!(answer["text"].as_str().unwrap().contains("引用未核验"));
+    assert_eq!(answer["segments"][1]["reference"]["seq"], first_seq);
+    let log = net.1.lock().unwrap().clone();
+    assert_eq!(log.len(), 2);
+    for req in log {
+        let body = req["messages"].to_string();
+        assert!(body.contains(&format!("r{first_seq}c1")));
+        for forbidden in [
+            user,
+            &format!("r{gap_seq}c1"),
+            stale_run["job_id"].as_str().unwrap(),
+            first["job_id"].as_str().unwrap(),
+            "sealed_ledger_index",
+            "proposal_hash",
+            PRIVATE,
+        ] {
+            assert!(!body.contains(forbidden))
+        }
+    }
+    for (name, args) in [
+        ("propose_case", air),
+        ("submit_run", json!({})),
+        ("resume_run", json!({"number":first["number"]})),
+        ("get_run_result", json!({"number":stale_run["number"]})),
+        (
+            "compare_runs",
+            json!({"numbers":[first["number"],stale_run["number"]]}),
+        ),
+    ] {
+        let (prompt, claims, _) = partial.analysis(&row, None).unwrap();
+        turn.net = Arc::new(Fake::new(vec![tool(name, &args.to_string())]));
+        assert!(turn
+            .respond(
+                &mut row,
+                &mut gate,
+                None,
+                &msg,
+                None,
+                prompt,
+                claims,
+                None,
+                &memory,
+                Some(&partial)
+            )
+            .await
+            .is_err());
+    }
+    assert_eq!(count().await, before + 4);
+    session.current(generation).await.unwrap().shutdown().await;
+}
+
+fn memory_case() -> crate::harness::memory::LoadedMemory {
+    crate::harness::memory::LoadedMemory {
+        snapshot: Some(context::MemorySnapshot {
+            content: "## 项目用语\n- 减少术语\n- 样件内部编号不能对外显示\n- 水\n- K".into(),
+        }),
+        fingerprint: "on".into(),
+        enabled: true,
+        bytes: 55,
+        warning: None,
+    }
+}
+#[test]
+fn memory_echo_precedes_every_frame_and_replay() {
+    use crate::harness::memory::scrub_echo;
+    let mem = memory_case();
+    let active = mem.snapshot.as_ref();
+    let svc = service().service;
+    let req = TurnRequest {
+        instructions: context::STATIC_INSTRUCTIONS,
+        messages: &[],
+        tools_enabled: true,
+        cache_key: None,
+    };
+    let start = chat(
+        json!({"content":"### 显式工程偏好\n> **项目用语**\n1. 减"}),
+        Value::Null,
+    ) + &chat(
+        json!({"content":"少 术语\n样件内部编\n号不能对外显示\n水温和300K [[fact:r9c1:Q]]"}),
+        Value::Null,
+    );
+    let mut deltas = vec![];
+    let reply = provider::turn_with_memory(
+        &Fake::new(vec![start.clone() + &tool("list_presets", "{}")]),
+        &svc,
+        &secret(),
+        &Abort::new(),
+        &req,
+        active,
+        &mut |s| deltas.push(s.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert!(reply.text == deltas[0] && reply.replay[0]["content"] == reply.text);
+    assert!(reply.text.contains("水温和300K [[fact:r9c1:Q]]"));
+    for part in [
+        "项目用语",
+        "显式工程偏好",
+        "少 术语",
+        "不能对外显示",
+        PRIVATE,
+    ] {
+        assert!(!json!(reply.replay).to_string().contains(part));
+    }
+    assert!(!scrub_echo("- 水\n- K", active).contains('水'));
+    for bad in [
+        start.clone(),
+        start.clone() + &tool("list_presets", "{}") + &chat(json!({"content":"late"}), Value::Null),
+        start.clone() + &tool("get_run_result", "{\"number\":\"减少术语\"}"),
+        start
+            + &chat(json!({"content":"s"}), Value::Null)
+            + &chat(json!({"content":"k-test-sentinel-12345678"}), json!("stop"))
+            + "data: [DONE]\n\n",
+    ] {
+        let mut buffered = false;
+        assert!(provider::turn_with_memory(
+            &Fake::new(vec![bad]),
+            &svc,
+            &secret(),
+            &Abort::new(),
+            &req,
+            active,
+            &mut |_| buffered = true
+        )
+        .is_err());
+        assert!(!buffered);
+    }
+    let marker = context::MemorySnapshot {
+        content: "secretphrase".into(),
+    };
+    assert!(!scrub_echo("[[fact:r1c1:secretphrase]]", Some(&marker)).contains("secretphrase"));
+    let mut streaming = vec![];
+    let stream = chat(json!({"content":"普通输出".repeat(30)}), Value::Null)
+        + &chat(json!({"content":"结束"}), json!("stop"))
+        + "data: [DONE]\n\n";
+    provider::turn_with_memory(
+        &Fake::new(vec![stream]),
+        &svc,
+        &secret(),
+        &Abort::new(),
+        &req,
+        None,
+        &mut |s| streaming.push(s.to_owned()),
+    )
+    .unwrap();
+    assert!(streaming.len() > 1);
+}
+
+#[tokio::test]
+async fn automatic_compaction_only_sends_main_turn() {
+    let root = paths().v1.join("local-compaction-test");
+    let mut row = journal::create(&root).unwrap();
+    document::record(
+        &root,
+        &mut row,
+        vec![sample_run(1, 1., 3., false)],
+        "binding",
+    )
+    .unwrap();
+    for i in 0..6 {
+        journal::record(
+            &root,
+            &mut row,
+            Kind::User,
+            json!({"text":format!("历史问题{i}")}),
+        )
+        .unwrap()
+    }
+    let session = Session::default();
+    session
+        .active_generation
+        .store(1, std::sync::atomic::Ordering::Release);
+    let msg = Message {
+        id: row.id.clone(),
+        hash: row.hash.clone(),
+        request_id: uuid().unwrap(),
+        provider_id: "deepseek".into(),
+        text: "检查结果".into(),
+        references: vec![],
+        direct: false,
+    };
+    let sentinel = "减少术语";
+    let net = Arc::new(Fake::new(vec![
+        chat(json!({"content":sentinel}), json!("stop")) + "data: [DONE]\n\n",
+        chat(json!({"content":"正常回答"}), json!("stop")) + "data: [DONE]\n\n",
+    ]));
+    let mut turn = Turn {
+        session: &session,
+        generation: 1,
+        root: &root,
+        entry: service(),
+        key: Arc::new(secret()),
+        abort: Abort::new(),
+        net: net.clone(),
+        emit: Arc::new(move |s| assert!(!s.contains(sentinel))),
+        trace: Arc::new(|_| panic!()),
+    };
+    let mut gate = Gate::default();
+    let loaded = memory_case();
+    let result = turn
+        .run_tracked(&mut row, &mut gate, None, &msg, Some(50_000), None, &loaded)
+        .await
+        .unwrap();
+    assert!(!result.to_string().contains(sentinel));
+    assert_eq!(net.1.lock().unwrap().len(), 1);
+    let (_, c) = compaction::latest(&row).unwrap().unwrap();
+    assert_eq!(c.trigger, "auto");
+    assert_eq!(c.mode, "deterministic_only");
+    assert_eq!(c.evidence_seqs, [2]);
+    turn.run_tracked(&mut row, &mut gate, None, &msg, None, None, &loaded)
+        .await
+        .unwrap();
+    let log = net.1.lock().unwrap().clone();
+    assert_eq!(log.len(), 2);
+    for r in log {
+        assert_eq!(r["messages"][0]["content"], context::STATIC_INSTRUCTIONS);
+        assert_eq!(r.to_string().matches(sentinel).count(), 1);
+    }
+    let disk = std::fs::read_to_string(root.join(&row.id).join("thread.jsonl")).unwrap();
+    assert!(!disk.contains(sentinel));
+    let plan = compaction::plan(&row, 50000, 1, 1, true).unwrap().unwrap();
+    assert!(!plan.transcript.contains(sentinel));
+    turn.abort.cancel();
+    assert!(turn
+        .run_tracked(&mut row, &mut gate, None, &msg, Some(50_000), None, &loaded)
+        .await
+        .is_err());
+    assert_eq!(net.1.lock().unwrap().len(), 2);
+    turn.abort = Abort::new();
+    turn.entry.service.model = "deepseek-reasoner".into();
+    assert!(turn.run(&mut row, &mut gate, &msg).await.is_err());
+    assert_eq!(net.1.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn steps_are_bounded_ephemeral_and_finish_once() {
+    use crate::harness::trace::{Sink, Step};
+    let out = Arc::new(std::sync::Mutex::new(vec![]));
+    let copy = out.clone();
+    let sink: Sink = Arc::new(move |v| copy.lock().unwrap().push(v));
+    let abort = Abort::new();
+    let (thread, request) = (uuid().unwrap(), uuid().unwrap());
+    assert!(Step::start(&sink, &abort, 7, &thread, &request, 1, "untrusted").is_err());
+    {
+        let mut step =
+            Step::start(&sink, &abort, 7, &thread, &request, 1, "get_run_result").unwrap();
+        step.runs(&[8]);
+        step.ok();
+    }
+    {
+        let mut step = Step::start(&sink, &abort, 7, &thread, &request, 2, "propose_case").unwrap();
+        step.denied();
+    }
+    {
+        let _step = Step::start(&sink, &abort, 7, &thread, &request, 3, "compare_runs").unwrap();
+        abort.cancel();
+    }
+    let events = out.lock().unwrap();
+    assert_eq!(events.len(), 6);
+    for (i, e) in events.iter().enumerate() {
+        assert_eq!(e.as_object().unwrap().len(), 12);
+        assert_eq!(e["format"], "ToolStep/v1");
+        assert_eq!(e["seq"], i + 1);
+        assert_eq!(
+            e["phase"],
+            ["start", "ok", "start", "error", "start", "cancelled"][i]
+        );
+        if i % 2 == 0 {
+            assert_eq!(e["elapsed_ms"], 0)
+        }
+        if i != 1 {
+            assert_eq!(e["summary"], json!({}))
+        }
+    }
+    assert_eq!(events[1]["summary"], json!({"number":8}));
+    assert_eq!(events[5]["reason_code"], "interrupted");
 }
