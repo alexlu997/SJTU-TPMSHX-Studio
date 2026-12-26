@@ -61,7 +61,7 @@ function Readings({f, probe, groups}: {f: Field; probe: Probe; groups: Groups}) 
   </>
 }
 
-export function RunInspector({receipt,updating,selection, groups, probe, onClear,load,save,timing,frame}: {receipt?:string;updating?:boolean;timing?:string;frame?:ReturnType<typeof measureFrame>;save?:(kind:'png'|'csv')=>void;load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
+export function RunInspector({ntop,receipt,updating,selection, groups, probe, onClear,load,save,timing,frame}: {ntop?:{open:()=>void;reason?:string};receipt?:string;updating?:boolean;timing?:string;frame?:ReturnType<typeof measureFrame>;save?:(kind:'png'|'csv')=>void;load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
   const {field: f, run: {job: {warnings}}} = selection
   const run=runtime(selection.run.job)
   const energy = f.metrics.energy_imbalance_rel.value
@@ -78,11 +78,13 @@ export function RunInspector({receipt,updating,selection, groups, probe, onClear
       <p>{ok ? '当前算例通过核查，不代表实验验证。' : failed.length ? failed.join('、')+'。' : rejected ? '设计资格未通过。' : '核查信息不完整，请核实后再使用。'}</p>
       <Diagnostics key={selection.run.job.id} lines={lines} ok={ok} reasons={reasons}/>
     </section>
-    {selection.run.entry&&<div className="result-save">
+    {(selection.run.entry||ntop)&&<div className="result-save">
       <button data-load-case disabled={!load} onClick={load}>载入参数到算例</button>
       <button title="导出当前场图 PNG" aria-label="导出场图 PNG" data-export-png disabled={!save} onClick={()=>save?.('png')}>PNG</button>
       <button title="导出指标 CSV" aria-label="导出指标 CSV" data-export-csv disabled={!save} onClick={()=>save?.('csv')}>CSV</button>
+      {ntop&&<button data-export-ntop title={ntop.reason} disabled={!!ntop.reason} onClick={ntop.open}>导出 nTop 逆向包</button>}
     </div>}
+    {ntop?.reason&&<p className="save-receipt">{ntop.reason}</p>}
     {receipt&&<p className="save-receipt" role="status">{receipt}</p>}
     <section><h3>结果核查</h3>
       <Row name="收敛状态" value={f.converged ? '已收敛' : '未收敛'} cls={badge(f.converged)}/>

@@ -44,9 +44,9 @@ const Reply=memo(function Reply({reply}:{reply:NonNullable<Flow['stream']>['repl
 type Props=Omit<RunProps,'entries'>&{
   active:boolean;sweepTarget?:{thread:string;sweep:string};arrived:()=>void
   inspectSweep?:InspectSweep;openSettings:(tab:SettingsTab)=>void;inspect?:Inspect;issue?:string;clearIssue:()=>void;session?:Session;offline:string;reconnect:()=>void;flow:Flow;rail:HistoryState;locked:boolean
-  narrow:boolean;workbench:()=>void;activity?:'running'|'paused'|'reading';openCase?:(template?:Template)=>void
+  narrow:boolean;change:(next:import('../data').AppMode)=>void;activity?:'running'|'paused'|'reading';openCase?:(template?:Template)=>void
 }
-export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,inspect,issue,clearIssue,session,offline,reconnect,flow,rail,workbench,activity,narrow,openCase,locked,job,view,control}:Props){
+export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,inspect,issue,clearIssue,session,offline,reconnect,flow,rail,change,activity,narrow,openCase,locked,job,view,control}:Props){
   const {items,current,doc,data,error,busy,act,stream}=flow
   const [drawer,showRail]=useState(false),[compactMenu,showCompactMenu]=useState(false)
   const log=useRef<HTMLDivElement>(null)
@@ -206,9 +206,9 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
     more={()=>rail.refresh(rail.list.visibility,true)} settings={()=>settings('models')}/>
   return <FigureChannel.Provider value={channel}>
     {task&&doc&&<ViewportHost key={task.key} job={task} visible={inspecting} onEnter={()=>enter(true)}
-      publish={flow.publish} seq={doc.seq} hash={doc.hash} done={done}/>}
+      publish={flow.publish} seq={doc.seq} hash={doc.hash} done={done} change={change}/>}
     <div className="report-shell" data-report aria-busy={busy||!data} inert={inspecting}>
-    <TopBar mode="report" change={workbench} activity={activity}
+    {active&&!inspecting&&<TopBar mode="report" change={change} activity={activity}
       rail={narrow?{count:items.filter(t=>!t.hidden).length,open:()=>showRail(true)}:undefined}>
       {narrow&&<strong className="rp-title">{current?.status==='active'?current.title:current?'未命名报告':'我的报告'}</strong>}
       {job&&activity==='running'?<div className="job-bar"><JobStatus job={job}/><StopCalculation job={job} key={job.id} control={control}/></div>:
@@ -243,7 +243,7 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
       </div>}
       {current&&<Export preferences={preferences} doc={doc} disabled={busy||!session||!doc||home||flow.sweepBusy||!!head||!!current.hidden||!!current.health&&current.health!=='ok'}
         reason={current.health&&current.health!=='ok'?'报告日志异常，无法导出':home?'报告暂无内容':undefined}/>}
-    </TopBar>
+    </TopBar>}
     {!narrow?sidebar:drawer&&<Drawer side="left" label="我的报告" close={()=>showRail(false)}>{sidebar}</Drawer>}
     <div className={home?'rp-body':'rp-body rp-reading'}>
       {job?.controlError&&<div className="rp-alert" role="alert">{job.controlError}</div>}

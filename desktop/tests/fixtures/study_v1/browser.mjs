@@ -1,0 +1,401 @@
+// Run with Node after pnpm run build. Recycle the printed profile after Chrome exits.
+import {spawn} from 'node:child_process'
+import {readFile,writeFile,mkdir,mkdtemp} from 'node:fs/promises'
+import {createServer} from 'node:http'
+import {fileURLToPath} from 'node:url'
+import {setTimeout as delay} from 'node:timers/promises'
+import {resolve,extname} from 'node:path'
+import assert from 'node:assert/strict'
+import {fixtures} from './mock.mjs'
+
+const desktop=fileURLToPath(new URL('../../../',import.meta.url))
+const evidence=resolve(desktop,'tmp/p6-views')
+await mkdir(evidence,{recursive:true})
+const profile=await mkdtemp(resolve(desktop,'tmp/p6-chrome-'))
+console.log('profile',profile)
+const web=createServer(async(req,res)=>{
+  const path=req.url==='/'?'index.html':req.url.slice(1)
+  if(!/^(index\.html|assets\/[-a-zA-Z0-9_.]+)$/.test(path)){res.writeHead(404);res.end();return}
+  try{
+    const data=await readFile(resolve(desktop,'dist',path))
+    res.writeHead(200,{'Content-Type':{'.js':'application/javascript','.css':'text/css','.html':'text/html','.svg':'image/svg+xml'}[extname(path)]})
+    res.end(data)
+  }catch{res.writeHead(404);res.end()}
+})
+await new Promise(done=>web.listen(0,'127.0.0.1',done))
+const url='http://127.0.0.1:'+web.address().port+'/'
+const child=spawn(process.env.CHROME_PATH??'C:/Program Files/Google/Chrome/Application/chrome.exe',[
+  '--headless=new','--disable-background-networking','--disable-default-apps','--disable-sync','--disable-component-update',
+  '--disable-extensions','--no-first-run','--no-default-browser-check','--no-proxy-server','--disable-breakpad',
+  '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0',
+  '--user-data-dir='+profile,'about:blank'],{windowsHide:true,stdio:'ignore'})
+const closed=new Promise(done=>child.on('exit',done))
+const errors=[],checks=[]
+let ws,send
+try{
+  let port
+  for(let i=0;!port&&i<100;i++){
+    await delay(100)
+    try{port=(await readFile(resolve(profile,'DevToolsActivePort'),'utf8')).split('\n')[0].trim()}catch{}
+  }
+  assert.ok(port,'Chrome did not start')
+  const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json()
+  ws=new WebSocket(pages.find(p=>p.type==='page').webSocketDebuggerUrl)
+  await new Promise((ok,no)=>{ws.onopen=ok;ws.onerror=no})
+  const pending=new Map()
+  let next=0
+  ws.onmessage=({data})=>{
+    const frame=JSON.parse(data)
+    if(frame.method==='Runtime.exceptionThrown')errors.push(frame.params.exceptionDetails.exception?.description??frame.params.exceptionDetails.text)
+    if(frame.method==='Runtime.consoleAPICalled'&&frame.params.type==='error')errors.push(frame.params.args.map(a=>a.description??a.value).join(' '))
+    pending.get(frame.id)?.(frame);pending.delete(frame.id)
+  }
+  send=(method,params={})=>new Promise((ok,no)=>{
+    const id=++next
+    pending.set(id,f=>f.error?no(Error(f.error.message)):ok(f.result))
+    ws.send(JSON.stringify({id,method,params}))
+  })
+  const evaluate=async expression=>{
+    const {result,exceptionDetails}=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true})
+    if(exceptionDetails)throw Error(result.description??exceptionDetails.text)
+    return result.value
+  }
+  await send('Page.enable');await send('Runtime.enable')
+  await send('Page.addScriptToEvaluateOnNewDocument',{source:'('+install.toString()+')('+JSON.stringify(fixtures())+')'})
+  const until=async expression=>{
+    for(let i=0;i<80;i++){
+      if(await evaluate('Boolean('+expression+')'))return
+      await delay(70)
+    }
+    throw Error('Waiting for '+expression+' · '+await evaluate('document.body.innerText.slice(-650)'))
+  }
+  const click=async (name,scope='document')=>{
+    const query='button('+JSON.stringify(name)+','+scope+')'
+    await until(query+' && !'+query+'.disabled')
+    await evaluate(query+'.focus();'+query+'.click();true')
+    await delay(100)
+  }
+  const shot=async (name,check=true)=>{
+    await delay(120)
+    await evaluate("Promise.allSettled(document.getAnimations().filter(a=>a.animationName==='st-slide').map(a=>a.finished)).then(()=>true)")
+    const dimensions=await evaluate('measure()')
+    console.log(name,JSON.stringify(dimensions.geometry),dimensions.problems)
+    const {data}=await send('Page.captureScreenshot',{format:'png'})
+    await writeFile(resolve(evidence,name+'.png'),Buffer.from(data,'base64'))
+    checks.push({name,...dimensions})
+    if(check)assert.deepEqual(dimensions.problems,[])
+  }
+  for(const [width,height] of [[940,610],[1300,760]]){
+    await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false})
+    await send('Page.navigate',{url})
+    await delay(400)
+    await until("typeof button==='function' && button('选型与优化') && window.calls.some(c=>c.name==='study')")
+    await shot(width+'-report')
+    await click('选型与优化')
+    await until("visible('.st-plot svg')")
+    await shot(width+'-pareto')
+    await click('快速选型')
+    assert.equal(await evaluate("calls.some(c=>c.name==='preview')"),false)
+    await click('带入工作台')
+    await until("visible('[name=T_in_hot_K]')?.value==='420'")
+    const cold=await evaluate("calls.filter(c=>c.name==='preview'||c.args?.request?.task?.kind==='seed').map(c=>[c.name,c.args.revision??c.args.request.task.base.revision])")
+    assert.deepEqual(cold,[['preview',cold[0][1]],['study',cold[0][1]]])
+    await shot(width+'-cold-seed')
+    await click('多目标优化')
+    await evaluate("visible('[data-point=\"2\"]').dispatchEvent(new MouseEvent('click',{bubbles:true}));true")
+    await until("visible('.st-overlap')")
+    assert.equal(await evaluate("document.querySelectorAll('.st-overlap>button').length"),2)
+    await shot(width+'-overlap')
+    await click('关闭')
+    await click('取整精网格')
+    await until("!visible('[data-point=\"4\"]')")
+    await evaluate("visible('[data-point]').dispatchEvent(new MouseEvent('click',{bubbles:true}));true")
+    await until("visible('.st-detail select')")
+    assert.equal(await evaluate("!!button('导出 nTop 逆向包')"),false)
+    await evaluate("visible('[aria-label=关闭候选详情]').click();true")
+    await click('原始粗网格')
+    await evaluate("visible('[data-point]')?.focus();true")
+    await send('Input.dispatchKeyEvent',{type:'keyDown',key:'ArrowRight',code:'ArrowRight'})
+    await until("document.activeElement.dataset.point==='2'")
+    await shot(width+'-hover')
+    await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter'})
+    await until("button('导出 nTop 逆向包')")
+    await shot(width+'-candidate')
+    await click('导出 nTop 逆向包')
+    await until("button('选择文件夹并保存') && !button('选择文件夹并保存').disabled")
+    await shot(width+'-ntop')
+    const footer=await evaluate("visible('.st-actions').getBoundingClientRect().bottom")
+    await evaluate("visible('.st-export .st-scroll').scrollTop=10000")
+    await shot(width+'-ntop-checklist')
+    assert.equal(await evaluate("visible('.st-actions').getBoundingClientRect().bottom"),footer)
+    await evaluate("visible('.st-export .st-scroll').scrollTop=0")
+    await evaluate("inputValue(visible('.st-sampling input'),'999999');true")
+    await until("button('选择文件夹并保存').disabled")
+    await evaluate("inputValue(visible('.st-sampling input'),'31');true")
+    await until("previews.includes(31)")
+    await evaluate("inputValue(visible('.st-sampling input'),'33');inputValue(visible('.st-sampling input'),'32');true")
+    await delay(330)
+    assert.equal(await evaluate("button('选择文件夹并保存').disabled"),true)
+    await until("!button('选择文件夹并保存').disabled")
+    assert.deepEqual(await evaluate('previews'),[20,31,32])
+    await click('选择文件夹并保存')
+    await until("document.body.innerText.includes('已取消选择')")
+    await click('选择文件夹并保存')
+    await until("button('在文件夹中显示')")
+    await shot(width+'-receipt')
+    await click('在文件夹中显示');await click('完成')
+    assert.equal(await evaluate("document.activeElement.innerText"),'导出 nTop 逆向包')
+    await evaluate('window.holdLoad=true')
+    await click('载入到工作台')
+    await until('window.releaseLoad')
+    await evaluate("visible('[aria-label=关闭候选详情]').click();true")
+    await click('报告')
+    await evaluate('releaseLoad()')
+    await until("!visible('.st-global')")
+    assert.equal(await evaluate("button('报告').getAttribute('aria-pressed')"),'true')
+    assert.equal(await evaluate("calls.some(c=>c.name==='apply_preview')"),false)
+    await click('选型与优化')
+    await evaluate("visible('[data-point]').dispatchEvent(new MouseEvent('click',{bubbles:true}));true")
+    await click('载入到工作台')
+    await until("button('退出并恢复草稿')")
+    await shot(width+'-locked')
+    await click('退出并恢复草稿')
+    await until("visible('.project')")
+    await shot(width+'-workbench')
+    if(width===940)await click('检查器')
+    await until("visible('.counts input') && !visible('.counts input').disabled")
+    await evaluate("inputValue(visible('.counts input'),'27')")
+    if(width===940)await evaluate("visible('[aria-label=收起面板]').click()")
+    await delay(380)
+    await click('选型与优化')
+    if(await evaluate("!!visible('.st-detail')"))await evaluate("visible('[aria-label=关闭候选详情]').click();true")
+    await click('研究记录');await shot(width+'-history')
+    await evaluate("visible('.st-modal-head button').click();true")
+    await click('快速选型')
+    await click('带入工作台')
+    await until("visible('[name=T_in_hot_K]')?.value==='420'")
+    await evaluate("for(const name of ['Q_W','dp_hot','dp_cold'])inputValue(visible('[name='+name+']'),'5')")
+    await shot(width+'-quick')
+    await click('开始选型')
+    await until("visible('.st-bar button.stop-action')")
+    await shot(width+'-running')
+    await click('报告')
+    await until("visible('.st-global')")
+    await shot(width+'-global')
+    await click('返回任务')
+    await click('停止')
+    await until("!visible('.st-bar button.stop-action')")
+    assert.match(await evaluate("visible('.st-bar strong').innerText"),/已取消/)
+    await click('多目标优化')
+    await click('带入工作台基准')
+    await until("visible('[name=topology]')")
+    await shot(width+'-optimization')
+    assert.equal(await evaluate("calls.some(c=>['simulate','describe','report_send'].includes(c.name))"),false)
+    assert.equal(await evaluate("calls.filter(c=>c.name==='ntop_reveal').length"),1)
+    assert.equal(await evaluate("calls.find(c=>c.args?.request?.task?.kind==='quick').args.request.task.based_on_sha256"),'d'.repeat(64))
+    await evaluate("window.editable=true;visible('[data-point]').dispatchEvent(new MouseEvent('click',{bubbles:true}));true")
+    await click('载入到工作台')
+    await until("button('替换草稿')")
+    await shot(width+'-dirty')
+    await click('取消')
+    await click('载入到工作台')
+    await click('替换草稿')
+    await until("visible('.project')?.innerText.includes('已核验构型')")
+    assert.equal(await evaluate("calls.some(c=>c.name==='simulate')"),false)
+    if(width===940)await evaluate("visible('.history-trigger').click()")
+    await until("visible('[data-run=\"1\"]')")
+    await evaluate("visible('[data-run=\"1\"]').click()")
+    await until("visible('.result-view canvas')")
+    await shot(width+'-selected-run')
+    if(width===940)await click('检查器')
+    await until("visible('[data-export-ntop]')&&!visible('[data-export-ntop]').disabled")
+    await evaluate("visible('[data-export-ntop]').click()")
+    await until("visible('.st-sampling input:nth-last-child(1)')")
+    await shot(width+'-2d-depth')
+    await evaluate("inputValue(visible('.st-sampling label:last-child input'),'30')")
+    await until("!button('选择文件夹并保存').disabled")
+    assert.deepEqual(await evaluate("calls.filter(c=>c.args?.request?.task?.kind==='preview').at(-1).args.request.task.source"),fixtures().preview.stamp.source)
+    await click('关闭')
+    if(width===940)await evaluate("visible('[aria-label=收起面板]').click()")
+    await click('选型与优化')
+    if(await evaluate("!!visible('.st-detail')"))await evaluate("visible('[aria-label=关闭候选详情]').click();true")
+    await click('快速选型')
+    assert.equal(await evaluate("visible('[name=Q_W]').value"),'5')
+    await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',modifiers:2})
+    await click('工作台')
+    await until("visible('.result-view canvas')")
+    assert.equal(await evaluate("calls.filter(c=>c.name==='describe').length"),1)
+    assert.equal(await evaluate("calls.filter(c=>c.name==='simulate').length"),0)
+    await evaluate("window.nextQuick=true")
+    await click('选型与优化')
+    await click('开始选型')
+    await until("visible('.st-results tbody tr')")
+    await shot(width+'-ranking')
+    await evaluate("visible('.st-results tbody tr:nth-child(2) button').click()")
+    await until("button('直接 3D 复核（选中行）')")
+    await shot(width+'-screening')
+    await click('直接 3D 复核（选中行）')
+    await until("calls.some(c=>c.args?.request?.task?.kind==='quick_verify')")
+    assert.equal(await evaluate("calls.find(c=>c.args?.request?.task?.kind==='quick_verify').args.request.task.key.index"),2)
+    await until("!visible('.st-detail')")
+    await click('工作台')
+    await evaluate('startActive()')
+    await click('选型与优化')
+    await until("button('暂停')")
+    await click('返回任务')
+    await shot(width+'-recovered')
+    await click('暂停')
+    await until("button('继续优化')")
+    await shot(width+'-paused')
+    await click('继续优化')
+    await until("calls.some(c=>c.args?.request?.task?.kind==='resume')")
+    assert.deepEqual(await evaluate("calls.find(c=>c.args?.request?.task?.kind==='resume').args.request.task.ref"),fixtures().view.ref)
+  }
+  assert.deepEqual(errors,[])
+  console.log('PASS',checks.length)
+}finally{
+  if(errors.length)console.error(errors.slice(0,5))
+  await writeFile(resolve(evidence,'rects.json'),JSON.stringify({checks,errors},null,2))
+  if(ws?.readyState===1)ws.send(JSON.stringify({id:100000,method:'Browser.close'}))
+  await Promise.race([closed,delay(3000)])
+  ws?.close();web.close()
+}
+
+function install(m){
+  const w=window
+  const calls=w.calls=[],previews=w.previews=[]
+  w.__TM1_WORKSPACE__='study-browser'
+  const ok=data=>({v:1,ok:true,data})
+  let saved=0,active=null
+  const statuses=new Map()
+  let studyView=m.view
+  w.startActive=()=>{
+    active={request_id:crypto.randomUUID(),job_id:crypto.randomUUID()}
+    statuses.set(active.job_id,{...m.snap,job:active,state:'running',progress:m.progress})
+  }
+  const row={...m.preview.stamp.source,root_job_id:m.preview.stamp.source.job_id,number:1,label:'已选历史 · 较早结果',state:'completed',
+    dimension:2,topology:'Gyroid',hidden:false,actual_shape:[2,2],fluid_A:'air',fluid_B:'air',same_build:true,
+    eligibility:{physical:'passed',applicability:'passed',design:'eligible'},converged:true,nu_only_applicability:false,Q:{value:20,unit:'W/m',status:'valid'}}
+  const grid={dimension:2,domain_m:[0.182,0.042],actual_shape:[2,2],requested_shape:[2,2],cell_count:4,ports:[],warnings:[],errors:[],
+    axes:{x:{edges:[0,0.091,0.182],breaks:[]},y:{edges:[0,0.021,0.042],breaks:[]}}}
+  const metrics=Object.fromEntries(['Q','T_out_A','T_out_B','dP_A','dP_B','energy_imbalance_rel'].map(k=>[k,row.Q]))
+  w.__TAURI_INTERNALS__={transformCallback:()=>1,invoke:async(name,args)=>{
+    calls.push({name,args})
+    const request=args?.request
+    if(name==='connect')return {generation:4,workspace_id:w.__TM1_WORKSPACE__,workspace_mode:'test',cases:m.templates,hello:{package_version:'test',native_libraries:[]}}
+    if(name==='history_list')return {index_revision:1,next_cursor:null,items:args.visibility==='hidden'?[]:
+      [{...row,number:2,job_id:m.job.job_id,root_job_id:m.job.job_id,label:'较新结果'},row],total:args.visibility==='hidden'?0:2}
+    if(name==='history_open')return {item:row,job_id:row.job_id,result_id:row.result_id,grid,config:m.templates[0].config,resolved:m.templates[0].config,warnings:[]}
+    if(name==='describe')return {metrics,inletsK:[600,300],requirements:{physical:true,applicability:true},converged:true,status:'eligible',
+      nuOnlyApplicability:false,descriptor:{format:'tm1.field-block/0',cell_shape:[2,2],byte_length:144,job_id:row.job_id,result_id:row.result_id,resource_id:'field'}}
+    if(name==='fields')return new Float64Array([...grid.axes.x.edges,...grid.axes.y.edges,...Array.from({length:12},(_,i)=>310+i)]).buffer
+    if(name==='report_threads')return {items:[],rebuilt:false}
+    if(name==='report_settings')return {active:'',services:[]}
+    if(name==='report_memory_read')return {enabled:false,content:{length:0}}
+    if(name==='preview')return {revision:args.revision,config:args.config,resolved:args.config,report:{warnings:[]},
+      grid:{dimension:2,domain_m:[0.182,0.042],actual_shape:[2,2],requested_shape:[2,2],cell_count:4,ports:[],warnings:[],errors:[],
+        axes:{x:{edges:[0,0.091,0.182],breaks:[]},y:{edges:[0,0.021,0.042],breaks:[]}}}}
+    if(name==='ntop_reveal')return ok({shown:true})
+    if(name==='ntop_save'){
+      if(!saved++)return ok(null)
+      const job={request_id:request.request_id,job_id:crypto.randomUUID()}
+      const frame={...m.snap,job,kind:'export',state:'publishing',actions:[]}
+      statuses.set(job.job_id,{...frame,state:'completed',seq:2,settled:true,result:{type:'export',value:{...m.receipt,request_id:job.request_id}}})
+      return ok(frame)
+    }
+    if(name!=='study')return null
+    const {op,key,task}=request
+    if(op==='caps')return ok({...m.caps,active,owner:active?'study':'idle'})
+    if(op==='list')return ok({items:[{...m.item,study_id:crypto.randomUUID(),integrity:'invalid',label_zh:'损坏记录'},m.item],next_cursor:null})
+    if(op==='open')return ok(studyView)
+    if(op==='detail'){
+      const quick=studyView.item.family==='quick'
+      const selection=quick?{...m.pick,key,condition_id:'1',grid:'screening',variant:'screening'}:{...m.pick,key}
+      const row=studyView.rows.items.find(r=>r.key.index===key.index)
+      return ok({...m.detail,row:quick?row:{...row,rank:null},
+        metrics:[{...m.detail.metrics[0],grid:selection.grid,variant:selection.variant,condition_id:selection.condition_id}],
+        choices:[{...m.detail.choices[0],pick:selection}]})
+    }
+    if(op==='control'){
+      active=null
+      const pause=request.action==='pause'
+      if(pause)studyView={...m.view,item:{...m.item,state:'paused'},attempt_state:'paused',can_resume:true,
+        attempts:m.view.attempts.map(a=>({...a,state:'paused'}))}
+      const frame={...statuses.get(request.job.job_id),state:pause?'paused':'cancelled',settled:true,seq:5,actions:[],
+        pause_requested:pause,cancel_requested:!pause,
+        result:pause?{type:'record',item:studyView.item}:null}
+      statuses.set(request.job.job_id,frame)
+      return ok(frame)
+    }
+    if(op==='status')return ok(statuses.get(request.job.job_id))
+    if(op==='submit'){
+      const job={request_id:request.request_id,job_id:crypto.randomUUID()}
+      const done=value=>ok({...m.snap,actions:[],kind:task.kind,job,state:'completed',settled:true,result:{type:task.kind,value}})
+      if(task.kind==='resume'||task.kind==='quick_verify'||w.nextQuick&&task.kind==='quick'){
+        if(task.kind==='resume')studyView=m.view
+        if(task.kind==='quick')studyView={...m.view,item:{...m.item,mode:null,family:'quick',label_zh:'工况一 · 长工况名与构型结果'.repeat(7)},
+          attempts:m.view.attempts.map(a=>({...a,kind:'quick'})),
+          axes:null,points:[],front_order:[],verified_order:[],search:null,track:null,conditions:['1'],input:task,
+          rows:{items:m.rows.map((r,i)=>({...r,volume_m3:i===2?1.01234567e-123:r.volume_m3,
+            mark:{...r.mark,check:'not_run',recommended:false,formal_front:false,formal_eligible:null}})),next_cursor:null}}
+        return ok({...m.snap,actions:[],kind:task.kind,job,state:'completed',settled:true,result:{type:'record',item:studyView.item}})
+      }
+      if(task.kind==='load'&&w.holdLoad){
+        w.holdLoad=false
+        await new Promise(resolve=>{w.releaseLoad=resolve})
+      }
+      if(task.kind==='load')return done({...m.load,...(w.editable?{mode:'editable',config:m.templates[0].config,shape:[2,2,1]}:{}),
+        base_revision:task.base.revision,source:{...m.load.source,pick:task.pick}})
+      if(task.kind==='seed')return done({...m.seed,base_revision:task.base.revision})
+      if(task.kind==='preview'){
+        const {source,sample}=task
+        previews.push(sample.counts[0])
+        if(sample.counts[0]===31)await new Promise(done=>setTimeout(done,700))
+        if(source.kind==='run')return done({...m.preview,sample,point_count:sample.counts.reduce((a,b)=>a*b)})
+        return done({...m.preview,sample,dimension:3,depth_source:'archive',point_count:sample.counts.reduce((a,b)=>a*b),
+          ranges_mm:[[2.5,97.5],[2,38],[3.75,26.25]],stamp:{...m.preview.stamp,source}})
+      }
+      active=job
+      const frame={...m.snap,job,kind:task.kind,state:'running',actions:['cancel'],progress:m.progress}
+      statuses.set(job.job_id,frame)
+      return ok(frame)
+    }
+    return ok(null)
+  }}
+  const all=(selector,root=document)=>Array.from(root.querySelectorAll(selector)).filter(e=>e.getClientRects().length)
+  w.visible=selector=>all(selector)[0]
+  w.button=(name,root=document)=>all('button',root).find(e=>e.innerText.trim()===name)
+  w.inputValue=(el,value)=>{
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,value)
+    el.dispatchEvent(new Event('input',{bubbles:true}))
+  }
+  w.measure=()=>{
+    const d=document.documentElement,problems=[]
+    if(d.scrollWidth>d.clientWidth||d.scrollHeight>d.clientHeight)problems.push('document overflow')
+    const rect=e=>{const {x,y,width,height}=e.getBoundingClientRect();return [x,y,width,height].map(Math.round)}
+    const controls=all('.mode-switch button,.app-bar>button,.st-nav button,.st-submit button,.st-bar button,.st-actions button,.st-modal-head button,.bar-more>button')
+    const entries=controls.map(e=>[e.innerText||e.ariaLabel,...rect(e)])
+    if(controls.filter(e=>e.closest('.mode-switch')).length!==3)problems.push('tab count')
+    for(const [i,[label,x,y,width,height]] of entries.entries()){
+      if(x<0||y<0||x+width>innerWidth+1||y+height>innerHeight+1)problems.push('outside '+label)
+      for(const [j,[other,a,b,c,h]] of entries.entries()){
+        if(j<=i||controls[i].closest('dialog')!==controls[j].closest('dialog'))continue
+        if(Math.min(a+c,x+width)>Math.max(a,x)&&Math.min(b+h,y+height)>Math.max(b,y))problems.push(label+' intersects '+other)
+      }
+    }
+    const geometry=Object.fromEntries(['.app-bar','.st-body','.st-form','.st-output','.st-detail','.st-export','.st-actions','.st-plot','.st-tooltip'].flatMap(k=>w.visible(k)?[[k,rect(w.visible(k))]]:[]))
+    if(geometry['.app-bar']?.[3]!==48)problems.push('bar height')
+    for(const name of ['.st-body','.st-detail','.st-export','.st-actions']){
+      if(!geometry[name])continue
+      const [x,y,width,height]=geometry[name]
+      if(x<0||y<0||x+width>innerWidth+1||y+height>innerHeight+1)problems.push('outside '+name)
+    }
+    if(geometry['.st-tooltip']){
+      const [x,y,width,height]=geometry['.st-tooltip'],[left,top,dx,dy]=geometry['.st-plot']
+      if(x<left||x+width>left+dx||y<top||y+height>top+dy)problems.push('tooltip bounds')
+    }
+    for(const e of all('.st-form,.st-grid,.st-scroll,.st-actions,.st-body,.st-modal,.app-bar,.st-nav,.st-bar,.st-results'))
+      if(e.scrollWidth>e.clientWidth+1)problems.push(e.className+' overflow '+(e.scrollWidth-e.clientWidth))
+    return {window:[innerWidth,innerHeight],geometry,entries,problems}
+  }
+}

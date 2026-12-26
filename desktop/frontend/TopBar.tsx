@@ -1,11 +1,11 @@
 import type {ReactNode} from 'react'
-import {FileText,History,LoaderCircle,PanelsTopLeft} from 'lucide-react'
+import {ChartScatter,FileText,History,LoaderCircle,PanelsTopLeft} from 'lucide-react'
 import emblem from './assets/sjtu-emblem.svg'
 import type {AppMode} from './data'
 
 type Props = {
-  mode:AppMode
-  change:()=>void
+  mode:AppMode|'inspection'
+  change:(next:AppMode)=>void
   rail?:{count:number;open:()=>void}
   activity?:'running'|'paused'|'reading'
   children?:ReactNode
@@ -23,13 +23,14 @@ export function TopBar({mode,change,rail,activity,children}:Props){
       <img className="brand" src={emblem} alt="SJTU"/><b>SJTU-TPMSHX</b>
     </div>
     <div className="mode-switch" role="group" aria-label="工作模式">
-      <button data-mode="report" aria-pressed={report} onClick={()=>{if(!report)change()}}><FileText/>报告</button>
-      <button data-mode="workbench" aria-pressed={!report} onClick={()=>{if(report)change()}} title={hint}>
+      <button data-mode="report" aria-pressed={report} onClick={()=>{if(mode!=='report')change('report')}}><FileText/>报告</button>
+      <button data-mode="workbench" aria-pressed={mode==='workbench'} onClick={()=>{if(mode!=='workbench')change('workbench')}} title={hint}>
         <PanelsTopLeft/>工作台
-        {report&&activity&&<span className="activity" data-activity={activity} aria-label={hint}>
+        {mode!=='workbench'&&activity&&<span className="activity" data-activity={activity} aria-label={hint}>
           {activity==='running'?<LoaderCircle/>:null}
         </span>}
       </button>
+      <button data-mode="study" aria-pressed={mode==='study'} onClick={()=>{if(mode!=='study')change('study')}}><ChartScatter/>选型与优化</button>
     </div>
     {children}
   </header>

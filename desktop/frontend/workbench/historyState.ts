@@ -30,6 +30,7 @@ export function historySource(row:Entry,config:Case): Source {
 }
 export function submissionSource(source:Source,c:Case) {
   const {kind,label}=source
+  if(kind==='study')return {kind,label,pick:source.pick,config_sha256:source.config_sha256}
   if(kind==='history')return {kind,label,number:source.number}
   if(kind==='file')return {kind,label}
   const changed=(source.baseline.solver.Nz>1)!==(c.solver.Nz>1)
