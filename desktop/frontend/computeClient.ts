@@ -19,6 +19,13 @@ export async function compute(request:Request={action:'read'}){
     throw Error('计算线程设置与本机可用资源不符，请重新读取。')
   return v
 }
+type Estimate={effective_threads:number;max_threads:number;mode:'auto'|'manual'}
+export async function previewThreads(cellCount:number,dimension:number){
+  const result=await call<Estimate>('compute_settings',{request:{action:'preview',cell_count:cellCount,dimension}})
+  if(!positive(result.effective_threads)||!positive(result.max_threads)||result.effective_threads>result.max_threads||
+      !['auto','manual'].includes(result.mode))throw Error('无法核对预计线程数。')
+  return result
+}
 const stages={preparing:'预检',solving:'求解中',writing:'写入结果',completed:'已完成',paused:'已暂停',cancelled:'已取消',failed:'未完成'}
 type Runtime={
   job_id:string;attempt_no:number;result_id?:string;mode:'manual'|'auto';cpu_limit:number;effective_threads?:number

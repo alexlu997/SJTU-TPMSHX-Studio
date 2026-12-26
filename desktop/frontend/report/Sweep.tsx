@@ -48,8 +48,9 @@ export function Sweep({proposed,approved,card,runtime,reading,sources,focus,insp
   const is3d=proposed.points.some(p=>p.actual_shape.length===3)
   const doneCount=live?.points.filter(p=>p.state==='completed').length??0
   const checked=reading?.view?.points.filter(p=>p.status==='verified').length??0
-  const disabled=locked||flow.busy||flow.sweepBusy||!!flow.card||!!flow.sweepCard
-  return <section className="rp-sweep" data-sweep={proposed.sweep_id} data-sources={sources.map(s=>s.seq).join(' ')}
+  const rechecking=reading?.checking||reading?.view&&reading.view.key.hash!==flow.doc?.hash
+  const disabled=!!rechecking||locked||flow.busy||flow.sweepBusy||!!flow.card||!!flow.sweepCard
+  return <section tabIndex={-1} className="rp-sweep" data-sweep={proposed.sweep_id} data-sources={sources.map(s=>s.seq).join(' ')}
     data-sweep-phase={approved?(running?'running':'done'):'proposed'}>
     <div className="rp-heading">
       <h3>参数扫描 · {proposed.base_label} · {proposed.parameter_label}</h3>
@@ -88,7 +89,7 @@ export function Sweep({proposed,approved,card,runtime,reading,sources,focus,insp
           <option value="continue_on_error">跳过失败点继续后续点</option>
         </select>
       </label>
-      {card&&<ComputeLimit/>}
+      {card&&<ComputeLimit shape={proposed.points.every(p=>p.actual_shape.join()===proposed.points[0].actual_shape.join())?proposed.points[0].actual_shape:undefined}/>}
       <small>批量扫描强制人工审批，不会随「自动求解」跳过。</small>
     </div>}
 
@@ -100,8 +101,9 @@ export function Sweep({proposed,approved,card,runtime,reading,sources,focus,insp
     {live?.message&&<p className="rp-sweep-note" role="status">{live.message}</p>}
     {!approved&&!card&&!flow.busy&&<p className="rp-sweep-note">此扫描计划已过期或失效，请重新提出扫描条件。</p>}
 
+    {rechecking&&<p role="status">正在重新核验点位，下方为上次核验结果。</p>}
     {approved?<>{reading?.error?<div role="alert">{reading.error} <button onClick={()=>retry()}>重新核验</button></div>:
-      reading?.view?<SweepCharts key={reading.view.view_digest} view={reading.view} focus={focus} sources={sources}
+      reading?.view?<SweepCharts key={proposed.sweep_id} view={reading.view} focus={focus} sources={sources}
         preferences={preferences} retry={retry} inspect={inspect} disabled={disabled} canChat={canChat} flow={flow}/>:
         <p role="status">正在复核 {approved.selected_indices.length} 个点位…</p>}
     </>:<div className="rp-sweep-table-wrap">

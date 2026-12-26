@@ -23,7 +23,8 @@ function makeTable(name:ColorMap){
   return {bytes,css,gradient:`linear-gradient(to top in srgb,${ramp})`,preview:`linear-gradient(to right in srgb,${ramp})`}
 }
 export const tables=Object.fromEntries(maps.map(name=>[name,makeTable(name)])) as Record<ColorMap,ReturnType<typeof makeTable>>
-export function colorIndex(value:number,[lo,hi]:Limits){
+export function colorIndex(value:number,limits:Limits){
+  const lo=limits[0],hi=limits[1]
   return hi===lo?128:Math.round(255*Math.min(1,Math.max(0,(value-lo)/(hi-lo))))
 }
 export function extent(values:Float64Array):Limits{

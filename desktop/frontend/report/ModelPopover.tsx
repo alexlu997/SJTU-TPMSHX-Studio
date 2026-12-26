@@ -1,4 +1,5 @@
 import {useEffect,useLayoutEffect,useRef,useState,type CSSProperties} from 'react'
+import {effortCommit} from './effort'
 import {Check,ChevronDown,ChevronLeft,ChevronRight,Settings2} from 'lucide-react'
 import {
   effortProfile,isModelReasoning,needsResponsesProtocol,resolveEffort,
@@ -10,7 +11,7 @@ type Props={
   busy:boolean
   docId?:string
   settings:()=>void
-  choose:(service:Service)=>Promise<void>
+  choose:(service:Service)=>Promise<boolean>
 }
 
 export function ModelPopover({data,busy,docId,settings,choose}:Props){
@@ -18,10 +19,12 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
   const service=current?.service
   const ready=!!current?.mask&&!!service?.model
   const activeModel=service?.models.find(m=>m.id===service.model)
-  const showEffort=ready&&isModelReasoning(service,activeModel)
+  const capability=data?.tool_capability
+  const restricted=capability?.allowed===false
+  const showEffort=ready&&!restricted&&isModelReasoning(service,activeModel)
   const profile=showEffort&&service?effortProfile(service.provider_id,service.protocol,service.model):undefined
   const resolved=profile?resolveEffort(profile,activeModel?.reasoning_effort):undefined
-  const protocolIssue=ready&&needsResponsesProtocol(service,activeModel)
+  const protocolIssue=!capability&&ready&&needsResponsesProtocol(service,activeModel)
 
   const [open,setOpen]=useState(false)
   const [view,setView]=useState<'effort'|'models'>('effort')
@@ -31,14 +34,20 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
 
   const triggerRef=useRef<HTMLButtonElement>(null)
   const popoverRef=useRef<HTMLDivElement>(null)
+  const [commit]=useState(effortCommit)
   const draggingRef=useRef(false)
   const latestIdxRef=useRef<number>(resolved?.index??0)
 
-  useEffect(()=>{
+  function rollback(){
+    commit.cancel()
+    draggingRef.current=false;setDragging(false)
     const idx=resolved?.index??0
-    setPreviewIdx(idx)
-    latestIdxRef.current=idx
-  },[service?.provider_id,service?.model,service?.protocol,activeModel?.reasoning_effort,resolved?.index])
+    latestIdxRef.current=idx;setPreviewIdx(idx)
+  }
+  useLayoutEffect(()=>{
+    rollback()
+    return commit.cancel
+  },[service?.provider_id,service?.model,service?.protocol,activeModel?.reasoning_effort,resolved?.index,docId,open,view,restricted])
 
   useEffect(()=>{
     setOpen(false)
@@ -100,17 +109,18 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
   const stops=profile?.stops??[]
   const clampedIdx=stops.length?Math.max(0,Math.min(previewIdx,stops.length-1)):0
   const previewStop=stops[clampedIdx]
-  const displayStop=resolved?.stop
+  const displayStop=resolved?.specified?resolved.stop:undefined
   const ratio=stops.length>1?clampedIdx/(stops.length-1):0
 
-  function commitEffort(idx:number){
+  function commitEffort(idx:number,immediate=false){
+    commit.cancel()
     if(!service||!profile)return
     const stop=profile.stops[idx]
     if(!stop)return
     const changed=activeModel?.reasoning_effort!==stop.value||!resolved?.specified
     if(!changed)return
     const models=service.models.map(m=>m.id===service.model?{...m,reasoning:true,reasoning_effort:stop.value as ReasoningEffort}:m)
-    void choose({...service,models})
+    commit.submit(()=>choose({...service,models}),rollback,immediate)
   }
 
   const configuredProviders=(data?.services??[]).filter(p=>p.mask&&p.service.models.length>0)
@@ -124,12 +134,16 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
       onClick={()=>setOpen(v=>!v)}>
       <i/>
       <span className="rp-pill-name">{modelLabel}</span>
-      {displayStop&&<em className="rp-pill-effort" data-effort-label>{displayStop.short}</em>}
+      {restricted?<em className="rp-pill-effort">工具受限</em>:resolved&&<em className="rp-pill-effort" data-effort-label>{displayStop?.short??'未指定'}</em>}
       <ChevronDown className="rp-pill-chevron"/>
     </button>
     {open&&<div ref={popoverRef} className="rp-model-popover" data-model-popover data-view={view}
       role="dialog" aria-label={view==='effort'?'模型与思考强度':'切换模型'}
       style={pos?{left:pos.left,top:pos.top}:{visibility:'hidden'}}>
+      {restricted&&<p role="status" className="rp-effort-warn">
+        <span>{capability.reason||'当前模型不能使用工具'} {capability.fix_hint}</span>
+        <button onClick={()=>{setOpen(false);settings()}}>去设置</button>
+      </p>}
       {view==='effort'&&profile&&previewStop?<>
         <div className="rp-effort-head">
           <strong className="rp-effort-title" data-effort-title>{previewStop.label}</strong>
@@ -153,7 +167,7 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
             value={clampedIdx} disabled={busy}
             aria-label="思考强度" aria-valuetext={previewStop.label}
             onPointerDown={e=>{
-              draggingRef.current=true;setDragging(true)
+              commit.cancel();draggingRef.current=true;setDragging(true)
               try{e.currentTarget.setPointerCapture(e.pointerId)}catch{/* synthetic test event */}
             }}
             onChange={e=>{
@@ -163,17 +177,13 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
               if(!draggingRef.current)commitEffort(next)
             }}
             onPointerUp={()=>{
+              if(!draggingRef.current)return
               draggingRef.current=false
               setDragging(false)
-              commitEffort(latestIdxRef.current)
+              commitEffort(latestIdxRef.current,true)
             }}
-            onPointerCancel={()=>{
-              draggingRef.current=false
-              setDragging(false)
-              const fallback=resolved?.index??0
-              latestIdxRef.current=fallback
-              setPreviewIdx(fallback)
-            }}/>
+            onPointerCancel={rollback}
+            onLostPointerCapture={()=>{if(draggingRef.current)rollback()}}/>
         </div>
         <div className="rp-effort-scale" aria-hidden="true">
           <span>{stops[0].short}</span>
@@ -199,7 +209,7 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
               const active=s.provider_id===service.provider_id&&m.id===service.model
               return <button type="button" key={m.id}
                 className={active?'rp-model-option active':'rp-model-option'}
-                data-switch-model={`${s.provider_id}:${m.id}`}
+                disabled={busy} data-switch-model={`${s.provider_id}:${m.id}`}
                 aria-current={active?'true':undefined}
                 onClick={()=>{
                   setOpen(false)

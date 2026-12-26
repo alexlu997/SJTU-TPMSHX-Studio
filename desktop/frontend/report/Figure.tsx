@@ -57,7 +57,7 @@ function Picture({item,set,channel}:{item:FigureRecord;set:FactSet;channel:Chann
       <canvas ref={ref} width={0} height={0} style={{aspectRatio:item.width+'/'+item.height}}/>
       {status?<span role="status">{status}</span>:<Expand size={16}/>}
     </button>
-    <figcaption>{label} · {v.mode===3?(v.z_m===null?'二维':'z = '+Number((v.z_m*1000).toPrecision(5))+' mm'):['外表面','晶格','剖切'][v.mode]}
+    <figcaption>已生成图 · {label} · {v.mode===3?(v.z_m===null?'二维':'z = '+Number((v.z_m*1000).toPrecision(5))+' mm'):['外表面','晶格','剖切'][v.mode]}
       <span>{v.map} · 独立量程</span></figcaption>
   </>
 }
@@ -83,6 +83,7 @@ function Slot({set,column,channel,slice}:{set:FactSet;column:number;channel:Chan
   return <figure data-figure={column}>
     <div className="figure-options">
       <strong>#{run.number}</strong>
+      {item&&(['mode','quantity','phase','k'] as const).some(k=>view[k]!==item.view[k])&&<small>待生成设置</small>}
       <select aria-label="场图物理量" value={selected} onChange={e=>change({quantity:e.target.value as Quantity,phase:view.phase===2?0:view.phase})}>
         {Object.entries(quantities).map(([q,name])=><option value={q} key={q}>{name}</option>)}
       </select>
@@ -106,16 +107,15 @@ function Slot({set,column,channel,slice}:{set:FactSet;column:number;channel:Chan
   </figure>
 }
 
-export function Figures({set,target=1}:{set:FactSet;target?:number}){
+export function Figures({set,target=1,choose}:{set:FactSet;target?:number;choose?:(column:number)=>void}){
   const channel=useContext(FigureChannel)
-  const [other,pick]=useState(target)
-  useLayoutEffect(()=>pick(target),[target])
+  const other=target
   if(!channel)return null
   const columns=set.runs.length===1?[0]:[0,other]
   const slice=mixedDimensions(columns.map(i=>set.runs[i].dimension))
   return <div className="figure-group">
     {set.runs.length>2&&<label>对照场图<select aria-label="对照场图工况" value={other}
-      onChange={e=>pick(Number(e.target.value))}>{set.runs.slice(1).map((r,i)=><option key={r.job_id} value={i+1}>#{r.number}</option>)}</select></label>}
+      onChange={e=>choose?.(Number(e.target.value))}>{set.runs.slice(1).map((r,i)=><option key={r.job_id} value={i+1}>#{r.number}</option>)}</select></label>}
     <div className="figure-pair">{columns.map(i=>
       <Slot key={i} channel={channel} set={set} column={i} slice={slice}/>)}</div>
   </div>

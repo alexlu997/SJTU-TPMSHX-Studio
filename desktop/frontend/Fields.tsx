@@ -1,10 +1,12 @@
-import {lazy,Suspense,useLayoutEffect,useMemo,useRef,useState,type MouseEvent} from 'react'
+import {lazy,Suspense,useEffectEvent,useLayoutEffect,useMemo,useRef,useState,type MouseEvent} from 'react'
 import {observeSize,relative} from './dpi'
 import {Settings,Crosshair} from 'lucide-react'
 import {bilinear,weights,cell,center,idx,phases,span,reading,scalePoint,type Field,type Probe} from './data'
 import {bars,raster,sliceImage,type Capture} from './capture'
 import {defaultMap,maps,tables,type ColorMap,type Limits} from './colormaps'
 import {codes,displayed,quantities,rasterCells,tickLabels,units,type Quantity} from './scalars'
+import {riskText} from './meshPolicy'
+import {useFrameValue} from './useFrameValue'
 import {phaseCodes} from './mesh'
 import type {Groups} from './fieldGroups'
 import {arrows,arrowLines,velocityPlane} from './arrows'
@@ -12,9 +14,9 @@ import {loadSurface,preparedSurface} from './bridge'
 const LazySurface=lazy(loadSurface)
 
 type Colors={map:ColorMap;independent:boolean;quantity:Quantity}
-type Display={phase:-1|0|1|2;detail:number;ports:boolean;arrows:boolean}
-function Palette({map,select,independent,toggle,display,change,lattice,open,setOpen,quantity,slice}:Colors & {
-  open:boolean;setOpen:(value:boolean)=>void;slice:boolean
+type Display={phase:-1|0|1|2;detail:number;ports:boolean;arrows:boolean;auto?:boolean}
+function Palette({risk,map,select,independent,toggle,display,change,lattice,open,setOpen,quantity,slice}:Colors & {
+  risk:string;open:boolean;setOpen:(value:boolean)=>void;slice:boolean
   select:(m:ColorMap)=>void;toggle:()=>void;display:Display;change:(d:Display)=>void;lattice:boolean
 }){
   const root=useRef<HTMLDivElement>(null),trigger=useRef<HTMLButtonElement>(null)
@@ -56,8 +58,10 @@ function Palette({map,select,independent,toggle,display,change,lattice,open,setO
               const value=detail?i:i-1
               return <button key={name} aria-pressed={display[key]===value} onClick={()=>change({...display,[key]:value})}>{name}</button>
             })}
-          </div></div>
+          </div>
+          {detail&&risk&&<small className="mesh-risk">{risk}</small>}</div>
       })}
+      {lattice&&<button role="switch" aria-checked={!!display.auto} onClick={()=>change({...display,auto:!display.auto})}>超限时自动降一档<span/></button>}
       <button role="switch" aria-label="端口标注" aria-checked={display.ports} onClick={()=>change({...display,ports:!display.ports})}>端口标注<span/></button>
     </div>}
   </div>
@@ -80,22 +84,29 @@ function Scale({map,independent,limits,small=false,value,quantity,fieldPhase,dom
   </div>
 }
 
-type Paths=Map<number,{lines:string;width:number}>
+type Paths=Map<number,{lines:string;width:number;k:number}>
 function Vectors({f,groups,p,k,width,paths}:{paths:Paths;f:Field;groups:Groups;p:number;k:number;width:number}){
   const height=width*span(f.axes[1])/span(f.axes[0])
-  const [plane,setPlane]=useState<Float64Array[]>()
+  const [sample,setPlane]=useState<{k:number;p:number;values:Float64Array[]}>()
+  const buffers=useRef<Float64Array[]>(undefined)
+  const plane=sample?.k===k&&sample.p===p?sample.values:undefined
   useLayoutEffect(()=>{
     let active=true
     setPlane(undefined)
-    groups.vector(p,values=>{if(active)setPlane(velocityPlane(f,k,values))})
+    groups.vector(p,values=>{
+      if(!active)return
+      const plane=velocityPlane(f,k,values,buffers.current)
+      if(f.shape.length===3)buffers.current=plane
+      setPlane({k,p,values:plane})
+    })
     return ()=>{active=false}
   },[f,groups,p,k])
   const lines=useMemo(()=>plane&&width?arrowLines(arrows(f,plane,width,height,groups.cache.speed!.ranges[p][1])):'',
-    [f,groups,p,plane,width,height])
+    [f,groups,p,k,plane,width,height])
   useLayoutEffect(()=>{
-    if(plane)paths.set(p,{lines,width})
+    if(plane)paths.set(p,{lines,width,k})
     return ()=>{paths.delete(p)}
-  },[paths,p,lines,width,plane])
+  },[paths,p,lines,width,plane,k])
   return width>0&&plane?<svg className="vectors" aria-hidden="true" viewBox={`0 0 ${width} ${height}`}>
     <path d={lines}/>
   </svg>:null
@@ -115,16 +126,18 @@ function Grid({paths,f,p,k,probe,onPick,smooth,map,independent,multi,width,ports
   const canvas=useRef<HTMLCanvasElement>(null),hover=useRef<HTMLDivElement>(null)
   const [x,y]=f.axes,L=span(x),H=span(y),limits=independent?scalar.ranges[p]:scalar.limits
   const px=(v:number)=>(v-x[0])/L,py=(v:number)=>1-(v-y[0])/H
+  const draw=useEffectEvent((force=false)=>{
+    const c=canvas.current!,b=c.getBoundingClientRect()
+    const w=Math.round(b.width*devicePixelRatio),h=Math.round(b.height*devicePixelRatio)
+    if(!w||!h||!force&&c.width===w&&c.height===h)return
+    if(c.width!==w)c.width=w
+    if(c.height!==h)c.height=h
+    raster(c.getContext('2d')!,f,p,k,scalar,smooth,map,limits,w,h)
+  })
+  useLayoutEffect(()=>observeSize(canvas.current!,()=>draw()),[])
   useLayoutEffect(()=>{
-    const c=canvas.current!,ctx=c.getContext('2d')!
     hover.current!.hidden=true
-    return observeSize(c,()=>{
-      const b=c.getBoundingClientRect(),w=Math.round(b.width*devicePixelRatio),h=Math.round(b.height*devicePixelRatio)
-      if(!w||!h)return
-      if(c.width!==w)c.width=w
-      if(c.height!==h)c.height=h
-      raster(ctx,f,p,k,scalar,smooth,map,limits,w,h)
-    })
+    draw(true)
   },[f,p,k,smooth,map,limits,scalar])
   function locate(e:MouseEvent<HTMLCanvasElement>,lock:boolean){
     const [rx,ry]=relative(e,e.currentTarget.getBoundingClientRect()),u=x[0]+L*rx,v=y[0]+H*ry
@@ -151,7 +164,7 @@ function Grid({paths,f,p,k,probe,onPick,smooth,map,independent,multi,width,ports
   </div>
 }
 type Remember = import('./viewport').Pose & Partial<{smooth:boolean;map:ColorMap;mode:number;k:number;display:Display}>
-export function Fields({f,probe,onPick,groups,capture,initial,onIssue,remember}:{remember?:Remember;initial?:import("./viewSpec").ViewSpec;onIssue?:(message:string)=>void;capture:Capture;f:Field;probe:Probe|null;onPick:(p:Probe|null)=>void;groups:Groups}){
+export function Fields({onUpdating,f,probe,onPick,groups,capture,initial,onIssue,remember}:{onUpdating?:(value:boolean)=>void;remember?:Remember;initial?:import("./viewSpec").ViewSpec;onIssue?:(message:string)=>void;capture:Capture;f:Field;probe:Probe|null;onPick:(p:Probe|null)=>void;groups:Groups}){
   // Use the resolved component on the first commit when the preview loaded it.
   const [Surface]=useState(()=>preparedSurface??LazySurface)
   const paths=useMemo(()=>new Map() as Paths,[f])
@@ -167,14 +180,12 @@ export function Fields({f,probe,onPick,groups,capture,initial,onIssue,remember}:
   useLayoutEffect(()=>{
     if(!remember)return
     Object.assign(remember,{map,mode,k,display,smooth})
-    // Only a live 3D view can pass its camera to a report round trip.
-    if(mode===3){
-      delete remember.position
-      delete remember.zoom
-      delete remember.axis
-      delete remember.fraction
-    }
   },[remember,map,mode,k,display,smooth])
+  const layer=useFrameValue(value=>{setK(value);onPick(null)})
+  useLayoutEffect(()=>{
+    if(!surface)onUpdating?.(groups.wanted!==quantity)
+    else layer.cancel()
+  },[surface,groups.wanted,quantity,onUpdating])
   const bounds=useRef<HTMLDivElement>(null),[w,setW]=useState(0)
   // Keep the same cell scale for two and three panels, even at the height limit.
   const ratio=span(f.axes[0])/span(f.axes[1]),n=sel===-1?phases.length:1
@@ -187,7 +198,8 @@ export function Fields({f,probe,onPick,groups,capture,initial,onIssue,remember}:
   useLayoutEffect(()=>{
     if(!dim3||surface)return
     const step=(e:Event)=>{
-      setK(Math.max(0,Math.min(f.shape[2]-1,k+(e as CustomEvent<number>).detail)))
+      layer.cancel()
+      setK(last=>Math.max(0,Math.min(f.shape[2]-1,last+(e as CustomEvent<number>).detail)))
       onPick(null)
     }
     window.addEventListener('tm1-step',step)
@@ -199,7 +211,11 @@ export function Fields({f,probe,onPick,groups,capture,initial,onIssue,remember}:
   const dimensions=`${f.topology} · ${f.axes.map(a=>+(1000*span(a)).toFixed(3)).join('×')} mm`
   useLayoutEffect(()=>{
     if(surface)return
-    capture.current=()=>sliceImage(f,scalar,sel,k,smooth,colors,display.ports,vectors?paths:undefined)
+    if(groups.wanted!==quantity)return
+    capture.current=()=>{
+      if(layer.pending.current||vectors&&(paths.size!==(sel===-1?sides.length:1)||[...paths.values()].some(path=>path.k!==k)))throw Error('正在更新切片，请稍后重试。')
+      return sliceImage(f,scalar,sel,k,smooth,colors,display.ports,vectors?paths:undefined)
+    }
     return ()=>{capture.current=null}
   })
   const value=probe?reading(f,probe,phase,scalar):undefined
@@ -217,16 +233,21 @@ export function Fields({f,probe,onPick,groups,capture,initial,onIssue,remember}:
         <div className="seg">{['原始单元','连续插值'].map((s,i)=><button key={s} aria-pressed={smooth===!!i} onClick={()=>{
           setSmooth(!!i);if(probe)onPick(Object.assign([...probe] as Probe,probe,{smooth:!!i}))
         }}>{s}</button>)}</div>
-        {dim3&&<><label title="切片步进 · [ / ]">z<input aria-keyshortcuts="[ ]"  aria-label="切片位置" type="range" min={0} max={f.shape[2]-1} value={k} onChange={e=>{setK(+e.target.value);onPick(null)}}/>{center(f.axes[2],k).toFixed(2)} mm</label>
+        {dim3&&<><label title="切片步进 · [ / ]">z<input aria-keyshortcuts="[ ]"  aria-label="切片位置" type="range" min={0} max={f.shape[2]-1} value={k} onChange={e=>layer.queue(e.target.valueAsNumber)} onBlur={layer.flush} onPointerUp={layer.flush} onKeyUp={layer.flush}/>{center(f.axes[2],k).toFixed(2)} mm</label>
           <button onClick={()=>{setMode(0);onPick(null)}}>三维</button></>}
       </>}
       <span className="field-head">{dimensions}</span>
-      <Palette {...colors} open={open} setOpen={setOpen} select={setMap} slice={!surface} toggle={()=>groups.set({independent:!independent})} display={display} lattice={mode===1||mode===2}
-        change={d=>{if(d.detail!==display.detail||d.phase!==display.phase)onPick(null);setDisplay(d)}}/>
+      <Palette risk={riskText(f.grid,effectivePhase)} {...colors} open={open} setOpen={setOpen} select={setMap} slice={!surface} toggle={()=>groups.set({independent:!independent})} display={display} lattice={mode===1||mode===2}
+        change={d=>{
+          if(d.detail!==display.detail||(d.phase===-1?phase:d.phase)!==effectivePhase)onPick(null)
+          setDisplay(d)
+        }}/>
     </div>
     <div className="field-body" ref={bounds}>
       {surface?<Suspense fallback={<p>正在准备三维视图…</p>}>
-        <Surface remember={remember} initial={initial} onIssue={onIssue} capture={capture} grid={f.grid} f={f} scalar={scalar} field={phase} mode={mode} display={{...display,phase:effectivePhase}} settingsOpen={open} onPick={onPick} probe={probe} {...colors}
+        <Surface dismissSettings={()=>setOpen(false)} onUpdating={onUpdating} pending={groups.wanted!==quantity} auto={display.auto}
+          setDetail={detail=>setDisplay(old=>({...old,detail}))} exit={initial?undefined:()=>{setMode(0);onPick(null)}}
+          fallback={()=>{setMode(3);onPick(null)}} remember={remember} initial={initial} onIssue={onIssue} capture={capture} grid={f.grid} f={f} scalar={scalar} field={phase} mode={mode} display={{...display,phase:effectivePhase}} settingsOpen={open} onPick={onPick} probe={probe} {...colors}
           legend={<Scale {...colors} limits={limits} value={value}
             fieldPhase={phaseCodes[phase]} domainPhase={mode===0?undefined:phaseCodes[effectivePhase]}/>} />
       </Suspense>:

@@ -1,20 +1,49 @@
 import {colorIndex,extent,type Limits} from './colormaps'
-import {idx,span,type Field} from './data'
+import {idx,weights,span,type Field} from './data'
 import {fieldCodes} from './recolor'
 
 export const quantities={temperature:'温度',pressure:'压力',speed:'速度'}
 export type Quantity=keyof typeof quantities
 export type Group=Exclude<Quantity,'temperature'>|'velocity_A'|'velocity_B'
-export type Scalars=Pick<Field,'values'|'ranges'|'limits'>
+export type Scalars=Pick<Field,'values'|'ranges'|'limits'>&{fields?:readonly string[]}
 export const codes={temperature:fieldCodes,pressure:['P_report_A','P_report_B'],speed:['vmag_A','vmag_B']}
 export const units={temperature:'K',pressure:'kPa',speed:'m/s'}
 export const displayed=(q:Quantity,v:number)=>q==='pressure'?v/1000:v
 
+// Cache both axis plans and two interpolated rows per active canvas.
+export function rasterPlan(f:Field,w:number,h:number){
+  const [x,y]=f.axes,L=span(x),H=span(y),nz=f.shape[2]??1
+  const xx=Array.from({length:w},(_,i)=>weights(x,x[0]+L*(i+.5)/w))
+  const yy=Array.from({length:h},(_,j)=>weights(y,y[0]+H*(1-(j+.5)/h)))
+  const rows=[new Float64Array(w),new Float64Array(w)]
+  const ux=x.map(v=>Math.round((v-x[0])/L*w)),uy=y.map(v=>Math.round((1-(v-y[0])/H)*h))
+  function smooth(k:number,a:Float64Array,limits:Limits,lut:Uint32Array,pixels:Uint32Array){
+    const keys=[-1,-1]
+    function row(j:number){
+      const slot=j&1,out=rows[slot]
+      if(keys[slot]!==j){
+        keys[slot]=j
+        const base=j*nz+k,stride=f.shape[1]*nz
+        for(let i=0;i<w;i++){
+          const {lo,hi,t}=xx[i]
+          out[i]=a[base+lo*stride]*(1-t)+a[base+hi*stride]*t
+        }
+      }
+      return out
+    }
+    let offset=0
+    for(const {lo,hi,t} of yy){
+      const lower=row(lo),upper=row(hi)
+      for(let i=0;i<w;i++)pixels[offset++]=lut[colorIndex(lower[i]*(1-t)+upper[i]*t,limits)]
+    }
+  }
+  return {smooth,ux,uy}
+}
+
 // Round each physical edge once. Copy the first pixel row of each cell strip.
 export function rasterCells(f:Field,k:number,values:Float64Array,limits:Limits,lut:Uint32Array,
-  pixels:Uint32Array,w:number,h:number){
-  const [x,y]=f.axes,L=span(x),H=span(y)
-  const ux=x.map(v=>Math.round((v-x[0])/L*w)),uy=y.map(v=>Math.round((1-(v-y[0])/H)*h))
+  pixels:Uint32Array,w:number,h:number,plan=rasterPlan(f,w,h)){
+  const {ux,uy}=plan
   for(let j=0;j<f.shape[1];j++){
     const start=uy[j+1]*w,end=uy[j]*w
     if(start===end)continue

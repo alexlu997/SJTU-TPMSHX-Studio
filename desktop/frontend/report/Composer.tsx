@@ -1,3 +1,4 @@
+import {useLayoutEffect,useState} from 'react'
 import {ArrowUp,ChevronDown,History,Square} from 'lucide-react'
 import type {Listing} from '../workbench/historyState'
 import {ModelPopover} from './ModelPopover'
@@ -14,12 +15,15 @@ const extras=[
   ['三点扫描','用上海 2D 预设，扫描 A 侧入口速度，分别取 15 m/s、20 m/s、25 m/s，共 3 点。']
 ]
 export function Composer({flow,settings,history,more,home,locked,offline}:Props){
-  const {draft:{direct,text,references:refs},compose}=flow
+  const [local,change]=useState(flow.draft)
+  useLayoutEffect(()=>change(flow.draft),[flow.draft])
+  const {direct,text,references:refs}=local
+  const compose=(patch:Parameters<Flow['compose']>[0])=>change(flow.compose(patch))
   const pick=(references:Reference[])=>compose({references})
   const {data,busy,stream}=flow
   const current=data?.services.find(p=>p.service.provider_id===data.active)
   const service=current?.service
-  const ready=!!current?.mask&&!!service?.model
+  const ready=!!current?.mask&&!!service?.model&&data?.tool_capability?.allowed!==false
   const sweepLock=flow.sweepBusy
   function example(value:string){
     compose({text:value,direct:false})

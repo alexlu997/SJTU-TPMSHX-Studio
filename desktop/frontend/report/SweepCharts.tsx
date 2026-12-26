@@ -1,4 +1,4 @@
-import {useLayoutEffect,useRef,useState} from 'react'
+import {memo,useLayoutEffect,useRef,useState} from 'react'
 import {GitCompare,Sparkles} from 'lucide-react'
 import {call} from '../bridge'
 import {fluidNames} from '../data'
@@ -51,18 +51,43 @@ export function chartPosition(axis:Axis,n:number,vertical:boolean){
   const ratio=(n-axis.min)/(axis.max-axis.min)
   return vertical?662-Math.round(490*ratio):220+Math.round(1270*ratio)
 }
-function Graphic({view,plot,selected,pick}:{view:SweepView;plot:Plot;selected?:number;pick:(i:number)=>void}){
+export function targetRadius(cssWidth:number){
+  return Math.max(30,Math.ceil(12*1600/Math.max(1,cssWidth)))
+}
+export function sameSamples(previous:SweepView,next:SweepView,indices:number[]){
+  const keys=(v:SweepView)=>new Map(verifiedPoints(v).map(({index,sample:s})=>
+    [index,JSON.stringify([s.job_id,s.row_version,s.result_id,s.expected_sha256,s.source.fact_set_id])]))
+  const a=keys(previous),b=keys(next)
+  return indices.filter(i=>a.has(i)&&a.get(i)===b.get(i))
+}
+const Graphic=memo(function Graphic({view,plot,selected,pick}:{view:SweepView;plot:Plot;selected?:number;pick:(i:number)=>void}){
   const [hover,show]=useState<number>()
+  const svg=useRef<SVGSVGElement>(null),[width,resize]=useState(480)
+  useLayoutEffect(()=>{
+    const el=svg.current!
+    const measure=()=>{const w=el.getBoundingClientRect().width;if(w)resize(w)}
+    measure()
+    const observer=new ResizeObserver(measure);observer.observe(el)
+    return ()=>observer.disconnect()
+  },[])
   const {choice,axes,ticks}=plot
   const x=(n:number)=>chartPosition(axes.x,n,false),y=(n:number)=>chartPosition(axes.y,n,true)
   const marks=plot.marks.map(m=>({...m,x:x(m.x),y:y(m.y)}))
   const points=verifiedPoints(view)
   const current=points.find(p=>p.index===hover)
   const byIndex=new Map(marks.map(m=>[m.index,m]))
+  const hovered=hover===undefined?undefined:byIndex.get(hover)
+  function nearest(e:React.MouseEvent<SVGGElement>,key:number){
+    if(!e.detail&&e.type==='click')return key
+    const rect=svg.current!.getBoundingClientRect()
+    const u=1600*(e.clientX-rect.left)/rect.width,v=900*(e.clientY-rect.top)/rect.height
+    const distance=(i:number)=>Math.hypot(byIndex.get(i)!.x-u,byIndex.get(i)!.y-v)
+    return marks.reduce((best,m)=>distance(m.index)<distance(best)?m.index:best,key)
+  }
   const frontier=new Set(plot.nondominated_indices)
   const title=chartTitle(choice)
   return <figure className="scan-graphic" aria-label={title}>
-    <svg viewBox="0 0 1600 900" role="group" aria-label={title+'，按 Tab 查看点位，按回车选中'}>
+    <svg ref={svg} viewBox="0 0 1600 900" role="group" aria-label={title+'，按 Tab 查看点位，按回车选中'}>
       <title>{title}</title>
       <text x="66" y="64" className="scan-title">{title}</text>
       <text x="220" y="130">{axisLabel(axes.y)}</text>
@@ -86,12 +111,12 @@ function Graphic({view,plot,selected,pick}:{view:SweepView;plot:Plot;selected?:n
         const ok=qualified(s),front=ok&&frontier.has(index)
         return <g key={index} tabIndex={0} role="button" aria-label={description(s)+(front?' · 当前样本非支配点':'')}
           data-chart-index={index} data-frontier={front} aria-pressed={selected===index} transform={'translate('+mark.x+' '+mark.y+')'}
-          onMouseEnter={()=>show(index)} onMouseLeave={()=>show(undefined)} onFocus={()=>show(index)} onBlur={()=>show(undefined)}
-          onClick={()=>pick(index)} onKeyDown={e=>{
+          onMouseEnter={e=>show(nearest(e,index))} onMouseMove={e=>show(nearest(e,index))} onMouseLeave={()=>show(undefined)} onFocus={()=>show(index)} onBlur={()=>show(undefined)}
+          onClick={e=>pick(nearest(e,index))} onKeyDown={e=>{
             if(e.key==='Escape'){show(undefined);e.stopPropagation()}
             if(e.key==='Enter'||e.key===' '){e.preventDefault();pick(index)}
           }}>
-          <circle className="mark-target" r="30"/>
+          <circle className="mark-target" r={targetRadius(width)}/>
           {front&&<circle r="23" className="frontier"/>}
           {ok?<circle r="13" className="accepted"/>:<rect x="-13" y="-13" width="26" height="26" className="diagnostic"/>}
           {selected===index&&<rect x="-30" y="-30" width="60" height="60" className="mark-selected"/>}
@@ -105,17 +130,26 @@ function Graphic({view,plot,selected,pick}:{view:SweepView;plot:Plot;selected?:n
       {frontier.size>0&&<strong>双圈 · 当前样本非支配点</strong>}
       <span>方框 · 已选择</span>
     </div>
-    {current&&<div role="tooltip" className="scan-tip">{description(current.sample)}</div>}
+    {current&&hovered&&<div role="tooltip" className="scan-tip"
+      style={{top:width*.065+16,[hovered.x<800?'right':'left']:12}}>{description(current.sample)}</div>}
     {plot.notes.map((note,i)=><p className="rp-sweep-note" key={i}>{reason[note]??note}</p>)}
   </figure>
-}
+})
 
 export function SweepCharts({view,preferences,sources,focus,inspect,disabled,canChat,flow,retry}:Props){
   const {sweep_id}=view.key
   const points=verifiedPoints(view)
   const [pref,select]=useState<Preference>(()=>preferences.get(sweep_id)??{metric:'Q',side:'A',mode:'trend'})
-  const [selected,pick]=useState<number>()
-  const [compare,choose]=useState<number[]>(()=>points.length<=4?points.map(p=>p.index):[])
+  const [selection,pick]=useState<number>()
+  const [checks,choose]=useState<number[]>(()=>points.length<=4?points.map(p=>p.index):[])
+  const previous=useRef(view)
+  const selected=selection===undefined?undefined:sameSamples(previous.current,view,[selection])[0]
+  const compare=sameSamples(previous.current,view,checks)
+  useLayoutEffect(()=>{
+    if(view===previous.current)return
+    previous.current=view
+    pick(selected);choose(compare)
+  },[view])
   const [saving,lock]=useState(false),[notice,notify]=useState('')
   const table=useRef<HTMLTableElement>(null)
   const plot=view.plots.find(({choice:c})=>c.kind===pref.mode&&(c.kind==='trend'?c.metric===pref.metric:c.pressure_side===pref.side))!
@@ -144,7 +178,7 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
       const request={key:view.key,view_digest:view.view_digest,choice:plot.choice,format}
       const out=await call<{label:string}|null>('report_sweep_save',{request})
       notify(out?'已保存 '+out.label:'已取消保存')
-    }catch(e){retry(String(e))}finally{lock(false)}
+    }catch(e){notify(String(e));retry(String(e))}finally{lock(false)}
   }
   async function comparePoints(){
     if(disabled||saving||compare.length<2||compare.length>4)return
@@ -152,8 +186,7 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
       const set=sources.find(s=>s.id===p.sample.source.fact_set_id)!
       return sealed(set.runs[0])
     })
-    choose([])
-    await flow.compare(references)
+    if(references.length===compare.length&&await flow.compare(references))choose([])
   }
   return <>
     {points.length>=2&&<>

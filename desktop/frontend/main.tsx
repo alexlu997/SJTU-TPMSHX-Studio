@@ -1,7 +1,8 @@
-import {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react'
+import {Activity,useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {flushSync} from 'react-dom'
 import {createRoot} from 'react-dom/client'
 import {CircleAlert, PanelRight, PauseCircle, X} from 'lucide-react'
+import {activeJob,jobReceiver,type Control} from './jobState'
 import {png} from './capture'
 import {reference as reportRef} from './report/protocol'
 import {benchmark, call, open, saveImage} from './bridge'
@@ -64,17 +65,22 @@ function App() {
   const [msg, setMsg] = useState('正在连接计算服务…')
   const [err, setErr] = useState('')
   const [job, setJob] = useState<Job>()
+  const controller=useRef<((action:Control)=>void)|undefined>(undefined)
+  const control=(action:Control)=>controller.current?.(action)
+  const [loadingResult,setLoadingResult]=useState<{label:string;error?:string;retry?:()=>void}>()
   const rail=useHistory(session?.generation)
   const [detail,setDetail]=useState<Detail>()
   const [origin,setOrigin]=useState<Entry>()
   const read=useRef(0)
   const [selection, setSelection] = useState<Selection>()
+  const [updating,setUpdating]=useState(false)
   const [probe, setProbe] = useState<Probe | null>(null)
   const remembered=useMemo(()=>({}),[selection?.field])
   const groups = useFieldGroups(selection?.field,mode==='workbench')
   const epoch = useRef(0), connecting = useRef(false)
-  const draft = useDraft(session, () => {setErr(''); setMsg('参数已更改')})
+  const draft = useDraft(session, () => {setErr(''); setMsg('参数已更改')},mode==='workbench'&&!selection&&!detail&&!loadingResult)
   const {source, form, c, snapshot} = draft
+  const planPose=useMemo<import('./viewport').Pose&{mode?:number}>(()=>({}),[source])
   const [pending,setPending]=useState<{label:string;config:Case;template?:Template;row?:Entry;changed?:string}>()
   const [choosing,setChoosing]=useState(false)
   const editor=useEditor(draft,session)
@@ -86,9 +92,14 @@ function App() {
   const ready = !blocking && !!grid?.axes && !grid.errors.length
   const gridError = draft.gridError || grid?.errors.map(gridErrorMessage).join(' ') ||
     (grid && !grid.axes ? '网格无效，请检查参数。' : '')
-  const alert = offline || err || (!blocking && !selection && !detail && gridError)
+  const alert = offline || job?.controlError || err || (!blocking && !selection && !detail && gridError)
   const paused = job?.state === 'paused'
   const flow=useReport(benchmark||'__TM1_SELF_CHECK__' in window?undefined:session?.generation,job=>{void execute(undefined,job)})
+  const [inspectedSweep,rememberSweep]=useState<{thread:string;sweep:string}>()
+  const [sweepTarget,returnToSweep]=useState<{thread:string;sweep:string}>()
+  const [visitedReport,visit]=useState(mode==='report')
+  useLayoutEffect(()=>{if(mode==='report')visit(true)},[mode])
+  useEffect(()=>{if(flow.sweepTick&&session)void rail.refresh(rail.list.visibility)},[flow.sweepTick])
   const [tab,setTab]=useState<SettingsTab>()
   const readingBlocked=busy || choosing || !!pending || !!flow.stream || flow.busy
   const occupied=readingBlocked || flow.sweepBusy
@@ -141,6 +152,8 @@ function App() {
 
   function setup(keepRail=false) {
     read.current++
+    setLoadingResult(undefined)
+    rememberSweep(undefined)
     frameStart.current=undefined;record(undefined);setFrame(undefined)
     if(!keepRail||drawer!=='left')close()
     setDetail(undefined)
@@ -218,6 +231,7 @@ function App() {
   useEffect(() => {
     const lost = (e: Event) => {
       epoch.current++
+      controller.current=undefined
       draft.invalidate()
       setPending(undefined)
       setChoosing(false)
@@ -247,6 +261,7 @@ function App() {
 
   async function display(row:Entry, live?:Run) {
     const ticket=++read.current
+    setLoadingResult({label:`正在读取结果 #${row.number}…`})
     setMsg(`正在读取结果 #${row.number}…`)
     setErr('')
     setProbe(null)
@@ -255,13 +270,15 @@ function App() {
     try {
       const run=live??await archive(row)
       if(ticket!==read.current)return
-      const result=await loadRun(run)
+      const result=await loadRun(run,()=>ticket===read.current)
       if(ticket!==read.current)return
+      setLoadingResult(undefined)
       setSelection(result)
       setPanel('检查器')
       setMsg('计算完成')
     } catch(e) {
       if(ticket!==read.current)return
+      setLoadingResult({label:'未能打开计算结果',error:String(e),retry:()=>void select(row)})
       setDetail({row,error:String(e)})
       setMsg('结果无法打开')
       setPanel('检查器')
@@ -319,7 +336,6 @@ function App() {
     if(row&&paused&&job.id!==row.job_id)return
     if(editing&&!blocking)editor.cancel(()=>{})
     const start=performance.now()
-    let requested=start
     const resumed=row??(paused?origin:undefined)
     if(!submitted&&!resumed&&(!ready||!snapshot||!source||!grid))return
     const current=epoch.current
@@ -333,31 +349,47 @@ function App() {
     try {
       setMsg(paused||resumed?'正在恢复…':'正在预检…')
       if (!paused) setJob(undefined)
-      let s = submitted??(paused ? await call<Job>('job', {action:'resume'}) :
+      const initial = submitted??(paused ? await call<Job>('job', {action:'resume'}) :
         resumed ? await call<Job>('history_resume',reference(resumed)) :
         await call<Job>('simulate', {config:snapshot!.config,revision:snapshot!.revision,
           source:submissionSource(source!,snapshot!.config)}))
-      while (['submitted','running'].includes(s.state)) {
-        if(current!==epoch.current)return
-        setJob({...s,started:start})
-        setMsg(s.state === 'submitted' ? '正在启动…' : '计算中')
-        await new Promise(resolve => setTimeout(resolve, 180))
-        if (current !== epoch.current) return
-        requested=performance.now()
-        s = await call<Job>('job', {action: 'status'})
-      }
       if(current!==epoch.current)return
-      const received=performance.now(),r=runtime(s)
+      const generation=session.generation
+      const receiver=jobReceiver(generation,initial,start,setJob)
+      const live=()=>current===epoch.current&&controller.current===send
+      async function request(action:Control|'status'){
+        const requested=performance.now()
+        const next=await call<Job>('job',{action,expectedJobId:initial.id},generation)
+        if(live())receiver.accept(generation,next,requested,performance.now())
+      }
+      async function send(action:Control){
+        if(!live()||!receiver.sending(action))return
+        try{await request(action);if(live())receiver.sending()}
+        catch(e){if(live())receiver.sending(undefined,String(e))}
+      }
+      controller.current=send
+      if(!receiver.accept(generation,initial,start,performance.now()))throw Error('任务身份不一致，请核对运行历史。')
+      while(receiver.active()){
+        await Promise.race([receiver.done,new Promise(resolve=>setTimeout(resolve,180))])
+        if(!live())return
+        if(receiver.active())await Promise.race([receiver.done,request('status')])
+      }
+      const {job:s,request:requested,received}=await receiver.done
+      if(!live())return
+      controller.current=undefined
+      const r=runtime(s)
       if(!submitted&&s.state==='completed'){
         if(frameStart.current===start&&r?.stage==='completed'&&r.result_id)
-          record({generation:session.generation,runtime:r,start,request:requested,received})
+          record({generation,runtime:r,start,request:requested,received})
         setMsg('加载场图…')
+        setLoadingResult({label:'正在读取温度场…'})
       }
-      setJob(s)
-      const list=await rail.refresh(resumed?.hidden?'hidden':'visible',false,resumed?.root_job_id)
+      const visibility=resumed?.hidden?'hidden':'visible'
+      const refresh=()=>void rail.refresh(visibility,false,resumed?.root_job_id)
+      const entry=s.state==='completed'&&!submitted||s.state==='paused'||resumed?await rail.locate(s.id,resumed):undefined
       if(current!==epoch.current)return
-      const entry=list?.items.find(x=>resumed?x.root_job_id===resumed.root_job_id:x.job_id===s.id)
       if(submitted){
+        refresh()
         setOrigin(s.state==='paused'?entry:undefined)
         setMsg(s.state==='paused'?'已暂停':s.state==='completed'?'计算完成':'计算已停止')
         return
@@ -368,19 +400,39 @@ function App() {
         else setOrigin(undefined)
       }
       if (s.state === 'completed') {
-        if(!entry||entry.job_id!==s.id)throw Error('已计算完成，请刷新运行历史核对记录')
+        if(!entry||entry.job_id!==s.id||entry.state!=='completed'){
+          const retry=async()=>{
+            const ticket=++read.current
+            setLoadingResult({label:'正在重新核验结果…'})
+            const found=await rail.locate(s.id,resumed)
+            if(current!==epoch.current||ticket!==read.current)return
+            if(found?.job_id===s.id&&found.state==='completed')await display(found)
+            else missing()
+          }
+          function missing(){
+            setLoadingResult({label:'计算已完成',error:'尚未找到本次结果，请重试核验。',retry})
+          }
+          missing();refresh();return
+        }
         if(resumed)await display(entry)
         else await display(entry,{entry,number:entry.number,label:entry.label,job:s,topology:entry.topology,grid:grid!,
           config:snapshot!.config,resolved:snapshot!.resolved})
+        if(current===epoch.current)refresh()
       } else if(resumed&&entry?.state==='paused'){
+        refresh()
         if(s.resumeFailed)setErr(s.state==='cancelled'?'已取消续算，原暂停点已保留。':'续算未完成，原暂停点已保留。请核查后重试。')
         if(narrow)setDrawer('right')
         await checkResume(entry)
       } else if (s.state === 'paused') {
-        setMsg('已暂停')
+        refresh()
+        setOrigin(entry)
+        setMsg('已暂停 · 可恢复')
         if (s.resumeFailed) setErr('恢复未完成，已保留原检查点。请核查后重试。')
-      } else if (s.state === 'cancelled') setMsg('已取消')
-      else throw Error(s.error||'计算未完成，请检查输入与求解记录。')
+      } else {
+        refresh()
+        if(s.state==='cancelled')setMsg('已取消')
+        else throw Error(s.error||'计算未完成，请检查输入与求解记录。')
+      }
     } catch (e) {
       if (current === epoch.current) {
         setErr(String(e))
@@ -391,7 +443,10 @@ function App() {
         }
       }
     } finally {
-      if (current ===epoch.current) setBusy(false)
+      if(current===epoch.current){
+        controller.current=undefined
+        setBusy(false)
+      }
     }
   }
 
@@ -503,6 +558,7 @@ function App() {
       }))throw Error('实际网格与封存记录不一致')
       if(editing)editor.cancel(()=>{})
       setup();setErr('');setMode('workbench');setSelection(result);setMsg('计算完成')
+      rememberSweep({thread:key.id,sweep:key.sweep_id})
     }catch(e){if(live())throw e}
     finally{if(current===epoch.current)setChoosing(false)}
   }
@@ -522,11 +578,13 @@ function App() {
   }
   useLayoutEffect(()=>{
     if(mode!=='workbench'||tab)return
-    const keys=workbenchKeys(!!session&&!selection&&!detail&&!locked&&ready&&!rail.error.includes('history.corrupt'),
+    const keys=workbenchKeys(!!session&&!selection&&!detail&&!loadingResult&&!locked&&ready&&!rail.error.includes('history.corrupt'),
       ()=>void execute(),()=>guard(()=>void file(true)))
     window.addEventListener('keydown',keys)
     return ()=>window.removeEventListener('keydown',keys)
   })
+  const [receipt,announce]=useState('')
+  useLayoutEffect(()=>announce(''),[selection])
   const capture=useRef<(()=>HTMLCanvasElement)|null>(null)
   async function saveResult(kind:'csv'|'png'){
     const entry=selection?.run.entry
@@ -534,12 +592,16 @@ function App() {
     const ref={...reportRef(entry),expected_result_id:selection.field.result_id}
     const current=epoch.current
     setChoosing(true);setErr('')
+    announce(kind==='png'?'正在准备场图…':'正在核验指标…')
     try{
       if(kind==='png'&&!capture.current)throw Error('场图尚未就绪，请稍后重试')
-      const saved=kind==='png'?await saveImage(ref,await png(capture.current!(),entry.number)):
+      const image=kind==='png'?await png(capture.current!(),entry.number):undefined
+      if(current!==epoch.current)return
+      announce('等待选择位置并写入文件…')
+      const saved=image?await saveImage(ref,image):
         await call<{label:string}|null>('export_metrics',{references:[ref]})
-      if(current===epoch.current&&saved)setMsg('已保存 '+saved.label)
-    }catch(e){if(current===epoch.current)setErr(String(e))}
+      if(current===epoch.current)announce(saved?'已保存 '+saved.label:'已取消保存')
+    }catch(e){if(current===epoch.current)announce('保存失败 · '+String(e))}
     finally{if(current===epoch.current)setChoosing(false)}
   }
   const report=(e:unknown)=>setErr(String(e))
@@ -558,7 +620,7 @@ function App() {
     <div className="tools"><PanelRight/><strong>检查器</strong><div className="grow"/>
       <button aria-label="收起面板" onClick={narrow ? close : () => guard(()=>setPanel(''))}><X/></button>
     </div>
-    <div className="scroll">{selection ? <RunInspector timing={timing} frame={frame} save={occupied||groups?.quantity!==groups?.wanted?undefined:saveResult} selection={selection} groups={groups!} probe={probe} onClear={() => setProbe(null)} load={load}/> :
+    <div className="scroll" onBlur={draft.flush}>{selection ? <RunInspector receipt={receipt} updating={updating||groups?.wanted!==groups?.quantity} timing={timing} frame={frame} save={occupied||groups?.quantity!==groups?.wanted?undefined:saveResult} selection={selection} groups={groups!} probe={probe} onClear={() => setProbe(null)} load={load}/> :
       detail?<section className="history-detail" tabIndex={-1}>
         <h3>历史 #{detail.row.number} · {detail.row.label}</h3>
         <p role={detail.error||detail.resume?.allowed===false?'alert':undefined}>{reason}</p>
@@ -577,31 +639,37 @@ function App() {
     </div>
   </>}</aside>
   const sweep=flow.sweepBusy?flow.sweepRuntime:undefined
-  const banner=sweep&&<div className="sweep-banner" role="status">
-    扫描 {Math.min(sweep.current_pos+1,sweep.total)}/{sweep.total}
-    <button onClick={()=>{
-      close();setMode('report')
-      const thread=flow.items.find(t=>t.id===sweep.thread_id)
-      if(thread&&thread.id!==flow.doc?.id)void flow.act('open',thread)
-      else document.querySelector('[data-sweep-phase=running]')?.scrollIntoView({block:'center'})
-    }}>返回报告</button>
-    <button disabled={sweep.state==='stopping'} onClick={()=>void flow.stopSweep(sweep.sweep_id)}>
-      {sweep.state==='stopping'?'正在停止…':'停止扫描'}</button>
+  const destination=mode==='workbench'?(inspectedSweep??(sweep?{thread:sweep.thread_id,sweep:sweep.sweep_id}:undefined)):undefined
+  function reports(){
+    record(undefined);close();setProject(false);setMode('report')
+    if(!destination)return
+    returnToSweep(destination)
+    const thread=flow.items.find(t=>t.id===destination.thread)
+    if(thread&&thread.id!==flow.doc?.id)void flow.act('open',thread)
+  }
+  const banner=(sweep||destination)&&<div className="sweep-banner" role="status">
+    {sweep?'扫描 '+Math.min(sweep.current_pos+1,sweep.total)+'/'+sweep.total:'正在查看扫描原件'}
+    {destination&&<button onClick={reports}>返回报告</button>}
+    {sweep&&<button disabled={sweep.state==='stopping'} onClick={()=>void flow.stopSweep(sweep.sweep_id)}>
+      {sweep.state==='stopping'?'正在停止…':'停止扫描'}</button>}
   </div>
-  const settings=tab&&<Settings data={flow.data} update={flow.update} initialTab={tab} memory={flow.memory}
+  const settings=tab&&<Settings shape={selection?.field.shape??grid?.actual_shape??undefined} data={flow.data} update={flow.update} initialTab={tab} memory={flow.memory}
     appBusy={flow.busy} onSavedMemory={flow.syncMemory} close={()=>setTab(undefined)}/>
-  if(mode==='report')return <>{settings}{banner}<Shell openSettings={setTab} inspectSweep={occupied||blocking?undefined:inspectSweep} issue={issue} clearIssue={()=>showIssue('')} inspect={occupied||blocking||flow.busy?undefined:inspect} session={session} offline={offline} reconnect={connect} narrow={narrow}
+  return <>{settings}{banner}
+    {(visitedReport||mode==='report')&&<Activity mode={mode==='report'?'visible':'hidden'}>
+    <Shell active={mode==='report'} sweepTarget={sweepTarget} arrived={()=>returnToSweep(undefined)} openSettings={setTab} inspectSweep={occupied||blocking?undefined:inspectSweep} issue={issue} clearIssue={()=>showIssue('')} inspect={occupied||blocking||flow.busy?undefined:inspect} session={session} offline={offline} reconnect={connect} narrow={narrow}
     flow={flow} rail={rail} locked={locked||blocking} job={job}
-    control={action=>call('job',{action}).catch(report)}
+    control={control}
     view={occupied||blocking?undefined:row=>{setMode('workbench');void select(row)}} workbench={()=>setMode('workbench')}
-    openCase={locked||editor.saving?undefined:openExample} activity={busy?'running':paused?'paused':undefined}/></>
-  return <>{settings}{banner}<div className="app" onClick={() => setProject(false)}>
-    <Header settings={()=>setTab('compute')} timing={timing} reports={()=>{record(undefined);close();setProject(false);setMode('report')}} session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>{draft.switchTemplate(t);setErr('');setup()})}
+    openCase={locked||editor.saving?undefined:openExample} activity={activeJob(job)?'running':paused?'paused':busy?'reading':undefined}/>
+    </Activity>}
+    {mode==='workbench'&&<div className="app" onClick={() => setProject(false)}>
+    <Header settings={()=>setTab('compute')} timing={timing} reports={reports} session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>{draft.switchTemplate(t);setErr('');setup()})}
       undoSwitch={draft.undoSwitch&&!editing?()=>{draft.undoSwitch!();setErr('');setup()}:undefined}
-      record={detail?.row} selection={selection} job={job} busy={occupied||editor.saving} ready={ready&&!detail&&!rail.error.includes('history.corrupt')} message={blocking?'预览未应用':editing&&ready?'就绪':msg}
+      record={detail?.row} selection={selection} job={job} busy={occupied||editor.saving} ready={ready&&!loadingResult&&!detail&&!rail.error.includes('history.corrupt')} message={blocking?'预览未应用':editing&&ready?'就绪':msg}
       history={narrow ? {count:rail.list.total, open:() => setDrawer('left')} : undefined}
       panel={narrow ? (drawer === 'right' ? '检查器' : '') : panel} setPanel={narrow ? () => setDrawer('right') : name=>guard(()=>setPanel(name))}
-      run={() => execute()} detach={returnToDraft} control={action => call('job', {action}).catch(report)}
+      run={() => execute()} detach={returnToDraft} control={control}
       files={jobId => call('show_files', {jobId}).catch(report)}/>
     <main>
       {!narrow && history}
@@ -615,14 +683,18 @@ function App() {
           {!session ? <button onClick={connect}>{form.tpms ? '重新连接' : '重试'}</button> :
             err && <button aria-label="关闭提示" onClick={() => setErr('')}><X/></button>}
         </div>}
-        {selection ? <div className="result-view" inert={choosing||!!pending}><Fields remember={remembered} capture={capture} key={selection.run.job.id} f={selection.field} groups={groups!} probe={probe} onPick={setProbe}/></div> :
+        {loadingResult?<div className="result-view"><div className="history-empty" role="status" aria-busy={!loadingResult.error}>
+          <h3>{loadingResult.label}</h3>
+          {loadingResult.error?<><p>{loadingResult.error}</p><button onClick={loadingResult.retry}>重试核验</button>
+            <button onClick={()=>setup()}>返回草稿</button></>:<progress aria-label="正在读取场图"/>}
+        </div></div>:selection ? <div className="result-view" inert={choosing||!!pending}><Fields onUpdating={setUpdating} remember={remembered} capture={capture} key={selection.run.job.id} f={selection.field} groups={groups!} probe={probe} onPick={setProbe}/></div> :
           detail ? <div className="history-empty">
             {pauseRow?<PauseCircle/>:<CircleAlert/>}
             <h3>{pauseRow?pauseTitle:detail.error?'未能打开计算结果':'本次运行没有结果'}</h3>
             <p>{pauseRow?(detail.resume?.allowed?'继续计算将沿用历史 #'+detail.row.number+' 的参数，不会替换当前草稿。':reason):
               detail.error?'原算例和其他运行记录不受影响。可恢复原文件后重试，也可从检查器载入参数重新计算。':'可从检查器载入原参数，开始一次新的计算。'}</p>
             {!detail.continuing&&<button disabled={readingBlocked||paused&&flow.sweepBusy} onClick={back}>返回当前草稿</button>}
-          </div> : c ? <Plan p={displayDraft?.grid} input={displayDraft?.config} locked={busy||paused} invalid={blocking?!!editor.problem:!!gridError}/> : <div className="grow"/>}
+          </div> : c ? <Plan remember={planPose} stale={!!displayDraft&&displayDraft!==(blocking?editor.current?.snapshot:snapshot)} p={displayDraft?.grid} input={displayDraft?.config} locked={busy||paused} invalid={blocking?!!editor.problem:!!gridError}/> : <div className="history-empty" role="status">{offline?'已离线':session?'正在读取算例…':'正在连接计算服务…'}</div>}
         <footer className={selection ? 'metrics' : ''}>{selection ? <Metrics metrics={selection.field.metrics} config={selection.run.config}/> : detail ? <>
           <div><small>求解网格</small><strong>{detail.row.actual_shape?.join(' × ')}</strong></div>
           <div><small>拓扑</small><strong>{detail.row.topology}</strong></div>
@@ -636,7 +708,7 @@ function App() {
       {!narrow && panel && inspector}
       {narrow && drawer && <Drawer key={drawer} side={drawer} close={()=>guard(close)}>{drawer === 'left' ? history : inspector}</Drawer>}
     </main>
-  </div></>
+  </div>}</>
 }
 createRoot(document.getElementById('root')!).render(<App/>)
 if ('__TM1_SELF_CHECK__' in window) void import('./verify').then(m => m.verify())

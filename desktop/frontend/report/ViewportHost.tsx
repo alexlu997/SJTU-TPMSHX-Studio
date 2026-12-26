@@ -23,6 +23,7 @@ export function ViewportHost(props:Props){
   const {job,hash,done,visible}=props
   const [selection,select]=useState<Selection>()
   const [spec,setSpec]=useState<ViewSpec>()
+  const [updating,setUpdating]=useState(false)
   const [probe,pick]=useState<Probe|null>(null)
   const groups=useFieldGroups(selection?.field)
   const capture=useRef<Capture['current']>(null)
@@ -101,10 +102,10 @@ export function ViewportHost(props:Props){
       <button ref={leave} onClick={()=>done()}><ArrowLeft size={16}/>返回报告</button>
     </TopBar>}
     <main><article>
-      <Fields f={selection.field} initial={spec} groups={groups} capture={capture} probe={probe} onPick={pick}
+      <Fields onUpdating={setUpdating} f={selection.field} initial={spec} groups={groups} capture={capture} probe={probe} onPick={pick}
         onIssue={message=>{if(current()&&!visible)done(message)}}/>
     </article>
-    {visible&&<aside><div className="scroll"><RunInspector groups={groups} selection={selection} probe={probe} onClear={()=>pick(null)}/></div></aside>}
+    {visible&&<aside><div className="scroll"><RunInspector updating={updating} groups={groups} selection={selection} probe={probe} onClear={()=>pick(null)}/></div></aside>}
     </main>
   </div>,document.body)
 }

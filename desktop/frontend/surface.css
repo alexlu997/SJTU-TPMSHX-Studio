@@ -51,6 +51,7 @@
   white-space: nowrap;
 }
 .scene-tools {
+  flex-wrap: wrap;
   min-height: 38px;
   padding: 0 6px;
   font-size: 12px;
@@ -87,6 +88,9 @@
   border-radius: var(--radius-control);
   padding: 6px var(--space-md);
 }
+.scene-note {position:absolute;top:8px;left:10px;padding:4px 8px;background:var(--surface-panel);font-size:12px;pointer-events:none}
+.mesh-risk {font-size:12px;line-height:1.4;white-space:normal;color:var(--text-muted)}
+.scene-status button {margin:3px 4px;min-height:28px}
 .scene-status[role=alert] {
   color: var(--err);
 }
@@ -99,8 +103,8 @@
 }
 .setup-guides > path {fill-opacity: .92; stroke: #ffffffd9; stroke-width: 1.5; paint-order: stroke;}
 .setup-guides[hidden], .setup-guides [hidden], .port-leaders [hidden] {display: none;}
-.port-switch {display: inline-flex; align-items: center; gap: 3px; cursor: pointer;}
-.port-switch input {accent-color: var(--accent-main);}
+.mesh-auto,.port-switch {display: inline-flex; align-items: center; gap: 3px; cursor: pointer;}
+.mesh-auto input,.port-switch input {accent-color: var(--accent-main);}
 .gizmo {
   position: absolute;
   left: 12px;

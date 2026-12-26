@@ -49,6 +49,7 @@ export async function loadRun(run: Run,live=()=>true): Promise<Selection> {
     for(const key of Object.keys(fieldTimings))delete fieldTimings[key]
     fieldTimings.start = performance.now()
   }
+  if(!live())throw Error('结果已失效')
   const report = await call<Report>('describe', {id},generation)
   const d = report.descriptor
   if (benchmark) fieldTimings.described = performance.now()

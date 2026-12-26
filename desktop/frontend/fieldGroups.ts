@@ -2,7 +2,7 @@ import {useLayoutEffect,useMemo,useReducer} from 'react'
 import {call,connection} from './bridge'
 import {digest,testing} from './mesh'
 import type {Field} from './data'
-import {scalarPair,unpackGroup,type Descriptor,type Group,type Quantity} from './scalars'
+import {codes,scalarPair,unpackGroup,type Descriptor,type Group,type Quantity} from './scalars'
 
 export const groupTransfers={described:0,consumed:0,discarded:0,errors:0,lastHash:'',coldMs:{} as Record<string,number>}
 let flight=Promise.resolve()
@@ -11,7 +11,7 @@ export function holdGroup(latch:Promise<void>){gate=latch}
 // There is only one group handle per Worker, even across view replacement.
 function createGroups(f:Field,refresh:()=>void){
   const generation=connection()
-  const cache={temperature:f,pressure:undefined as ReturnType<typeof scalarPair>|undefined,speed:undefined as ReturnType<typeof scalarPair>|undefined}
+  const cache={temperature:f,pressure:undefined as (ReturnType<typeof scalarPair>&{fields:string[]})|undefined,speed:undefined as (ReturnType<typeof scalarPair>&{fields:string[]})|undefined}
   const vectors=new Map<Group,Float64Array[]>()
   const views={temperature:{phase:2,sel:-1,independent:false},pressure:{phase:0,sel:-1,independent:true},speed:{phase:0,sel:-1,independent:true}}
   const state={live:true,cache,quantity:'temperature' as Quantity,wanted:'temperature' as Quantity,warning:'',
@@ -59,7 +59,7 @@ function createGroups(f:Field,refresh:()=>void){
       if(testing)groupTransfers.lastHash=await digest(raw)
       if(!state.live)return
       if(pair){
-        cache[group]=scalarPair(block)
+        cache[group]={...scalarPair(block),fields:codes[group]}
         if(state.wanted===group)state.quantity=group
         refresh()
       }else{

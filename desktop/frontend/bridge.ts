@@ -1,4 +1,5 @@
 import {invoke} from '@tauri-apps/api/core'
+import type {Entry} from './workbench/historyState'
 import type {Preview} from './Plan'
 import type {Case,Session,Job} from './data'
 
@@ -71,7 +72,22 @@ export async function saveImage(ref:object,blob:Blob){
   }})
 }
 
+export async function historyFind(jobId:string){
+  const row=await call<Entry|null>('history_find',{jobId})
+  return row?.job_id===jobId?row:null
+}
+export async function historyBatch(jobIds:string[]){
+  const generation=connection(),ids=[...new Set(jobIds)],rows:Entry[]=[]
+  for(let i=0;i<ids.length;i+=64){
+    const batch=ids.slice(i,i+64)
+    const value=await call<Record<string,Entry>>('history_batch',{jobIds:batch},generation)
+    for(const id of batch)if(value[id]?.job_id===id)rows.push(value[id])
+  }
+  return rows
+}
+
 export type Validated = {
+  flows?:Flows
   grid: Preview
   config: Case
   resolved: Case

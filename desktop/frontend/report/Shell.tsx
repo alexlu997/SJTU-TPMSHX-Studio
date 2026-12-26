@@ -1,5 +1,6 @@
-import {Fragment,type RefObject,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
+import {Fragment,memo,useSyncExternalStore,type RefObject,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
 import type {Session,Template} from '../data'
+import {JobStatus,StopCalculation} from '../StopCalculation'
 import {TopBar} from '../TopBar'
 import {Drawer} from '../Drawer'
 import type {HistoryState} from '../workbench/useHistory'
@@ -15,7 +16,7 @@ import {Proposal} from './Proposal'
 import {checkView,currentCard,evidenceIndex,evidenceKey,project,sweepChecks,sweepKey,verificationQueue,verifiedPoints,
   type Document,type InspectSweep,type SweepReading,type SweepView} from './protocol'
 import {call} from '../bridge'
-import type {FactSet,FactRef} from './protocol'
+import type {Block,FactSet,FactRef} from './protocol'
 import {Compare} from './Compare'
 import {ToolTrace} from './ToolTrace'
 import {CopyAnswer,FactLink,type Inspect} from './FactLink'
@@ -25,11 +26,27 @@ import {ViewportHost,type Request} from './ViewportHost'
 import type {FigureRecord} from '../viewSpec'
 import type {Flow} from './useReport'
 
+const noChecks:Record<string,boolean>={}
+const noSets:FactSet[]=[]
+const Speech=memo(function Speech({block}:{block:Extract<Block,{text:string}>}){
+  return <div data-speech={block.kind}>
+    {block.kind==='assistant'&&<small>AI 文本 · 未核验</small>}
+    {block.segments?.map(part=>'text' in part?part.text:'')??block.text}
+    {block.kind==='assistant'&&<CopyAnswer block={block} sets={noSets} checked={noChecks}/>}
+  </div>
+})
+
+const Reply=memo(function Reply({reply}:{reply:NonNullable<Flow['stream']>['reply']}){
+  const text=useSyncExternalStore(reply.subscribe,reply.get)
+  return <div data-speech="assistant" data-stream><small>AI 文本 · 未核验</small>{text||'正在生成并核对回复…'}</div>
+})
+
 type Props=Omit<RunProps,'entries'>&{
+  active:boolean;sweepTarget?:{thread:string;sweep:string};arrived:()=>void
   inspectSweep?:InspectSweep;openSettings:(tab:SettingsTab)=>void;inspect?:Inspect;issue?:string;clearIssue:()=>void;session?:Session;offline:string;reconnect:()=>void;flow:Flow;rail:HistoryState;locked:boolean
-  narrow:boolean;workbench:()=>void;activity?:'running'|'paused';openCase?:(template?:Template)=>void
+  narrow:boolean;workbench:()=>void;activity?:'running'|'paused'|'reading';openCase?:(template?:Template)=>void
 }
-export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,session,offline,reconnect,flow,rail,workbench,activity,narrow,openCase,locked,job,view,control}:Props){
+export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,inspect,issue,clearIssue,session,offline,reconnect,flow,rail,workbench,activity,narrow,openCase,locked,job,view,control}:Props){
   const {items,current,doc,data,error,busy,act,stream}=flow
   const [drawer,showRail]=useState(false),[compactMenu,showCompactMenu]=useState(false)
   const log=useRef<HTMLDivElement>(null)
@@ -52,9 +69,8 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
     window.addEventListener('keydown',onKeyDown)
     return ()=>{window.removeEventListener('pointerdown',onPointerDown);window.removeEventListener('keydown',onKeyDown)}
   },[compactMenu])
-  useEffect(()=>{
-    if(flow.sweepTick>0)void rail.refresh(rail.list.visibility,false)
-  },[flow.sweepTick])
+  const positions=useRef(new Map<string,{top:number;follow:boolean}>())
+  const [detached,detach]=useState(false)
   const blocks=useMemo(()=>project(doc?.events??[]),[doc])
   const records=useMemo(()=>(doc?.events??[]).flatMap(e=>e.kind==='figure'&&e.payload?
     [{...JSON.parse(e.payload),seq:e.seq} as FigureRecord]:[]),[doc])
@@ -65,7 +81,7 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
   const serial=useRef(0)
   const bookmark=useRef<{id:string;seq:number;y:number;top:number;follow:boolean}|undefined>(undefined)
   const head=queue[0]
-  const task=head?.set.thread_id===doc?.id&&session?head:undefined
+  const task=active&&head?.set.thread_id===doc?.id&&session?head:undefined
   function cancel(k:number){
     enqueue(q=>q.filter(j=>j.key!==k))
   }
@@ -105,13 +121,14 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
     if(el)Object.defineProperty(el,'decodeStatus',{configurable:true,get:()=>({
       bytes:figures.bytes,slots:figures.size,peakBytes:figures.peakBytes,peakSlots:figures.peakSlots})})
   })
-  const channel={records,queue,request,cancel,hash:doc?.hash??'',enabled:!!session&&!busy&&!flow.card&&!flow.sweepCard&&!flow.sweepBusy&&!locked&&!head?.inspect,inspect:!!session&&!busy&&!locked}
+  const channel=useMemo(()=>({records,queue,request,cancel,hash:doc?.hash??'',enabled:!!session&&!busy&&!flow.card&&!flow.sweepCard&&!flow.sweepBusy&&!locked&&!head?.inspect,inspect:!!session&&!busy&&!locked}),
+    [records,queue,doc,session,busy,flow.card,flow.sweepCard,flow.sweepBusy,locked])
   const preferences=useMemo<Preferences>(()=>new Map(),[doc?.id,session?.generation])
   const index=useMemo(()=>evidenceIndex(blocks),[blocks])
   const {sets}=index
   const sweepOnCurrent=flow.sweepBusy&&flow.sweepRuntime?.thread_id===doc?.id
   const activeProfile=data?.services.find(p=>p.service.provider_id===data.active)
-  const canChat=!!session&&!!activeProfile?.mask&&!!activeProfile.service.model&&!sweepOnCurrent
+  const canChat=data?.tool_capability?.allowed!==false&&!!session&&!!activeProfile?.mask&&!!activeProfile.service.model&&!sweepOnCurrent
   const [focus,locate]=useState<FactRef>()
   const activeSweepId=sweepOnCurrent?flow.sweepRuntime?.sweep_id:undefined
   const {checked,readings,retry}=useVerified(log,doc,session?.generation,index,activeSweepId)
@@ -134,12 +151,16 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
   useLayoutEffect(()=>{
     const el=log.current
     if(!el)return
-    following.current=true
+    const id=doc?.id??'',saved=positions.current.get(id)
+    following.current=saved?.follow??true
+    if(saved&&!saved.follow)el.scrollTop=saved.top
+    detach(!following.current)
     let last=el.scrollTop
     const scroll=()=>{
       const top=el.scrollTop
       if(el.scrollHeight-el.clientHeight-top<32)following.current=true
       else if(top<last)following.current=false
+      detach(!following.current)
       last=top
     }
     const settle=()=>{
@@ -152,14 +173,19 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
     const watcher=new ResizeObserver(settle)
     watcher.observe(el)
     watcher.observe(el.firstElementChild!)
-    return ()=>{watcher.disconnect();el.removeEventListener('scroll',scroll)}
+    return ()=>{
+      positions.current.set(id,{top:last,follow:following.current})
+      watcher.disconnect();el.removeEventListener('scroll',scroll)
+    }
   },[doc?.id,home])
   useLayoutEffect(()=>{
-    const el=log.current
-    if(!el||!stream?.id)return
-    following.current=true
-    el.scrollTop=el.scrollHeight
-  },[stream?.id])
+    if(!active||!sweepTarget||doc?.id!==sweepTarget.thread||!log.current)return
+    const el=Array.from(log.current.querySelectorAll<HTMLElement>('[data-sweep]')).find(n=>n.dataset.sweep===sweepTarget.sweep)
+    if(!el)return
+    following.current=false;detach(true)
+    el.focus({preventScroll:true});el.scrollIntoView({block:'center'})
+    arrived()
+  },[active,doc,sweepTarget])
   const status=new Map<string,string>()
   for(const row of rail.list.items){
     const owner=flow.owners.get(row.job_id)
@@ -185,7 +211,9 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
     <TopBar mode="report" change={workbench} activity={activity}
       rail={narrow?{count:items.filter(t=>!t.hidden).length,open:()=>showRail(true)}:undefined}>
       {narrow&&<strong className="rp-title">{current?.status==='active'?current.title:current?'未命名报告':'我的报告'}</strong>}
-      {current&&!home&&flow.contextStats&&<div className="rp-context-bar" data-context-stats>
+      {job&&activity==='running'?<div className="job-bar"><JobStatus job={job}/><StopCalculation job={job} key={job.id} control={control}/></div>:
+        <small role="status">{offline?'已离线':!session?'正在连接…':activity==='paused'?'已暂停 · 可恢复':activity==='reading'||busy&&!stream?'正在读取…':''}</small>}
+      {activity!=='running'&&current&&!home&&flow.contextStats&&<div className="rp-context-bar" data-context-stats>
         <span>上下文 {flow.contextStats.prompt_tokens!=null?`${(flow.contextStats.prompt_tokens/1000).toFixed(1)}k`:`~${(flow.contextStats.estimated_tokens/1000).toFixed(1)}k`} / {(flow.contextStats.threshold/1000).toFixed(0)}k
           {flow.contextStats.prompt_tokens&&flow.contextStats.cached_tokens!=null?<span className="rp-context-extra"> · 缓存 {Math.round(flow.contextStats.cached_tokens/flow.contextStats.prompt_tokens*100)}%</span>:null}
           {flow.contextStats.sealed_runs>0?<span className="rp-context-extra"> · 台账 {flow.contextStats.sealed_runs} 条</span>:null}</span>
@@ -218,6 +246,7 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
     </TopBar>
     {!narrow?sidebar:drawer&&<Drawer side="left" label="我的报告" close={()=>showRail(false)}>{sidebar}</Drawer>}
     <div className={home?'rp-body':'rp-body rp-reading'}>
+      {job?.controlError&&<div className="rp-alert" role="alert">{job.controlError}</div>}
       {warning&&<div className="rp-alert" role="alert">{warning}<button onClick={()=>warn('')}>关闭提示</button></div>}
       {flow.memoryWarning&&<div className="rp-alert" role="alert">{flow.memoryWarning}
         <button onClick={()=>settings('memory')}>检查偏好</button>
@@ -225,7 +254,7 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
       {issue&&<div className="rp-alert" role="alert">{issue}<button onClick={clearIssue}>关闭提示</button></div>}
       {(offline||error)&&<div className="rp-alert" role="alert">{offline||error}
         {offline?<button onClick={reconnect}>重新连接</button>:<button onClick={()=>act('list')}>刷新报告</button>}</div>}
-      {home?<Welcome current={current} settings={()=>settings('models')} cases={session?.cases??[]}
+      {home?<Welcome connection={offline?'已离线 · 可保留输入并重新连接':!session?'正在连接计算服务…':!data?'正在读取本机设置…':undefined} current={current} settings={()=>settings('models')} cases={session?.cases??[]}
         openCase={session?openCase:undefined} busy={busy||!session} create={()=>act('create')}>{composer}</Welcome>:<>
         <div ref={log} className="rp-log" data-long={blocks.length>30}><div key={doc?.id} role="log">
           {blocks.map((block,i)=>{
@@ -233,8 +262,12 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
             return after===block.seq?<Fragment key={block.seq}>{strip}{item}</Fragment>:item
           })}
           {!after&&!stream&&strip}
-          {stream&&<><div data-speech="user">{stream.text}</div>{strip}<div data-speech="assistant" data-stream><small>AI 文本 · 未核验</small>{stream.delta||'正在生成…'}</div></>}
+          {stream&&<><div data-speech="user">{stream.text}</div>{strip}<Reply reply={stream.reply}/></>}
         </div></div>
+        {detached&&<button className="follow-reply" onClick={()=>{
+          following.current=true;detach(false)
+          if(log.current)log.current.scrollTop=log.current.scrollHeight
+        }}>回到底部</button>}
         {composer}
       </>}
     </div>
@@ -274,7 +307,8 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
     if(block.kind==='proposal')return <Proposal key={key} flow={flow} locked={locked} data={block.data}
       active={!!currentCard(flow.card,doc,block)} last={i===blocks.length-1&&!stream}/>
     const sources=block.segments?.flatMap(p=>'reference' in p?[p.reference.seq]:[]).join(' ')
-    return <div key={key} data-speech={block.kind} data-sources={sources||undefined}>{block.kind==='assistant'&&<small>AI 文本 · 未核验</small>}{block.segments?.map((part,j)=>{
+    if(!sources)return <Speech key={key} block={block}/>
+    return <div key={key} data-speech={block.kind} data-sources={sources}>{block.kind==='assistant'&&<small>AI 文本 · 未核验</small>}{block.segments?.map((part,j)=>{
       if('text' in part)return part.text
       const link=part.reference
       const set=sets.find(s=>s.seq===link.seq&&s.seq<key&&checked[evidenceKey(s)])
@@ -291,8 +325,8 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
 type Checks={scope:object;checked:Record<string,boolean>;readings:Record<string,SweepReading>}
 function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,generation:number|undefined,index:ReturnType<typeof evidenceIndex>,activeSweepId?:string){
   const [attempt,recheck]=useState(0)
-  const threadScope=useMemo(()=>({generation,id:doc?.id,attempt}),[generation,doc?.id,attempt])
-  const runScope=useMemo(()=>({threadScope,hash:doc?.hash,activeSweepId}),[threadScope,doc?.hash,activeSweepId])
+  const threadScope=useMemo(()=>({generation,id:doc?.id}),[generation,doc?.id])
+  const runScope=useMemo(()=>({threadScope,hash:doc?.hash,activeSweepId,attempt}),[threadScope,doc?.hash,activeSweepId,attempt])
   const [state,mark]=useState<Checks>()
   const serial=useRef(Promise.resolve())
   useEffect(()=>{
@@ -381,5 +415,8 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
     }
   },[runScope])
   const active=state?.scope===threadScope?state:undefined
-  return {checked:active?.checked??{},readings:active?.readings??{},retry:()=>recheck(n=>n+1)}
+  return {checked:active?.checked??{},readings:active?.readings??{},retry:()=>{
+    mark(old=>old&&({...old,checked:{},readings:Object.fromEntries(Object.entries(old.readings).map(([id,item])=>[id,{...item,checking:true}]))}))
+    recheck(n=>n+1)
+  }}
 }

@@ -68,7 +68,7 @@ export function HistoryRail({version,state,selected,paused,busy,readingBlocked,e
     save(true);note('')
     try{
       const out=await call<{label:string}|null>('export_metrics',{references:pick.map(reference)})
-      if(out){note('已保存 '+out.label);setPick(undefined)}
+      if(out){note('已保存 '+out.label);setPick(undefined)}else note('已取消保存')
     }catch(e){note(String(e))}
     finally{save(false)}
   }

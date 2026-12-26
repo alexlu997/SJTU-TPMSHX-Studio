@@ -1,9 +1,12 @@
-import {useLayoutEffect,useRef,useState,type ReactNode} from 'react'
+import {useLayoutEffect,useMemo,useRef,useState,type ReactNode} from 'react'
+import {flushSync} from 'react-dom'
 import * as T from 'three'
 import type {FirstFrame,Probe} from './data'
 import {gridMaterial,lattice,pick,planes,setClip,setScale,updateGridScalars,updateLatticeScalars,vertexValue} from './geometry'
 import {defaultMap,type ColorMap} from './colormaps'
 import {digest,phaseCodes,projectionQueue,testing,transfers,useMesh,type Source} from './mesh'
+import {useFrameValue} from './useFrameValue'
+import {fallbackLevel,riskText,tooLarge} from './meshPolicy'
 import {codes,type Quantity,type Scalars} from './scalars'
 import {RotateCcw} from 'lucide-react'
 import {frameImage,type Capture} from './capture'
@@ -17,6 +20,7 @@ function Options({items,index,select,name}:{items:string[];index:number;select:(
 }
 
 type Props=Source & {
+  dismissSettings?:()=>void;exit?:()=>void;fallback?:()=>void;setDetail?:(i:number)=>void;auto?:boolean;onUpdating?:(value:boolean)=>void;pending?:boolean
   remember?:import("./viewport").Pose;initial?:import("./viewSpec").ViewSpec;onIssue?:(message:string)=>void;capture?:Capture;mode?:number;display?:{phase:number;detail:number;ports:boolean};settingsOpen?:boolean;legend?:ReactNode
   map?:ColorMap;independent?:boolean;quantity?:Quantity;scalar?:Scalars;probe?:Probe|null;onPick?:(p:Probe|null)=>void
 }
@@ -33,7 +37,10 @@ function Scene(props:Props){
   const {grid,f,field,onPick,probe,map=defaultMap,independent,quantity='temperature',scalar}=props
   const code=field===undefined?'':codes[quantity][field]
   const limits=scalar&&field!==undefined?(independent?scalar.ranges[field]:scalar.limits):undefined
+  const pose=useRef<import('./viewport').Pose>({})
   const [ports,setShowPorts]=useState(true)
+  const [automatic,setAutomatic]=useState(false),[adjusted,setAdjusted]=useState(false)
+  const [picking,setPicking]=useState('')
   const target=useRef<HTMLDivElement>(null),view=useRef<ReturnType<typeof viewport>>(undefined)
   const [failed,setFailed]=useState(false),mode=props.mode??1
   const [setupPhase,setPhase]=useState(2),[setupDetail,setDetail]=useState(0)
@@ -41,15 +48,36 @@ function Scene(props:Props){
   const [axis,setAxis]=useState(props.remember?.axis??props.initial?.axis??1),[fraction,setFraction]=useState(props.remember?.fraction??props.initial?.fraction??.5)
   useLayoutEffect(()=>{if(props.remember)Object.assign(props.remember,{axis,fraction})},[props.remember,axis,fraction])
   const distance=grid.domain_m[axis]*fraction,clipping=mode===2,hasMesh=mode!==0
-  const {mesh,error}=useMesh(props,phase,detail,hasMesh&&!failed)
+  const slider=useFrameValue(value=>{onPick?.(null);setFraction(value)})
+  const {mesh,error,key,retry}=useMesh(props,phase,detail,hasMesh&&!failed)
   const d=mesh?.descriptor
-  const [ready,setReady]=useState(false),[projectionError,setProjectionError]=useState('')
+  const [projectionError,setProjectionError]=useState('')
+  const frame=useMemo(()=>({grid,f,mesh,hasMesh,key,code,scalar,limits}),[grid,f,mesh,hasMesh,key,code,scalar,limits])
+  const [committed,commitFrame]=useState<typeof frame>()
+  const ready=!!committed&&frame===committed&&!props.pending&&!failed&&!projectionError
+  useLayoutEffect(()=>props.onUpdating?.(!ready),[ready,props.onUpdating])
+  const auto=props.auto??automatic
+  const lower=fallbackLevel(detail,error,false,!!props.initial)
+  function reduce(level:number){
+    onPick?.(null);setAdjusted(true)
+    const choose=props.setDetail??setDetail
+    choose(level)
+  }
+  useLayoutEffect(()=>{
+    if(error)props.dismissSettings?.()
+    if(error&&auto&&fallbackLevel(detail,error,true,!!props.initial)===1)reduce(1)
+  },[error,auto,key,detail,props.initial])
+  useLayoutEffect(()=>{
+    if(!ready||!adjusted)return
+    const timer=setTimeout(()=>setAdjusted(false),4500)
+    return ()=>clearTimeout(timer)
+  },[ready,adjusted])
   const queue=useRef<ReturnType<typeof projectionQueue>>(undefined)
   useLayoutEffect(()=>{
     setProjectionError('')
     if(!f||!hasMesh||failed)return
     let live=true
-    const fail=()=>{if(live){setReady(false);setProjectionError('无法计算晶格场值，请切换到外表面后重试。')}}
+    const fail=()=>{if(live){setProjectionError('无法计算晶格场值，请切换到外表面后重试。')}}
     try{
       queue.current=projectionQueue(f)
       queue.current.onError(fail)
@@ -65,80 +93,91 @@ function Scene(props:Props){
       onPick?.(p)
     }
   },[f,field,code,onPick,ready,failed,projectionError])
+  type Draw={obj:T.Mesh<T.BufferGeometry,T.ShaderMaterial>;mesh?:typeof mesh;field?:string;origin?:number}
+  const surface=useRef<Draw>(undefined)
+  function release(){
+    const obj=surface.current?.obj
+    if(!obj)return
+    obj.removeFromParent()
+    obj.geometry.dispose();obj.material.dispose()
+    surface.current=undefined
+  }
   useLayoutEffect(()=>{
-    const v=viewport(target.current!,grid,h=>hit.current(h),()=>setFailed(true),f,props.input,props.initial?.camera,props.remember)
+    const v=viewport(target.current!,grid,h=>hit.current(h),()=>setFailed(true),f,props.input,props.initial?.camera,props.remember??pose.current)
     if(!v){setFailed(true);return}
     view.current=v
-    return ()=>{v.dispose();view.current=undefined}
+    return ()=>{release();v.dispose();view.current=undefined}
   },[grid,f,props.input])
   useLayoutEffect(()=>{
     view.current?.measure();view.current?.mark(probe?.world)
   },[probe,grid,clipping,props.settingsOpen,quantity,phase,field])
-  const surface=useRef<{obj:T.Mesh<T.BufferGeometry,T.ShaderMaterial>;field?:string;origin?:number}>(undefined)
+  useLayoutEffect(()=>{view.current?.guides(showPorts,quantity==='temperature')},[grid,showPorts,quantity])
+  useLayoutEffect(()=>{
+    view.current?.cancelPick()
+    if(view.current)setClip(view.current.clip,clipping?axis:-1,distance)
+  },[grid,clipping,axis,distance])
+  // Retain the last draw until all data for the next frame is available.
   useLayoutEffect(()=>{
     const v=view.current
     if(!v||failed)return
-    const obj=hasMesh?(mesh?.indices.length?lattice(mesh,v.clip,f??grid):null):
-      f?new T.Mesh(planes(f),gridMaterial(f)):null
-    setReady(!!obj&&(!hasMesh||!f))
-    if(obj){
-      obj.visible=!hasMesh||!f
-      v.data.add(obj)
-      if(hasMesh)transfers.geometryRebuilds++;else transfers.shellBuilds++
-      surface.current={obj}
+    v.cancelPick()
+    if(hasMesh&&!mesh?.indices.length){
+      if(probe?.world)onPick?.(null)
+      return
     }
-    return ()=>{
-      if(!obj)return
-      surface.current=undefined;v.data.remove(obj);obj.geometry.dispose()
-      obj.material.dispose()
-    }
-  },[grid,hasMesh,mesh,f,failed])
-  useLayoutEffect(()=>{view.current?.guides(showPorts,quantity==='temperature')},[grid,showPorts,quantity])
-  useLayoutEffect(()=>{
-    if(view.current)setClip(view.current.clip,clipping?axis:-1,distance)
-  },[grid,clipping,axis,distance])
-  useLayoutEffect(()=>{
-    const current=surface.current
-    if(!current||!f||!scalar||!limits||failed)return
-    const origin=limits[0],values=scalar.values[field],obj=current.obj
     let active=true
-    const commit=(out:Float32Array)=>{
-      if(current.field&&current.field!==code)transfers.recolorCount++
-      current.field=code;current.origin=origin
-      transfers.displayField=code;transfers.displayOrigin=origin
-      obj.visible=true
-      setReady(true)
-      if(testing)void digest(new Uint8Array(out.buffer as ArrayBuffer,out.byteOffset,out.byteLength)).then(hash=>{if(active)transfers.displayHash=hash})
+    const same=surface.current&&surface.current.mesh===mesh
+    if(!same&&probe?.world)onPick?.(null)
+    const commit=(projected?:Float32Array)=>{
+      if(!active||v!==view.current)return
+      if(!same){
+        release()
+        const obj=mesh?lattice(mesh,v.clip,f??grid):new T.Mesh(planes(f!),gridMaterial(f!))
+        v.data.add(obj)
+        if(mesh)transfers.geometryRebuilds++;else transfers.shellBuilds++
+        surface.current={obj,mesh}
+        v.setPicker(mesh?obj:undefined,setPicking)
+      }
+      const current=surface.current!
+      if(f&&scalar&&limits&&field!==undefined){
+        const origin=limits[0],values=scalar.values[field]
+        const out=mesh?updateLatticeScalars(current.obj,mesh,f,values,origin,projected):
+          updateGridScalars(current.obj.material,values,origin)
+        if(current.field&&current.field!==code)transfers.recolorCount++
+        current.field=code;current.origin=origin
+        transfers.displayField=code;transfers.displayOrigin=origin
+        if(testing)void digest(new Uint8Array(out.buffer as ArrayBuffer,out.byteOffset,out.byteLength)).then(hash=>{if(active)transfers.displayHash=hash})
+      }
+      commitFrame(frame)
     }
     let cancel:(()=>void)|undefined
-    if(mesh){
-      setReady(false);obj.visible=false
-      cancel=queue.current?.project(mesh.positions,values,origin,result=>{
-        if(!active||surface.current!==current)return
+    if(mesh&&f&&scalar&&limits){
+      cancel=queue.current?.project(mesh.positions,scalar.values[field],limits[0],result=>{
+        if(!active)return
         if(benchmark){fieldTimings.planMs=result.planMs;fieldTimings.projectMs=result.projectMs}
-        commit(updateLatticeScalars(obj,mesh,f,values,origin,result.out))
+        flushSync(()=>commit(result.out))
       })
-    }else commit(updateGridScalars(obj.material,values,origin))
+    }else commit()
     return ()=>{active=false;cancel?.();transfers.displayHash='';transfers.displayField=''}
-  },[grid,mesh,hasMesh,f,scalar,field,code,limits?.[0],failed])
+  },[frame,failed])
   useLayoutEffect(()=>{
-    if(!probe||field===undefined)return
-    // A triangle pick belongs to one geometry, including when the next phase is cached.
-    if(probe.vertex&&!surface.current){onPick?.(null);return}
-    if(!ready||!surface.current?.obj.visible)return
+    if(!probe||field===undefined||!ready)return
+    const obj=surface.current?.obj
+    if(!obj||probe.geometryEpoch!==obj.id||probe.resultId!==f?.result_id){onPick?.(null);return}
     const v=probe.vertex
-    const value=v?vertexValue(surface.current.obj,v.indices,v.weights):undefined
-    if(probe.phase!==field||v&&(v.field!==code||v.value!==value)){
-      onPick?.(Object.assign([...probe] as Probe,probe,{phase:field,vertex:v&&{...v,field:code,value}}))
+    const vertex=v&&{...v,field:code,value:vertexValue(obj,v.indices,v.weights)}
+    if(probe.phase!==field||v&&(v.field!==code||v.value!==vertex?.value)){
+      onPick?.(Object.assign([...probe] as Probe,probe,{phase:field,vertex}))
     }
-  },[probe,field,code,limits,onPick,mesh,ready])
+  },[probe,field,code,limits,onPick,mesh,ready,f])
   const first=useRef(true)
   useLayoutEffect(()=>{
     const v=view.current,current=surface.current,obj=current?.obj
     if(!v||failed)return
     if(obj&&!f)obj.material.uniforms.showPorts.value=showPorts
-    if(obj&&limits)setScale(obj.material,map,limits)
-    if(!ready||!obj?.visible||!v.render()||!first.current||!f)return
+    if(ready&&obj&&limits)setScale(obj.material,map,limits)
+    if(!ready){if(obj)v.render();return}
+    if(!obj?.visible||!v.render()||!first.current||!f)return
     first.current=false
     const generation=f.generation,submitted_ms=performance.now()
     if(!generation||generation!==connection()||mode!==0||code!=='Ts'||current?.field!=='Ts'||error||!v.visible())return
@@ -166,6 +205,7 @@ function Scene(props:Props){
     if(failed||error||hasMesh&&(projectionError||d&&!d.vertex_count))props.onIssue?.(error||projectionError||(failed?'三维视口不可用，请重试':'所选相为空'))
     if(!capture||!v||!f||!limits||!ready||failed||!surface.current?.obj.visible||hasMesh&&(!d?.vertex_count||error||projectionError))return
     capture.current=()=>{
+      if(slider.pending.current||view.current!==v||surface.current?.field!==code)throw Error('场图正在更新，请稍后重试。')
       const cut=clipping?' · '+'XYZ'[axis]+' = '+Number((distance*1000).toPrecision(6))+' mm':''
       return frameImage(v.capture(),f.topology+' · '+f.shape.join('×')+' · '+code+' · '+['外表面','晶格','剖切'][mode]+
         (hasMesh?' · '+labels[phase]+' 域':'')+cut,{map,independent:!!independent,quantity},limits)
@@ -174,11 +214,17 @@ function Scene(props:Props){
   })
   function change(set:(i:number)=>void,i:number){onPick?.(null);set(i)}
   function stop(e:React.SyntheticEvent){e.stopPropagation()}
-  const status=error||projectionError||(!d?'正在提取晶格…':!d.vertex_count?'此相为空，未生成网格':!ready?'正在计算晶格场值…':'')
-  return <div className="scene" data-camera={props.initial?.camera} data-triangles={d?.triangle_count} data-topology={d?.topology} data-mode={mode} data-ready={ready&&!failed} data-phase={phaseCodes[phase]} data-field={code}>
+  const risk=riskText(grid,phase)
+  const old=committed?.grid===grid?committed.mesh?.descriptor:undefined
+  const previous=old?'上次有效画面 · '+old.phase+' 相 · '+['低','中','高'][['low','medium','high'].indexOf(old.detail)]+'档':
+    committed?.f===f&&f&&committed&&!committed.hasMesh?'上次有效画面 · 外表面':''
+  const status=error||projectionError||(hasMesh&&!d?'正在提取晶格…':hasMesh&&!d?.vertex_count?'此相为空，未生成网格':!ready?'正在更新读数…':'')
+  return <div className="scene" data-camera={props.initial?.camera} data-triangles={d?.triangle_count} data-topology={d?.topology} data-mode={mode} data-ready={ready} data-geometry={ready?surface.current?.obj.id:undefined} data-phase={phaseCodes[phase]} data-field={code}>
     {!f&&<div className="scene-tools">
       <Options name="晶格相" items={labels} index={phase} select={i=>change(setPhase,i)}/>
       <Options name="精细度" items={['低','中','高']} index={detail} select={i=>change(setDetail,i)}/>
+      {risk&&<small className="mesh-risk">{risk}</small>}
+      <label className="mesh-auto"><input type="checkbox" checked={automatic} onChange={e=>setAutomatic(e.target.checked)}/>超限时自动降一档</label>
       <label className="port-switch"><input type="checkbox" checked={showPorts} onChange={e=>setShowPorts(e.target.checked)}/>端口标注</label>
     </div>}
     <div className="scene-frame">
@@ -186,7 +232,7 @@ function Scene(props:Props){
       {clipping&&<div className="clip-controls" onPointerDown={stop} onPointerUp={stop} onClick={stop} onWheel={stop}>
         <Options name="剖切方向" items={['X','Y','Z']} index={axis} select={i=>change(setAxis,i)}/>
         <input type="range" aria-label="切面位置" min="0" max="1" step="0.0001" value={fraction}
-          aria-valuetext={`${(distance*1000).toFixed(3)} mm`} onChange={e=>change(setFraction,e.target.valueAsNumber)}/>
+          aria-valuetext={`${(distance*1000).toFixed(3)} mm`} onChange={e=>slider.queue(e.target.valueAsNumber)} onPointerUp={slider.flush} onBlur={slider.flush} onKeyUp={slider.flush}/>
         <output>{+(distance*1000).toFixed(3)} mm</output>
       </div>}
       <div className="gizmo" role="group" aria-label="视角" onPointerDown={stop} onPointerUp={stop} onClick={stop} onWheel={stop}>
@@ -196,7 +242,14 @@ function Scene(props:Props){
       </div>
       {props.legend}
     </div>
-    {failed?<div className="scene-status">当前设备无法使用 WebGL 2，{f?'请切换到二维切片。':'请使用端口布局或求解网格。'}</div>:
-      hasMesh&&status&&<div className="scene-status" role={error||projectionError?'alert':'status'}>{status}</div>}
+    {failed?<div className="scene-status">当前设备无法使用 WebGL 2
+      {!props.initial&&<button onClick={props.fallback??props.exit}>{f?'改用二维切片':'返回网格'}</button>}</div>:
+      status?<div className="scene-status" role={error||projectionError?'alert':'status'}>
+        {tooLarge(error)?error!.includes('sampling')?'晶格采样点超过上限':error!.includes('geometry')?'晶格顶点或三角形超过上限':'晶格网格超过上限':status}
+        {previous&&<div>{previous}</div>}
+        {lower!==undefined&&<button onClick={()=>reduce(lower)}>改用{lower?'中':'低'}档</button>}
+        {error&&!props.initial&&<button onClick={retry}>重新提取</button>}
+        {(error||projectionError||hasMesh&&d&&!d.vertex_count)&&props.exit&&<button onClick={props.exit}>{f?'返回外表面':'返回网格'}</button>}
+      </div>:adjusted||picking?<div className="scene-note" role="status">{adjusted?'仅调整显示精细度，求解网格不变':picking}</div>:null}
   </div>
 }

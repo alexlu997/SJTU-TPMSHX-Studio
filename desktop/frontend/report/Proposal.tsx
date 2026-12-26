@@ -92,7 +92,7 @@ export function Proposal({data,flow,active,locked,last}:Props){
   if(!last)return <details className="rp-old"><summary>{title} · 查看参数</summary>{body}</details>
   return <section data-proposal={data.proposal_hash}>
     <div className="rp-heading"><h3>{title}</h3>
-      {active&&!parent&&<ComputeLimit/>}
+      {active&&!parent&&<ComputeLimit shape={shape}/>}
       {active&&(editing?<>{pending>0&&<span className="rp-pending">{pending} 项待核验</span>}
         <button className={pending?'primary':undefined} data-apply onClick={apply} disabled={flow.busy}>{pending?'更新并核验':'结束编辑'}</button></>:
         <Approval locked={locked||flow.busy||!flow.card?.token} approve={flow.approve} resume={!!parent}/>)}

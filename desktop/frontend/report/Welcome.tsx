@@ -47,11 +47,11 @@ const Preview=memo(function Preview({config}:{config:Case}){
 })
 
 type Props={
-  current?:Thread;settings?:()=>void;cases:Template[];children:React.ReactNode
+  connection?:string;current?:Thread;settings?:()=>void;cases:Template[];children:React.ReactNode
   create:()=>void;busy:boolean;openCase?:(template?:Template)=>void
 }
 
-export function Welcome({current,children,settings,cases,create,busy,openCase}:Props){
+export function Welcome({connection,current,children,settings,cases,create,busy,openCase}:Props){
   const damaged=current&&!healthy(current)
   return <div className="rp-welcome">
     {damaged?<div className="rp-damaged">
@@ -66,6 +66,7 @@ export function Welcome({current,children,settings,cases,create,busy,openCase}:P
     <div className="example-heading"><h2>内置算例</h2>
       <button data-home-import disabled={!openCase} onClick={()=>openCase?.()}><Upload/>导入 JSON</button>
     </div>
+    {connection&&<p role="status">{connection}</p>}
     <div className="rp-choices">{examples(cases).map(t=>
       <button key={t.id} data-example={t.id} disabled={!openCase} onClick={()=>openCase?.(t)}>
         <Preview config={t.config}/>

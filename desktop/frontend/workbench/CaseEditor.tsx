@@ -1,3 +1,4 @@
+import {applyKey} from './validation'
 import {useEffect,useLayoutEffect,useRef} from 'react'
 import {ArrowLeft,Check,ChevronRight,Info} from 'lucide-react'
 import {fluidNames} from '../data'
@@ -76,7 +77,7 @@ function Fluid({ui}:Props){
   const derived=mass?flows?.[`u_${side}_mps`]:flows?.[`mass_flow_${side}_kg_s`]
   return <>
     <SideTabs ui={ui}/>
-    <h4>工质</h4>
+    <h4>工质{!ui.current&&!ui.problem?' · '+side+' 侧待核验':''}</h4>
     <div className="edit-choice" role="group" aria-label="工质">
       {(['air','water','sco2','co2'] as const).map(type=><button key={type} data-fluid={type} aria-pressed={inlet.type===type}
         onClick={()=>{if(type!==inlet.type)ui.change(e=>{e.config[name].type=type;if(e.undo?.side===side)delete e.undo},revision)}}>{fluidNames[type]}</button>)}
@@ -88,9 +89,9 @@ function Fluid({ui}:Props){
     {ui.repair?.side===side&&<div className="inlet-fix">
       <p>{ui.repair.changes.map(f=>f.label).join('，')}{ui.repair.changes.length===1&&
         (ui.repair.changes[0].path.endsWith('Pa')?'，温度保持不变':'，绝压保持不变')}</p>
-      <button data-typical onClick={()=>ui.change(e=>fillTypical(e,ui.repair!),revision)}>填入典型工况</button>
+      <button data-typical onClick={()=>ui.change(e=>fillTypical(e,ui.repair!),revision)}>填入典型值</button>
     </div>}
-    {edit.undo?.side===side&&<div className="inlet-fix">已填入典型工况
+    {edit.undo?.side===side&&<div className="inlet-fix">已填入典型值
       <button data-undo-typical onClick={()=>ui.change(undoTypical,revision)}>撤销</button></div>}
     {!mass&&ui.initial&&ui.initial[name].type!==inlet.type&&ui.initial[name].u_mps===inlet.u_mps&&
       <p>沿用原入口速度 {inlet.u_mps} m/s，请核对是否适合新工质。</p>}
@@ -254,6 +255,7 @@ export function CaseEditor({ui}:Props){
     function escape(ev:KeyboardEvent){
       if(ev.key!=='Escape'||ev.defaultPrevented||document.querySelector('.project .menu,dialog.rp-modal[open]'))return
       ev.preventDefault()
+      ui.revoke()
       if(ui.leave)ui.stay()
       else if(ui.prompt)ui.setPrompt(undefined)
       else ui.back()
@@ -280,11 +282,11 @@ export function CaseEditor({ui}:Props){
       {(Object.keys(titles) as Group[]).map(g=><button key={g} data-group={g} disabled={confirm}
         aria-pressed={g===group} onClick={()=>ui.setPage({group:g,side})}>{shortcuts[g]}</button>)}
     </div>
-    <div ref={body} className="editor-body" onKeyDown={ev=>{
-      if(!confirm&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey&&!ev.shiftKey&&!ev.repeat&&ev.nativeEvent.keyCode!==229&&ev.key==='Enter'&&ev.target instanceof HTMLInputElement&&!ev.nativeEvent.isComposing){
+    <div ref={body} className="editor-body" onBlur={ui.flush} onCompositionStart={ui.revoke} onKeyDown={ev=>{
+      if(!confirm&&ev.target instanceof HTMLInputElement&&applyKey(ev.nativeEvent)){
         ev.preventDefault()
         if(problem)locate()
-        else if(ui.dirty)void ui.apply()
+        else if(ui.dirty)ui.enter()
       }
     }}>
       {confirm?<Confirm ui={ui}/>:<>
@@ -296,7 +298,8 @@ export function CaseEditor({ui}:Props){
     {!confirm&&<div className="edit-bottom">
       {problem?<button className="edit-error" data-locate onClick={locate} title={problem.message}><Info/><span>{problem.message}</span><ChevronRight/></button>:
         <div className="edit-status" role="status">{snapshot?'网格 · '+snapshot.grid.actual_shape?.join(' × '):'正在校验与预览…'}</div>}
-      {ui.dirty&&<div className="edit-status">请先应用更改再计算</div>}
+      {ui.dirty&&<div className="edit-status">{ui.waiting?'核验通过后应用':'请先应用更改再计算'}
+        <button className="edit-link" onClick={ui.restore}>恢复本次打开值</button></div>}
       <div className="edit-actions"><button data-cancel onClick={()=>ui.cancel()}>取消</button>
         <button data-apply className={ui.dirty?'primary':undefined} disabled={!ui.dirty||!snapshot?.grid.axes||!!problem||ui.saving} onClick={()=>void ui.apply()}><Check/>应用</button></div>
     </div>}

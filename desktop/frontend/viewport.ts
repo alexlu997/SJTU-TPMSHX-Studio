@@ -1,3 +1,4 @@
+import {picker} from './picker'
 import {Lease} from './report/figureCache'
 import * as T from 'three'
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js'
@@ -146,24 +147,34 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
   // Recheck overlays when a modal drawer or a breakpoint changes the layout.
   const layout=new MutationObserver(()=>{measure();schedule()})
   layout.observe(target.closest('main')!,{childList:true})
+  let index:ReturnType<typeof picker>|undefined
+  function setPicker(obj:T.Mesh|undefined,status:(message:string)=>void){
+    index?.dispose();index=undefined
+    if(obj&&f&&owner!=='report'){
+      try{index=picker(obj,onHit,status)}catch{status('拾取暂不可用，请切换到外表面。')}
+    }else status('')
+  }
   function intersect(e:MouseEvent){
     const rect=canvas.getBoundingClientRect(),ray=new T.Raycaster()
     const [u,v]=relative(e,rect)
     ray.setFromCamera(new T.Vector2(2*u-1,2*v-1),camera)
-    return visibleHit(ray.intersectObjects<T.Mesh<T.BufferGeometry,T.ShaderMaterial>>(data.children.filter(child=>child.visible),false))
+    if(!f)return
+    if(index){index.pick(ray.ray,clip);return}
+    const shell=data.children.filter(child=>child.visible&&!(child as T.Mesh).geometry.index)
+    onHit(visibleHit(ray.intersectObjects<T.Mesh<T.BufferGeometry,T.ShaderMaterial>>(shell,false)))
   }
   let down:number[]|undefined
   function start(e:PointerEvent){down=[e.clientX,e.clientY]}
   function click(e:MouseEvent){
     const start=down;down=undefined
     if(start&&Math.hypot(start[0]-e.clientX,start[1]-e.clientY)>4)return
-    onHit(intersect(e))
+    intersect(e)
   }
   controls.addEventListener('change',schedule)
   canvas.addEventListener('pointerdown',start,true);canvas.addEventListener('click',click)
   canvas.addEventListener('webglcontextlost',onLost)
   if(remember?.position){
-    camera.position.fromArray(remember.position);camera.zoom=remember.zoom??1;controls.update()
+    camera.position.fromArray(remember.position).normalize().multiplyScalar(3*diag);camera.zoom=remember.zoom??1;controls.update()
   }else orient(initial??'reset')
   resize()
   if(testing)window.tm1Pixels=()=>{
@@ -190,10 +201,11 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
     labels.draw(showPorts,camera,project,w,h,reserved,c)
     return image
   }
-  return {data,clip,render,orient,measure,capture,visible,epoch:ticket.epoch,guides(show:boolean,temperature:boolean){showPorts=show;helpers.update(show);labels.temperatures(temperature)},
+  return {data,clip,render,setPicker,cancelPick(){index?.cancel()},orient,measure,capture,visible,epoch:ticket.epoch,guides(show:boolean,temperature:boolean){showPorts=show;helpers.update(show);labels.temperatures(temperature)},
     mark(p?:number[]){point=p?new T.Vector3().fromArray(p).add(root.position):undefined;schedule()},
     dispose(){
       if(remember)Object.assign(remember,{position:camera.position.toArray(),zoom:camera.zoom})
+      index?.dispose()
       delete window.tm1Pixels
       if(pending!==undefined)cancelAnimationFrame(pending)
       delete window.tm1Rotate;layout.disconnect();unobserve();controls.removeEventListener('change',schedule);controls.dispose()

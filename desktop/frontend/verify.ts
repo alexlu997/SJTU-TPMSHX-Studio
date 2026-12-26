@@ -106,7 +106,7 @@ function checkScalePhase(field:string,domain:string){
   assert(!scale?.querySelector('em')&&!scale?.textContent?.includes('投影'),'unexpected projection text')
 }
 async function capture(mode:number,phase='S',field=''){
-  await wait(()=>window.tm1Pixels&&q(`.scene[data-ready=true][data-mode="${mode}"][data-phase="${phase}"][data-field="${field}"]`),'3D '+mode+phase+field)
+  await wait(()=>!q('.plan[data-stale=true]')&&window.tm1Pixels&&q(`.scene[data-ready=true][data-mode="${mode}"][data-phase="${phase}"][data-field="${field}"]`),'3D '+mode+phase+field)
   if(mode!==0&&field)await wait(()=>transfers.displayField===field&&transfers.displayHash.length===64,'display hash')
   click('等轴')
   const shot=window.tm1Pixels!()
@@ -194,7 +194,10 @@ async function checkClip(solid:Awaited<ReturnType<typeof capture>>,frontY:number
   await wait(()=>q('.clip-controls input'),'clip controls')
   const slider=q('.clip-controls input') as HTMLInputElement
   async function move(value:number){
-    edit(slider,String(value));await new Promise(requestAnimationFrame)
+    edit(slider,String(value))
+    const axis='XYZ'.indexOf(text('.clip-controls [aria-pressed=true]'))
+    const expected=+(current().tm1Field.grid.domain_m[axis]*value*1000).toFixed(3)+' mm'
+    await wait(()=>text('.clip-controls output')===expected&&!q('[data-probe]'),'clip commit')
     assert(!q('[data-probe]'),'stale clipped probe')
   }
   async function axis(name:string){
@@ -222,8 +225,8 @@ async function checkClip(solid:Awaited<ReturnType<typeof capture>>,frontY:number
   await axis('X');await move(.08)
   const tip=await capture(2,'S','Ts')
   const tipProbe=await probe3D(tip,true)
-  clickRay(solid);await new Promise(requestAnimationFrame)
-  assert(!q('[data-probe]'),'fully clipped ray still picked a wall')
+  clickRay(solid)
+  await wait(()=>!q('[data-probe]'),'fully clipped ray still picked a wall')
   choose('三维模式','晶格')
   const full=await capture(1,'S','Ts')
   assert(full.hash===solid.hash,'clip did not restore the lattice')
@@ -451,7 +454,8 @@ async function checkDraft(){
     const before=counts()
     edit(field,value)
     await wait(()=>q('[role=alert]'),'invalid geometry')
-    assert(q('header .primary:disabled')&&!q('.plan > svg')&&counts()===before,'invalid geometry changed grid')
+    assert(q('header .primary:disabled')&&q('.plan[data-stale=true] > svg')&&
+      text('.preview-stale').includes('请修正输入')&&counts()===before,'invalid geometry replaced the last valid grid')
   }
   await ready('Gyroid',132,31)
   click('Diamond');await ready('Diamond',175,40)
@@ -459,12 +463,12 @@ async function checkDraft(){
   edit(nx,'86');await ready('Diamond',86,40)
   click('Gyroid');await ready('Gyroid',86,40)
   await invalid(cell,'');edit(cell,'6');await ready('Gyroid',86,40)
-  click('还原预设');await ready('Gyroid',132,31)
+  click('恢复模板');await ready('Gyroid',132,31)
   click('Diamond');await ready('Diamond',175,40)
   edit(cell,'6');edit(ta,'420.125');await ready('Diamond',218,50)
   assert(ta.value==='420.125','pending preview replaced inlet')
   edit(wall,'0.4');await ready('Diamond',190,44)
-  click('还原预设');await ready('Gyroid',132,31)
+  click('恢复模板');await ready('Gyroid',132,31)
   assert(ta.value===raw&&cell.value==='7'&&wall.value==='0.6','preset values')
 }
 async function historyCheck(){

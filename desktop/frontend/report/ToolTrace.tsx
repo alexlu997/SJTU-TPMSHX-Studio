@@ -1,4 +1,4 @@
-import {useEffect,useState} from 'react'
+import {memo,useEffect,useState} from 'react'
 import {listen} from '@tauri-apps/api/event'
 import {CheckCircle2,ChevronDown,Clock3,TriangleAlert} from 'lucide-react'
 
@@ -55,7 +55,7 @@ export function addStep(trace:Trace,p:ToolStep):Trace{
 export function watchSteps(receive:(event:ToolStep)=>void){
   return listen<ToolStep>('report-tool-step',({payload})=>receive(payload))
 }
-export function ToolTrace({trace,live,toggle}:{trace:Trace;live:boolean;toggle:()=>void}){
+export const ToolTrace=memo(function ToolTrace({trace,live,toggle}:{trace:Trace;live:boolean;toggle:()=>void}){
   const [time,tick]=useState(performance.now())
   const last=trace.steps.at(-1)
   const running=live&&last?.phase==='start'
@@ -75,4 +75,4 @@ export function ToolTrace({trace,live,toggle}:{trace:Trace;live:boolean;toggle:(
         {(!active||live)&&<time>{active?Math.max(0,Math.round(time-s.start)):s.elapsed} ms</time>}</li>
     })}</ol>}
   </div>
-}
+})

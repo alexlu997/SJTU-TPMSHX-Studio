@@ -43,9 +43,11 @@ function Readings({f, probe, groups}: {f: Field; probe: Probe; groups: Groups}) 
   const position = probe.world ?? probe.cursor!
   const {scalar,quantity:q,view:{phase}}=groups,index=idx(f,probe)
   const [open,setOpen]=useState(false)
+  const value=reading(f,probe,phase,scalar)
+  if(value===undefined||groups.wanted!==q)return <p role="status">正在更新读数…</p>
   const source=probe.vertex?'顶点插值':probe.smooth?'双线性插值':'单元值'
   return <>
-    <Value main name={`${codes[q][phase]} ${source}`} q={q} value={reading(f,probe,phase,scalar)}/>
+    <Value main name={`${codes[q][phase]} ${source}`} q={q} value={value}/>
     <Row name="光标 / mm" value={position.map(v => (1000*v).toFixed(4)).join('，')}/>
     <Row name="单元索引（从 0 起）" value={probe.slice(0,f.shape.length).join('，')}/>
     <Row name="中心 / mm" value={f.axes.map((a,i) => center(a,probe[i]).toFixed(4)).join('，')}/>
@@ -59,7 +61,7 @@ function Readings({f, probe, groups}: {f: Field; probe: Probe; groups: Groups}) 
   </>
 }
 
-export function RunInspector({selection, groups, probe, onClear,load,save,timing,frame}: {timing?:string;frame?:ReturnType<typeof measureFrame>;save?:(kind:'png'|'csv')=>void;load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
+export function RunInspector({receipt,updating,selection, groups, probe, onClear,load,save,timing,frame}: {receipt?:string;updating?:boolean;timing?:string;frame?:ReturnType<typeof measureFrame>;save?:(kind:'png'|'csv')=>void;load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
   const {field: f, run: {job: {warnings}}} = selection
   const run=runtime(selection.run.job)
   const energy = f.metrics.energy_imbalance_rel.value
@@ -81,6 +83,7 @@ export function RunInspector({selection, groups, probe, onClear,load,save,timing
       <button title="导出当前场图 PNG" aria-label="导出场图 PNG" data-export-png disabled={!save} onClick={()=>save?.('png')}>PNG</button>
       <button title="导出指标 CSV" aria-label="导出指标 CSV" data-export-csv disabled={!save} onClick={()=>save?.('csv')}>CSV</button>
     </div>}
+    {receipt&&<p className="save-receipt" role="status">{receipt}</p>}
     <section><h3>结果核查</h3>
       <Row name="收敛状态" value={f.converged ? '已收敛' : '未收敛'} cls={badge(f.converged)}/>
       <Row name="能量不平衡率" value={energy == null ? '—' : (energy*100).toFixed(4)+' %'}/>
@@ -88,13 +91,14 @@ export function RunInspector({selection, groups, probe, onClear,load,save,timing
       <Row name="适用范围" cls={badge(applicability)} value={check(applicability)}/>
       <Row name="设计资格" cls={badge(ok)} value={qualification(status)}/>
     </section>
-    <section className="readings" data-probe={probe && '__TM1_SELF_CHECK__' in window ?
+    <section className="readings" data-probe={!updating && probe && '__TM1_SELF_CHECK__' in window ?
       JSON.stringify({world: probe.world, index: probe.slice(), vertex: probe.vertex}) : undefined}>
       <h3>定点读数{probe && <button onClick={onClear}>清除</button>}</h3>
-      {probe ? <Readings f={f} groups={groups} probe={probe}/> : <p>点击场图或切片，读取单元原值。</p>}
+      {updating?<p role="status">正在更新读数…</p>:probe ? <Readings f={f} groups={groups} probe={probe}/> : <p>点击场图或切片，读取单元原值。</p>}
     </section>
     {run&&run.result_id===f.result_id&&<section data-run-details><h3>本次计算</h3>
       <Row name="线程上限" value={String(run.cpu_limit)}/>
+      {run.effective_threads&&<Row name="实际使用线程" value={String(run.effective_threads)}/>}
       {timing&&<p>{timing}</p>}
       {frame&&<>
         <Row name="启动至完成" value={Math.ceil(frame.complete)+' ms'}/>

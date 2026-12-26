@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react'
-import {call} from '../bridge'
+import {call,connection,historyFind} from '../bridge'
 import {appendPage,empty,type Entry,type Listing,type Page,type Visibility} from './historyState'
 
 export function useHistory(generation?:number) {
@@ -51,6 +51,18 @@ export function useHistory(generation?:number) {
     return ()=>{seq.current++}
   },[generation])
 
-  return {list,error,loading,undo,setUndo,refresh}
+  async function locate(jobId:string,resumed?:Entry){
+    let timer:ReturnType<typeof setTimeout>|undefined
+    const row=await Promise.race([historyFind(jobId).catch(()=>null),new Promise<null>(resolve=>{
+      timer=setTimeout(()=>resolve(null),2000)
+    })])
+    clearTimeout(timer)
+    if(!generation||generation!==connection())return
+    if(row&&(!resumed||row.root_job_id===resumed.root_job_id&&row.number===resumed.number&&
+      row.row_version>=resumed.row_version&&row.hidden===resumed.hidden))return row
+    const page=await refresh(resumed?.hidden?'hidden':'visible',false,resumed?.root_job_id)
+    return page?.items.find(item=>resumed?item.root_job_id===resumed.root_job_id:item.job_id===jobId)
+  }
+  return {list,error,loading,undo,setUndo,refresh,locate}
 }
 export type HistoryState=ReturnType<typeof useHistory>
