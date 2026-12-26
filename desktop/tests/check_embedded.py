@@ -37,8 +37,18 @@ sqlite = subprocess.check_output([sys.executable, '-I', '-B', '-c', probe, v1 / 
                                  text=True, timeout=15).strip()
 assert Path(sys.executable).resolve().is_relative_to(root)
 assert all(Path(p).resolve().is_relative_to(root) for p in sys.path), sys.path
-absent = ['pyvista', 'vtk', 'vtkmodules', 'CoolProp', 'scipy']
+absent = ['pyvista', 'vtk', 'vtkmodules', 'CoolProp', 'pandas']
 assert all(importlib.util.find_spec(name) is None for name in absent)
+expected = json.loads((root / 'engine/python-packages.json').read_text(encoding='utf-8'))
+assert {d.name.lower().replace('-', '_'): d.version for d in importlib.metadata.distributions()} == expected
+for package in ('scipy.optimize', 'scipy.interpolate', 'h5py', 'numpy', 'yaml'):
+    importlib.import_module(package)
+if 'torch' in expected:
+    assert importlib.import_module('torch').version.cuda is None
+    for package in ('gpytorch', 'linear_operator', 'botorch.acquisition.multi_objective.logei', 'botorch.acquisition.logei'):
+        importlib.import_module(package)
+else:
+    assert all(importlib.util.find_spec(pkg) is None for pkg in ('torch', 'botorch', 'gpytorch'))
 packages = sorted(f'{d.name}=={d.version}' for d in importlib.metadata.distributions())
 abi = extensions.load('geometry').module.INTERFACE_VERSION
 assert abi == 5

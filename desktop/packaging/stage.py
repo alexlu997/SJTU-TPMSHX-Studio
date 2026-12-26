@@ -1,6 +1,7 @@
 """Build a local Windows kit from clean sources and verified native images."""
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,8 @@ BUILDS = {
 
 
 def sha(file):
-    return hashlib.sha256(file.read_bytes()).hexdigest()
+    with file.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def place(src, dest):
@@ -67,6 +69,75 @@ def find_crt():
     return max(dirs, key=lambda path: tuple(map(int, path.parents[1].name.split('.'))))
 
 
+# Pin the distribution, its import roots and its wheel metadata. Do not copy site-packages.
+BASE_WHEELS = {
+    'numpy': ('2.5.4', 'numpy numpy.libs'),
+    'scipy': ('1.18.1', 'scipy scipy.libs'),
+    'h5py': ('3.16.0', 'h5py'),
+    'pyyaml': ('6.0.3', 'yaml _yaml'),
+}
+BO_WHEELS = {
+    'torch': ('2.14.1+cpu', 'torch functorch torchgen'),
+    'gpytorch': ('1.15.2', 'gpytorch'),
+    'botorch': ('0.18.1', 'botorch botorch_community'),
+    'linear_operator': ('0.6.1', 'linear_operator'),
+    'fsspec': ('2026.9.0', 'fsspec'),
+    'jinja2': ('3.1.6', 'jinja2'),
+    'markupsafe': ('3.0.4', 'markupsafe'),
+    'networkx': ('3.7', 'networkx'),
+    'sympy': ('1.14.0', 'sympy'),
+    'mpmath': ('1.3.0', 'mpmath'),
+    'setuptools': ('84.0.0', 'setuptools _distutils_hack'),
+    'typing_extensions': ('4.16.0', 'typing_extensions.py'),
+    'filelock': ('4.0.12', 'filelock'),
+    'scikit_learn': ('1.9.1', 'sklearn'),
+    'threadpoolctl': ('3.7.0', 'threadpoolctl.py'),
+    'narwhals': ('2.26.0', 'narwhals'),
+    'joblib': ('1.6.0', 'joblib'),
+    'cloudpickle': ('3.1.2', 'cloudpickle'),
+    'ninja': ('1.13.2', 'ninja'),
+    'multipledispatch': ('1.0.0', 'multipledispatch'),
+    'pyre_extensions': ('0.0.32', 'pyre_extensions'),
+    'typing_inspect': ('0.9.0', 'typing_inspect.py'),
+    'mypy_extensions': ('1.1.0', 'mypy_extensions.py'),
+    'packaging': ('26.3', 'packaging'),
+}
+
+
+def stage_wheels(site, target, wheels):
+    versions = {}
+    for name, (version, roots) in wheels.items():
+        info = site / f'{name}-{version}.dist-info'
+        dist = importlib.metadata.Distribution.at(info)
+        if dist.version != version or dist.name.lower().replace('-', '_') != name:
+            raise ValueError(f'Expected {name}=={version}')
+        allow = {info.name, *roots.split()}
+        seen = set()
+        for row in dist.files:
+            rel = Path(row)
+            # pyre_extensions imports its test package at module load.
+            if ('tests' in rel.parts and name != 'pyre_extensions') or '__pycache__' in rel.parts:
+                continue
+            if rel.parts[0] not in allow:
+                continue
+            if rel.suffix in ('.pyc', '.pyi'):
+                continue
+            src = site / rel
+            if '..' in rel.parts or ':' in str(rel) or src.resolve(strict=True) != src.absolute():
+                raise ValueError(f'Unsafe wheel member {rel}')
+            place(src, target / rel)
+            seen.add(rel.parts[0])
+        if seen != allow or not license_files(target / info.name):
+            raise ValueError(f'Incomplete wheel or missing license for {name}')
+        versions[name] = version
+    return versions
+
+
+def license_files(info):
+    return [p for p in info.rglob('*') if p.is_file() and
+            (p.name.lower().startswith(('copying', 'license', 'notice')) or 'licenses' in p.parts)]
+
+
 def stage_python(python):
     archive = TOOLS / 'python.zip'
     if sha(archive) != PYTHON_SHA256:
@@ -79,16 +150,18 @@ def stage_python(python):
         raise ValueError('Use the same Python minor version as the embedded runtime')
     config.write_text(f'{stem}.zip\n.\n..\\src\n..\n', encoding='ascii')
     site = Path(sys.prefix) / 'Lib/site-packages'
-    packages = ['h5py', 'numpy', 'numpy.libs', 'yaml', '_yaml']
-    for name in ('numpy', 'h5py', 'pyyaml'):
-        metadata, = site.glob(f'{name}-*.dist-info')
-        packages.append(metadata.name)
-    for name in packages:
-        shutil.copytree(site / name, python / name,
-                        ignore=shutil.ignore_patterns('tests', '__pycache__', '*.pyc', '*.pyi'))
+    versions = stage_wheels(site, python, BASE_WHEELS)
+    bo_site = Path(os.environ.get('TM1_BO_SITE_PACKAGES', site)).resolve(strict=True)
+    if 'TM1_BO_SITE_PACKAGES' in os.environ or (bo_site / 'torch').exists():
+        versions.update(stage_wheels(bo_site, python, BO_WHEELS))
+    (python.parent / 'python-packages.json').write_text(
+        json.dumps(versions, sort_keys=True, indent=2) + '\n', encoding='utf-8')
     crt = find_crt()
     for dll in ('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'):
         place(crt / dll, python / dll)
+    hashes = {p.relative_to(python).as_posix(): sha(p) for p in sorted(python.rglob('*')) if p.is_file()}
+    (python.parent / 'wheel-hashes.json').write_text(
+        json.dumps(hashes, sort_keys=True, indent=2) + '\n', encoding='utf-8')
 
 
 def stage_native(engine):
@@ -122,6 +195,20 @@ print(json.dumps({key: module.INTERFACE_VERSION for key, module in modules.items
     return records
 
 
+def stage_runtime_licenses(kit, archive):
+    runtime = kit / 'engine/python'
+    for info in sorted(runtime.glob('*.dist-info')):
+        for path in sorted(license_files(info)):
+            archive.write(path, f'python/{path.relative_to(runtime).as_posix()}')
+    registry = Path(os.environ.get('CARGO_HOME', TOOLS / 'cargo')) / 'registry/src'
+    for crate in ('sha2-0.11.3', 'windows-0.62.2'):
+        paths = sorted(registry.glob(f'*/{crate}/licen*', case_sensitive=False))
+        if not paths:
+            raise FileNotFoundError(f'Missing license for {crate}')
+        for path in paths:
+            archive.write(path, f'rust/{crate}/{path.name}')
+
+
 def stage_notices(kit):
     place(DESKTOP / 'THIRD_PARTY_NOTICES.md', kit / 'THIRD_PARTY_NOTICES.md')
     manifest = ROOT / 'engineering/native_build/notice-files.tsv'
@@ -129,6 +216,7 @@ def stage_notices(kit):
         for entry in manifest.read_text(encoding='utf-8').splitlines():
             source, _ = entry.split('\t')
             archive.write(ROOT / source, source)
+        stage_runtime_licenses(kit, archive)
         modules = DESKTOP / 'node_modules'
         dependencies = json.loads((DESKTOP / 'package.json').read_text(encoding='utf-8'))['dependencies']
         packages = {name: modules / name for name in dependencies}
@@ -176,10 +264,10 @@ def stage(*, stage_only=False):
     (kit / 'LOCAL-TEST-ONLY.txt').write_text(
         'Local workflow test only. Do not redistribute.\n'
         'Do not use the results for engineering decisions.\n'
-        'Requires Windows x64 with WebView2. This kit has no AI or optimization service.\n')
+        'Requires Windows x64 with WebView2. See engine/python-packages.json for local optimization dependencies.\n')
     print('Worker:', revision, 'Native:', records, flush=True)
+    stage_notices(kit)
     if stage_only:
-        stage_notices(kit)
         print('Run:', kit / 'TM1.exe', flush=True)
         return
     subprocess.run([nsis, '/V3', '/INPUTCHARSET', 'UTF8', f'/DOUTPUT={output}', f'/DTAG={tag}',

@@ -1,0 +1,482 @@
+"""Dispatch closed study requests and run the private child adapter."""
+
+from contextlib import ExitStack
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import secrets
+import traceback
+
+from tm1.applications.protocol.framing import ProtocolError
+from tm1.run_control.cancellation import CancelledError
+from .case_config import decode_desktop_config
+from .history_store import (
+    _pin_members,
+    _resolve_root_final_path,
+    _sha256_file_raw,
+    open_verified_archive_outputs,
+)
+from .job_store import compact, failed, publish
+from .study_protocol import CONTRACT, LIMITS, reject
+from .study_security import (
+    check_hdf,
+    desktop_copies,
+    digest,
+    pinned_tree,
+    read,
+    relative,
+)
+from .study_store import META, bo_enabled, checked_view, software
+
+
+def caps(service):
+    from tm1.applications.design import workflow, sizing, select
+    from tm1.applications.optimization import parametric_space as space
+    from tm1.applications.optimization.study_view import available
+
+    store = service.studies
+    features = {
+        name: available()
+        for name in (
+            "quick",
+            "quick_verify",
+            "parametric",
+            "continuous",
+            "sobol",
+            "fine",
+            "continuous_fine",
+            "ntop",
+        )
+    }
+    features["bo"] = available(
+        bo_enabled(store.software),
+        "缺少离线 CPU 版 PyTorch 或 BoTorch 依赖，请安装完整版本或选择 Sobol 采样。",
+    )
+    field = dict(
+        n_ctrl_x=3,
+        n_ctrl_y=3,
+        symmetric_y=False,
+        spline_order=2,
+        L_bounds=[4.0, 8.0],
+        t_bounds=[0.3, 0.6],
+    )
+    nodes = select.NODES
+    defaults = dict(
+        nodes=dict(
+            topologies=nodes["topo"], L_cell_mm=nodes["l"], t_wall_mm=nodes["t"]
+        ),
+        topologies=nodes["topo"],
+        quick_fluids=list(sizing._QUICK_FLUIDS),
+        prop_models=["const", "mean"],
+        k_s_W_mK=sizing.K_STEEL,
+        rho_s_kg_m3=sizing.RHO_S,
+        prop_model=workflow.DEFAULT_PROP_MODEL,
+        arrangement=workflow.DEFAULT_ARRANGEMENT,
+        min_cells_per_axis=space.DEFAULT_MIN_CELLS_PER_AXIS,
+        min_port_width_m=space.DEFAULT_MIN_PORT_WIDTH_M,
+        solid_density_kg_m3=space.DEFAULT_SOLID_DENSITY_KG_M3,
+        material_label=space.DEFAULT_SOLID_MATERIAL_LABEL,
+        field_2d=field,
+        field_3d=dict(field, n_ctrl_z=3),
+        search=dict(method="qlognehvi", n_init=8, n_iter=4, q_batch=1, seed=42),
+    )
+    owner = "recovering" if store.recovering else "run" if service.children else "idle"
+    if store.active:
+        owner = (
+            "publishing"
+            if store.by_job(store.active)["state"] == "publishing"
+            else "study"
+        )
+    return dict(
+        contract=CONTRACT,
+        owner=owner,
+        active=store.active,
+        features=features,
+        limits=LIMITS,
+        defaults=defaults,
+    )
+
+
+def dispatch(service, request):
+    store = service.studies
+    op = request.get("op", "publish_ack")
+    try:
+        if op == "caps":
+            result = caps(service)
+        elif op == "list":
+            result = store.listing(request)
+        elif op == "open":
+            result = store.open(request)
+        elif op == "detail":
+            result = store.get_detail(request["key"])
+        elif op == "lookup":
+            result = store.snapshot(store.request(request["request_id"]))
+        elif op == "submit":
+            result = store.submit(request)
+        elif op == "publish_ack":
+            result = store.ack(request)
+        else:
+            r = store.by_job(request["job"])
+            if op == "control":
+                if (
+                    store.active != request["job"]
+                    or request["action"] not in store.snapshot(r)["actions"]
+                ):
+                    reject("action_unsupported")
+                service.action(request["job"]["job_id"], request["action"])
+            result = store.snapshot(r)
+        if len(compact(result).encode()) > 2 * 1024**2:
+            reject("capacity")
+        return result
+    except ProtocolError as exc:
+        if exc.data["code"].startswith("study."):
+            raise
+        code = exc.data["code"]
+        if code in ("history.cpu_unavailable", "history.capacity"):
+            reject("capacity")
+        if code.startswith(("history.", "result.")):
+            reject("stale_source")
+        reject("evidence_invalid")
+    except Exception:
+        traceback.print_exc()
+        reject("evidence_invalid")
+
+
+def optimize(task, source, out, context):
+    from tm1.applications.optimization import optimization_job as opt
+
+    kind = task["kind"]
+    opts = dict(output_dir=str(out), workers=1)
+    if kind == "resume":
+        return opt.resume(
+            dict(opts, checkpoint_file=str(source / "optimization.json")), context
+        )
+    if kind == "fine":
+        return opt.fine_check(
+            dict(
+                opts,
+                study_dir=str(source),
+                design_index=task["key"]["index"],
+                mode="single",
+                expected_revision=task["recommendation_revision"],
+                fine_grid=task["fine_grid"],
+            ),
+            context,
+        )
+    cfg = decode_desktop_config(task["base"]["config"])[0]
+    cfg = replace(cfg, geometry=replace(cfg.geometry, tpms=task["topology"]))
+    if kind == "parametric":
+        args = opt.parametric_study_arguments(
+            cfg,
+            task["conditions"],
+            task["parametric_space"],
+            task["parametric_requirements"],
+            **task["search"],
+        )
+    else:
+        args = opt.study_arguments(
+            cfg,
+            task["conditions"],
+            task["field_spec"],
+            mass_requirements=task["mass_requirements"],
+            **task["search"],
+        )
+    return opt.study(dict(args, **opts), context)
+
+
+def resolve_design(folder, original, pick, current=None):
+    from tm1.applications.optimization import optimization_job as opt
+    from tm1.applications.optimization.study_view import batch_conditions
+    from tm1.applications.optimization.multi_condition import (
+        _check_saved_condition,
+        saved_condition_config,
+    )
+    from tm1.data_types.compute_config import ZoneInputConfig
+    from tm1.data_types.portable_data import mutable_data
+    from tm1.file_io.case_io import load_case
+
+    if original["kind"] == "quick":
+        from tm1.applications.design.desktop_design import resolve
+
+        cfg, artifact = resolve(folder, original, pick)
+        return cfg, artifact, None
+    report = read(folder / "optimization.json", 256 * 1024**2)
+    i = pick["key"]["index"]
+    cand = report["history"][i]
+    if i != cand["index"] or digest(cand) != pick["key"]["row_sha256"]:
+        reject("stale_source")
+    cid = pick["condition_id"]
+    grid = pick["grid"]
+    rel = cand["directory"]
+    current = current or original["base"]["config"]
+    if original["kind"] == "parametric":
+        doc = opt._load_parametric_design(
+            folder,
+            report,
+            i,
+            current,
+            condition_id=cid,
+            grid=grid,
+            requested_variant=pick["variant"],
+        )
+        cfg = doc["config"]
+        if pick["variant"] == "rounded":
+            from tm1.applications.optimization.pareto_io import audited_parametric_data
+
+            audit, _ = audited_parametric_data(report, folder)
+            fc = audit["audited_fine_checks"][i]
+            rel = (
+                fc["directory"]
+                if grid == "fine"
+                else fc["rounding"]["coarse_rounded_directory"]
+            )
+    else:
+        from tm1.applications.optimization.export_ntop_csv import (
+            continuous_export_input,
+        )
+
+        continuous_export_input(report, i, [1] * report["dimension"])
+        basis = decode_desktop_config(current)[0].to_dict()
+        basis["geometry"]["tpms"] = original["topology"]
+        cfg = opt.load_design(folder, i, basis)["config"]
+        if grid == "fine":
+            rel = report["continuous_checks"][str(i)]["directory"]
+    row, artifact, _ = next(
+        x for x in batch_conditions(folder, rel) if x[0]["condition_id"] == cid
+    )
+    if original["kind"] == "continuous":
+        condition = next(c for c in report["conditions"] if c["condition_id"] == cid)
+        expected = saved_condition_config(condition)
+        if grid == "fine":
+            counts = report["continuous_checks"][str(i)]["fine_grid"]
+            expected = replace(
+                expected,
+                solver=replace(
+                    expected.solver, Nx=counts[0], Ny=counts[1], Nz=counts[2]
+                ),
+            )
+        expected = replace(
+            expected,
+            zones=ZoneInputConfig(
+                enabled=True,
+                axis="continuous",
+                config=dict(report["field_spec"], x_decision=cand["x_decision"]),
+            ),
+        )
+        case = load_case(artifact[0] / "case.yaml")
+        _check_saved_condition(
+            case,
+            expected,
+            condition["mass_flow_A_kg_s"],
+            condition["mass_flow_B_kg_s"],
+            row["case_id"],
+        )
+        cfg = mutable_data(case.config_snapshot)
+    return cfg, artifact, folder / relative(rel) / "batch.json"
+
+
+def helper(root, folder, a, source, stack):
+    task = a["task"]
+    kind = task["kind"]
+    if kind == "seed":
+        from tm1.applications.design.desktop_design import seed
+
+        return seed(task["base"])
+    from tm1.applications.optimization import ntop_mapping as nt
+
+    effective = a["preview"] or task
+    selected = effective.get("source", {})
+    pick = selected.get("pick") or task.get("pick")
+    archive = a["archive"]
+    if archive:
+        arc = dict(
+            archive,
+            root=root,
+            root_final_path=_resolve_root_final_path(root),
+            revoke=lambda: None,
+        )
+        snapshot = dict(_archive=arc, job_id=selected["job_id"])
+        res, met = stack.enter_context(open_verified_archive_outputs(snapshot))
+        check_hdf(res)
+        artifact = (None, res.parent, archive["case_id"], archive["result_id"])
+        cfg = archive["config"]
+        batch = None
+    else:
+        cfg, artifact, batch = resolve_design(
+            source, a["original"], pick, task.get("base", {}).get("config")
+        )
+    if kind == "load":
+        summary = nt.load_summary(cfg)
+        origin = dict(
+            kind="study", label="研究构型", pick=pick, config_sha256=digest(cfg)
+        )
+        summary.update(base_revision=task["base"]["revision"], source=origin)
+        try:
+            if (
+                cfg["zones"]["enabled"]
+                or decode_desktop_config(cfg)[0].to_dict() != cfg
+            ):
+                raise ValueError
+        except ValueError:
+            summary.update(mode="locked", study_token=secrets.token_hex(32))
+            publish(
+                folder / "locked.json", dict(config=cfg, token=summary["study_token"])
+            )
+        else:
+            summary.update(mode="editable", config=cfg)
+        return summary
+    plan = nt.plan(cfg, effective, a, source, artifact, batch)
+    if kind == "preview":
+        expires = datetime.now(timezone.utc) + timedelta(minutes=10)
+        return dict(
+            plan.preview,
+            preview_token=secrets.token_hex(32),
+            expires_utc=expires.isoformat().replace("+00:00", "Z"),
+        )
+    if plan.preview["plan_sha256"] != task["plan_sha256"]:
+        reject("stale_source")
+    from tm1.applications.optimization.export_ntop_csv import export_ntop
+
+    return export_ntop(dict(desktop_plan=plan, output_dir=folder / "out"), None)
+
+
+def execute(job, context, build):
+    try:
+        with ExitStack() as stack:
+            return _execute(job, context, build, stack)
+    except ProtocolError as exc:
+        return failed("failed", exc.data["code"], "研究任务未通过校验。")
+    except CancelledError:
+        return dict(state="cancelled", outputs={}, summary={}, error=None)
+    except Exception as exc:
+        traceback.print_exc()
+        code = "study.invalid"
+        if isinstance(exc, OSError) and exc.errno == 28:
+            code = "study.disk_full"
+        return failed("failed", code, "研究任务未通过校验。")
+
+
+def _execute(job, context, build, stack):
+    from tm1.applications.optimization.study_view import optimization_view, quick_view
+    from .history_store import _ensure_local_subtree
+
+    directory = context.job_directory
+    root = directory.parents[4]
+    sid = directory.parents[1].name
+    args = job["args"]
+    base = root / "v1" / "studies"
+    persistent = args["study_id"] is not None
+    folder = (
+        base / args["study_id"] / "attempts" / args["attempt_id"]
+        if persistent
+        else root / "v1" / "tmp" / sid / args["request_id"]
+    )
+    final = _resolve_root_final_path(root)
+    _pin_members(stack, root, final, folder, ("accepted.json",))
+    if _sha256_file_raw(folder / "accepted.json") != args["accepted_sha256"]:
+        reject("evidence_invalid")
+    a = read(folder / "accepted.json")
+    if a["job"]["job_id"] != job["job_id"] or a["software"] != software(build):
+        reject("build_changed")
+    task, original, ref = a["task"], a["original"], a["parent"]
+    source = None
+    files = []
+    if ref:
+        parent = base / ref["study_id"] / "attempts" / ref["attempt_id"]
+        commit, accepted, evidence, _ = checked_view(
+            root, final, parent, ref["evidence_sha256"]
+        )
+        if accepted["original"] != original or commit["state"] != (
+            "paused" if a["kind"] == "resume" else "completed"
+        ):
+            reject("stale_source")
+        source = parent / "out"
+        files = stack.enter_context(pinned_tree(root, source, evidence["files"]))
+    if not persistent:
+        value = helper(root, folder, a, source, stack)
+        path = folder / "projection.json"
+        publish(path, value)
+        return dict(
+            state="completed",
+            outputs=dict(projection=str(path)),
+            summary=dict(projection=digest(value)),
+            error=None,
+        )
+    out = folder / "out"
+    stack.enter_context(desktop_copies(root, source, files))
+    context.desktop_study = True
+    if original["kind"] == "quick":
+        from tm1.applications.design.desktop_design import run
+
+        outcome = run(task, original, source, out, context)
+    else:
+        if original["search"]["method"] != "sobol":
+            import torch
+
+            torch.set_num_threads(1)
+            torch.set_num_interop_threads(1)
+        outcome = optimize(task, source, out, context)
+    if outcome["state"] not in ("completed", "paused"):
+        if task["kind"] == "quick" and "record" in outcome["outputs"]:
+            with pinned_tree(root, out):
+                partial = quick_view(out, original, task)
+            if any(d["choices"] or d["verify"]["enabled"] for d in partial["details"]):
+                reject("evidence_invalid")
+            publish(folder / "view.json", partial)
+        return outcome
+    if outcome["state"] == "paused" and a["kind"] not in (
+        "resume",
+        "parametric",
+        "continuous",
+    ):
+        reject("evidence_invalid")
+    _ensure_local_subtree(root, out)
+    manifest = stack.enter_context(pinned_tree(root, out))
+    if original["kind"] == "quick":
+        view = quick_view(out, original, task)
+        fmt = "quick_design_record_v1"
+    else:
+        view = optimization_view(out, original, outcome["state"])
+        fmt = (
+            "optimization_parametric_v1"
+            if original["kind"] == "parametric"
+            else "optimization_v1"
+        )
+    for role, path in outcome["outputs"].items():
+        if (
+            role not in ("input", "record", "report", "fine_check")
+            or not Path(path).is_relative_to(out)
+            or not Path(path).is_file()
+        ):
+            reject("evidence_invalid")
+    evidence = dict(
+        format=fmt,
+        files=manifest,
+        software=a["software"],
+        parent=ref,
+        input_sha256=a["input_sha256"],
+        conditions=view["conditions"],
+        cpu_limit=job["cpu_limit"],
+        checked=True,
+        artifacts=[
+            {
+                k: e[k]
+                for k in (
+                    "condition_id",
+                    "case_id",
+                    "result_id",
+                    "shape",
+                    "grid",
+                    "variant",
+                )
+            }
+            for d in view["details"]
+            for e in d["metrics"]
+        ],
+    )
+    publish(folder / "evidence.json", evidence)
+    publish(folder / "view.json", view)
+    outcome["summary"] = {
+        k + "_sha256": _sha256_file_raw(folder / (k + ".json")) for k in META
+    }
+    return outcome

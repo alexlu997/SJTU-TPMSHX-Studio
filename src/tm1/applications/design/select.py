@@ -30,7 +30,7 @@ def _pool_width(n_jobs, control, count):
 
 def enumerate_select(cases, arrangement="cross", nodes=None, rho_s=RHO_S,
                      n_jobs=1, k_s=K_STEEL, prop_model="const", height=None,
-                     control: RunControl | None = None, *, completed: list | None = None,
+                     control: RunControl | None = None, *, completed: list | None = None, progress=None,
                      max_span_m: float | None = None, max_length_m: float | None = None,
                      df_mode: str = "cfd_smooth", _study_drag_basis: dict | None = None):
     if completed:
@@ -65,6 +65,8 @@ def enumerate_select(cases, arrangement="cross", nodes=None, rho_s=RHO_S,
                 results.append(size_fixed_cell(cases, topo, l, t, arrangement,
                                                rho_s=rho_s, k_s=k_s, prop_model=prop_model,
                                                height=height, control=control, **bound_kwargs))
+                if progress:
+                    progress('screening', len(results), len(combos))
         else:
             from joblib import Parallel, delayed
             worker_control = RunControl(
@@ -80,6 +82,8 @@ def enumerate_select(cases, arrangement="cross", nodes=None, rho_s=RHO_S,
                                            rho_s=rho_s, k_s=k_s, prop_model=prop_model,
                                            height=height, control=worker_control, **bound_kwargs)
                         for topo, l, t in combos[start:start + width]))
+                    if progress:
+                        progress("screening", len(results), len(combos))
         control.check_cancelled()
     except CancelledError as exc:
         raise SelectionCancelled(results) from exc

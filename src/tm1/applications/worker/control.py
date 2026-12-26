@@ -40,7 +40,11 @@ def _read(reader, catalog, events):
     status, final_frame = 1, None
     try:
         with reader:
-            for message in read_frames(reader):
+            frames = read_frames
+            if 'study.caps' in catalog.operations:
+                from .study_protocol import desktop_frames
+                frames = desktop_frames
+            for message in frames(reader):
                 identifier, method, params = request(message)
                 try:
                     if method not in catalog.operations and method != 'sys.shutdown':
@@ -228,6 +232,7 @@ class Service:
         from .job_store import JobStore
         from .surface_mesh import GeometryCache
         self.history = None
+        self.studies = None
         self.build_fingerprint = None
         if getattr(args, 'desktop_workspace', None) is not None:
             from .history_store import HistoryStore, collect_build_fingerprint
@@ -253,6 +258,19 @@ class Service:
                                              native_table_directory=args.native_table_directory))
         self.host = dict(native_library=control.native_library, native_table_directory=control.native_table_directory)
 
+        if self.history is not None:
+            from .study_store import StudyStore
+            self.studies = StudyStore(self)
+
+    def ensure_idle(self):
+        if self.children or self.store.recovering or self.closing or self.studies.active or self.studies.recovering:
+            from .study_protocol import reject
+            reject('busy')
+
+    def ordinary(self, job_id):
+        if self.studies and job_id in self.studies.jobs:
+            raise ProtocolError(-32000, 'job.not_found', 'Job not found.')
+
     def client(self, frame):
         if not self.closing:
             try:
@@ -261,6 +279,8 @@ class Service:
                 self.close()
 
     def notify(self, event):
+        if event and self.studies and event['job_id'] in self.studies.jobs:
+            return
         if event is not None and not self.closing:
             self.client(encode(dict(jsonrpc='2.0', method='job.event', params=event)))
 
@@ -270,6 +290,7 @@ class Service:
             child.close_input()
 
     def snapshot_for_result(self, job_id):
+        self.ordinary(job_id)
         if self.history is not None:
             auth = self.history.authorized_snapshot(job_id)
             if auth is not None:
@@ -279,6 +300,10 @@ class Service:
         raise ProtocolError(-32000, 'job.not_found', 'Job not found', job_id=job_id)
 
     def _record_settled(self, job):
+        if self.studies and job.job_id in self.studies.jobs:
+            if job.job_id not in self.children:
+                self.studies.settle(job)
+            return
         if self.history is not None:
             self.history.on_job_settled(job)
 
@@ -286,6 +311,8 @@ class Service:
         from .job_store import failed, utc_now
         command = [sys.executable]
         if not getattr(sys, 'frozen', False):
+            if self.history is not None:
+                command.append('-B')
             command.append(str(Path(__file__).resolve().parents[4] / 'main.py'))
         command.extend(('worker', '--job-child', str(job.directory)))
         group = None
@@ -298,6 +325,11 @@ class Service:
                 options = dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **group.popen_options())
             else:
                 options = dict(start_new_session=True)
+            if self.studies and job.job_id in self.studies.jobs:
+                options['env'] = dict(options.get('env', os.environ), HDF5_PLUGIN_PATH='', OMP_NUM_THREADS=str(job.record['cpu_limit']),
+                                      MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', NUMEXPR_NUM_THREADS='1',
+                                      TORCH_EXTENSIONS_DIR=str(job.directory / 'torch-extensions'),
+                                      TORCH_HOME=str(job.directory / 'torch'))
             with (job.directory / 'child.log').open('ab') as log:
                 process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                                            bufsize=0, close_fds=True, **options)
@@ -345,6 +377,9 @@ class Service:
             if self.history is not None:
                 from .history_store import desktop_job_digest
                 host = dict(host, desktop_digest=desktop_job_digest(job.record))
+                if self.studies and job_id in self.studies.jobs:
+                    host['study'] = True
+                    host['resume_build'] = self.build_fingerprint
                 if job.record['route'] == 'run.resume':
                     host['resume_build'] = self.build_fingerprint
             child.send('child.start', dict(pause_requested=job.values['pause_requested'],
@@ -389,7 +424,7 @@ class Service:
             child.group.close()
         job = self.store.get(job_id)
         event = job.settle(child.exit_code)
-        if event is not None:
+        if event is not None or self.studies and job_id in self.studies.jobs:
             self._record_settled(job)
         self.notify(event)
 
@@ -567,10 +602,16 @@ def serve(reader, writer, args):
                     forwarded['job_snapshot'] = snapshot
                     queries.put((identifier, method, forwarded))
                     continue
-                if not method.startswith(('job.', 'history.')):
+                if not method.startswith(('job.', 'history.', 'study.')):
                     queries.put(value)
                     continue
                 try:
+                    if service.studies:
+                        if method.startswith('job.'):
+                            service.ordinary(params.get('job_id'))
+                        if method in ('history.rebuild', 'history.set_hidden') or (
+                                method == 'history.compute_settings' and params.get('action') == 'save' and service.studies.active):
+                            service.ensure_idle()
                     result = catalog.handler(method)(service, **params)
                     message = dict(jsonrpc='2.0', id=identifier, result=result)
                     frame = encode(message)
@@ -586,6 +627,7 @@ def serve(reader, writer, args):
         queries.put(None)
         query_thread.join(timeout=10)
         if service.history is not None:
+            service.studies.close()
             service.history.close()
         service.mesh_cache.clear()
         service.exchange.close()

@@ -1,0 +1,53 @@
+{
+  "request": {
+    "v": 1,
+    "op": "submit",
+    "request_id": "11111111-1111-4111-8111-111111111111",
+    "task": {
+      "kind": "quick",
+      "cases": [
+        {
+          "case": 1,
+          "hot_fluid": "air",
+          "T_in_hot_K": 420,
+          "P_in_hot_Pa": 101325,
+          "mdot_hot_kg_s": 0.02,
+          "cold_fluid": "water",
+          "T_in_cold_K": 300,
+          "P_in_cold_Pa": 200000,
+          "mdot_cold_kg_s": 0.05,
+          "Q_W": 500,
+          "dT_hot_K": null,
+          "dP_hot_limit_frac": 0.05,
+          "dP_cold_limit_frac": 0.03
+        }
+      ],
+      "arrangement": "cross",
+      "rho_s_kg_m3": 7800,
+      "k_s_W_mK": 17,
+      "prop_model": "const",
+      "height_m": null,
+      "max_span_m": 0.2,
+      "max_length_m": 0.3,
+      "port_template": {
+        "kind": "full_open"
+      },
+      "based_on_sha256": null,
+      "mode": "auto",
+      "nodes": {
+        "topologies": [
+          "Diamond",
+          "Gyroid"
+        ],
+        "L_cell_mm": [
+          6,
+          7
+        ],
+        "t_wall_mm": [
+          0.4
+        ]
+      },
+      "refine": false
+    }
+  }
+}

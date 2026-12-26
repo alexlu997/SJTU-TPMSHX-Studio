@@ -1,7 +1,8 @@
 from copy import deepcopy
 from dataclasses import asdict, replace
 from importlib import import_module
-import json, shutil
+import json
+from tm1.file_io.file_snapshot import copy_tree
 from pathlib import Path
 from time import perf_counter
 
@@ -230,7 +231,7 @@ def _run_multi_condition_optimization(
             nonlocal on_output_created
             if on_output_created is not None: on_output_created(root); on_output_created = None
             return copy_saved_file(src, dst)
-        shutil.copytree(source_root, root, copy_function=copy_archive_file, ignore=lambda d, _: {'optimization.json'} if Path(d) == source_root else set())
+        copy_tree(source_root, root, copy_function=copy_archive_file, ignore=lambda d, _: {'optimization.json'} if Path(d) == source_root else set())
         record = deepcopy(saved)
         record.update(status='running', stage='baseline', iteration=0, reason=None, workers=workers, resumed_from=str(source_root))
         record.pop('stop_reason', None)

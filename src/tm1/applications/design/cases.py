@@ -4,7 +4,6 @@ from decimal import Decimal, InvalidOperation
 import math
 import os
 import csv as _csv
-import openpyxl
 
 def validate_case_air_pressure(case):
     from tm1.data_types.compute_config import validate_air_inlet_pressure
@@ -88,6 +87,7 @@ def _check_headers(header):
         raise ValueError("缺 duty 列: 需 Q_kW 或 dT_h_K 至少一个")
 
 def _load_xlsx(path):
+    import openpyxl
     wb = openpyxl.load_workbook(path, data_only=True)
     ws = wb[wb.sheetnames[0]]
     header = [str(c.value).strip() if c.value is not None else "" for c in ws[1]]

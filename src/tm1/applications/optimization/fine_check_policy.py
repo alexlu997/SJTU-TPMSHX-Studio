@@ -593,6 +593,8 @@ def verify_saved_condition_case(
         raise FineCheckEvidenceError(f'{label}: saved case_id disagrees with batch.json')
     if case.grid.get('dimension') != 3:
         raise FineCheckEvidenceError(f'{label}: saved case dimension must be 3')
+    from .multi_condition import _check_saved_condition
+    _check_saved_condition(case, expected_cfg, flow_a, flow_b, expected_case_id)
     resolved = mutable_data(case.config_snapshot)
     if not isinstance(resolved, dict) or not isinstance(resolved.get('flags'), dict):
         raise FineCheckEvidenceError(f'{label}: saved case config_snapshot is missing flags')

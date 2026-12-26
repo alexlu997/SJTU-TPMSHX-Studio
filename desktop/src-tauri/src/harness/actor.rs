@@ -606,7 +606,7 @@ impl Turn<'_> {
             drop(answer);
             let auto = msg.direct
                 && prior.is_none()
-                && !self.session.sweep.lock().unwrap().is_active()
+                && !self.session.sweep.lock().unwrap().occupied()
                 && sweep::allow_single_auto(&proposal, &msg.text, loaded_memory.snapshot.is_some());
             step.case(&proposal);
             let mut view = offer(self.root, row, gate, self.generation, proposal)?;
@@ -798,7 +798,7 @@ pub async fn report_approve(
     token: String,
 ) -> Reply<Value> {
     let (_slot, mut gate) = actor.command().await?;
-    if session.sweep.lock().unwrap().is_active() {
+    if session.sweep.lock().unwrap().occupied() {
         return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
     }
     let root = paths().v1.join("threads");
@@ -1636,7 +1636,7 @@ pub async fn report_sweep_approve(
         if w.close_prompt().is_some() {
             return Err("请先处理当前计算任务".into());
         }
-        if session.sweep.lock().unwrap().is_active() {
+        if session.sweep.lock().unwrap().occupied() {
             return Err("当前已有正在进行的参数扫描，请先等待完成或停止扫描".into());
         }
         let parent = actor
@@ -2124,7 +2124,7 @@ impl HarnessActor {
     }
 }
 fn stable(session: &Session) -> Reply<()> {
-    if session.sweep.lock().unwrap().is_active() {
+    if session.sweep.lock().unwrap().occupied() {
         return Err(SWEEP_BUSY.into());
     }
     Ok(())

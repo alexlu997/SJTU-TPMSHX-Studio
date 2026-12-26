@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+from tm1.file_io.file_snapshot import copy_tree
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 import json
 from pathlib import Path
-import shutil
 from time import perf_counter
 from typing import Any
 
@@ -57,7 +57,6 @@ from .bo_failure_model import (
     _extract_failure_channels_from_prefix as _extract_failure_channels_from_prefix,
     _finite_number as _finite_number,
     _fit_failure_models_from_prefix as _fit_failure_models_from_prefix,
-    _fixed_parametric_input as _fixed_parametric_input,
     _summarize_coarse_qualification as _summarize_coarse_qualification,
     _summarize_design_drag_sources as _summarize_design_drag_sources,
     _summarize_failure_model as _summarize_failure_model,
@@ -202,7 +201,8 @@ def resume_parametric_optimization(
     if not isinstance(record, dict):
         raise ValueError('saved optimization.json must be a JSON object')
     _validate_saved_parametric_policy(record, 'optimization.json')
-    frozen = _fixed_parametric_input(source.with_name('optimization-input.json'))
+    frozen = json.loads(source.with_name('optimization-input.json').read_text(encoding='utf-8'))
+    _validate_saved_parametric_policy(frozen, 'optimization-input.json')
     space_kwargs = _extract_space_kwargs(frozen)
     return _run_parametric_optimization(
         _saved_conditions(frozen),
@@ -249,7 +249,8 @@ def repeat_parametric_optimization(
             destination = _outside_saved_search(
                 directory, output_dir, 'the new search directory must be outside the saved search',
             )
-    frozen = _fixed_parametric_input(source)
+    frozen = json.loads(source.read_text(encoding='utf-8'))
+    _validate_saved_parametric_policy(frozen, 'optimization-input.json')
     saved_conds = _saved_conditions(frozen)
     _check_runtime_preparation_extrap_policy(frozen, saved_conds, 'optimization-input.json')
     space_kwargs = _extract_space_kwargs(frozen)
@@ -381,7 +382,7 @@ def _run_parametric_optimization(
                 on_output_created(root); on_output_created = None
             return copy_saved_file(src, dst)
 
-        shutil.copytree(source_root, root, copy_function=copy_archive_file,
+        copy_tree(source_root, root, copy_function=copy_archive_file,
                         ignore=lambda d, _: {'optimization.json', '.tm1-study.lock'} if Path(d) == source_root else set())
     else:
         root.mkdir(parents=True, exist_ok=False)

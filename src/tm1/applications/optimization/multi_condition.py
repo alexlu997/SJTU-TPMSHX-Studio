@@ -2,7 +2,8 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
-import json, shutil, signal
+import json, signal
+from tm1.file_io.file_snapshot import copy_tree
 from math import fsum, isfinite
 from pathlib import Path
 from uuid import uuid4
@@ -793,7 +794,7 @@ def _evaluate_condition_batch(
             for (name, cfg, a, b), row, prev in zip(inputs, history, source_record['conditions']):
                 if keep_failed and prev['status'] == 'failed':
                     row.update(prev, recovery_mode='failed_copy')
-                    if not retained and (src_dir := source_root / prev['directory']).is_dir(): shutil.copytree(src_dir, root / row['directory'], copy_function=copy_saved_file)
+                    if not retained and (src_dir := source_root / prev['directory']).is_dir(): copy_tree(src_dir, root / row['directory'], copy_function=copy_saved_file)
                     publish(); continue
                 if prev['status'] != 'completed': continue
                 row['stage'] = 'reuse'
@@ -803,7 +804,7 @@ def _evaluate_condition_batch(
                     field, perf = load_result(source_root / prev['result_file']), load_metrics(source_root / prev['metrics_file'])
                     _validate_condition_field(field, case, cfg); check_baseline(name, case, a, b, row)
                     _condition_metrics([(name, field, perf)], (name,), 'saved', include_low_re_margin=include_low_re_margin, **metric_policy)
-                    if not retained: shutil.copytree(source_root / prev['directory'], root / row['directory'], copy_function=copy_saved_file)
+                    if not retained: copy_tree(source_root / prev['directory'], root / row['directory'], copy_function=copy_saved_file)
                     row.update({k: prev[k] for k in ('case_file', 'result_file', 'metrics_file')}, **_condition_output_paths(root / row['directory']),
                                reused_from=str(source_root / prev['directory']), recovery_mode='completed_copy', **_prepared_df_evidence(case, cfg))
                     finish_condition(name, case, row, field, perf); del case, field, perf

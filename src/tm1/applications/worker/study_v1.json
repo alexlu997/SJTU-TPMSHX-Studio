@@ -1,0 +1,286 @@
+{
+  "Ref": {
+    "study_id": "ID",
+    "attempt_id": "ID",
+    "revision": "N",
+    "evidence_sha256": "H"
+  },
+  "Key": {
+    "ref": "Ref",
+    "index": "I",
+    "row_sha256": "H"
+  },
+  "Job": {
+    "request_id": "ID",
+    "job_id": "ID"
+  },
+  "Base": {
+    "revision": "I",
+    "config": "Case"
+  },
+  "Side": {
+    "dir": "I",
+    "in_ctr_frac": "F",
+    "in_w_frac": "P",
+    "out_ctr_frac": "F",
+    "out_w_frac": "P",
+    "in_z_ctr_frac?": "F",
+    "in_z_w_frac?": "P",
+    "out_z_ctr_frac?": "F",
+    "out_z_w_frac?": "P"
+  },
+  "Template": {
+    "@kind": {
+      "full_open": {},
+      "shanghai_staggered": {},
+      "partial_template": {
+        "side_A": "Side",
+        "side_B": "Side"
+      }
+    }
+  },
+  "Topo": "Diamond|Gyroid",
+  "Fluid": "air|water|sco2|co2",
+  "Arrangement": "cross|counter",
+  "Cell": {
+    "topology": "Topo",
+    "L_cell_mm": "P",
+    "t_wall_mm": "P"
+  },
+  "Nodes": {
+    "topologies": "Topo[]",
+    "L_cell_mm": "P[]",
+    "t_wall_mm": "P[]"
+  },
+  "QuickRow": {
+    "case": "I",
+    "hot_fluid": "Fluid",
+    "T_in_hot_K": "P",
+    "P_in_hot_Pa": "P",
+    "mdot_hot_kg_s": "P",
+    "cold_fluid": "Fluid",
+    "T_in_cold_K": "P",
+    "P_in_cold_Pa": "P",
+    "mdot_cold_kg_s": "P",
+    "Q_W": "P?",
+    "dT_hot_K": "P?",
+    "dP_hot_limit_frac": "P",
+    "dP_cold_limit_frac": "P"
+  },
+  "Cond": {
+    "condition_id": "Name",
+    "T_in_A_K": "P",
+    "P_in_A_Pa": "P",
+    "mass_flow_A_kg_s": "P",
+    "T_in_B_K": "P",
+    "P_in_B_Pa": "P",
+    "mass_flow_B_kg_s": "P"
+  },
+  "Search": {
+    "method": "qlognehvi|qlognei|sobol",
+    "n_init": "N",
+    "n_iter": "I",
+    "q_batch": "N",
+    "seed": "I"
+  },
+  "Var": "L_dom_m|H_dom_m|Lz_m|L_cell_mm|t_wall_mm|w_frac|in_ctr_frac|out_ctr_frac",
+  "Space": {
+    "variables": "Var[]",
+    "bounds": "Range[]",
+    "port_template": "Template",
+    "arrangement": "Arrangement",
+    "min_cells_per_axis": "N",
+    "min_port_width_m": "P"
+  },
+  "Limits": {
+    "dP_A_max_Pa": "P",
+    "dP_B_max_Pa": "P",
+    "Q_min_W?": "P",
+    "T_out_A_min_K?": "P",
+    "T_out_A_max_K?": "P",
+    "T_out_B_min_K?": "P",
+    "T_out_B_max_K?": "P",
+    "P_out_A_min_Pa?": "P",
+    "P_out_A_max_Pa?": "P",
+    "P_out_B_min_Pa?": "P",
+    "P_out_B_max_Pa?": "P"
+  },
+  "Requirements": {
+    "objective_mode": "pareto_q_dp|min_mass|min_volume",
+    "heat_aggregation": "worst_ratio|mean_ratio",
+    "solid_density_kg_m3": "P",
+    "material_label": "Name",
+    "M_max_kg?": "P",
+    "V_max_m3?": "P",
+    "Q_ref_W?": "P",
+    "conditions": "Map:Limits"
+  },
+  "FieldSpec": {
+    "n_ctrl_x": "N",
+    "n_ctrl_y": "N",
+    "n_ctrl_z?": "N",
+    "symmetric_y": "B",
+    "spline_order": "N",
+    "L_bounds": "Range",
+    "t_bounds": "Range"
+  },
+  "MassLimit": {
+    "Q_min_W": "P",
+    "dP_A_max_Pa": "P",
+    "dP_B_max_Pa": "P"
+  },
+  "Mass": {
+    "solid_density_kg_m3": "P",
+    "conditions": "Map:MassLimit"
+  },
+  "Pick": {
+    "key": "Key",
+    "condition_id": "Name",
+    "grid": "screening|coarse|fine",
+    "variant": "screening|raw|rounded|field|verified"
+  },
+  "Source": {
+    "@kind": {
+      "run": {
+        "job_id": "ID",
+        "row_version": "N",
+        "result_id": "S"
+      },
+      "candidate": {
+        "pick": "Pick"
+      }
+    }
+  },
+  "Sample": {
+    "counts": "Grid",
+    "sampling": "cell_centres|boundaries",
+    "extrusion_depth_mm": "P?"
+  },
+  "Origin": {
+    "kind": "=study",
+    "label": "S",
+    "pick": "Pick",
+    "config_sha256": "H"
+  },
+  "Task": {
+    "@kind": {
+      "seed": {
+        "base": "Base"
+      },
+      "quick": {
+        "cases": "QuickRow[]",
+        "arrangement": "Arrangement",
+        "rho_s_kg_m3": "P",
+        "k_s_W_mK": "P",
+        "prop_model": "const|mean",
+        "height_m": "P?",
+        "max_span_m": "P?",
+        "max_length_m": "P?",
+        "port_template": "Template",
+        "based_on_sha256": "H?",
+        "refine": "B",
+        "@mode": {
+          "auto": {
+            "nodes": "Nodes"
+          },
+          "fixed": {
+            "cell": "Cell"
+          }
+        }
+      },
+      "parametric": {
+        "base": "Base",
+        "topology": "Topo",
+        "conditions": "Cond[]?",
+        "search": "Search",
+        "parametric_space": "Space",
+        "parametric_requirements": "Requirements"
+      },
+      "continuous": {
+        "base": "Base",
+        "topology": "Topo",
+        "conditions": "Cond[]?",
+        "search": "Search",
+        "field_spec": "FieldSpec",
+        "objective_mode": "pareto_q_dp|min_mass",
+        "mass_requirements": "Mass?"
+      },
+      "quick_verify": {
+        "key": "Key",
+        "coarse_grid": "Grid?",
+        "fine_grid": "Grid?"
+      },
+      "resume": {
+        "ref": "Ref"
+      },
+      "fine": {
+        "key": "Key",
+        "recommendation_revision": "I?",
+        "fine_grid": "Grid?"
+      },
+      "load": {
+        "pick": "Pick",
+        "base": "Base"
+      },
+      "preview": {
+        "source": "Source",
+        "sample": "Sample"
+      },
+      "export": {
+        "preview_token": "H",
+        "plan_sha256": "H"
+      }
+    }
+  },
+  "Request": {
+    "v": "Version",
+    "@op": {
+      "caps": {},
+      "list": {
+        "limit": "N",
+        "cursor": "H?"
+      },
+      "open": {
+        "study_id": "ID",
+        "revision": "N",
+        "attempt_id": "ID?",
+        "limit": "N",
+        "cursor": "H?"
+      },
+      "detail": {
+        "key": "Key"
+      },
+      "submit": {
+        "request_id": "ID",
+        "task": "Task"
+      },
+      "status": {
+        "job": "Job"
+      },
+      "lookup": {
+        "request_id": "ID"
+      },
+      "control": {
+        "job": "Job",
+        "action": "pause|cancel"
+      }
+    }
+  },
+  "Ack": {
+    "v": "Version",
+    "job": "Job",
+    "plan_sha256": "H",
+    "outcome": "published|aborted|unknown",
+    "provenance_sha256": "H?"
+  },
+  "Save": {
+    "v": "Version",
+    "request_id": "ID",
+    "preview_token": "H",
+    "plan_sha256": "H"
+  },
+  "Reveal": {
+    "v": "Version",
+    "reveal_token": "H"
+  }
+}

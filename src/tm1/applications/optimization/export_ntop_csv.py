@@ -49,6 +49,17 @@ def _write_geometry_csv(path, axes, L, t):
     header = ','.join(f'{axis}_mm' for axis in 'xyz'[:len(axes)]) + ',L_mm,t_mm'
     np.savetxt(path, values, delimiter=',', header=header, comments='', fmt='%.17g')
 
+def sample_field(fc, counts, lengths, sampling):
+    from math import prod
+    if (len(counts) != len(lengths) or any(type(n) is not int or n < 1 for n in counts)
+            or prod(counts) > MAX_EXPORT_POINTS or sampling not in ('cell_centres', 'boundaries')):
+        raise ValueError('Invalid sampling grid')
+    axes = tuple(control_axis(count, length) if sampling == 'boundaries' else
+                 (np.arange(count) + .5) * length / count
+                 for count, length in zip(counts, lengths))
+    return tuple(points * 1000. for points in axes), *fc.evaluate_axes(*axes)
+
+
 def export_decision_vector(x_decision: np.ndarray,
                            out_dir: str,
                            *,
@@ -91,11 +102,7 @@ def export_decision_vector(x_decision: np.ndarray,
         cfg.update(n_ctrl_z=n_ctrl_z, Lz_domain=Lz_domain_m)
     fc = from_decision_vector(x_decision, **cfg)
     lengths = (L_domain_m, H_domain_m) + (() if n_ctrl_z is None else (Lz_domain_m,))
-    axes = tuple(control_axis(count, length) if sampling == 'boundaries' else
-                 (np.arange(count) + .5) * length / count
-                 for count, length in zip(counts, lengths))
-    L_field, t_field = fc.evaluate_axes(*axes)
-    axes_mm = tuple(points * 1000. for points in axes)
+    axes_mm, L_field, t_field = sample_field(fc, counts, lengths, sampling)
     if create_directory is None:
         os.makedirs(out_dir, exist_ok=True)
     else:
@@ -152,6 +159,9 @@ def export_ntop(args, context):
     from .optimization_job import failed_outcome
     from tm1.file_io.text_file import read_json
 
+    if context is None and 'desktop_plan' in args:
+        from .ntop_mapping import write_package
+        return write_package(args['desktop_plan'], args['output_dir'])
     index = args['design_index']
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     directory = Path(args['out_parent']).resolve() / f'ntop-design{index}-{stamp}-{uuid4().hex[:6]}'
@@ -173,7 +183,7 @@ def export_ntop(args, context):
         return outcome
     return dict(state='completed', outputs=outputs, summary={}, error=None)
 
-def export_study_design(report, history_index, out_dir, counts, *, create_directory=None):
+def continuous_export_input(report, history_index, counts):
     from tm1.data_types.compute_config import ComputeConfig
 
     if history_index not in report['pareto_indices']:
@@ -202,6 +212,12 @@ def export_study_design(report, history_index, out_dir, counts, *, create_direct
         if geom.Lz_m is None or not np.isfinite(geom.Lz_m) or geom.Lz_m <= 0:
             raise ValueError('2D mass-design export requires the physical conversion depth')
         evidence['physical_depth_m'] = geom.Lz_m
+    return cfg, row, evidence
+
+
+def export_study_design(report, history_index, out_dir, counts, *, create_directory=None):
+    cfg, row, evidence = continuous_export_input(report, history_index, counts)
+    geom = cfg.geometry
     depth = {} if not cfg.is_3d else dict(Lz_domain_m=geom.Lz_m, Nz_export=counts[2])
     return export_decision_vector(row['x_decision'], out_dir, **report['field_spec'], create_directory=create_directory,
         Nx_export=counts[0], Ny_export=counts[1], **depth, sampling='boundaries',

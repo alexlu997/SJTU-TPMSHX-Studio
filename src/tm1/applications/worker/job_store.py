@@ -36,7 +36,7 @@ def failed(state, code, message, **details):
     return dict(state=state, outputs={}, summary={}, error=dict(code=code, message=message, details=details))
 
 def supported_actions(route, args):
-    if route == 'optimization.export_ntop':
+    if route in ('optimization.export_ntop', 'study.helper'):
         return []
     actions = ['cancel']
     if (route in ('run.resume', 'optimization.study', 'optimization.resume', 'optimization.repeat')
@@ -151,6 +151,9 @@ class Job:
             outcome = failed('failed', 'worker.child_start_timeout', 'The job child did not start in 30 s')
         elif path.is_file():
             outcome = read_json(path)
+            if self.record['idempotency_key'].startswith('study-') and self.record['args'].get('desktop_study'):
+                # The study adapter checks each output against its fixed layout.
+                return self.event('state', dict(outcome, exit_code=exit_code, ended_utc=utc_now()))
             missing = next((role for role, value in outcome['outputs'].items() if not Path(value).exists()), None)
             if missing is not None:
                 outcome = failed('failed', 'worker.output_missing', 'A published output is missing', role=missing)

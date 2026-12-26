@@ -53,7 +53,7 @@ class Client:
             method = self.methods.pop(identifier)
             if not failed:
                 self.catalog.validate(method, 'result', value)
-                if 'job_id' in value and 'route' in value:
+                if isinstance(value, dict) and 'job_id' in value and 'route' in value:
                     self.catalog.validate(value['route'], 'outputs', value['outputs'])
         return message
 

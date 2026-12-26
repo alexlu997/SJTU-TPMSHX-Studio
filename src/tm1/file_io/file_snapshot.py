@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 import errno
 import os
 from pathlib import Path
@@ -6,9 +8,25 @@ import shutil
 from .file_set import staged_files
 
 _runtime_files = {}
+_policy = ContextVar('snapshot_copy', default=None)
+
+
+@contextmanager
+def copy_policy(copy_tree):
+    token = _policy.set(copy_tree)
+    try:
+        yield
+    finally:
+        _policy.reset(token)
+
+
+def copy_tree(*args, **kwargs):
+    return (_policy.get() or shutil.copytree)(*args, **kwargs)
 
 def copy_snapshot(source, target):
     source, target = Path(source), Path(target)
+    if _policy.get() is not None:
+        return shutil.copyfile(source, target)
     with staged_files([target]) as stage:
         temporary = stage / target.name
         try:
@@ -32,6 +50,10 @@ def register_runtime_snapshot(path):
 
 def retain_runtime(source, target):
     source, target = Path(source).resolve(strict=True), Path(target)
+    if _policy.get() is not None:
+        if not target.exists() or source.read_bytes() != target.read_bytes():
+            shutil.copyfile(source, target)
+        return source
     contents = source.read_bytes()
     retained = _runtime_files.get(source)
     if retained is not None and (not retained.is_file() or retained.read_bytes() != contents):

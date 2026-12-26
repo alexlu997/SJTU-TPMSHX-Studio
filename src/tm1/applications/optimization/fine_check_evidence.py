@@ -63,12 +63,14 @@ def _condition_failed_only_qualification(cond_row: Mapping[str, Any]) -> bool:
 
 
 def _extract_metrics_quick(batch_dir: Path, cond_row: Mapping[str, Any]) -> tuple[dict[str, float], dict[str, list[str]], dict[str, Any]]:
+    performance = None
     perf: dict[str, Any] = {}
     metrics_rel = cond_row.get('metrics_file')
     if isinstance(metrics_rel, str) and metrics_rel:
         mpath = batch_dir / metrics_rel
         if mpath.is_file():
-            perf = mutable_data(load_metrics(mpath).metrics)
+            performance = load_metrics(mpath)
+            perf = performance.metrics
     if not perf and isinstance(cond_row.get('performance'), Mapping):
         perf = mutable_data(cond_row['performance'])
     expected_specs = bo_expected_metric_specs()
@@ -76,12 +78,14 @@ def _extract_metrics_quick(batch_dir: Path, cond_row: Mapping[str, Any]) -> tupl
     specs_map: dict[str, list[str]] = {}
     for key, (native_key, _unit) in BO_FINE_METRIC_NATIVE_SPECS.items():
         val = perf.get(native_key)
+        if performance is not None and val is not None:
+            val = val.value
         if isinstance(val, Mapping):
             val = val.get('value')
         if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val)):
             metrics_map[key] = float(val)
             specs_map[key] = list(expected_specs[key])
-    return metrics_map, specs_map, perf
+    return metrics_map, specs_map, performance or perf
 
 
 def _load_batch_evidence(
@@ -109,7 +113,8 @@ def _load_batch_evidence(
     bi_path = batch_dir / 'batch-input.json'
     if bi_path.is_file():
         bi_doc = json.loads(bi_path.read_text(encoding='utf-8'))
-        for row in bi_doc.get('conditions') or ():
+        rows = bi_doc if isinstance(bi_doc, list) else bi_doc.get('conditions')
+        for row in rows or ():
             if isinstance(row, Mapping) and 'condition_id' in row:
                 inputs_by_cid[str(row['condition_id'])] = row
 

@@ -5,8 +5,10 @@ mod case_file;
 mod engine;
 mod harness;
 mod mesh;
+mod ntop_save;
 mod result_export;
 mod save;
+mod study;
 mod tree;
 mod workspace;
 use engine::{Reply, Worker};
@@ -27,6 +29,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 struct Session {
     worker: Mutex<Option<Worker>>,
     dialog: Mutex<()>,
+    publication: Mutex<()>,
+    exports: std::sync::Mutex<ntop_save::Publications>,
     watch: tree::Watch,
     // Keep (generation, prompt) under one mutex so stale-generation cleanup never clears a newer prompt.
     prompt: std::sync::Mutex<(u32, Option<&'static str>)>,
@@ -36,6 +40,14 @@ struct Session {
     sweep: std::sync::Arc<std::sync::Mutex<harness::sweep::SweepLease>>,
 }
 impl Session {
+    fn reserve_run(&self, generation: u32, prompt: &'static str) -> Reply<()> {
+        let gate = self.sweep.lock().unwrap();
+        if gate.occupied() {
+            return Err("已有计算、研究或导出正在进行，或工作台正在关闭".into());
+        }
+        self.set_prompt(generation, Some(prompt));
+        Ok(())
+    }
     fn set_prompt(&self, generation: u32, text: Option<&'static str>) {
         let mut guard = self.prompt.lock().unwrap();
         let active = self
@@ -174,7 +186,11 @@ async fn connect(app: tauri::AppHandle, session: State<'_, Session>) -> Reply<Va
             .active_generation
             .store(0, std::sync::atomic::Ordering::Release);
         session.set_prompt(0, None);
-        let worker = Worker::start(&session.watch).await?;
+        let mut worker = Worker::start(&session.watch).await?;
+        {
+            let _permit = session.publication.lock().await;
+            ntop_save::recover(&mut worker).await?;
+        }
         session
             .active_generation
             .store(worker.generation, std::sync::atomic::Ordering::Release);
@@ -195,10 +211,7 @@ async fn simulate(
     session: State<'_, Session>,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
-    if session.sweep.lock().unwrap().is_active() {
-        return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
-    }
-    session.set_prompt(generation, Some(engine::RUNNING_CLOSE));
+    session.reserve_run(generation, engine::RUNNING_CLOSE)?;
     let result = worker.start_run_from(revision, config, source).await;
     session.set_prompt(generation, worker.close_prompt());
     result
@@ -211,6 +224,9 @@ async fn job(
     session: State<'_, Session>,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
+    if action == "resume" {
+        session.reserve_run(generation, engine::RUNNING_CLOSE)?;
+    }
     let result = worker.control(&action, expected_job_id).await;
     session.set_prompt(generation, worker.close_prompt());
     result
@@ -231,7 +247,11 @@ async fn resolve_flow(
 }
 #[tauri::command]
 async fn apply_preview(generation: u32, revision: u32, session: State<'_, Session>) -> Reply<()> {
-    session.current(generation).await?.apply_preview(revision)
+    let mut worker = session.current(generation).await?;
+    if session.sweep.lock().unwrap().occupied() {
+        return Err("请等待当前任务完成".into());
+    }
+    worker.apply_preview(revision)
 }
 #[tauri::command]
 async fn preview(
@@ -375,11 +395,11 @@ async fn compute_settings(
     request: Value,
     session: State<'_, Session>,
 ) -> Reply<Value> {
-    session
-        .current(generation)
-        .await?
-        .compute_settings(request)
-        .await
+    let mut worker = session.current(generation).await?;
+    if request["action"] == "save" && session.sweep.lock().unwrap().occupied() {
+        return Err("任务期间不能更改计算设置".into());
+    }
+    worker.compute_settings(request).await
 }
 #[tauri::command]
 async fn history_find(
@@ -450,10 +470,7 @@ async fn history_resume(
     row_version: u64,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
-    if session.sweep.lock().unwrap().is_active() {
-        return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
-    }
-    session.set_prompt(generation, Some(engine::RUNNING_CLOSE));
+    session.reserve_run(generation, engine::RUNNING_CLOSE)?;
     let result = worker.history_resume(job_id, row_version).await;
     session.set_prompt(generation, worker.close_prompt());
     result
@@ -552,6 +569,9 @@ fn main() {
         .manage(Session::default())
         .manage(harness::actor::HarnessActor::default())
         .invoke_handler(tauri::generate_handler![
+            study::study,
+            ntop_save::ntop_save,
+            ntop_save::ntop_reveal,
             connect,
             harness::actor::report_threads,
             harness::actor::report_profiles,
@@ -656,12 +676,22 @@ fn main() {
             } => {
                 // Freeze sweep point dispatch BEFORE prompting so no next point can fire in the gap.
                 let sweep_prompt = session.sweep.lock().unwrap().freeze_for_close();
-                let prompt = sweep_prompt.or_else(|| {
-                    session.worker.try_lock().map_or_else(
-                        |_| session.prompt_text(),
-                        |slot| slot.as_ref().and_then(Worker::close_prompt),
-                    )
-                });
+                let study = session.sweep.lock().unwrap().study.clone();
+                if study.as_ref().is_some_and(|s| !s.cancellable) {
+                    api.prevent_close();
+                    session.sweep.lock().unwrap().unfreeze_after_cancel_close();
+                    return;
+                }
+                let prompt = study
+                    .as_ref()
+                    .map(|_| engine::RUNNING_CLOSE)
+                    .or(sweep_prompt)
+                    .or_else(|| {
+                        session.worker.try_lock().map_or_else(
+                            |_| session.prompt_text(),
+                            |slot| slot.as_ref().and_then(Worker::close_prompt),
+                        )
+                    });
                 if let Some(text) = prompt.filter(|_| !self_check()) {
                     let message = format!("{text}\0").encode_utf16().collect::<Vec<_>>();
                     let owner = app
@@ -677,10 +707,11 @@ fn main() {
                         )
                     } != IDYES
                     {
-                        if sweep_prompt.is_some() {
-                            session.sweep.lock().unwrap().unfreeze_after_cancel_close();
-                        }
+                        session.sweep.lock().unwrap().unfreeze_after_cancel_close();
                         api.prevent_close()
+                    } else if let Some(lease) = study {
+                        api.prevent_close();
+                        study::close(app.clone(), lease);
                     } else if sweep_prompt.is_some() {
                         session.sweep.lock().unwrap().request_stop(None);
                     }

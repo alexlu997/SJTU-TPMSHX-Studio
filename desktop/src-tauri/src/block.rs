@@ -67,6 +67,22 @@ pub struct Pinned {
     handle: File,
 }
 impl Pinned {
+    pub(crate) fn file(&self) -> &File {
+        &self.handle
+    }
+    pub(crate) fn for_rename(path: PathBuf) -> Reply<Self> {
+        let handle = OpenOptions::new()
+            .access_mode(FILE_GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .map_err(|_| ACCESS)?;
+        let meta = handle.metadata().map_err(|_| ACCESS)?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(ACCESS.into());
+        }
+        Ok(Self { path, handle })
+    }
     pub fn new(path: PathBuf) -> Reply<Self> {
         Ok(Self {
             handle: open(&path, true, false)?,

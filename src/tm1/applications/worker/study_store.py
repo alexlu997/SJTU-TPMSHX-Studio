@@ -1,0 +1,918 @@
+"""Serialize study admission and reconcile durable attempts after a restart."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from importlib.metadata import PackageNotFoundError, version
+from importlib.util import find_spec
+import os
+import secrets
+import traceback
+from uuid import uuid4
+
+from tm1._version import __version__
+from tm1.file_io.output_lock import hold_lock, LockBusy
+from .compute_settings import available_threads, freeze_compute, require_capacity
+from .history_store import (
+    _ensure_local_subtree,
+    _pin_members,
+    _require_session_id,
+    _sha256_file_raw,
+)
+from .job_store import compact, TERMINAL
+from .study_protocol import CONTRACT, is_id, problem, reject, validate
+from .study_security import digest, pinned_tree, read
+
+ROUTES = dict(
+    quick="quick_design.search",
+    quick_verify="quick_design.search",
+    parametric="optimization.study",
+    continuous="optimization.study",
+    resume="optimization.resume",
+    fine="optimization.fine_check",
+    export="optimization.export_ntop",
+)
+LABELS = dict(quick="快速选型", parametric="参数化优化", continuous="连续场优化")
+META = ("accepted", "evidence", "view")
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def software(build):
+    libs = {}
+    for name in (
+        "numpy",
+        "scipy",
+        "h5py",
+        "PyYAML",
+        "torch",
+        "botorch",
+        "gpytorch",
+        "linear-operator",
+    ):
+        try:
+            libs[name] = version(name)
+        except PackageNotFoundError:
+            pass
+    return dict(
+        engine_commit=build["engine_commit"] or "unverified",
+        package_version=__version__,
+        build_sha256=build["digest"],
+        native={r["name"]: r["sha256"] for r in build["libraries"]},
+        library_versions=libs,
+    )
+
+
+def bo_enabled(sw):
+    libs = sw["library_versions"]
+    required = ("torch", "botorch", "gpytorch", "linear-operator")
+    return all(
+        n in libs and find_spec(n.replace("-", "_")) is not None for n in required
+    ) and libs["torch"].endswith("+cpu")
+
+
+def bind(view, ref):
+    for dot in view["points"]:
+        dot["key"]["ref"] = ref
+    for d in view["details"]:
+        d["row"]["key"]["ref"] = ref
+        for choice in d["choices"]:
+            choice["pick"]["key"]["ref"] = ref
+
+
+def checked_view(root, final, folder, expected=None):
+    with ExitStack() as pins:
+        _pin_members(
+            pins, root, final, folder, [k + ".json" for k in (*META, "commit")]
+        )
+        commit = read(folder / "commit.json")
+        if commit.get("format") != CONTRACT or commit["attempt_id"] != folder.name:
+            reject("evidence_invalid")
+        if expected is not None and commit["evidence_sha256"] != expected:
+            reject("stale_source")
+        for key in META:
+            if _sha256_file_raw(folder / (key + ".json")) != commit[key + "_sha256"]:
+                reject("evidence_invalid")
+        return (
+            commit,
+            read(folder / "accepted.json"),
+            read(folder / "evidence.json"),
+            read(folder / "view.json", 128 * 1024**2),
+        )
+
+
+def progress(snap):
+    latest = snap["latest"]
+    event = latest.get("update") or latest.get("progress")
+    if not event:
+        return None
+    data = (latest.get("update") or {}).get("data", {})
+    pct = (latest.get("progress") or {}).get("data", {}).get("percent")
+    done, budget = data.get("n_evaluated"), data.get("design_budget")
+    if pct is None and done is not None and budget:
+        pct = 100 * done / budget
+    names = dict(
+        screening="筛选候选",
+        refine="局部细化",
+        refined="细化完成",
+        baseline="基准计算",
+        initial="初始采样",
+        proposal="生成提案",
+        running="计算中",
+        completed="已完成",
+        failed="失败",
+        paused="已暂停",
+        computed="已计算",
+        cancelled="已取消",
+        not_run="待计算",
+        solve="求解中",
+        prepare="准备中",
+    )
+    return dict(
+        stage_zh=names.get(data.get("stage"), "优化计算中"),
+        percent=pct if pct is not None and 0 <= pct <= 100 else None,
+        n_evaluated=done,
+        design_budget=budget,
+        n_usable=data.get("n_usable"),
+        n_failed=data.get("n_failed"),
+        n_pareto=data.get("n_pareto"),
+        elapsed_s=data.get("elapsed_s"),
+        eta_s=data.get("eta_s"),
+        report_rev=data.get("report_rev"),
+        last_sample_age_ms=max(
+            0,
+            int(
+                (
+                    datetime.now(timezone.utc)
+                    - datetime.fromisoformat(event["time_utc"])
+                ).total_seconds()
+                * 1000
+            ),
+        ),
+        conditions_total=data.get("conditions_total", 0),
+        conditions_visible=[
+            dict(
+                condition_id=c["condition_id"],
+                status_zh=names.get(c["status"], "计算中"),
+                stage_zh=names.get(c["stage"], "计算中"),
+            )
+            for c in data.get("conditions_visible", [])[:4]
+        ],
+        axes=data.get("axes"),
+        points=data.get("points", []),
+    )
+
+
+class StudyStore:
+    def __init__(self, service):
+        self.service = service
+        history = service.history
+        self.root = history.root
+        self.final = history._root_final_path
+        self.sid = history.session_id
+        self.base = history.v1_dir / "studies"
+        self.requests = self.base / "_requests"
+        self.temp = history.v1_dir / "tmp" / self.sid
+        for p in (self.requests, self.temp):
+            _ensure_local_subtree(self.root, p, allow_missing_tail=True)
+            p.mkdir(parents=True, exist_ok=True)
+            _ensure_local_subtree(self.root, p)
+        self.software = software(service.build_fingerprint)
+        self.active = None
+        self.jobs = {}
+        self.cursors = {}
+        self.previews = {}
+        self.seeds = set()
+        self.origins = set()
+        self.results = {}
+        self.pool = ThreadPoolExecutor(1, thread_name_prefix="study-audit")
+        self.audits = {}
+        self.pending = []
+        self.reconcile()
+
+    def close(self):
+        self.pool.shutdown(wait=True)
+
+    @property
+    def recovering(self):
+        if self.pending:
+            self.reconcile()
+        return bool(self.pending)
+
+    def get(self, path):
+        with ExitStack() as pins:
+            _pin_members(pins, self.root, self.final, path.parent, (path.name,))
+            return read(path)
+
+    def put(self, path, data, *, exclusive=False):
+        with ExitStack() as pins:
+            _pin_members(pins, self.root, self.final, path.parent, ())
+            temp = path.with_name(f".{path.name}-{uuid4()}.tmp")
+            with temp.open("xb") as stream:
+                stream.write((compact(data) + "\n").encode())
+                stream.flush()
+                os.fsync(stream.fileno())
+            if exclusive:
+                if os.name == "nt":
+                    os.rename(temp, path)
+                else:
+                    os.link(temp, path)
+                    temp.unlink()
+            else:
+                os.replace(temp, path)
+
+    def request(self, rid):
+        path = self.requests / (rid + ".json")
+        if not path.exists():
+            return None
+        r = self.get(path)
+        if r["format"] != CONTRACT or r["job"]["request_id"] != rid:
+            reject("evidence_invalid")
+        validate(r["job"], "Job", "job")
+        _require_session_id(r["session_id"])
+        if r["study_id"] is not None:
+            validate(r["study_id"], "ID", "study_id")
+            validate(r["attempt_id"], "ID", "attempt_id")
+        return r
+
+    def save(self, r, exclusive=False):
+        self.put(
+            self.requests / (r["job"]["request_id"] + ".json"), r, exclusive=exclusive
+        )
+
+    def folder(self, r):
+        if r["study_id"]:
+            return self.base / r["study_id"] / "attempts" / r["attempt_id"]
+        return self.root / "v1" / "tmp" / r["session_id"] / r["job"]["request_id"]
+
+    def manifest(self, sid, rev=None):
+        path = self.base / sid / "manifest.json"
+        if not path.exists():
+            reject("not_found")
+        m = self.get(path)
+        if m["format"] != CONTRACT or m["study_id"] != sid or m["family"] not in LABELS:
+            reject("evidence_invalid")
+        validate(m["last_attempt_id"], "ID", "last_attempt_id")
+        validate(m["revision"], "N", "revision")
+        if m["head"] is not None:
+            validate(m["head"], "Ref", "head")
+            if (
+                m["head"]["study_id"] != sid
+                or m["head"]["attempt_id"] != m["head_attempt_id"]
+                or m["head"]["revision"] != m["revision"]
+            ):
+                reject("evidence_invalid")
+        elif m["head_attempt_id"] is not None:
+            reject("evidence_invalid")
+        if rev is not None and rev != m["revision"]:
+            reject("stale_revision", "task.key.ref.revision", m["revision"])
+        return m
+
+    def tiny(self, m):
+        return {
+            k: m[k]
+            for k in (
+                "study_id",
+                "family",
+                "mode",
+                "revision",
+                "updated_utc",
+                "state",
+                "head",
+                "last_attempt_id",
+                "label_zh",
+                "integrity",
+            )
+        }
+
+    def audit(self, folder):
+        _, _, e, _ = checked_view(self.root, self.final, folder)
+        if e["files"]:
+            with pinned_tree(self.root, folder / "out", e["files"]):
+                pass
+        return True
+
+    def reconcile(self):
+        self.pending = []
+        for path in self.requests.glob("*.json"):
+            if not is_id(path.stem):
+                continue
+            r = None
+            try:
+                r = self.request(path.stem)
+                jid = r["job"]["job_id"]
+                self.jobs[jid] = path.stem
+                if r["settled"]:
+                    if (
+                        r["study_id"]
+                        and r["state"] in ("completed", "paused")
+                        and jid not in self.audits
+                    ):
+                        self.audits[jid] = self.pool.submit(self.audit, self.folder(r))
+                    continue
+                if r["state"] == "publishing":
+                    self.active = r["job"]
+                    continue
+                folder = self.folder(r)
+                if not (folder / "accepted.json").exists() or (
+                    r["study_id"]
+                    and not (self.base / r["study_id"] / "manifest.json").exists()
+                ):
+                    r.update(
+                        state="interrupted",
+                        settled=True,
+                        error=problem("not_ready"),
+                        seq=r["seq"] + 1,
+                    )
+                    self.save(r)
+                    continue
+                jobdir = self.service.history.job_dir(r["session_id"], jid)
+                if jobdir.exists():
+                    _ensure_local_subtree(self.root, jobdir)
+                    with hold_lock(jobdir / "child.lock"):
+                        terminal = jobdir / "terminal.json"
+                        data = (
+                            self.get(terminal)
+                            if terminal.exists()
+                            else dict(state="interrupted")
+                        )
+                else:
+                    data = dict(state="interrupted")
+                self.finish(r, data, recovered=True)
+            except LockBusy:
+                self.pending.append(path.stem)
+            except Exception:
+                traceback.print_exc()
+                if r and not r.get("settled"):
+                    r.update(
+                        state="interrupted",
+                        settled=True,
+                        error=problem("evidence_invalid"),
+                        seq=r["seq"] + 1,
+                    )
+                    self.save(r)
+
+    def check_origin(self, source):
+        if digest(dict(source, label="研究构型")) not in self.origins:
+            reject("stale_source")
+        self.get_detail(source["pick"]["key"])
+
+    def page(self, items, token, limit, identity):
+        offset = 0
+        if token:
+            found = self.cursors.get(token)
+            if not found or found[0] != identity:
+                reject("stale_revision")
+            offset = found[1]
+        end = offset + limit
+        nxt = None
+        if end < len(items):
+            nxt = secrets.token_hex(32)
+            self.cursors[nxt] = (identity, end)
+            if len(self.cursors) > 2048:
+                self.cursors.pop(next(iter(self.cursors)))
+        return dict(items=items[offset:end], next_cursor=nxt)
+
+    def listing(self, q):
+        items = []
+        for folder in self.base.iterdir():
+            if not is_id(folder.name):
+                continue
+            try:
+                m = self.manifest(folder.name)
+                item = self.tiny(m)
+                if m["head"]:
+                    head = (
+                        self.base / folder.name / "attempts" / m["head"]["attempt_id"]
+                    )
+                    job = self.get(head / "accepted.json")["job"]["job_id"]
+                    audit = self.audits.get(job)
+                    if audit is not None:
+                        item["integrity"] = (
+                            "unchecked"
+                            if not audit.done()
+                            else ("invalid" if audit.exception() else "valid")
+                        )
+            except Exception:
+                item = dict(
+                    study_id=folder.name,
+                    family="quick",
+                    mode=None,
+                    revision=1,
+                    updated_utc="1970-01-01T00:00:00Z",
+                    state="failed",
+                    head=None,
+                    last_attempt_id=folder.name,
+                    label_zh="损坏的研究记录",
+                    integrity="invalid",
+                )
+            items.append(item)
+        items.sort(key=lambda m: (m["updated_utc"], m["study_id"]), reverse=True)
+        return self.page(items, q["cursor"], q["limit"], digest(items))
+
+    def view(self, sid, aid, rev, expected=None):
+        m = self.manifest(sid, rev)
+        aid = aid or m["head_attempt_id"] or m["last_attempt_id"]
+        validate(aid, "ID", "attempt_id")
+        folder = self.base / sid / "attempts" / aid
+        if not (folder / "commit.json").exists():
+            reject("not_ready")
+        commit, a, e, view = checked_view(self.root, self.final, folder, expected)
+        if a["study_id"] != sid or a["attempt_id"] != aid:
+            reject("evidence_invalid")
+        audit = self.audits.get(a["job"]["job_id"])
+        if audit:
+            if not audit.done():
+                reject("not_ready")
+            if audit.exception():
+                reject("evidence_invalid")
+        ref = dict(
+            study_id=sid,
+            attempt_id=aid,
+            revision=rev,
+            evidence_sha256=commit["evidence_sha256"],
+        )
+        bind(view, ref)
+        state = commit["state"]
+        view.update(
+            item=self.tiny(m),
+            ref=ref if e["files"] else None,
+            attempt_id=aid,
+            attempt_state=state,
+            can_resume=state == "paused"
+            and m["head"] == ref
+            and self.software == a["software"]
+            and available_threads() >= a["cpu_limit"],
+            partial=state != "completed",
+            attempts=m["attempts"][:50],
+        )
+        return view, a
+
+    def open(self, q):
+        view, _ = self.view(q["study_id"], q["attempt_id"], q["revision"])
+        rows = [d["row"] for d in view.pop("details")]
+        identity = (q["study_id"], view["attempt_id"], q["revision"])
+        limit = q["limit"]
+        while True:
+            view["rows"] = self.page(rows, q["cursor"], limit, identity)
+            if len(compact(view).encode()) <= 2 * 1024**2 or limit == 1:
+                return view
+            limit = max(1, limit // 2)
+
+    def get_detail(self, key):
+        view, _ = self.view(
+            key["ref"]["study_id"],
+            key["ref"]["attempt_id"],
+            key["ref"]["revision"],
+            key["ref"]["evidence_sha256"],
+        )
+        if key["index"] >= len(view["details"]):
+            reject("stale_source")
+        d = view["details"][key["index"]]
+        if d["row"]["key"] != key:
+            reject("stale_source")
+        return d
+
+    def submit(self, q):
+        rid = q["request_id"]
+        intent = digest(dict(workspace=str(self.root), request=q))
+        existing = self.request(rid)
+        if existing:
+            if existing["intent"] != intent:
+                reject("request_conflict")
+            return self.snapshot(existing)
+        self.service.ensure_idle()
+        task = q["task"]
+        kind = task["kind"]
+        persistent = kind in ROUTES and kind != "export"
+        if task.get("based_on_sha256") and task["based_on_sha256"] not in self.seeds:
+            reject("stale_source", "task.based_on_sha256")
+        self.previews = {
+            k: v for k, v in self.previews.items() if v[0]["expires_utc"] > now()
+        }
+        effective = task
+        if kind == "export":
+            preview = self.previews.get(task["preview_token"])
+            if not preview or preview[0]["plan_sha256"] != task["plan_sha256"]:
+                reject("stale_source")
+            effective = preview[1]
+        source = effective.get("source", {})
+        pick = effective.get("pick") or source.get("pick")
+        key = task.get("key") or (pick and pick["key"])
+        ref = task.get("ref") or (key and key["ref"])
+        parent = archive = None
+        original = task
+        if ref:
+            view, parent = self.view(
+                ref["study_id"],
+                ref["attempt_id"],
+                ref["revision"],
+                ref["evidence_sha256"],
+            )
+            original = parent["original"]
+            if persistent:
+                if parent["software"] != self.software:
+                    reject("build_changed")
+                if kind != "quick_verify" and view["item"]["head"] != ref:
+                    reject("stale_source")
+                if kind == "resume" and not view["can_resume"]:
+                    reject("not_ready")
+                if kind == "fine" and (
+                    original["kind"] == "quick"
+                    or task["recommendation_revision"]
+                    != view["recommendation_revision"]
+                ):
+                    reject("stale_revision")
+                if kind == "quick_verify" and parent["kind"] != "quick":
+                    reject("unsupported")
+                if (
+                    kind == "fine"
+                    and original["kind"] == "continuous"
+                    and not task["fine_grid"]
+                ):
+                    reject(field="task.fine_grid")
+            if key:
+                d = self.get_detail(key)
+                if view["partial"]:
+                    reject("not_ready")
+                if persistent and not d["verify"]["enabled"]:
+                    reject("unsupported")
+                if pick and not any(
+                    c["pick"] == pick
+                    and c["load" if kind == "load" else "export"]["enabled"]
+                    for c in d["choices"]
+                ):
+                    reject("stale_source")
+        elif source.get("kind") == "run":
+            archive = self.service.history.open_result(
+                job_id=source["job_id"],
+                row_version=source["row_version"],
+                study_result_id=source["result_id"],
+            )
+        if (
+            original.get("search", {}).get("method", "sobol") != "sobol"
+            and not bo_enabled(self.software)
+            and persistent
+        ):
+            reject("missing_dependency", "task.search.method")
+        if parent and persistent:
+            limit, meta = parent["cpu_limit"], parent["compute_meta"]
+            require_capacity(limit)
+        else:
+            cfg = original.get("base", {}).get("config") or dict(
+                solver=dict(Nx=1, Ny=1, Nz=1)
+            )
+            limit, meta = freeze_compute(self.service, cfg, None, None)
+        job = dict(job_id=str(uuid4()), request_id=rid)
+        sid = (ref["study_id"] if ref else str(uuid4())) if persistent else None
+        aid = str(uuid4()) if persistent else None
+        revision = (ref["revision"] + 1 if ref else 1) if persistent else None
+        r = dict(
+            format=CONTRACT,
+            job=job,
+            session_id=self.sid,
+            kind=kind,
+            study_id=sid,
+            attempt_id=aid,
+            revision=revision,
+            intent=intent,
+            state="submitted",
+            settled=False,
+            seq=1,
+            last_seq=1,
+            cpu_limit=limit,
+            actions=[],
+            pause_requested=False,
+            cancel_requested=False,
+            error=None,
+            progress=None,
+        )
+        a = dict(
+            r,
+            task=task,
+            original=original,
+            parent=ref,
+            archive=archive,
+            preview=effective if kind == "export" else None,
+            software=self.software,
+            compute_meta=meta,
+            capacity=available_threads(),
+            input_sha256=digest(task),
+            created_utc=now(),
+        )
+        folder = self.folder(r)
+        if persistent:
+            if ref:
+                m = self.manifest(sid, revision - 1)
+            else:
+                mode = original.get("objective_mode") or original.get(
+                    "parametric_requirements", {}
+                ).get("objective_mode")
+                m = dict(
+                    format=CONTRACT,
+                    study_id=sid,
+                    family=kind,
+                    mode=mode,
+                    head=None,
+                    head_attempt_id=None,
+                    attempts=[],
+                    label_zh=LABELS[kind],
+                    integrity="unchecked",
+                )
+            m.update(
+                last_attempt_id=aid,
+                revision=revision,
+                updated_utc=now(),
+                state="submitted",
+                parent=ref,
+            )
+            if m["head"]:
+                m["head"]["revision"] = revision
+        self.save(r, exclusive=True)
+        self.active = job
+        self.jobs[job["job_id"]] = rid
+        try:
+            _ensure_local_subtree(self.root, folder, allow_missing_tail=True)
+            folder.mkdir(parents=True)
+            self.put(folder / "accepted.json", a, exclusive=True)
+            if persistent:
+                self.put(self.base / sid / "manifest.json", m)
+            if kind == "export":
+                del self.previews[task["preview_token"]]
+            args = dict(
+                desktop_study=True,
+                accepted_sha256=_sha256_file_raw(folder / "accepted.json"),
+                request_id=rid,
+                study_id=sid,
+                attempt_id=aid,
+            )
+            child, created = self.service.store.accept(
+                "study-" + rid,
+                ROUTES.get(kind, "study.helper"),
+                args,
+                limit,
+                job_id=job["job_id"],
+            )
+            if created:
+                self.service.spawn(child)
+        except Exception:
+            if job["job_id"] not in self.service.children:
+                r.update(state="interrupted", settled=True, error=problem("io"))
+                self.save(r)
+                self.active = None
+            raise
+        return self.snapshot(self.request(rid))
+
+    def settle(self, job):
+        r = self.request(self.jobs[job.job_id])
+        if r["settled"]:
+            return
+        snap = job.snapshot()
+        r.update(
+            last_seq=snap["last_seq"],
+            pause_requested=snap["pause_requested"],
+            cancel_requested=snap["cancel_requested"],
+            progress=progress(snap),
+        )
+        try:
+            self.finish(r, snap)
+        except Exception:
+            traceback.print_exc()
+            r.update(
+                state="failed",
+                settled=True,
+                error=problem("evidence_invalid"),
+                seq=r["seq"] + 1,
+            )
+            self.save(r)
+            self.active = None
+
+    def finish(self, r, data, recovered=False):
+        folder = self.folder(r)
+        rid = r["job"]["request_id"]
+        state = data["state"]
+        if state not in TERMINAL:
+            state = "interrupted"
+        error = (data.get("error") or {}).get("code", "")
+        if state in ("failed", "interrupted"):
+            code = error.removeprefix("study.")
+            r["error"] = problem(
+                code
+                if code
+                in (
+                    "invalid",
+                    "unsupported",
+                    "not_ready",
+                    "evidence_invalid",
+                    "capacity",
+                    "path_denied",
+                    "depth_required",
+                    "disk_full",
+                    "stale_source",
+                    "build_changed",
+                    "missing_dependency",
+                )
+                else "internal"
+            )
+        r = dict(r, state=state, settled=True, seq=r["seq"] + 1)
+        if r["study_id"]:
+            self.commit(r, folder, data, recovered)
+        elif state == "completed" and (not recovered or r["kind"] == "export"):
+            value = self.get(folder / "projection.json")
+            if digest(value) != data["summary"]["projection"]:
+                reject("evidence_invalid")
+            if r["kind"] == "export":
+                r.update(state="publishing", settled=False, staged=value)
+            else:
+                self.results[rid] = dict(type=r["kind"], value=value)
+                if r["kind"] == "preview":
+                    self.previews[value["preview_token"]] = (
+                        value,
+                        self.get(folder / "accepted.json")["task"],
+                    )
+                elif r["kind"] == "seed":
+                    self.seeds.add(value["base_sha256"])
+                elif r["kind"] == "load" and value["mode"] == "editable":
+                    self.origins.add(digest(value["source"]))
+        self.save(r)
+        self.active = None if r["settled"] else r["job"]
+
+    def commit(self, r, folder, data, recovered):
+        sid, aid = r["study_id"], r["attempt_id"]
+        m = self.manifest(sid)
+        if (
+            m["revision"] not in (r["revision"], r["revision"] + 1)
+            or m["last_attempt_id"] != aid
+        ):
+            reject("stale_revision")
+        if (folder / "commit.json").exists():
+            c, accepted, e, _ = checked_view(self.root, self.final, folder)
+            if (
+                accepted["job"] != r["job"]
+                or accepted["intent"] != r["intent"]
+                or accepted["attempt_id"] != aid
+                or accepted["study_id"] != sid
+                or c["state"] not in TERMINAL
+            ):
+                reject("evidence_invalid")
+            if c["state"] in ("completed", "paused"):
+                with pinned_tree(self.root, folder / "out", e["files"]):
+                    pass
+                r["error"] = None
+        else:
+            if r["state"] in ("completed", "paused"):
+                for name in META:
+                    if (
+                        _sha256_file_raw(folder / (name + ".json"))
+                        != data["summary"][name + "_sha256"]
+                    ):
+                        reject("evidence_invalid")
+            else:
+                from tm1.applications.optimization.study_view import empty_view
+
+                if not (folder / "view.json").exists():
+                    self.put(folder / "view.json", empty_view(None))
+                self.put(folder / "evidence.json", dict(files=[]))
+            if recovered and r["state"] in ("completed", "paused"):
+                e = self.get(folder / "evidence.json")
+                with pinned_tree(self.root, folder / "out", e["files"]):
+                    pass
+            c = dict(
+                format=CONTRACT,
+                attempt_id=aid,
+                state=r["state"],
+                updated_utc=now(),
+                **{
+                    k + "_sha256": _sha256_file_raw(folder / (k + ".json"))
+                    for k in META
+                },
+            )
+            self.put(folder / "commit.json", c, exclusive=True)
+        if m["revision"] == r["revision"]:
+            rev = m["revision"] + 1
+            m.update(
+                state=c["state"],
+                revision=rev,
+                updated_utc=c["updated_utc"],
+                integrity="valid",
+            )
+            m["attempts"] = [
+                dict(
+                    attempt_id=aid,
+                    kind=r["kind"],
+                    state=c["state"],
+                    updated_utc=c["updated_utc"],
+                ),
+                *m["attempts"][:49],
+            ]
+            if c["state"] in ("paused", "completed"):
+                m.update(
+                    head_attempt_id=aid,
+                    head=dict(
+                        study_id=sid,
+                        attempt_id=aid,
+                        revision=rev,
+                        evidence_sha256=c["evidence_sha256"],
+                    ),
+                )
+            if m["head"]:
+                m["head"]["revision"] = rev
+            self.put(self.base / sid / "manifest.json", m)
+        r.update(
+            state=c["state"],
+            revision=m["revision"],
+            result=dict(type="record", item=self.tiny(m)),
+        )
+
+    def ack(self, q):
+        r = self.by_job(q["job"])
+        if r.get("ack") == q:
+            return self.snapshot(r)
+        if (
+            r["state"] != "publishing"
+            or self.active != r["job"]
+            or q["plan_sha256"] != r["staged"]["plan_sha256"]
+            or (q["outcome"] != "published" and q["provenance_sha256"] is not None)
+            or (
+                q["outcome"] == "published"
+                and q["provenance_sha256"] != r["staged"]["files"][-1]["sha256"]
+            )
+        ):
+            reject("stale_source")
+        ok = q["outcome"] == "published"
+        r.update(
+            state="completed" if ok else "failed",
+            settled=True,
+            seq=r["seq"] + 1,
+            ack=q,
+            error=None
+            if ok
+            else problem("publish_unknown" if q["outcome"] == "unknown" else "io"),
+        )
+        r.pop("staged")
+        self.save(r)
+        self.active = None
+        return self.snapshot(r)
+
+    def by_job(self, job):
+        r = self.request(job["request_id"])
+        if not r or r["job"] != job:
+            reject("not_found")
+        return r
+
+    def snapshot(self, r):
+        if not r:
+            return None
+        job = self.service.store.jobs.get(r["job"]["job_id"])
+        if job and not r["settled"] and r["state"] != "publishing":
+            snap = job.snapshot()
+            state = snap["state"]
+            if state in TERMINAL:
+                state = "settling"
+            elif snap["cancel_requested"] or snap["pause_requested"]:
+                state = "stopping"
+            sample = digest([state, snap["last_seq"], snap["latest"]])
+            if r.get("sample") != sample:
+                r.update(
+                    sample=sample,
+                    seq=r["seq"] + 1,
+                    state=state,
+                    last_seq=snap["last_seq"],
+                    cancel_requested=snap["cancel_requested"],
+                    pause_requested=snap["pause_requested"],
+                    actions=snap["supported_actions"]
+                    if state in ("submitted", "running")
+                    else [],
+                )
+                self.save(r)
+            r["progress"] = progress(snap)
+        dto = {
+            k: r[k]
+            for k in (
+                "job",
+                "kind",
+                "study_id",
+                "attempt_id",
+                "revision",
+                "state",
+                "settled",
+                "seq",
+                "last_seq",
+                "pause_requested",
+                "cancel_requested",
+                "cpu_limit",
+                "progress",
+                "error",
+            )
+        }
+        if "staged" in r:
+            dto["staged"] = r["staged"]
+        dto.update(
+            actions=[] if r["settled"] else r["actions"],
+            warnings_zh=[],
+            effective_threads=r["cpu_limit"] if r["state"] != "submitted" else None,
+            result=r.get("result") or self.results.get(r["job"]["request_id"]),
+        )
+        return dto
