@@ -10,7 +10,8 @@ from time import perf_counter
 import numpy as np
 
 import installed_checks as win
-from case_editor import Desktop, MANUAL, READY, SAMPLES, capture, dialog, save
+from case_editor import Desktop, MANUAL, READY, SAMPLES, apply, capture, dialog, entry, option, press, save
+from case_roundtrip import single_thread
 from gas_cases import PAIRS, compare_job, fixture, read, write
 from tm1.applications.worker.query import resolve_inlet_flow
 from verify_kit import REPORTS, copy_stage, sha
@@ -155,18 +156,52 @@ def pause(ui, row, job):
     return checkpoint
 
 
+def pair_document(dim, pair, mass, auto, suffix):
+    if pair in PAIRS:
+        return fixture(dim, pair, mass, auto, full_face=suffix in ('-full-face', '-reference'))
+    assert not mass and not auto and not suffix
+    cfg = fixture(dim, 'sco2-sco2', full_face=True)
+    for side, kind in zip('AB', pair.split('-'), strict=True):
+        pressure, speed = {'air': (2e5, 8.), 'water': (2e6, .1)}[kind]
+        cfg['fluid_'+side].update(type=kind, P_in_Pa=pressure, u_mps=speed)
+    return cfg
+
+
+def edit_pair(ui, cfg, name):
+    source = json.loads(json.dumps(cfg))
+    for side in 'AB':
+        inlet = source['fluid_'+side]
+        inlet['type'] = 'air' if inlet['type'] == 'water' else 'water'
+    initial = ui.files / ('双侧草稿 '+name+'.json')
+    write(initial, source)
+    open_document(ui, initial, source)
+    entry(ui, 'fluid-A')
+    for index, side in enumerate('AB'):
+        option(ui, '流体侧', index)
+        kind = cfg['fluid_'+side]['type']
+        press(ui, f'[data-fluid={kind}]')
+        ui.until(f"q('[data-fluid={kind}][aria-pressed=true]')")
+    apply(ui)
+    assert ui.js(MANUAL+"&&!!q('[data-edit=fluid-B]')")
+
+
 def positive(ui, report, dim, pair, mass='', auto=False, resume=False, photograph=False, suffix=''):
     name = f"{dim}d-{pair}-{mass or 'VV'}" + ('-resume' if resume else '') + suffix
     row = dict(name=name, dim=dim, pair=pair, mass=mass, auto=auto, resume=resume)
     report['rows'].append(row)
     print('Start', name, flush=True)
-    cfg = fixture(dim, pair, mass, auto, full_face=suffix in ('-full-face', '-reference'))
+    cfg = pair_document(dim, pair, mass, auto, suffix)
     if suffix == '-liquid':
         cfg['fluid_B'].update(T_in_K=280., P_in_Pa=8e6)
     original = ui.files/(name+'.json')
     write(original, cfg)
     start = perf_counter()
-    open_document(ui, original, cfg, auto)
+    if not suffix and not resume and not any(item['pair'] == pair and item['dim'] == dim
+                                             for item in report['rows'][:-1]):
+        edit_pair(ui, cfg, name)
+        row['editedBothSides'] = True
+    else:
+        open_document(ui, original, cfg, auto)
     row['openMs'] = elapsed(start)
     row['initialSpeeds'] = [cfg['fluid_'+s]['u_mps'] for s in 'AB']
     path, exported = save(ui, 'gas-'+name)
@@ -216,6 +251,7 @@ def exercise(label, run):
     try:
         start = perf_counter()
         ui.start()
+        single_thread(ui)
         report.update(startMs=elapsed(start), worker=image(ui, ui.worker))
         clean(ui)
         cfg = fixture(2, 'sco2-sco2')
@@ -240,6 +276,9 @@ def matrix(ui, report):
         for i, pair in enumerate(PAIRS):
             positive(ui, report, dim, pair, ('', 'A', 'B', 'AB')[i % 4],
                      auto=(dim, i) in ((2, 3), (3, 0)), photograph=i == 10)
+        for pair in ('air-air', 'air-water', 'water-air', 'water-water'):
+            positive(ui, report, dim, pair)
+        assert sum(r.get('editedBothSides', False) for r in report['rows'] if r['dim'] == dim) == 16
         for pair in ('sco2-sco2', 'co2-co2'):
             for mass in ('', 'A', 'B', 'AB'):
                 if mass != ('A' if pair == 'co2-co2' else ''):

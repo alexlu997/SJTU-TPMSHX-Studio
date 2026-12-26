@@ -1,7 +1,7 @@
 import {useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {call,preview,resolveFlow,type Flows,type Validated} from '../bridge'
 import type {Case,Session} from '../data'
-import {firstProblem,gridKey,hasDepth,massSides,mergeCounts,startEdit,type Edit,type Page,type Problem} from './editorModel'
+import {typical,fillTypical,type Repair,firstProblem,gridKey,hasDepth,massSides,mergeCounts,startEdit,type Edit,type Page,type Problem} from './editorModel'
 import type {useDraft} from './useDraft'
 
 type Trial={edit:Edit;revision:number}
@@ -14,7 +14,7 @@ export function useEditor(parent:Parent,session?:Session){
   const [trial,setTrial]=useState<Trial>()
   const latest=useRef<Trial|undefined>(undefined)
   const [ready,setReady]=useState<Ready>()
-  const [failure,setFailure]=useState<Problem>()
+  const [failure,setFailure]=useState<(Problem&{repair?:Repair;generation:number})>()
   const [page,setPage]=useState<Page>({group:'domain',side:'A'})
   const [prompt,setPrompt]=useState<Prompt>()
   const [leave,setLeave]=useState<Leave>()
@@ -47,7 +47,12 @@ export function useEditor(parent:Parent,session?:Session){
     update(edit)
   }
   const local=trial&&firstProblem(trial.edit)
-  const problem=local??failure
+  const problem=local??(failure?.generation===generation?failure:undefined)
+  const template=session?.cases.find(t=>t.id==='shanghai-2d')?.config
+  function suggest(field:string,second?:string){
+    if(template&&start.current&&trial)return typical(trial.edit,start.current.config,field,template,second)
+  }
+  const repair=local?suggest(local.field):failure?.generation===generation?failure?.repair:undefined
   const current=parent.snapshot&&ready&&ready.generation===generation&&ready.snapshot.revision===trial?.revision?ready:undefined
   const last=ready?.generation===generation?ready?.snapshot:parent.snapshot
   const display=trial&&last&&gridKey(last.config)===gridKey(trial.edit.config)&&
@@ -58,6 +63,7 @@ export function useEditor(parent:Parent,session?:Session){
     if(!trial||generation===undefined||firstProblem(trial.edit))return
     let active=true
     const {edit,revision}=trial
+    const fieldOf=(e:unknown)=>String(e).match(/(?:geometry|solver|fluid_[AB]|bc_[AB])\.\w+/)?.[0]??''
     const valid=()=>active&&latest.current===trial&&generation===activeGeneration.current
     const validate=async()=>{
       if(!valid())return
@@ -77,9 +83,16 @@ export function useEditor(parent:Parent,session?:Session){
         setReady({snapshot,flows,generation})
       }catch(error){
         if(!valid())return
-        const message=String(error)
-        const field=message.match(/(?:geometry|solver|fluid_[AB]|bc_[AB])\.\w+/)?.[0]??''
-        setFailure({message,field})
+        const message=String(error),field=fieldOf(error)
+        let repair=suggest(field)
+        if(repair&&repair.changes.length===1){
+          // Check for a second invalid inlet field without replacing the trial preview.
+          const probe=structuredClone(edit)
+          fillTypical(probe,repair)
+          try{await resolveFlow(revision,probe.config,false)}
+          catch(next){repair=suggest(field,fieldOf(next))}
+        }
+        if(valid())setFailure({message,field,repair,generation})
       }
     }
     const timer=setTimeout(()=>{flight.current=flight.current.then(validate)},180)
@@ -122,10 +135,10 @@ export function useEditor(parent:Parent,session?:Session){
         cancel()
       }
     }catch(e){
-      if(latest.current===trial)setFailure({field:'',message:String(e)})
+      if(latest.current===trial&&generation!==undefined&&generation===activeGeneration.current)setFailure({field:'',message:String(e),generation})
     }finally{setSaving(false)}
   }
-  return {trial,open,prompt,setPrompt,page,setPage,leave,stay:()=>setLeave(undefined),back,cancel,apply,
-    current,display,problem,change,saving,dirty}
+  return {trial,initial:start.current?.config,open,prompt,setPrompt,page,setPage,leave,stay:()=>setLeave(undefined),back,cancel,apply,
+    current,display,problem,repair,change,saving,dirty}
 }
 export type Controller=ReturnType<typeof useEditor>

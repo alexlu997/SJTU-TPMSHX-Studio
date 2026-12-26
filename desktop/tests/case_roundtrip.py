@@ -17,6 +17,22 @@ READY = "button('开始计算')&&q('.plan svg')"
 MANUAL = "q('[data-grid-mode=manual]')"
 
 
+def single_thread(ui):
+    """Set the exact reference limit in the isolated desktop workspace."""
+    ui.js("q('[data-open-settings]').click()")
+    ui.until("q('[data-settings-tab=compute][aria-selected=true]')&&q('[data-compute-threads]')")
+    if ui.js("q('[data-compute-threads]').value") != '1':
+        ui.js("""{const s=q('[data-compute-threads]');s.value='1';
+          s.dispatchEvent(new Event('change',{bubbles:true}))}""")
+        ui.until("q('[data-save-compute]:enabled')")
+        ui.js("q('[data-save-compute]').click()")
+        ui.until("text('.settings-dialog').includes('计算设置已保存')")
+    ui.js("q('.settings-dialog [aria-label=关闭]').click()")
+    ui.until("!q('dialog')")
+    value = ui.js("rpc('compute_settings',{request:{action:'read'}})")
+    assert value['cpu_limit'] == 1 and value['choice'] == dict(mode='manual', threads=1)
+
+
 def menu(ui):
     ui.js("q('.project>button').click()")
     ui.until("q('.menu button')")
@@ -204,6 +220,7 @@ def main():
     REPORTS.mkdir(exist_ok=True)
     try:
         ui.start()
+        single_thread(ui)
         shots = report['screenshots']
         menu(ui)
         shots.append(capture(ui, '01-menu'))

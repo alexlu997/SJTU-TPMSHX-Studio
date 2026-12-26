@@ -255,6 +255,14 @@ def solve(ui, report):
     ui.until("q('[data-home-draft]')&&q('[data-prompt]').value===''")
     ui.js("q('[data-home-draft]').click()")
     ui.until(ROOM+"&&q('[data-prompt]').value==='首页保留草稿'")
+    for index, token in enumerate(('绝压 10 MPa', '25 m/s，共 3 点'), 1):
+        select(ui, '[data-policy]', 'auto')
+        ui.js("q('[popovertarget=extra-examples]').click()")
+        ui.until("q('#extra-examples:popover-open')")
+        ui.js(f"q('#extra-examples button:nth-child({index})').click()")
+        ui.until("!q('#extra-examples:popover-open')&&document.activeElement===q('[data-prompt]')")
+        assert token in ui.js("q('[data-prompt]').value")
+        assert ui.js("q('[data-policy]').value==='ask'&&!q('[data-stream]')&&!q('.rp-log')")
     ui.js("q('.rp-examples button:nth-child(2)').click()")
     assert ui.js("q('[data-prompt]').value") == QUESTION
     assert ui.js("""q('[data-prompt]').dispatchEvent(new KeyboardEvent('keydown',

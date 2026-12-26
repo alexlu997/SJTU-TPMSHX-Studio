@@ -3,7 +3,7 @@ import {after,test} from 'node:test'
 import assert from 'node:assert/strict'
 import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
-const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
+const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
 const {adjustment,editsToChanges,initialValue,canSend,reference,checkFacts,verdict,project,currentCard}=await server.ssrLoadModule('/frontend/report/protocol.ts')
 test('IME, Shift and non-Enter keys cannot send',()=>{

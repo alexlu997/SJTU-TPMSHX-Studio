@@ -5,10 +5,10 @@ import {createServer} from 'vite'
 import templates from '../fixtures/templates.json' with {type:'json'}
 
 const root=fileURLToPath(new URL('../',import.meta.url))
-const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
+const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
 const {candidate}=await server.ssrLoadModule('/frontend/workbench/caseDraft.ts')
-const {axes,clearDepth,destination,dimension,direction,firstProblem,gridKey,mergeCounts,
+const {typical,fillTypical,undoTypical,axes,clearDepth,destination,dimension,direction,firstProblem,gridKey,mergeCounts,
   numeric,startEdit,switchMode,textOf,three,windowMode}=await server.ssrLoadModule('/frontend/workbench/editorModel.ts')
 const original=id=>templates.find(t=>t.id===id).config
 const edit=(id='air-2d',manual=false)=>startEdit(original(id),manual)
@@ -166,4 +166,53 @@ test('only CO2 changes the shared geometry model on either side',()=>{
       assert.equal(gridKey(c),tpms)
     }
   }
+})
+
+test('typical inlets require a fluid change and only restore the original raw fields',()=>{
+  const base=original('air-2d'),template=original('shanghai-2d'),e=edit()
+  const p='fluid_B.P_in_Pa',t='fluid_B.T_in_K',other='fluid_A.u_mps'
+  numeric(e,p,' 101.32500100 ')
+  assert.equal(typical(e,base,p,template),undefined)
+  e.config.fluid_B.type='sco2'
+  const before=structuredClone(e)
+  for(const field of ['geometry.tpms','fluid_A.T_in_K','fluid_B.u_mps','solver.Nz',''])
+    assert.equal(typical(e,base,field,template),undefined)
+  const repair=typical(e,base,p,template)
+  assert.deepEqual(e,before)
+  assert.match(repair.changes[0].label,/101.32500100 +→ 10,000 kPa（10 MPa）/)
+  fillTypical(e,repair)
+  assert.equal(e.config.fluid_B.P_in_Pa,10e6)
+  assert.equal(e.config.fluid_B.T_in_K,before.config.fluid_B.T_in_K)
+  numeric(e,other,'8.000')
+  numeric(before,other,'8.000')
+  undoTypical(e)
+  assert.deepEqual(e,before)
+  numeric(e,t,'1e')
+  const invalid=structuredClone(e)
+  fillTypical(e,typical(e,base,p,template,t))
+  assert.equal(e.config.fluid_B.T_in_K,360)
+  assert.equal(firstProblem(e),undefined)
+  undoTypical(e)
+  assert.deepEqual(e,invalid)
+  e.config.fluid_B.type='co2'
+  fillTypical(e,typical(e,base,'fluid_B.TP',template))
+  assert.equal(e.config.fluid_B.P_in_Pa,5e6)
+  assert.equal(e.config.fluid_B.T_in_K,320)
+  numeric(e,p,'4950')
+  assert.equal(e.undo,undefined)
+})
+
+test('all ordered fluid pairs preserve side order, controls and ports in 2D and 3D',()=>{
+  const fluids=['air','water','sco2','co2']
+  for(const id of ['shanghai-2d','shanghai-3d'])for(const a of fluids)for(const b of fluids){
+    const e=edit(id,true),c=e.config
+    c.fluid_A.type=a;c.fluid_B.type=b
+    const result=candidate({config:c,raw:{}})
+    assert.deepEqual(result,{...original(id),fluid_A:{...original(id).fluid_A,type:a},
+      fluid_B:{...original(id).fluid_B,type:b}})
+    assert.equal(e.manual,true)
+  }
+  const c=original('shanghai-3d')
+  assert.deepEqual(candidate({config:c,raw:{nx:'200',ny:'50',nz:'50'}}),
+    {...c,solver:{...c.solver,Nx:200,Ny:50,Nz:50}})
 })

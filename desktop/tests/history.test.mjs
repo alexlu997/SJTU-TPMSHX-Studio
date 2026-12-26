@@ -5,7 +5,7 @@ import {createServer} from 'vite'
 import templates from '../fixtures/templates.json' with {type:'json'}
 
 const root=fileURLToPath(new URL('../',import.meta.url))
-const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
+const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
 const {appendPage,empty,sameEntry,historySource,submissionSource}=await server.ssrLoadModule('/frontend/workbench/historyState.ts')
 const row=(n,v=1)=>({number:n,row_version:v,root_job_id:'root'+n,job_id:'job'+n+'-'+v,label:'算例 '+n})

@@ -28,7 +28,8 @@ export type SweepApproved={
   format:'Sweep/v1';phase:'approved';sweep_id:string;sweep_hash:string
   selected_indices:number[];failure_policy:'stop_on_error'|'continue_on_error';point_requests:string[]
 }
-export type SweepCard={sweep:SweepProposed;sweep_token:string;hash:string;memory_warning?:string}
+export type InletPreview=Pick<Case,'fluid_A'|'fluid_B'>&{index:number}
+export type SweepCard={sweep:SweepProposed;inlets?:InletPreview[];sweep_token:string;hash:string;memory_warning?:string}
 export type PointRuntime={
   index:number;label:string;request_id:string;state:string;job_id:string|null;number:number|null;error:string|null
 }
@@ -157,4 +158,143 @@ export function adjustment({raw,unit}:Adjustment):string{
   if(!Number.isFinite(value)||value<=(suffix==='℃'?-273.15:0))
     throw Error(suffix==='℃'?'温度须高于 −273.15 ℃':'数值须大于零')
   return match[1]+' '+suffix
+}
+
+export type SweepKey={id:string;hash:string;through_seq:number;sweep_id:string;sweep_hash:string}
+export const trendKeys=['Q','dP_A','dP_B','T_out_A','T_out_B'] as const
+export type Trend=typeof trendKeys[number]
+export type ChartChoice={kind:'trend';metric:Trend}|{kind:'tradeoff';pressure_side:'A'|'B'}
+export type ChartSelection={sweep_id:string;sweep_hash:string;choice:ChartChoice;view_digest:string}
+export type VerifiedSample=Required<Omit<Reference,'expected_result_id'>>&{
+  result_id:string;source:{seq:number;fact_set_id:string;column:0}
+  x:{kind:'numeric';value:number;unit:string}|{kind:'categorical';key:string}
+  metrics:Record<Trend,Metric>
+  qualification:Pick<Facts,'converged'|'physics_ok'|'applicability_ok'|'eligibility'|'nu_only_applicability'>
+  changed_factors:string[]
+}
+export type SweepPoint={index:number;position:number;reason_code?:string}&(
+  {status:'verified';sample:VerifiedSample}|
+  {status:'pending'|'failed'|'paused'|'cancelled'|'unavailable'|'retryable';sample?:never})
+type Tick={value:number;label:string}
+export type Axis={label:string;unit:string;min:number;max:number}
+export type Plot={choice:ChartChoice;available:boolean;reason_code?:string
+  axes:{x:Axis;y:Axis};ticks:{x:Tick[];y:Tick[]};marks:{index:number;x:number;y:number;eligible:boolean}[]
+  segments:[number,number][];nondominated_indices:number[];notes:string[]}
+export type SweepView={format:'SweepView/v1';generation:number;key:SweepKey;parameter:string;mode:string
+  axis_kind:'numeric'|'categorical';points:SweepPoint[];plots:Plot[];view_digest:string}
+export type SweepBlock=Extract<Block,{kind:'sweep'}>
+export type SweepReading={view?:SweepView;error?:string}
+export type InspectSweep=(view:SweepView,index:number)=>Promise<void>
+export function sweepKey(doc:Document,plan:SweepProposed,through_seq=doc.seq):SweepKey{
+  return {id:doc.id,hash:doc.hash,through_seq,sweep_id:plan.sweep_id,sweep_hash:plan.sweep_hash}
+}
+export function verifiedPoints(view:SweepView){
+  return view.points.filter(p=>p.status==='verified')
+}
+export function qualified(s:VerifiedSample){
+  const q=s.qualification
+  return q.converged===true&&q.physics_ok===true&&q.applicability_ok===true&&q.eligibility==='eligible'&&q.nu_only_applicability===false
+}
+export function usable(name:Trend,m?:Metric){
+  if(!m||m.status!=='available'||!Number.isFinite(m.value))return false
+  return name==='Q'?['W','W/m'].includes(m.unit):m.unit===(name.startsWith('dP')?'Pa':'K')
+}
+export function checkView(view:SweepView,key:SweepKey,generation:number,approved:SweepApproved,sets:FactSet[]){
+  const conflict=()=>{throw Error('证据冲突，请核对原件')}
+  if(view.format!=='SweepView/v1'||view.generation!==generation||!view.view_digest||
+    (Object.keys(key) as (keyof SweepKey)[]).some(k=>view.key[k]!==key[k])||
+    view.points.length!==approved.selected_indices.length||view.plots.length!==7||
+    approved.sweep_id!==key.sweep_id||approved.sweep_hash!==key.sweep_hash)conflict()
+  const jobs=new Set<string>()
+  for(const [i,p] of view.points.entries()){
+    if(p.index!==approved.selected_indices[i]||p.position!==i)conflict()
+    if(p.status!=='verified'){
+      if(p.sample||!['pending','failed','paused','cancelled','unavailable','retryable'].includes(p.status))conflict()
+      continue
+    }
+    const s=p.sample,ref=s.source
+    const set=sets.find(v=>v.seq===ref.seq&&v.id===ref.fact_set_id)
+    const run=set?.runs[0]
+    if(!set||!run||set.thread_id!==key.id||set.origin!=='binding'||set.runs.length!==1||ref.column!==0||
+      ref.seq>key.through_seq||s.number!==run.number||s.job_id!==run.job_id||s.result_id!==run.result_id||
+      s.row_version!==run.row_version||s.expected_sha256!==run.result_sha256||jobs.has(s.job_id))conflict()
+    for(const k of ['converged','physics_ok','applicability_ok','eligibility','nu_only_applicability'] as const)
+      if(s.qualification[k]!==run![k])conflict()
+    if(s.x.kind!==view.axis_kind||s.x.kind==='numeric'&&!Number.isFinite(s.x.value))conflict()
+    for(const k of trendKeys){
+      const m=s.metrics[k],original=run!.metrics[k]
+      if(m.unit!==original.unit||m.status!==original.status||m.value!==null&&m.value!==original.value||
+        m.status==='available'&&(!usable(k,m)||k==='Q'&&m.unit!==(run!.dimension===2?'W/m':'W')))conflict()
+    }
+    jobs.add(s.job_id)
+  }
+  const samples=verifiedPoints(view)
+  for(const [i,plot] of view.plots.entries()){
+    const c=plot.choice
+    if(i<5?c.kind!=='trend'||c.metric!==trendKeys[i]:c.kind!=='tradeoff'||c.pressure_side!==(i===5?'A':'B'))conflict()
+    const y=c.kind==='trend'?c.metric:'Q',x=c.kind==='tradeoff'?`dP_${c.pressure_side}` as const:undefined
+    for(const k of ['x','y'] as const){
+      const {min,max}=plot.axes[k]
+      const tolerance=Number.EPSILON*Math.max(Math.abs(min),Math.abs(max))*2
+      if(!Number.isFinite(max-min)||max<=min||plot.ticks[k].some(t=>!Number.isFinite(t.value)||
+        t.value<min-tolerance||t.value>max+tolerance))conflict()
+    }
+    const drawn=new Map<number,boolean>()
+    for(const m of plot.marks){
+      const p=samples.find(p=>p.index===m.index)
+      if(!p||drawn.has(m.index))throw Error('证据冲突，请核对原件')
+      const s=p.sample
+      const value=x?s.metrics[x].value:s.x.kind==='numeric'?s.x.value:p.position
+      if(!usable(y,s.metrics[y])||x&&!usable(x,s.metrics[x])||m.x!==value||m.y!==s.metrics[y].value||
+        plot.axes.y.unit!==s.metrics[y].unit||plot.axes.x.unit!==(x?'Pa':s.x.kind==='numeric'?s.x.unit:'')||
+        m.eligible!==qualified(s)||m.x<plot.axes.x.min||m.x>plot.axes.x.max||m.y<plot.axes.y.min||m.y>plot.axes.y.max)conflict()
+      drawn.set(m.index,m.eligible)
+    }
+    if(plot.available!==(drawn.size>=2)||plot.segments.some(([a,b])=>x||view.axis_kind==='categorical'||a+1!==b||!drawn.get(a)||!drawn.get(b))||
+      plot.nondominated_indices.some(index=>!x||!drawn.get(index)))conflict()
+  }
+  return view
+}
+export function evidenceIndex(blocks:Block[]){
+  const sets=blocks.flatMap(b=>b.kind==='evidence'?[b.set]:[])
+  const sweeps=new Map<string,SweepBlock>(),requests=new Map<string,string>(),jobs=new Map<string,string>()
+  for(const block of blocks)if(block.kind==='sweep'&&block.approved){
+    sweeps.set(block.data.sweep_id,block)
+    for(const request of block.approved.point_requests)requests.set(request,block.data.sweep_id)
+  }
+  for(const block of blocks)if(block.kind==='binding'){
+    const id=requests.get(block.binding.request_id)
+    if(id)jobs.set(block.binding.job_id,id)
+  }
+  const bySeq=new Map(sets.map(s=>[s.seq,s])),owner=new Map<number,string>()
+  for(const set of sets){
+    const id=set.origin==='binding'&&jobs.get(set.runs[0]?.job_id)
+    if(id)owner.set(set.seq,id)
+  }
+  return {sets,sweeps,requests,jobs,bySeq,owner}
+}
+
+// One consumer drains a scope. Visible sources move ahead of background checks.
+export function verificationQueue(run:(key:string)=>Promise<void>){
+  const waiting=new Set<string>(),visible=new Set<string>(),seen=new Set<string>()
+  let running=false,closed=false
+  async function drain(){
+    running=true
+    try{
+      while(!closed&&(visible.size||waiting.size)){
+        const key=(visible.size?visible:waiting).values().next().value!
+        waiting.delete(key);visible.delete(key);seen.add(key)
+        await run(key)
+      }
+    }finally{running=false}
+  }
+  return {
+    add(key:string,priority=false){
+      if(closed||seen.has(key))return
+      if(priority)visible.add(key)
+      else waiting.add(key)
+      if(!running)void drain()
+    },
+    close(){closed=true;visible.clear();waiting.clear()}
+  }
 }

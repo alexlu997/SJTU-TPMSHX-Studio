@@ -1,0 +1,172 @@
+import {fileURLToPath} from 'node:url'
+import {after,test} from 'node:test'
+import assert from 'node:assert/strict'
+import {setImmediate} from 'node:timers/promises'
+import {createServer} from 'vite'
+import {createElement} from 'react'
+import {renderToStaticMarkup} from 'react-dom/server'
+
+const root=fileURLToPath(new URL('../',import.meta.url))
+const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
+globalThis.window=new EventTarget()
+after(()=>{delete globalThis.window;return server.close()})
+const load=name=>server.ssrLoadModule('/frontend/'+name)
+const {checkView,evidenceIndex,project,qualified,sweepKey,trendKeys,usable,verificationQueue}=await load('report/protocol.ts')
+const {SweepCharts,chartPosition,defaults}=await load('report/SweepCharts.tsx')
+const {addStep}=await load('report/ToolTrace.tsx')
+const {copiedAnswer}=await load('report/FactLink.tsx')
+const {measureFrame,solveLabel,runningLabel}=await load('computeClient.ts')
+
+const doc={id:'thread',hash:'head',seq:50}
+const plan={sweep_id:'batch',sweep_hash:'selection'}
+const key=sweepKey(doc,plan)
+const approved={...plan,selected_indices:[1,3,4,6]}
+const choice=(kind,k)=>kind==='trend'?{kind,metric:k}:{kind,pressure_side:k}
+const trade=side=>choice('tradeoff',side)
+const axis=unit=>({label:'坐标',unit,min:0,max:100})
+const metric=(value,unit)=>({value,unit,status:'available'})
+const points=[[1,10],[2,9],[2,12],[2,12]].map(([d,q],position)=>{
+  const index=approved.selected_indices[position]
+  return {index,position,status:'verified',sample:{
+    number:position+2,job_id:'job'+position,result_id:'result'+position,row_version:1,expected_sha256:'digest'+position,
+    source:{seq:10+position,fact_set_id:'set'+position,column:0},x:{kind:'numeric',value:position+1,unit:'m/s'},
+    metrics:{Q:metric(q,'W/m'),dP_A:metric(d,'Pa'),dP_B:metric(d*2,'Pa'),T_out_A:metric(77,'K'),T_out_B:metric(45,'K')},
+    qualification:{converged:true,physics_ok:true,applicability_ok:true,eligibility:'eligible',nu_only_applicability:false},
+    changed_factors:[]
+  }}
+})
+const sets=points.map(({sample:s})=>({seq:s.source.seq,id:s.source.fact_set_id,thread_id:doc.id,origin:'binding',
+  runs:[{...s,...s.qualification,inlets:{A:{u_mps:2,P_in_Pa:12,T_in_K:340},B:{u_mps:4,P_in_Pa:12,T_in_K:300}},dimension:2,result_sha256:s.expected_sha256}]}))
+const plots=[...trendKeys.map(k=>choice('trend',k)),trade('A'),trade('B')].map(c=>{
+  const x=c.kind==='tradeoff'?'dP_'+c.pressure_side:null,y=c.metric??'Q'
+  return {choice:c,available:true,axes:{x:axis(x?'Pa':'m/s'),y:axis(points[0].sample.metrics[y].unit)},
+    ticks:{x:[{label:'0',value:0}],y:[]},segments:x?[]:[[3,4]],notes:[],
+    marks:points.map(({index,sample:s})=>({index,x:x?s.metrics[x].value:s.x.value,y:s.metrics[y].value,eligible:true})),
+    nondominated_indices:x?[1,4,6]:[]}
+})
+const view={format:'SweepView/v1',key,view_digest:'v',generation:3,axis_kind:'numeric',points,plots}
+const check=v=>checkView(v,key,3,approved,sets)
+function render(v,pref){
+  return renderToStaticMarkup(createElement(SweepCharts,{view:check(v),flow:{},sources:sets,preferences:new Map([['batch',pref]])}))
+}
+
+test('render the seven ordered host plots, preserve sparse indices, units and tied non-dominated samples',()=>{
+  for(const c of plots.map(p=>p.choice)){
+    const html=render(view,{mode:c.kind,side:c.pressure_side,metric:c.metric})
+    assert.match(html,/viewBox="0 0 1600 900"/)
+    assert.equal(html.match(/data-chart-index=/g).length,4)
+    assert.equal(html.match(/data-sweep-row=/g).length,4)
+    assert.equal(html.match(/data-frontier="true"/g)?.length??0,c.kind==='tradeoff'?3:0)
+    assert.ok(html.includes('data-chart-index="3" data-frontier="false"'))
+    assert.equal(html.match(/class="trend-line"/g)?.length??0,c.kind==='tradeoff'?0:1)
+    assert.ok(!html.includes('job0')&&!html.includes('result0')&&!html.includes('data-sweep-summarize'))
+    assert.ok(html.includes('W/m')&&html.includes('data-save-chart="png"'))
+  }
+  assert.equal(chartPosition(axis('Pa'),0,false),220)
+  assert.equal(chartPosition(axis('K'),100,true),172)
+  assert.equal(chartPosition(axis('K'),50,true),417)
+  assert.deepEqual(defaults(view,new Map([['batch',{metric:'T_out_B',side:'B'}]])),[plots[4],plots[6]])
+})
+
+test('reject stale, crossed, unverified or misleading descriptors and do not invent missing points',()=>{
+  for(const change of [v=>v.key.hash='other',v=>v.key.through_seq--,v=>v.generation++,v=>v.points[0].position++,
+    v=>v.points[1].index=1,v=>v.points[2].sample.job_id='job0',v=>v.points[2].sample.source.column=1,
+    v=>v.points[0].status='unavailable',v=>v.points[0].sample.qualification.eligibility='rejected',v=>v.points[0].sample.metrics.Q.unit='W',v=>v.plots[2].marks[3].x=NaN,
+    v=>v.plots[3].segments=[[1,6]],v=>v.plots[1].marks[0].y=15,v=>v.plots[0].ticks.x[0].value=Infinity,
+    v=>v.plots[6].nondominated_indices.push(7),v=>v.plots.reverse()]){
+    const v=structuredClone(view)
+    change(v)
+    assert.throws(()=>check(v),/冲突/)
+  }
+  const gap=structuredClone(view)
+  gap.points[1]={index:3,position:1,status:'unavailable'}
+  for(const plot of gap.plots){plot.marks.splice(1,1);plot.segments=[]}
+  const html=render(gap)
+  assert.match(html,/历史快照，原件未复核/)
+  assert.equal(html.match(/data-chart-index=/g).length,3)
+  assert.equal(html.match(/data-sweep-row=/g).length,4)
+  assert.doesNotMatch(html,/class="trend-line"/)
+  for(const prop of ['converged','physics_ok','applicability_ok','eligibility','nu_only_applicability']){
+    const sample=structuredClone(points[0].sample)
+    sample.qualification[prop]=prop==='nu_only_applicability'
+    assert.equal(qualified(sample),false)
+  }
+  assert.equal(usable('Q',metric(null,'W')),false)
+  assert.equal(usable('dP_A',metric(5,'kPa')),false)
+})
+
+test('a prefix cannot import future approvals or unrelated comparison evidence',()=>{
+  const events=[['sweep',{...plan,phase:'proposed'}],['sweep',{...approved,phase:'approved',point_requests:['a','b','c','d']}],
+    ['binding',{request_id:'c',job_id:'job2'}],['evidence',sets[2]],['evidence',{...sets[2],seq:14,origin:'compare_runs'}]]
+    .map(([kind,value],i)=>({seq:i+1,kind,payload:JSON.stringify(value)}))
+  assert.equal(evidenceIndex(project(events.slice(0,1))).sweeps.size,0)
+  const index=evidenceIndex(project(events))
+  assert.deepEqual([...index.owner],[[12,'batch']])
+  assert.equal(sweepKey(doc,plan,3).through_seq,3)
+})
+test('a 50-source queue coalesces requests, prioritizes visible items, and closes before the next source',async()=>{
+  const visited=[]
+  let active=0,peak=0
+  const queue=verificationQueue(async k=>{
+    peak=Math.max(++active,peak);visited.push(k)
+    await Promise.resolve();active--
+  })
+  for(let n=1;n<=50;n++){queue.add(n);queue.add(n)}
+  queue.add(47,true);queue.add(47,true)
+  await setImmediate()
+  assert.equal(peak,1)
+  assert.equal(visited.length,50)
+  assert.deepEqual(visited.slice(0,2),[1,47])
+  assert.equal(new Set(visited).size,50)
+  queue.add(51);queue.add(52);queue.close()
+  await setImmediate()
+  assert.equal(visited.at(-1),51)
+})
+test('tool events are scoped and omit raw input, repeated terminals and unknown tools',()=>{
+  const trace={id:'r',thread:'t',generation:3,steps:[],seq:0}
+  const p={format:'ToolStep/v1',generation:3,thread_id:'t',request_id:'r',step:1,round:1,seq:1,tool:'propose_sweep',
+    phase:'start',summary:{point_count:3,secret:'forbidden',preset:'forbidden'},elapsed_ms:0,reason_code:null}
+  for(const ch of [{generation:4},{thread_id:'old'},{request_id:'old'},{round:7},{seq:0},{tool:'unknown'},{phase:'ok'}])
+    assert.equal(addStep(trace,{...p,...ch}),trace)
+  const start=addStep(trace,p)
+  assert.doesNotMatch(JSON.stringify(start),/forbidden/)
+  assert.equal(addStep(start,p),start)
+  const end={...p,seq:2,phase:'awaiting_approval',elapsed_ms:57}
+  const done=addStep(start,end)
+  assert.equal(done.steps[0].elapsed,57)
+  assert.equal(addStep(done,{...end,seq:3}),done)
+})
+test('copy formats only verified preceding references and host scrubbed text',()=>{
+  const s=points[0].sample
+  const block={kind:'assistant',seq:42,text:'hidden',segments:[{text:'比较 '},{reference:{...s.source,metric:'Q'}}]}
+  assert.match(copiedAnswer({block,sets,checked:{set0:true}}),/#2 换热量 10.00 W\/m/)
+  for(const [seq,checked] of [[42,{}],[9,{set0:true}]]){
+    const text=copiedAnswer({block:{...block,seq},sets,checked})
+    assert.match(text,/引用未核验/)
+    assert.doesNotMatch(text,/hidden|set0|job0|W\/m/)
+  }
+})
+test('only matched visible Ts frames have an upper bound from the last status call',()=>{
+  const runtime={job_id:'job',result_id:'result',stage:'completed',cpu_limit:8,attempt_no:1,solve_ms:11854,ready_age_ms:40,postprocess_ms:12}
+  const job={id:'job',state:'completed',runtime}
+  assert.equal(solveLabel(job,'result'),'求解 11.9 s')
+  assert.equal(solveLabel(job,'other'),undefined)
+  assert.equal(runningLabel({...job,runtime:{...runtime,stage:'writing'}}),'写入结果 · 线程上限 8')
+  const done={generation:2,runtime,start:0,request:12000,received:12058}
+  const frame={generation:2,job_id:'job',result_id:'result',view_epoch:1,field:'Ts',mode:0,visible:true,submitted_ms:12100,raf_ms:12160}
+  assert.deepEqual(measureFrame(done,frame,12170),{upper:200,lower:102,afterSolve:212,complete:12058,frame:12160,epoch:1})
+  for(const detail of [{generation:3},{job_id:'other'},{result_id:'other'},{field:'Ta'},{mode:1},{visible:false},{raf_ms:10}])
+    assert.equal(measureFrame(done,{...frame,...detail},12170),undefined)
+  assert.equal(measureFrame({...done,runtime:{...runtime,ready_age_ms:undefined}},frame,12170),undefined)
+})
+
+test('settings uses a single unmodified Ctrl+, stroke outside dialogs and IME',async()=>{
+  const {actionFor}=await server.ssrLoadModule('/frontend/hotkeys.ts')
+  const stroke={ctrlKey:true,key:','}
+  assert.equal(actionFor(stroke,false),'settings')
+  assert.equal(actionFor(stroke,true),undefined)
+  for(const extra of [{ctrlKey:false},{isComposing:true},{keyCode:229},{repeat:true},
+    {altKey:true},{metaKey:true},{shiftKey:true}])assert.equal(actionFor({...stroke,...extra},false),undefined)
+  assert.equal(actionFor({...stroke,key:'s'},false),'save')
+  assert.equal(actionFor({...stroke,key:'Enter'},false),'run')
+})

@@ -184,6 +184,31 @@ def switch(ui, mode):
     ui.until(READY if mode == 'report' else f"({WORK})||q('.plot canvas,.scene[data-ready=true]')")
 
 
+def settings_without_keys(ui):
+    ui.js("""{const target=q('[data-prompt]');target.focus()
+      window.comma=(params={})=>target.dispatchEvent(new KeyboardEvent('keydown',
+       {key:',',ctrlKey:true,bubbles:true,cancelable:true,...params}))}""")
+    assert ui.js("comma({isComposing:true})&&comma({repeat:true})&&comma({shiftKey:true})&&!q('dialog')")
+    assert not ui.js('comma()')
+    ui.until("q('[data-settings-tab=models][aria-selected=true]')")
+    assert ui.js("document.querySelectorAll('[data-settings-tab]').length===3&&!q('[data-model-pill]')")
+    ui.js("q('[data-settings-tab=compute]').click()")
+    ui.until("q('[data-compute-threads]')")
+    assert ui.js("q('[data-compute-threads]').value==='auto'&&text('dialog').includes('本机可用')")
+    ui.js("""{const s=q('[data-compute-threads]');s.value='1'
+      s.dispatchEvent(new Event('change',{bubbles:true}))}""")
+    ui.until("q('[data-save-compute]:enabled')")
+    ui.js("q('[data-settings-tab=memory]').click()")
+    ui.until("q('.compute-dialog [data-discard]')")
+    ui.js("click('继续编辑')")
+    assert ui.js("q('[data-compute-threads]').value==='1'")
+    ui.js("q('.settings-dialog [aria-label=关闭]').click()")
+    ui.until("q('.compute-dialog [data-discard]')")
+    ui.js("q('.compute-dialog [data-discard]').click()")
+    ui.until("!q('dialog')&&document.activeElement===q('[data-prompt]')")
+    assert ui.js("rpc('compute_settings',{request:{action:'read'}}).then(v=>v.choice.mode==='auto')")
+
+
 def home(ui, report):
     hwnd = win.window(ui.proc.pid)
     assert win.U.SetWindowPos(wt.HWND(hwnd), wt.HWND(-1), 0, 0, 0, 0, 3)
@@ -470,6 +495,7 @@ def main():
         report['workspace'] = lab.identity
         try:
             reject_busy(ui, app)
+            settings_without_keys(ui)
             home(ui, report)
             credentials(ui, report)
             ids = threads(ui, report)

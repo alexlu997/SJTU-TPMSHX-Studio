@@ -1,14 +1,15 @@
-import {useEffect,useMemo,useRef,useState} from 'react'
+import {useEffect,useImperativeHandle,type Ref,useMemo,useRef,useState} from 'react'
 import {Check,Download,Eye,EyeOff,Plus,Search,Settings2,X} from 'lucide-react'
 import {invoke} from '@tauri-apps/api/core'
+import {compute,type ComputeView} from '../computeClient'
 import {settings} from '../bridge'
 import {MemoryPanel,type MemoryHandle} from './Memory'
 import type {MemoryView} from './protocol'
 import {addModels,builtin,credential,customService,effortProfile,guessReasoning,isModelReasoning,isNonChatModel,needsResponsesProtocol,resolveEffort,type Model,type Service,type Settings as Data} from './state'
 
-export type SettingsTab='models'|'memory'
+export type SettingsTab='models'|'memory'|'compute'
 type Props={
-  data:Data
+  data?:Data
   update:(p:Data)=>void
   initialTab?:SettingsTab
   memory?:MemoryView
@@ -17,9 +18,116 @@ type Props={
   close:()=>void
 }
 const blank:Model={id:'',display_name:'',reasoning:false}
+type Panel={ref:Ref<MemoryHandle>;close:()=>void}
+const pages={models:'模型与密钥',memory:'工程偏好',compute:'计算'}
 export function Settings({data,update,initialTab='models',memory,appBusy=false,onSavedMemory,close}:Props){
-  const modal=useRef<HTMLDialogElement>(null),secret=useRef<HTMLInputElement>(null),memoryRef=useRef<MemoryHandle>(null)
+  const modal=useRef<HTMLDialogElement>(null)
+  const models=useRef<MemoryHandle>(null),preferences=useRef<MemoryHandle>(null),threads=useRef<MemoryHandle>(null)
   const [tab,setTab]=useState<SettingsTab>(initialTab)
+  function leave(proceed:()=>void){
+    switch(tab){
+      case 'models':return models.current?models.current.guard(proceed):proceed()
+      case 'memory':return preferences.current?.guard(proceed)
+      case 'compute':return threads.current?.guard(proceed)
+    }
+  }
+  useEffect(()=>{
+    const d=modal.current!,previous=document.activeElement
+    d.showModal()
+    d.querySelector<HTMLButtonElement>('[aria-selected=true]')?.focus()
+    return ()=>{d.close();if(previous instanceof HTMLElement&&previous.isConnected)previous.focus()}
+  },[])
+  return <dialog className={'rp-modal settings-dialog '+tab+'-dialog'} ref={modal} aria-labelledby="settings-title"
+    onCancel={e=>{e.preventDefault();leave(close)}}>
+    <div className="rp-modal-head">
+      <Settings2/><h2 id="settings-title">设置</h2>
+      <div className="rp-settings-tabs" role="tablist" aria-label="设置分类" onKeyDown={e=>{
+        if(e.key!=='ArrowLeft'&&e.key!=='ArrowRight')return
+        e.preventDefault()
+        const tabs=[...e.currentTarget.querySelectorAll('button')]
+        tabs[(tabs.indexOf(e.target as HTMLButtonElement)+(e.key==='ArrowLeft'?2:1))%3].focus()
+      }}>
+        {(Object.keys(pages) as SettingsTab[]).map(key=><button type="button" role="tab" key={key}
+          data-settings-tab={key} aria-selected={tab===key} onClick={()=>{if(key!==tab)leave(()=>setTab(key))}}>{pages[key]}</button>)}
+      </div>
+      <button aria-label="关闭" onClick={()=>leave(close)}><X/></button>
+    </div>
+    {tab==='models'&&(data?.services.some(p=>p.service.provider_id===data.active)?
+      <ModelsPanel ref={models} data={data} update={update} close={close}/>:<p role="alert">模型设置暂不可用，请检查本地服务后重试。</p>)}
+    {tab==='memory'&&<MemoryPanel ref={preferences} initial={memory} busy={appBusy} onSaved={onSavedMemory??(()=>{})} close={close}/>}
+    {tab==='compute'&&<ComputePanel ref={threads} close={close}/>}
+  </dialog>
+}
+
+const valueOf=(v:ComputeView)=>v.choice.mode==='auto'?'auto':String(v.choice.threads)
+function ComputePanel({ref,close}:Panel){
+  const [disk,setDisk]=useState<ComputeView>()
+  const [choice,select]=useState('auto')
+  const [error,fail]=useState(''),[saving,saveBusy]=useState(false)
+  const [notice,notify]=useState(''),[reload,again]=useState(0)
+  const [pending,ask]=useState<{proceed:()=>void}>()
+  const dirty=disk&&valueOf(disk)!==choice
+  function guard(proceed:()=>void){
+    if(saving)return
+    if(dirty)ask({proceed})
+    else proceed()
+  }
+  useImperativeHandle(ref,()=>({guard}))
+  useEffect(()=>{
+    let live=true
+    fail('');setDisk(undefined);notify('')
+    void compute().then(v=>{if(live){setDisk(v);select(valueOf(v))}}).catch(e=>{if(live)fail(String(e))})
+    return ()=>{live=false}
+  },[reload])
+  async function save(){
+    if(!disk||!dirty||saving)return
+    fail('');notify('');saveBusy(true)
+    try{
+      const v=await compute({action:'save',expected_revision:disk.revision,
+        choice:choice==='auto'?{mode:'auto'}:{mode:'manual',threads:Number(choice)}})
+      setDisk(v);select(valueOf(v));notify('计算设置已保存')
+      window.dispatchEvent(new Event('tm1-compute-changed'))
+    }catch(e){fail(String(e))}finally{saveBusy(false)}
+  }
+  return <>
+    <div className="rp-scroll"><fieldset className="rp-form compute-form" disabled={saving||!!pending}>
+      {disk?<><label>计算线程<select data-compute-threads value={choice} onChange={e=>{select(e.target.value);notify('')}}>
+        <option value="auto">自动（推荐）</option>
+        {Array.from({length:disk.max_threads},(_,i)=><option key={i} value={i+1}>{i+1}</option>)}
+      </select></label>
+      <p>本机可用 {disk.max_threads}，本次自动上限 {disk.auto_threads} 线程</p>
+      <p>用于下一次计算或下一批扫描。续算沿用原任务设置</p></>:!error&&<p role="status">正在读取计算设置…</p>}
+      {error&&<div role="alert">计算设置不可用。{error}
+        <button onClick={()=>guard(()=>again(v=>v+1))}>重新读取</button></div>}
+    </fieldset></div>
+    {pending?<div className="rp-actions" role="alert"><span>计算设置尚未保存。放弃更改？</span>
+      <button autoFocus onClick={()=>ask(undefined)}>继续编辑</button>
+      <button data-discard className="danger" onClick={()=>{ask(undefined);pending.proceed()}}>放弃更改</button>
+    </div>:<div className="rp-actions"><span role="status">{notice}</span>
+      <button disabled={saving} onClick={()=>guard(close)}>{notice?'关闭':'取消'}</button>
+      <button className="primary" data-save-compute disabled={saving||!dirty} onClick={save}><Check/>保存</button>
+    </div>}
+  </>
+}
+
+export function ComputeLimit(){
+  const [limit,setLimit]=useState<number>()
+  useEffect(()=>{
+    let ticket=0
+    function refresh(){
+      const id=++ticket
+      setLimit(undefined)
+      void compute().then(v=>{if(ticket===id)setLimit(v.cpu_limit)}).catch(()=>{})
+    }
+    refresh()
+    window.addEventListener('tm1-compute-changed',refresh)
+    return ()=>{ticket++;window.removeEventListener('tm1-compute-changed',refresh)}
+  },[])
+  return <small data-expected-threads={limit}>{limit?'预计线程上限 '+limit:'线程上限待核对'}</small>
+}
+
+function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['update']}){
+  const secret=useRef<HTMLInputElement>(null)
   const rows=[...data.services].sort((a,b)=>Number(builtin(b.service.provider_id))-Number(builtin(a.service.provider_id)))
   const [s,set]=useState(()=>rows.find(p=>p.service.provider_id===data.active)!.service)
   const id=s.provider_id,custom=!builtin(id),saved=credential(s,data)
@@ -47,28 +155,15 @@ export function Settings({data,update,initialTab='models',memory,appBusy=false,o
   function choose(value:Service){
     clear();undo(undefined);set(value);edit(undefined);fail('');confirm('');show(undefined);mark([]);setQuery('');setHideNonChat(true)
   }
-  function cancel(){
-    if(tab==='memory'){
-      memoryRef.current?.guard(close)
-      return
-    }
-    if(request.current)void invoke('report_abort',{requestId:request.current})
+  useImperativeHandle(ref,()=>({guard(proceed){
+    if(request.current){void invoke('report_abort',{requestId:request.current});return}
     if(leave)ask(undefined)
+    else guard(()=>{clear();proceed()})
+  }}))
+  function cancel(){
+    if(request.current)void invoke('report_abort',{requestId:request.current})
     else guard(()=>{clear();close()})
   }
-  function switchTab(next:SettingsTab){
-    if(next===tab||busy)return
-    if(tab==='models'){
-      guard(()=>{clear();setTab(next)})
-    }else{
-      memoryRef.current?.guard(()=>setTab(next))
-    }
-  }
-  useEffect(()=>{
-    const d=modal.current!,input=secret.current
-    d.showModal()
-    return ()=>{if(input)input.value='';d.close()}
-  },[])
   async function customTab(){
     if(busy)return
     wait(true)
@@ -130,19 +225,7 @@ export function Settings({data,update,initialTab='models',memory,appBusy=false,o
     return {visible,nonChatCount,canHide,effectiveHide}
   },[choices,query,hideNonChat])
   const invalid=busy||!!deleting||!!editing||!!choices||custom&&(!s.trusted||!s.display_name.trim()||!s.base_url)
-  return <dialog className={tab==='memory'?'rp-modal memory-dialog':'rp-modal'} ref={modal} aria-labelledby="settings-title" onCancel={e=>{e.preventDefault();cancel()}}>
-    <div className="rp-modal-head">
-      <Settings2/><h2 id="settings-title">设置</h2>
-      <div className="rp-settings-tabs" role="tablist" aria-label="设置分类">
-        <button type="button" role="tab" data-settings-tab="models" aria-selected={tab==='models'} disabled={busy}
-          onClick={()=>switchTab('models')}>模型与密钥</button>
-        <button type="button" role="tab" data-settings-tab="memory" aria-selected={tab==='memory'} disabled={busy}
-          onClick={()=>switchTab('memory')}>工程偏好</button>
-      </div>
-      <button aria-label="关闭" onClick={cancel}><X/></button>
-    </div>
-    {tab==='memory'?<MemoryPanel ref={memoryRef} initial={memory} busy={appBusy}
-      onSaved={onSavedMemory??(()=>{})} close={close}/>:<>
+  return <>
     <div className="rp-scroll">
       <fieldset disabled={busy||!!leave} className="rp-form">
         <div className="rp-providers" aria-label="提供商列表">{rows.map(p=>{
@@ -293,6 +376,5 @@ export function Settings({data,update,initialTab='models',memory,appBusy=false,o
     </div>:<div className="rp-actions"><span>{editing?'请先完成上方模型编辑':choices?'勾选需要使用的模型后点击添加':deleting?'请先确认或取消删除':!s.models.length?'填写密钥后点击「获取可用模型」从 API 拉取，或手动添加模型。':'密钥经当前 Windows 账户加密保存在本机，不会写入报告或传给求解进程。'}</span>
       <button onClick={cancel}>{request.current?'停止获取':'取消'}</button>
       <button className="primary" data-save-service disabled={invalid} onClick={()=>save()}><Check/>保存</button></div>}
-    </>}
-  </dialog>
+  </>
 }

@@ -1,4 +1,4 @@
-import {ArrowUp,History,Square} from 'lucide-react'
+import {ArrowUp,ChevronDown,History,Square} from 'lucide-react'
 import type {Listing} from '../workbench/historyState'
 import {ModelPopover} from './ModelPopover'
 import {canSend,reference,type Reference} from './protocol'
@@ -9,6 +9,10 @@ const prompts=[
   ['空气 2D 基础算例','用空气 2D 预设生成算例'],
   ['上海 2D 空气–水换热算例','用上海 2D 计算，149 ℃ 的空气以 22 m/s、27 ℃ 的水']
 ]
+const extras=[
+  ['上海 2D sCO₂–水','用上海 2D 预设，把 A 侧换成 sCO2，入口绝压 10 MPa，温度 360 K，速度 0.3 m/s，B 侧保持水。'],
+  ['三点扫描','用上海 2D 预设，扫描 A 侧入口速度，分别取 15 m/s、20 m/s、25 m/s，共 3 点。']
+]
 export function Composer({flow,settings,history,more,home,locked,offline}:Props){
   const {draft:{direct,text,references:refs},compose}=flow
   const pick=(references:Reference[])=>compose({references})
@@ -16,8 +20,12 @@ export function Composer({flow,settings,history,more,home,locked,offline}:Props)
   const current=data?.services.find(p=>p.service.provider_id===data.active)
   const service=current?.service
   const ready=!!current?.mask&&!!service?.model
-  const sweepLock=flow.sweepBusy&&flow.sweepRuntime?.thread_id===flow.doc?.id
-  const disabled=offline||busy||sweepLock||!ready||!text.trim()
+  const sweepLock=flow.sweepBusy
+  function example(value:string){
+    compose({text:value,direct:false})
+    document.querySelector<HTMLTextAreaElement>('[data-prompt]')?.focus()
+  }
+  const disabled=offline||busy||sweepLock||!!flow.sweepCard||!ready||!text.trim()
   function submit(){
     if(disabled)return
     void flow.send(text.trim(),refs,direct&&!locked)
@@ -25,9 +33,11 @@ export function Composer({flow,settings,history,more,home,locked,offline}:Props)
   const rows=history.items.filter(v=>['paused','completed'].includes(v.state)&&!refs.some(r=>r.number===v.number))
   const noRefs=!rows.length&&!history.next_cursor
   return <>
+    {flow.sweepCard&&<div className="sweep-pending">请先批准或放弃待审扫描，再更改报告。
+      <button disabled={busy} onClick={flow.dismissSweep} data-discard-sweep>放弃扫描计划</button></div>}
     <div className="rp-composer">
       {refs.length>0&&<div className="rp-chips">{refs.map(r=><button key={r.job_id} onClick={()=>pick(refs.filter(i=>i!==r))}>#{r.number} ×</button>)}
-        {refs.length>=2&&<button data-compare disabled={refs.some(r=>history.items.some(v=>v.job_id===r.job_id&&v.state!=='completed'))||!!flow.card||busy||offline||locked||refs.length>4}
+        {refs.length>=2&&<button data-compare disabled={refs.some(r=>history.items.some(v=>v.job_id===r.job_id&&v.state!=='completed'))||!!flow.card||!!flow.sweepCard||busy||offline||locked||refs.length>4}
           title="选择 2–4 个已完成运行，首项为基准，无需连接模型" onClick={()=>void flow.compare(refs)}>本地对比</button>}</div>}
       <textarea data-prompt value={text} aria-label="描述算例" maxLength={4000} disabled={sweepLock}
         placeholder={sweepLock?'当前报告正在执行参数扫描，请等待完成或点击「停止扫描」…':ready?'描述入口条件、工质和几何，或引用运行历史进行对比与参数扫描…':'连接模型后，输入工质、温度和流速等计算条件…'}
@@ -51,6 +61,11 @@ export function Composer({flow,settings,history,more,home,locked,offline}:Props)
           <button className="primary" data-send aria-label="发送" onClick={submit} disabled={disabled}><ArrowUp/></button>}
       </div>
     </div>
-    {home&&ready&&<div className="rp-examples">{prompts.map(([label,value])=><button key={label} onClick={()=>{compose({text:value});document.querySelector<HTMLTextAreaElement>('[data-prompt]')?.focus()}}>{label}</button>)}</div>}
+    {home&&ready&&<div className="rp-examples">
+      {prompts.map(([label,value])=><button key={label} onClick={()=>example(value)}>{label}</button>)}
+      <button popoverTarget="extra-examples" aria-haspopup="menu">更多示例<ChevronDown/></button>
+      <div id="extra-examples" popover="auto" role="menu">{extras.map(([label,value])=>
+        <button key={label} role="menuitem" onClick={e=>{e.currentTarget.parentElement!.hidePopover();example(value)}}>{label}</button>)}</div>
+    </div>}
   </>
 }

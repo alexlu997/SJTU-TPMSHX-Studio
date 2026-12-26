@@ -1,4 +1,4 @@
-import {Info, RotateCcw, SlidersHorizontal, ArrowRightLeft, Box, Droplets} from 'lucide-react'
+import {ChevronDown,Info, RotateCcw, SlidersHorizontal, ArrowRightLeft, Box, Droplets} from 'lucide-react'
 import type {Controller} from './useEditor'
 import {fluidNames,pressure, type Case} from '../data'
 
@@ -22,6 +22,8 @@ type Props = {
   historyNumber?:number
   manual: boolean
   recommend: () => void
+  refine?:()=>void
+  fine?:boolean
   warnings: {message:string}[]
   form: Form
   locked: boolean
@@ -30,14 +32,14 @@ type Props = {
   change: (key: string, value: string) => void
 }
 
-export function SetupInspector({edit, c, file, historyNumber, manual, recommend, warnings, form, locked, paused, reset, change}: Props) {
+export function SetupInspector({edit, c, file, historyNumber, manual, recommend, refine, fine, warnings, form, locked, paused, reset, change}: Props) {
   const three = c.solver.Nz > 1
   function fluid(side: 'A' | 'B') {
     const inlet = side === 'A' ? c.fluid_A : c.fluid_B
     return <>
-      <h3 className="split"><button className="fluid-link" data-edit={side==='B'?'fluid-B':undefined}
+      <h3 className="split"><button className="fluid-link" data-edit={'fluid-'+side}
         title={'编辑流体 '+side} disabled={locked||!edit} onClick={()=>edit?.({group:'fluid',side},'fluid-'+side)}>
-        <span className={side.toLowerCase()}>流体 {side} · {fluidNames[inlet.type]}</span></button></h3>
+        <span className={side.toLowerCase()}>{side} 侧 · {fluidNames[inlet.type]}</span><ChevronDown/></button></h3>
       <div className="row"><span>入口压力</span><strong title={inlet.P_in_Pa+' Pa'}>{pressure(inlet.P_in_Pa)}</strong></div>
     </>
   }
@@ -53,7 +55,8 @@ export function SetupInspector({edit, c, file, historyNumber, manual, recommend,
         </label>
       })}</div>
       <div className="row grid-mode" data-grid-mode={manual?'manual':'auto'}>
-        <span>{historyNumber && '来自历史 #'+historyNumber+' · '}{manual ? historyNumber?'原网格锁定':file?'文件锁定':'手动锁定' : '自动推荐'}</span>
+        <span>{historyNumber && '来自历史 #'+historyNumber+' · '}{manual ? historyNumber?'原网格锁定':file?'文件锁定':'手动锁定' : '自动推荐'}{fine&&' · 500,000 格'}</span>
+        {refine&&!locked&&!fine&&<button data-grid-tier="shanghai-500k" title="200 × 50 × 50，仅更改网格" onClick={refine}>精细 50 万</button>}
         <button disabled={locked} onClick={recommend}>重算推荐</button>
       </div>
     </section>
@@ -80,8 +83,8 @@ export function SetupInspector({edit, c, file, historyNumber, manual, recommend,
         ['ports','端口','端口设置',ArrowRightLeft],['solver','求解','求解设置',SlidersHorizontal]] as const)
         .map(([group,name,title,Icon])=>{
           const key=group==='fluid'?'fluid-A':group
-          return <button key={group} data-edit={key} aria-label={title} title={title} disabled={locked||!edit}
-            onClick={()=>edit?.({group,side:'A'},key)}><Icon/>{name}</button>
+          return <button key={group} data-edit={group==='fluid'?'fluids':key} aria-label={title} title={title} disabled={locked||!edit}
+            onClick={()=>edit?.({group,side:'A'},group==='fluid'?'fluids':key)}><Icon/>{name}</button>
         })}
     </div>
     {warnings.length>0 && <details className="preflight"><summary>预检提示（{warnings.length}）</summary>

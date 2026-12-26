@@ -86,7 +86,7 @@ export function ThreadList({status,homeDraft,items,id,act,busy,memoryActive,open
       </div>)}
     </div>
     <button className="rp-filter" data-hidden onClick={()=>setHidden(!hidden)}>{hidden?<ArrowLeft/>:<EyeOff/>}{hidden?'返回我的报告':'已隐藏'}<small>{hidden?'':items.length-shown.length}</small></button>
-    {openSettings&&<button type="button" className="rp-filter rp-rail-settings" data-open-settings disabled={busy} onClick={openSettings}>
+    {openSettings&&<button type="button" className="rp-filter rp-rail-settings" data-open-settings title="设置 · Ctrl+," aria-keyshortcuts="Control+," onClick={openSettings}>
       <Settings2/>设置{memoryActive?<small className="rp-pref-on">偏好已启</small>:null}
     </button>}
     <div className="rp-local"><HardDrive/>报告明文保存在本机</div>
