@@ -114,7 +114,7 @@ def credentials(ui, report):
     add_model(ui, 'deepseek-reasoner', reasoning=True)
     ui.js("q('[data-model]').value='deepseek-reasoner';q('[data-model]').dispatchEvent(new Event('change',{bubbles:true}))")
     password(ui, INPUT)
-    ui.until("!q('dialog')&&text('[data-model-pill]').includes('DeepSeek')")
+    ui.until("!q('dialog')&&q('[data-model-pill]').dataset.provider==='deepseek'")
     open_settings(ui)
     ui.until("q('[data-delete-key]')")
     assert ui.js("text('[data-mask]')").endswith(INPUT[-4:])
@@ -384,7 +384,7 @@ def faults(app, lab, ids, report):
     try:
         ui.until("document.querySelectorAll('[data-health=ok]').length===3")
         assert db.exists()
-        ui.until("text('[data-model-pill]').includes('DeepSeek')")
+        ui.until("q('[data-model-pill]').dataset.provider==='deepseek'")
         switch(ui, 'workbench')
         ui.until("q('[data-run]')")
         ui.js("q('[data-run=\\\"1\\\"]').click()")

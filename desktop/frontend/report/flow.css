@@ -11,10 +11,6 @@
 .rp-refer {border:none;background:transparent;color:var(--text-secondary);font:13px var(--font-sans);cursor:pointer;position:relative;display:flex;gap:6px;align-items:center;height:30px;padding:0 8px;border-radius:var(--radius-control);transition:background-color .14s,color .14s}
 .rp-refer select {position:absolute;inset:0;width:100%;height:100%;border-radius:var(--radius-control);opacity:0;cursor:pointer}
 .rp-refer:hover:not(:has(select:disabled)),.rp-refer:focus-within {background:var(--bg-hover);color:var(--text-primary)}
-.rp-memory-btn {display:flex;gap:5px;align-items:center;height:30px;padding:0 8px;border:none;border-radius:var(--radius-control);background:transparent;color:var(--text-secondary);font:13px var(--font-sans)}
-.rp-memory-btn:hover:enabled {background:var(--bg-hover);color:var(--text-primary)}
-.rp-memory-btn:disabled {color:var(--text-muted);opacity:.6}
-.rp-modal.memory-dialog {width:min(560px,95vw);max-height:calc(100vh - 32px)}
 .memory-body {display:grid;gap:10px;padding:14px 22px}
 .memory-toggle {display:flex;align-items:center;gap:8px;min-height:28px;font-weight:600;color:var(--text-primary);cursor:pointer}
 .memory-toggle input {width:16px;height:16px;margin:0;accent-color:var(--accent-focus)}

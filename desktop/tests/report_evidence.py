@@ -119,7 +119,7 @@ def chats(ui, runs, report):
     ui.until("q('[data-model]').value===''")
     add_model(ui, 'deepseek-chat')
     password(ui, INPUT)
-    ui.until("!q('dialog')&&text('[data-model-pill]').includes('DeepSeek')")
+    ui.until("!q('dialog')&&q('[data-model-pill]').dataset.provider==='deepseek'")
     ui.js("q('[data-create]').click()")
     ui.until(ROOM+"&&!q('.comparison')")
     for n in [1, 2]:

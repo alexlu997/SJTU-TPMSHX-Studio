@@ -7,8 +7,7 @@ import {ThreadList} from './ThreadList'
 import {Welcome} from './Welcome'
 import {Result,type RunProps} from './Result'
 import {Export} from './Export'
-import {Memory} from './Memory'
-import {Settings} from './Settings'
+import {Settings,type SettingsTab} from './Settings'
 import {Sweep} from './Sweep'
 import {Composer} from './Composer'
 import {Proposal} from './Proposal'
@@ -29,7 +28,7 @@ type Props=Omit<RunProps,'entries'>&{
 }
 export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,rail,workbench,activity,narrow,openCase,locked,job,view,control}:Props){
   const {items,current,doc,data,update,error,busy,act,stream}=flow
-  const [drawer,showRail]=useState(false),[modal,show]=useState(false),[memoryModal,showMemory]=useState(false),[compactMenu,showCompactMenu]=useState(false)
+  const [drawer,showRail]=useState(false),[settingsTab,setSettingsTab]=useState<SettingsTab|null>(null),[compactMenu,showCompactMenu]=useState(false)
   const log=useRef<HTMLDivElement>(null)
   const compactWrap=useRef<HTMLDivElement>(null)
   useEffect(()=>{showRail(false)},[narrow])
@@ -144,7 +143,10 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
     for(const node of log.current.querySelectorAll('[data-evidence],[data-sources]'))observer.observe(node)
     return ()=>{alive=false;observer.disconnect()}
   },[doc?.hash,busy,session,retry])
-  const settings=()=>show(true)
+  const settings=(tab:SettingsTab='models')=>{showRail(false);setSettingsTab(tab)}
+  const memoryActive=!!(flow.contextStats
+    ?flow.contextStats.memory_enabled&&flow.contextStats.memory_bytes>0&&!flow.contextStats.memory_warning
+    :flow.memory?.enabled&&flow.memory.health==='ok'&&flow.memory.content.trim().length>0)
   const home=!blocks.length&&!stream
   useLayoutEffect(()=>{
     const el=log.current
@@ -179,12 +181,14 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
     if(job.state==='paused')status.set(owner,'已暂停')
     if(['submitted','running'].includes(job.state))status.set(owner,'计算中')
   }
-  const sidebar=<ThreadList status={status} homeDraft={!!current&&flow.homeDraft} items={items} busy={busy||!session} id={current?.id} act={(kind,row)=>{
+  const sidebar=<ThreadList status={status} homeDraft={!!current&&flow.homeDraft} items={items} busy={busy||!session} id={current?.id}
+    memoryActive={memoryActive} openSettings={()=>settings('models')}
+    act={(kind,row)=>{
     if(kind==='create'||kind==='open'||kind==='home')showRail(false)
     enqueue([]);void act(kind,row)
   }} close={narrow?()=>showRail(false):undefined}/>
   const composer=<Composer key={current?.id} flow={flow} history={rail.list} home={home} locked={locked} offline={!session}
-    more={()=>rail.refresh(rail.list.visibility,true)} settings={settings} openMemory={()=>showMemory(true)}/>
+    more={()=>rail.refresh(rail.list.visibility,true)} settings={()=>settings('models')}/>
   return <FigureChannel.Provider value={channel}>
     {task&&doc&&<ViewportHost key={task.key} job={task} visible={inspecting} onEnter={()=>enter(true)}
       publish={flow.publish} seq={doc.seq} hash={doc.hash} done={done}/>}
@@ -227,12 +231,12 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
     <div className={home?'rp-body':'rp-body rp-reading'}>
       {warning&&<div className="rp-alert" role="alert">{warning}<button onClick={()=>warn('')}>关闭提示</button></div>}
       {flow.memoryWarning&&<div className="rp-alert" role="alert">{flow.memoryWarning}
-        <button onClick={()=>showMemory(true)}>检查偏好</button>
+        <button onClick={()=>settings('memory')}>检查偏好</button>
         <button onClick={flow.clearMemoryWarning}>关闭提示</button></div>}
       {issue&&<div className="rp-alert" role="alert">{issue}<button onClick={clearIssue}>关闭提示</button></div>}
       {(offline||error)&&<div className="rp-alert" role="alert">{offline||error}
         {offline?<button onClick={reconnect}>重新连接</button>:<button onClick={()=>act('list')}>刷新报告</button>}</div>}
-      {home?<Welcome current={current} settings={settings} cases={session?.cases??[]}
+      {home?<Welcome current={current} settings={()=>settings('models')} cases={session?.cases??[]}
         openCase={session?openCase:undefined} busy={busy||!session} create={()=>act('create')}>{composer}</Welcome>:<>
         <div ref={log} className="rp-log" data-long={blocks.length>30}><div key={doc?.id} role="log">
           {blocks.map((block,i)=>{
@@ -278,7 +282,7 @@ export function Shell({inspect,issue,clearIssue,session,offline,reconnect,flow,r
         {composer}
       </>}
     </div>
-    {modal&&data&&<Settings data={data} update={update} close={()=>show(false)}/>}
-    {memoryModal&&<Memory initial={flow.memory} busy={busy} onSaved={flow.syncMemory} close={()=>showMemory(false)}/>}
+    {settingsTab&&data&&<Settings data={data} update={update} initialTab={settingsTab}
+      memory={flow.memory} appBusy={busy} onSavedMemory={flow.syncMemory} close={()=>setSettingsTab(null)}/>}
   </div></FigureChannel.Provider>
 }

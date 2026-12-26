@@ -1,18 +1,19 @@
-import {useEffect,useMemo,useRef,useState} from 'react'
-import {FileText,FolderOpen,RefreshCw,X} from 'lucide-react'
+import {useEffect,useImperativeHandle,useMemo,useState,type Ref} from 'react'
+import {FileText,FolderOpen,RefreshCw} from 'lucide-react'
 import {invoke} from '@tauri-apps/api/core'
 import type {MemoryView} from './protocol'
 
+export type MemoryHandle={guard:(proceed:()=>void)=>void}
 type Props={
+  ref?:Ref<MemoryHandle>
   initial?:MemoryView
   busy:boolean
   onSaved:(view:MemoryView)=>Promise<void>|void
   close:()=>void
 }
-type ConfirmAction='template'|'reload'|'close'
+type ConfirmAction='template'|'reload'|'leave'
 const encoder=new TextEncoder()
-export function Memory({initial,busy,onSaved,close}:Props){
-  const ref=useRef<HTMLDialogElement>(null)
+export function MemoryPanel({ref,initial,busy,onSaved,close}:Props){
   const [disk,setDisk]=useState<MemoryView|undefined>(initial)
   const [enabled,setEnabled]=useState(initial?.enabled??false)
   const [content,setContent]=useState(initial?.content??'')
@@ -21,6 +22,7 @@ export function Memory({initial,busy,onSaved,close}:Props){
   const [error,setError]=useState('')
   const [notice,setNotice]=useState('')
   const [confirmAction,setConfirmAction]=useState<ConfirmAction|null>(null)
+  const [pendingLeave,setPendingLeave]=useState<{proceed:()=>void}>()
 
   const bytes=useMemo(()=>encoder.encode(content).length,[content])
   const limit=disk?.max_bytes??4096
@@ -28,7 +30,7 @@ export function Memory({initial,busy,onSaved,close}:Props){
   const dirty=!!disk&&(enabled!==disk.enabled||content!==disk.content)
 
   async function doReload(){
-    setLoading(true);setError('');setNotice('');setConfirmAction(null)
+    setLoading(true);setError('');setNotice('');setConfirmAction(null);setPendingLeave(undefined)
     try{
       const view=await invoke<MemoryView>('report_memory_read')
       setDisk(view);setEnabled(view.enabled);setContent(view.content)
@@ -38,15 +40,24 @@ export function Memory({initial,busy,onSaved,close}:Props){
   }
 
   useEffect(()=>{
-    const d=ref.current!
-    d.showModal()
     void doReload()
-    return ()=>d.close()
   },[])
+
+  function guard(proceed:()=>void){
+    if(saving)return
+    if(dirty){
+      setPendingLeave({proceed})
+      setConfirmAction('leave')
+      return
+    }
+    proceed()
+  }
+
+  useImperativeHandle(ref,()=>({guard}))
 
   async function save(){
     if(!disk||saving||busy||over)return
-    setSaving(true);setError('');setNotice('');setConfirmAction(null)
+    setSaving(true);setError('');setNotice('');setConfirmAction(null);setPendingLeave(undefined)
     try{
       const next=await invoke<MemoryView>('report_memory_save',{
         enabled,content,expectedDigest:disk.digest
@@ -67,6 +78,7 @@ export function Memory({initial,busy,onSaved,close}:Props){
   function requestTemplate(){
     if(!disk)return
     if(content.trim()){
+      setPendingLeave(undefined)
       setConfirmAction('template')
       return
     }
@@ -77,6 +89,7 @@ export function Memory({initial,busy,onSaved,close}:Props){
 
   function requestReload(){
     if(dirty){
+      setPendingLeave(undefined)
       setConfirmAction('reload')
       return
     }
@@ -84,12 +97,7 @@ export function Memory({initial,busy,onSaved,close}:Props){
   }
 
   function requestClose(){
-    if(saving)return
-    if(dirty){
-      setConfirmAction('close')
-      return
-    }
-    close()
+    guard(close)
   }
 
   function confirmProceed(){
@@ -99,9 +107,10 @@ export function Memory({initial,busy,onSaved,close}:Props){
       setNotice('已填入参考模板草稿，确认内容后点击「保存」才会写入文件。')
     }else if(confirmAction==='reload'){
       void doReload()
-    }else if(confirmAction==='close'){
-      setConfirmAction(null)
-      close()
+    }else if(confirmAction==='leave'){
+      const next=pendingLeave?.proceed
+      setConfirmAction(null);setPendingLeave(undefined)
+      next?.()
     }
   }
 
@@ -110,22 +119,17 @@ export function Memory({initial,busy,onSaved,close}:Props){
     ?'当前草稿非空，是否用参考模板覆盖草稿区？（未点保存前不会改动磁盘文件）'
     :confirmAction==='reload'
     ?'刷新将丢弃当前未保存的草稿改动，确认从磁盘重新读取？'
-    :'有未保存的更改，确认放弃草稿并关闭？'
-  const confirmLabel=confirmAction==='template'?'覆盖草稿':confirmAction==='reload'?'放弃草稿并刷新':'放弃更改并关闭'
+    :'有未保存的更改，确认放弃草稿并离开？'
+  const confirmLabel=confirmAction==='template'?'覆盖草稿':confirmAction==='reload'?'放弃草稿并刷新':'放弃更改'
 
-  return <dialog ref={ref} className="rp-modal memory-dialog" aria-labelledby="memory-title"
-    onCancel={e=>{e.preventDefault();requestClose()}}>
-    <div className="rp-modal-head">
-      <h2 id="memory-title">显式工程偏好（memory.md）</h2>
-      <button aria-label="关闭" disabled={saving} onClick={requestClose}><X/></button>
-    </div>
+  return <>
     <div className="rp-scroll memory-body">
       <label className="memory-toggle">
         <input data-memory-enabled type="checkbox" disabled={locked} checked={enabled}
-          onChange={e=>{setEnabled(e.target.checked);setNotice('');setConfirmAction(null)}}/>
+          onChange={e=>{setEnabled(e.target.checked);setNotice('');setConfirmAction(null);setPendingLeave(undefined)}}/>
         <span>对话时附带工程偏好</span>
       </label>
-      <p className="memory-hint">仅用于约定表达单位、分析重点与汇报风格；绝不覆写封存事实，也不替代当前提问中的算例参数原话。空文件或关闭时零输入开销。</p>
+      <p className="memory-hint">仅用于约定表达单位、分析重点与汇报风格（v1/harness/memory.md）；绝不覆写封存事实，也不替代当前提问中的算例参数原话。空文件或关闭时零输入开销。</p>
       <div className="memory-toolbar">
         <button type="button" data-memory-template disabled={locked||!disk} onClick={requestTemplate}>
           <FileText size={14}/>填入参考模板</button>
@@ -137,12 +141,12 @@ export function Memory({initial,busy,onSaved,close}:Props){
       </div>
       {confirmAction&&<div className="memory-confirm" role="alert">
         <span>{confirmMessage}</span>
-        <button type="button" onClick={()=>setConfirmAction(null)}>继续编辑</button>
+        <button type="button" onClick={()=>{setConfirmAction(null);setPendingLeave(undefined)}}>继续编辑</button>
         <button type="button" data-memory-confirm className="danger" onClick={confirmProceed}>{confirmLabel}</button>
       </div>}
       <textarea data-memory-content disabled={locked} value={content}
         placeholder="用纯文本或 Markdown 写下你的换热器分析习惯，例如单位偏好、压降关注点、回答结构……"
-        onChange={e=>{setContent(e.target.value);setNotice('');setConfirmAction(null)}}/>
+        onChange={e=>{setContent(e.target.value);setNotice('');setConfirmAction(null);setPendingLeave(undefined)}}/>
       {disk?.warning&&<p className="memory-warn" role="alert">{disk.warning}</p>}
       {error&&<p className="memory-err" role="alert">{error}</p>}
       {notice&&<p className="memory-ok" role="status">{notice}</p>}
@@ -153,5 +157,5 @@ export function Memory({initial,busy,onSaved,close}:Props){
       <button data-memory-save className="primary" disabled={locked||!disk||over||(!dirty&&disk.health==='ok')} onClick={()=>void save()}>
         {saving?'正在保存…':'保存'}</button>
     </div>
-  </dialog>
+  </>
 }

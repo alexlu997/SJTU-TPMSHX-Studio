@@ -1228,6 +1228,18 @@ fn reasoning_effort_protocol_and_validation() {
     assert!(conflict.check_turn_protocol().is_ok());
     conflict.models[0].reasoning_effort = Some("max".into());
     assert!(conflict.check_turn_protocol().is_err());
+    // Built-in OpenAI recognizes GPT-6.3 Astra as reasoning even when saved with legacy reasoning=false;
+    // custom gateways never force reasoning by name.
+    let mut legacy_astra = s_oai.clone();
+    legacy_astra.models[0].reasoning = false;
+    legacy_astra.models[0].reasoning_effort = None;
+    assert!(legacy_astra.reasoning());
+    assert!(legacy_astra.reasoning_effort().is_none());
+    let mut custom_astra = legacy_astra.clone();
+    custom_astra.provider_id = "custom".into();
+    custom_astra.base_url = "https://models.example.org/v1".into();
+    assert!(!custom_astra.reasoning());
+
     // Custom gateways are not blocked by the built-in OpenAI protocol guard.
     conflict.provider_id = "custom".into();
     conflict.base_url = "https://models.example.org/v1".into();

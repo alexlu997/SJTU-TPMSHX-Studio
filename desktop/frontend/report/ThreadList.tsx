@@ -1,8 +1,8 @@
 import {useLayoutEffect,useRef,useState} from 'react'
-import {Eye,EyeOff,Ellipsis,FileText,FileWarning,FolderOpen,Plus,Trash2,ArrowLeft,HardDrive,X} from 'lucide-react'
+import {Eye,EyeOff,Ellipsis,FileText,FileWarning,FolderOpen,Plus,Settings2,Trash2,ArrowLeft,HardDrive,X} from 'lucide-react'
 import {healthText,healthy,menuPosition,visibleThreads,type Action,type Thread} from './state'
 
-type Props={status:Map<string,string>;homeDraft:boolean;items:Thread[];id?:string;busy:boolean;act:(action:Action|'create'|'home',item?:Thread)=>void;close?:()=>void}
+type Props={status:Map<string,string>;homeDraft:boolean;items:Thread[];id?:string;busy:boolean;memoryActive?:boolean;openSettings?:()=>void;act:(action:Action|'create'|'home',item?:Thread)=>void;close?:()=>void}
 
 function More({item,act,busy}:Pick<Props,'act'|'busy'>&{item:Thread}){
   const [open,toggle]=useState(false)
@@ -65,7 +65,7 @@ function More({item,act,busy}:Pick<Props,'act'|'busy'>&{item:Thread}){
   </>
 }
 
-export function ThreadList({status,homeDraft,items,id,act,busy,close}:Props){
+export function ThreadList({status,homeDraft,items,id,act,busy,memoryActive,openSettings,close}:Props){
   const [hidden,setHidden]=useState(false)
   const shown=visibleThreads(items,hidden)
   return <div className="rp-rail" aria-label="本机报告" role="navigation">
@@ -86,6 +86,9 @@ export function ThreadList({status,homeDraft,items,id,act,busy,close}:Props){
       </div>)}
     </div>
     <button className="rp-filter" data-hidden onClick={()=>setHidden(!hidden)}>{hidden?<ArrowLeft/>:<EyeOff/>}{hidden?'返回我的报告':'已隐藏'}<small>{hidden?'':items.length-shown.length}</small></button>
+    {openSettings&&<button type="button" className="rp-filter rp-rail-settings" data-open-settings disabled={busy} onClick={openSettings}>
+      <Settings2/>设置{memoryActive?<small className="rp-pref-on">偏好已启</small>:null}
+    </button>}
     <div className="rp-local"><HardDrive/>报告明文保存在本机</div>
   </div>
 }

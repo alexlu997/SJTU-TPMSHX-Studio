@@ -451,7 +451,7 @@ def check_policy(report):
         select(ui, '[data-protocol]', 'openai_chat_completions')
         add_model(ui, 'gpt-test')
         password(ui, OTHER)
-        ui.until("!q('dialog')&&text('[data-model-pill]').includes('OpenAI')")
+        ui.until("!q('dialog')&&q('[data-model-pill]').dataset.provider==='openai'")
         modal(ui)
         ui.js("q('[data-fetch]').click()")
         ui.until("text('dialog [role=alert]').includes('测试工作区未提供离线响应')")

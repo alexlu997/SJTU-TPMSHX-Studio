@@ -6,6 +6,9 @@
   .rp-modal .rp-form:has([data-base]) .rp-add-model {gap:6px}
 }
 .rp-modal[open] {display:flex;flex-direction:column}
+.rp-settings-tabs {display:inline-flex;align-items:center;gap:2px;margin-left:10px;padding:3px;border-radius:8px;background:var(--surface-muted)}
+.rp-settings-tabs button {height:26px;padding:0 10px;font-size:12.5px;border-radius:6px;color:var(--text-secondary)}
+.rp-settings-tabs button[aria-selected=true] {background:var(--surface-input);color:var(--accent-focus);box-shadow:var(--shadow-panel);border-color:var(--border-panel);font-weight:600}
 .rp-modal .rp-scroll {overflow:auto;scrollbar-width:thin}
 .rp-providers {max-height:134px;overflow-y:auto;scrollbar-width:thin}
 .rp-providers>div,.rp-secret,.rp-model-row,.rp-model-actions,.rp-add-model>div {display:flex;align-items:center;gap:6px}

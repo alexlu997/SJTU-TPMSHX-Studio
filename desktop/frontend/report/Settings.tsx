@@ -2,12 +2,24 @@ import {useEffect,useMemo,useRef,useState} from 'react'
 import {Check,Download,Eye,EyeOff,Plus,Search,Settings2,X} from 'lucide-react'
 import {invoke} from '@tauri-apps/api/core'
 import {settings} from '../bridge'
-import {addModels,builtin,credential,customService,effortProfile,guessReasoning,isNonChatModel,needsResponsesProtocol,resolveEffort,type Model,type Service,type Settings as Data} from './state'
+import {MemoryPanel,type MemoryHandle} from './Memory'
+import type {MemoryView} from './protocol'
+import {addModels,builtin,credential,customService,effortProfile,guessReasoning,isModelReasoning,isNonChatModel,needsResponsesProtocol,resolveEffort,type Model,type Service,type Settings as Data} from './state'
 
-type Props={data:Data;update:(p:Data)=>void;close:()=>void}
+export type SettingsTab='models'|'memory'
+type Props={
+  data:Data
+  update:(p:Data)=>void
+  initialTab?:SettingsTab
+  memory?:MemoryView
+  appBusy?:boolean
+  onSavedMemory?:(view:MemoryView)=>Promise<void>|void
+  close:()=>void
+}
 const blank:Model={id:'',display_name:'',reasoning:false}
-export function Settings({data,update,close}:Props){
-  const modal=useRef<HTMLDialogElement>(null),secret=useRef<HTMLInputElement>(null)
+export function Settings({data,update,initialTab='models',memory,appBusy=false,onSavedMemory,close}:Props){
+  const modal=useRef<HTMLDialogElement>(null),secret=useRef<HTMLInputElement>(null),memoryRef=useRef<MemoryHandle>(null)
+  const [tab,setTab]=useState<SettingsTab>(initialTab)
   const rows=[...data.services].sort((a,b)=>Number(builtin(b.service.provider_id))-Number(builtin(a.service.provider_id)))
   const [s,set]=useState(()=>rows.find(p=>p.service.provider_id===data.active)!.service)
   const id=s.provider_id,custom=!builtin(id),saved=credential(s,data)
@@ -36,9 +48,21 @@ export function Settings({data,update,close}:Props){
     clear();undo(undefined);set(value);edit(undefined);fail('');confirm('');show(undefined);mark([]);setQuery('');setHideNonChat(true)
   }
   function cancel(){
+    if(tab==='memory'){
+      memoryRef.current?.guard(close)
+      return
+    }
     if(request.current)void invoke('report_abort',{requestId:request.current})
     if(leave)ask(undefined)
     else guard(()=>{clear();close()})
+  }
+  function switchTab(next:SettingsTab){
+    if(next===tab||busy)return
+    if(tab==='models'){
+      guard(()=>{clear();setTab(next)})
+    }else{
+      memoryRef.current?.guard(()=>setTab(next))
+    }
   }
   useEffect(()=>{
     const d=modal.current!,input=secret.current
@@ -106,9 +130,19 @@ export function Settings({data,update,close}:Props){
     return {visible,nonChatCount,canHide,effectiveHide}
   },[choices,query,hideNonChat])
   const invalid=busy||!!deleting||!!editing||!!choices||custom&&(!s.trusted||!s.display_name.trim()||!s.base_url)
-  return <dialog className="rp-modal" ref={modal} aria-labelledby="settings-title" onCancel={e=>{e.preventDefault();cancel()}}>
-    <div className="rp-modal-head"><Settings2/><h2 id="settings-title">模型与密钥</h2>
-      <button aria-label="关闭" onClick={cancel}><X/></button></div>
+  return <dialog className={tab==='memory'?'rp-modal memory-dialog':'rp-modal'} ref={modal} aria-labelledby="settings-title" onCancel={e=>{e.preventDefault();cancel()}}>
+    <div className="rp-modal-head">
+      <Settings2/><h2 id="settings-title">设置</h2>
+      <div className="rp-settings-tabs" role="tablist" aria-label="设置分类">
+        <button type="button" role="tab" data-settings-tab="models" aria-selected={tab==='models'} disabled={busy}
+          onClick={()=>switchTab('models')}>模型与密钥</button>
+        <button type="button" role="tab" data-settings-tab="memory" aria-selected={tab==='memory'} disabled={busy}
+          onClick={()=>switchTab('memory')}>工程偏好</button>
+      </div>
+      <button aria-label="关闭" onClick={cancel}><X/></button>
+    </div>
+    {tab==='memory'?<MemoryPanel ref={memoryRef} initial={memory} busy={appBusy}
+      onSaved={onSavedMemory??(()=>{})} close={close}/>:<>
     <div className="rp-scroll">
       <fieldset disabled={busy||!!leave} className="rp-form">
         <div className="rp-providers" aria-label="提供商列表">{rows.map(p=>{
@@ -144,9 +178,13 @@ export function Settings({data,update,close}:Props){
         <div className="rp-model-row">
           <label>当前模型<select disabled={!!editing||!!choices} data-model value={s.model} onChange={e=>patch({model:e.target.value})}>
             {!s.models.length&&<option value="">请先获取可用模型或手动添加</option>}
-            {s.models.map(m=><option key={m.id} value={m.id}>{m.display_name}{m.reasoning?` · 推理${m.reasoning_effort?' ('+m.reasoning_effort+')':''}`:''}</option>)}
+            {s.models.map(m=><option key={m.id} value={m.id}>{m.display_name}{isModelReasoning(s,m)?` · 推理${m.reasoning_effort?' ('+m.reasoning_effort+')':''}`:''}</option>)}
           </select></label>
-          {s.model&&<button disabled={!!editing||!!choices} onClick={()=>{original.current=s.model;edit(s.models.find(m=>m.id===s.model))}}>编辑</button>}
+          {s.model&&<button disabled={!!editing||!!choices} onClick={()=>{
+            original.current=s.model
+            const found=s.models.find(m=>m.id===s.model)
+            edit(found?{...found,reasoning:isModelReasoning(s,found)}:undefined)
+          }}>编辑</button>}
           {s.model&&<button disabled={!!editing||!!choices} className="danger" onClick={()=>{
             const models=s.models.filter(m=>m.id!==s.model)
             patch({models,model:models[0]?.id??''});undo({models:s.models,model:s.model});edit(undefined)
@@ -255,5 +293,6 @@ export function Settings({data,update,close}:Props){
     </div>:<div className="rp-actions"><span>{editing?'请先完成上方模型编辑':choices?'勾选需要使用的模型后点击添加':deleting?'请先确认或取消删除':!s.models.length?'填写密钥后点击「获取可用模型」从 API 拉取，或手动添加模型。':'密钥经当前 Windows 账户加密保存在本机，不会写入报告或传给求解进程。'}</span>
       <button onClick={cancel}>{request.current?'停止获取':'取消'}</button>
       <button className="primary" data-save-service disabled={invalid} onClick={()=>save()}><Check/>保存</button></div>}
+    </>}
   </dialog>
 }

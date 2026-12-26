@@ -80,6 +80,7 @@
 .report-shell button.danger {color:#b42318}
 .report-shell button.danger:hover {background:#fff1ef}
 .rp-rail .rp-filter {justify-content:flex-start;flex:none;height:30px;font-size:12px;padding-inline:8px}
+.rp-rail .rp-pref-on {color:var(--accent-focus);font-weight:500}
 .rp-local {color:var(--text-muted);border-top:1px solid var(--line);margin:10px 4px 0;padding:12px 4px 0;font-size:12px}
 .rp-local svg.lucide {width:14px}
 @media (1120px <= width < 1800px) {
@@ -159,7 +160,7 @@
 .rp-choices strong {font-size:14px;line-height:1.4;color:var(--text-primary)}
 .rp-choices small {line-height:1.45;color:var(--text-muted);font-size:12px}
 .rp-modal {
-  width:640px;
+  width:min(640px,95vw);
   max-height:calc(100dvh - 24px);
   border:none;
   border-radius:14px;

@@ -60,7 +60,7 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
       const tr=trigger.getBoundingClientRect()
       const pr=pop.getBoundingClientRect()
       const margin=8
-      const left=Math.max(margin,Math.min(tr.left,window.innerWidth-pr.width-margin))
+      const left=Math.max(margin,Math.min(tr.right-pr.width,window.innerWidth-pr.width-margin))
       const above=tr.top-pr.height-6
       const top=above>=margin?above:Math.max(margin,Math.min(tr.bottom+6,window.innerHeight-pr.height-margin))
       setPos({left,top})
@@ -117,12 +117,13 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
 
   return <div className="rp-model-select">
     <button type="button" ref={triggerRef} className="rp-model-pill" data-model-pill
+      data-provider={service.provider_id}
       data-open={open||undefined} aria-expanded={open} aria-haspopup="dialog"
       disabled={busy}
       title={`${service.display_name} · ${modelLabel}${displayStop?' · '+displayStop.label:''}`}
       onClick={()=>setOpen(v=>!v)}>
       <i/>
-      <span className="rp-pill-name">{service.display_name} · {modelLabel}</span>
+      <span className="rp-pill-name">{modelLabel}</span>
       {displayStop&&<em className="rp-pill-effort" data-effort-label>{displayStop.short}</em>}
       <ChevronDown className="rp-pill-chevron"/>
     </button>
@@ -183,11 +184,7 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
           <button type="button" onClick={()=>{setOpen(false);settings()}}>去切换</button>
         </p>:resolved?.legacyConflict?<p className="rp-effort-note">
           原配置「{resolved.legacyConflict}」不适用当前协议，请重选
-        </p>:!resolved?.specified?<p className="rp-effort-note">
-          服务端默认 · 拖动或点击以固定
-        </p>:<p className="rp-effort-note">
-          已固定 · 参数 <code>{previewStop.value}</code>
-        </p>}
+        </p>:null}
       </>:<>
         <div className="rp-model-list-head">
           {showEffort&&<button type="button" className="rp-popover-back" data-back-effort onClick={()=>setView('effort')}>
@@ -209,7 +206,7 @@ export function ModelPopover({data,busy,docId,settings,choose}:Props){
                   if(!active)void choose({...s,model:m.id})
                 }}>
                 <span className="rp-model-option-name">{m.display_name}</span>
-                {m.reasoning&&<em className="rp-model-option-tag">推理</em>}
+                {isModelReasoning(s,m)&&<em className="rp-model-option-tag">推理</em>}
                 {active&&<Check size={14} className="rp-model-option-check"/>}
               </button>
             })}

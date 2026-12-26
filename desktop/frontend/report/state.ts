@@ -84,7 +84,9 @@ export function needsResponsesProtocol(service?:Service,model?:Model){
   return id.startsWith('gpt-6.3-astra')||effort==='max'
 }
 export function isModelReasoning(service?:Service,model?:Model){
-  return !!service&&(!!model?.reasoning||service.model==='deepseek-reasoner')
+  if(!service)return false
+  const id=(model?.id??service.model).toLowerCase()
+  return !!model?.reasoning||id==='deepseek-reasoner'||(service.provider_id==='openai'&&id.startsWith('gpt-6.3-astra'))
 }
 export function addModels(s:Service,models:Model[]):Service{
   const unique=new Map(s.models.map(m=>[m.id,m]))

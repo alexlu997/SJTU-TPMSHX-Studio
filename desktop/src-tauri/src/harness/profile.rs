@@ -236,6 +236,10 @@ pub struct Service {
     pub models: Vec<Model>,
     pub model: String,
 }
+fn builtin_reasoning(provider_id: &str, model_id: &str) -> bool {
+    model_id == "deepseek-reasoner"
+        || (provider_id == "openai" && model_id.to_ascii_lowercase().starts_with("gpt-6.3-astra"))
+}
 impl Service {
     pub fn config(&self) -> Reply<Config> {
         let id = self.provider_id.as_str();
@@ -281,7 +285,7 @@ impl Service {
         .normalize()
     }
     pub fn reasoning(&self) -> bool {
-        self.model == "deepseek-reasoner"
+        builtin_reasoning(&self.provider_id, &self.model)
             || self
                 .models
                 .iter()

@@ -939,7 +939,7 @@ details p {
   .drawer {
     position: fixed; inset: 0; margin: 0; width: clamp(264px, 28vw, 300px); height: 100dvh; max-height: none;
     border: none; padding: 0; background: var(--surface-panel); color: var(--text-primary);
-    box-shadow: 0 0 36px #0b254836; font-size: 12px;
+    box-shadow: 0 12px 36px rgba(15, 23, 42, .18); font-size: 12px;
   }
   .drawer::backdrop {background: #15274438;}
   .drawer.right {margin-left: auto; --slide: 24px;}
