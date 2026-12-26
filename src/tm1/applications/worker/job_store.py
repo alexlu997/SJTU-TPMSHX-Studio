@@ -1,6 +1,9 @@
+from collections import OrderedDict
 from contextlib import ExitStack
 from datetime import datetime, timezone
+import hashlib
 import json
+import sqlite3
 import os
 from pathlib import Path
 from time import monotonic_ns
@@ -12,6 +15,7 @@ from tm1.file_io.output_lock import hold_lock, LockBusy
 from tm1.file_io.text_file import read_json, write_text
 
 TERMINAL = {'completed', 'failed', 'paused', 'cancelled', 'interrupted'}
+TERMINAL_CACHE_SIZE = 32
 SAMPLES = {'progress', 'iteration', 'outer_iteration', 'update'}
 
 def bounded_event_data(value):
@@ -45,13 +49,14 @@ def supported_actions(route, args):
     return actions
 
 class Job:
-    def __init__(self, directory, record):
+    def __init__(self, directory, record, *, replay=False):
         self.directory = directory
         self.record = record
         self.job_id = record['job_id']
         self.log = []
         self.latest = {}
         self.revoked = False
+        self.archive_required = False
         self.runtime = None
         self.returned_ns = self.ready_ns = None
         if 'compute_meta' in record:
@@ -64,13 +69,15 @@ class Job:
                            pause_requested=False, cancel_requested=False, outputs={}, summary={}, error=None)
         path = directory / 'events.jsonl'
         if path.exists():
-            with path.open('r+b') as stream:
+            with path.open('rb' if replay else 'r+b') as stream:
                 while True:
                     position = stream.tell()
                     line = stream.readline()
                     if not line:
                         break
                     if not line.endswith(b'\n'):
+                        if replay:
+                            raise ValueError('Incomplete terminal log')
                         stream.truncate(position)
                         stream.flush()
                         os.fsync(stream.fileno())
@@ -164,9 +171,11 @@ class Job:
         return self.event('state', dict(outcome, exit_code=exit_code, ended_utc=utc_now()))
 
 class JobStore:
-    def __init__(self, root):
+    def __init__(self, root, *, terminal_limit=TERMINAL_CACHE_SIZE):
         self.root = Path(root)
-        self.jobs = {}
+        self.terminal_limit = terminal_limit
+        self.jobs = OrderedDict()
+        self._index = None
         self.keys = {}
         self.recovering = set()
         for path in self.root.glob('*/job.json'):
@@ -186,6 +195,50 @@ class JobStore:
                 if job.state != 'lost':
                     job.event('state', dict(state='lost'))
                 self.recovering.add(job.job_id)
+            self.trim()
+
+    def close(self):
+        if self._index is not None:
+            self._index.close()
+
+    @staticmethod
+    def _digest(job):
+        return hashlib.sha256(compact([job.record, job.log]).encode()).digest()
+
+    def trim(self):
+        if len(self.jobs) <= self.terminal_limit:
+            return
+        terminal = [j for j in self.jobs.values() if j.state in TERMINAL]
+        for job in terminal[:max(0, len(terminal) - self.terminal_limit)]:
+            if self._index is None:
+                # A private temporary index can spill to disk. The lifecycle files remain authoritative.
+                self._index = sqlite3.connect('')
+                self._index.execute('PRAGMA cache_size=-1024')
+                self._index.execute('CREATE TABLE archived (id TEXT PRIMARY KEY, key TEXT UNIQUE, digest BLOB, extra TEXT)')
+            key = job.record['idempotency_key']
+            extra = compact([job.latest, job.runtime, job.returned_ns, job.ready_ns, job.archive_required])
+            self._index.execute('INSERT OR REPLACE INTO archived VALUES (?, ?, ?, ?)',
+                                (job.job_id, key, self._digest(job), extra))
+            del self.jobs[job.job_id]
+            del self.keys[key]
+
+    def find(self, job_id):
+        if job := self.jobs.get(job_id):
+            self.jobs.move_to_end(job_id)
+            return job
+        if self._index is None:
+            return None
+        row = self._index.execute('SELECT digest, extra FROM archived WHERE id=?', (job_id,)).fetchone()
+        if row is None:
+            return None
+        directory = self.root / job_id
+        job = Job(directory, read_json(directory / 'job.json'), replay=True)
+        if job.state not in TERMINAL or self._digest(job) != row[0]:
+            raise ProtocolError(-32000, 'job.not_found', 'Archived job changed', job_id=job_id)
+        job.latest, job.runtime, job.returned_ns, job.ready_ns, job.archive_required = json.loads(row[1])
+        self.register(job)
+        self.trim()
+        return job
 
     def register(self, job):
         self.jobs[job.job_id] = job
@@ -195,8 +248,13 @@ class JobStore:
         spec = dict(route=route, args=args, cpu_limit=cpu_limit)
         if compute_meta is not None:
             spec.update(compute_meta=compute_meta, attempt_no=attempt_no)
-        if key in self.keys:
-            job = self.keys[key]
+        self.trim()
+        job = self.keys.get(key)
+        if job is None and self._index is not None:
+            prior = self._index.execute('SELECT id FROM archived WHERE key=?', (key,)).fetchone()
+            if prior:
+                job = self.get(prior[0])
+        if job is not None:
             original = {k: job.record[k] for k in spec}
             if compact(spec) != compact(original):
                 raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit key has different arguments')
@@ -213,10 +271,10 @@ class JobStore:
         return job, True
 
     def get(self, job_id):
-        try:
-            return self.jobs[job_id]
-        except KeyError:
-            raise ProtocolError(-32000, 'job.not_found', 'Job not found', job_id=job_id) from None
+        job = self.find(job_id)
+        if job is None:
+            raise ProtocolError(-32000, 'job.not_found', 'Job not found', job_id=job_id)
+        return job
 
     def recover(self):
         for job_id in tuple(self.recovering):

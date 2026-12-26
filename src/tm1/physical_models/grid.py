@@ -43,9 +43,3 @@ def build_grid_2d(L, H, Nx, Ny, ports):
     dx = _aligned_grid(Nx, L, list(x_breaks))
     dy = _aligned_grid(Ny, H, list(y_breaks))
     return dx, dy, tuple(sorted(x_breaks)), tuple(sorted(y_breaks))
-
-def _port_overlap_1d(widths, lo, hi, *, staggered=False):
-    return _native_grid.overlap(widths, lo, hi, staggered=staggered)
-
-def _port_fractions_1d(widths, lo, hi, *, uniform=False):
-    return _native_grid.fractions(widths, lo, hi, uniform=uniform)

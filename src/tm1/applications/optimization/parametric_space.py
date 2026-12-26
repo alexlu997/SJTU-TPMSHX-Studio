@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, ROUND_FLOOR
 import json, math, os
 from typing import Any
 
@@ -19,14 +19,16 @@ from tm1.postprocess.verification_policy import (
     PARAMETRIC_MAX_LOW_RE_HEAT_SHARE, collect_per_side_drag_sources, validate_parametric_research_policy,
 )
 from tm1.preprocess.api import prepare_inlet_mass_capacities
+from ..port_templates import _cross_axis_indices, _cross_spans, _SHANGHAI_PORT_RATIOS, normalize_template
 from .multi_condition import ConditionInput, validate_inlet_temperatures
 from .parametric_objectives import (
+    DEFAULT_MIN_CELLS_PER_AXIS, DEFAULT_MIN_PORT_WIDTH_M,
     DEFAULT_SOLID_DENSITY_KG_M3, DEFAULT_SOLID_MATERIAL_LABEL,
     core_solid_mass_kg, envelope_volume_m3, uses_plain_co2_geometry, validate_objective_degrees_of_freedom,
 )
 from .parametric_rounding import (
     ROUND_L_CELL_MM_STEP, ROUND_OUTER_DIM_M_STEP, ROUND_T_WALL_MM_STEP,
-    _decimal_frac_in_bounds, _decimal_int_w_bounds, round_parametric_geometry,
+    _decimal_frac_in_bounds, _decimal_int_w_bounds, _decimal_step_bounds, round_parametric_geometry,
 )
 
 PARAMETRIC_SPACE_FORMAT = 'parametric_v1'
@@ -35,9 +37,6 @@ PRESCREEN_REJECTION_STAGES: tuple[str, ...] = ('bounds_cell_grid_mass_vol', 'spe
 _STAGE_TO_CODE = {stage: idx + 1 for idx, stage in enumerate(PRESCREEN_REJECTION_STAGES)}
 ALL_PARAMETRIC_VARIABLES: tuple[str, ...] = ('L_dom_m', 'H_dom_m', 'Lz_m', 'L_cell_mm', 't_wall_mm', 'w_frac', 'in_ctr_frac', 'out_ctr_frac')
 PORT_VARIABLES = frozenset({'w_frac', 'in_ctr_frac', 'out_ctr_frac'})
-DEFAULT_MIN_CELLS_PER_AXIS = 4
-DEFAULT_MIN_PORT_WIDTH_M = 0.005
-_SHANGHAI_PORT_RATIOS = {'in_ctr_frac': 154.0 / 182.0, 'in_w_frac': 42.0 / 182.0, 'out_ctr_frac': 28.0 / 182.0, 'out_w_frac': 42.0 / 182.0}
 
 def resolve_preparation_extrap_allow(base_config: ComputeConfig) -> bool:
     return bool(base_config.extrap.allow) or os.environ.get('TPMSHX_ALLOW_EXTRAP', '').lower() in ('1', 'true', 'yes')
@@ -72,20 +71,6 @@ def _resolve_df_callers(df_p: Any = None, df_q: Any = None) -> tuple[Any, Any]:
 def _resolve_reynolds_caller(re_fn: Any = None) -> Any:
     return re_fn if re_fn is not None else (_native_properties.reynolds_caller() if _native_properties.reynolds is _native_properties._UNPATCHED_REYNOLDS else _native_properties.reynolds)
 
-def _decimal_step_bounds(lo: float, hi: float, step: Decimal) -> tuple[int, int]:
-    lo_d, hi_d = Decimal(str(float(lo))), Decimal(str(float(hi)))
-    k_min = int((lo_d / step).to_integral_value(rounding=ROUND_CEILING))
-    while Decimal(k_min) * step < lo_d:
-        k_min += 1
-    while Decimal(k_min - 1) * step >= lo_d:
-        k_min -= 1
-    k_max = int((hi_d / step).to_integral_value(rounding=ROUND_FLOOR))
-    while Decimal(k_max) * step > hi_d:
-        k_max -= 1
-    while Decimal(k_max + 1) * step <= hi_d:
-        k_max += 1
-    return k_min, k_max
-
 def _empty_rejection_counts() -> dict[str, int]:
     return {stage: 0 for stage in PRESCREEN_REJECTION_STAGES}
 
@@ -105,54 +90,7 @@ _positive_finite = lambda value, name: _check_finite(value, name, mode='pos')
 _unit_fraction = lambda value, name, *, allow_zero=False: _check_finite(value, name, mode='unit0' if allow_zero else 'unit')
 
 def normalize_parametric_port_template(port_template: str | Mapping[str, Any] = 'full_open') -> dict[str, Any]:
-    if isinstance(port_template, str):
-        kind = port_template.strip().lower()
-        if kind not in ('full_open', 'shanghai_staggered'):
-            raise ValueError(f'unsupported port_template: {port_template!r}')
-        return {'kind': kind}
-    if not isinstance(port_template, Mapping):
-        raise ValueError('port_template must be a template name or mapping')
-    kind = str(port_template.get('kind', 'partial_template')).strip().lower()
-    if kind in ('full_open', 'shanghai_staggered'):
-        if extra := set(port_template) - {'kind'}:
-            raise ValueError(f'{kind} port_template does not accept extra keys: {sorted(extra)}')
-        return {'kind': kind}
-    if kind != 'partial_template':
-        raise ValueError(f'unsupported port_template kind: {kind!r}')
-    normalized: dict[str, Any] = {'kind': 'partial_template'}
-    for side in ('side_A', 'side_B'):
-        if (raw := port_template.get(side)) is None:
-            continue
-        if not isinstance(raw, Mapping):
-            raise ValueError(f'port_template.{side} must be a mapping')
-        spec: dict[str, Any] = {}
-        if raw.get('dir') is not None:
-            if type(raw['dir']) is not int or not 0 <= raw['dir'] <= 5:
-                raise ValueError(f'port_template.{side}.dir must be an integer in 0..5')
-            spec['dir'] = raw['dir']
-        for end in ('in', 'out'):
-            for ck, wk, req_pair, z_tag in ((f'{end}_ctr_frac', f'{end}_w_frac', False, ''), (f'{end}_z_ctr_frac', f'{end}_z_w_frac', True, 'z-')):
-                if req_pair and ((ck in raw) != (wk in raw)):
-                    raise ValueError(f'port_template.{side} must provide {ck} and {wk} together')
-                if ck in raw:
-                    spec[ck] = _unit_fraction(raw[ck], f'port_template.{side}.{ck}', allow_zero=True)
-                if wk in raw:
-                    spec[wk] = _unit_fraction(raw[wk], f'port_template.{side}.{wk}')
-                if ck in spec and wk in spec:
-                    lo, hi = spec[ck] - 0.5 * spec[wk], spec[ck] + 0.5 * spec[wk]
-                    if lo < -1e-12 or hi > 1.0 + 1e-12:
-                        raise ValueError(f'port_template.{side} {end} {z_tag}window {f"[{lo}, {hi}] " if not z_tag else ""}exceeds [0, 1]')
-        normalized[side] = spec
-    return normalized
-
-def _cross_axis_indices(direction: int) -> tuple[int, int]:
-    axis = direction // 2
-    return (1, 2) if axis == 0 else (0, 2) if axis == 1 else (0, 1)
-
-def _cross_spans(direction: int, L_dom: float, H_dom: float, Lz: float) -> tuple[float, float]:
-    c1, c2 = _cross_axis_indices(direction)
-    lengths = (L_dom, H_dom, Lz)
-    return lengths[c1], lengths[c2]
+    return normalize_template(port_template, _unit_fraction, require_pairs=False)
 
 def _resolve_port_fractions(
     arrangement: str, template: Mapping[str, Any], *, port_overrides: Mapping[str, float] | None = None,

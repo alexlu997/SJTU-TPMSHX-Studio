@@ -1,3 +1,4 @@
+use crate::RecoverLock;
 use crate::{
     engine::{Reply, Worker, OFFLINE},
     ntop_save, Session,
@@ -19,16 +20,21 @@ pub struct Lease {
     pub request: String,
     pub job: Option<String>,
     pub cancellable: bool,
+    helper: bool,
     serial: u64,
     deadline: std::sync::Arc<OnceLock<tokio::time::Instant>>,
 }
 
 impl Lease {
-    fn new(generation: u32, req: &Value) -> Self {
+    fn new(generation: u32, req: &Value) -> Option<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self {
+        Some(Self {
             generation,
-            request: req["request_id"].as_str().unwrap().to_owned(),
+            request: req["request_id"].as_str().filter(|s| id(s))?.to_owned(),
+            helper: matches!(
+                req["task"]["kind"].as_str(),
+                Some("seed" | "load" | "preview")
+            ),
             job: None,
             cancellable: matches!(
                 req["task"]["kind"].as_str(),
@@ -36,7 +42,7 @@ impl Lease {
             ),
             serial: NEXT.fetch_add(1, Ordering::Relaxed),
             deadline: Default::default(),
-        }
+        })
     }
     fn stop_deadline(&self) -> tokio::time::Instant {
         *self
@@ -96,13 +102,15 @@ pub fn hash(s: &str) -> bool {
 }
 
 fn valid(value: &Value, ty: &str) -> bool {
-    static TYPES: OnceLock<Value> = OnceLock::new();
-    let schema = TYPES.get_or_init(|| {
+    static TYPES: OnceLock<Option<Value>> = OnceLock::new();
+    let Some(schema) = TYPES.get_or_init(|| {
         serde_json::from_str(include_str!(
             "../../../src/tm1/applications/worker/study_v1.json"
         ))
-        .unwrap()
-    });
+        .ok()
+    }) else {
+        return false;
+    };
     if let Some(t) = ty.strip_suffix('?') {
         return value.is_null() || valid(value, t);
     }
@@ -164,14 +172,17 @@ fn valid(value: &Value, ty: &str) -> bool {
             let mut rules = vec![rule];
             let mut seen = 0;
             while let Some(item) = rules.pop() {
-                for (key, sub) in item.as_object().unwrap() {
+                let Some(fields) = item.as_object() else {
+                    return false;
+                };
+                for (key, sub) in fields {
                     if let Some(tag) = key.strip_prefix('@') {
                         let Some(case) = value[tag].as_str().and_then(|s| sub.get(s)) else {
                             return false;
                         };
                         rules.push(case);
                     } else if let Some(field) = obj.get(key.trim_end_matches('?')) {
-                        if !valid(field, sub.as_str().unwrap()) {
+                        if !sub.as_str().is_some_and(|ty| valid(field, ty)) {
                             return false;
                         }
                     } else if key.ends_with('?') {
@@ -186,8 +197,35 @@ fn valid(value: &Value, ty: &str) -> bool {
         }
     }
 }
+fn fits_json(value: &Value, limit: usize) -> bool {
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Budget(limit), value).is_ok()
+}
+
+fn count_product(counts: &[Value], minimum: u64) -> Result<u64, &'static str> {
+    counts.iter().try_fold(1u64, |product, v| {
+        let n = v.as_u64().ok_or("invalid")?;
+        if n < minimum {
+            return Err("capacity");
+        }
+        Ok(product.saturating_mul(n))
+    })
+}
+
 pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
-    if serde_json::to_vec(req).map_or(true, |b| b.len() > 256 * 1024) {
+    if !fits_json(req, 256 * 1024) {
         return Err("capacity");
     }
     if !valid(req, ty) {
@@ -211,12 +249,7 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
     }
     for key in ["fine_grid", "coarse_grid"] {
         if let Some(grid) = task[key].as_array() {
-            if grid.iter().any(|v| v.as_u64().unwrap() < 2)
-                || grid
-                    .iter()
-                    .fold(1u64, |n, v| n.saturating_mul(v.as_u64().unwrap()))
-                    > 10_000_000
-            {
+            if count_product(grid, 2)? > 10_000_000 {
                 return Err("capacity");
             }
         }
@@ -241,23 +274,20 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
     }
     if kind == "parametric" {
         let space = &task["parametric_space"];
-        let vars = space["variables"].as_array().unwrap();
+        let vars = space["variables"].as_array().ok_or("invalid")?;
         if !(2..=8).contains(&vars.len())
-            || vars.len() != space["bounds"].as_array().unwrap().len()
+            || vars.len() != space["bounds"].as_array().ok_or("invalid")?.len()
             || vars.iter().enumerate().any(|(i, v)| vars[..i].contains(v))
         {
             return Err("invalid");
         }
     }
     if kind == "preview" {
-        let c = task["sample"]["counts"].as_array().unwrap();
-        if c.iter()
-            .fold(1u64, |p, x| p.saturating_mul(x.as_u64().unwrap()))
-            > 1_000_000
-        {
+        let c = task["sample"]["counts"].as_array().ok_or("invalid")?;
+        if count_product(c, 1)? > 1_000_000 {
             return Err("point_limit");
         }
-        if task["sample"]["sampling"] == "boundaries" && c[..2].iter().any(|x| x == 1) {
+        if task["sample"]["sampling"] == "boundaries" && c.iter().take(2).any(|x| x == 1) {
             return Err("invalid");
         }
     }
@@ -267,7 +297,7 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
         }
         if task["cases"]
             .as_array()
-            .unwrap()
+            .ok_or("invalid")?
             .iter()
             .any(|v| v["Q_W"].is_null() == v["dT_hot_K"].is_null())
         {
@@ -276,8 +306,10 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
         if let Some(nodes) = task["nodes"].as_object() {
             if nodes
                 .values()
-                .map(|a| a.as_array().unwrap().len())
-                .product::<usize>()
+                .try_fold(1usize, |n, a| {
+                    a.as_array().map(|v| n.saturating_mul(v.len()))
+                })
+                .ok_or("invalid")?
                 > 1024
             {
                 return Err("capacity");
@@ -295,10 +327,10 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
         {
             return Err("invalid");
         }
-        let n = |key: &str| search[key].as_u64().unwrap();
-        if n("seed") > 0x7fffffff
-            || n("n_init").saturating_add(n("n_iter").saturating_mul(n("q_batch"))) > 1024
-            || n("q_batch") > 1024
+        let n = |key: &str| search.get(key).and_then(Value::as_u64).ok_or("invalid");
+        if n("seed")? > 0x7fffffff
+            || n("n_init")?.saturating_add(n("n_iter")?.saturating_mul(n("q_batch")?)) > 1024
+            || n("q_batch")? > 1024
         {
             return Err("capacity");
         }
@@ -314,7 +346,7 @@ pub async fn rpc(w: &mut Worker, op: &str, request: &Value) -> Reply<Value> {
     if let Some(err) = value.get("study_error") {
         return Ok(json!({"v":1,"ok":false,"error":err}));
     }
-    if serde_json::to_vec(&value).map_or(true, |v| v.len() > 2 * 1024 * 1024) {
+    if !fits_json(&value, 2 * 1024 * 1024) {
         return Ok(fail("capacity"));
     }
     Ok(ok(value))
@@ -325,7 +357,7 @@ pub fn generation_ok(session: &Session, generation: u32) -> bool {
 }
 
 fn reserve(session: &Session, lease: &Lease) -> Result<(), &'static str> {
-    let mut gate = session.sweep.lock().unwrap();
+    let mut gate = session.sweep.guard();
     if gate.closing {
         return Err("closing");
     }
@@ -336,7 +368,7 @@ fn reserve(session: &Session, lease: &Lease) -> Result<(), &'static str> {
     Ok(())
 }
 fn release(session: &Session, lease: &Lease) {
-    let mut gate = session.sweep.lock().unwrap();
+    let mut gate = session.sweep.guard();
     if !gate.retiring_study && gate.study.as_ref().is_some_and(|s| lease.owns(s)) {
         gate.study = None
     }
@@ -371,7 +403,7 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
     let mut w = session.current(generation).await?;
     let mut result = rpc(&mut w, op, &request).await?;
     if op == "study.caps" && result["ok"] == true {
-        let gate = session.sweep.lock().unwrap();
+        let gate = session.sweep.guard();
         let owner = if gate.closing {
             "closing"
         } else if gate.is_active() {
@@ -390,7 +422,7 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
         && result["data"]["kind"] != "export"
     {
         let job = &result["data"]["job"];
-        let mut gate = session.sweep.lock().unwrap();
+        let mut gate = session.sweep.guard();
         if !gate.retiring_study
             && gate.study.as_ref().is_some_and(|a| {
                 a.generation == generation
@@ -405,7 +437,7 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
         && request["action"] == "cancel"
         && result["data"]["cancel_requested"] == true
     {
-        let active = session.sweep.lock().unwrap().study.clone();
+        let active = session.sweep.guard().study.clone();
         if let Some(owner) = active.filter(|a| {
             a.cancellable
                 && a.generation == generation
@@ -433,10 +465,12 @@ pub async fn start(
     req: Value,
     parent: Option<ntop_save::Destination>,
 ) -> Reply<Value> {
+    let Some(mut lease) = Lease::new(generation, &req) else {
+        return Ok(fail("invalid"));
+    };
     let (tx, rx) = oneshot::channel();
     tauri::async_runtime::spawn(async move {
         let session = app.state::<Session>();
-        let mut lease = Lease::new(generation, &req);
         let result = admit(&session, &mut lease, &req).await;
         let mut first = match result {
             Ok(v) => v,
@@ -446,20 +480,44 @@ pub async fn start(
                 return;
             }
         };
-        let owned = session.sweep.lock().unwrap().study.as_ref() == Some(&lease);
+        let owned = session.sweep.guard().study.as_ref() == Some(&lease);
         ntop_save::merge(&session, generation, &mut first);
-        let _ = tx.send(Ok(public(first.clone())));
-        if !owned {
+        if !owned || first["ok"] != true || first["data"]["settled"] != false {
+            if owned {
+                release(&session, &lease);
+            }
+            let _ = tx.send(Ok(public(first)));
             return;
         }
-        if first["ok"] == true && first["data"]["settled"] == false {
-            let job = first["data"]["job"].clone();
-            if drive(&session, &lease, job, parent).await.is_err() {
-                disconnect_for_recovery(&session, &lease).await;
-                return;
+        let job = first["data"]["job"].clone();
+        let monitor = drive(&session, &lease, job, parent);
+        tokio::pin!(monitor);
+        // Coalesce a short projection into its submit reply. Never drop an in-flight RPC.
+        if lease.helper {
+            tokio::select! {
+                done = &mut monitor => {
+                    let reply = match done {
+                        Ok(status) => {
+                            release(&session, &lease);
+                            Ok(public(status.unwrap_or(first)))
+                        }
+                        Err(error) => {
+                            disconnect_for_recovery(&session, &lease).await;
+                            Err(error)
+                        }
+                    };
+                    let _ = tx.send(reply);
+                    return;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
             }
         }
-        release(&session, &lease);
+        let _ = tx.send(Ok(public(first)));
+        if monitor.await.is_err() {
+            disconnect_for_recovery(&session, &lease).await;
+        } else {
+            release(&session, &lease);
+        }
     });
     rx.await.map_err(|_| OFFLINE)?
 }
@@ -476,8 +534,7 @@ async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value
     }
     if session
         .exports
-        .lock()
-        .unwrap()
+        .guard()
         .cancelled
         .contains_key(&lease.request)
     {
@@ -491,7 +548,12 @@ async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value
     }
     let base = &req["task"]["base"];
     if !base.is_null() {
-        let rev = base["revision"].as_u64().unwrap() as u32;
+        let Some(rev) = base["revision"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+        else {
+            return Ok(fail("invalid"));
+        };
         if w.checked(rev, base["config"].clone()).await.is_err() {
             return if w.alive() {
                 Ok(fail("stale_source"))
@@ -500,7 +562,7 @@ async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value
             };
         }
     }
-    if session.sweep.lock().unwrap().closing {
+    if session.sweep.guard().closing {
         return Ok(fail("closing"));
     }
     let result = rpc(&mut w, "study.submit", req).await?;
@@ -509,7 +571,7 @@ async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value
         if job["request_id"] != lease.request || !job["job_id"].as_str().is_some_and(id) {
             return Err(OFFLINE.into());
         }
-        let mut gate = session.sweep.lock().unwrap();
+        let mut gate = session.sweep.guard();
         if gate.study.as_ref() != Some(lease) {
             return Err(OFFLINE.into());
         }
@@ -524,14 +586,22 @@ async fn drive(
     lease: &Lease,
     job: Value,
     parent: Option<ntop_save::Destination>,
-) -> Reply<()> {
+) -> Reply<Option<Value>> {
     let request = json!({"v":1,"op":"status","job":job});
     let mut errors = 0;
+    let started = tokio::time::Instant::now();
+    let mut delay = if lease.helper { 16 } else { 350 };
     loop {
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        let ceiling = if lease.helper && started.elapsed() < Duration::from_millis(300) {
+            48
+        } else {
+            350
+        };
+        delay = (delay * 2).min(ceiling);
         let mut w = session.current(lease.generation).await?;
-        if session.sweep.lock().unwrap().study.as_ref() != Some(lease) {
-            return Ok(());
+        if session.sweep.guard().study.as_ref() != Some(lease) {
+            return Ok(None);
         }
         let status = rpc(&mut w, "study.status", &request).await?;
         let snap = &status["data"];
@@ -544,19 +614,21 @@ async fn drive(
         }
         errors = 0;
         if snap["settled"] == true {
-            return Ok(());
+            return Ok(Some(status));
         }
         if snap["state"] == "publishing" {
             let sid = w.study_session()?;
             let permit = session.publication.lock().await;
             {
-                let gate = session.sweep.lock().unwrap();
+                let gate = session.sweep.guard();
                 if gate.retiring_study || gate.study.as_ref() != Some(lease) {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             drop(w);
-            return ntop_save::publish(session, lease, sid, snap.clone(), parent, permit).await;
+            return ntop_save::publish(session, lease, sid, snap.clone(), parent, permit)
+                .await
+                .map(|_| None);
         }
     }
 }
@@ -566,8 +638,7 @@ async fn disconnect_for_recovery(session: &Session, owner: &Lease) {
     let mut slot = session.worker.lock().await;
     if !session
         .sweep
-        .lock()
-        .unwrap()
+        .guard()
         .study
         .as_ref()
         .is_some_and(|active| owner.owns(active))
@@ -580,7 +651,7 @@ async fn disconnect_for_recovery(session: &Session, owner: &Lease) {
 }
 
 pub async fn recover(session: &Session, worker: &mut Worker) -> Reply<()> {
-    let old = session.sweep.lock().unwrap().study.clone();
+    let old = session.sweep.guard().study.clone();
     let _permit = session.publication.lock().await;
     ntop_save::recover(session, worker).await?;
     if let Some(owner) = old {
@@ -594,7 +665,7 @@ pub async fn recover(session: &Session, worker: &mut Worker) -> Reply<()> {
 
 async fn retire(session: &Session, owner: &Lease) {
     {
-        let mut gate = session.sweep.lock().unwrap();
+        let mut gate = session.sweep.guard();
         if gate.retiring_study
             || !gate
                 .study
@@ -606,7 +677,7 @@ async fn retire(session: &Session, owner: &Lease) {
         gate.retiring_study = true;
     }
     session.force_terminate_generation(owner.generation).await;
-    let mut gate = session.sweep.lock().unwrap();
+    let mut gate = session.sweep.guard();
     if gate
         .study
         .as_ref()
@@ -617,7 +688,7 @@ async fn retire(session: &Session, owner: &Lease) {
     gate.retiring_study = false;
 }
 fn may_exit(session: &Session, owner: &Lease) -> bool {
-    let gate = session.sweep.lock().unwrap();
+    let gate = session.sweep.guard();
     let generation = session.active_generation.load(Ordering::Acquire);
     gate.closing
         && (generation == 0 || generation == owner.generation)
@@ -629,7 +700,7 @@ pub fn close(app: tauri::AppHandle, owner: Lease) {
         let cancel = async {
             let mut sent = false;
             loop {
-                let current = session.sweep.lock().unwrap().study.clone();
+                let current = session.sweep.guard().study.clone();
                 let Some(active) = current.filter(|s| owner.owns(s)) else {
                     return;
                 };
@@ -637,7 +708,7 @@ pub fn close(app: tauri::AppHandle, owner: Lease) {
                     let Ok(mut w) = session.current(active.generation).await else {
                         return;
                     };
-                    if session.sweep.lock().unwrap().study.as_ref() != Some(&active) {
+                    if session.sweep.guard().study.as_ref() != Some(&active) {
                         return;
                     }
                     let req = json!({"v":1,"op":"control","job":{"job_id":active.job,"request_id":active.request},"action":"cancel"});
@@ -669,7 +740,7 @@ pub fn close(app: tauri::AppHandle, owner: Lease) {
 pub(crate) fn race_sweep(approved: &crate::harness::sweep::ApprovedSweep) {
     let session = Session::default();
     let request = json!({"request_id":crate::workspace::uuid().unwrap(),"task":{"kind":"quick"}});
-    let lease = Lease::new(approved.generation, &request);
+    let lease = Lease::new(approved.generation, &request).unwrap();
     let barrier = std::sync::Barrier::new(2);
     std::thread::scope(|pool| {
         let sweep = pool.spawn(|| {
@@ -693,6 +764,19 @@ pub(crate) fn race_sweep(approved: &crate::harness::sweep::ApprovedSweep) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn count_serialized_utf8_and_escape_bytes_exactly() {
+        for value in [
+            json!({"文本":"引号\"和换行\n"}),
+            json!([1, null, true]),
+            json!("a".repeat(2 * 1024 * 1024)),
+        ] {
+            let n = serde_json::to_vec(&value).unwrap().len();
+            assert!(fits_json(&value, n));
+            assert!(!fits_json(&value, n - 1));
+        }
+    }
+
     use super::*;
     async fn run(
         s: &Session,
@@ -705,13 +789,14 @@ mod tests {
         if parent.is_none() {
             validate(&q, "Request").unwrap()
         }
-        let mut lease = Lease::new(g, &q);
+        let mut lease = Lease::new(g, &q).unwrap();
+        let start = std::time::Instant::now();
         let accepted = admit(s, &mut lease, &q).await.unwrap();
         assert_eq!(accepted["ok"], true, "{accepted}");
         let job = accepted["data"]["job"].clone();
         assert!(s.reserve_run(g, crate::engine::RUNNING_CLOSE).is_err());
         assert_eq!(
-            admit(s, &mut Lease::new(g, &q), &q).await.unwrap()["data"]["job"],
+            admit(s, &mut Lease::new(g, &q).unwrap(), &q).await.unwrap()["data"]["job"],
             job
         );
         tokio::time::timeout(
@@ -721,6 +806,9 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        if lease.helper {
+            eprintln!("Study {} elapsed {:?}", q["task"]["kind"], start.elapsed());
+        }
         release(s, &lease);
         let mut w = s.current(g).await.unwrap();
         let mut result = rpc(
@@ -756,7 +844,7 @@ mod tests {
         let plan = &preview["result"]["value"];
         let req = json!({"v":1,"op":"submit","request_id":crate::workspace::uuid().unwrap(),
             "task":{"kind":"export","plan_sha256":plan["plan_sha256"],"preview_token":plan["preview_token"]}});
-        let mut lease = Lease::new(generation, &req);
+        let mut lease = Lease::new(generation, &req).unwrap();
         let accepted = admit(s, &mut lease, &req).await.unwrap();
         let job = &accepted["data"]["job"];
         assert_eq!(accepted["ok"], true, "{accepted}");
@@ -887,6 +975,21 @@ mod tests {
             .unwrap();
             detail["data"]["choices"][0]["pick"].clone()
         };
+        let draft = s
+            .current(g)
+            .await
+            .unwrap()
+            .preview_revision(crate::engine::fixture("air-3d"), false, 1, false)
+            .await
+            .unwrap();
+        let base = json!({"config":draft["config"],"revision":1});
+        for task in [
+            json!({"kind":"seed","base":base}),
+            json!({"kind":"load","base":base,"pick":pick}),
+        ] {
+            let result = run(&s, g, task.clone(), None).await;
+            assert_eq!(result["result"]["type"], task["kind"]);
+        }
         let preview=run(&s,g,json!({"kind":"preview","source":{"kind":"candidate","pick":pick},"sample":{"counts":[2,3,4],"sampling":"boundaries","extrusion_depth_mm":null}}),None).await;
         let value = &preview["result"]["value"];
         let parent = std::env::temp_dir().join(crate::workspace::uuid().unwrap());
@@ -922,7 +1025,7 @@ mod tests {
         s.active_generation.store(g, Ordering::Release);
         *s.worker.lock().await = Some(worker);
         let req = json!({"request_id":crate::workspace::uuid().unwrap(),"task":{"kind":"export"}});
-        let mut lease = Lease::new(g, &req);
+        let mut lease = Lease::new(g, &req).unwrap();
         lease.job = Some(crate::workspace::uuid().unwrap());
         let job = json!({"job_id":lease.job,"request_id":lease.request});
         reserve(&s, &lease).unwrap();
@@ -945,7 +1048,7 @@ mod tests {
         recover(&s, &mut next).await.unwrap();
         s.active_generation
             .store(next.generation, Ordering::Release);
-        let other = Lease::new(next.generation, &req);
+        let other = Lease::new(next.generation, &req).unwrap();
         *s.worker.lock().await = Some(next);
         reserve(&s, &other).unwrap();
         s.sweep.lock().unwrap().freeze_for_close();
@@ -963,14 +1066,14 @@ mod tests {
         let session = Session::default();
         let request =
             json!({"request_id":crate::workspace::uuid().unwrap(),"task":{"kind":"continuous"}});
-        let mut first = Lease::new(7, &request);
+        let mut first = Lease::new(7, &request).unwrap();
         first.job = Some(crate::workspace::uuid().unwrap());
         reserve(&session, &first).unwrap();
         let deadline = first.stop_deadline();
         tokio::task::yield_now().await;
         assert_eq!(first.stop_deadline(), deadline);
         release(&session, &first);
-        let next = Lease::new(7, &request);
+        let next = Lease::new(7, &request).unwrap();
         reserve(&session, &next).unwrap();
         retire(&session, &first).await;
         assert_eq!(session.sweep.lock().unwrap().study.as_ref(), Some(&next));
@@ -998,8 +1101,8 @@ mod tests {
         q["task"]["args_file"] = json!("bad");
         assert_eq!(validate(&q, "Request"), Err("invalid"));
         let session = Session::default();
-        let a = Lease::new(1, &q);
-        let b = Lease::new(1, &q);
+        let a = Lease::new(1, &q).unwrap();
+        let b = Lease::new(1, &q).unwrap();
         reserve(&session, &a).unwrap();
         assert_eq!(reserve(&session, &b), Err("busy"));
         release(&session, &a);

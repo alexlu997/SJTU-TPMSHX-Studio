@@ -820,10 +820,6 @@ def _validate_saved_parametric_policy(mapping: Mapping[str, Any], label: str) ->
     )
 
 
-def _fixed_parametric_input(mapping: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in mapping.items() if k not in ('n_iter', 'fine_check')}
-
-
 def _check_saved_parametric_search(
     record: Mapping[str, Any],
     frozen: Mapping[str, Any],

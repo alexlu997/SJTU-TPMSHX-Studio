@@ -8,9 +8,8 @@ from tm1.run_control.cancellation import CancelledError
 from tm1.run_control.module_ports import RunControl
 from tm1.run_control.provenance import source_context, study_source
 from . import select, sizing
-from .sizing import Design, K_STEEL, RHO_S
-
-DEFAULT_ARRANGEMENT, DEFAULT_PROP_MODEL = 'cross', 'mean'
+from .defaults import DEFAULT_ARRANGEMENT, DEFAULT_PROP_MODEL, K_STEEL, RHO_S
+from .sizing import Design
 
 @study_source()
 def run_design(

@@ -105,6 +105,17 @@ class FieldExchange:
             self._reserved_bytes += nbytes
             return self.session_dir
 
+    def publish_arrays(self, arrays, total_bytes, **options):
+        """Stream arrays through the same reservation and rollback path for fields and meshes."""
+        def write(stream):
+            written = 0
+            for array in arrays:
+                written += write_array(stream, array)
+                del array
+            return written
+
+        return self.publish_binary(write, total_bytes, **options)
+
     def publish_binary(
         self,
         write_stream,
@@ -115,7 +126,7 @@ class FieldExchange:
         result_id: str = '',
         oversize_code: str = 'block.too_large',
     ) -> str:
-        """Atomically reserve, write, sync, link, and register one immutable binary exchange file."""
+        """Atomically reserve, write, link, and register one immutable binary exchange file."""
         if not self.enabled or self.session_dir is None:
             raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
         if total_bytes > MAX_SAFE_INT:
@@ -144,8 +155,6 @@ class FieldExchange:
                 tmp_created = True
                 with os.fdopen(fd, 'wb') as stream:
                     written = write_stream(stream)
-                    stream.flush()
-                    os.fsync(stream.fileno())
                 with self._lock:
                     if self._closed:
                         raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
@@ -376,7 +385,7 @@ class FieldExchange:
 
     def export_job(self, job_snapshot: dict[str, Any], *, expected_result_id: str | None = None) -> dict[str, Any]:
         job_id = self._validate_job_ready(job_snapshot)
-        with open_verified_archive_outputs(job_snapshot) as (result_path, metrics_path):
+        with open_verified_archive_outputs(job_snapshot, field_read=True) as (result_path, metrics_path):
             metrics = self._load_metrics(job_id, metrics_path)
             with self.open_fields(result_path, job_id) as reader:
                 header = reader.header
@@ -403,11 +412,13 @@ class FieldExchange:
                 edges_desc: list[dict[str, Any]] = []
                 fields_desc: list[dict[str, Any]] = []
 
-                def _write(stream) -> int:
+                def arrays():
                     offset = 0
                     for axis, arr in edge_arrays:
                         edges_desc.append({'axis': axis, 'shape': [int(arr.size)], 'offset_bytes': offset})
-                        offset += write_array(stream, arr)
+                        offset += arr.nbytes
+                        yield arr
+                        del arr
                     for name in REQUIRED_FIELDS:
                         arr = self._load_validated_field(
                             reader, header,
@@ -418,11 +429,12 @@ class FieldExchange:
                             'name': name, 'unit': 'K', 'association': 'cell-centered',
                             'component': None, 'shape': list(cell_shape), 'offset_bytes': offset,
                         })
-                        offset += write_array(stream, arr)
-                    return offset
+                        offset += arr.nbytes
+                        yield arr
+                        del arr
 
-                resource_id = self.publish_binary(
-                    _write, total_bytes,
+                resource_id = self.publish_arrays(
+                    arrays(), total_bytes,
                     block_cap_bytes=FIELD_BLOCK_CAP_BYTES, job_id=job_id, result_id=result_id,
                 )
                 return {
@@ -464,7 +476,7 @@ class FieldExchange:
             )
 
         job_id = self._validate_job_ready(job_snapshot)
-        with open_verified_archive_outputs(job_snapshot) as (result_path, metrics_path):
+        with open_verified_archive_outputs(job_snapshot, field_read=True) as (result_path, metrics_path):
             metrics = self._load_metrics(job_id, metrics_path)
             with self.open_fields(result_path, job_id) as reader:
                 header = reader.header
@@ -527,48 +539,32 @@ class FieldExchange:
                         nonnegative=nonnegative,
                     )
 
-                def _write(stream) -> int:
+                def arrays():
                     offset = 0
                     for axis, arr in edge_arrays:
                         edges_desc.append({'axis': axis, 'shape': [int(arr.size)], 'offset_bytes': offset})
-                        offset += write_array(stream, arr)
+                        offset += arr.nbytes
+                        yield arr
+                        del arr
 
-                    if group == 'pressure':
-                        pairs = [(name, comp, unit, prov, _load_one(name, unit)) for name, comp, unit, prov in output_specs]
-                    elif group == 'speed' and dimension == 2:
-                        pairs = []
-                        for (name, comp, unit, prov), s in zip(output_specs, ('A', 'B'), strict=True):
-                            u = _load_one(f'uc{s}', 'm/s')
-                            v = _load_one(f'vc{s}', 'm/s')
-                            mag = np.ascontiguousarray(np.hypot(u, v), dtype='<f8')
-                            if not np.isfinite(mag).all() or np.any(mag < 0.0):
+                    check_norm = side is not None and dimension == 3 and f'vmag_{side}' in header.available_fields
+                    norm = None
+                    for name, comp, unit, prov in output_specs:
+                        if prov == 'derived_2d_hypot':
+                            suffix = name[-1]
+                            arr = np.hypot(_load_one('uc' + suffix, unit), _load_one('vc' + suffix, unit))
+                            if not np.isfinite(arr).all() or np.any(arr < 0.0):
                                 raise ProtocolError(
-                                    -32000, 'result.invalid',
-                                    f'Derived field {name} contains invalid values.',
+                                    -32000, 'result.invalid', f'Derived field {name} contains invalid values.',
                                     job_id=job_id, field=name,
                                 )
-                            pairs.append((name, comp, unit, prov, mag))
-                    elif group == 'speed':
-                        pairs = [
-                            (name, comp, unit, prov, _load_one(name, unit, nonnegative=True))
-                            for name, comp, unit, prov in output_specs
-                        ]
-                    else:
-                        pairs = [(name, comp, unit, prov, _load_one(name, unit)) for name, comp, unit, prov in output_specs]
-                        if dimension == 3 and f'vmag_{side}' in header.available_fields:
-                            stored_mag = _load_one(f'vmag_{side}', 'm/s', nonnegative=True)
-                            u, v, w = pairs[0][4], pairs[1][4], pairs[2][4]
-                            norm = np.hypot(np.hypot(u, v), w)
-                            max_diff = float(np.max(np.abs(norm - stored_mag))) if norm.size else 0.0
-                            scale = max(1.0, float(np.max(stored_mag))) if stored_mag.size else 1.0
-                            if not math.isfinite(max_diff) or max_diff > VELOCITY_MAGNITUDE_RTOL * scale:
-                                raise ProtocolError(
-                                    -32000, 'result.invalid',
-                                    f'Stored vmag_{side} disagrees with velocity component norm.',
-                                    job_id=job_id, field=f'vmag_{side}',
-                                )
-
-                    for name, comp, unit, prov, arr in pairs:
+                        else:
+                            arr = _load_one(name, unit, nonnegative=group == 'speed')
+                        if check_norm:
+                            if norm is None:
+                                norm = arr.copy()
+                            else:
+                                np.hypot(norm, arr, out=norm)
                         fields_desc.append({
                             'name': name,
                             'unit': unit,
@@ -578,11 +574,24 @@ class FieldExchange:
                             'shape': list(cell_shape),
                             'offset_bytes': offset,
                         })
-                        offset += write_array(stream, arr)
-                    return offset
+                        offset += arr.nbytes
+                        yield arr
+                        del arr
+                    if norm is not None:
+                        stored = _load_one(f'vmag_{side}', 'm/s', nonnegative=True)
+                        np.subtract(norm, stored, out=norm)
+                        np.abs(norm, out=norm)
+                        max_diff = float(np.max(norm)) if norm.size else 0.0
+                        scale = max(1.0, float(np.max(stored))) if stored.size else 1.0
+                        if not math.isfinite(max_diff) or max_diff > VELOCITY_MAGNITUDE_RTOL * scale:
+                            raise ProtocolError(
+                                -32000, 'result.invalid',
+                                f'Stored vmag_{side} disagrees with velocity component norm.',
+                                job_id=job_id, field=f'vmag_{side}',
+                            )
 
-                resource_id = self.publish_binary(
-                    _write, total_bytes,
+                resource_id = self.publish_arrays(
+                    arrays(), total_bytes,
                     block_cap_bytes=FIELD_BLOCK_CAP_BYTES, job_id=job_id, result_id=result_id,
                 )
                 return {

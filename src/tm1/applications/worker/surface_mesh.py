@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 
 from tm1.applications.protocol.framing import ProtocolError
-from tm1.applications.worker.field_exchange import SURFACE_MESH_CAP_BYTES, write_array
+from tm1.applications.worker.field_exchange import SURFACE_MESH_CAP_BYTES
 from tm1.applications.worker.history_store import open_verified_archive_outputs
 from tm1.data_types.compute_config import ComputeConfig, _decode_canonical_settings
 from tm1.data_types.numeric_inputs import non_boolean_float
@@ -78,6 +78,16 @@ class GeometryCache:
             self.size_bytes += size
             while self.size_bytes > self.limit_bytes and self._entries:
                 self.size_bytes -= self._entries.popitem(last=False)[1][1]
+
+    def activate(self, mesh: LatticeMesh) -> None:
+        """Drop finer samples of this geometry only after publication succeeds."""
+        with self._lock:
+            current = next((k for k, (m, _) in self._entries.items() if m is mesh), None)
+            if current is not None:
+                geometry, shape = current
+                for key in list(self._entries):
+                    if key[0] == geometry and math.prod(key[1]) > math.prod(shape):
+                        self.size_bytes -= self._entries.pop(key)[1]
 
     def clear(self) -> None:
         with self._lock:
@@ -188,16 +198,16 @@ def _extract_cached(
             sample_points=sample_count, limit_sample_points=MAX_SAMPLE_POINTS,
         )
 
-    cache_key = (
+    geometry = (
         topology,
         cell_scalar,
         domain_m,
-        sample_shape,
         _array_digest(t_mm),
         _array_digest(delta),
         tuple(_array_digest(c) for c in centers_m) if centers_m is not None and (np.ndim(t_mm) > 0 or np.ndim(delta) > 0) else (),
         phase,
     )
+    cache_key = (geometry, sample_shape)
     if cache is not None:
         cached = cache.get(cache_key)
         if cached is not None:
@@ -254,14 +264,8 @@ def _publish_mesh_bytes(
     sc = np.ascontiguousarray(scalars, dtype='<f4') if scalars is not None else None
     total_bytes = pos.nbytes + nrm.nbytes + idx.nbytes + (sc.nbytes if sc is not None else 0)
 
-    def _write(stream) -> int:
-        written = 0
-        for arr in (pos, nrm, idx) + ((sc,) if sc is not None else ()):
-            written += write_array(stream, arr)
-        return written
-
-    resource_id = exchange.publish_binary(
-        _write,
+    resource_id = exchange.publish_arrays(
+        (pos, nrm, idx) if sc is None else (pos, nrm, idx, sc),
         total_bytes,
         block_cap_bytes=SURFACE_MESH_CAP_BYTES,
         job_id=job_id,
@@ -324,6 +328,8 @@ def export_lattice_mesh(exchange, cache: GeometryCache | None, *, config: Any, p
         detail=detail_str,
     )
     resource_id, byte_length = _publish_mesh_bytes(exchange, mesh, scalars=None)
+    if cache is not None:
+        cache.activate(mesh)
     return _build_descriptor(
         mesh=mesh,
         resource_id=resource_id,
@@ -493,6 +499,8 @@ def export_surface_mesh(
     resource_id, byte_length = _publish_mesh_bytes(
         exchange, mesh, scalars=scalars_f32, job_id=job_id, result_id=result_id,
     )
+    if cache is not None:
+        cache.activate(mesh)
     return _build_descriptor(
         mesh=mesh,
         resource_id=resource_id,

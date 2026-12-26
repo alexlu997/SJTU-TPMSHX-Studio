@@ -1,5 +1,6 @@
 use crate::block::{token, Group, GroupLayout, Layout, Pinned};
 use crate::mesh::MeshLayout;
+use crate::RecoverLock;
 use crate::{
     bench,
     tree::{Tree, Watch},
@@ -114,6 +115,11 @@ fn python(temp: &Path) -> Reply<Command> {
         )
         .env("PYTHONUTF8", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1")
+        // Limit the protocol process only. The Worker restores the child policy.
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("MKL_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .env("HDF5_PLUGIN_PATH", "")
         .env("TEMP", temp)
         .env("TMP", temp)
         .env(
@@ -245,7 +251,9 @@ fn take_live<T>(slot: &mut Option<(String, T)>, id: &str) -> Reply<T> {
     if !slot.as_ref().is_some_and(|(s, _)| s == id) {
         return Err("交换数据已失效".into());
     }
-    Ok(slot.take().unwrap().1)
+    slot.take()
+        .map(|(_, value)| value)
+        .ok_or_else(|| "交换数据已失效".into())
 }
 
 fn check_errors(report: &Value, label: &str) -> Reply<()> {
@@ -835,7 +843,7 @@ impl Worker {
                 .await
                 .map_err(io_error)?;
             input.write_all(&frame).await.map_err(io_error)?;
-            let output = self.child.stdout.as_mut().unwrap();
+            let output = self.child.stdout.as_mut().ok_or("计算服务输出已关闭")?;
             loop {
                 let n = output.read_u32().await.map_err(io_error)? as usize;
                 if n == 0 || n > MAX_FRAME {
@@ -1317,7 +1325,7 @@ impl Worker {
         // Re-check freeze and stop atomically right before sending history.submit so
         // CloseRequested or Stop arriving during preview/discard never dispatches a point.
         if let Some(gate) = sweep_gate {
-            let lease = gate.lock().unwrap();
+            let lease = gate.guard();
             if lease.stop_requested {
                 return Err(crate::harness::sweep::SWEEP_STOPPED_BEFORE_SUBMIT.into());
             }
@@ -1384,7 +1392,9 @@ impl Worker {
             self.report = json!({"warnings":[]});
             Some(ResumeOrigin::Archive)
         } else if resume {
-            let child = submitted["job"]["job_id"].as_str().unwrap();
+            let child = submitted["job"]["job_id"]
+                .as_str()
+                .ok_or("计算请求标识不匹配")?;
             if parent == child {
                 return Err("续算任务标识重复".into());
             }
@@ -1660,7 +1670,9 @@ impl Worker {
     ) -> Reply<Value> {
         self.history_idle()?;
         self.completed.remove(&id);
-        let mut saved = self.rpc("history.open", history_key(&id, version)?).await?;
+        let mut key = history_key(&id, version)?;
+        key["pin_fields"] = json!(true);
+        let mut saved = self.rpc("history.open", key).await?;
         if expected.is_some_and(|r| {
             ["result_id", "result_sha256", "metrics_sha256"]
                 .iter()
@@ -1970,7 +1982,7 @@ impl Worker {
             }
         };
         bench::mark("fieldDescriptor", start);
-        self.completed.get_mut(job).unwrap().result_id = Some(result.to_owned());
+        self.completed.get_mut(job).ok_or("任务已失效")?.result_id = Some(result.to_owned());
         self.handles.live_field = Some((id, layout));
         Ok(
             json!({"descriptor":desc,"inletsK":inlets_k,"metrics":metrics,"status":design["status"],"requirements":design["requirements"],"converged":converged,
@@ -2046,6 +2058,17 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_host_worker_starts_with_single_thread_limits() {
+        let command = python(&std::env::temp_dir()).unwrap();
+        let env: HashMap<_, _> = command.as_std().get_envs().collect();
+        for key in ["OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"] {
+            assert_eq!(
+                env[std::ffi::OsStr::new(key)],
+                Some(std::ffi::OsStr::new("1"))
+            );
+        }
+    }
     pub(super) fn mock_worker() -> Worker {
         let dir = paths().v1.join("tmp");
         fs::create_dir_all(&dir).unwrap();

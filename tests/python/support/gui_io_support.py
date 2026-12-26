@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 @pytest.fixture(scope="module")
@@ -18,7 +20,8 @@ def win(tmp_path_factory, request):
 
     mp.setattr(sm_mod.SessionManager, '__init__', _init)
     import tm1.applications.gui.ui.shell.main_window as main_window
-    w = main_window.Main_Menu()
+    from tm1.run_control.module_ports import RunControl
+    w = main_window.Main_Menu(control=RunControl(native_library=os.getenv("TPMSHX_NATIVE_SOLVER_EXTENSION")))
     link = w.worker_link
     yield w
     from PySide6.QtWidgets import QMessageBox

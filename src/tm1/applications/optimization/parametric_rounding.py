@@ -7,6 +7,8 @@ from typing import Any
 
 import numpy as np
 
+from ..port_templates import _cross_spans
+
 ROUND_OUTER_DIM_M_STEP = Decimal('0.001')
 ROUND_L_CELL_MM_STEP = Decimal('0.1')
 ROUND_T_WALL_MM_STEP = Decimal('0.05')
@@ -26,16 +28,16 @@ _PORT_ROUNDED_VARS = frozenset({'w_frac', 'in_ctr_frac', 'out_ctr_frac'})
 
 
 def _cross_spans_for_rounding(direction: int, L_dom: float, H_dom: float, Lz: float) -> tuple[float, float]:
-    axis = int(direction) // 2
-    return (float(H_dom), float(Lz)) if axis == 0 else ((float(L_dom), float(Lz)) if axis == 1 else (float(L_dom), float(H_dom)))
+    c1, c2 = _cross_spans(int(direction), L_dom, H_dom, Lz)
+    return float(c1), float(c2)
 
 
 def _decimal_frac_in_bounds(num_dec: Decimal, den_dec: Decimal, lo: float, hi: float) -> float:
     return min(max(float(num_dec / den_dec), float(lo)), float(hi))
 
 
-def _round_decimal_in_bounds(raw_val: float, lo: float, hi: float, step: Decimal) -> tuple[float | None, bool, bool]:
-    lo_d, hi_d, raw_d = Decimal(str(float(lo))), Decimal(str(float(hi))), Decimal(str(float(raw_val)))
+def _decimal_step_bounds(lo: float, hi: float, step: Decimal) -> tuple[int, int]:
+    lo_d, hi_d = Decimal(str(float(lo))), Decimal(str(float(hi)))
     k_min = int((lo_d / step).to_integral_value(rounding=ROUND_CEILING))
     while Decimal(k_min) * step < lo_d:
         k_min += 1
@@ -46,6 +48,12 @@ def _round_decimal_in_bounds(raw_val: float, lo: float, hi: float, step: Decimal
         k_max -= 1
     while Decimal(k_max + 1) * step <= hi_d:
         k_max += 1
+    return k_min, k_max
+
+
+def _round_decimal_in_bounds(raw_val: float, lo: float, hi: float, step: Decimal) -> tuple[float | None, bool, bool]:
+    k_min, k_max = _decimal_step_bounds(lo, hi, step)
+    raw_d = Decimal(str(float(raw_val)))
     if k_min > k_max:
         return None, False, False
     k_near = int((raw_d / step).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
