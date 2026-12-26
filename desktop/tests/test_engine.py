@@ -29,14 +29,16 @@ TABLES = DESKTOP / 'tmp' / 'empty-tables'
 TABLES.mkdir(parents=True, exist_ok=True)
 SHAPES = ((121, 28), (17, 17, 17), (132, 31), (53, 24, 24), (23, 23, 23))
 
+# Verified single-thread field digests for published native commit 21cace84
+# (max rel_dQ <= 8.70e-12 and identical convergence/qualification vs aba34e75).
 DIGESTS = (
-    '518396c7b268c6090581b0c82506e466d8b19a2ee9c549d831e7864f3cc5576e',
-    'd9111f9cdb45b3bd90168af8ced8b7f2634ef0120c7dd55341e59f1ef77e2e48',
-    'a5845ecc3c52bd6032510d4de64c0f0dab66f3be0a3de03d733f031f143a5686',
-    '6665da41ba63020a0ff706adb08b716a42ecb62a69cdae91c8ceab3b10e22b22',
-    '25f258c16bf5fd589c3452bc397d07402c52365cb43391675441132f38f52cb3',
-    'e9edc57dee38cdfdf2e1d0d0af31b4000fa72963996c5ffde40ae59285eab4ab',
-    'f8a7e141645b6a3944e1caf68f24b651e8a6ff26681e83b1040a077ef7facd34',
+    'c19ae0cfc42cf2580cd48b3f36096b2389b662dce0ee59d9c2a61736b7f23e4f',
+    'e1f2a8eb028144c077abb6575e712abb2b1a6adba434a8422ab1d7d255b4aae6',
+    '9d1142d9410e440f2894b985ed4b4bfb065914fb7f1d8e76cc083e6d9bd645c5',
+    '5247a249d91591918787652673d875173f165b1856ad93b6cd39ac86252c2080',
+    '9ab8ea89ef5506c0b77fa8593da534726cd8b44651b37f8496b7b3a4e13ed10b',
+    'ac0b5b8ba9452cd136678c5cebd6f334d9031edd5160cc9e6de2ce2a75395aa7',
+    '8d854bce8c241b5873fc72de37ddbe89af7c91d7bb640690ac0c3c51c79f2d60',
 )
 
 
