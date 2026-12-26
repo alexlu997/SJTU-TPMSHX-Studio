@@ -24,7 +24,9 @@ use tokio::{
 
 pub type Reply<T> = Result<T, String>;
 mod compute;
+mod transfer;
 use compute::{job_runtime, FrozenCompute};
+pub use transfer::{consume_block, BlockKind};
 const PROTOCOL: &str = "tm1.protocol/1";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const LIB: &str = "native/lib/windows-x64";
@@ -472,7 +474,8 @@ pub struct Worker {
     out: PathBuf,
     connected: bool,
     _root: Pinned,
-    exchange: Option<Pinned>,
+    exchange: Option<Arc<Pinned>>,
+    in_flight: HashMap<BlockKind, String>,
     handles: Handles,
     completed: HashMap<String, CompletedRun>,
 }
@@ -567,13 +570,13 @@ impl Worker {
         {
             return Err("计算协议不匹配".into());
         }
-        service.exchange = Some(
+        service.exchange = Some(Arc::new(
             service._root.session(
                 hello["field_exchange_session"]
                     .as_str()
                     .ok_or("缺少交换会话")?,
             )?,
-        );
+        ));
         service.hello = json!({"protocol":PROTOCOL,"package_version":hello["package_version"],"native_libraries":hello["native_libraries"]});
         let start = Instant::now();
         for mut template in templates() {
@@ -608,6 +611,7 @@ impl Worker {
             connected: true,
             _root: pinned,
             exchange: None,
+            in_flight: HashMap::new(),
             handles: Handles::default(),
             completed: HashMap::new(),
         })
@@ -660,6 +664,7 @@ impl Worker {
     fn disconnect(&mut self) {
         self.connected = false;
         self.handles = Handles::default();
+        self.in_flight.clear();
         self.completed.clear();
         self.job = Value::Null;
         self.resume_origin = None;
@@ -700,6 +705,13 @@ impl Worker {
         }
         // A duplicate is still owned by the first handle. Do not release it here.
         let value = result?;
+        if self
+            .in_flight
+            .values()
+            .any(|id| value["resource_id"] == *id)
+        {
+            return Err("重复的交换资源标识".into());
+        }
         if let Some((id, _)) = &self.handles.live_group {
             if value["resource_id"] == *id {
                 return Err("重复的交换资源标识".into());
@@ -1517,6 +1529,7 @@ impl Worker {
         Ok(())
     }
     pub async fn describe_group(&mut self, job: &str, result: &str, group: Group) -> Reply<Value> {
+        self.check_available(BlockKind::Group)?;
         if self.active() {
             return Err("计算中暂停物理场切换".into());
         }
@@ -1564,6 +1577,7 @@ impl Worker {
         phase: String,
         detail: String,
     ) -> Reply<Value> {
+        self.check_available(BlockKind::Mesh)?;
         if self.active() {
             return Err("计算中暂停晶格预览".into());
         }
@@ -1623,6 +1637,7 @@ impl Worker {
         Ok(desc)
     }
     pub async fn describe(&mut self, job: &str) -> Reply<Value> {
+        self.check_available(BlockKind::Field)?;
         let result = self.describe_field(job).await;
         if !self.active()
             && result.is_err()
@@ -1705,47 +1720,13 @@ impl Worker {
         )
     }
     pub async fn consume(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {
-        let layout = take_live(&mut self.handles.live_field, id)?;
-        self.read_block(id, discard, layout.bytes, |raw| layout.validate(raw))
-            .await
+        self.consume_direct(BlockKind::Field, id, discard).await
     }
     pub async fn consume_group(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {
-        let layout = take_live(&mut self.handles.live_group, id)?;
-        self.read_block(id, discard, layout.bytes(), |raw| layout.validate(raw))
-            .await
+        self.consume_direct(BlockKind::Group, id, discard).await
     }
     pub async fn consume_mesh(&mut self, id: &str, discard: bool) -> Reply<Vec<u8>> {
-        let layout = take_live(&mut self.handles.live_mesh, id)?;
-        self.read_block(id, discard, layout.bytes, |raw| layout.validate(raw))
-            .await
-    }
-    async fn read_block(
-        &mut self,
-        id: &str,
-        discard: bool,
-        bytes: usize,
-        validate: impl FnOnce(&[u8]) -> Reply<()>,
-    ) -> Reply<Vec<u8>> {
-        let start = Instant::now();
-        let data = if discard {
-            Ok(vec![])
-        } else {
-            self.exchange
-                .as_ref()
-                .ok_or_else(|| "交换已关闭".to_string())
-                .and_then(|p| p.read(&format!("{id}.bin"), bytes))
-                .and_then(|raw| {
-                    bench::mark("read", start);
-                    let check = Instant::now();
-                    validate(&raw)?;
-                    bench::mark("validate", check);
-                    Ok(raw)
-                })
-        };
-        let release = Instant::now();
-        self.release(id).await?;
-        bench::mark("releaseRpc", release);
-        data
+        self.consume_direct(BlockKind::Mesh, id, discard).await
     }
     fn result_directory(&self, job_id: Option<&str>) -> Reply<&PathBuf> {
         let id = job_id
@@ -1796,7 +1777,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn mock_worker() -> Worker {
+    pub(super) fn mock_worker() -> Worker {
         let dir = paths().v1.join("tmp");
         fs::create_dir_all(&dir).unwrap();
         let child = Command::new("cmd.exe")
@@ -1813,7 +1794,7 @@ mod tests {
             Pinned::new(dir.clone()).unwrap(),
         )
         .unwrap();
-        w.exchange = Some(Pinned::new(dir).unwrap());
+        w.exchange = Some(Arc::new(Pinned::new(dir).unwrap()));
         w
     }
     #[tokio::test]
