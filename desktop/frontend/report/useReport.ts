@@ -203,10 +203,11 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
         if(!alive||!applySweep(payload))return
         const done=!['running','stopping'].includes(payload.state)
         const sealed=payload.points.filter(p=>p.state==='completed').map(p=>p.index).join(',')
-        const key=payload.sweep_id+':'+sealed+':'+(done?payload.state:'')
-        if((done||sealed)&&revision.current!==key){
+        const bound=payload.points.filter(p=>p.job_id).map(p=>p.index).join(',')
+        const key=payload.sweep_id+':'+sealed+':'+bound+':'+(done?payload.state:'')
+        if((done||sealed||bound)&&revision.current!==key){
           revision.current=key
-          setSweepTick(t=>t+1)
+          if(done||sealed)setSweepTick(t=>t+1)
           if(targetDocIdRef.current===payload.thread_id){
             void runSweepRefresh(payload.thread_id)
           }

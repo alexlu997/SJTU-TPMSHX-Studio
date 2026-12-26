@@ -98,6 +98,7 @@ def charts(ui, selector, view):
         ui.until(f"text('{selector} .scan-title').includes('{side} 侧')")
         marked = ui.js(f"[...document.querySelectorAll('{selector} [data-frontier=true]')].map(n=>+n.dataset.chartIndex)")
         assert marked == view['plots'][5+i]['nondominated_indices']
+    ui.js(dict(method='Emulation.setFocusEmulationEnabled', params=dict(enabled=True)))
     for point in view['points']:
         mark = selector+f' [data-chart-index="{point["index"]}"]'
         ui.js(f"q('{mark}').focus()")
@@ -266,8 +267,8 @@ def main():
                 charts(ui, card, view)
                 report['exports'] = export(ui, folder, card, view)
                 ui.js(f"q('{card} [data-inspect-sweep]').click()")
-                ui.until("q('[data-run]')&&q('article .plot canvas')", 60)
-                assert ui.js("q('[data-run]').dataset.job") == view['points'][0]['sample']['job_id']
+                ui.until("q('[data-run][aria-pressed=true]')&&q('article .plot canvas')", 60)
+                assert ui.js("q('[data-run][aria-pressed=true]').dataset.job") == view['points'][0]['sample']['job_id']
                 ui.js("q('[data-mode=report]').click()")
                 visible(ui, card, 3)
                 prompt(ui, '保留我的草稿')

@@ -113,7 +113,8 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
   const activeProfile=data?.services.find(p=>p.service.provider_id===data.active)
   const canChat=!!session&&!!activeProfile?.mask&&!!activeProfile.service.model&&!sweepOnCurrent
   const [focus,locate]=useState<FactRef>()
-  const {checked,readings,retry}=useVerified(log,doc,session?.generation,index)
+  const activeSweepId=sweepOnCurrent?flow.sweepRuntime?.sweep_id:undefined
+  const {checked,readings,retry}=useVerified(log,doc,session?.generation,index,activeSweepId)
   function invalidate(message?:string){
     if(message)warn(message)
     retry()
@@ -153,6 +154,12 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
     watcher.observe(el.firstElementChild!)
     return ()=>{watcher.disconnect();el.removeEventListener('scroll',scroll)}
   },[doc?.id,home])
+  useLayoutEffect(()=>{
+    const el=log.current
+    if(!el||!stream?.id)return
+    following.current=true
+    el.scrollTop=el.scrollHeight
+  },[stream?.id])
   const status=new Map<string,string>()
   for(const row of rail.list.items){
     const owner=flow.owners.get(row.job_id)
@@ -282,10 +289,10 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
 }
 
 type Checks={scope:object;checked:Record<string,boolean>;readings:Record<string,SweepReading>}
-function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,generation:number|undefined,index:ReturnType<typeof evidenceIndex>){
+function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,generation:number|undefined,index:ReturnType<typeof evidenceIndex>,activeSweepId?:string){
   const [attempt,recheck]=useState(0)
   const threadScope=useMemo(()=>({generation,id:doc?.id,attempt}),[generation,doc?.id,attempt])
-  const runScope=useMemo(()=>({threadScope,hash:doc?.hash}),[threadScope,doc?.hash])
+  const runScope=useMemo(()=>({threadScope,hash:doc?.hash,activeSweepId}),[threadScope,doc?.hash,activeSweepId])
   const [state,mark]=useState<Checks>()
   const serial=useRef(Promise.resolve())
   useEffect(()=>{
@@ -342,6 +349,7 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
       }
     }
     observe()
+    if(activeSweepId&&sweeps.has(activeSweepId))queue.add(activeSweepId,true)
     if(sets.length<=20||!observer){
       for(const id of sweeps.keys())queue.add(id)
       for(const set of sets)queue.add(queueKey(set))
