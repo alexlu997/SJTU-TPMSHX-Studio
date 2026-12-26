@@ -62,6 +62,17 @@ def _path(stage: str, selected: str | Path | None) -> Path:
     _resolved_paths[cache_key] = resolved
     return resolved
 
+def _module_origin(path: Path) -> str:
+    # LoadLibraryEx also appends dependency names to the resolved DLL directory.
+    # Keep the public path and file identity independent of the Windows prefix.
+    name = str(path)
+    if sys.platform != 'win32' or name.startswith(('\\\\?\\', '\\\\.\\')):
+        return name
+    if name.startswith('\\\\'):
+        return '\\\\?\\UNC\\' + name[2:]
+    return '\\\\?\\' + name
+
+
 def _identity(path: Path) -> _Identity:
     stat = path.stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
@@ -110,7 +121,7 @@ def load(stage: str, path: str | Path | None = None) -> Loaded[ModuleType]:
             return previous
         name = f'{__package__}._tm1_{stage}'
         try:
-            spec = importlib.util.spec_from_file_location(name, selected)
+            spec = importlib.util.spec_from_file_location(name, _module_origin(selected))
             if spec is None or spec.loader is None:
                 raise ImportError(f'cannot import {stage} extension at {selected}')
             module = importlib.util.module_from_spec(spec)

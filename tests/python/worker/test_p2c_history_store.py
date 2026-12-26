@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1109,3 +1110,29 @@ def test_c11_m3_r3a_mass_flow_and_cross_restart_resume_binding(tmp_path: Path):
             resumed_hfile.write_bytes(orig_rh)
         assert not list((ex_root / token).glob('*.bin'))
         assert client.call('sys.shutdown', {}) == {}
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows DLL search path')
+def test_long_run_directory_loads_the_pinned_solver(tmp_path):
+    from tm1.cpp_interface import extensions
+
+    published = extensions.load('solver')
+    name = published.path.name
+    # A 251-character image path can exceed MAX_PATH during dependency search.
+    padding = max(1, 251 - len(str(tmp_path / name)) - 1)
+    folder = tmp_path / ('r' * padding)
+    folder.mkdir()
+    image = folder / name
+    shutil.copyfile(published.path, image)
+    probe = """
+from pathlib import Path
+import sys
+from tm1.cpp_interface import extensions
+p = Path(sys.argv[1])
+library = extensions.load('solver', p)
+assert library.path == p.resolve()
+assert library.sha256 == sys.argv[2]
+assert library.module.BUILD_ID == sys.argv[3]
+"""
+    subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', probe, str(image),
+                    published.sha256, published.module.BUILD_ID], check=True, cwd=ROOT / 'src')
