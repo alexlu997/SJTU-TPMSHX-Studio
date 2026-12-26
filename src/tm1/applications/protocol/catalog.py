@@ -127,7 +127,12 @@ class Catalog:
                     raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}.{key}: required', path=f'{part}.{key}')
             if name == 'history.submit':
                 fields = {'cpu_limit', 'compute_meta'} & value.keys()
-                if ((fields and (len(fields) != 2 or any(value[k] is None for k in fields)))
+                frozen_auto = (
+                    fields == {'compute_meta'}
+                    and isinstance(value['compute_meta'], dict)
+                    and value['compute_meta'].get('mode') == 'auto'
+                )
+                if ((fields and not frozen_auto and (len(fields) != 2 or any(value[k] is None for k in fields)))
                         or (value.get('kind') == 'resume' and
                             value.keys() - {'request_id', 'kind', 'parent_job_id', 'parent_row_version'})
                         or (value.get('kind') == 'full' and value.keys() & {'parent_job_id', 'parent_row_version'})):
