@@ -1,4 +1,6 @@
 #include "tpmshx/simple_3d.hpp"
+#include "tpmshx/thread_pool.hpp"
+#include <atomic>
 
 #include <cmath>
 #include <iostream>
@@ -170,10 +172,44 @@ void test_multicell_3d_forchheimer_mass_and_symmetry() {
     }
 }
 
+void test_logical_partitions() {
+    tpmshx::ThreadPool pool;
+    constexpr std::size_t size = 104729;
+    for (const std::size_t lanes : {1u, 4u, 2u, 8u, 1u}) {
+        pool.resize(lanes, 16);
+        const auto partitions = pool.thread_count() > 1 ? pool.reduction_partitions() : 1;
+        auto sum = [](std::size_t lo, std::size_t hi) {
+            double total = 0.;
+            for (auto p = lo; p < hi; ++p) total += 1. / (1. + static_cast<double>(p));
+            return total;
+        };
+        double reference = 0.;
+        for (std::size_t i = 0; i < partitions; ++i)
+            reference += sum(size * i / partitions, size * (i + 1) / partitions);
+        for (int step = 0; step < 64; ++step) {
+            const double actual = pool.parallel_reduce(0, size, 1024, 0., sum, [](double a, double b) { return a + b; });
+            if (actual != reference) throw std::runtime_error("changed pressure reduction order");
+            bool caught = false;
+            try {
+                pool.parallel_for(0, 31, 1, [](std::size_t lo, std::size_t) {
+                    if (lo == 0) throw std::domain_error("chunk error");
+                });
+            } catch (const std::domain_error&) { caught = true; }
+            if (!caught) throw std::runtime_error("lost a worker exception");
+            std::atomic<std::size_t> visits{0};
+            pool.parallel_for(0, 37, 1, [&](std::size_t lo, std::size_t hi) {
+                pool.parallel_for(lo, hi, 1, [&](std::size_t a, std::size_t b) { visits += b - a; });
+            });
+            if (visits != 37) throw std::runtime_error("lost a nested chunk");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     try {
+        test_logical_partitions();
         test_analytic_3d_darcy_brinkman_channel();
         test_multicell_3d_forchheimer_mass_and_symmetry();
         std::cout << "SIMPLE 3D unit: analytic Darcy-Brinkman, warm restart, mass conservation and symmetry passed\n";

@@ -288,28 +288,33 @@ Values prolong(const Values& v, const std::array<std::size_t, 3>& n,
                const std::array<std::size_t, 3>& target, ThreadPool* pool) {
     const std::size_t total = target[0] * target[1] * target[2];
     Values out(total);
+    struct Sample { std::size_t offset[2]; double weight[2]; };
+    const std::size_t stride[3] = {n[1] * n[2], n[2], 1};
+    std::array<std::vector<Sample>, 3> axis;
+    for (std::size_t d = 0; d < 3; ++d) {
+        axis[d].reserve(target[d]);
+        for (std::size_t q = 0; q < target[d]; ++q) {
+            const double coordinate = target[d] > 1 ? double(q) * double(n[d] - 1) / double(target[d] - 1) : 0.;
+            const auto lower = static_cast<std::size_t>(std::floor(coordinate));
+            const auto upper = std::min(lower + 1, n[d] - 1);
+            const auto fraction = coordinate - double(lower);
+            axis[d].push_back({{lower * stride[d], upper * stride[d]}, {1. - fraction, fraction}});
+        }
+    }
     auto run_slabs = [&](std::size_t i_lo, std::size_t i_hi) {
         for (std::size_t i = i_lo; i < i_hi; ++i)
             for (std::size_t j = 0; j < target[1]; ++j)
                 for (std::size_t k = 0; k < target[2]; ++k) {
-                    const std::array<std::size_t, 3> p{i, j, k};
-                    std::array<std::size_t, 3> lower{}, upper{};
-                    std::array<double, 3> fraction{};
-                    for (std::size_t d = 0; d < 3; ++d) {
-                        const double coordinate = target[d] > 1 ? double(p[d]) * double(n[d] - 1) / double(target[d] - 1) : 0.;
-                        lower[d] = static_cast<std::size_t>(std::floor(coordinate));
-                        upper[d] = std::min(lower[d] + 1, n[d] - 1);
-                        fraction[d] = coordinate - double(lower[d]);
-                    }
+                    const auto& a = axis[0][i];
+                    const auto& b = axis[1][j];
+                    const auto& c = axis[2][k];
                     double value = 0.;
                     for (std::size_t x = 0; x < 2; ++x)
                         for (std::size_t y = 0; y < 2; ++y)
                             for (std::size_t z = 0; z < 2; ++z)
-                                value += v[index(n, x ? upper[0] : lower[0], y ? upper[1] : lower[1], z ? upper[2] : lower[2])]
-                                    * (x ? fraction[0] : 1. - fraction[0])
-                                    * (y ? fraction[1] : 1. - fraction[1])
-                                    * (z ? fraction[2] : 1. - fraction[2]);
-                    out[index(target, p)] = value;
+                                value += v[a.offset[x] + b.offset[y] + c.offset[z]]
+                                    * a.weight[x] * b.weight[y] * c.weight[z];
+                    out[index(target, i, j, k)] = value;
                 }
     };
     if (pool && pool->thread_count() > 1 && total >= 32768) pool->parallel_for(0, target[0], 2, run_slabs);

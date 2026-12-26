@@ -148,10 +148,10 @@ def test_legacy_digest_is_required(tmp_path):
         history.close()
 
 
-def test_inherit_across_two_pauses(tmp_path):
+def test_inherit_across_two_pauses(tmp_path, monkeypatch):
     commit = 'a' * 40
     cfg = json.loads((ROOT / 'examples/cases/air_3d.json').read_text(encoding='utf-8'))
-    cfg['solver'] = dict(Nx=48, Ny=24, Nz=24)
+    cfg['solver'] = dict(Nx=64, Ny=32, Nz=32)
     sub = dict(_submit(), config=cfg)
     limit = cs.desktop_cpu_limit(cfg)
     for i in range(3):
@@ -177,5 +177,34 @@ def test_inherit_across_two_pauses(tmp_path):
             assert not client.call('history.submit', sub)['created']
             assert ('ready_age_ms' in out['runtime']) == (i == 2)
             client.call('sys.shutdown', {})
+        if i == 0 and limit > 1:
+            path = tmp_path / 'v1' / 'runs' / sid / 'jobs' / jid / 'history.json'
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            history = HistoryStore(tmp_path, f'{uuid4()}-8', saved['build_fingerprint'])
+            try:
+                with monkeypatch.context() as patch:
+                    patch.setattr(cs.os, 'process_cpu_count', lambda: limit // 2, raising=False)
+                    row = history.list_entries(visibility='visible')['items'][0]
+                    check = history.resume_check(jid, row['row_version'])
+                    assert not check['allowed'] and check['mismatches'] == ['cpu_limit']
+            finally:
+                history.close()
+    files = sorted((tmp_path / 'v1' / 'runs').glob('*/jobs/*/history.json'),
+                   key=lambda path: json.loads(path.read_text(encoding='utf-8'))['attempt_no'])
+    assert len(files) == 3
+    history = HistoryStore(tmp_path, f'{uuid4()}-4', _fake_fp())
+    try:
+        for index, key, value in [(0, 'request_digest', 'wrong'), (1, 'parent_job_id', str(uuid4())),
+                                  (1, 'request_digest', 'wrong'), (2, 'checkpoint_interval_s', 10),
+                                  (2, 'compute_meta', dict(mode='manual', policy_version=1))]:
+            path = files[index]
+            record = json.loads(path.read_text(encoding='utf-8'))
+            publish(path, {**record, key: value})
+            with pytest.raises(ProtocolError):
+                history.rebuild()
+            publish(path, record)
+        assert history.rebuild()['attempts'] == 3
+    finally:
+        history.close()
     with sqlite3.connect(tmp_path / 'v1' / 'history.sqlite3') as conn:
         assert conn.execute('SELECT cpu_limit, checkpoint_interval_s FROM attempts').fetchall() == [(limit, 60)] * 3

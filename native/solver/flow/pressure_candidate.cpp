@@ -406,9 +406,13 @@ void PressureCandidate::copy_live_from(const PressureCandidate& other) {
     if (source.hierarchy)
         copy->hierarchy = std::make_unique<classical_detail::ClassicalAmg>(*source.hierarchy);
     copy->gmg_construction = source.gmg_construction;
-    if (!copy->gmg_construction && source.structured_gmg_active && source.gmg.valid()) {
-        copy->gmg_construction = source.gmg.export_fine_build_csr();
-    }
+    copy->structured_gmg_active = source.structured_gmg_active;
+    copy->structured_nx = source.structured_nx;
+    copy->structured_ny = source.structured_ny;
+    copy->structured_nz = source.structured_nz;
+    copy->structured_diagonal = source.structured_diagonal;
+    if (source.structured_gmg_active && source.gmg.valid())
+        copy->gmg = source.gmg;
     impl_ = std::move(copy);
 }
 

@@ -826,11 +826,13 @@ private:
         // Align with the original dot reduction. Do not split an FMA line between workers.
         if (quadratic && chunks > 1 && (nx * ny) % chunks == 0) {
             return pool.parallel_reduce(0, n, 8192, 0., [&](std::size_t lo, std::size_t hi) {
-                double acc = 0.;
-                for (std::size_t row = lo / nz; row < hi / nz; ++row) {
-                    line(row / ny, row % ny);
-                    for (std::size_t p = row * nz; p < (row + 1) * nz; ++p) acc += xp[p] * op[p];
+                auto i = lo / sx, j = lo % sx / nz;
+                for (auto pos = lo; pos < hi; pos += nz) {
+                    line(i, j);
+                    if (++j == ny) { ++i; j = 0; }
                 }
+                double acc = 0.;
+                for (auto p = lo; p < hi; ++p) acc += xp[p] * op[p];
                 return acc;
             }, [](double u, double v) { return u + v; });
         }
@@ -875,7 +877,7 @@ private:
                 }
             }
         };
-        if (pool.thread_count() > 1 && lv.n >= 32768) pool.parallel_for(0, nx, 2, run_spmv);
+        if (pool.thread_count() > 1 && lv.n >= 1024) pool.parallel_for(0, nx, 2, run_spmv);
         else run_spmv(0, nx);
     }
 
@@ -890,7 +892,7 @@ private:
         const float* cy = lv.cy.data();
         const float* cz = lv.cz.data();
         const unsigned char* pin = lv.pin.data();
-        const bool par = pool.thread_count() > 1 && lv.n >= 32768;
+        const bool par = pool.thread_count() > 1 && lv.n >= 1024;
 
         if (zero_x_first) {
             auto run_z = [&](std::size_t i_lo, std::size_t i_hi) {
@@ -992,7 +994,7 @@ private:
         const float* cy = lv.cy.data();
         const float* cz = lv.cz.data();
         const unsigned char* pin = lv.pin.data();
-        const bool par = pool.thread_count() > 1 && lv.n >= 32768;
+        const bool par = pool.thread_count() > 1 && lv.n >= 1024;
 
         // Right after sweeping color 1, every color-1 cell has identically zero
         // residual (b - A*x == 0), so only color-0 cells contribute to restriction.
@@ -1233,29 +1235,12 @@ private:
         }
 
         // Fused pack (double -> float) + Level-0 pre-smooth color-0 Jacobi from x=0.
-        auto pack_and_c0 = [&](std::size_t i_lo, std::size_t i_hi) {
-            const double* rp = rhs_d.data();
-            float* bp = lv0.rhs.data();
-            float* xp = lv0.x.data();
-            const float* idp = lv0.inv_diag.data();
-            const unsigned char* pin = lv0.pin.data();
-            for (std::size_t i = i_lo; i < i_hi; ++i) {
-                for (std::size_t j = 0; j < ny; ++j) {
-                    const std::size_t base = (i * ny + j) * sy;
-                    const std::size_t c0_parity = (i + j) & 1U;
-                    for (std::size_t k = 0; k < nz; ++k) {
-                        const std::size_t p = base + k;
-                        const float b = static_cast<float>(rp[p] * inv_r);
-                        bp[p] = b;
-                        if ((k & 1U) == c0_parity) {
-                            xp[p] = pin[p] ? 0.f : b * idp[p];
-                        }
-                    }
-                }
-            }
+        // Color 1 reads only color 0 and overwrites all its own entries.
+        auto pack_and_c0 = [&](std::size_t lo, std::size_t hi) {
+            simd::pressure_pack(rhs_d.data(), lv0.inv_diag.data(), lv0.rhs.data(), lv0.x.data(), inv_r, lo, hi);
         };
-        if (par) pool.parallel_for(0, nx, 2, pack_and_c0);
-        else pack_and_c0(0, nx);
+        if (par) pool.parallel_for(0, n, 4096, pack_and_c0);
+        else pack_and_c0(0, n);
 
         v_cycle_level(0, lv0.rhs, lv0.x, pool);
 
@@ -1276,34 +1261,8 @@ private:
                     const std::size_t base = (i * ny + j) * sy;
                     const std::size_t c0_parity = (i + j) & 1U;
                     if (has_w && has_e && has_s && has_n && nz >= 3) {
-                        // Color-1 cells keep their current lv0.x value; color-0 cells update from color-1 neighbors.
-                        for (std::size_t k = 1 - c0_parity; k < nz; k += 2) {
-                            const std::size_t p = base + k;
-                            dst[p] = static_cast<double>(xp[p]) * out_scale;
-                        }
-                        std::size_t k = c0_parity;
-                        if (k == 0) {
-                            const std::size_t p = base;
-                            const float xv = (bp[p] + cx[p - sx] * xp[p - sx] + cx[p] * xp[p + sx]
-                                              + cy[p - sy] * xp[p - sy] + cy[p] * xp[p + sy]
-                                              + cz[p] * xp[p + 1]) * idp[p];
-                            dst[p] = static_cast<double>(xv) * out_scale;
-                            k = 2;
-                        }
-                        for (; k + 1 < nz; k += 2) {
-                            const std::size_t p = base + k;
-                            const float xv = (bp[p] + cx[p - sx] * xp[p - sx] + cx[p] * xp[p + sx]
-                                              + cy[p - sy] * xp[p - sy] + cy[p] * xp[p + sy]
-                                              + cz[p - 1] * xp[p - 1] + cz[p] * xp[p + 1]) * idp[p];
-                            dst[p] = static_cast<double>(xv) * out_scale;
-                        }
-                        if (k == nz - 1) {
-                            const std::size_t p = base + k;
-                            const float xv = (bp[p] + cx[p - sx] * xp[p - sx] + cx[p] * xp[p + sx]
-                                              + cy[p - sy] * xp[p - sy] + cy[p] * xp[p + sy]
-                                              + cz[p - 1] * xp[p - 1]) * idp[p];
-                            dst[p] = static_cast<double>(xv) * out_scale;
-                        }
+                        simd::pressure_unpack_line(base, nz, sx, sy, c0_parity, bp, idp, cx, cy, cz, xp,
+                                                   out_scale, dst);
                         continue;
                     }
                     for (std::size_t k = 0; k < nz; ++k) {

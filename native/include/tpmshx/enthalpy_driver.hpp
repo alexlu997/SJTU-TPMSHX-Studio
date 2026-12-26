@@ -106,7 +106,7 @@ struct EnthalpyRunState {
     std::array<EnthalpySideState,2> sides;
     EnthalpyResult result;
     AndersonState acceleration;
-    std::array<bool, 2> table_built{};
+    std::array<bool, 2> table_enabled{};
     bool exact_heos_locked = false;
     std::optional<EnthalpyFactorState> factor, coarse_factor;
     bool factor_valid = false;

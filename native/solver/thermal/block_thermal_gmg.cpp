@@ -282,7 +282,7 @@ bool BlockThermalGmg::build_with_cp_arrays(const GridView& g, const detail::Ener
     subdomains_ready_ = true;
 
     total_nnz_ = 0;
-    for (const auto& sd : subdomains_) total_nnz_ += sd.lu_val.size();
+    for (const auto& sd : subdomains_) total_nnz_ += sd.lu_val.size() + sd.inv_diag.size();
     for (const auto& clv : coarse_levels_) total_nnz_ += clv.stencil_nnz();
     return true;
 }
@@ -568,8 +568,31 @@ bool BlockThermalGmg::finish_ilu0_and_probe(SubdomainIlu0& sd, std::vector<doubl
     }
     if (!(max_p < max_probe)) return false;
 
-    sd.lu_val.resize(lu_d.size());
-    for (std::size_t k = 0; k < lu_d.size(); ++k) sd.lu_val[k] = static_cast<float>(lu_d[k]);
+    // Pack the validated factors in solve order. Each sweep reads only its own
+    // triangle, and the original column order within each row stays unchanged.
+    std::vector<int> lower(static_cast<std::size_t>(m) + 1), upper(lower.size());
+    std::vector<int> columns(lu_d.size() - static_cast<std::size_t>(m));
+    sd.lu_val.resize(columns.size());
+    int next = 0;
+    auto emit = [&](int start, int end) {
+        for (int k = start; k < end; ++k) {
+            columns[next] = ci[k];
+            sd.lu_val[next++] = static_cast<float>(lu_d[k]);
+        }
+    };
+    for (int i = 0; i < m; ++i) {
+        lower[i] = next;
+        emit(rp[i], dp[i]);
+    }
+    lower[m] = next;
+    for (int i = m - 1; i >= 0; --i) {
+        upper[i + 1] = next;
+        emit(dp[i] + 1, rp[i + 1]);
+    }
+    upper[0] = next;
+    sd.row_ptr.swap(lower);
+    sd.diag_pos.swap(upper);
+    sd.col_idx.swap(columns);
     sd.inv_diag.resize(static_cast<std::size_t>(m));
     for (int i = 0; i < m; ++i) sd.inv_diag[static_cast<std::size_t>(i)] = static_cast<float>(id_d[static_cast<std::size_t>(i)]);
     return true;
@@ -1407,7 +1430,7 @@ void BlockThermalGmg::smooth_point_rb(const Level& lv, const std::vector<double>
             }
         }
     };
-    if (pool.thread_count() > 1 && lv.n >= 32768) pool.parallel_for(0, nx, 2, run_range);
+    if (pool.thread_count() > 1 && lv.n >= 1024) pool.parallel_for(0, nx, 2, run_range);
     else run_range(0, nx);
 }
 
@@ -1452,7 +1475,7 @@ void BlockThermalGmg::compute_coarse_residual(const Level& lv, const std::vector
             }
         }
     };
-    if (pool.thread_count() > 1 && lv.n >= 32768) pool.parallel_for(0, nx, 2, run);
+    if (pool.thread_count() > 1 && lv.n >= 1024) pool.parallel_for(0, nx, 2, run);
     else run(0, nx);
 }
 
@@ -1533,7 +1556,7 @@ void BlockThermalGmg::v_cycle(std::size_t idx, const std::vector<double>& rhs, s
             }
         }
     };
-    if (pool.thread_count() > 1 && lv.n >= 32768) pool.parallel_for(0, coarse.nx, 2, run_restrict);
+    if (pool.thread_count() > 1 && lv.n >= 1024) pool.parallel_for(0, coarse.nx, 2, run_restrict);
     else run_restrict(0, coarse.nx);
 
     v_cycle(idx + 1, coarse.rhs, coarse.x, pool);
@@ -1581,7 +1604,7 @@ void BlockThermalGmg::v_cycle(std::size_t idx, const std::vector<double>& rhs, s
             }
         }
     };
-    if (pool.thread_count() > 1 && lv.n >= 32768) pool.parallel_for(0, coarse.nx, 2, run_prolong);
+    if (pool.thread_count() > 1 && lv.n >= 1024) pool.parallel_for(0, coarse.nx, 2, run_prolong);
     else run_prolong(0, coarse.nx);
 
     smooth_point_rb(lv, rhs, x, 1, false, pool);

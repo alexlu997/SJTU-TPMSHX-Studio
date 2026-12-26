@@ -122,10 +122,9 @@ public:
         job.num_chunks = clamped_chunks;
         job.ctx = fn_ptr;
         job.invoke = invoker;
-        job.next_chunk.store(0, std::memory_order_relaxed);
-        job.remaining.store(clamped_chunks, std::memory_order_relaxed);
-
-        current_job_.store(&job, std::memory_order_release);
+        current_job_ = &job;
+        remaining_.store(clamped_chunks, std::memory_order_relaxed);
+        tickets_.store(static_cast<std::ptrdiff_t>(clamped_chunks), std::memory_order_release);
         const std::uint64_t next_gen = generation_.load(std::memory_order_relaxed) + 1;
         generation_.store(next_gen, std::memory_order_seq_cst);
 
@@ -135,33 +134,16 @@ public:
         }
 
         // Caller participates immediately.
-        run_job(&job, true);
-
-        // Wait for all participating workers to finish this job before job leaves stack.
-        if (job.remaining.load(std::memory_order_acquire) > 0) {
-            for (int spin = 0; spin < 2048; ++spin) {
-                if (job.remaining.load(std::memory_order_acquire) == 0) break;
-                detail::cpu_pause();
-            }
-            if (job.remaining.load(std::memory_order_acquire) > 0) {
-                std::unique_lock<std::mutex> lk(job.done_mutex);
-                job.done_cv.wait(lk, [&] {
-                    return job.remaining.load(std::memory_order_acquire) == 0;
-                });
-            }
-        }
-
-        // Ensure no worker starts reading `job` after we return: every worker that
-        // observed `next_gen` either claimed a chunk (counted in job.remaining) or
-        // saw next_chunk >= num_chunks before touching job again. Clear pointer
-        // and wait until all workers that entered this generation have exited.
-        // Note: workers never dereference current_job_ after seeing chunk >= num_chunks,
-        // and we guarantee full visibility via worker_done_ counter on the job itself.
-        current_job_.store(nullptr, std::memory_order_seq_cst);
-        while (in_flight_workers_.load(std::memory_order_seq_cst) > 0) {
+        run_job(true);
+        for (int spin = 0; spin < 4096; ++spin) {
+            if (remaining_.load(std::memory_order_acquire) == 0) break;
             detail::cpu_pause();
         }
-
+        if (remaining_.load(std::memory_order_acquire) != 0) {
+            std::unique_lock<std::mutex> lk(done_mutex_);
+            done_cv_.wait(lk, [&] { return remaining_.load(std::memory_order_acquire) == 0; });
+        }
+        current_job_ = nullptr;
         if (job.exception) {
             std::rethrow_exception(job.exception);
         }
@@ -209,23 +191,23 @@ private:
         std::size_t num_chunks = 0;
         const void* ctx = nullptr;
         void (*invoke)(const void*, std::size_t, std::size_t, std::size_t) = nullptr;
-        std::atomic<std::size_t> next_chunk{0};
-        std::atomic<std::size_t> remaining{0};
         std::mutex exc_mutex;
         std::exception_ptr exception;
-        std::mutex done_mutex;
-        std::condition_variable done_cv;
     };
 
-    void run_job(Job* job, bool is_caller) noexcept {
+    void run_job(bool is_caller) noexcept {
         ThreadPool* prev = active_pool_;
         active_pool_ = this;
-        const std::size_t num_chunks = job->num_chunks;
-        const std::size_t begin = job->begin;
-        const std::size_t total = job->total;
-        while (job->next_chunk.load(std::memory_order_relaxed) < num_chunks) {
-            const std::size_t idx = job->next_chunk.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= num_chunks) break;
+        // A positive ticket protects the stack job until this chunk completes.
+        // A late worker can claim work from the next dispatch. It acquires the
+        // new job pointer from that dispatch's release store to tickets_.
+        while (tickets_.load(std::memory_order_relaxed) > 0) {
+            const auto ticket = tickets_.fetch_sub(1, std::memory_order_acquire);
+            if (ticket <= 0) break;
+            Job* job = current_job_;
+            const auto num_chunks = job->num_chunks;
+            const auto idx = num_chunks - static_cast<std::size_t>(ticket);
+            const auto begin = job->begin, total = job->total;
             const std::size_t c_begin = begin + (total * idx) / num_chunks;
             const std::size_t c_end = begin + (total * (idx + 1)) / num_chunks;
             try {
@@ -234,11 +216,10 @@ private:
                 std::lock_guard<std::mutex> lock(job->exc_mutex);
                 if (!job->exception) job->exception = std::current_exception();
             }
-            if (job->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                if (!is_caller) {
-                    std::lock_guard<std::mutex> lk(job->done_mutex);
-                    job->done_cv.notify_one();
-                }
+            // Never touch job after the release. The wait objects belong to the pool.
+            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1 && !is_caller) {
+                std::lock_guard<std::mutex> lk(done_mutex_);
+                done_cv_.notify_one();
             }
         }
         active_pool_ = prev;
@@ -272,12 +253,7 @@ private:
                 gen = generation_.load(std::memory_order_acquire);
             }
             seen_gen = gen;
-            in_flight_workers_.fetch_add(1, std::memory_order_seq_cst);
-            Job* job = current_job_.load(std::memory_order_seq_cst);
-            if (job != nullptr) {
-                run_job(job, false);
-            }
-            in_flight_workers_.fetch_sub(1, std::memory_order_seq_cst);
+            run_job(false);
         }
     }
 
@@ -306,8 +282,11 @@ private:
     std::mutex dispatch_mutex_;
     std::vector<std::thread> workers_;
     std::atomic<std::uint64_t> generation_{0};
-    std::atomic<Job*> current_job_{nullptr};
-    std::atomic<std::size_t> in_flight_workers_{0};
+    Job* current_job_ = nullptr;
+    std::atomic<std::ptrdiff_t> tickets_{0};
+    std::atomic<std::size_t> remaining_{0};
+    std::mutex done_mutex_;
+    std::condition_variable done_cv_;
     std::atomic<std::size_t> sleeping_workers_{0};
     std::atomic<bool> stopping_{false};
     std::mutex sleep_mutex_;

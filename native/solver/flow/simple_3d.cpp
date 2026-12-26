@@ -1,4 +1,5 @@
 #include "tpmshx/kernel_timer.hpp"
+#include "linalg/simd_kernels.hpp"
 #include "tpmshx/simple_3d.hpp"
 #include "tpmshx/model_coefficients.hpp"
 #include "tpmshx/simple_momentum.hpp"
@@ -359,6 +360,20 @@ struct Kernel {
         }
         return std::isfinite(velocity) && std::isfinite(d);
     }
+    template<int Axis>
+    simd::MomentumLine line(int i, int j) const {
+        const auto p = c(i,j,0), v0 = vi(i,j,0), w0 = wi(i,j,0);
+        return {ny, nz, {g.dx.data+i, g.dy.data+j, g.dz.data},
+                {s.u.data+p, s.v.data+v0, s.w.data+w0},
+                Axis == 0 ? s.d_u.data+p : (Axis == 1 ? s.d_v.data+v0 : s.d_w.data+w0),
+                s.density.data+p, m.viscosity.data+p, m.effective_viscosity.data+p,
+                m.permeability.data+p, m.forchheimer.data+p, s.pressure.data+p};
+    }
+    template<int Axis>
+    bool interior(int i, int j) const {
+        return FirstOrder && i > (Axis == 0 ? 1 : 0) && i + 1 < nx &&
+            j > (Axis == 1 ? 1 : 0) && j + 1 < ny && nz >= 10;
+    }
     void predict(ArrayView<const unsigned char> open,double alpha,std::size_t sweeps,Simple3DOrdering order,
                  bool consistent=false,ThreadPool* pool = nullptr) const {
         TPMSHX_TIMER(predict);
@@ -371,9 +386,15 @@ struct Kernel {
                 for (int i=static_cast<int>(i_lo);i<static_cast<int>(i_hi);++i)
                     for (int j=0;j<ny;++j) {
                         const int k0 = colors == 2 ? (((i + j) & 1) == color ? 0 : 1) : 0;
-                        const int kstep = colors;
-                        for (int k=k0;k<nz;k+=kstep)
+                        auto scalar = [&](int k) {
                             if (!update(equation_u(i,j,k,true),g.dy[j]*g.dz[k],alpha,s.u[c(i,j,k)],s.d_u[c(i,j,k)],consistent)) loc = 0;
+                        };
+                        int k = k0;
+                        if (colors == 2 && interior<0>(i, j)) {
+                            for (; k < 2; k += 2) scalar(k);
+                            k = simd::momentum_line(line<0>(i, j), 0, k, consistent, alpha, loc, nullptr, nullptr);
+                        }
+                        for (; k < nz; k += colors) scalar(k);
                     }
                 return loc;
             };
@@ -387,9 +408,15 @@ struct Kernel {
                 for (int i=static_cast<int>(i_lo);i<static_cast<int>(i_hi);++i)
                     for (int j=1;j<ny;++j) {
                         const int k0 = colors == 2 ? (((i + j) & 1) == color ? 0 : 1) : 0;
-                        const int kstep = colors;
-                        for (int k=k0;k<nz;k+=kstep)
+                        auto scalar = [&](int k) {
                             if (!update(equation_v(i,j,k,true),g.dx[i]*g.dz[k],alpha,s.v[vi(i,j,k)],s.d_v[vi(i,j,k)],consistent)) loc = 0;
+                        };
+                        int k = k0;
+                        if (colors == 2 && interior<1>(i, j)) {
+                            for (; k < 2; k += 2) scalar(k);
+                            k = simd::momentum_line(line<1>(i, j), 1, k, consistent, alpha, loc, nullptr, nullptr);
+                        }
+                        for (; k < nz; k += colors) scalar(k);
                     }
                 return loc;
             };
@@ -405,9 +432,15 @@ struct Kernel {
                 for (int i=static_cast<int>(i_lo);i<static_cast<int>(i_hi);++i)
                     for (int j=0;j<ny;++j) {
                         const int k0 = colors == 2 ? (((i + j + 1) & 1) == color ? 1 : 2) : 1;
-                        const int kstep = colors;
-                        for (int k=k0;k<nz;k+=kstep)
+                        auto scalar = [&](int k) {
                             if (!update(equation_w(i,j,k,true),g.dx[i]*g.dy[j],alpha,s.w[wi(i,j,k)],s.d_w[wi(i,j,k)],consistent)) loc = 0;
+                        };
+                        int k = k0;
+                        if (colors == 2 && interior<2>(i, j)) {
+                            for (; k < 2; k += 2) scalar(k);
+                            k = simd::momentum_line(line<2>(i, j), 2, k, consistent, alpha, loc, nullptr, nullptr);
+                        }
+                        for (; k < nz; k += colors) scalar(k);
                     }
                 return loc;
             };
@@ -428,10 +461,33 @@ struct Kernel {
                 a.den[axis]+=.5*(std::abs(lhs)+std::abs(e.rhs));
             };
             for (int i=static_cast<int>(i_lo);i<static_cast<int>(i_hi);++i) {
-                if (i >= 1)
-                    for (int j=0;j<ny;++j) for (int k=0;k<nz;++k) acc(0,equation_u(i,j,k,false),u(i,j,k));
-                for (int j=1;j<ny;++j) for (int k=0;k<nz;++k) acc(1,equation_v(i,j,k,false),v(i,j,k));
-                for (int j=0;j<ny;++j) for (int k=1;k<nz;++k) acc(2,equation_w(i,j,k,false),w(i,j,k));
+                if (i >= 1) for (int j=0; j<ny; ++j) {
+                    int k = 0;
+                    if (interior<0>(i, j)) {
+                        for (; k<2; ++k) acc(0, equation_u(i,j,k,false), u(i,j,k));
+                        int ok = 1;
+                        k = simd::momentum_line(line<0>(i,j), 0, k, false, 1., ok, &a.num[0], &a.den[0]);
+                    }
+                    for (; k<nz; ++k) acc(0, equation_u(i,j,k,false), u(i,j,k));
+                }
+                for (int j=1; j<ny; ++j) {
+                    int k = 0;
+                    if (interior<1>(i, j)) {
+                        for (; k<2; ++k) acc(1, equation_v(i,j,k,false), v(i,j,k));
+                        int ok = 1;
+                        k = simd::momentum_line(line<1>(i,j), 1, k, false, 1., ok, &a.num[1], &a.den[1]);
+                    }
+                    for (; k<nz; ++k) acc(1, equation_v(i,j,k,false), v(i,j,k));
+                }
+                for (int j=0; j<ny; ++j) {
+                    int k = 1;
+                    if (interior<2>(i, j)) {
+                        for (; k<2; ++k) acc(2, equation_w(i,j,k,false), w(i,j,k));
+                        int ok = 1;
+                        k = simd::momentum_line(line<2>(i,j), 2, k, false, 1., ok, &a.num[2], &a.den[2]);
+                    }
+                    for (; k<nz; ++k) acc(2, equation_w(i,j,k,false), w(i,j,k));
+                }
             }
             return a;
         };

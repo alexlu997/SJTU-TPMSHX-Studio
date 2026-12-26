@@ -249,7 +249,7 @@ template<class Archive,class Value> void walk(Archive& archive,Value& value,Enth
     FIELD(inputs) FIELD(second_order)
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,EnthalpyRunState*) {
-    FIELD(fields) FIELD(sides) FIELD(result) FIELD(acceleration) FIELD(table_built) FIELD(exact_heos_locked)
+    FIELD(fields) FIELD(sides) FIELD(result) FIELD(acceleration) FIELD(table_enabled) FIELD(exact_heos_locked)
     FIELD(factor) FIELD(coarse_factor) FIELD(factor_valid)
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,Full3DThermalRunState*) {

@@ -240,10 +240,11 @@ GmresStepOutcome solve_coupled_gmres(
     GmresWorkspace* workspace) {
     const Eigen::Index n = rhs.size();
     const std::size_t n_sz = static_cast<std::size_t>(n);
-    if (!fast_all_finite(rhs.data(), n_sz, pool)) {
+    bool rhs_finite;
+    const double rhs_norm = fast_norm_checked(rhs, rhs_finite, pool);
+    if (!rhs_finite) {
         throw std::domain_error("nonfinite coupled model-h residual vector");
     }
-    const double rhs_norm = fast_norm(rhs, pool);
     if (!std::isfinite(rhs_norm)) {
         throw std::domain_error("nonfinite coupled model-h residual norm");
     }

@@ -131,7 +131,8 @@ public:
     // Fast O(1) Cubic-Hermite lookup for (h, cp, k). Returns false if out of box.
     bool lookup_energy(double T, double P, EnthalpyPTState& out) const noexcept {
         if (!valid_ || has_transport_) return false;
-        if (T < t_lo_ || T > t_hi_ || P < p_lo_ || P > p_hi_) return false;
+        if (!std::isfinite(T) || !std::isfinite(P) || T < t_lo_ || T > t_hi_ || P < p_lo_ || P > p_hi_)
+            return false;
 
         const double ft = (T - t_lo_) * inv_dt_;
         const std::size_t it = std::min<std::size_t>(static_cast<std::size_t>(ft), nt_ - 2);
@@ -191,7 +192,8 @@ public:
     // Fast O(1) bilinear lookup for transport properties (rho, mu, k, cp, pr).
     bool lookup_transport(double T, double P, FluidProperties& out) const noexcept {
         if (!valid_ || !has_transport_) return false;
-        if (T < t_lo_ || T > t_hi_ || P < p_lo_ || P > p_hi_) return false;
+        if (!std::isfinite(T) || !std::isfinite(P) || T < t_lo_ || T > t_hi_ || P < p_lo_ || P > p_hi_)
+            return false;
 
         const double ft = (T - t_lo_) * inv_dt_;
         const std::size_t it = std::min<std::size_t>(static_cast<std::size_t>(ft), nt_ - 2);

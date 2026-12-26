@@ -132,7 +132,8 @@ def test_resume_active_thermal(monkeypatch, relaxed, tmp_path):
             prefix = 'state.thermal.value.'
             assert bool(saved[prefix + 'strict'][0]) is not relaxed
             assert bool(saved[prefix + 'enthalpy.value.exact_heos_locked'][0]) is not relaxed
-            for field in ('strict', 'enthalpy.value.table_built'):
+            assert list(saved[prefix + 'enthalpy.value.table_enabled']) == [False, relaxed]
+            for field in ('strict', 'enthalpy.value.table_enabled', 'enthalpy.value.exact_heos_locked'):
                 broken = dict(saved)
                 broken[prefix + field] = saved[prefix + field] ^ 1
                 with pytest.raises(driver.module.VolumeError):

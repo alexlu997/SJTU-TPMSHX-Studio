@@ -80,8 +80,8 @@ def test_fixed_shanghai(shape, digest):
     assert field_digest(direct) == digest
 
 
-def compare_config(folder, cfg):
-    control = RunControl(cpu_threads=1, native_library=NATIVE, native_table_directory=str(TABLES))
+def compare_config(folder, cfg, *, cpu_threads=1):
+    control = RunControl(cpu_threads=cpu_threads, native_library=NATIVE, native_table_directory=str(TABLES))
     _, direct, metrics = compute(cfg, case_id='reference', control=control)
     saved = load_result(folder / 'results.h5')
     report = load_metrics(folder / 'metrics.json')
@@ -150,6 +150,31 @@ def compare_sampler(edges, fields, points):
                                   input=json.dumps(payload).encode(), cwd=DESKTOP, timeout=30)
     expected = [trilinear_sample_cell_field(a, centers, positions) for a in fields]
     np.testing.assert_array_equal(np.frombuffer(raw, '<f4'), np.asarray(expected, dtype='<f4').ravel())
+
+
+def test_auto_shanghai_worker_matches_direct(tmp_path):
+    from uuid import uuid4
+
+    from tests.python.worker.test_p2c_history_store import desktop_worker
+    from tm1.applications.worker.compute_settings import desktop_cpu_limit
+
+    cfg = reference(3)
+    request = cfg.to_dict()
+    limit = desktop_cpu_limit(request)
+    sid = f'{uuid4()}-1'
+    with desktop_worker(tmp_path, sid) as (client, _):
+        client.call('protocol.hello', HELLO)
+        reply = client.call('history.submit', dict(kind='full', request_id=str(uuid4()),
+                            config=request, source=dict(kind='file', label='Shanghai')))
+        job = client.wait_state(reply['job']['job_id'], TERMINAL, timeout=120)
+        assert job['state'] == 'completed', job
+        runtime = job['runtime']
+        assert runtime['mode'] == 'auto' and runtime['cpu_limit'] == runtime['effective_threads'] == limit
+        assert runtime['result_id']
+        folder = Path(job['outputs']['result']).parent
+        client.call('sys.shutdown', {})
+    _, saved, *_ = compare_config(folder, cfg, cpu_threads=limit)
+    assert saved.result_id == runtime['result_id']
 
 
 def test_section_levels():

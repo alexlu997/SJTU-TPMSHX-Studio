@@ -231,11 +231,13 @@ struct EnthalpyRun::Impl {
         PhysicalHeatLedger* ledger,const EnthalpyRunState& saved)
         :grid(input_grid),a(input_a),b(input_b),k_ss(solid_k),state(fields),control(options),physical_audit(ledger) {
         validate(false);validate_saved(saved);prepare_sides();prepare_scratch();
-        if (saved.table_built != table_built()
-            || (saved.exact_heos_locked && (!using_pt_table_ || control.skip_final_heos_refresh
-                                            || !saved.result.iterations)))
-            throw std::invalid_argument("saved HEOS table state differs");
-        if (saved.exact_heos_locked) using_pt_table_ = false;
+        if (saved.exact_heos_locked) {
+            if (!using_pt_table_ || control.skip_final_heos_refresh || !saved.result.iterations)
+                throw std::invalid_argument("invalid saved HEOS lock");
+            using_pt_table_ = false;
+        }
+        if (saved.table_enabled != table_enabled())
+            throw std::invalid_argument("saved HEOS table mask differs");
         result=saved.result;aa.restore(saved.acceleration);
         side_a->hin = result.inlet_enthalpy[0];
         side_b->hin = result.inlet_enthalpy[1];
@@ -333,8 +335,8 @@ struct EnthalpyRun::Impl {
         result.reference_independent_update=control.reference_independent_update;
         result.enthalpy_update_scale=update_scale(result.inlet_enthalpy);
     }
-    std::array<bool, 2> table_built() const {
-        return {pt_table_[0].valid(), pt_table_[1].valid()};
+    std::array<bool, 2> table_enabled() const {
+        return {using_pt_table_ && pt_table_[0].valid(), using_pt_table_ && pt_table_[1].valid()};
     }
     void prepare_pt_tables() {
         using_pt_table_ = false;
@@ -385,6 +387,22 @@ struct EnthalpyRun::Impl {
         }
     }
 
+    EnthalpyPTState exact_state(EnthalpyEOS& local, const EnthalpySideView& inp, double t, double p,
+                                std::size_t index, const char* tag) const {
+        try {
+            static const std::string empty;
+            return local.evaluate_state(inp.fluid, t, p, empty, inp.energy);
+        } catch (const WaterStateError& error) {
+            throw WaterStateError(location(grid, index, tag) + error.what());
+        } catch (const std::invalid_argument& error) {
+            if (error.what()[0] != ':') throw;
+            throw std::invalid_argument(location(grid, index, tag) + error.what());
+        } catch (const std::domain_error& error) {
+            if (error.what()[0] != ':') throw;
+            throw std::domain_error(location(grid, index, tag) + error.what());
+        }
+    }
+
     EnthalpyPTState eval_side_state_fast(std::size_t s, double T, double P, std::size_t cell_idx,
                                          const char* tag, EnthalpyEOS& local, bool allow_table) const {
         const auto& inp = (s == 0) ? a : b;
@@ -406,7 +424,7 @@ struct EnthalpyRun::Impl {
                 return {h, cp, 0.};
             }
         }
-        return local.evaluate_state(inp.fluid, T, P, location(grid, cell_idx, tag), inp.energy);
+        return exact_state(local, inp, T, P, cell_idx, tag);
     }
 
     void refresh_exact_heos() {
@@ -417,10 +435,9 @@ struct EnthalpyRun::Impl {
             auto& sd = *sides[s];
             const auto& inp = sd.input;
             if (!uses_co2_eos(inp.fluid) || inp.energy != EnergyRelation::eos_h_TP) continue;
-            const std::string tag = (s == 0) ? "HEOS verify A" : "HEOS verify B";
+            const char* tag = (s == 0) ? "HEOS verify A" : "HEOS verify B";
             property_cells(false, [&](std::size_t, std::size_t p, EnthalpyEOS& local) {
-                const auto actual = local.evaluate_state(inp.fluid, sd.t[p], inp.pressure[p],
-                    location(grid, p, tag), inp.energy);
+                const auto actual = exact_state(local, inp, sd.t[p], inp.pressure[p], p, tag);
                 sd.h[p] = actual.enthalpy;
                 sd.transport(local, p, {actual.cp, actual.conductivity});
                 return true;
@@ -992,8 +1009,8 @@ struct EnthalpyRun::Impl {
         saved.factor = factor_;
         saved.coarse_factor = coarse_factor_;
         saved.factor_valid = linear_.valid();
-        saved.table_built = table_built();
-        saved.exact_heos_locked = !using_pt_table_ && (saved.table_built[0] || saved.table_built[1]);
+        saved.table_enabled = table_enabled();
+        saved.exact_heos_locked = !using_pt_table_ && (pt_table_[0].valid() || pt_table_[1].valid());
         return saved;
     }
     EnthalpyResult take_result(std::array<std::vector<double>,2>* conductivity) {

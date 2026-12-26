@@ -1,6 +1,6 @@
 #pragma once
 
-// Define TPMSHX_KERNEL_TIMING only in a diagnostic build. Nested totals overlap.
+// Define TPMSHX_KERNEL_TIMING only for diagnostics. Nested calls and concurrent lanes overlap.
 #ifdef TPMSHX_KERNEL_TIMING
 #include <atomic>
 #include <chrono>

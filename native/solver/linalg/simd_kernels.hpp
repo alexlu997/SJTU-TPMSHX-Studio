@@ -7,6 +7,25 @@ namespace tpmshx::simd {
 // Runtime check: true when the running x86_64 CPU supports AVX2 + FMA3.
 bool has_avx2_fma() noexcept;
 
+// All pointers refer to k=0 in the current (i,j) row. The caller checks the
+// interior stencil and dispatches red-black updates or read-only F2 evaluation.
+struct MomentumLine {
+    std::ptrdiff_t ny, nz;
+    const double* widths[3];
+    double* velocity[3];
+    double* correction;
+    const double *density, *viscosity, *effective, *permeability, *forchheimer, *pressure;
+};
+int momentum_line(const MomentumLine& line, int axis, int first, bool consistent, double alpha,
+                  int& finite, double* numerator, double* denominator) noexcept;
+
+void pressure_pack(const double* r, const float* inv_diag, float* b, float* x,
+                   double scale, std::size_t lo, std::size_t hi) noexcept;
+void pressure_unpack_line(std::size_t base, std::size_t nz, std::size_t sx, std::size_t sy,
+                          std::size_t parity, const float* b, const float* inv_diag,
+                          const float* cx, const float* cy, const float* cz, const float* x,
+                          double scale, double* dst) noexcept;
+
 // Convert float64[lo..hi) -> float32[lo..hi).
 void f64_to_f32_range(const double* src, float* dst, std::size_t lo, std::size_t hi) noexcept;
 
@@ -22,7 +41,7 @@ void csr_residual_f32_range(const int* outer, const int* inner, const float* val
                             std::size_t r_lo, std::size_t r_hi) noexcept;
 
 // In-place forward/backward unit-L / U triangular solve in float32 for RAS-ILU(0).
-void ras_ilu0_trisolve_f32(int m, const int* rp, const int* ci, const int* dp,
+void ras_ilu0_trisolve_f32(int m, const int* lower, const int* ci, const int* upper,
                            const float* lv, const float* id, float* x) noexcept;
 
 // Interior line float64 7-point structured 3D pressure SpMV for k in [1, nz-1).
