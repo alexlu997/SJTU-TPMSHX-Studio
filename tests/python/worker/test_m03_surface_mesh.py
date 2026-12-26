@@ -16,7 +16,7 @@ from tm1.applications.worker.surface_mesh import (
     export_lattice_mesh,
     export_surface_mesh,
 )
-from tm1.file_io.result_io import load_result_design_field, load_result_field, load_result_header
+from tm1.file_io.result_io import ResultFieldReader, load_result_field, load_result_header
 from tm1.postprocess.lattice_mesh import (
     GradedCellUnsupportedError,
     MeshLimitError,
@@ -189,7 +189,7 @@ def test_worker_result_surface_mesh_end_to_end_and_cache(tmp_path):
     out_dir = tmp_path / 'run_diamond_3d'
     env = {**os.environ, 'TM1_FIELD_EXCHANGE_ROOT': str(exchange_root)}
 
-    with worker(tmp_path, env=env) as client:
+    with worker(tmp_path, env=env, native_library=env.get('TPMSHX_NATIVE_SOLVER_EXTENSION')) as client:
         hello = client.call('protocol.hello', HELLO)
         assert 'geometry.export_lattice_mesh' in hello['operations']
         assert 'result.export_surface_mesh' in hello['operations']
@@ -323,10 +323,13 @@ def test_result_surface_mesh_rejects_2d_and_graded_l(tmp_path):
         from tm1.data_types.compute_config import ComputeConfig
         from tm1.file_io.metrics_io import save_metrics
         from tm1.file_io.result_io import save_result
+        from tm1.run_control.module_ports import RunControl
+
+        control = RunControl(native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
 
         air2d = _load_case('air_2d.json')
         air2d['solver'] = {'Nx': 8, 'Ny': 6, 'Nz': 1}
-        _, res2d, met2d = compute(ComputeConfig.from_dict(air2d))
+        _, res2d, met2d = compute(ComputeConfig.from_dict(air2d), control=control)
         r2_path, m2_path = tmp_path / 'r2.h5', tmp_path / 'm2.json'
         save_result(res2d, r2_path)
         save_metrics(met2d, m2_path)
@@ -344,7 +347,7 @@ def test_result_surface_mesh_rejects_2d_and_graded_l(tmp_path):
         # Graded L_field_m on a saved 3D result -> geometry.graded_l_unsupported.
         air3d = _load_case('air_3d.json')
         air3d['solver'] = {'Nx': 5, 'Ny': 4, 'Nz': 3}
-        _, res3d, met3d = compute(ComputeConfig.from_dict(air3d))
+        _, res3d, met3d = compute(ComputeConfig.from_dict(air3d), control=control)
         r3_path, m3_path = tmp_path / 'r3.h5', tmp_path / 'm3.json'
         save_result(res3d, r3_path)
         save_metrics(met3d, m3_path)
@@ -352,7 +355,20 @@ def test_result_surface_mesh_rejects_2d_and_graded_l(tmp_path):
             'job_id': 'j3d', 'route': 'run.full', 'state': 'completed',
             'outputs': {'result': str(r3_path), 'metrics': str(m3_path)},
         }
-        orig_design = load_result_design_field
+        import h5py
+        from tm1.file_io import result_io
+
+        # Check the cold path and the cached path with the same live HDF5 source.
+        with patch.object(h5py, 'File', wraps=h5py.File) as opened, \
+             patch.object(result_io, '_parse_descriptor', wraps=result_io._parse_descriptor) as parsed:
+            for count, field in enumerate(('Ts', 'Tb'), start=1):
+                desc = export_surface_mesh(
+                    exchange, cache, job_snapshot=snap3d,
+                    expected_result_id=str(res3d.result_id), phase='S', field=field, detail='low',
+                )
+                assert opened.call_count == count and parsed.call_count == 1
+                assert exchange.release(desc['resource_id']) == {'released': True}
+        orig_design = ResultFieldReader.load_design_field
         def _graded_l_loader(path, field_name):
             sel = orig_design(path, field_name)
             if field_name == 'L_field_m':
@@ -361,7 +377,7 @@ def test_result_surface_mesh_rejects_2d_and_graded_l(tmp_path):
                 return type(sel)(**{**sel.__dict__, 'values': vals})
             return sel
 
-        with patch('tm1.applications.worker.surface_mesh.load_result_design_field', side_effect=_graded_l_loader):
+        with patch.object(ResultFieldReader, 'load_design_field', _graded_l_loader):
             with pytest.raises(ProtocolError) as exc_graded:
                 export_surface_mesh(
                     exchange, cache, job_snapshot=snap3d,
@@ -378,7 +394,7 @@ def test_result_surface_mesh_rejects_2d_and_graded_l(tmp_path):
                 return type(sel)(**{**sel.__dict__, 'values': vals})
             return sel
 
-        with patch('tm1.applications.worker.surface_mesh.load_result_design_field', side_effect=_neg_t_loader):
+        with patch.object(ResultFieldReader, 'load_design_field', _neg_t_loader):
             with pytest.raises(ProtocolError) as exc_negt:
                 export_surface_mesh(
                     exchange, cache, job_snapshot=snap3d,
@@ -387,15 +403,10 @@ def test_result_surface_mesh_rejects_2d_and_graded_l(tmp_path):
             assert exc_negt.value.data['code'] == 'result.invalid'
 
         # M2: missing delta_levelset -> result.invalid.
-        orig_header = load_result_header
-        def _no_delta_header(path, **kwargs):
-            hdr = orig_header(path, **kwargs)
-            meta = dict(hdr.metadata)
-            params = {k: v for k, v in meta['parameters'].items() if k != 'delta_levelset'}
-            meta['parameters'] = params
-            return type(hdr)(**{**hdr.__dict__, 'metadata': meta})
-
-        with patch('tm1.applications.worker.surface_mesh.load_result_header', side_effect=_no_delta_header):
+        from dataclasses import replace
+        index = next(iter(exchange._header_cache.values()))
+        missing = replace(index, geometry_parameters={'tpms_type': index.geometry_parameters['tpms_type']})
+        with patch.object(exchange, '_lookup_cached_index', return_value=missing):
             with pytest.raises(ProtocolError) as exc_nodelta:
                 export_surface_mesh(
                     exchange, cache, job_snapshot=snap3d,
@@ -404,13 +415,13 @@ def test_result_surface_mesh_rejects_2d_and_graded_l(tmp_path):
             assert exc_nodelta.value.data['code'] == 'result.invalid'
 
         # M3: finite float64 Ts that overflows float32 -> result.invalid with zero stranded quota/files.
-        orig_field = load_result_field
+        orig_field = ResultFieldReader.load_field
         def _overflow_ts(path, field_name):
             sel = orig_field(path, field_name)
             vals = np.full_like(sel.values, 1e45)
             return type(sel)(**{**sel.__dict__, 'values': vals})
 
-        with patch('tm1.applications.worker.surface_mesh.load_result_field', side_effect=_overflow_ts):
+        with patch.object(ResultFieldReader, 'load_field', _overflow_ts):
             with pytest.raises(ProtocolError) as exc_f32:
                 export_surface_mesh(
                     exchange, cache, job_snapshot=snap3d,
@@ -518,7 +529,7 @@ def test_review_regressions_h1_m1_m3_m4_m5_l1_l3(tmp_path):
     # M5: malformed configs & sample ratio overflow return structured RPC errors (never internal.error).
     exchange_root = tmp_path / 'rpc_exchange'
     env = {**os.environ, 'TM1_FIELD_EXCHANGE_ROOT': str(exchange_root)}
-    with worker(tmp_path / 'rpc_store', env=env) as client:
+    with worker(tmp_path / 'rpc_store', env=env, native_library=env.get('TPMSHX_NATIVE_SOLVER_EXTENSION')) as client:
         client.call('protocol.hello', HELLO)
         for bad_cfg, expected_code in (
             ({'solver': 5}, 'geometry.invalid'),

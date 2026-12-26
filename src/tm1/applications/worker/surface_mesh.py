@@ -9,12 +9,11 @@ from typing import Any
 import numpy as np
 
 from tm1.applications.protocol.framing import ProtocolError
-from tm1.applications.worker.field_exchange import SURFACE_MESH_CAP_BYTES
+from tm1.applications.worker.field_exchange import SURFACE_MESH_CAP_BYTES, write_array
 from tm1.applications.worker.history_store import open_verified_archive_outputs
 from tm1.data_types.compute_config import ComputeConfig, _decode_canonical_settings
 from tm1.data_types.numeric_inputs import non_boolean_float
 from tm1.file_io.metrics_io import load_metrics
-from tm1.file_io.result_io import load_result_design_field, load_result_field, load_result_header
 from tm1.physical_models._native_gateway import TOPOLOGIES
 from tm1.postprocess.lattice_mesh import (
     DETAIL_SAMPLES_PER_CELL,
@@ -40,7 +39,8 @@ def _array_digest(value: float | np.ndarray) -> bytes:
     arr = np.ascontiguousarray(value, dtype='<f8')
     h = blake2b(digest_size=16)
     h.update(str(arr.shape).encode('ascii'))
-    h.update(arr.tobytes(order='C'))
+    if arr.nbytes:
+        h.update(memoryview(arr).cast('B'))
     return h.digest()
 
 
@@ -257,9 +257,7 @@ def _publish_mesh_bytes(
     def _write(stream) -> int:
         written = 0
         for arr in (pos, nrm, idx) + ((sc,) if sc is not None else ()):
-            raw = arr.tobytes(order='C')
-            stream.write(raw)
-            written += len(raw)
+            written += write_array(stream, arr)
         return written
 
     resource_id = exchange.publish_binary(
@@ -364,9 +362,12 @@ def export_surface_mesh(
         raise ProtocolError(-32000, 'result.not_ready',
                             'Surface mesh export requires a completed run.full or run.resume job.', job_id=job_id)
 
-    with open_verified_archive_outputs(job_snapshot) as (result_path, metrics_path):
+    with (
+        open_verified_archive_outputs(job_snapshot) as (result_path, metrics_path),
+        exchange.open_fields(result_path, job_id) as reader,
+    ):
+        header = reader.header
         try:
-            header = load_result_header(result_path, include_model_parameters=False)
             metrics = load_metrics(metrics_path)
         except Exception as exc:
             raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved result metadata.', job_id=job_id) from exc
@@ -445,8 +446,8 @@ def export_surface_mesh(
             return arr
 
         try:
-            L_sel = load_result_design_field(result_path, 'L_field_m')
-            t_sel = load_result_design_field(result_path, 't_field_m')
+            L_sel = reader.load_design_field('L_field_m')
+            t_sel = reader.load_design_field('t_field_m')
         except KeyError as exc:
             raise ProtocolError(-32000, 'result.field_missing', f'Required design field {exc.args[0]} is missing.', job_id=job_id) from exc
         except Exception as exc:
@@ -461,7 +462,7 @@ def export_surface_mesh(
                                 'Saved L_field_m and t_field_m must satisfy 0 < 2*t < L on every cell.', job_id=job_id)
 
         try:
-            field_sel = load_result_field(result_path, field)
+            field_sel = reader.load_field(field)
         except KeyError as exc:
             raise ProtocolError(-32000, 'result.field_missing', f'Required field {field} is missing.', job_id=job_id, field=field) from exc
         except Exception as exc:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 import math
 import os
@@ -31,6 +32,16 @@ VELOCITY_MAGNITUDE_RTOL = 1e-12
 _HEADER_CACHE_MAX = 8
 _HEX32_RE = re.compile(r'^[0-9a-f]{32}$')
 _ENV_ROOT = 'TM1_FIELD_EXCHANGE_ROOT'
+
+
+def write_array(stream, arr: np.ndarray) -> int:
+    """Write a little-endian array in C order. Reject short writes."""
+    if not arr.nbytes:
+        return 0
+    arr = np.ascontiguousarray(arr, dtype=arr.dtype.newbyteorder('<'))
+    if stream.write(memoryview(arr).cast('B')) != arr.nbytes:
+        raise OSError('Incomplete exchange array write.')
+    return arr.nbytes
 
 
 @dataclass
@@ -349,20 +360,25 @@ class FieldExchange:
         except Exception as exc:
             raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved result metadata.', job_id=job_id) from exc
 
+    @contextmanager
+    def open_fields(self, result_path: Path, job_id: str):
+        """Cache only the validated index after a successful selection."""
+        with ExitStack() as stack:
+            try:
+                reader = stack.enter_context(open_result_fields(
+                    result_path, include_model_parameters=False, lookup_index=self._lookup_cached_index,
+                ))
+            except Exception as exc:
+                raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved result metadata.', job_id=job_id) from exc
+            yield reader
+            if not reader.from_cache:
+                self._put_cached_index(reader.index)
+
     def export_job(self, job_snapshot: dict[str, Any], *, expected_result_id: str | None = None) -> dict[str, Any]:
         job_id = self._validate_job_ready(job_snapshot)
         with open_verified_archive_outputs(job_snapshot) as (result_path, metrics_path):
             metrics = self._load_metrics(job_id, metrics_path)
-            try:
-                cm = open_result_fields(
-                    result_path,
-                    include_model_parameters=False,
-                    lookup_index=self._lookup_cached_index,
-                )
-                reader = cm.__enter__()
-            except Exception as exc:
-                raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved result metadata.', job_id=job_id) from exc
-            try:
+            with self.open_fields(result_path, job_id) as reader:
                 header = reader.header
                 result_id, axis_order, cell_shape, edge_arrays = self._validate_header_and_metrics(
                     job_id, header, metrics, expected_result_id=expected_result_id,
@@ -388,39 +404,27 @@ class FieldExchange:
                 fields_desc: list[dict[str, Any]] = []
 
                 def _write(stream) -> int:
-                    loaded_fields = [
-                        (
-                            name,
-                            self._load_validated_field(
-                                reader, header,
-                                job_id=job_id, result_id=result_id, name=name, unit='K',
-                                axis_order=axis_order, cell_shape=cell_shape, edge_arrays=edge_arrays,
-                            ),
-                        )
-                        for name in REQUIRED_FIELDS
-                    ]
                     offset = 0
                     for axis, arr in edge_arrays:
-                        raw = arr.tobytes(order='C')
-                        stream.write(raw)
                         edges_desc.append({'axis': axis, 'shape': [int(arr.size)], 'offset_bytes': offset})
-                        offset += len(raw)
-                    for name, arr in loaded_fields:
-                        raw = arr.tobytes(order='C')
-                        stream.write(raw)
+                        offset += write_array(stream, arr)
+                    for name in REQUIRED_FIELDS:
+                        arr = self._load_validated_field(
+                            reader, header,
+                            job_id=job_id, result_id=result_id, name=name, unit='K',
+                            axis_order=axis_order, cell_shape=cell_shape, edge_arrays=edge_arrays,
+                        )
                         fields_desc.append({
                             'name': name, 'unit': 'K', 'association': 'cell-centered',
                             'component': None, 'shape': list(cell_shape), 'offset_bytes': offset,
                         })
-                        offset += len(raw)
+                        offset += write_array(stream, arr)
                     return offset
 
                 resource_id = self.publish_binary(
                     _write, total_bytes,
                     block_cap_bytes=FIELD_BLOCK_CAP_BYTES, job_id=job_id, result_id=result_id,
                 )
-                if not reader.from_cache:
-                    self._put_cached_index(reader.index)
                 return {
                     'format': FORMAT,
                     'resource_id': resource_id,
@@ -438,8 +442,6 @@ class FieldExchange:
                     'edges': edges_desc,
                     'fields': fields_desc,
                 }
-            finally:
-                cm.__exit__(None, None, None)
 
     def export_group(
         self,
@@ -464,16 +466,7 @@ class FieldExchange:
         job_id = self._validate_job_ready(job_snapshot)
         with open_verified_archive_outputs(job_snapshot) as (result_path, metrics_path):
             metrics = self._load_metrics(job_id, metrics_path)
-            try:
-                cm = open_result_fields(
-                    result_path,
-                    include_model_parameters=False,
-                    lookup_index=self._lookup_cached_index,
-                )
-                reader = cm.__enter__()
-            except Exception as exc:
-                raise ProtocolError(-32000, 'result.invalid', 'Failed to read saved result metadata.', job_id=job_id) from exc
-            try:
+            with self.open_fields(result_path, job_id) as reader:
                 header = reader.header
                 result_id, axis_order, cell_shape, edge_arrays = self._validate_header_and_metrics(
                     job_id, header, metrics, expected_result_id=expected_result_id,
@@ -537,10 +530,8 @@ class FieldExchange:
                 def _write(stream) -> int:
                     offset = 0
                     for axis, arr in edge_arrays:
-                        raw = arr.tobytes(order='C')
-                        stream.write(raw)
                         edges_desc.append({'axis': axis, 'shape': [int(arr.size)], 'offset_bytes': offset})
-                        offset += len(raw)
+                        offset += write_array(stream, arr)
 
                     if group == 'pressure':
                         pairs = [(name, comp, unit, prov, _load_one(name, unit)) for name, comp, unit, prov in output_specs]
@@ -578,8 +569,6 @@ class FieldExchange:
                                 )
 
                     for name, comp, unit, prov, arr in pairs:
-                        raw = arr.tobytes(order='C')
-                        stream.write(raw)
                         fields_desc.append({
                             'name': name,
                             'unit': unit,
@@ -589,15 +578,13 @@ class FieldExchange:
                             'shape': list(cell_shape),
                             'offset_bytes': offset,
                         })
-                        offset += len(raw)
+                        offset += write_array(stream, arr)
                     return offset
 
                 resource_id = self.publish_binary(
                     _write, total_bytes,
                     block_cap_bytes=FIELD_BLOCK_CAP_BYTES, job_id=job_id, result_id=result_id,
                 )
-                if not reader.from_cache:
-                    self._put_cached_index(reader.index)
                 return {
                     'format': GROUP_FORMAT,
                     'resource_id': resource_id,
@@ -617,8 +604,6 @@ class FieldExchange:
                     'edges': edges_desc,
                     'fields': fields_desc,
                 }
-            finally:
-                cm.__exit__(None, None, None)
 
     def release(self, resource_id: str) -> dict[str, bool]:
         if not isinstance(resource_id, str) or not _HEX32_RE.match(resource_id):
