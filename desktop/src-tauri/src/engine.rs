@@ -23,6 +23,8 @@ use tokio::{
 };
 
 pub type Reply<T> = Result<T, String>;
+mod compute;
+use compute::{job_runtime, FrozenCompute};
 const PROTOCOL: &str = "tm1.protocol/1";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const LIB: &str = "native/lib/windows-x64";
@@ -991,7 +993,14 @@ impl Worker {
              "grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},"preflight_warnings":self.report["warnings"]}), None).await
     }
     async fn submit(&mut self, args: Value, archived: Option<[f64; 2]>) -> Reply<Value> {
-        self.submit_key(args, archived, uuid()?).await
+        self.submit_key(args, archived, uuid()?, None).await
+    }
+    pub async fn compute_settings(&mut self, request: Value) -> Reply<Value> {
+        self.rpc("history.compute_settings", request).await
+    }
+    pub async fn freeze_compute(&mut self) -> Reply<Value> {
+        let view = self.compute_settings(json!({"action":"read"})).await?;
+        FrozenCompute::freeze(&view)
     }
     pub async fn report_lookup(&mut self, key: &str) -> Reply<Value> {
         self.rpc("history.lookup", json!({"request_id":key})).await
@@ -1046,6 +1055,16 @@ impl Worker {
         thread: &str,
         snapshot: &Value,
     ) -> Reply<Value> {
+        self.submit_sweep_prepared_with_compute(key.into(), thread.into(), snapshot.clone(), None)
+            .await
+    }
+    pub async fn submit_sweep_prepared_with_compute(
+        &mut self,
+        key: String,
+        thread: String,
+        snapshot: Value,
+        frozen: Option<Value>,
+    ) -> Reply<Value> {
         if self.close_prompt().is_some() {
             return Err("请先处理当前计算任务".into());
         }
@@ -1055,7 +1074,8 @@ impl Worker {
             "source":{"kind":"report","id":thread,"label":"报告算例"},"grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},
             "preflight_warnings":self.report["warnings"]}),
             None,
-            key.into(),
+            key,
+            frozen,
         )
         .await
     }
@@ -1097,6 +1117,7 @@ impl Worker {
                     json!({"kind":"resume","parent_job_id":id,"parent_row_version":ver}),
                     Some(pair),
                     key.into(),
+                    None,
                 )
                 .await;
         }
@@ -1108,6 +1129,7 @@ impl Worker {
             return Err("预检结果发生变化，请重新确认".into());
         }
         self.discard_all().await?;
+        let frozen = self.freeze_compute().await?;
         if let Some(cancel) = abort {
             cancel.check()?
         }
@@ -1125,13 +1147,14 @@ impl Worker {
         self.report = snapshot["report"].clone();
         self.submit_key(json!({"kind":"full","config":snapshot["config"],"resolved":snapshot["resolved"],
             "source":{"kind":"report","id":thread,"label":"报告算例"},"grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},
-            "preflight_warnings":self.report["warnings"]}),None,key.into()).await
+            "preflight_warnings":self.report["warnings"]}),None,key.into(),Some(frozen)).await
     }
     async fn submit_key(
         &mut self,
         mut args: Value,
         archived: Option<[f64; 2]>,
         key: String,
+        frozen: Option<Value>,
     ) -> Reply<Value> {
         let resume = args["kind"] == "resume";
         let temperatures = if let Some(pair) = archived {
@@ -1142,6 +1165,13 @@ impl Worker {
             inlets(&args["config"])?
         };
         let out = self.session.join(format!("run-{key}"));
+        if !resume {
+            let policy = match frozen {
+                Some(value) => value,
+                None => self.freeze_compute().await?,
+            };
+            FrozenCompute::parse(policy)?.apply(&mut args);
+        }
         args["request_id"] = json!(key);
         let parent = args["parent_job_id"].clone();
         let mut submitted = self.rpc("history.submit", args).await?;
@@ -1201,7 +1231,11 @@ impl Worker {
                 );
             }
         }
-        json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"].is_object().then(||diagnostic(&self.job["error"],true)),"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"]})
+        let mut status = json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"].is_object().then(||diagnostic(&self.job["error"],true)),"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"]});
+        if let Some(runtime) = job_runtime(&self.job) {
+            status["runtime"] = runtime;
+        }
+        status
     }
     pub async fn control(&mut self, action: &str) -> Reply<Value> {
         if self.job.is_null() {
