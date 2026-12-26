@@ -1,0 +1,57 @@
+import {useLayoutEffect, useRef, type ReactNode} from 'react'
+import {X} from 'lucide-react'
+import type {Study} from './state'
+import {canResume, phases, tasks} from './projection'
+
+export function Modal({label,children,close,variant='confirm',frozen=false}:{
+  label:string;children:ReactNode;close:()=>void;variant?:string;frozen?:boolean
+}){
+  const ref=useRef<HTMLDialogElement>(null)
+  useLayoutEffect(()=>{
+    const previous=document.activeElement
+    const dialog=ref.current!
+    dialog.showModal()
+    return ()=>{
+      dialog.close()
+      if(previous instanceof HTMLElement)previous.focus({preventScroll:true})
+    }
+  },[])
+  return <dialog className={'st-modal st-'+variant} aria-label={label} ref={ref}
+    onCancel={e=>{e.preventDefault();if(!frozen)close()}}>
+    <div className="st-modal-head"><h2>{label}</h2><button disabled={frozen} onClick={close} aria-label={'关闭'+label}><X/></button></div>
+    {children}
+  </dialog>
+}
+
+export function StudyHistory({study,close}:{study:Study;close:()=>void}){
+  const {list,opening,listing,error}=study.state
+  const v=study.reading.view
+  return <Modal variant="drawer" label="研究记录" close={close}>
+    <div className="st-scroll">
+      <div className="st-line"><h3>按最近活动排序</h3>
+        <button disabled={listing} onClick={()=>void study.history()}>刷新记录</button>
+      </div>
+      {error&&<p role="alert">{error}</p>}
+      {!list.items.length&&<p>{listing?'正在读取…':'还没有研究记录。'}</p>}
+      {list.items.map((item,i)=><div className="st-record" key={item.study_id}>
+        <button disabled={item.integrity==='invalid'||opening} aria-pressed={v?.item.study_id===item.study_id}
+          onClick={()=>void study.open(item)}>
+          <b>{i===0?'最近 · ':''}{item.label_zh}</b>
+          <span>{tasks[item.family]} · 版本 {item.revision} · {phases[item.state]}</span>
+          <small>{new Date(item.updated_utc).toLocaleString('zh-CN')} · {{invalid:'证据损坏，已隔离',unchecked:'待核验',valid:'已核验'}[item.integrity]}</small>
+        </button>
+        {v?.item.study_id===item.study_id&&<>
+          <p>尝试记录</p>
+          {v.attempts.map(a=><button key={a.attempt_id} disabled={opening} aria-pressed={a.attempt_id===v.attempt_id}
+            title={a.attempt_id} onClick={()=>void study.open(item,a.attempt_id).then(ok=>{if(ok)close()})}>
+            {tasks[a.kind]} · {a.attempt_id.slice(0,8)} · {phases[a.state]}
+            {a.attempt_id===item.head?.attempt_id?' · 当前有效版本':''}
+          </button>)}
+          {canResume(v)&&<button className="primary" disabled={study.blocked}
+            onClick={()=>{close();void study.submit({kind:'resume',ref:v.ref!})}}>继续优化</button>}
+        </>}
+      </div>)}
+      {list.next_cursor&&<button disabled={listing} onClick={()=>void study.history(false,true)}>读取更多</button>}
+    </div>
+  </Modal>
+}

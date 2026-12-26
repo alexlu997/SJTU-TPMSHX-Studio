@@ -95,6 +95,13 @@
 .follow-reply {align-self:center;min-height:28px;color:var(--accent-focus)}
 .comparison th[data-target=true] {background:var(--accent-soft)}
 .app-bar:has(.job-bar) .rp-title {display:none}
+.app-bar .rp-title {min-width:0;overflow:hidden;text-overflow:ellipsis}
+.app-bar .job-bar {min-width:0;flex:0 1 auto}
+.app-bar .job-bar :is(button,.stop-confirm) {flex:none}
+@media (width < 1120px) {
+  .app-bar .rp-context-bar {min-width:0}
+  .app-bar .rp-context-bar>span {overflow:hidden;text-overflow:ellipsis;min-width:0}
+}
 .rp-log [data-speech] {white-space:pre-wrap;max-width:100%}
 .rp-log [data-speech=user] {justify-self:end;max-width:85%;border-radius:14px 14px 3px 14px;background:var(--accent-soft);padding:9px 16px}
 .rp-log [data-speech] small {display:block;color:var(--text-muted);font-size:12px;margin-bottom:4px}

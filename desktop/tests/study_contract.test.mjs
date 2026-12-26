@@ -1,0 +1,95 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {connect, load} from './fixtures/study_v1/server.mjs'
+import {fixtures} from './fixtures/study_v1/mock.mjs'
+
+const api=await load('study/api.ts')
+const ok=data=>({v:1,ok:true,data})
+const {q,f,p,stale,snap,detail,base,pick,view,rows,job,param,load:loaded}=fixtures()
+const intent=({request:{v,...r}})=>r
+
+test('section 4.4 exact Tauri envelopes, generation, and structured error',async()=>{
+  const sent=[]
+  await connect((name,frame)=>{
+    sent.push([name,frame])
+    return sent.length===4?stale:ok({...snap,job:{...job,request_id:frame.request.request_id},kind:frame.request.task.kind})
+  })
+  for(const example of [q,f,p])await api.study(31,intent(example))
+  assert.deepEqual(sent,[q,f,p].map(e=>['study',{...e,generation:31}]))
+  await assert.rejects(api.study(31,intent(f)),e=>e instanceof api.StudyError&&e.issue.code==='stale_revision'&&
+    e.issue.current_revision===5&&e.message.includes(stale.error.message_zh))
+})
+test('strict request boundary rejects extra fields, non-finite numbers, bools, bad ids and oversized input before IPC',async()=>{
+  let calls=0
+  await connect(()=>{calls++})
+  for(const patch of [
+    {v:2},{request_id:'invalid'},{args_file:'x'},{task:{kind:'export'}},
+    {task:{...f.request.task,key:{...pick.key,index:true}}},
+    {task:{...f.request.task,key:{...pick.key,ref:{...pick.key.ref,revision:-1}}}},
+    {task:{...p.request.task,source:{...p.request.task.source,result_id:'测'.repeat(90000)}}},
+    ...[NaN,Infinity,-Infinity].map(n=>({task:{kind:'seed',base:{...base,config:{...base.config,extra:n}}}}))
+  ])await assert.rejects(api.study(31,{...intent(f),...patch}))
+  for(const request of [{op:'list',cursor:'bad',limit:50},{op:'list',cursor:null,limit:51},
+    {op:'open',cursor:null,limit:101,revision:1,attempt_id:null,study_id:view.item.study_id}])
+    await assert.rejects(api.study(31,request))
+  assert.equal(calls,0)
+})
+test('reject stale generation, reply version, and candidate evidence mismatch',async()=>{
+  await connect(()=>({v:2,ok:true,data:view}))
+  await assert.rejects(api.study(31,{op:'caps'}),/协议/)
+  await connect(()=>ok({...detail,row:rows[1]}))
+  await assert.rejects(api.study(31,{op:'detail',key:pick.key}),/候选/)
+  await assert.rejects(api.study(30,{op:'caps'}),/会话/)
+})
+test('one evidence key drives detail, original load, and preview without a directory or physical payload',async()=>{
+  const requests=[]
+  await connect((name,{request})=>{requests.push(request);return ok(request.op==='detail'?detail:
+    {...snap,kind:request.task.kind,job:{...job,request_id:request.request_id},result:{type:'load',value:loaded}})})
+  const selected=(await api.study(31,{op:'detail',key:pick.key})).choices[0].pick
+  await api.study(31,{...intent(f),task:{kind:'load',pick:selected,base}})
+  await api.study(31,{...intent(p),task:{...p.request.task,source:{kind:'candidate',pick:selected}}})
+  assert.deepEqual(requests[1].task,{kind:'load',pick,base})
+  assert.deepEqual(requests[2].task.source,{kind:'candidate',pick})
+})
+test('read consistent pages under the exact attempt and reject a mixed revision',async()=>{
+  const cursor='d'.repeat(64),calls=[]
+  await connect((name,{request:r})=>{
+    calls.push(r)
+    return ok({...view,rows:{items:r.cursor?rows.slice(2):rows.slice(0,2),next_cursor:r.cursor?null:cursor}})
+  })
+  const joined=await api.readView(31,view.item,null,()=>true)
+  assert.deepEqual(joined.rows,view.rows)
+  assert.deepEqual(calls.map(c=>[c.attempt_id,c.cursor]),[[null,null],[view.attempt_id,cursor]])
+  await connect(()=>ok({...view,ref:{...view.ref,revision:5}}))
+  await assert.rejects(api.readView(31,view.item,null,()=>true),/证据/)
+  assert.equal(await api.readView(31,view.item,null,()=>false),undefined)
+})
+test('submitted, running, pause, lookup, then explicit resume from the paused head',async()=>{
+  const states=['submitted','running','paused','paused','completed'],requests=[]
+  await connect((name,{request:r})=>{
+    const state=states[requests.length],settled=['paused','completed'].includes(state)
+    requests.push(r)
+    return ok({...snap,kind:r.task?.kind??snap.kind,job:{...job,request_id:r.request_id??job.request_id},state,settled,actions:settled?[]:snap.actions,seq:requests.length})
+  })
+  await api.study(31,{op:'submit',task:param,request_id:job.request_id})
+  await api.study(31,{op:'status',job})
+  await api.study(31,{op:'control',job,action:'pause'})
+  await api.study(31,{op:'lookup',request_id:job.request_id})
+  const final=await api.study(31,{op:'submit',task:{kind:'resume',ref:view.ref},request_id:p.request.request_id})
+  assert.equal(final.state,'completed')
+  assert.deepEqual(requests.at(-1).task,{kind:'resume',ref:view.ref})
+  await assert.rejects(api.study(31,{op:'submit',request_id:job.request_id,task:{kind:'resume',ref:view.ref,search:param.search}}))
+})
+test('scope input guards also reject nested fields and mismatched option types',async()=>{
+  let calls=0
+  await connect(()=>{calls++})
+  for(const task of [
+    {...q.request.task,port_template:{kind:'full_open',dir:1}},
+    {...q.request.task,nodes:{...q.request.task.nodes,L_cell_mm:[true]}},
+    {...param,parametric_space:{...param.parametric_space,workers:8}},
+    {...param,parametric_requirements:{...param.parametric_requirements,conditions:{other:{dP_A_max_Pa:2,dP_B_max_Pa:3}}}},
+    {...param,search:{...param.search,n_iter:false}},
+    {...param,conditions:[{condition_id:'constructor'}]}
+  ])await assert.rejects(api.study(31,{op:'submit',request_id:job.request_id,task}))
+  assert.equal(calls,0)
+})

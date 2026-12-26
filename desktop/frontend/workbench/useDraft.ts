@@ -35,10 +35,11 @@ export function useDraft(session: Session | undefined, onEdit: () => void,active
   const accepted=useRef(0)
   const recommendation=useRef<{key:string;config:Case}|undefined>(undefined)
   function revision(){return ++nextId.current}
-  function apply(next:Validated) {
+  function apply(next:Validated,source?:Source) {
     keep(undefined)
     const prev=latest.current!
-    const applied={...prev,config:next.config,raw:{},recommend:false,revision:next.revision}
+    const applied:Draft={...prev,...(source?{source,gridMode:'manual'}:{}),config:next.config,raw:{},recommend:false,revision:next.revision}
+    if(source)setSaved(JSON.stringify(source.baseline))
     sequence.current=accepted.current=next.revision
     latest.current=applied
     setDraft(applied)
@@ -107,10 +108,31 @@ export function useDraft(session: Session | undefined, onEdit: () => void,active
     onEdit()
   }
 
+  const [requested,request]=useState<number>()
+  const waiting=useRef<{resolve:(v:Validated)=>void;reject:(e:Error)=>void}|undefined>(undefined)
+  function ensure():Promise<Validated>{
+    if(!session||!draft||draft.revision!==sequence.current||waiting.current)
+      return Promise.reject(Error('请等工作台输入就绪后重试。'))
+    if(snapshot)return snapshot.grid.axes&&!snapshot.grid.errors.length?Promise.resolve(snapshot):
+      Promise.reject(Error('请先修正工作台网格。'))
+    return new Promise((resolve,reject)=>{
+      waiting.current={resolve,reject}
+      request(draft.revision)
+    })
+  }
   useEffect(()=>{
-    if(!active||!session||!draft||draft.revision===accepted.current||draft.revision===validated?.revision)return
+    if(requested===undefined||!waiting.current)return
+    if(!session||requested!==sequence.current||validated?.revision===requested){
+      if(session&&requested===sequence.current&&validated?.grid.axes&&!validated.grid.errors.length)waiting.current.resolve(validated)
+      else waiting.current.reject(Error('工作台输入已变更或无效，请重新核对。'))
+      waiting.current=undefined
+      request(undefined)
+    }
+  },[session,draft,requested,validated])
+  useEffect(()=>{
+    if((!active&&requested===undefined)||!session||!draft||draft.revision===accepted.current||draft.revision===validated?.revision)return
     const {revision}=draft
-    return queue.schedule(async()=>{
+    const cancel=queue.schedule(async()=>{
       if(sequence.current!==revision||session.generation!==activeGeneration.current)return
       try {
         const input=candidate(draft),key=gridKey(input)
@@ -125,10 +147,17 @@ export function useDraft(session: Session | undefined, onEdit: () => void,active
         latest.current={...draft,config:next.config,recommend:false,raw}
         receivePreview(next)
       } catch (e) {
-        if (sequence.current===revision) setGridError(String(e))
+        if (sequence.current===revision){
+          setGridError(String(e))
+          waiting.current?.reject(Error(String(e)))
+          waiting.current=undefined
+          request(undefined)
+        }
       }
     })
-  },[session,draft,active,queue])
+    if(requested===revision)queue.flush()
+    return cancel
+  },[session,draft,active,queue,requested])
 
   const snapshot=validated?.revision===draft?.revision?validated:undefined
   const c=snapshot?.config??draft?.config
@@ -144,5 +173,5 @@ export function useDraft(session: Session | undefined, onEdit: () => void,active
   const fine=originalShanghai&&draft?.gridMode==='manual'&&snapshot.grid.cell_count===500000&&
     snapshot.grid.actual_shape?.join(',')==='200,50,50'
   return {switchTemplate,undoSwitch:replaced?undoSwitch:undefined,refine:originalShanghai?refine:undefined,fine,apply,revision,currentRevision:()=>sequence.current,source:draft?.source,form,c,snapshot,flush:queue.flush,display,gridError,dirty,
-    manual:draft?.gridMode==='manual',recommend,template,replace,reconnect,change,invalidate,markSaved}
+    manual:draft?.gridMode==='manual',recommend,template,replace,reconnect,change,invalidate,markSaved,ensure}
 }

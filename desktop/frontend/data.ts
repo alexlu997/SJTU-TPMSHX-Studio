@@ -2,7 +2,7 @@ import type { Preview } from './Plan'
 import {fieldCodes} from './recolor'
 import type { Scalars } from './scalars'
 import {extent,type Limits} from './colormaps'
-export type AppMode = 'report'|'workbench'
+export type AppMode = 'report'|'workbench'|'study'
 export type Topology = 'Gyroid'|'Diamond'
 export const fluidNames = {air:'空气', water:'水', sco2:'sCO₂', co2:'CO₂'}
 type Inlet = { type:keyof typeof fluidNames; T_in_K:number; u_mps:number; P_in_Pa:number; mass_flow_kg_s:number|null }
@@ -16,6 +16,7 @@ export type Case = {
 }
 export type Template = {id:string;label:string;config:Case}
 export type Source = {kind:'history';number:number;label:string;baseline:Case} | {kind:'file';label:string;baseline:Case} | {kind:'template';id:string;label:string;baseline:Case}
+  | (import('./study/types').Origin & {baseline:Case})
 export function fluids(c:Case){return fluidNames[c.fluid_A.type]+'–'+fluidNames[c.fluid_B.type]}
 export function counts({Nx,Ny,Nz}:Case['solver']){return Nz>1?[Nx,Ny,Nz]:[Nx,Ny]}
 export type Session = { workspace_mode:'test'|'user'; workspace_id:string; generation:number; cases:Template[]; hello:{ protocol:string; package_version:string; native_libraries:{name:string}[] } }

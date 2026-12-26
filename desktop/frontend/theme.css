@@ -194,7 +194,7 @@ header, .tools, .row, h3, .number, .seg, footer, .field-head, .hint, .notice, .s
   align-items: center;
 }
 
-/* Both modes use the same coordinates, including the narrow drawer trigger. */
+/* Keep the mode switch at the same position in each workspace. */
 :root {--rail:clamp(172px,11vw,224px);--bar:48px}
 .app-bar {
   height:var(--bar);
@@ -211,6 +211,7 @@ header, .tools, .row, h3, .number, .seg, footer, .field-head, .hint, .notice, .s
 .mode-switch {padding:3px;border-radius:9px;gap:2px;background:#eef2f8}
 .mode-switch button {position:relative;width:83px;height:28px;padding:0;gap:6px}
 .mode-switch button+button {width:99px}
+.app-bar .mode-switch button[data-mode=study] {width:111px}
 .mode-switch .activity {display:inline-flex;flex:none;color:var(--accent-main)}
 .activity[data-activity=paused] {width:7px;height:7px;background:#db8a17;border-radius:50%}
 .activity svg.lucide {width:12px;height:12px;animation:app-spin .9s linear infinite}
@@ -915,9 +916,10 @@ details p {
 }
 
 @media (width < 1120px) {
-  :root {--bar:46px}
   .app-bar {padding-right:8px;font-size:12px}
-  .app-bar .app-identity {padding-left:7px;width:230px;gap:5px;font-size:14px}
+  .app-bar .app-identity {padding-left:12px;width:132px;gap:5px;font-size:14px}
+  .app-bar .app-identity b {display:none}
+  .app-bar .mode-switch button[data-mode=study] {width:100px}
   .app-bar .history-trigger {margin:0;width:81px;gap:4px;padding-inline:3px}
   .app-bar .history-trigger small {max-width:29px;overflow:hidden;text-overflow:ellipsis}
   .app-bar .mode-switch button {width:68px;height:26px}
@@ -1399,6 +1401,18 @@ button.stop-action:hover {background:#fff2f0}
 .history-export,.result-save {display:flex;align-items:center;gap:4px}
 .history-export button,.result-save button {flex:1;padding-inline:4px;height:29px;color:var(--accent-focus)}
 .result-save {margin:4px 10px}
+.result-save:has([data-export-ntop]) {flex-wrap:wrap}
+.result-save button[data-export-ntop] {flex:1 0 100%}
+.bar-more {position:relative;flex:none}
+.bar-more .menu {min-width:166px;left:auto;right:0}
+.bar-more .menu button {display:flex;justify-content:flex-start}
+@media (width < 1120px) {
+  .app-bar>.status {min-width:0;max-width:260px}
+  .app-bar>.status>span:not(:has(.job-status)) {display:block;overflow:hidden;text-overflow:ellipsis}
+  .app-bar .status button {max-width:100%}
+  .app-bar .project>button strong,.app-bar .case-name {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .app-bar:has(.job-status) .app-identity b {display:none}
+}
 .result-save [data-load-case] {flex:2.4}
 .result-save button {border-color:var(--border-panel);background:var(--surface-input)}
 .history-row .pick-run {position:absolute;top:6px;right:6px;width:17px;height:17px;accent-color:var(--accent-focus)}

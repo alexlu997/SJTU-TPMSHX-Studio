@@ -1,0 +1,266 @@
+import {call} from '../bridge'
+import {sameKey, sameRef, sampleCount} from './projection'
+import type {Err, JobKey, Key, Pick, Ref, Reply, Request, Responses, Save, Snap, Task, Template, Tiny, View} from './types'
+
+export class StudyError extends Error {
+  constructor(readonly issue:Err){
+    super((issue.field?issue.field+' · ':'')+issue.message_zh)
+  }
+}
+export const message = (e:unknown) => e instanceof Error?e.message:String(e)
+const id=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const digest=/^[a-f0-9]{64}$/
+function requireValue(valid:unknown,field:string):asserts valid {
+  if(!valid)throw Error(field+'无效，请检查输入或刷新记录。')
+}
+function exact(value:object,fields:string) {
+  const keys=fields.split(' ')
+  requireValue(value&&Object.keys(value).length===keys.length&&keys.every(k=>Object.hasOwn(value,k)),'请求字段')
+}
+function count(value:number,min=1,max=Number.MAX_SAFE_INTEGER){
+  return Number.isSafeInteger(value)&&value>=min&&value<=max
+}
+const positive=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)&&value>0
+const topology=(value:unknown)=>value==='Gyroid'||value==='Diamond'
+function template(value:Template) {
+  if(value.kind!=='partial_template'){
+    exact(value,'kind')
+    requireValue(['full_open','shanghai_staggered'].includes(value.kind),'端口模板')
+    return
+  }
+  exact(value,'kind side_A side_B')
+  for(const side of [value.side_A,value.side_B]){
+    const second=['in','out'].flatMap(k=>k+'_z_ctr_frac' in side?[k+'_z_ctr_frac',k+'_z_w_frac']:[])
+    exact(side,['dir','in_ctr_frac','in_w_frac','out_ctr_frac','out_w_frac',...second].join(' '))
+    requireValue(count(side.dir,0,5)&&Object.entries(side).every(([k,v])=>k==='dir'||(k.endsWith('w_frac')?positive(v):Number.isFinite(v))),'端口参数')
+  }
+}
+function textKey(s:string){
+  return typeof s==='string'&&s!==''&&s.trim()===s&&[...s].length<=64&&!/[\p{Cc}/\\]/u.test(s)&&
+    !Object.hasOwn(Object.prototype,s)&&s!=='prototype'
+}
+function ref(r:Ref){
+  exact(r,'study_id attempt_id revision evidence_sha256')
+  requireValue(id.test(r.study_id)&&id.test(r.attempt_id)&&count(r.revision)&&digest.test(r.evidence_sha256),'研究版本')
+}
+function key(k:Key){
+  exact(k,'ref index row_sha256')
+  ref(k.ref)
+  requireValue(count(k.index,0)&&digest.test(k.row_sha256),'候选行')
+}
+function pick(p:Pick){
+  exact(p,'key condition_id grid variant')
+  key(p.key)
+  requireValue(textKey(p.condition_id)&&(p.grid==='screening'?p.variant==='screening':
+    (p.grid==='coarse'||p.grid==='fine')&&(['field','verified','rounded'].includes(p.variant)||p.grid==='coarse'&&p.variant==='raw')),'工况或网格')
+}
+function job(j:JobKey){
+  exact(j,'request_id job_id')
+  requireValue(id.test(j.request_id)&&id.test(j.job_id),'任务身份')
+}
+function validateTask(t:Task) {
+  if('base' in t){
+    exact(t.base,'revision config')
+    requireValue(count(t.base.revision,0,0xffffffff)&&!!t.base.config?.solver,'基准版本')
+  }
+  if('key' in t)key(t.key)
+  if('fine_grid' in t){
+    for(const grid of [t.fine_grid,t.kind==='quick_verify'?t.coarse_grid:null])
+      requireValue(grid===null||grid.length===3&&grid.every(v=>count(v,2)),'三维网格')
+  }
+  switch(t.kind){
+    case 'seed':return exact(t,'kind base')
+    case 'resume':exact(t,'kind ref');return ref(t.ref)
+    case 'load':exact(t,'kind pick base');return pick(t.pick)
+    case 'fine':
+      exact(t,'kind key recommendation_revision fine_grid')
+      return requireValue(t.recommendation_revision===null?!!t.fine_grid:count(t.recommendation_revision,0),'推荐版本或精网格')
+    case 'quick_verify':return exact(t,'kind key coarse_grid fine_grid')
+    case 'preview':{
+      exact(t,'kind source sample')
+      const s=t.source
+      if(s.kind==='run'){
+        exact(s,'kind job_id row_version result_id')
+        requireValue(id.test(s.job_id)&&count(s.row_version)&&typeof s.result_id==='string'&&s.result_id.length>0&&[...s.result_id].length<=240,'归档结果')
+      }else{
+        exact(s,'kind pick')
+        requireValue(s.kind==='candidate','构型来源')
+        pick(s.pick)
+      }
+      exact(t.sample,'counts sampling extrusion_depth_mm')
+      const {counts,sampling,extrusion_depth_mm:d}=t.sample
+      requireValue(['cell_centres','boundaries'].includes(sampling)&&(d===null||Number.isFinite(d)&&d>0),'采样参数')
+      sampleCount(counts,sampling,counts[2]===1?2:3,1_000_000)
+      return
+    }
+    case 'quick':{
+      exact(t,'kind cases arrangement rho_s_kg_m3 k_s_W_mK prop_model height_m max_span_m max_length_m port_template based_on_sha256 mode refine '+(t.mode==='fixed'?'cell':'nodes'))
+      requireValue(t.based_on_sha256===null||digest.test(t.based_on_sha256),'基准摘要')
+      template(t.port_template)
+      requireValue(['cross','counter'].includes(t.arrangement)&&['const','mean'].includes(t.prop_model)&&
+        positive(t.rho_s_kg_m3)&&positive(t.k_s_W_mK)&&[t.height_m,t.max_span_m,t.max_length_m].every(v=>v===null||positive(v)),'材料或外域参数')
+      requireValue(count(t.cases.length,1,4)&&new Set(t.cases.map(c=>c.case)).size===t.cases.length,'工况编号')
+      for(const c of t.cases){
+        exact(c,'case hot_fluid T_in_hot_K P_in_hot_Pa mdot_hot_kg_s cold_fluid T_in_cold_K P_in_cold_Pa mdot_cold_kg_s Q_W dT_hot_K dP_hot_limit_frac dP_cold_limit_frac')
+        requireValue([c.hot_fluid,c.cold_fluid].every(f=>['air','water','co2','sco2'].includes(f))&&
+          count(c.case,0)&&(c.Q_W===null)!==(c.dT_hot_K===null)&&Object.entries(c).every(([k,v])=>
+          k==='case'||k.endsWith('_fluid')||v===null&&(k==='Q_W'||k==='dT_hot_K')||typeof v==='number'&&v>0),'工况 '+c.case+' 的目标或输入')
+      }
+      if(t.mode==='fixed'){
+        requireValue(t.refine===false&&topology(t.cell.topology)&&positive(t.cell.L_cell_mm)&&positive(t.cell.t_wall_mm),'固定胞元')
+        exact(t.cell,'topology L_cell_mm t_wall_mm')
+      }else{
+        exact(t.nodes,'topologies L_cell_mm t_wall_mm')
+        requireValue(t.mode==='auto'&&typeof t.refine==='boolean'&&count(t.nodes.topologies.length*t.nodes.L_cell_mm.length*t.nodes.t_wall_mm.length,1,1024)&&
+          t.nodes.topologies.every(topology)&&t.nodes.L_cell_mm.every(positive)&&t.nodes.t_wall_mm.every(positive),'枚举组合')
+      }
+      return
+    }
+    case 'continuous':
+    case 'parametric':{
+      const {n_init,n_iter,q_batch,seed,method}=t.search
+      exact(t,'kind base topology conditions search '+(t.kind==='parametric'?'parametric_space parametric_requirements':'field_spec objective_mode mass_requirements'))
+      exact(t.search,'method n_init n_iter q_batch seed')
+      requireValue(count(n_init)&&count(n_iter,0)&&count(q_batch)&&count(seed,0,2147483647)&&count(n_init+n_iter*q_batch,1,1024),'搜索预算或种子')
+      const goal=t.kind==='continuous'?t.objective_mode:t.parametric_requirements.objective_mode
+      requireValue(topology(t.topology)&&['pareto_q_dp','min_mass','min_volume'].includes(goal),'研究拓扑或目标')
+      requireValue(method==='sobol'||method===(goal==='pareto_q_dp'?'qlognehvi':'qlognei'),'优化方法')
+      requireValue(t.conditions===null||count(t.conditions.length,1,4),'工况数')
+      for(const c of t.conditions??[]){
+        exact(c,'condition_id T_in_A_K P_in_A_Pa mass_flow_A_kg_s T_in_B_K P_in_B_Pa mass_flow_B_kg_s')
+        requireValue(textKey(c.condition_id)&&Object.entries(c).every(([k,v])=>k==='condition_id'||positive(v)),'工况输入')
+      }
+      const ids=t.conditions?.map(c=>c.condition_id)??['current']
+      requireValue(new Set(ids).size===ids.length,'工况名称')
+      const req=t.kind==='parametric'?t.parametric_requirements:t.mass_requirements
+      if(req){
+        requireValue(positive(req.solid_density_kg_m3)&&Object.keys(req.conditions).length===ids.length&&
+          ids.every(k=>Object.hasOwn(req.conditions,k)),'逐工况限制')
+        const optional=['Q_min_W','T_out_A_min_K','T_out_A_max_K','T_out_B_min_K','T_out_B_max_K',
+          'P_out_A_min_Pa','P_out_A_max_Pa','P_out_B_min_Pa','P_out_B_max_Pa']
+        for(const entry of Object.values(req.conditions)){
+          const keys=t.kind==='parametric'?optional.filter(k=>Object.hasOwn(entry,k)):['Q_min_W']
+          exact(entry,['dP_A_max_Pa','dP_B_max_Pa',...keys].join(' '))
+          requireValue(Object.values(entry).every(positive)&&(goal==='pareto_q_dp'||positive(entry.Q_min_W)),'工况限值')
+        }
+      }
+      if(t.kind==='parametric'){
+        const space=t.parametric_space
+        const requirements=t.parametric_requirements
+        const optional=['M_max_kg','V_max_m3','Q_ref_W'] as const
+        const fields=optional.filter(k=>Object.hasOwn(requirements,k))
+        exact(requirements,['objective_mode','heat_aggregation','solid_density_kg_m3','material_label','conditions',...fields].join(' '))
+        const heat=Object.values(requirements.conditions).filter(c=>c.Q_min_W!=null).length
+        requireValue((!heat||heat===ids.length)&&(!requirements.Q_ref_W||!heat)&&fields.every(k=>positive(requirements[k]))&&
+          textKey(requirements.material_label)&&['worst_ratio','mean_ratio'].includes(requirements.heat_aggregation),'材料或目标限制')
+        exact(space,'variables bounds port_template arrangement min_cells_per_axis min_port_width_m')
+        template(space.port_template)
+        requireValue(count(space.min_cells_per_axis)&&positive(space.min_port_width_m)&&['cross','counter'].includes(space.arrangement),'参数化空间')
+        requireValue(count(space.variables.length,2,8)&&space.bounds.length===new Set(space.variables).size&&space.variables.length===space.bounds.length&&
+          space.variables.every(k=>['L_dom_m','H_dom_m','Lz_m','L_cell_mm','t_wall_mm','w_frac','in_ctr_frac','out_ctr_frac'].includes(k))&&
+          space.bounds.every(pair=>pair.length===2&&pair.every(Number.isFinite)&&pair[0]<pair[1]),'变量范围')
+      }else{
+        requireValue(goal==='pareto_q_dp'?t.mass_requirements===null:goal==='min_mass'&&!!t.mass_requirements,'连续场目标')
+        if(t.mass_requirements)exact(t.mass_requirements,'solid_density_kg_m3 conditions')
+        const field=t.field_spec,volume=t.base.config.solver.Nz>1
+        exact(field,'n_ctrl_x n_ctrl_y symmetric_y spline_order L_bounds t_bounds'+(volume?' n_ctrl_z':''))
+        requireValue([field.n_ctrl_x,field.n_ctrl_y,...(volume?[field.n_ctrl_z!]:[])].every(v=>count(v,1,32))&&
+          count(field.spline_order,1,3)&&typeof field.symmetric_y==='boolean'&&
+          [field.L_bounds,field.t_bounds].every(pair=>pair.length===2&&pair.every(positive)&&pair[0]<pair[1]),'连续场控制点或范围')
+      }
+      return
+    }
+    default:throw Error('不支持此研究任务。')
+  }
+}
+function validate(request:Request){
+  if('request_id' in request)requireValue(id.test(request.request_id),'请求编号')
+  if('cursor' in request)requireValue((request.cursor===null||digest.test(request.cursor))&&count(request.limit,1,request.op==='list'?50:100),'分页参数')
+  switch(request.op){
+    case 'caps':return exact(request,'op')
+    case 'list':return exact(request,'op limit cursor')
+    case 'open':
+      exact(request,'op study_id revision attempt_id limit cursor')
+      return requireValue(id.test(request.study_id)&&count(request.revision)&&(request.attempt_id===null||id.test(request.attempt_id)),'研究身份')
+    case 'detail':exact(request,'op key');return key(request.key)
+    case 'lookup':return exact(request,'op request_id')
+    case 'status':exact(request,'op job');return job(request.job)
+    case 'control':
+      exact(request,'op job action')
+      requireValue(['pause','cancel'].includes(request.action),'控制操作')
+      return job(request.job)
+    case 'submit':exact(request,'op request_id task');return validateTask(request.task)
+    default:throw Error('不支持此研究操作。')
+  }
+}
+function finite(value:unknown,path:string){
+  if(value&&typeof value==='object'){
+    for(const [k,v] of Object.entries(value))finite(v,path+'.'+k)
+  }else requireValue(value===null||typeof value==='boolean'||typeof value==='string'||Number.isFinite(value),path)
+}
+const bytes=(value:unknown)=>new TextEncoder().encode(JSON.stringify(value)).length
+async function send<T>(name:'study'|'ntop_save'|'ntop_reveal',intent:object,generation:number) {
+  const request={v:1,...intent}
+  finite(request,'请求')
+  requireValue(bytes(request)<=256*1024,'请求长度')
+  const reply=await call<Reply<T>>(name,{request},generation)
+  requireValue(reply?.v===1&&typeof reply.ok==='boolean'&&bytes(reply)<=2*1024*1024,'研究协议或答复长度')
+  finite(reply,'答复')
+  if(!reply.ok)throw new StudyError(reply.error)
+  return reply.data
+}
+export async function study<R extends Request>(generation:number,request:R):Promise<Responses[R['op']]> {
+  validate(request)
+  const value=await send<Responses[R['op']]>('study',request,generation)
+  if(request.op==='caps')requireValue(value&&'contract' in value&&value.contract==='tm1.desktop-study/1','研究协议')
+  if(value&&'job' in value){
+    job(value.job)
+    requireValue(count(value.seq,0)&&typeof value.settled==='boolean'&&
+      (!('request_id' in request)||value.job.request_id===request.request_id)&&
+      (!('job' in request)||value.job.request_id===request.job.request_id&&value.job.job_id===request.job.job_id)&&
+      (request.op!=='submit'||value.kind===request.task.kind),'研究作业身份')
+  }
+  if(request.op==='detail')requireValue(value&&'row' in value&&sameKey(value.row.key,request.key)&&
+    value.choices.every(c=>sameKey(c.pick.key,request.key)),'候选证据')
+  return value
+}
+export async function save(generation:number,request:Save) {
+  exact(request,'request_id plan_sha256 preview_token')
+  requireValue(id.test(request.request_id)&&digest.test(request.preview_token)&&digest.test(request.plan_sha256),'预览凭据')
+  const result=await send<Snap|null>('ntop_save',request,generation)
+  if(result){
+    job(result.job)
+    requireValue(result.job.request_id===request.request_id&&result.kind==='export'&&count(result.seq,0),'导出作业身份')
+  }
+  return result
+}
+export async function reveal(generation:number,reveal_token:string) {
+  requireValue(digest.test(reveal_token),'显示凭据')
+  const r=await send<{shown:true}>('ntop_reveal',{reveal_token},generation)
+  requireValue(r.shown===true,'显示结果')
+}
+
+export async function readView(generation:number,item:Tiny,attempt_id:string|null,live:()=>boolean){
+  let view:View|undefined
+  const seen=new Set<string>()
+  let cursor:string|null=null
+  do{
+    const page:View=await study(generation,{op:'open',study_id:item.study_id,revision:item.revision,attempt_id,limit:50,cursor})
+    if(!live())return
+    requireValue(page.item.study_id===item.study_id&&page.item.revision===item.revision&&
+      (!attempt_id||attempt_id===page.attempt_id)&&(!page.ref||page.ref.study_id===item.study_id&&page.ref.attempt_id===page.attempt_id&&page.ref.revision===item.revision)&&
+      page.rows.items.every(row=>sameRef(row.key.ref,page.ref))&&page.points.every(dot=>sameRef(dot.key.ref,page.ref)),'研究证据')
+    if(!view){view=page;attempt_id=view.attempt_id}
+    else{
+      requireValue(sameRef(view.ref,page.ref),'研究分页版本')
+      view.rows.items.push(...page.rows.items)
+    }
+    cursor=page.rows.next_cursor
+    if(cursor){
+      requireValue(!seen.has(cursor)&&page.rows.items.length,'研究游标')
+      seen.add(cursor)
+    }
+  }while(cursor)
+  view.rows.next_cursor=null
+  return view
+}

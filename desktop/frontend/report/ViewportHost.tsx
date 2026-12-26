@@ -1,5 +1,5 @@
 import {useEffect,useLayoutEffect,useRef,useState} from 'react'
-import {createPortal} from 'react-dom'
+import {createPortal,flushSync} from 'react-dom'
 import {ArrowLeft} from 'lucide-react'
 import {Fields} from '../Fields'
 import {TopBar} from '../TopBar'
@@ -17,7 +17,7 @@ import {Lease} from './figureCache'
 const lease=new Lease()
 export type Request={key:number;set:FactSet;column:number;view:View;inspect?:FigureRecord}
 type Props={job:Request;hash:string;seq:number;publish:(ticket:string)=>Promise<void>;done:(error?:string)=>void
-  onEnter:()=>void;visible:boolean}
+  onEnter:()=>void;visible:boolean;change:(next:import('../data').AppMode)=>void}
 
 export function ViewportHost(props:Props){
   const {job,hash,done,visible}=props
@@ -97,7 +97,10 @@ export function ViewportHost(props:Props){
   const owner=inspect?'inspection':'report'
   return createPortal(<div className={'app figure-host'+(visible?' inspecting':' staging')} inert={!visible} data-lease={owner}
     data-run-number={run.number} data-axes={spec.axes} data-z={spec.z_m}>
-    {visible&&<TopBar mode="workbench" change={()=>done()}>
+    {visible&&<TopBar mode="inspection" change={next=>{
+      flushSync(()=>done())
+      if(next!=='report')props.change(next)
+    }}>
       <h2>#{run.number} · 场图巡检</h2><span className="grow"/>
       <button ref={leave} onClick={()=>done()}><ArrowLeft size={16}/>返回报告</button>
     </TopBar>}

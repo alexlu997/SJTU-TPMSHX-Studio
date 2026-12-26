@@ -7,7 +7,8 @@ export function actionFor(e:Stroke,blocked:boolean){
 }
 
 export function modalOpen(){
-  return !!document.querySelector('dialog[open],[role=dialog],.drawer,.menu,.rp-menu,.rp-compact-menu,.replace-case,.stop-confirm,[data-confirm],[data-discard],[role=menu]:not([popover]),.export-pick,select:open,:popover-open')
+  return Array.from(document.querySelectorAll('dialog[open],[role=dialog],.drawer,.menu,.rp-menu,.rp-compact-menu,.replace-case,.stop-confirm,[data-confirm],[data-discard],[role=menu]:not([popover]),.export-pick,select:open,:popover-open'))
+    .some(node=>node.getClientRects().length>0)
 }
 
 export function workbenchKeys(ready:boolean,run:()=>void,save:()=>void){
@@ -27,7 +28,7 @@ export function workbenchKeys(ready:boolean,run:()=>void,save:()=>void){
       window.dispatchEvent(new CustomEvent('tm1-step',{detail:key==='['?-1:1}))
       return
     }
-    const button=document.querySelector<HTMLButtonElement>('[data-key="'+key+'"]')
+    const button=Array.from(document.querySelectorAll<HTMLButtonElement>('[data-key="'+key+'"]')).find(el=>el.getClientRects().length)
     if(button&&!button.disabled){e.preventDefault();button.click()}
   }
 }

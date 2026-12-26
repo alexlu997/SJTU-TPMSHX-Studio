@@ -1,0 +1,74 @@
+import templates from '../../../fixtures/templates.json' with {type:'json'}
+import contract from './contract.json' with {type:'json'}
+
+export function fixtures(){
+  const [q,f,p,stale]=structuredClone(contract)
+  const key=f.request.task.key,ref=key.ref
+  const available={enabled:true,reason_zh:null}
+  const field={n_ctrl_x:3,n_ctrl_y:2,symmetric_y:true,spline_order:1,L_bounds:[5,9],t_bounds:[0.3,0.6]}
+  const search={method:'qlognehvi',n_init:4,n_iter:3,q_batch:2,seed:47}
+  const caps={contract:'tm1.desktop-study/1',active:null,owner:'idle',
+    features:Object.fromEntries(['quick','quick_verify','parametric','continuous','bo','sobol','fine','continuous_fine','ntop'].map(k=>[k,available])),
+    limits:{max_export_points:1000000,quick_combinations:1024,design_budget:1024,conditions:4,control_axis:32,decision_dim:1024},
+    defaults:{nodes:q.request.task.nodes,topologies:['Diamond','Gyroid'],quick_fluids:['air','water','co2','sco2'],prop_models:['mean','const'],
+      k_s_W_mK:17,rho_s_kg_m3:7800,prop_model:'const',arrangement:'cross',min_cells_per_axis:2,min_port_width_m:0.002,
+      solid_density_kg_m3:7800,material_label:'钢',field_2d:field,field_3d:{...field,n_ctrl_z:2},search}}
+  const config=templates.find(t=>t.id==='shanghai-3d').config
+  const base={revision:3,config}
+  const seed={base_revision:3,base_sha256:'d'.repeat(64),topology:'Gyroid',hot_fluid:'air',cold_fluid:'water',
+    T_in_hot_K:420,P_in_hot_Pa:101325,mdot_hot_kg_s:0.02,T_in_cold_K:300,P_in_cold_Pa:200000,mdot_cold_kg_s:0.05,
+    k_s_W_mK:17,arrangement:'cross',port_template:{kind:'full_open'},warnings_zh:[]}
+  const axes=[{key:'R',label_zh:'最大归一化芯体压降',unit:'1',better:'min'},{key:'U',label_zh:'冷侧换热量',unit:'W',better:'max'}]
+  const updated_utc='2026-12-26T12:00:00Z'
+  const item={study_id:ref.study_id,family:'parametric',mode:'pareto_q_dp',revision:4,updated_utc,state:'completed',head:ref,
+    last_attempt_id:ref.attempt_id,label_zh:'交叉流换热器 · 多工况参数化研究与精网格复核',integrity:'valid'}
+  const rows=[7,2,3,4,5,6,0,1,8,9].map((i,j)=>({
+    key:{...key,index:i},label_zh:i===7||i===2?'同名构型':'构型 '+i,status:i===9?'rejected':'completed',topology:'Gyroid',
+    domain_mm:[182,42,42],L_mm:7,t_mm:0.4,volume_m3:i===9?null:3.4e-4,mass_kg:i===9?null:0.42,dp_hot_frac:0.02,dp_cold_frac:0.04,
+    rank:{volume:j+1,mass:10-j,dp_hot:j+1,dp_cold:10-j,best:j===0,tags:j===0?['min-V','min-dP']:j===1?['min-wt']:[]},
+    mark:{feasible:i!==9&&i!==6,coarse_front:j<4,formal_front:j<3,verified_front:j<2,recommended:j===0,
+      formal_eligible:j<3,exploration_eligible:false,check:j===2?'flipped':j<2?'passed_formal':'not_run'},
+    reason_zh:i===9?'预筛拒绝，工况二超过冷侧压降上限。':null
+  }))
+  const points=rows.map(({key,mark},i)=>({key,mark,
+    raw:i===9?null:{x:[0.2,0.35,0.54,0.8,0.35,1.1,0.8,0.55,0.76][i],y:[302,410,470,530,410,362,481,372,318][i]},
+    rounded:i<4?{x:0.2+0.15*i,y:300+30*i}:null,fine:i<3?{x:0.23+0.15*i,y:280+33*i}:null}))
+  const param={kind:'parametric',base,conditions:null,search,topology:'Gyroid',
+    parametric_space:{variables:['L_dom_m','H_dom_m'],bounds:[[0.1,0.2],[0.03,0.05]],port_template:{kind:'full_open'},arrangement:'cross',
+      min_cells_per_axis:2,min_port_width_m:0.002},
+    parametric_requirements:{objective_mode:'pareto_q_dp',heat_aggregation:'worst_ratio',solid_density_kg_m3:7800,
+      material_label:'钢',conditions:{current:{dP_A_max_Pa:1000,dP_B_max_Pa:2000}}}}
+  const view={item,attempt_id:ref.attempt_id,ref,attempt_state:'completed',can_resume:false,partial:false,input:param,conditions:['current'],
+    search,recommendation_revision:1,track:'formal',coverage:'partial',verified_scope:'checked_subset_only',
+    counts:{total:10,usable:9,feasible:8,failed:1,front:4,checked:3},axes,points,front_order:[7,2,3,4],verified_order:[7,2],
+    rows:{items:rows,next_cursor:null},attempts:[{attempt_id:ref.attempt_id,kind:'parametric',state:'completed',updated_utc}],warnings_zh:[]}
+  const pick={key,condition_id:'current',grid:'coarse',variant:'raw'}
+  const metric={key:'Q',label_zh:'冷侧换热量',value:302,unit:'W',limit:300,residual:-2,reason_zh:null}
+  const length={key:'L_cell_mm',value:7.1,label_zh:'胞元长度',unit:'mm',limit:null,residual:null,reason_zh:null}
+  const detail={row:rows[0],params:[length],rounded_params:[{...length,value:7}],
+    metrics:[{condition_id:'current',grid:'coarse',variant:'raw',shape:[20,10,4],case_id:'case-01',result_id:'result-01',eligible:true,metrics:[metric],reasons_zh:[]}],
+    choices:[{pick,load:available,export:available}],verify:available,flip_reasons_zh:[],rounding_applied:true,low_re_share:[0.1,0.3],warnings_zh:[]}
+  const job={request_id:f.request.request_id,job_id:'77777777-7777-4777-8777-777777777777'}
+  const snap={job,kind:'parametric',study_id:item.study_id,attempt_id:view.attempt_id,revision:4,state:'submitted',settled:false,seq:1,last_seq:0,
+    actions:['pause','cancel'],pause_requested:false,cancel_requested:false,cpu_limit:4,effective_threads:4,progress:null,warnings_zh:[],error:null,result:null}
+  const progress={stage_zh:'正在运行工况',percent:30,n_evaluated:3,design_budget:10,n_usable:2,n_failed:1,n_pareto:2,elapsed_s:24,eta_s:null,
+    report_rev:1,last_sample_age_ms:16,conditions_total:1,conditions_visible:[{condition_id:'current',status_zh:'进行中',stage_zh:'求解'}],
+    axes,points:points.slice(0,3).map(p=>({index:p.key.index,xy:p.raw,feasible:p.mark.feasible,front:p.mark.coarse_front}))}
+  const token='a'.repeat(64),plan_sha256='c'.repeat(64)
+  const ports=['A','B'].flatMap(side=>['inlet','outlet'].map((role,i)=>({
+    side,role,face:side==='A'?['x_min','x_max'][i]:['y_max','y_min'][i],flow:side==='A'?[1,0,0]:[0,-1,0],
+    center_mm:side==='A'?[100*i,20,15]:[50,40*(1-i),15],
+    ranges_mm:side==='A'?[[100*i,100*i],[0,40],[0,30]]:[[0,100],[40*(1-i),40*(1-i)],[0,30]],full_face:true
+  })))
+  const stamp={source:p.request.task.source,config_sha256:token,source_sha256:token,result_sha256:token,metrics_sha256:token,
+    case_id:'case-01',result_id:'result-01',integrity:'result_verified',converged:true,check:'passed_formal',track:'formal',warnings_zh:[]}
+  const preview={preview_token:token,plan_sha256,expires_utc:'2099-12-31T00:00:00Z',stamp,dimension:2,sample:p.request.task.sample,
+    topology:'Gyroid',domain_mm:[100,40,30],origin_mm:[0,0,0],ranges_mm:[[2.5,97.5],[2,38],[0,0]],depth_source:'user_extrusion',
+    point_count:200,control_count:1,estimated_bytes:25438,envelope_volume_mm3:120000,L_range_mm:[7,7],t_range_mm:[0.4,0.4],
+    port_count:4,ports,checks:{source:true,domain:true,coordinates:true,fields:true,ports:true},warnings_zh:[]}
+  const files=['Lfield.csv','tfield.csv','geometry.csv','controls.csv','ports.csv','ntop_mapping.json','provenance.json'].map(name=>({name,bytes:16384,sha256:token}))
+  const receipt={request_id:job.request_id,folder_label:'TM1-nTop-20261227-test',plan_sha256,provenance_sha256:token,files,reveal_token:token,warnings_zh:[]}
+  const load={base_revision:base.revision,source:{kind:'study',label:'已核验构型',pick,config_sha256:token},shape:[20,10,4],
+    domain_mm:preview.domain_mm,topology:'Gyroid',ports,L_range_mm:[7,7],t_range_mm:[0.4,0.4],warnings_zh:[],mode:'locked',study_token:token}
+  return {q,f,p,stale,ref,key,available,caps,base,seed,axes,item,rows,points,param,view,pick,detail,job,snap,progress,preview,receipt,load,templates}
+}
