@@ -1,7 +1,7 @@
 import {useEffect,useImperativeHandle,type Ref,useMemo,useRef,useState} from 'react'
 import {Check,Download,Eye,EyeOff,Plus,Search,Settings2,X} from 'lucide-react'
 import {invoke} from '@tauri-apps/api/core'
-import {compute,overCapacity,type ComputeView} from '../computeClient'
+import {compute,previewThreads,overCapacity,type ComputeView} from '../computeClient'
 import {settings} from '../bridge'
 import {MemoryPanel,type MemoryHandle} from './Memory'
 import type {MemoryView} from './protocol'
@@ -9,6 +9,7 @@ import {addModels,builtin,credential,customService,effortProfile,guessReasoning,
 
 export type SettingsTab='models'|'memory'|'compute'
 type Props={
+  shape?:number[]
   data?:Data
   update:(p:Data)=>void
   initialTab?:SettingsTab
@@ -20,16 +21,14 @@ type Props={
 const blank:Model={id:'',display_name:'',reasoning:false}
 type Panel={ref:Ref<MemoryHandle>;close:()=>void}
 const pages={models:'模型与密钥',memory:'工程偏好',compute:'计算'}
-export function Settings({data,update,initialTab='models',memory,appBusy=false,onSavedMemory,close}:Props){
+export function Settings({shape,data,update,initialTab='models',memory,appBusy=false,onSavedMemory,close}:Props){
   const modal=useRef<HTMLDialogElement>(null)
   const models=useRef<MemoryHandle>(null),preferences=useRef<MemoryHandle>(null),threads=useRef<MemoryHandle>(null)
   const [tab,setTab]=useState<SettingsTab>(initialTab)
   function leave(proceed:()=>void){
-    switch(tab){
-      case 'models':return models.current?models.current.guard(proceed):proceed()
-      case 'memory':return preferences.current?.guard(proceed)
-      case 'compute':return threads.current?.guard(proceed)
-    }
+    const panel={models,memory:preferences,compute:threads}[tab].current
+    if(panel)panel.guard(proceed)
+    else proceed()
   }
   useEffect(()=>{
     const d=modal.current!,previous=document.activeElement
@@ -48,19 +47,32 @@ export function Settings({data,update,initialTab='models',memory,appBusy=false,o
         tabs[(tabs.indexOf(e.target as HTMLButtonElement)+(e.key==='ArrowLeft'?2:1))%3].focus()
       }}>
         {(Object.keys(pages) as SettingsTab[]).map(key=><button type="button" role="tab" key={key}
-          data-settings-tab={key} aria-selected={tab===key} onClick={()=>{if(key!==tab)leave(()=>setTab(key))}}>{pages[key]}</button>)}
+          data-settings-tab={key} tabIndex={tab===key?0:-1} aria-selected={tab===key} onClick={()=>{if(key!==tab)leave(()=>setTab(key))}}>{pages[key]}</button>)}
       </div>
       <button aria-label="关闭" onClick={()=>leave(close)}><X/></button>
     </div>
-    {tab==='models'&&(data?.services.some(p=>p.service.provider_id===data.active)?
+    {tab==='models'&&(!data?<p role="status">正在读取模型设置…</p>:data.services.some(p=>p.service.provider_id===data.active)?
       <ModelsPanel ref={models} data={data} update={update} close={close}/>:<p role="alert">模型设置暂不可用，请检查本地服务后重试。</p>)}
     {tab==='memory'&&<MemoryPanel ref={preferences} initial={memory} busy={appBusy} onSaved={onSavedMemory??(()=>{})} close={close}/>}
-    {tab==='compute'&&<ComputePanel ref={threads} close={close}/>}
+    {tab==='compute'&&<ComputePanel shape={shape} ref={threads} close={close}/>}
   </dialog>
 }
 
 const valueOf=(v:ComputeView)=>v.choice.mode==='auto'?'auto':String(v.choice.threads)
-function ComputePanel({ref,close}:Panel){
+function Allocation({shape,version}:{shape:number[];version:number}){
+  const cells=shape.reduce((n,k)=>n*k,1),dim=shape.length
+  const [text,show]=useState('')
+  useEffect(()=>{
+    let live=true
+    show('正在核对预计分配…')
+    void previewThreads(cells,dim).then(v=>{
+      if(live)show('预计分配 '+v.effective_threads+' 线程')
+    }).catch(()=>{if(live)show('预计分配待核验')})
+    return ()=>{live=false}
+  },[cells,dim,version])
+  return <span>{shape.join(' × ')} · {text}</span>
+}
+function ComputePanel({ref,close,shape}:Panel&{shape?:number[]}){
   const [disk,setDisk]=useState<ComputeView>()
   const [choice,select]=useState('auto')
   const [error,fail]=useState(''),[saving,saveBusy]=useState(false)
@@ -81,7 +93,7 @@ function ComputePanel({ref,close}:Panel){
     void compute().then(v=>{if(live){setDisk(v);select(valueOf(v))}}).catch(e=>{if(live)fail(String(e))})
     return ()=>{live=false}
   },[reload])
-  async function save(){
+  async function save(proceed?:()=>void){
     if(!disk||!dirty||invalidChoice||saving)return
     fail('');notify('');saveBusy(true)
     try{
@@ -89,32 +101,35 @@ function ComputePanel({ref,close}:Panel){
         choice:choice==='auto'?{mode:'auto'}:{mode:'manual',threads:Number(choice)}})
       setDisk(v);select(valueOf(v));notify('计算设置已保存')
       window.dispatchEvent(new Event('tm1-compute-changed'))
-    }catch(e){fail(String(e))}finally{saveBusy(false)}
+      proceed?.()
+    }catch(e){ask(undefined);fail(String(e))}finally{saveBusy(false)}
   }
   return <>
     <div className="rp-scroll"><fieldset className="rp-form compute-form" disabled={saving||!!pending}>
       {disk?<><label>计算线程<select data-compute-threads value={choice} onChange={e=>{select(e.target.value);notify('')}}>
-        <option value="auto">自动（推荐）</option>
+        <option value="auto">自动 · 最多 {disk.auto_threads} 线程</option>
         {Array.from({length:disk.max_threads},(_,i)=><option key={i} value={i+1}>{i+1}</option>)}
         {exceeded&&disk.choice.mode==='manual'&&<option value={String(disk.choice.threads)} disabled>{disk.choice.threads}（超出本机当前可用上限 {disk.max_threads}）</option>}
       </select></label>
       {exceeded&&disk.choice.mode==='manual'&&<p role="alert">当前已保存手动 {disk.choice.threads} 线程，超出本机可用上限 {disk.max_threads} 线程；新计算和参数扫描暂无法启动，请切换为自动或不超过 {disk.max_threads} 线程并保存。</p>}
-      <p>本机可用 {disk.max_threads}，本次自动上限 {disk.auto_threads} 线程</p>
+      <p>本机可用 {disk.max_threads} 线程</p>
+      <p>{dirty?'保存后重新核对预计分配':shape&&!exceeded?<Allocation shape={shape} version={disk.revision}/>:'打开有效算例后查看预计分配'}</p>
       <p>用于下一次计算或下一批扫描。续算沿用原任务设置</p></>:!error&&<p role="status">正在读取计算设置…</p>}
       {error&&<div role="alert">计算设置不可用。{error}
         <button onClick={()=>guard(()=>again(v=>v+1))}>重新读取</button></div>}
     </fieldset></div>
-    {pending?<div className="rp-actions" role="alert"><span>计算设置尚未保存。放弃更改？</span>
-      <button autoFocus onClick={()=>ask(undefined)}>继续编辑</button>
-      <button data-discard className="danger" onClick={()=>{ask(undefined);pending.proceed()}}>放弃更改</button>
+    {pending?<div className="rp-actions" role="alert"><span>计算设置尚未保存</span>
+      <button disabled={saving||invalidChoice} onClick={()=>void save(pending.proceed)}>保存并继续</button>
+      <button autoFocus disabled={saving} onClick={()=>ask(undefined)}>继续编辑</button>
+      <button data-discard disabled={saving} className="danger" onClick={()=>{ask(undefined);pending.proceed()}}>放弃更改</button>
     </div>:<div className="rp-actions"><span role="status">{notice}</span>
       <button disabled={saving} onClick={()=>guard(close)}>{notice?'关闭':'取消'}</button>
-      <button className="primary" data-save-compute disabled={saving||!dirty||invalidChoice} onClick={save}><Check/>保存</button>
+      <button className="primary" data-save-compute disabled={saving||!dirty||invalidChoice} onClick={()=>void save()}><Check/>保存</button>
     </div>}
   </>
 }
 
-export function ComputeLimit(){
+export function ComputeLimit({shape}:{shape?:number[]}){
   const [view,setView]=useState<ComputeView>()
   useEffect(()=>{
     let ticket=0
@@ -128,7 +143,8 @@ export function ComputeLimit(){
     return ()=>{ticket++;window.removeEventListener('tm1-compute-changed',refresh)}
   },[])
   const limit=view?.cpu_limit
-  return <small data-expected-threads={limit}>{!view?'线程上限待核对':overCapacity(view)?`已设 ${view.cpu_limit} 线程（超可用上限 ${view.max_threads}，请先在设置中调整）`:'预计线程上限 '+view.cpu_limit}</small>
+  return <small data-expected-threads={limit}>{!view?'线程上限待核对':overCapacity(view)?`已设 ${view.cpu_limit} 线程（超可用上限 ${view.max_threads}，请先在设置中调整）`:(view.choice.mode==='auto'?'自动 · 最多 ':'手动 · 最多 ')+view.cpu_limit+' 线程'}
+    {shape&&view&&!overCapacity(view)&&<> · <Allocation shape={shape} version={view.revision}/></>}</small>
 }
 
 function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['update']}){
@@ -163,7 +179,7 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
   useImperativeHandle(ref,()=>({guard(proceed){
     if(request.current){void invoke('report_abort',{requestId:request.current});return}
     if(leave)ask(undefined)
-    else guard(()=>{clear();proceed()})
+    else guard(proceed)
   }}))
   function cancel(){
     if(request.current)void invoke('report_abort',{requestId:request.current})
@@ -175,7 +191,7 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
     try{choose(customService(await invoke<string>('report_settings',{action:{kind:'new_id'}})))}
     catch(e){fail(String(e))}finally{wait(false)}
   }
-  async function save(remove?:string){
+  async function save(remove?:string,proceed=close){
     if(busy)return
     wait(true);fail('')
     const action=remove&&remove!=='key'?{kind:'remove',provider_id:remove}:{kind:'save',service:s,delete_key:remove==='key'}
@@ -184,9 +200,9 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
     try{
       const next=await pending
       update(next)
-      if(!remove){close();return}
+      if(!remove){ask(undefined);proceed();return}
       choose(next.services.find(p=>p.service.provider_id===next.active)!.service)
-    }catch(e){fail(String(e))}finally{wait(false);confirm('')}
+    }catch(e){ask(undefined);fail(String(e))}finally{wait(false);confirm('')}
   }
   async function fetchList(){
     if(busy)return
@@ -194,6 +210,7 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
       fail('请填写此服务的 API 密钥。');return
     }
     wait(true);fail('');mark([]);setQuery('');setHideNonChat(true)
+    let persisted=false
     try{
       let activeModels=s.models
       if(changed||secret.current?.value){
@@ -201,6 +218,7 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
         clear()
         const next=await pending
         update(next)
+        persisted=true
         const savedService=next.services.find(p=>p.service.provider_id===id)!.service
         activeModels=savedService.models
         choose(savedService)
@@ -212,7 +230,7 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
       const hasChat=items.some(m=>!isNonChatModel(m))
       setHideNonChat(hasChat&&items.some(isNonChatModel))
       show({total:result.length,items})
-    }catch(e){fail(String(e))}finally{request.current='';wait(false)}
+    }catch(e){fail((persisted?'本地设置已保存，获取模型失败。':'')+String(e))}finally{request.current='';wait(false)}
   }
   function add(models:Model[]){
     patch(addModels(s,models));edit(undefined);show(undefined);mark([]);setQuery('')
@@ -302,7 +320,7 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
                   {editing.reasoning_effort?<>
                     <small>{res.legacyConflict?`原配置「${res.legacyConflict}」不适用当前协议`:`已固定（协议值 ${editing.reasoning_effort}）`}</small>
                     <button type="button" data-clear-effort onClick={()=>edit({...editing,reasoning_effort:undefined})}>清除指定</button>
-                  </>:<small>当前未指定（由服务端默认 {res.stop.label}），点击档位可固定</small>}
+                  </>:<small>当前未指定，点击档位可固定</small>}
                 </div>
                 {warn&&<small className="rp-effort-edit-warn">GPT-6.3 Astra 与 max 强度需将上方 API 协议切换为 OpenAI Responses</small>}
               </div>
@@ -358,7 +376,7 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
         </div>:<div className="rp-model-actions">
           <button data-fetch className={!s.models.length?'rp-fetch-primary':undefined} disabled={invalid}
             title={changed?'先保存当前设置，再从 API 获取可用模型':'从当前 API 服务查询可用模型列表'} onClick={fetchList}>
-            <Download/>{request.current?'正在获取…':'获取可用模型'}</button>
+            <Download/>{request.current?'正在获取…':'保存并获取模型'}</button>
           <button data-add-model onClick={()=>{original.current='';edit(blank)}}><Plus/>手动添加</button>
           {s.models.length>1&&<button className="danger" data-clear-models onClick={()=>{
             const prev={models:s.models,model:s.model}
@@ -375,10 +393,11 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
     </div>
     {error&&<p role="alert">{error}</p>}
     {leave?<div className="rp-actions" role="alert">
-      <span>设置尚未保存。放弃更改？</span>
-      <button autoFocus onClick={()=>ask(undefined)}>继续编辑</button>
-      <button data-discard className="danger" onClick={()=>{ask(undefined);leave.proceed()}}>放弃更改</button>
-    </div>:<div className="rp-actions"><span>{editing?'请先完成上方模型编辑':choices?'勾选需要使用的模型后点击添加':deleting?'请先确认或取消删除':!s.models.length?'填写密钥后点击「获取可用模型」从 API 拉取，或手动添加模型。':'密钥经当前 Windows 账户加密保存在本机，不会写入报告或传给求解进程。'}</span>
+      <span>{editing||choices?'请返回完成模型编辑或放弃更改':'模型设置尚未保存'}</span>
+      <button disabled={invalid} onClick={()=>void save(undefined,leave.proceed)}>保存并继续</button>
+      <button autoFocus disabled={busy} onClick={()=>ask(undefined)}>继续编辑</button>
+      <button data-discard disabled={busy} className="danger" onClick={()=>{clear();ask(undefined);leave.proceed()}}>放弃更改</button>
+    </div>:<div className="rp-actions"><span>{editing?'请先完成上方模型编辑':choices?'勾选需要使用的模型后点击添加':deleting?'请先确认或取消删除':!s.models.length?'填写密钥后点击「保存并获取模型」从 API 拉取，或手动添加模型。':'密钥经当前 Windows 账户加密保存在本机，不会写入报告或传给求解进程。'}</span>
       <button onClick={cancel}>{request.current?'停止获取':'取消'}</button>
       <button className="primary" data-save-service disabled={invalid} onClick={()=>save()}><Check/>保存</button></div>}
   </>

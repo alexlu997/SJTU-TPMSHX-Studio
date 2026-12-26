@@ -1,4 +1,5 @@
 import {useEffect,useMemo,useRef,useState} from 'react'
+import {validationQueue} from '../workbench/validation'
 import {Download,X} from 'lucide-react'
 import {call,connection} from '../bridge'
 import {chartTitle,defaults,type Preferences} from './SweepCharts'
@@ -27,29 +28,38 @@ function ExportDialog({doc,close,preferences}:{preferences:Preferences;doc:Docum
   const [end,until]=useState(doc.seq)
   const [reply,setReply]=useState<{key:object;preview?:Preview;issue?:string;done?:string}>()
   const [saving,lock]=useState(false)
+  const [stage,phase]=useState('正在核验原件…')
+  const [queue]=useState(()=>validationQueue(120))
+  const seq=useRef(0)
   const [projection,setProjection]=useState<{end:number;views:SweepView[];charts:ChartSelection[];error?:string}>()
   const [attempt,retry]=useState(0)
   const prefix=projection?.end===end?projection:undefined
   useEffect(()=>{
-    let active=true
+    const ticket=++seq.current
     const generation=connection()
+    const live=()=>ticket===seq.current&&generation===connection()
     async function read(){
       const index=evidenceIndex(project(doc.events.filter(e=>e.seq<=end)))
       const views:SweepView[]=[],charts:ChartSelection[]=[]
+      let i=0
       for(const {data,approved} of index.sweeps.values()){
-        if(!active)return
+        if(!live())return
+        phase('正在核验扫描原件 '+(++i)+'/'+index.sweeps.size)
         const key=sweepKey(doc,data,end)
         const view=checkView(await call<SweepView>('report_sweep_data',{request:{key}},generation),key,generation,data,approved!,index.sets)
+        if(!live())return
+        phase('正在准备图表…')
         if(!view.plots.some(p=>p.available))continue
         views.push(view)
         for(const {choice} of defaults(view,preferences)){
           charts.push({sweep_id:key.sweep_id,sweep_hash:key.sweep_hash,choice,view_digest:view.view_digest})
         }
       }
-      if(active)setProjection({end,views,charts})
+      if(live())setProjection({end,views,charts})
     }
-    void read().catch(e=>{if(active)setProjection({end,views:[],charts:[],error:String(e)})})
-    return ()=>{active=false}
+    phase('正在核验原件…')
+    const cancel=queue.schedule(()=>read().catch(e=>{if(live())setProjection({end,views:[],charts:[],error:String(e)})}))
+    return ()=>{seq.current++;cancel()}
   },[doc,end,attempt,preferences])
   function refresh(){
     setProjection(undefined)
@@ -67,19 +77,25 @@ function ExportDialog({doc,close,preferences}:{preferences:Preferences;doc:Docum
   },[])
   useEffect(()=>{
     if(!request)return
-    let active=true
-    const timer=setTimeout(()=>call<Preview>('report_export_preview',{request}).then(
-      preview=>{if(active)setReply({key:request,preview})},
-      e=>{if(active)setReply({key:request,issue:String(e)})}),120)
-    return ()=>{active=false;clearTimeout(timer)}
+    const ticket=++seq.current
+    phase('正在准备图表与导出预览…')
+    const cancel=queue.schedule(async()=>{
+      try{
+        const preview=await call<Preview>('report_export_preview',{request})
+        if(ticket===seq.current)setReply({key:request,preview})
+      }catch(e){if(ticket===seq.current)setReply({key:request,issue:String(e)})}
+    })
+    return ()=>{seq.current++;cancel()}
   },[request])
   async function save(){
     if(!request||saving||!p||p.over_limit||!p.chapters)return
+    const ticket=++seq.current
     lock(true)
+    setReply({key:request,preview:p})
     try{
       const out=await call<(Preview&{label:string})|null>('report_export',{request})
-      setReply({key:request,preview:out??p,done:out?'已导出 '+out.label:'已取消保存'})
-    }catch(e){setReply({key:request,preview:p,issue:String(e)})}
+      if(seq.current===ticket)setReply({key:request,preview:out??p,done:out?'已导出 '+out.label:'已取消保存'})
+    }catch(e){if(seq.current===ticket)setReply({key:request,preview:p,issue:String(e)})}
     finally{lock(false)}
   }
   return <dialog ref={ref} className="rp-modal export-dialog" aria-labelledby="export-title" onCancel={e=>{e.preventDefault();if(!saving)close()}}>
@@ -132,14 +148,15 @@ function ExportDialog({doc,close,preferences}:{preferences:Preferences;doc:Docum
           {p.withheld>0&&<p>已省略 {p.withheld} 段可能含敏感信息的文字。</p>}
           {!p.chapters&&<p>暂无封存结果，请勾选对话或附录，或扩大记录范围。</p>}
           {p.over_limit&&<p>超过 {size(p.limit)} 上限，请缩小记录范围或改用纯文本 Markdown。</p>}
-        </>:!info&&!prefix?.error&&'正在复核原件和图件…'}
-        {info?.done&&<p data-export-done>{info.done}</p>}
+        </>:!info&&!prefix?.error&&stage}
       </div>
-      {info?.issue&&<div role="alert">{info.issue} <button onClick={refresh}>重新核验</button></div>}
     </div>
     <div className="rp-actions">
+      {saving?<span role="status">等待选择位置，确认后核验原件并写入文件…</span>:
+        info?.issue?<span role="alert">{info.issue} <button onClick={refresh}>重新核验</button></span>:
+        info?.done&&<span role="status" data-export-done>{info.done}</span>}
       <button disabled={saving} onClick={close}>{info?.done?'完成':'取消'}</button>
-      <button data-export-save className="primary" disabled={saving||!p?.chapters||p.over_limit} onClick={save}>{saving?'正在保存…':'另存为…'}</button>
+      <button data-export-save className="primary" disabled={saving||!p?.chapters||p.over_limit} onClick={save}>{saving?'选择位置与写入…':'另存为…'}</button>
     </div>
   </dialog>
 }

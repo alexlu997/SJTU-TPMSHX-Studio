@@ -4,7 +4,7 @@ import type {FactRef,FactSet} from './protocol'
 import {useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {heat,pressure} from '../data'
 import {ArrowUpRight,CircleCheck,TriangleAlert} from 'lucide-react'
-import {call} from '../bridge'
+import {call,connection,historyBatch} from '../bridge'
 import type {Job,Metric} from '../data'
 import type {Entry,Page} from '../workbench/historyState'
 import {checkFacts,reference,sealed,verdict,type EvidenceRun,type Facts,type Binding} from './protocol'
@@ -17,7 +17,30 @@ function metric(m:Metric){
   if(m.value===null)return '未核实'
   return m.unit==='1'?Number((100*m.value).toPrecision(5))+' %':m.value.toLocaleString('zh-CN',{maximumFractionDigits:3})+' '+m.unit
 }
+// Coalesce all references mounted in the same React commit.
+let waiting=new Map<string,((row:Entry|undefined|null)=>void)[]>()
+function batchLookup(jobId:string){
+  return new Promise<Entry|undefined|null>(resolve=>{
+    const generation=connection()
+    if(!waiting.size)queueMicrotask(async()=>{
+      const group=waiting
+      waiting=new Map()
+      try{
+        if(generation!==connection())throw Error('已断开连接')
+        const rows=await historyBatch([...group.keys()])
+        const byId=new Map(rows.map(row=>[row.job_id,row]))
+        for(const [id,callbacks] of group)callbacks.forEach(fn=>fn(byId.get(id)))
+      }catch{
+        for(const callbacks of group.values())callbacks.forEach(fn=>fn(null))
+      }
+    })
+    const list=waiting.get(jobId)??[]
+    list.push(resolve);waiting.set(jobId,list)
+  })
+}
 async function findEntry(binding:Binding,live:()=>boolean){
+  const found=await batchLookup(binding.job_id)
+  if(found!==null||!live())return found??undefined
   for(const visibility of ['visible','hidden']){
     let cursor:string|null=null
     do{

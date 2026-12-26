@@ -45,7 +45,7 @@ export function SetupInspector({edit, c, file, historyNumber, manual, recommend,
   }
   return <>
     <section>
-      <h3>网格数量<button disabled={locked} onClick={reset}><RotateCcw/>{historyNumber?'还原历史参数':file ? '还原文件' : '还原预设'}</button></h3>
+      <h3>网格数量<button disabled={locked} onClick={reset}><RotateCcw/>{historyNumber?'还原历史参数':file ? '还原文件' : '恢复模板'}</button></h3>
       <div className="counts">{['Nx','Ny','Nz'].map((axis,i) => {
         const key = axis.toLowerCase()
         return <label key={axis}>{axis}

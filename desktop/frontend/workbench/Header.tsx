@@ -1,6 +1,5 @@
 import {Settings2,Box, Check, ChevronDown, FileInput, Save, FolderOpen, PanelRight, Play} from 'lucide-react'
-import {runningLabel} from '../computeClient'
-import {StopCalculation} from '../StopCalculation'
+import {JobStatus,StopCalculation} from '../StopCalculation'
 import {fieldGate} from '../diagnostics'
 import {TopBar} from '../TopBar'
 import {counts, fluids, type Job, type Session, type Case, type Source, type Template} from '../data'
@@ -75,13 +74,13 @@ export function Header({settings,timing,reports,undoSwitch,session, source, conf
         <span className={f.converged ? 'ok' : 'caution'}>{f.converged ? '已收敛' : '未收敛'}</span>
         <span title={gate?.notice} className={issue ? 'caution' : 'ok'}>{issue ?? '通过计算门槛'}</span>
       </button> : <span className={busy ? 'active' : ready && session && !paused && message === '就绪' ? 'ok' : 'caution'}>
-        {running?runningLabel(job):message}
+        {running?<JobStatus job={job}/>:paused?'已暂停 · 可恢复':message}
         {running&&<progress aria-label="计算进度" max={100} value={progress??undefined}/>}
         {progress!=null&&<b>{progress}%</b>}
       </span>}
     </div>
     {selection ? <button className="result-folder" disabled={busy} onClick={() => files(selection.run.job.id)}><FolderOpen/>结果目录</button> :
-      running ? <StopCalculation key={job.id} control={control}/> : record ? null : <>
+      running ? <StopCalculation job={job} key={job.id} control={control}/> : record ? null : <>
         {paused&&<button disabled={busy} onClick={detach} title="保留暂停点，解除草稿锁定">返回草稿</button>}
         <button className="primary" disabled={!ready || busy} title={paused?undefined:'开始计算 · Ctrl+Enter'} aria-keyshortcuts={paused?undefined:'Control+Enter'} onClick={run}><Play/>{paused ? '恢复计算' : '开始计算'}</button></>}
     <button aria-label="设置" title="设置 · Ctrl+," aria-keyshortcuts="Control+," data-open-settings onClick={settings}><Settings2/></button>

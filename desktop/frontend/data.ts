@@ -1,4 +1,5 @@
 import type { Preview } from './Plan'
+import {fieldCodes} from './recolor'
 import type { Scalars } from './scalars'
 import {extent,type Limits} from './colormaps'
 export type AppMode = 'report'|'workbench'
@@ -20,11 +21,13 @@ export function counts({Nx,Ny,Nz}:Case['solver']){return Nz>1?[Nx,Ny,Nz]:[Nx,Ny]
 export type Session = { workspace_mode:'test'|'user'; workspace_id:string; generation:number; cases:Template[]; hello:{ protocol:string; package_version:string; native_libraries:{name:string}[] } }
 export type JobRuntime = {
   job_id:string; attempt_no:number; result_id?:string
+  outer_iteration?:number; outer_max?:number; pause_requested?:boolean; cancel_requested?:boolean
+  seq?:number; worker_updated_ms?:number
   mode:'auto'|'manual'; cpu_limit:number; effective_threads?:number
   stage:'preparing'|'solving'|'writing'|'completed'|'paused'|'cancelled'|'failed'
   solve_ms?:number; postprocess_ms?:number; ready_age_ms?:number
 }
-export type Job = { started?:number; id:string; state:string; resumeFailed?:boolean; warnings:{message:string}[]; progress:number|null; error?:string; runtime?:JobRuntime }
+export type Job = { started?:number; changed?:number; contact?:number; sending?:'pause'|'cancel'; controlError?:string; id:string; state:string; resumeFailed?:boolean; warnings:{message:string}[]; progress:number|null; error?:string; runtime?:JobRuntime }
 export type FirstFrame = {
   generation:number; job_id:string; result_id:string; view_epoch:number; field:'Ts'; mode:0
   submitted_ms:number; raf_ms:number; visible:boolean
@@ -36,7 +39,7 @@ export type Field = {
   inletsK:[number,number]; metrics:Record<string,Metric>; requirements:Record<string,boolean>; status:string;
   axes:Float64Array[]; values:Float64Array[]
 }
-export type Probe = [number,number,number] & {phase?:number;cursor?:[number,number];world?:[number,number,number];smooth?:boolean;vertex?:{field:string;value:number;indices:number[];weights:number[]}}
+export type Probe = [number,number,number] & {phase?:number;geometryEpoch?:number;resultId?:string;cursor?:[number,number];world?:[number,number,number];smooth?:boolean;vertex?:{field:string;value:number;indices:number[];weights:number[]}}
 export type Report = Pick<Field,'inletsK'|'metrics'|'requirements'|'status'|'converged'|'nuOnlyApplicability'> & {descriptor:{cell_shape:number[];job_id:string;result_id:string;resource_id:string;byte_length:number;format:string}}
 export const phases = ['流体 A','流体 B','固体']
 export function unpack(raw:ArrayBuffer,report:Report,topology:Topology,grid:Preview): Field {
@@ -60,7 +63,14 @@ export function unpack(raw:ArrayBuffer,report:Report,topology:Topology,grid:Prev
 }
 export function idx(f:Field,[i,j,k]:Probe){return (i*f.shape[1]+j)*(f.shape[2]??1)+k}
 export function reading(f:Field,p:Probe,phase=p.phase!,scalar:Scalars=f){
-  return p.vertex?.value??(p.smooth?interpolated(f,phase,p,scalar):scalar.values[phase][idx(f,p)])
+  if(p.resultId!==undefined&&p.resultId!==f.result_id)return
+  if(p.vertex){
+    const expected=scalar===f?fieldCodes[phase]:scalar.fields?.[phase]
+    if(p.phase!==undefined&&p.phase!==phase)return
+    if(p.vertex.field===undefined?scalar!==f:p.vertex.field!==expected)return
+    return p.vertex.value
+  }
+  return p.smooth?interpolated(f,phase,p,scalar):scalar.values[phase][idx(f,p)]
 }
 export function pressure(pa:number|null){
   if(pa==null)return '—'

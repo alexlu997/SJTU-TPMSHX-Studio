@@ -7,7 +7,7 @@ export type Service={
   proxy:'system_auto'|'explicit_https'|'direct';proxy_address:string;model:string;models:Model[]
 }
 export type Profile={service:Service;credential_id:string|null;health:'ok'|'missing'|'damaged';mask:string|null}
-export type Settings={version:number;active:string;services:Profile[]}
+export type Settings={tool_capability?:{allowed:boolean;reason?:string;fix_hint?:string};version:number;active:string;services:Profile[]}
 export function credential(service:Service,data:Settings){
   return data.services.find(p=>p.service.provider_id===service.provider_id&&p.service.base_url===service.base_url&&p.credential_id)
 }
@@ -97,6 +97,7 @@ export type Thread={status?:string;id:string;title:string;hidden:boolean;utc_ms:
 export type Action='open'|'visibility'|'clear'
 export const healthText={ok:'空白报告',truncated:'尾行不完整',corrupt:'日志损坏或顺序异常',newer:'来自更高版本，请升级',unavailable:'文件缺失或链接不安全'}
 export function threadAction(kind:Action,t:Thread){
+  if(kind==='open')return {kind,id:t.id,expected_hash:t.hash}
   const ref={kind,id:t.id,hash:t.hash}
   return kind==='visibility'?{...ref,hidden:!t.hidden}:ref
 }

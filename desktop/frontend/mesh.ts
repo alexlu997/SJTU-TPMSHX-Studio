@@ -2,6 +2,7 @@ import {call as invoke,connection} from './bridge'
 import {useEffectEvent, useLayoutEffect, useRef, useState} from 'react'
 import type {Field, Case} from './data'
 import type {Preview} from './Plan'
+import {meshFailure} from './meshPolicy'
 import {fieldCodes,type ProjectionRequest,type ProjectionResult} from './recolor'
 
 export const phaseCodes=['A','B','S'] as const
@@ -39,12 +40,13 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
   const {f,input,field,grid}=source
   const phase=phaseCodes[phaseIndex],detail=levels[detailIndex]
   const request=f?{source:'result',job_id:f.job_id,result_id:f.result_id}:{source:'config',config:input}
-  const key=enabled?JSON.stringify({generation:connection(),request:input?.geometry??request,phase,detail}):''
+  const key=enabled?JSON.stringify({generation:connection(),request:input?.geometry??request,phase,detail,policy:grid.mesh_risk?.[detail]}):''
   const currentField=useEffectEvent(()=>f?fieldCodes[field]:undefined)
   const [state,set]=useState<State>({key:''})
-  // Only result meshes share a cache. Each run and detail has at most three phases.
+  const [retry,again]=useState(0)
+  // A wire block includes its normals, index and seed values.
   const cache=useRef(new Map<string,Cached>())
-  useLayoutEffect(()=>()=>cache.current.clear(),[f,detail,enabled])
+  useLayoutEffect(()=>()=>cache.current.clear(),[f,enabled])
   useLayoutEffect(()=>{
     const generation=connection()
     let active=true
@@ -61,6 +63,8 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
     if(hit){show(hit);return}
     set({key,owner:f})
     if(!key)return
+    const error=meshFailure(key)
+    if(error){set({key,owner:f,error});return}
     async function load(){
       if(!active)return
       transfers.pending++
@@ -89,9 +93,25 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
         const mesh={descriptor:d,positions:new Float32Array(bytes,0,3*v),normals:new Float32Array(bytes,12*v,3*v),
           indices:new Uint32Array(bytes,24*v,3*t),scalars:f?new Float32Array(bytes,24*v+12*t,v):undefined}
         const entry={mesh,lastHash,geometryHash}
-        if(f)cache.current.set(key,entry)
+        // A rejected detail must not evict the last usable level.
+        for(const [name,item] of cache.current){
+          if(!f||item.mesh.descriptor.detail!==detail)cache.current.delete(name)
+        }
+        if(f){
+          let bytes=d.byte_length
+          for(const item of cache.current.values())bytes+=item.mesh.descriptor.byte_length
+          for(const [name,item] of cache.current){
+            if(bytes<=128*1024*1024)break
+            bytes-=item.mesh.descriptor.byte_length
+            cache.current.delete(name)
+          }
+        }
+        if(d.byte_length<=128*1024*1024)cache.current.set(key,entry)
         show(entry)
-      }catch(e){transfers.errors++;if(active)set({key,owner:f,error:String(e)})}
+      }catch(e){transfers.errors++;if(active){
+        meshFailure(key,String(e))
+        set({key,owner:f,error:String(e)})
+      }}
       finally{transfers.pending--}
     }
     if(request.source==='result'){
@@ -100,8 +120,9 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
     }
     const timer=setTimeout(()=>{flight=flight.then(load)},180)
     return ()=>{active=false;clearTimeout(timer)}
-  },[key,f])
-  return state.key===key&&state.owner===f?state:{key}
+  },[key,f,retry])
+  const result:State=state.key===key&&state.owner===f?state:{key}
+  return {...result,retry:()=>{meshFailure(key,null);again(n=>n+1)}}
 }
 
 // Serialize projections and keep only the latest waiting selection.

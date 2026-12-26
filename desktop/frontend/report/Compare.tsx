@@ -35,7 +35,7 @@ export function Compare({set,narrow,focus,checked,inspect,compare,retry}:Props){
     </div>
     <table><thead><tr><th scope="col">{diff?'指标 / 工况':'指标'}</th>{cols.map(i=>{
       const r=runs[i]
-      return <th key={i} scope="col"><button data-inspect={i} disabled={!inspect||!checked} title="在工作台查看场图" onClick={()=>inspect?.(set,i)}>
+      return <th key={i} data-target={i===target} scope="col"><button data-inspect={i} disabled={!inspect||!checked} title="在工作台查看场图" onClick={()=>inspect?.(set,i)}>
         #{r.number} · {r.dimension}D<ArrowUpRight size={14}/></button>
         {diff&&(i===0?<span>基准</span>:<button data-base={i} disabled={!checked||!compare} onClick={()=>compare?.([r,...runs.filter(x=>x!==r)].map(sealed))}>设为基准</button>)}</th>
     })}</tr></thead>
@@ -61,6 +61,6 @@ export function Compare({set,narrow,focus,checked,inspect,compare,retry}:Props){
     <button className="fact-more" aria-expanded={more} onClick={()=>expand(!more)}>{more?'收起入口参数':'展开入口参数'}</button>
     {diff&&<span className="diff-note">Δ 为各列减去基准 #{runs[0].number}。多项工况同时变化时，不能归因于单一因素。</span>}
     {extra.map(v=><p key={v}>{v}</p>)}
-    <Figures set={set} target={target}/>
+    <Figures set={set} target={target} choose={choose}/>
   </section>
 }

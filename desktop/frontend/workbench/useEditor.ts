@@ -1,4 +1,6 @@
 import {useEffect,useLayoutEffect,useRef,useState} from 'react'
+import {gridErrorMessage} from '../Plan'
+import {validationQueue,applyIntent} from './validation'
 import {call,preview,resolveFlow,type Flows,type Validated} from '../bridge'
 import type {Case,Session} from '../data'
 import {typical,fillTypical,type Repair,firstProblem,gridKey,hasDepth,massSides,mergeCounts,startEdit,type Edit,type Page,type Problem} from './editorModel'
@@ -21,12 +23,16 @@ export function useEditor(parent:Parent,session?:Session){
   const [saving,setSaving]=useState(false)
   const start=useRef<{entry:string;scroll:number;config:Case}|undefined>(undefined)
   const recommendation=useRef<{key:string;config:Case}|undefined>(undefined)
-  const flight=useRef(Promise.resolve())
+  const [queue]=useState(validationQueue),[intent]=useState(applyIntent)
+  const [waiting,setWaiting]=useState(false)
+  const revoke=()=>{intent.cancel();setWaiting(false)}
+  useLayoutEffect(()=>{revoke()},[session?.generation,prompt,leave])
   const activeGeneration=useRef(session?.generation)
   activeGeneration.current=session?.generation
   const generation=session?.generation
 
   function update(edit:Edit){
+    revoke()
     const next={edit,revision:parent.revision()}
     latest.current=next
     setTrial(next)
@@ -54,9 +60,7 @@ export function useEditor(parent:Parent,session?:Session){
   }
   const repair=local?suggest(local.field):failure?.generation===generation?failure?.repair:undefined
   const current=parent.snapshot&&ready&&ready.generation===generation&&ready.snapshot.revision===trial?.revision?ready:undefined
-  const last=ready?.generation===generation?ready?.snapshot:parent.snapshot
-  const display=trial&&last&&gridKey(last.config)===gridKey(trial.edit.config)&&
-    JSON.stringify([last.config.bc_A,last.config.bc_B])===JSON.stringify([trial.edit.config.bc_A,trial.edit.config.bc_B])?last:undefined
+  const display=ready?.generation===generation?ready?.snapshot:parent.display
   const dirty=!!trial&&(!!local||JSON.stringify(trial.edit.config)!==JSON.stringify(start.current?.config))
 
   useEffect(()=>{
@@ -73,16 +77,21 @@ export function useEditor(parent:Parent,session?:Session){
         const auto=!edit.manual&&cached?.key!==key
         const input=!edit.manual&&cached?.key===key?mergeCounts(edit.config,cached.config):edit.config
         const snapshot=await preview(revision,input,auto,true)
-        if(snapshot.revision!==revision||generation!==activeGeneration.current)return
+        if(snapshot.revision!==revision)throw Error('试算版本不一致，请重新核验。')
+        if(generation!==activeGeneration.current)return
+        if(!snapshot.grid.axes||snapshot.grid.errors.length)
+          throw Error(snapshot.grid.errors.map(gridErrorMessage).join(' ')||'网格无效，请检查参数。')
         if(auto&&latest.current&&gridKey(latest.current.edit.config)===key)recommendation.current={key,config:snapshot.config}
         if(!valid())return
         const config=snapshot.config
-        const flows=hasDepth(config)?await resolveFlow(revision,config,massSides(config).length<2):undefined
-        if(!valid()||flows&&flows.revision!==revision)return
+        const flows=snapshot.flows??(hasDepth(config)?await resolveFlow(revision,config,massSides(config).length<2):undefined)
+        if(!valid())return
+        if(flows&&flows.revision!==revision)throw Error('入口换算结果已失效，请重新核验。')
         setFailure(undefined)
         setReady({snapshot,flows,generation})
       }catch(error){
         if(!valid())return
+        revoke()
         const message=String(error),field=fieldOf(error)
         let repair=suggest(field)
         if(repair&&repair.changes.length===1){
@@ -95,12 +104,13 @@ export function useEditor(parent:Parent,session?:Session){
         if(valid())setFailure({message,field,repair,generation})
       }
     }
-    const timer=setTimeout(()=>{flight.current=flight.current.then(validate)},180)
-    return ()=>{active=false;clearTimeout(timer)}
+    const cancel=queue.schedule(validate)
+    return ()=>{active=false;cancel()}
   },[trial,generation])
 
   function cancel(after?:()=>void){
     if(saving)return
+    revoke()
     latest.current=undefined
     setTrial(undefined)
     setPrompt(undefined)
@@ -110,6 +120,7 @@ export function useEditor(parent:Parent,session?:Session){
     if(after){start.current=undefined;after()}
   }
   function back(after?:()=>void){
+    revoke()
     if(saving)return
     if(!trial){after?.();return}
     if(dirty)setLeave({after})
@@ -126,7 +137,8 @@ export function useEditor(parent:Parent,session?:Session){
   },[trial])
 
   async function apply(){
-    if(!dirty||!current||!trial||problem||saving||leave||trial!==latest.current)return
+    revoke()
+    if(!dirty||!current?.snapshot.grid.axes||!trial||problem||saving||leave||trial!==latest.current)return
     setSaving(true)
     try{
       await call('apply_preview',{revision:trial.revision})
@@ -138,7 +150,20 @@ export function useEditor(parent:Parent,session?:Session){
       if(latest.current===trial&&generation!==undefined&&generation===activeGeneration.current)setFailure({field:'',message:String(e),generation})
     }finally{setSaving(false)}
   }
-  return {trial,initial:start.current?.config,open,prompt,setPrompt,page,setPage,leave,stay:()=>setLeave(undefined),back,cancel,apply,
+  function enter(){
+    if(!trial||!dirty||prompt||problem||saving||leave||trial!==latest.current)return
+    if(current)void apply()
+    else {intent.request(trial.revision);setWaiting(true);queue.flush()}
+  }
+  useLayoutEffect(()=>{
+    if(!waiting||!trial)return
+    if(problem||!session||prompt||leave){revoke();return}
+    if(current&&intent.take(trial.revision))void apply()
+  },[waiting,current,trial,problem,session,prompt,leave])
+  function restore(){
+    if(start.current&&!saving)update(startEdit(start.current.config,parent.manual))
+  }
+  return {trial,flush:queue.flush,enter,revoke,restore,waiting,initial:start.current?.config,open,prompt,setPrompt,page,setPage,leave,stay:()=>setLeave(undefined),back,cancel,apply,
     current,display,problem,repair,change,saving,dirty}
 }
 export type Controller=ReturnType<typeof useEditor>

@@ -1,11 +1,11 @@
 import {span,weights,type Field} from './data'
 
 // Keep only the visible XY plane when the volume leaves the group cache.
-export function velocityPlane(f:Field,k:number,[u,v]:Float64Array[]){
+export function velocityPlane(f:Field,k:number,[u,v]:Float64Array[],reuse?:Float64Array[]){
   const [nx,ny,nz]=f.shape
   if(!nz)return [u,v]
-  return [u,v].map(a=>{
-    const plane=new Float64Array(nx*ny)
+  return [u,v].map((a,side)=>{
+    const plane=reuse?.[side]?.length===nx*ny?reuse[side]:new Float64Array(nx*ny)
     for(let i=0;i<plane.length;i++)plane[i]=a[i*nz+k]
     return plane
   })

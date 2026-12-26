@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState} from 'react'
+import {validationQueue} from './validation'
 import {gridKey,mergeCounts} from './editorModel'
 import {candidate, fields} from './caseDraft'
 import {preview, type Validated} from '../bridge'
@@ -14,7 +15,8 @@ type Draft = {
   revision: number
 }
 
-export function useDraft(session: Session | undefined, onEdit: () => void) {
+export function useDraft(session: Session | undefined, onEdit: () => void,active=true) {
+  const [queue]=useState(validationQueue)
   const [draft,setDraft]=useState<Draft>()
   const [replaced,keep]=useState<{draft:Draft;saved:string}>()
   const activeGeneration=useRef(session?.generation)
@@ -22,6 +24,11 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   const latest=useRef<Draft|undefined>(undefined)
   const [saved,setSaved]=useState('')
   const [validated,setValidated]=useState<Validated>()
+  const [display,setDisplay]=useState<Validated>()
+  function receivePreview(next?:Validated){
+    setValidated(next)
+    if(!next||next.grid.axes&&!next.grid.errors.length)setDisplay(next)
+  }
   const [gridError,setGridError]=useState('')
   const sequence=useRef(0)
   const nextId=useRef(0)
@@ -35,7 +42,7 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
     sequence.current=accepted.current=next.revision
     latest.current=applied
     setDraft(applied)
-    setValidated(next)
+    receivePreview(next)
     setGridError('')
     onEdit()
   }
@@ -43,7 +50,7 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   function invalidate() {
     sequence.current=revision()
     recommendation.current=undefined
-    setValidated(undefined)
+    receivePreview()
     setGridError('')
   }
   function update(next: Omit<Draft,'revision'>) {
@@ -56,7 +63,7 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   }
   function replace(source: Source) {
     setSaved(JSON.stringify(source.baseline))
-    setValidated(undefined)
+    receivePreview()
     update({source,config:source.baseline,raw:{},gridMode:source.kind==='template'?'auto':'manual',recommend:false})
   }
   function template({id,label,config}: Template) {
@@ -70,7 +77,7 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   function undoSwitch(){
     if(!replaced)return
     setSaved(replaced.saved)
-    setValidated(undefined)
+    receivePreview()
     update(replaced.draft)
     onEdit()
   }
@@ -89,7 +96,6 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   function refine(){
     const prev=latest.current
     if(!prev||!originalShanghai||prev.revision!==snapshot?.revision)return
-    setValidated(undefined)
     update({...prev,raw:{...prev.raw,nx:'200',ny:'50',nz:'50'},gridMode:'manual',recommend:false})
     onEdit()
   }
@@ -102,41 +108,41 @@ export function useDraft(session: Session | undefined, onEdit: () => void) {
   }
 
   useEffect(()=>{
-    if (!session||!draft||draft.revision===accepted.current) return
+    if(!active||!session||!draft||draft.revision===accepted.current||draft.revision===validated?.revision)return
     const {revision}=draft
-    const timer=setTimeout(async()=>{
+    return queue.schedule(async()=>{
+      if(sequence.current!==revision||session.generation!==activeGeneration.current)return
       try {
         const input=candidate(draft),key=gridKey(input)
         const reuse=draft.recommend&&recommendation.current?.key===key
         const next=await preview(revision,reuse?mergeCounts(input,recommendation.current!.config):input,draft.recommend&&!reuse)
         if(draft.recommend&&next.revision===revision&&session.generation===activeGeneration.current)
           recommendation.current={key,config:next.config}
-        if (sequence.current!==revision||next.revision!==revision) return
+        if(sequence.current!==revision||session.generation!==activeGeneration.current)return
+        if(next.revision!==revision)throw Error('试算版本不一致，请重新核验。')
         const raw={...draft.raw}
         if (draft.recommend) for (const k of ['nx','ny','nz']) delete raw[k]
         latest.current={...draft,config:next.config,recommend:false,raw}
-        setValidated(next)
+        receivePreview(next)
       } catch (e) {
         if (sequence.current===revision) setGridError(String(e))
       }
-    },180)
-    return ()=>clearTimeout(timer)
-  },[session,draft])
+    })
+  },[session,draft,active,queue])
 
   const snapshot=validated?.revision===draft?.revision?validated:undefined
   const c=snapshot?.config??draft?.config
   const form:Form=c?{...Object.fromEntries(Object.entries(fields(c)).map(([k,v])=>[k,String(v)])),...draft?.raw}:{}
-  const dirty=!!draft&&(!snapshot||JSON.stringify(snapshot.config)!==saved)
+  const dirty=!!draft&&(snapshot?JSON.stringify(snapshot.config)!==saved:
+    draft.recommend||Object.keys(draft.raw).length>0||JSON.stringify(draft.config)!==saved)
   function markSaved(revision:number) {
     if (snapshot && sequence.current===revision && snapshot.revision===revision) setSaved(JSON.stringify(snapshot.config))
   }
-  const stable=validated&&draft&&!gridError&&validated.config.geometry.tpms===form.tpms&&
-    validated.config.geometry.L_cell_mm===Number(form.cell)&&validated.config.geometry.t_wall_mm===Number(form.wall)
   const source=draft?.source
   const originalShanghai=source?.kind==='template'&&source.id==='shanghai-3d'&&snapshot&&snapshot.config.solver.Nz>1&&
     JSON.stringify(mergeCounts(snapshot.config,source.baseline))===JSON.stringify(source.baseline)
   const fine=originalShanghai&&draft?.gridMode==='manual'&&snapshot.grid.cell_count===500000&&
     snapshot.grid.actual_shape?.join(',')==='200,50,50'
-  return {switchTemplate,undoSwitch:replaced?undoSwitch:undefined,refine:originalShanghai?refine:undefined,fine,apply,revision,currentRevision:()=>sequence.current,source:draft?.source,form,c,snapshot,display:stable?validated:undefined,gridError,dirty,
+  return {switchTemplate,undoSwitch:replaced?undoSwitch:undefined,refine:originalShanghai?refine:undefined,fine,apply,revision,currentRevision:()=>sequence.current,source:draft?.source,form,c,snapshot,flush:queue.flush,display,gridError,dirty,
     manual:draft?.gridMode==='manual',recommend,template,replace,reconnect,change,invalidate,markSaved}
 }

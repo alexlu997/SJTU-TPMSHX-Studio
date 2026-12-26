@@ -7,13 +7,13 @@ type Props = {
   mode:AppMode
   change:()=>void
   rail?:{count:number;open:()=>void}
-  activity?:'running'|'paused'
+  activity?:'running'|'paused'|'reading'
   children?:ReactNode
 }
 
 export function TopBar({mode,change,rail,activity,children}:Props){
   const report=mode==='report'
-  const hint=activity==='paused'?'计算已暂停，返回工作台':activity==='running'?'计算中，返回工作台':'离线工作台'
+  const hint=activity==='paused'?'计算已暂停，返回工作台':activity==='running'?'正在计算，返回工作台':activity==='reading'?'正在读取':'工作台'
   return <header className="app-bar">
     <div className="app-identity">
       {rail&&<button className="history-trigger" aria-haspopup="dialog" onClick={rail.open}

@@ -55,7 +55,7 @@ export function MemoryPanel({ref,initial,busy,onSaved,close}:Props){
 
   useImperativeHandle(ref,()=>({guard}))
 
-  async function save(){
+  async function save(proceed?:()=>void){
     if(!disk||saving||busy||over)return
     setSaving(true);setError('');setNotice('');setConfirmAction(null);setPendingLeave(undefined)
     try{
@@ -65,6 +65,7 @@ export function MemoryPanel({ref,initial,busy,onSaved,close}:Props){
       setDisk(next);setEnabled(next.enabled);setContent(next.content)
       await onSaved(next)
       setNotice('已保存，将在下一条消息实时生效。')
+      proceed?.()
     }catch(e){setError(String(e))}
     finally{setSaving(false)}
   }
@@ -119,7 +120,7 @@ export function MemoryPanel({ref,initial,busy,onSaved,close}:Props){
     ?'当前草稿非空，是否用参考模板覆盖草稿区？（未点保存前不会改动磁盘文件）'
     :confirmAction==='reload'
     ?'刷新将丢弃当前未保存的草稿改动，确认从磁盘重新读取？'
-    :'有未保存的更改，确认放弃草稿并离开？'
+    :'工程偏好尚未保存'
   const confirmLabel=confirmAction==='template'?'覆盖草稿':confirmAction==='reload'?'放弃草稿并刷新':'放弃更改'
 
   return <>
@@ -141,6 +142,7 @@ export function MemoryPanel({ref,initial,busy,onSaved,close}:Props){
       </div>
       {confirmAction&&<div className="memory-confirm" role="alert">
         <span>{confirmMessage}</span>
+        {confirmAction==='leave'&&<button disabled={locked||over} onClick={()=>void save(pendingLeave?.proceed)}>保存并继续</button>}
         <button type="button" onClick={()=>{setConfirmAction(null);setPendingLeave(undefined)}}>继续编辑</button>
         <button type="button" data-memory-confirm className="danger" onClick={confirmProceed}>{confirmLabel}</button>
       </div>}

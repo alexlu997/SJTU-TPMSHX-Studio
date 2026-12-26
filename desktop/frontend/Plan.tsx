@@ -9,6 +9,7 @@ type Port={side:'A'|'B';role:'inlet'|'outlet';face:string;flow_direction:number[
   physical_opening:{center_m:number[];ranges_m:Record<string,[number,number]>};
   discrete_coverage:{axes:Record<string,{cell_count:number;aligned_edges:boolean}>}}
 export type Preview={format:string;dimension:number;domain_m:number[];requested_shape:number[];actual_shape:number[]|null;
+  mesh_risk?:Record<'low'|'medium'|'high',{sample_points:number;sample_limit:number;sample_exceeded:boolean;high_density_solid:boolean}>
   cell_count:number;grid_kind:string|null;axes:Record<string,{edges:number[];breaks:number[]}>|null;
   ports:Port[];warnings:Diagnostic[];errors:Diagnostic[]}
 const mm=(x:number)=>+(x*1000).toFixed(5)
@@ -109,10 +110,13 @@ function Diagram({p,mesh,input}:{p:Preview;mesh:boolean;input:Case}){
     </g>
   </svg>
 }
-export function Plan({p,input,locked,invalid}:{p?:Preview;input?:Case;locked:boolean;invalid:boolean}){
-  const [mode,setMode]=useState(0)
+export function Plan({p,input,locked,invalid,stale,remember}:{p?:Preview;input?:Case;locked:boolean;invalid:boolean;stale:boolean;remember:import('./viewport').Pose&{mode?:number}}){
+  const [mode,choose]=useState(remember.mode??0)
+  function setMode(i:number){remember.mode=i;choose(i)}
   return <><div className="tools"><div className="seg">{['端口布局','求解网格','TPMS 晶格'].map((s,i)=><button key={s} onClick={()=>setMode(i)} aria-pressed={i===mode}>{s}</button>)}</div><div className="grow"/><span className="muted">{input?.geometry.tpms??'—'}　/　{invalid?'—':p?.cell_count.toLocaleString()??'—'} 单元</span></div>
-    <div className="plan">{invalid?<p>请先修正输入，再查看预览。</p>:!p||!input?<p>正在更新网格…</p>:mode!==2?<Diagram p={p} input={input} mesh={mode===1}/>:p.dimension!==3?<p>二维算例没有三维晶格，请切换到三维算例。</p>:locked?<p>计算期间暂停晶格预览。</p>:
-      <Suspense fallback={<p>正在准备晶格…</p>}><Surface grid={p} input={input}/></Suspense>}</div>
+    <div className="plan" data-stale={stale}>
+      {stale&&<div role="status" className="preview-stale">上一次有效预览 · {invalid?'请修正输入':'正在核验'}</div>}
+      {invalid&&!stale?<p>请先修正输入，再查看预览。</p>:!p||!input?<p>正在更新网格…</p>:mode!==2?<Diagram p={p} input={input} mesh={mode===1}/>:p.dimension!==3?<p>二维算例没有三维晶格，请切换到三维算例。</p>:locked?<p>计算期间暂停晶格预览。</p>:
+      <Suspense fallback={<p>正在准备晶格…</p>}><Surface remember={remember} grid={p} input={input} exit={()=>setMode(1)}/></Suspense>}</div>
   </>
 }

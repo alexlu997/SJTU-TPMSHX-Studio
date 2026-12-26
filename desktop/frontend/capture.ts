@@ -1,21 +1,24 @@
-import {bilinear,weights,span,phases,center,type Field} from './data'
-import {colorIndex,tables,type Limits,type ColorMap} from './colormaps'
-import {tickLabels,quantities,rasterCells,units,type Quantity,type Scalars} from './scalars'
+import {span,phases,center,type Field} from './data'
+import {tables,type Limits,type ColorMap} from './colormaps'
+import {tickLabels,quantities,rasterCells,rasterPlan,units,type Quantity,type Scalars} from './scalars'
 
 export type Capture={current:(()=>HTMLCanvasElement)|null}
+const surfaces=new WeakMap<CanvasRenderingContext2D,{
+  x:Float64Array;y:Float64Array;nz?:number;w:number;h:number;image:ImageData;pixels:Uint32Array;plan:ReturnType<typeof rasterPlan>
+}>()
+const colors=Object.fromEntries(Object.entries(tables).map(([key,t])=>[key,new Uint32Array(t.bytes.buffer)]))
 export function raster(ctx:CanvasRenderingContext2D,f:Field,p:number,k:number,scalar:Scalars,
   smooth:boolean,map:ColorMap,limits:Limits,w:number,h:number,left=0,top=0){
-  const lut=new Uint32Array(tables[map].bytes.buffer)
-  const image=ctx.createImageData(w,h),pixels=new Uint32Array(image.data.buffer)
-  if(smooth){
-    const [x,y]=f.axes,L=span(x),H=span(y)
-    const xx=Array.from({length:w},(_,i)=>weights(x,x[0]+L*(i+.5)/w))
-    let offset=0
-    for(let j=0;j<h;j++){
-      const yy=weights(y,y[0]+H*(1-(j+.5)/h))
-      for(const xw of xx)pixels[offset++]=lut[colorIndex(bilinear(f,p,k,xw,yy,scalar),limits)]
-    }
-  }else rasterCells(f,k,scalar.values[p],limits,lut,pixels,w,h)
+  let cache=surfaces.get(ctx)
+  const [x,y]=f.axes,nz=f.shape[2]
+  if(!cache||cache.x!==x||cache.y!==y||cache.nz!==nz||cache.w!==w||cache.h!==h){
+    const image=ctx.createImageData(w,h)
+    cache={x,y,nz,w,h,image,pixels:new Uint32Array(image.data.buffer),plan:rasterPlan(f,w,h)}
+    surfaces.set(ctx,cache)
+  }
+  const {image,pixels,plan}=cache,lut=colors[map]
+  if(smooth)plan.smooth(k,scalar.values[p],limits,lut,pixels)
+  else rasterCells(f,k,scalar.values[p],limits,lut,pixels,w,h,plan)
   ctx.putImageData(image,left,top)
 }
 

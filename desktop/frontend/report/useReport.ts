@@ -1,3 +1,4 @@
+import {replyBuffer} from './reply'
 import {useEffect,useRef,useState} from 'react'
 import {listen} from '@tauri-apps/api/event'
 import {invoke} from '@tauri-apps/api/core'
@@ -10,7 +11,7 @@ import type {Accepted,Answer,Card,Change,ContextStats,Document,MemoryView,Refere
 type Reconciled={hash:string;next_seq:number|null;attempts:{result:{found:boolean}}[]}
 type Draft={text:string;references:Reference[];direct:boolean}
 const empty:Draft={text:'',references:[],direct:false}
-type Pending={text:string;delta:string;id:string;analysis?:boolean}
+type Pending={text:string;reply:ReturnType<typeof replyBuffer>;id:string;analysis?:boolean}
 export function useReport(generation:number|undefined,accept:(job:Accepted['job'])=>void){
   const [items,list]=useState<Thread[]>([])
   const [doc,open]=useState<Document>()
@@ -67,7 +68,8 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   const [busy,lock]=useState(false),[error,fail]=useState('')
   const count=useRef(0),active=useRef(false),request=useRef('')
   const current=selectedThread(items,selected)
-  const [drafts,setDrafts]=useState(()=>new Map<string,Draft>())
+  const [drafts]=useState(()=>new Map<string,Draft>())
+  const [,draftChanged]=useState(0)
   const [owners,setOwners]=useState(()=>new Map<string,string>())
   const [contextStats,setContextStats]=useState<ContextStats>()
   const [memory,setMemory]=useState<MemoryView>()
@@ -75,21 +77,15 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   const slot=selected??''
   const draft=drafts.get(slot)??empty
   function compose(patch:Partial<Draft>){
-    setDrafts(all=>{
-      const next=new Map(all)
-      const value={...(all.get(slot)??empty),...patch}
-      if(value.text||value.references.length||value.direct)next.set(slot,value)
-      else next.delete(slot)
-      return next
-    })
+    const value={...(drafts.get(slot)??empty),...patch}
+    if(value.text||value.references.length||value.direct)drafts.set(slot,value)
+    else drafts.delete(slot)
+    return value
   }
   function discard(key:string,expected?:Draft){
-    setDrafts(all=>{
-      if(expected&&all.get(key)!==expected)return all
-      const next=new Map(all)
-      next.delete(key)
-      return next
-    })
+    if(expected&&drafts.get(key)!==expected)return
+    drafts.delete(key)
+    draftChanged(v=>v+1)
   }
   async function runSweepRefresh(threadId:string){
     if(active.current||sweepRefreshing.current){
@@ -100,7 +96,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     try{
       while(true){
         const n=++count.current
-        try{await refresh(n,threadId,false)}catch{}
+        try{await refresh(n,threadId,false)}catch{if(n===count.current)fail('点位已运行，报告尚未刷新，请重试核验。')}
         if(n!==count.current){
           if(targetDocIdRef.current===threadId){
             if(!active.current)continue
@@ -143,9 +139,10 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       providerId:svc?.provider_id??null,model:svc?.model??null
     })
   }
-  async function refresh(n:number,id?:string,reconcile=false,overrideService?:Service){
+  async function refresh(n:number,id?:string,reconcile=false,overrideService?:Service,known?:Thread){
     targetDocIdRef.current=id
-    let page=await threadList()
+    let page=known?{items,rebuilt:false}:await threadList()
+    if(n!==count.current)return
     const row=selectedThread(page.items,id)
     let next:Document|undefined
     if(row&&healthy(row)){
@@ -158,22 +155,27 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
           hash=check.hash;afterSeq=check.next_seq
           if(check.attempts.some(a=>!a.result.found))fail('有一项审批未查到运行回执。请先核对运行历史，系统不会自动重算。')
         }while(afterSeq!==null)
-        if(hash!==row.hash)page=await threadList()
+        if(n!==count.current)return
       }
-      next=await changeThread({kind:'open',id,hash}) as Document
+      next=await changeThread(threadAction('open',{...row,hash})) as Document
+      if(!next||next.id!==id||next.hash!==hash)throw Error('报告已变化，请刷新报告重新核验。')
+      if(hash!==row.hash){
+        const {events,...updated}=next
+        page={...page,items:page.items.map(t=>t.id===id?updated:t)}
+      }
     }
     if(n!==count.current)return
     if(next){
       const jobs=project(next.events).flatMap(b=>b.kind==='binding'?[b.binding.job_id]:[])
       if(jobs.length)setOwners(all=>new Map([...all,...jobs.map(job=>[job,next!.id] as const)]))
-      try{
-        const svc=overrideService??serviceRef.current??data?.services.find(p=>p.service.provider_id===data.active)?.service
-        const stats=await loadStats(next,svc)
+      const svc=overrideService??serviceRef.current??data?.services.find(p=>p.service.provider_id===data.active)?.service
+      setContextStats(undefined)
+      void loadStats(next,svc).then(stats=>{
         if(n===count.current){
           setContextStats(stats)
           setMemoryWarning(stats.memory_warning??'')
         }
-      }catch{if(n===count.current)setContextStats(undefined)}
+      }).catch(()=>{})
     }else setContextStats(undefined)
     if(n!==count.current)return
     docIdRef.current=next?.id
@@ -203,7 +205,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       }
       targetDocIdRef.current=id
       if(pendingSweepRefresh.current&&pendingSweepRefresh.current!==id)pendingSweepRefresh.current=undefined
-      await refresh(n,id,!sweepBusy&&!sweepCards.has(item?.hash??doc?.hash??''))
+      await refresh(n,id,!sweepBusy&&!sweepCards.has(item?.hash??doc?.hash??''),undefined,kind==='open'?item:undefined)
     }catch(e){if(n===count.current)fail(String(e))}
     finally{finish(n)}
   }
@@ -239,15 +241,18 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     return ()=>{alive=false;unlisten?.()}
   },[generation])
   useEffect(()=>{
+    let live=true
     if(generation){
-      void settings().then(update).catch(e=>fail(String(e)))
+      void settings().then(v=>{if(live)update(v)}).catch(e=>{if(live)fail(String(e))})
       void invoke<MemoryView>('report_memory_read').then(v=>{
+        if(!live)return
         setMemory(v)
         if(v.enabled&&v.warning)setMemoryWarning(v.warning)
       }).catch(()=>{})
       void act('list')
     }
     return ()=>{
+      live=false;update(undefined)
       ++count.current;active.current=false;pendingSweepRefresh.current=undefined;sweepRefreshing.current=false;docIdRef.current=undefined;targetDocIdRef.current=undefined;sweepSeqRef.current=undefined
       if(request.current)void invoke('report_abort',{requestId:request.current})
       revision.current='';setTrace(undefined);request.current='';cache(new Map());cacheSweep(new Map());setSweepRuntime(undefined);setSweepTick(0);lock(false);show(undefined);open(undefined);setContextStats(undefined);setMemory(undefined);setMemoryWarning('')
@@ -257,6 +262,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   async function perform(action:(id:string,hash:string)=>Promise<Answer>,pending?:Pending){
     if(!generation||active.current||sweepBusy)return
     const n=begin()
+    const submitted=drafts.get(slot)
     let id=doc?.id
     if(pending){setTrace(undefined);show(pending);request.current=pending.id}
     try{
@@ -267,7 +273,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       targetDocIdRef.current=id
       const reply=await action(id,row.hash)
       if(n!==count.current)return
-      if(pending&&!pending.analysis)discard(slot,draft)
+      if(pending&&!pending.analysis)discard(slot,submitted??empty)
       if('job' in reply){
         setOwners(all=>new Map(all).set(reply.job.id,row.id))
         accept(reply.job)
@@ -277,6 +283,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       await refresh(n,id)
       if(n===count.current&&'token' in reply)offer(reply.hash,reply)
       if(n===count.current&&'sweep_token' in reply)offerSweep(reply.hash,reply)
+      return n===count.current
     }catch(e){
       if(n!==count.current)return
       fail(String(e))
@@ -318,7 +325,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   }
   function generate(text:string,references:Reference[],direct:boolean,view?:SweepView){
     if(!generation)return
-    const request_id=crypto.randomUUID()
+    const request_id=crypto.randomUUID(),reply=replyBuffer()
     return perform(async(id,hash)=>{
       setTrace({generation,thread:id,id:request_id,after:doc?.seq??0,seq:0,open:false,steps:[]})
       const steps=await watchSteps(event=>{
@@ -328,18 +335,18 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       try{
         off=await listen<{request_id:string;text:string}>('report-delta',({payload})=>{
           if(payload.request_id===request_id&&request.current===request_id)
-            show(prev=>prev&&prev.id===request_id?{...prev,delta:prev.delta+payload.text}:prev)
+            reply.append(payload.text)
         })
         if(request.current!==request_id)throw Error('生成已停止')
         if(view)return await call<Answer>('report_sweep_analyze',{request:{
           key:view.key,view_digest:view.view_digest,request_id,provider_id:data!.active
         }})
         return await call('report_send',{message:{id,hash,text,references,direct,request_id,provider_id:data?.active}})
-      }finally{steps();off?.()}
-    },{text,delta:'',id:request_id,analysis:!!view})
+      }finally{steps();off?.();reply.flush()}
+    },{text,reply,id:request_id,analysis:!!view})
   }
   async function choose(service:Service){
-    if(active.current)return
+    if(active.current)return false
     const n=begin()
     try{
       const next=await settings({kind:'save',service,delete_key:false})
@@ -347,11 +354,12 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
         serviceRef.current=next.services.find(p=>p.service.provider_id===next.active)?.service
         update(next)
         if(doc){
-          try{setContextStats(await loadStats(doc,service))}
-          catch{setContextStats(undefined)}
+          void loadStats(doc,service).then(stats=>{if(n===count.current)setContextStats(stats)})
+            .catch(()=>{if(n===count.current)setContextStats(undefined)})
         }
       }
-    }catch(e){if(n===count.current)fail(String(e))}finally{finish(n)}
+      return n===count.current
+    }catch(e){if(n===count.current)fail(String(e));return false}finally{finish(n)}
   }
   function stop(){
     const requestId=request.current
@@ -417,7 +425,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     }catch(e){if(n===count.current)fail(String(e))}
     finally{finish(n)}
   }
-  function toggleTrace(){setTrace(prev=>prev&&{...prev,open:!prev.open})}
+  const [toggleTrace]=useState(()=>()=>setTrace(prev=>prev&&{...prev,open:!prev.open}))
   return {trace,toggleTrace,analyze,dismissSweep,draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,sweepCard,sweepRuntime,sweepBusy,sweepTick,stream,compacting,busy,error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,approveSweep,stopSweep,edit,stop,choose}
 }
 export type Flow=ReturnType<typeof useReport>

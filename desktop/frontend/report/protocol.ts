@@ -183,7 +183,7 @@ export type Plot={choice:ChartChoice;available:boolean;reason_code?:string
 export type SweepView={format:'SweepView/v1';generation:number;key:SweepKey;parameter:string;mode:string
   axis_kind:'numeric'|'categorical';points:SweepPoint[];plots:Plot[];view_digest:string}
 export type SweepBlock=Extract<Block,{kind:'sweep'}>
-export type SweepReading={view?:SweepView;error?:string}
+export type SweepReading={checking?:boolean;view?:SweepView;error?:string}
 export type InspectSweep=(view:SweepView,index:number)=>Promise<void>
 export function sweepKey(doc:Document,plan:SweepProposed,through_seq=doc.seq):SweepKey{
   return {id:doc.id,hash:doc.hash,through_seq,sweep_id:plan.sweep_id,sweep_hash:plan.sweep_hash}

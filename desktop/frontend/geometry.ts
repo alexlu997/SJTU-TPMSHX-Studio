@@ -135,6 +135,8 @@ export function lattice(data:SurfaceData,clip:T.Vector4,source:Field|Preview){
   g.setAttribute('position',new T.BufferAttribute(data.positions,3))
   g.setAttribute('normal',new T.BufferAttribute(data.normals,3))
   g.setIndex(new T.BufferAttribute(data.indices,1))
+  const center=new T.Vector3().fromArray(data.descriptor.domain_m).multiplyScalar(.5)
+  g.boundingSphere=new T.Sphere(center,center.length()*(1+2**-22))
   if(data.scalars)g.setAttribute('scalar',new T.BufferAttribute(data.scalars.slice(),1).setUsage(T.DynamicDrawUsage))
   return new T.Mesh(g,studioMaterial(source,data.descriptor.domain_m,clip))
 }
@@ -220,6 +222,8 @@ export function pick(hit:T.Intersection,f:Field,field:string):Probe|null{
     indices[d]=cell(a,point[d])
   }
   indices.world=point
+  indices.geometryEpoch=hit.object.id
+  indices.resultId=f.result_id
   const obj=hit.object as T.Mesh,b=hit.barycoord,face=hit.face
   if(obj.geometry.hasAttribute('scalar')&&b&&face){
     const ids=[face.a,face.b,face.c],weights=b.toArray()
