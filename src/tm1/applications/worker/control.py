@@ -311,6 +311,8 @@ class Service:
         from .job_store import failed, utc_now
         command = [sys.executable]
         if not getattr(sys, 'frozen', False):
+            if self.history is not None:
+                command.append('-B')
             command.append(str(Path(__file__).resolve().parents[4] / 'main.py'))
         command.extend(('worker', '--job-child', str(job.directory)))
         group = None

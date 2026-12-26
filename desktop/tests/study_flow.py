@@ -227,6 +227,7 @@ def exercise(app, output):
             json.dumps(response, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
     assert not (lab.root / "local/TM1-Next").exists()
+    assert not any((app / "engine").rglob("*.pyc")), "Worker wrote bytecode to the kit"
 
 
 if __name__ == "__main__":
