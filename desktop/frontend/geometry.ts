@@ -133,7 +133,11 @@ export function visibleHit(hits:T.Intersection<T.Mesh<T.BufferGeometry,T.ShaderM
 export function lattice(data:SurfaceData,clip:T.Vector4,source:Field|Preview){
   const g=new T.BufferGeometry()
   g.setAttribute('position',new T.BufferAttribute(data.positions,3))
-  g.setAttribute('normal',new T.BufferAttribute(data.normals,3))
+  const normal=new T.BufferAttribute(data.normals,3)
+  normal.onUpload(function(this:T.BufferAttribute){
+    ;(this as {array:Float32Array}).array=new Float32Array(0)
+  })
+  g.setAttribute('normal',normal)
   g.setIndex(new T.BufferAttribute(data.indices,1))
   const center=new T.Vector3().fromArray(data.descriptor.domain_m).multiplyScalar(.5)
   g.boundingSphere=new T.Sphere(center,center.length()*(1+2**-22))

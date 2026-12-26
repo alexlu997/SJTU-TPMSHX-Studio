@@ -8,7 +8,7 @@ const root=fileURLToPath(new URL('../',import.meta.url))
 const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
 const {candidate}=await server.ssrLoadModule('/frontend/workbench/caseDraft.ts')
-const {typical,fillTypical,undoTypical,axes,clearDepth,destination,dimension,direction,firstProblem,gridKey,mergeCounts,
+const {cloneEdit,typical,fillTypical,undoTypical,axes,clearDepth,destination,dimension,direction,firstProblem,gridKey,mergeCounts,
   numeric,startEdit,switchMode,textOf,three,windowMode}=await server.ssrLoadModule('/frontend/workbench/editorModel.ts')
 const original=id=>templates.find(t=>t.id===id).config
 const edit=(id='air-2d',manual=false)=>startEdit(original(id),manual)
@@ -215,4 +215,32 @@ test('all ordered fluid pairs preserve side order, controls and ports in 2D and 
   const c=original('shanghai-3d')
   assert.deepEqual(candidate({config:c,raw:{nx:'200',ny:'50',nz:'50'}}),
     {...c,solver:{...c.solver,Nx:200,Ny:50,Nz:50}})
+})
+
+test('cloneEdit isolates all mutable sections without deep-cloning untouched trees',()=>{
+  const cfg=structuredClone(original('shanghai-3d'))
+  cfg.zones={enabled:true,nested:{items:[1,2,3]}}
+  cfg.sco2_nu={custom:true}
+  const base=startEdit(cfg,false)
+  base.undo={side:'A',fields:[{path:'fluid_A.T_in_K',value:400}]}
+  const copy=cloneEdit(base)
+  assert.equal(copy.config.zones,base.config.zones)
+  assert.equal(copy.config.sco2_nu,base.config.sco2_nu)
+  numeric(copy,'geometry.L_dom_m','220')
+  copy.config.fluid_A.type='sco2'
+  copy.config.bc_A.dir=2
+  copy.config.solver.Nx=99
+  copy.config.flags.variable_rho_cp=!copy.config.flags.variable_rho_cp
+  copy.config.extrap.allow=!copy.config.extrap.allow
+  copy.errors['solver.Nx']='bad'
+  copy.full['bc_A.in']=false
+  copy.undo.fields.push({path:'fluid_A.P_in_Pa',value:1e6})
+  assert.notEqual(copy.config.geometry.L_dom_m,base.config.geometry.L_dom_m)
+  assert.notEqual(copy.config.fluid_A.type,base.config.fluid_A.type)
+  assert.notEqual(copy.config.bc_A.dir,base.config.bc_A.dir)
+  assert.notEqual(copy.config.solver.Nx,base.config.solver.Nx)
+  assert.notEqual(copy.config.flags.variable_rho_cp,base.config.flags.variable_rho_cp)
+  assert.notEqual(copy.config.extrap.allow,base.config.extrap.allow)
+  assert.equal(base.errors['solver.Nx'],undefined)
+  assert.equal(base.undo.fields.length,1)
 })

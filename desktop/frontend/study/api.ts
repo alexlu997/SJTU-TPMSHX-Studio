@@ -240,7 +240,10 @@ export async function reveal(generation:number,reveal_token:string) {
   requireValue(r.shown===true,'显示结果')
 }
 
-export async function readView(generation:number,item:Tiny,attempt_id:string|null,live:()=>boolean){
+export async function readView(
+  generation:number,item:Tiny,attempt_id:string|null,live:()=>boolean,
+  onProgress?:(view:View,loadingMore:boolean)=>void
+){
   let view:View|undefined
   const seen=new Set<string>(),indices=new Set<number>()
   let cursor:string|null=null
@@ -270,6 +273,9 @@ export async function readView(generation:number,item:Tiny,attempt_id:string|nul
     if(cursor){
       requireValue(!seen.has(cursor)&&page.rows.items.length,'研究游标')
       seen.add(cursor)
+      if(onProgress&&view.item.integrity!=='invalid'){
+        onProgress({...view,rows:{items:view.rows.items.slice(),next_cursor:cursor}},true)
+      }
     }
   }while(cursor)
   view.rows.next_cursor=null

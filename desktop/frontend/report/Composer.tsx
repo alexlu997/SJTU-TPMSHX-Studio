@@ -1,4 +1,4 @@
-import {useLayoutEffect,useState} from 'react'
+import {useLayoutEffect,useMemo,useState} from 'react'
 import {ArrowUp,ChevronDown,History,Square} from 'lucide-react'
 import type {Listing} from '../workbench/historyState'
 import {ModelPopover} from './ModelPopover'
@@ -34,7 +34,7 @@ export function Composer({flow,settings,history,more,home,locked,offline}:Props)
     if(disabled)return
     void flow.send(text.trim(),refs,direct&&!locked)
   }
-  const rows=history.items.filter(v=>['paused','completed'].includes(v.state)&&!refs.some(r=>r.number===v.number))
+  const rows=useMemo(()=>history.items.filter(v=>['paused','completed'].includes(v.state)&&!refs.some(r=>r.number===v.number)),[history.items,refs])
   const noRefs=!rows.length&&!history.next_cursor
   return <>
     {flow.sweepCard&&<div className="sweep-pending">请先批准或放弃待审扫描，再更改报告。
@@ -60,7 +60,7 @@ export function Composer({flow,settings,history,more,home,locked,offline}:Props)
           {history.next_cursor&&<option value="more">加载更多…</option>}
         </select></label>
         <div className="grow"/>
-        <ModelPopover data={data} busy={busy} docId={flow.doc?.id} settings={settings} choose={flow.choose}/>
+        <ModelPopover data={data} busy={busy} docId={flow.doc?.id} settings={settings} choose={flow.choose} registerFlush={flow.registerEffortFlush}/>
         {stream?<button className="danger" data-abort onClick={flow.stop}><Square/>停止生成</button>:
           <button className="primary" data-send aria-label="发送" onClick={submit} disabled={disabled}><ArrowUp/></button>}
       </div>

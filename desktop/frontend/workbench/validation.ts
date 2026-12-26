@@ -1,5 +1,5 @@
 // Replace the waiting revision, even when the previous request has not returned.
-export function validationQueue(delay=180){
+export function validationQueue(delay=120){
   let pending:(()=>Promise<void>)|undefined,running=false,due=false
   let timer:ReturnType<typeof setTimeout>|undefined
   async function pump(){

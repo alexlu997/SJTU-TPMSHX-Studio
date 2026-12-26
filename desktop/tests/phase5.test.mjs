@@ -380,3 +380,90 @@ test('only the active child can hand the draft back once, even if cancel wins th
     assert.equal((await archived.done).restored,undefined)
   }
 })
+
+test('3D DDA matches brute-force triangle hits on dense, flat, giant-span, grazing and clipped rays',()=>{
+  const g=meshGrid(19,6)
+  const extraPos=Float32Array.of(
+    0,0,.02, 1,0,.02, 0,1,.02,
+    0,1,.98, 1,0,.98, 1,1,.98,
+    .5,.5,.5, .5,.5,.5, .5,.5,.5
+  )
+  const positions=new Float32Array(g.positions.length+extraPos.length)
+  positions.set(g.positions);positions.set(extraPos,g.positions.length)
+  const baseV=g.positions.length/3
+  const indices=new Uint32Array(g.indices.length+9)
+  indices.set(g.indices)
+  indices.set([baseV,baseV+1,baseV+2, baseV+3,baseV+4,baseV+5, baseV+6,baseV+7,baseV+8],g.indices.length)
+
+  const index=buildIndex(positions,indices)
+  const world=new T.Matrix4().compose(
+    new T.Vector3(-.5,-.5,-.5),
+    new T.Quaternion().setFromEuler(new T.Euler(.12,-.08,.05)),
+    new T.Vector3(1.2,.8,1.5)
+  )
+  const local=world.clone().invert(),matrix=world.toArray()
+
+  function bruteForce({origin,direction,clip}){
+    const start=new T.Vector3().fromArray(origin)
+    const ray=new T.Ray(start.clone(),new T.Vector3().fromArray(direction)).applyMatrix4(local)
+    const a=new T.Vector3(),b=new T.Vector3(),c=new T.Vector3(),point=new T.Vector3(),p=new T.Vector3(),w=new T.Vector3()
+    let best
+    for(let face=0;face<indices.length/3;face++){
+      const o=3*face
+      a.fromArray(positions,3*indices[o]);b.fromArray(positions,3*indices[o+1]);c.fromArray(positions,3*indices[o+2])
+      if(!ray.intersectTriangle(a,b,c,false,point))continue
+      p.copy(point).applyMatrix4(world)
+      const distance=start.distanceTo(p)
+      if(best&&(distance>best.distance||distance===best.distance&&face>=best.face))continue
+      const result=p.toArray()
+      p.applyMatrix4(local)
+      if(Math.fround(p.x*clip[0]+p.y*clip[1]+p.z*clip[2])+clip[3]<0)continue
+      T.Triangle.getBarycoord(point,a,b,c,w)
+      best={distance,point:result,face,weights:w.toArray()}
+    }
+    return best
+  }
+
+  let hits=0,misses=0,clippedHits=0
+  const clip=new T.Vector4()
+  for(let i=0;i<240;i++){
+    const ox=i<12?((i%4)/3-.5):(((i*37)%101)/90-.56)
+    const oy=i<12?(Math.floor(i/4)/2-.5):(((i*53)%103)/90-.56)
+    const oz=i%7===0?-1.5:1.5
+    const dx=i%5===0?0:((i*17)%29-14)/50
+    const dy=i%6===0?0:((i*19)%29-14)/50
+    const dz=oz>0?-1:1
+    const dir=new T.Vector3(dx,dy,dz).normalize().toArray()
+    const axis=i%4-1
+    setClip(clip,axis,((i*11)%13)/12)
+    const req={seq:i,origin:[ox,oy,oz],direction:dir,matrix,clip:clip.toArray()}
+    const got=index.intersect(req),expected=bruteForce(req)
+    assert.deepEqual(got,expected,`ray #${i} mismatch`)
+    if(expected){hits++;if(axis>=0)clippedHits++}else misses++
+  }
+  assert.ok(hits>100&&misses>15&&clippedHits>40)
+
+  const flatPos=Float32Array.of(0,0,.5, 1,0,.5, 0,1,.5, 1,1,.5)
+  const flatIdx=Uint32Array.of(0,1,2, 1,3,2)
+  const flatIndex=buildIndex(flatPos,flatIdx)
+  const flatHit=flatIndex.intersect({seq:1,origin:[.75,.75,2],direction:[0,0,-1],matrix:new T.Matrix4().toArray(),clip:[0,0,0,1]})
+  assert.equal(flatHit?.face,1)
+})
+
+test('effortCommit flush commits pending keyboard changes immediately and rolls back on failure',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const slider=effortCommit()
+  let writes=0,value=0,rolled=0
+  slider.submit(async()=>{writes++;return false},()=>{value=0;rolled++})
+  value=3
+  assert.equal(slider.pending(),true)
+  const ok=await slider.flush()
+  assert.equal(ok,false)
+  assert.equal(slider.pending(),false)
+  assert.deepEqual([writes,value,rolled],[1,0,1])
+  t.mock.timers.tick(500)
+  assert.equal(writes,1)
+  slider.submit(async()=>{writes++;return true},()=>{rolled++})
+  assert.equal(await slider.flush(),true)
+  assert.deepEqual([writes,rolled],[2,1])
+})

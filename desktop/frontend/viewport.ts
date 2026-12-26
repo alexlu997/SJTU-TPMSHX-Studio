@@ -213,6 +213,11 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
       shadow.geometry.dispose();shadow.material.dispose()
       canvas.removeEventListener('webglcontextlost',onLost)
       labels.guide?.remove();labels.svg.remove()
-      axes.dispose();helpers.dispose();marker.remove();canvas.remove();scene.clear();data.clear();r.renderLists.dispose();ticket.release()
+      axes.dispose();helpers.dispose();marker.remove();canvas.remove();scene.clear();data.clear();r.renderLists.dispose()
+      if(ticket.live()&&r===renderer&&!r.getContext().isContextLost()){
+        r.setPixelRatio(1)
+        r.setSize(1,1,false)
+      }
+      ticket.release()
     }}
 }

@@ -3,7 +3,7 @@ import {useEffect,useRef,useState} from 'react'
 import {listen} from '@tauri-apps/api/event'
 import {invoke} from '@tauri-apps/api/core'
 import {call,changeThread,settings,threadList} from '../bridge'
-import {type Service,healthy,selectedThread,threadAction,type Action,type Settings,type Thread} from './state'
+import {applyOptimisticService,type Service,healthy,selectedThread,threadAction,type Action,type Settings,type Thread} from './state'
 import {addStep,watchSteps,type Trace} from './ToolTrace'
 import {project,sweepKey,type SweepView} from './protocol'
 import type {Accepted,Answer,Card,Change,ContextStats,Document,MemoryView,Reference,SweepCard,SweepRuntimeSnapshot} from './protocol'
@@ -12,11 +12,37 @@ type Reconciled={hash:string;next_seq:number|null;attempts:{result:{found:boolea
 type Draft={text:string;references:Reference[];direct:boolean}
 const empty:Draft={text:'',references:[],direct:false}
 type Pending={text:string;reply:ReturnType<typeof replyBuffer>;id:string;analysis?:boolean}
+
 export function useReport(generation:number|undefined,accept:(job:Accepted['job'])=>void){
   const [items,list]=useState<Thread[]>([])
   const [doc,open]=useState<Document>()
   const [selected,select]=useState<string>()
-  const [data,update]=useState<Settings>()
+  const [data,setData]=useState<Settings>()
+  const confirmedSettings=useRef<Settings|undefined>(undefined)
+  const generationRef=useRef(generation)
+  generationRef.current=generation
+  const docRef=useRef<Document|undefined>(undefined)
+  docRef.current=doc
+  const activeProviderRef=useRef<string|undefined>(undefined)
+  const chooseSeq=useRef(0)
+  const chooseFlight=useRef<Promise<boolean>>(Promise.resolve(true))
+  const chooseInFlight=useRef<Promise<boolean>|null>(null)
+  const effortFlushRef=useRef<(()=>Promise<boolean>|undefined)|undefined>(undefined)
+  function update(next?:Settings){
+    confirmedSettings.current=next
+    activeProviderRef.current=next?.active
+    serviceRef.current=next?.services.find(p=>p.service.provider_id===next.active)?.service
+    setData(next)
+  }
+  function registerEffortFlush(fn?:()=>Promise<boolean>|undefined){
+    effortFlushRef.current=fn
+  }
+  async function flushModelChoices(){
+    const flushed=effortFlushRef.current?.()
+    if(flushed)return await flushed
+    if(chooseInFlight.current)return await chooseInFlight.current
+    return true
+  }
   // Tokens stay in this connection. A different journal head invalidates them.
   const [cards,cache]=useState(()=>new Map<string,Card>())
   const [sweepCards,cacheSweep]=useState(()=>new Map<string,SweepCard>())
@@ -210,6 +236,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     finally{finish(n)}
   }
   docIdRef.current=doc?.id
+  activeProviderRef.current=data?.active
   serviceRef.current=data?.services.find(p=>p.service.provider_id===data.active)?.service
   useEffect(()=>{
     if(!generation)return
@@ -253,6 +280,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     }
     return ()=>{
       live=false;update(undefined)
+      chooseSeq.current++;chooseInFlight.current=null;effortFlushRef.current=undefined
       ++count.current;active.current=false;pendingSweepRefresh.current=undefined;sweepRefreshing.current=false;docIdRef.current=undefined;targetDocIdRef.current=undefined;sweepSeqRef.current=undefined
       if(request.current)void invoke('report_abort',{requestId:request.current})
       revision.current='';setTrace(undefined);request.current='';cache(new Map());cacheSweep(new Map());setSweepRuntime(undefined);setSweepTick(0);lock(false);show(undefined);open(undefined);setContextStats(undefined);setMemory(undefined);setMemoryWarning('')
@@ -323,8 +351,10 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       view.points.filter(p=>p.status==='verified').length<2)return
     return generate('让 AI 分析本次扫描',[],false,view)
   }
-  function generate(text:string,references:Reference[],direct:boolean,view?:SweepView){
+  async function generate(text:string,references:Reference[],direct:boolean,view?:SweepView){
     if(!generation)return
+    const flushed=await flushModelChoices()
+    if(!flushed||generation!==generationRef.current)return
     const request_id=crypto.randomUUID(),reply=replyBuffer()
     return perform(async(id,hash)=>{
       setTrace({generation,thread:id,id:request_id,after:doc?.seq??0,seq:0,open:false,steps:[]})
@@ -338,28 +368,60 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
             reply.append(payload.text)
         })
         if(request.current!==request_id)throw Error('生成已停止')
+        const provider_id=activeProviderRef.current??data?.active
         if(view)return await call<Answer>('report_sweep_analyze',{request:{
-          key:view.key,view_digest:view.view_digest,request_id,provider_id:data!.active
+          key:view.key,view_digest:view.view_digest,request_id,provider_id:provider_id!
         }})
-        return await call('report_send',{message:{id,hash,text,references,direct,request_id,provider_id:data?.active}})
+        return await call('report_send',{message:{id,hash,text,references,direct,request_id,provider_id}})
       }finally{steps();off?.();reply.flush()}
     },{text,reply,id:request_id,analysis:!!view})
   }
-  async function choose(service:Service){
-    if(active.current)return false
-    const n=begin()
-    try{
-      const next=await settings({kind:'save',service,delete_key:false})
-      if(n===count.current){
-        serviceRef.current=next.services.find(p=>p.service.provider_id===next.active)?.service
-        update(next)
-        if(doc){
-          void loadStats(doc,service).then(stats=>{if(n===count.current)setContextStats(stats)})
-            .catch(()=>{if(n===count.current)setContextStats(undefined)})
+  function choose(service:Service):Promise<boolean>{
+    if(active.current||!generation)return Promise.resolve(false)
+    fail('')
+    const seq=++chooseSeq.current,gen=generation
+    serviceRef.current=service
+    activeProviderRef.current=service.provider_id
+    setData(prev=>applyOptimisticService(prev,service))
+    const run=chooseFlight.current.catch(()=>false).then(async()=>{
+      if(seq!==chooseSeq.current||gen!==generationRef.current)return false
+      try{
+        const next=await settings({kind:'save',service,delete_key:false})
+        if(gen!==generationRef.current)return false
+        confirmedSettings.current=next
+        if(seq===chooseSeq.current){
+          activeProviderRef.current=next.active
+          serviceRef.current=next.services.find(p=>p.service.provider_id===next.active)?.service
+          setData(next)
+          const currentDoc=docRef.current
+          if(currentDoc){
+            const hash=currentDoc.hash
+            void loadStats(currentDoc,serviceRef.current).then(stats=>{
+              if(gen===generationRef.current&&docRef.current?.hash===hash&&seq===chooseSeq.current)setContextStats(stats)
+            }).catch(()=>{
+              if(gen===generationRef.current&&docRef.current?.hash===hash&&seq===chooseSeq.current)setContextStats(undefined)
+            })
+          }
         }
+        return seq===chooseSeq.current
+      }catch(e){
+        if(gen===generationRef.current&&seq===chooseSeq.current){
+          const rollback=confirmedSettings.current
+          if(rollback){
+            activeProviderRef.current=rollback.active
+            serviceRef.current=rollback.services.find(p=>p.service.provider_id===rollback.active)?.service
+            setData(rollback)
+          }
+          fail(String(e))
+        }
+        return false
+      }finally{
+        if(chooseInFlight.current===run)chooseInFlight.current=null
       }
-      return n===count.current
-    }catch(e){if(n===count.current)fail(String(e));return false}finally{finish(n)}
+    })
+    chooseFlight.current=run
+    chooseInFlight.current=run
+    return run
   }
   function stop(){
     const requestId=request.current
@@ -426,6 +488,6 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     finally{finish(n)}
   }
   const [toggleTrace]=useState(()=>()=>setTrace(prev=>prev&&{...prev,open:!prev.open}))
-  return {trace,toggleTrace,analyze,dismissSweep,draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,sweepCard,sweepRuntime,sweepBusy,sweepTick,stream,compacting,busy,error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,approveSweep,stopSweep,edit,stop,choose}
+  return {trace,toggleTrace,analyze,dismissSweep,draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,sweepCard,sweepRuntime,sweepBusy,sweepTick,stream,compacting,busy,error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,approveSweep,stopSweep,edit,stop,choose,registerEffortFlush}
 }
 export type Flow=ReturnType<typeof useReport>

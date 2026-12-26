@@ -175,3 +175,49 @@ test('history keeps a damaged label out of the React tree',async()=>{
   const markup=renderToStaticMarkup(StudyHistory({study:{reading:{},state:{list:{items}}},close(){}}))
   assert.ok(markup.includes('损坏的研究记录')&&markup.includes('证据损坏，已隔离')&&markup.includes(view.item.label_zh))
 })
+
+test('study caps never storm on externalBusy flips, coalesces in-flight per generation, and normalizes method names',async()=>{
+  // Initial startup refreshes once; model switch or history open (externalBusy flips while hidden) adds 0 calls.
+  assert.deepEqual(S.decideCapsRefresh({gen:0,visible:false,externalBusy:false},{gen:4,visible:false,externalBusy:false}),{refresh:true,recover:true})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:false},{gen:4,visible:false,externalBusy:true},'idle'),{refresh:false,recover:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:true},{gen:4,visible:false,externalBusy:false},'idle'),{refresh:false,recover:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:true,externalBusy:false},{gen:4,visible:false,externalBusy:false},'idle'),{refresh:false,recover:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:false},{gen:4,visible:true,externalBusy:false},'idle'),{refresh:true,recover:true})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:true,externalBusy:true},{gen:4,visible:true,externalBusy:false},'idle'),{refresh:false,recover:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:true,externalBusy:true},{gen:4,visible:true,externalBusy:false},'run'),{refresh:true,recover:false})
+  assert.deepEqual(S.decideCapsRefresh({gen:4,visible:false,externalBusy:false},{gen:5,visible:false,externalBusy:false},'idle'),{refresh:true,recover:true})
+
+  // Coalescer merges concurrent same-generation caps calls and upgrades recover flag.
+  const coalescer=S.createCapsCoalescer()
+  let rpcCount=0,release,recovered=false
+  const p1=coalescer.run(4,false,false,async(_,shouldRecover)=>{
+    rpcCount++
+    await new Promise(r=>{release=r})
+    recovered=shouldRecover()
+    return 'ok'
+  })
+  const p2=coalescer.run(4,true,false,async()=>{rpcCount++;return 'dup'})
+  assert.equal(p1,p2)
+  assert.equal(rpcCount,1)
+  release()
+  assert.equal(await p1,'ok')
+  assert.equal(recovered,true)
+
+  // Adaptive poll delay tightens fast ephemeral preview/seed/load polls and keeps backoff fallback.
+  assert.deepEqual([0,1,2,3,4].map(n=>S.pollDelayMs('preview',true,n)),[40,80,150,300,300])
+  assert.equal(S.pollDelayMs('parametric',true,0),350)
+  assert.equal(S.pollDelayMs('parametric',false,0),1000)
+
+  // Normalized BO acquisition display labels.
+  assert.deepEqual([P.methods.qlognehvi,P.methods.qlognei,P.methods.sobol],['qLogNEHVI','qLogNEI','Sobol 采样'])
+
+  // Progressive pagination preserves selection on continuation pages and clears it on a fresh open.
+  const first=S.reducer({...S.initial,generation:9},{type:'view',generation:9,tab:'optimization',view,loadingRows:true,continuation:false})
+  assert.equal(first.optimization.loadingRows,true)
+  const withSelection=S.reducer(first,{type:'patch',generation:9,value:{optimization:{...first.optimization,selected:rows[0].key}}})
+  const done=S.reducer(withSelection,{type:'view',generation:9,tab:'optimization',view,loadingRows:false,continuation:true})
+  assert.equal(done.optimization.loadingRows,false)
+  assert.equal(done.optimization.selected,rows[0].key)
+  const reopened=S.reducer(done,{type:'view',generation:9,tab:'optimization',view,loadingRows:false,continuation:false})
+  assert.equal(reopened.optimization.selected,undefined)
+})

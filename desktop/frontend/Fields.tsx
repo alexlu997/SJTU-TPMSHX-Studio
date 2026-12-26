@@ -4,10 +4,10 @@ import {Settings,Crosshair} from 'lucide-react'
 import {bilinear,weights,cell,center,idx,phases,span,reading,scalePoint,type Field,type Probe} from './data'
 import {bars,raster,sliceImage,type Capture} from './capture'
 import {defaultMap,maps,tables,type ColorMap,type Limits} from './colormaps'
-import {codes,displayed,quantities,rasterCells,tickLabels,units,type Quantity} from './scalars'
+import {codes,displayed,quantities,tickLabels,units,type Quantity} from './scalars'
 import {riskText} from './meshPolicy'
 import {useFrameValue} from './useFrameValue'
-import {phaseCodes} from './mesh'
+import {clearMeshCache,phaseCodes} from './mesh'
 import type {Groups} from './fieldGroups'
 import {arrows,arrowLines,velocityPlane} from './arrows'
 import {loadSurface,preparedSurface} from './bridge'
@@ -124,10 +124,12 @@ type GridProps=Colors & {paths:Paths;groups:Groups;vectors:boolean;smooth:boolea
 function Grid({paths,f,p,k,probe,onPick,smooth,map,independent,multi,width,ports,quantity,groups,vectors}:GridProps){
   const {scalar}=groups
   const canvas=useRef<HTMLCanvasElement>(null),hover=useRef<HTMLDivElement>(null)
+  const rectRef=useRef<DOMRect|null>(null)
   const [x,y]=f.axes,L=span(x),H=span(y),limits=independent?scalar.ranges[p]:scalar.limits
   const px=(v:number)=>(v-x[0])/L,py=(v:number)=>1-(v-y[0])/H
   const draw=useEffectEvent((force=false)=>{
     const c=canvas.current!,b=c.getBoundingClientRect()
+    rectRef.current=b
     const w=Math.round(b.width*devicePixelRatio),h=Math.round(b.height*devicePixelRatio)
     if(!w||!h||!force&&c.width===w&&c.height===h)return
     if(c.width!==w)c.width=w
@@ -136,23 +138,34 @@ function Grid({paths,f,p,k,probe,onPick,smooth,map,independent,multi,width,ports
   })
   useLayoutEffect(()=>observeSize(canvas.current!,()=>draw()),[])
   useLayoutEffect(()=>{
+    rectRef.current=null
+    const invalidate=()=>{rectRef.current=null}
+    window.addEventListener('scroll',invalidate,{capture:true,passive:true})
+    return ()=>window.removeEventListener('scroll',invalidate,{capture:true})
+  },[f,p,width,multi,independent])
+  useLayoutEffect(()=>{
     hover.current!.hidden=true
     draw(true)
   },[f,p,k,smooth,map,limits,scalar])
   function locate(e:MouseEvent<HTMLCanvasElement>,lock:boolean){
-    const [rx,ry]=relative(e,e.currentTarget.getBoundingClientRect()),u=x[0]+L*rx,v=y[0]+H*ry
+    const rect=lock?(rectRef.current=e.currentTarget.getBoundingClientRect()):(rectRef.current??(rectRef.current=e.currentTarget.getBoundingClientRect()))
+    const [rx,ry]=relative(e,rect),u=x[0]+L*rx,v=y[0]+H*ry
     if(rx<0||ry<0||rx>1||ry>1)return
     const point:Probe=[cell(x,u),cell(y,v),k]
     if(lock){point.phase=p;point.cursor=[u,v];point.smooth=smooth;groups.set({phase:p});onPick(point);return}
     const h=hover.current!,t=smooth?bilinear(f,p,k,weights(x,u),weights(y,v),scalar):scalar.values[p][idx(f,point)]
-    h.hidden=false;h.style.setProperty('--x',rx*100+'%');h.style.setProperty('--y',(1-ry)*100+'%')
+    h.hidden=false
+    h.style.setProperty('--cx',rx*rect.width+'px')
+    h.style.setProperty('--cy',(1-ry)*rect.height+'px')
     h.dataset.flip=String(rx>.5);h.dataset.above=String(ry<.5)
-    h.firstElementChild!.textContent=`${displayed(quantity,t).toFixed(4)} ${units[quantity]}`
+    const label=`${displayed(quantity,t).toFixed(4)} ${units[quantity]}`
+    if(h.firstElementChild!.textContent!==label)h.firstElementChild!.textContent=label
   }
   const nx=width<300?2:4,ny=width*H/L<110?2:4
   return <div className="plot">
     <div className="plot-title"><b>{phases[p]} · {codes[quantity][p]}</b><span>{tickLabels(quantity,scalar.ranges[p],1).reverse().join('–')} {units[quantity]}</span></div>
     <canvas aria-label={`${phases[p]}${quantities[quantity]}场`} ref={canvas} style={{aspectRatio:L/H}} onClick={e=>locate(e,true)}
+      onMouseEnter={e=>{rectRef.current=e.currentTarget.getBoundingClientRect()}}
       onMouseMove={e=>locate(e,false)} onMouseLeave={()=>{hover.current!.hidden=true}}/>
     {vectors&&<Vectors paths={paths} f={f} groups={groups} p={p} k={k} width={width}/>}
     {ports&&<PortBars f={f} k={k}/>}
@@ -183,9 +196,11 @@ export function Fields({onUpdating,f,probe,onPick,groups,capture,initial,onIssue
   },[remember,map,mode,k,display,smooth])
   const layer=useFrameValue(value=>{setK(value);onPick(null)})
   useLayoutEffect(()=>{
-    if(!surface)onUpdating?.(groups.wanted!==quantity)
-    else layer.cancel()
-  },[surface,groups.wanted,quantity,onUpdating])
+    if(!surface){
+      clearMeshCache(f)
+      onUpdating?.(groups.wanted!==quantity)
+    }else layer.cancel()
+  },[surface,f,groups.wanted,quantity,onUpdating])
   const bounds=useRef<HTMLDivElement>(null),[w,setW]=useState(0)
   // Keep the same cell scale for two and three panels, even at the height limit.
   const ratio=span(f.axes[0])/span(f.axes[1]),n=sel===-1?phases.length:1
@@ -195,29 +210,30 @@ export function Fields({onUpdating,f,probe,onPick,groups,capture,initial,onIssue
     const obs=new ResizeObserver(([e])=>setW(Math.max(40,Math.min(e.contentRect.width-232,(e.contentRect.height-84-(n-1)*46)/n*ratio))))
     obs.observe(bounds.current);return ()=>obs.disconnect()
   },[surface,n,ratio])
+  const onStep=useEffectEvent((e:Event)=>{
+    layer.cancel()
+    setK(last=>Math.max(0,Math.min(f.shape[2]-1,last+(e as CustomEvent<number>).detail)))
+    onPick(null)
+  })
   useLayoutEffect(()=>{
     if(!dim3||surface)return
-    const step=(e:Event)=>{
-      layer.cancel()
-      setK(last=>Math.max(0,Math.min(f.shape[2]-1,last+(e as CustomEvent<number>).detail)))
-      onPick(null)
-    }
-    window.addEventListener('tm1-step',step)
-    return ()=>window.removeEventListener('tm1-step',step)
-  })
+    window.addEventListener('tm1-step',onStep)
+    return ()=>window.removeEventListener('tm1-step',onStep)
+  },[dim3,surface])
   const colors={map,independent,quantity},limits=independent?scalar.ranges[phase]:scalar.limits
   const vectors=!surface&&quantity==='speed'&&display.arrows
   const effectivePhase=display.phase===-1?phase:display.phase
   const dimensions=`${f.topology} · ${f.axes.map(a=>+(1000*span(a)).toFixed(3)).join('×')} mm`
-  useLayoutEffect(()=>{
-    if(surface)return
-    if(groups.wanted!==quantity)return
-    capture.current=()=>{
-      if(layer.pending.current||vectors&&(paths.size!==(sel===-1?sides.length:1)||[...paths.values()].some(path=>path.k!==k)))throw Error('正在更新切片，请稍后重试。')
-      return sliceImage(f,scalar,sel,k,smooth,colors,display.ports,vectors?paths:undefined)
-    }
-    return ()=>{capture.current=null}
+  const sliceCapture=useEffectEvent(()=>{
+    if(layer.pending.current||vectors&&(paths.size!==(sel===-1?sides.length:1)||[...paths.values()].some(path=>path.k!==k)))throw Error('正在更新切片，请稍后重试。')
+    return sliceImage(f,scalar,sel,k,smooth,colors,display.ports,vectors?paths:undefined)
   })
+  const sliceReady=!surface&&groups.wanted===quantity
+  useLayoutEffect(()=>{
+    if(!sliceReady)return
+    capture.current=sliceCapture
+    return ()=>{capture.current=null}
+  },[sliceReady,capture])
   const value=probe?reading(f,probe,phase,scalar):undefined
   return <>
     {groups.warning&&<div className="error" role="status">{groups.warning}</div>}

@@ -1,10 +1,10 @@
-import {useLayoutEffect,useMemo,useRef,useState,type ReactNode} from 'react'
+import {useEffectEvent,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from 'react'
 import {flushSync} from 'react-dom'
 import * as T from 'three'
 import type {FirstFrame,Probe} from './data'
 import {gridMaterial,lattice,pick,planes,setClip,setScale,updateGridScalars,updateLatticeScalars,vertexValue} from './geometry'
 import {defaultMap,type ColorMap} from './colormaps'
-import {digest,phaseCodes,projectionQueue,testing,transfers,useMesh,type Source} from './mesh'
+import {cachedMeshPositions,digest,phaseCodes,projectionQueue,testing,transfers,useMesh,type Source} from './mesh'
 import {useFrameValue} from './useFrameValue'
 import {fallbackLevel,riskText,tooLarge} from './meshPolicy'
 import {codes,type Quantity,type Scalars} from './scalars'
@@ -49,7 +49,7 @@ function Scene(props:Props){
   useLayoutEffect(()=>{if(props.remember)Object.assign(props.remember,{axis,fraction})},[props.remember,axis,fraction])
   const distance=grid.domain_m[axis]*fraction,clipping=mode===2,hasMesh=mode!==0
   const slider=useFrameValue(value=>{onPick?.(null);setFraction(value)})
-  const {mesh,error,key,retry}=useMesh(props,phase,detail,hasMesh&&!failed)
+  const {mesh,error,key,retry}=useMesh(props,phase,detail,hasMesh&&!failed,!props.initial)
   const d=mesh?.descriptor
   const [projectionError,setProjectionError]=useState('')
   const frame=useMemo(()=>({grid,f,mesh,hasMesh,key,code,scalar,limits}),[grid,f,mesh,hasMesh,key,code,scalar,limits])
@@ -109,8 +109,11 @@ function Scene(props:Props){
     return ()=>{release();v.dispose();view.current=undefined}
   },[grid,f,props.input])
   useLayoutEffect(()=>{
-    view.current?.measure();view.current?.mark(probe?.world)
-  },[probe,grid,clipping,props.settingsOpen,quantity,phase,field])
+    view.current?.measure()
+  },[grid,clipping,props.settingsOpen,quantity])
+  useLayoutEffect(()=>{
+    view.current?.mark(probe?.world)
+  },[probe,grid])
   useLayoutEffect(()=>{view.current?.guides(showPorts,quantity==='temperature')},[grid,showPorts,quantity])
   useLayoutEffect(()=>{
     view.current?.cancelPick()
@@ -147,6 +150,11 @@ function Scene(props:Props){
         current.field=code;current.origin=origin
         transfers.displayField=code;transfers.displayOrigin=origin
         if(testing)void digest(new Uint8Array(out.buffer as ArrayBuffer,out.byteOffset,out.byteLength)).then(hash=>{if(active)transfers.displayHash=hash})
+      }
+      if(mesh&&f&&!same){
+        const alive=cachedMeshPositions(f)
+        if(!alive.includes(mesh.positions))alive.push(mesh.positions)
+        queue.current?.retain(alive)
       }
       commitFrame(frame)
     }
@@ -200,18 +208,25 @@ function Scene(props:Props){
       document.removeEventListener('visibilitychange',cancel)
     }
   },[grid,mode,mesh,f,field,failed,axis,distance,map,limits,showPorts,ready,code,error])
+  const issueMessage=failed?'三维视口不可用，请重试':error||(hasMesh?(projectionError||(d&&!d.vertex_count?'所选相为空':'')):'')
+  const reportIssue=useEffectEvent((message:string)=>props.onIssue?.(message))
   useLayoutEffect(()=>{
-    const {capture}=props,v=view.current
-    if(failed||error||hasMesh&&(projectionError||d&&!d.vertex_count))props.onIssue?.(error||projectionError||(failed?'三维视口不可用，请重试':'所选相为空'))
-    if(!capture||!v||!f||!limits||!ready||failed||!surface.current?.obj.visible||hasMesh&&(!d?.vertex_count||error||projectionError))return
-    capture.current=()=>{
-      if(slider.pending.current||view.current!==v||surface.current?.field!==code)throw Error('场图正在更新，请稍后重试。')
-      const cut=clipping?' · '+'XYZ'[axis]+' = '+Number((distance*1000).toPrecision(6))+' mm':''
-      return frameImage(v.capture(),f.topology+' · '+f.shape.join('×')+' · '+code+' · '+['外表面','晶格','剖切'][mode]+
-        (hasMesh?' · '+labels[phase]+' 域':'')+cut,{map,independent:!!independent,quantity},limits)
-    }
-    return ()=>{capture.current=null}
+    if(issueMessage)reportIssue(issueMessage)
+  },[issueMessage])
+  const canCapture=!!props.capture&&!!f&&!!limits&&ready&&!failed&&(!hasMesh||(!!d?.vertex_count&&!error&&!projectionError))
+  const captureScene=useEffectEvent(()=>{
+    const v=view.current
+    if(!v||!f||!limits||slider.pending.current||surface.current?.field!==code)throw Error('场图正在更新，请稍后重试。')
+    const cut=clipping?' · '+'XYZ'[axis]+' = '+Number((distance*1000).toPrecision(6))+' mm':''
+    return frameImage(v.capture(),f.topology+' · '+f.shape.join('×')+' · '+code+' · '+['外表面','晶格','剖切'][mode]+
+      (hasMesh?' · '+labels[phase]+' 域':'')+cut,{map,independent:!!independent,quantity},limits)
   })
+  useLayoutEffect(()=>{
+    const {capture}=props
+    if(!capture||!canCapture||!view.current||!surface.current?.obj.visible)return
+    capture.current=captureScene
+    return ()=>{capture.current=null}
+  },[canCapture,props.capture,frame])
   function change(set:(i:number)=>void,i:number){onPick?.(null);set(i)}
   function stop(e:React.SyntheticEvent){e.stopPropagation()}
   const risk=riskText(grid,phase)

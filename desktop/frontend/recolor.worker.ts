@@ -1,8 +1,12 @@
-import {ProjectionCache,projectCellField,type ProjectionRequest,type ProjectionResult} from './recolor'
+import {ProjectionCache,projectCellField,type ProjectionMessage,type ProjectionResult} from './recolor'
 
 const plans=new ProjectionCache(),fields=new Map<number,Float64Array>()
 let bytes=0
-self.onmessage=({data}:MessageEvent<ProjectionRequest>)=>{
+self.onmessage=({data}:MessageEvent<ProjectionMessage>)=>{
+  if('retain' in data){
+    plans.retain(data.retain)
+    return
+  }
   const {mesh,field,origin,edges,positions}=data
   const start=performance.now()
   const plan=plans.get(mesh,edges,positions)

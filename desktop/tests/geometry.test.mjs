@@ -485,3 +485,106 @@ test('PNG constant fields have a single tick and solid midpoint color at every s
     assert.ok(pixels.every(v=>v===new Uint32Array(tables.Turbo.bytes.buffer)[128]))
   }
 })
+
+test('high-to-low downgrade evicts stale Float64 ProjectionPlan and drops mismatched output buffers',async()=>{
+  const {rasterPlan}=await server.ssrLoadModule('/frontend/scalars.ts')
+  // Non-smooth mode skips smooth weight allocation; smooth mode constructs lazily and handles NaN identically.
+  const field2d={axes:[Float64Array.of(0,.25,1),Float64Array.of(0,.5,1)],shape:[2,2]}
+  const plan=rasterPlan(field2d,40,20)
+  const lut=new Uint32Array(tables.Turbo.bytes.buffer),pixels=new Uint32Array(40*20)
+  rasterCells(field2d,0,Float64Array.of(300,310,320,330),[300,330],lut,pixels,40,20,plan)
+  assert.equal(plan.hasSmooth,false)
+  plan.smooth(0,Float64Array.of(300,NaN,320,330),[300,330],lut,pixels)
+  assert.equal(plan.hasSmooth,true)
+  assert.ok(pixels.some(v=>v===0))
+
+  // ProjectionCache retain/clear accurately tracks byteLength and releases high-detail Float64 plans.
+  const cache=new ProjectionCache()
+  const highPos=new Float32Array(3*1000),lowPos=new Float32Array(3*100)
+  for(let i=0;i<highPos.length;i++)highPos[i]=(i%97)/97
+  for(let i=0;i<lowPos.length;i++)lowPos[i]=(i%31)/31
+  const highPlan=cache.get(1,axes,highPos)
+  assert.ok(highPlan.wx instanceof Float64Array&&highPlan.wy instanceof Float64Array&&highPlan.wz instanceof Float64Array)
+  cache.get(2,axes,lowPos)
+  assert.equal(cache.byteLength,28*(1000+100))
+  cache.retain([2])
+  assert.deepEqual(cache.keys,[2])
+  assert.equal(cache.byteLength,28*100)
+  assert.throws(()=>cache.get(1))
+
+  // Worker projectionQueue.retain evicts stale high-detail plan and never reuses oversized out buffers.
+  const requests=[],committed=[]
+  let client,terminated=false,queue
+  const scope={postMessage(data,options){client.onmessage({data:structuredClone(data,options)})}}
+  class Port{
+    constructor(){client=this}
+    postMessage(data,transfer){requests.push(structuredClone(data,{transfer}))}
+    terminate(){terminated=true}
+  }
+  const globals={window:{addEventListener(){}},self:scope,Worker:Port}
+  const original=Object.fromEntries(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]))
+  Object.assign(globalThis,globals)
+  try{
+    await server.ssrLoadModule('/frontend/recolor.worker.ts?downgrade')
+    const {projectionQueue}=await server.ssrLoadModule('/frontend/mesh.ts')
+    queue=projectionQueue(f)
+    queue.project(highPos,f.values[0],300,r=>committed.push(r))
+    scope.onmessage({data:requests.shift()})
+    assert.equal(committed[0].out.length,1000)
+    queue.project(lowPos,f.values[0],300,r=>committed.push(r))
+    const lowReq=requests.shift()
+    assert.equal(lowReq.out,undefined,'mismatched high-detail out buffer must be dropped')
+    scope.onmessage({data:lowReq})
+    assert.equal(committed[1].out.length,100)
+    assert.equal(committed[1].meshes.length,2)
+    queue.retain([lowPos])
+    const retainMsg=requests.shift()
+    assert.ok('retain' in retainMsg&&retainMsg.retain.length===1)
+    scope.onmessage({data:retainMsg})
+    // Subsequent recolor on lowPos hits the retained plan and confirms highPos was evicted in worker.
+    queue.project(lowPos,f.values[0],301,r=>committed.push(r))
+    const recolorReq=requests.shift()
+    assert.equal(recolorReq.positions,undefined)
+    assert.equal(recolorReq.out.length,100)
+    scope.onmessage({data:recolorReq})
+    assert.deepEqual(committed[2].meshes,retainMsg.retain)
+    queue.dispose()
+  }finally{
+    if(!terminated)queue?.dispose()
+    for(const [key,descriptor] of Object.entries(original)){
+      if(descriptor)Object.defineProperty(globalThis,key,descriptor)
+      else delete globalThis[key]
+    }
+  }
+})
+
+test('lattice releases CPU normal reference on WebGL upload while keeping position and index intact',()=>{
+  const positions=new Float32Array([0,0,.5,1,0,.5,0,1,.5])
+  const normals=new Float32Array([0,0,1,0,0,1,0,0,1])
+  const indices=new Uint32Array([0,1,2])
+  const obj=lattice({positions,normals,indices,descriptor:{domain_m:[1,1,1]},scalars:new Float32Array([300,304,308])},new T.Vector4(),f)
+  const normalAttr=obj.geometry.getAttribute('normal')
+  assert.equal(normalAttr.array,normals)
+  normalAttr.onUploadCallback()
+  assert.equal(normalAttr.array.length,0)
+  assert.equal(obj.geometry.getAttribute('position').array,positions)
+  assert.equal(obj.geometry.index.array,indices)
+  assert.equal(normals.length,9)
+  obj.geometry.dispose();obj.material.dispose()
+})
+
+test('fieldGroups releases inactive 3D vector blocks on quantity switch or tab leave while keeping temperature hot',async()=>{
+  const {createGroups}=await server.ssrLoadModule('/frontend/fieldGroups.ts')
+  let refreshes=0
+  const groups=createGroups(f,()=>{refreshes++})
+  groups.vectors.set('velocity_A',[new Float64Array(12),new Float64Array(12),new Float64Array(12)])
+  assert.equal(groups.vectors.size,1)
+  groups.choose('temperature')
+  assert.equal(groups.vectors.size,0)
+  assert.equal(groups.cache.temperature,f)
+  groups.vectors.set('velocity_B',[new Float64Array(12),new Float64Array(12),new Float64Array(12)])
+  groups.releaseVectors()
+  assert.equal(groups.vectors.size,0)
+  assert.equal(groups.cache.temperature,f)
+  assert.ok(refreshes>=1)
+})
