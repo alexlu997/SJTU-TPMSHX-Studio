@@ -4,7 +4,7 @@ import {after,test} from 'node:test'
 import assert from 'node:assert/strict'
 import {createServer} from 'vite'
 const root=fileURLToPath(new URL('../',import.meta.url))
-const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
+const server=await createServer({root,configFile:false,esbuild:{jsx:'automatic'},server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
 const {applyOptimisticService,customService,credential,addModels,examples,thumbnail,menuPosition,threadAction,visibleThreads,selectedThread,healthy}=await server.ssrLoadModule('/frontend/report/state.ts')
 test('provider choices never copy keys between origins or prefixes',()=>{
@@ -90,4 +90,217 @@ test('optimistic model and effort updates never mutate confirmed settings and ev
   assert.equal(idx.bySeq.get(5),set2)
   assert.equal(idx.bindingByJob.get('j1'),set1)
   assert.deepEqual(idx.setsBySweep.get('sw1'),[set1])
+})
+
+test('useReport blocks stale send after choice failure and preserves drafts and thread identity during delayed saves',async()=>{
+  const React=await import('react')
+  const {createRoot}=await import('react-dom/client')
+  const {effortCommit}=await server.ssrLoadModule('/frontend/report/effort.ts')
+
+  const prevKeys=['IS_REACT_ACT_ENVIRONMENT','window','document','HTMLElement','Element','Node','HTMLIFrameElement']
+  const savedGlobals=Object.fromEntries(prevKeys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]))
+  globalThis.IS_REACT_ACT_ENVIRONMENT=true
+  class FakeNode{
+    constructor(tag){this.tagName=tag;this.nodeType=1;this.childNodes=[];this.style={setProperty(){}};this.dataset={};this.attrs=new Map();this.ownerDocument=null;this.parentNode=null}
+    get parentElement(){return this.parentNode}
+    appendChild(c){c.parentNode=this;this.childNodes.push(c);return c}
+    removeChild(c){const i=this.childNodes.indexOf(c);if(i>=0)this.childNodes.splice(i,1);c.parentNode=null;return c}
+    insertBefore(c,ref){c.parentNode=this;const i=this.childNodes.indexOf(ref);if(i<0)this.childNodes.push(c);else this.childNodes.splice(i,0,c);return c}
+    setAttribute(k,v){this.attrs.set(k,String(v))}
+    removeAttribute(k){this.attrs.delete(k)}
+    addEventListener(){}
+    removeEventListener(){}
+  }
+  const win=new EventTarget()
+  win.__TM1_WORKSPACE__='report-test'
+  const doc={nodeType:9,defaultView:win,documentElement:null,activeElement:null,
+    createElement:t=>Object.assign(new FakeNode(t.toUpperCase()),{ownerDocument:doc}),
+    createTextNode:s=>({nodeType:3,nodeValue:s,ownerDocument:doc}),addEventListener(){},removeEventListener(){}}
+  doc.documentElement=doc.createElement('html')
+  win.document=doc;win.HTMLElement=FakeNode;win.Element=FakeNode;win.Node=FakeNode;win.HTMLIFrameElement=class extends FakeNode{}
+  Object.assign(globalThis,{window:win,document:doc,HTMLElement:FakeNode,Element:FakeNode,Node:FakeNode,HTMLIFrameElement:win.HTMLIFrameElement})
+
+  const deferred=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return {promise,resolve,reject}}
+  const mkService=(id,model,effort)=>({
+    ...customService(id),display_name:id,model,
+    models:[{id:model,display_name:model,reasoning:true,reasoning_effort:effort}]
+  })
+  let persisted={
+    version:1,active:'openai',
+    services:[
+      {service:mkService('openai','gpt-6','medium'),mask:'••1',credential_id:'c1',health:'ok'},
+      {service:mkService('deepseek','deepseek-reasoner','high'),mask:'••2',credential_id:'c2',health:'ok'}
+    ]
+  }
+  const threadA={id:'t-a',title:'A',hidden:false,utc_ms:1,seq:1,hash:'hash-a',status:'active',health:'ok'}
+  const threadB={id:'t-b',title:'B',hidden:false,utc_ms:2,seq:1,hash:'hash-b',status:'active',health:'ok'}
+  let saveHandler=async service=>{
+    persisted={...persisted,active:service.provider_id,services:persisted.services.map(p=>p.service.provider_id===service.provider_id?{...p,service}:p)}
+    return persisted
+  }
+  const sends=[]
+  let cbId=1
+  win.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}}
+  win.__TAURI_INTERNALS__={
+    transformCallback:()=>cbId++,
+    unregisterCallback(){},
+    invoke:async(method,args)=>{
+      if(method==='connect')return {workspace_id:'report-test',generation:7,workspace_mode:'test'}
+      if(method==='plugin:event|listen')return cbId++
+      if(method==='plugin:event|unlisten')return null
+      if(method==='report_settings'){
+        if(args.action.kind==='read')return persisted
+        if(args.action.kind==='save')return saveHandler(args.action.service)
+      }
+      if(method==='report_memory_read')return {enabled:false,content:'',health:'ok',warning:''}
+      if(method==='report_sweep_status')return null
+      if(method==='report_context_stats')return {estimated_tokens:100,threshold:10000,sealed_runs:0,can_compact:false,can_compact_local:false,memory_enabled:false,memory_bytes:0}
+      if(method==='report_reconcile')return {hash:args.hash,next_seq:null,attempts:[]}
+      if(method==='report_threads'){
+        if(args.action.kind==='list')return {items:[threadA,threadB],rebuilt:false}
+        if(args.action.kind==='open'){
+          const row=args.action.id==='t-b'?threadB:threadA
+          return {...row,events:[]}
+        }
+        if(args.action.kind==='create')return {...threadA,events:[]}
+      }
+      if(method==='report_send'){
+        sends.push({
+          id:args.message.id,text:args.message.text,provider_id:args.message.provider_id,
+          persistedActive:persisted.active,
+          persistedEffort:persisted.services.find(p=>p.service.provider_id===args.message.provider_id)?.service.models[0].reasoning_effort
+        })
+        return {hash:args.message.hash}
+      }
+      return null
+    }
+  }
+
+  const bridge=await server.ssrLoadModule('/frontend/bridge.ts')
+  await bridge.open()
+  const {useReport}=await server.ssrLoadModule('/frontend/report/useReport.ts')
+
+  let flowRef
+  const slider=effortCommit()
+  function Harness({gen}){
+    flowRef=useReport(gen,()=>{})
+    React.useLayoutEffect(()=>{
+      flowRef.registerEffortFlush({flush:()=>slider.flush(),pending:()=>slider.pending()})
+      return ()=>flowRef.registerEffortFlush(undefined)
+    },[flowRef.registerEffortFlush])
+    return null
+  }
+  const container=doc.createElement('div')
+  const root=createRoot(container)
+
+  try{
+    await React.act(async()=>{root.render(React.createElement(Harness,{gen:7}))})
+    await React.act(async()=>{await flowRef.act('open',threadA)})
+    assert.equal(flowRef.doc.id,'t-a')
+
+    // P7-FE-01 Case 1: keyboard effort change flushed on pointerdown fails BEFORE click -> send aborts, preserves error & draft.
+    let rolledBack=0
+    saveHandler=async()=>{throw Error('保存思考强度失败')}
+    const highSvc=mkService('openai','gpt-6','high')
+    await React.act(async()=>{
+      flowRef.compose({text:'hello'})
+      slider.submit(()=>flowRef.choose(highSvc),()=>{rolledBack++},false)
+      await slider.flush()
+    })
+    assert.equal(rolledBack,1)
+    assert.match(flowRef.error,/保存思考强度失败/)
+    await React.act(async()=>{await flowRef.send('hello',[],false)})
+    assert.equal(sends.length,0,'click after failed pointerdown flush must not send with stale Medium')
+    assert.match(flowRef.error,/保存思考强度失败/)
+    assert.equal(flowRef.draft.text,'hello')
+    assert.equal(flowRef.busy,false)
+
+    // P7-FE-01 Case 2: failure happens AFTER click -> 0 sends, unlocks busy, preserves error & draft.
+    let gate=deferred()
+    saveHandler=()=>gate.promise
+    await React.act(async()=>{
+      slider.submit(()=>flowRef.choose(highSvc),()=>{rolledBack++},false)
+    })
+    let sendP
+    await React.act(async()=>{sendP=flowRef.send('hello',[],false)})
+    assert.equal(flowRef.busy,true)
+    await React.act(async()=>{gate.reject(Error('写盘失败'));await sendP})
+    assert.equal(sends.length,0)
+    assert.equal(flowRef.busy,false)
+    assert.match(flowRef.error,/写盘失败/)
+    assert.equal(flowRef.draft.text,'hello')
+
+    // P7-FE-01 Case 3: cross-provider switch fails before click -> 0 sends, stays on openai, preserves error.
+    saveHandler=async()=>{throw Error('切换服务失败')}
+    await React.act(async()=>{await flowRef.choose(mkService('deepseek','deepseek-reasoner','high'))})
+    assert.equal(flowRef.data.active,'openai')
+    await React.act(async()=>{await flowRef.send('hello',[],false)})
+    assert.equal(sends.length,0,'cross-provider failure must not send with old provider')
+    assert.match(flowRef.error,/切换服务失败/)
+
+    // P7-FE-01 Case 4: consecutive successful saves then send uses final Max; confirmChoice clears failure.
+    saveHandler=async service=>{
+      persisted={...persisted,active:service.provider_id,services:persisted.services.map(p=>p.service.provider_id===service.provider_id?{...p,service}:p)}
+      return persisted
+    }
+    await React.act(async()=>{
+      const p1=flowRef.choose(mkService('openai','gpt-6','high'))
+      const p2=flowRef.choose(mkService('openai','gpt-6','max'))
+      await Promise.all([p1,p2])
+    })
+    await React.act(async()=>{await flowRef.send('hello',[],false)})
+    assert.equal(sends.length,1)
+    assert.equal(sends[0].persistedEffort,'max')
+    assert.equal(flowRef.draft.text,'')
+
+    // Explicit confirmChoice allows proceeding after a failed save rollback.
+    saveHandler=async()=>{throw Error('暂时不可写')}
+    await React.act(async()=>{await flowRef.choose(mkService('deepseek','deepseek-reasoner','high'))})
+    await React.act(async()=>{flowRef.confirmChoice()})
+    assert.equal(flowRef.error,'')
+
+    // P7-FE-02: delayed model save during send locks immediately, preserves newer draft text, blocks thread switch & double send.
+    gate=deferred()
+    saveHandler=async service=>{
+      await gate.promise
+      persisted={...persisted,active:service.provider_id,services:persisted.services.map(p=>p.service.provider_id===service.provider_id?{...p,service}:p)}
+      return persisted
+    }
+    await React.act(async()=>{
+      flowRef.compose({text:'msg1'})
+      void flowRef.choose(mkService('openai','gpt-6','high'))
+    })
+    let delayedSendP
+    await React.act(async()=>{delayedSendP=flowRef.send('msg1',[],false)})
+    assert.equal(flowRef.busy,true,'must lock before awaiting model save')
+    // Type msg2 while waiting, attempt duplicate send, and attempt switching to thread B.
+    await React.act(async()=>{
+      flowRef.compose({text:'msg2'})
+      await flowRef.send('msg2',[],false)
+      await flowRef.act('open',threadB)
+    })
+    assert.equal(flowRef.doc.id,'t-a','thread switch must be blocked while sending')
+    await React.act(async()=>{gate.resolve();await delayedSendP})
+    assert.equal(sends.length,2,'duplicate send during delayed save must be ignored')
+    assert.equal(sends[1].id,'t-a')
+    assert.equal(sends[1].text,'msg1')
+    assert.equal(flowRef.draft.text,'msg2','draft typed during delayed save must not be discarded')
+    assert.equal(flowRef.busy,false)
+
+    // P7-FE-02: generation disconnect while awaiting delayed save aborts send cleanly.
+    gate=deferred()
+    saveHandler=()=>gate.promise
+    await React.act(async()=>{void flowRef.choose(mkService('openai','gpt-6','max'))})
+    let disconnectSendP
+    await React.act(async()=>{disconnectSendP=flowRef.send('msg2',[],false)})
+    await React.act(async()=>{root.render(React.createElement(Harness,{gen:undefined}))})
+    await React.act(async()=>{gate.resolve(persisted);await disconnectSendP})
+    assert.equal(sends.length,2,'disconnected send must not fire report_send')
+  }finally{
+    await React.act(async()=>{root.unmount()})
+    for(const [k,desc] of Object.entries(savedGlobals)){
+      if(desc)Object.defineProperty(globalThis,k,desc)
+      else delete globalThis[k]
+    }
+  }
 })

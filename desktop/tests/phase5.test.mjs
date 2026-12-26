@@ -467,3 +467,73 @@ test('effortCommit flush commits pending keyboard changes immediately and rolls 
   assert.equal(await slider.flush(),true)
   assert.deepEqual([writes,rolled],[2,1])
 })
+
+test('3D DDA hits exact last-cell boundary rays on all axes and rejects zero-direction or singular matrices immediately',()=>{
+  const h=15/256,a=1/256,z=1/16
+  // Construct the exact 12,001-triangle (n=11) last-cell rounding reproducer and permute across all 3 axes.
+  function makeBoundaryMesh(permute){
+    const verts=[[h-a,0,0],[h,0,0],[h,a,0]]
+    const idxs=[0,1,2]
+    const nx=100,ny=60
+    const base=verts.length
+    for(let iy=0;iy<=ny;iy++)for(let ix=0;ix<=nx;ix++)verts.push([ix*a/nx,iy*z/ny,z])
+    for(let iy=0;iy<ny;iy++)for(let ix=0;ix<nx;ix++){
+      const v0=base+iy*(nx+1)+ix,v1=v0+1,v2=v0+nx+1,v3=v2+1
+      idxs.push(v0,v1,v3,v0,v3,v2)
+    }
+    const positions=new Float32Array(verts.length*3)
+    for(let i=0;i<verts.length;i++){
+      const p=permute(verts[i])
+      positions[3*i]=p[0];positions[3*i+1]=p[1];positions[3*i+2]=p[2]
+    }
+    return {positions,indices:new Uint32Array(idxs)}
+  }
+  const xNearHigh=h/11*11,xNearLow=h-xNearHigh
+  const perms=[
+    {name:'X',p:([x,y,zz])=>[x,y,zz],origin:[xNearHigh,a/4,2*z],dir:[2**-56,0,-1],mirrorOrigin:[xNearLow,a/4,2*z],mirrorDir:[-(2**-56),0,-1]},
+    {name:'Y',p:([x,y,zz])=>[zz,x,y],origin:[2*z,xNearHigh,a/4],dir:[-1,2**-56,0],mirrorOrigin:[2*z,xNearLow,a/4],mirrorDir:[-1,-(2**-56),0]},
+    {name:'Z',p:([x,y,zz])=>[y,zz,x],origin:[a/4,2*z,xNearHigh],dir:[0,-1,2**-56],mirrorOrigin:[a/4,2*z,xNearLow],mirrorDir:[0,-1,-(2**-56)]},
+  ]
+  const idMatrix=new T.Matrix4().toArray()
+  const centered=new T.Matrix4().makeTranslation(-h/2,-z/2,-z/2)
+  const clip=[0,0,0,1]
+  for(const spec of perms){
+    const {positions,indices}=makeBoundaryMesh(spec.p)
+    assert.equal(indices.length/3,12001)
+    const index=buildIndex(positions,indices)
+    // Identity matrix: exact last-cell boundary ray must hit face 0 at distance 0.125.
+    const hit=index.intersect({seq:1,origin:spec.origin,direction:spec.dir,matrix:idMatrix,clip})
+    assert.equal(hit?.face,0,`${spec.name}-axis identity boundary miss`)
+    assert.ok(Math.abs(hit.distance-2*z)<1e-12)
+    // Centered viewport translation: must also hit face 0 at distance 0.125.
+    const shiftedOrigin=new T.Vector3().fromArray(spec.origin).applyMatrix4(centered).toArray()
+    const hitShifted=index.intersect({seq:2,origin:shiftedOrigin,direction:spec.dir,matrix:centered.toArray(),clip})
+    assert.equal(hitShifted?.face,0,`${spec.name}-axis centered boundary miss`)
+    assert.ok(Math.abs(hitShifted.distance-2*z)<1e-12)
+    // Mirrored mesh on low boundary (x -> h - x) with negative tiny drift (-2^-56).
+    const mirrorPos=new Float32Array(positions.length)
+    for(let i=0;i<positions.length;i+=3){
+      const raw=[positions[i],positions[i+1],positions[i+2]]
+      const axis=spec.name==='X'?0:spec.name==='Y'?1:2
+      raw[axis]=h-raw[axis]
+      mirrorPos[i]=raw[0];mirrorPos[i+1]=raw[1];mirrorPos[i+2]=raw[2]
+    }
+    const mirrorIndex=buildIndex(mirrorPos,indices)
+    const mirrorHit=mirrorIndex.intersect({seq:3,origin:spec.mirrorOrigin,direction:spec.mirrorDir,matrix:idMatrix,clip})
+    assert.equal(mirrorHit?.face,0,`${spec.name}-axis mirror low-boundary miss`)
+    assert.ok(Math.abs(mirrorHit.distance-2*z)<1e-12)
+  }
+
+  // Zero direction inside bounding box, non-finite inputs, and singular matrices must return undefined immediately.
+  const {positions,indices}=makeBoundaryMesh(v=>v)
+  const index=buildIndex(positions,indices)
+  const singular=new T.Matrix4().set(1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,1).toArray()
+  const zeroMat=new Array(16).fill(0)
+  const t0=performance.now()
+  assert.equal(index.intersect({seq:10,origin:[h/2,a/4,z/2],direction:[0,0,0],matrix:idMatrix,clip}),undefined)
+  assert.equal(index.intersect({seq:11,origin:[h/2,a/4,z/2],direction:[NaN,0,-1],matrix:idMatrix,clip}),undefined)
+  assert.equal(index.intersect({seq:12,origin:[Infinity,0,0],direction:[0,0,-1],matrix:idMatrix,clip}),undefined)
+  assert.equal(index.intersect({seq:13,origin:[h/2,a/4,2*z],direction:[0,0,-1],matrix:singular,clip}),undefined)
+  assert.equal(index.intersect({seq:14,origin:[h/2,a/4,2*z],direction:[0,0,-1],matrix:zeroMat,clip}),undefined)
+  assert.ok(performance.now()-t0<20,'degenerate rays and singular matrices must exit immediately')
+})

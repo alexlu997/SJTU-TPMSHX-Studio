@@ -60,7 +60,7 @@ export function Composer({flow,settings,history,more,home,locked,offline}:Props)
           {history.next_cursor&&<option value="more">加载更多…</option>}
         </select></label>
         <div className="grow"/>
-        <ModelPopover data={data} busy={busy} docId={flow.doc?.id} settings={settings} choose={flow.choose} registerFlush={flow.registerEffortFlush}/>
+        <ModelPopover data={data} busy={busy} docId={flow.doc?.id} settings={settings} choose={flow.choose} confirmChoice={flow.confirmChoice} registerFlush={flow.registerEffortFlush}/>
         {stream?<button className="danger" data-abort onClick={flow.stop}><Square/>停止生成</button>:
           <button className="primary" data-send aria-label="发送" onClick={submit} disabled={disabled}><ArrowUp/></button>}
       </div>

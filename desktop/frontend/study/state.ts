@@ -1,21 +1,27 @@
 import {useEffect, useLayoutEffect, useReducer, useRef} from 'react'
 import {message, readView, save, study, StudyError} from './api'
 import {sameKey, samePick, sameRef, validReceipt, type Layer} from './projection'
-import type {Action, Caps, Detail, JobKey, Key, Kind, Load, Page, Pick, Preview, Receipt, Result, Snap, Task, Tiny, View} from './types'
+import type {Action, Caps, Detail, JobKey, Key, Kind, Load, Page, Pick, Preview, Receipt, Ref, Result, Snap, Task, Tiny, View} from './types'
 
 export type Tab='quick'|'optimization'
 export const tabFor=(t:Tiny):Tab=>t.family==='quick'?'quick':'optimization'
 export const sameJob=(a:JobKey,b:JobKey)=>a.request_id===b.request_id&&a.job_id===b.job_id
 export const newer=(job:JobKey,old:Snap|undefined,next:Snap)=>sameJob(job,next.job)&&
   Number.isSafeInteger(next.seq)&&next.seq>=0&&(!old||sameJob(job,old.job)&&!old.settled&&next.seq>old.seq)
-type Reading={view?:View;selected?:Key;detail?:Detail;layer?:Layer;loadingRows?:boolean}
+type Reading={view?:View;openSeq?:number;selected?:Key;detail?:Detail;layer?:Layer;loadingRows?:boolean}
 type Model={
   generation:number;tab:Tab;caps?:Caps;list:Page<Tiny>;snap?:Snap;pending?:Kind;control?:Action
   quick:Reading;optimization:Reading;error:string;opening:boolean;listing:boolean;live:boolean;recovered?:Receipt
 }
 type Event = {type:'reset';generation:number}|{type:'patch';generation:number;value:Partial<Model>}|
   {type:'frame';generation:number;job:JobKey;value:Snap}|
-  {type:'view';generation:number;tab:Tab;view:View;loadingRows:boolean;continuation:boolean}
+  {type:'view';generation:number;tab:Tab;openSeq:number;view:View;loadingRows:boolean;continuation:boolean}|
+  {type:'clear_view';generation:number;tab:Tab;openSeq?:number;error?:string}|
+  {type:'select';generation:number;tab:Tab;openSeq?:number;ref?:Ref;key?:Key;layer?:Layer}|
+  {type:'detail';generation:number;tab:Tab;openSeq:number;key:Key;detail:Detail}|
+  {type:'detail_error';generation:number;tab:Tab;openSeq:number;key:Key;error:string}|
+  {type:'switch_tab';generation:number;tab:Tab}|
+  {type:'return_to_task';generation:number;tab:Tab}
 export const initial:Model={generation:0,tab:'quick',list:{items:[],next_cursor:null},quick:{},optimization:{},error:'',opening:false,listing:false,live:false}
 export function reducer(state:Model,e:Event):Model{
   if(e.type==='reset')return {...initial,tab:state.tab,generation:e.generation}
@@ -23,11 +29,46 @@ export function reducer(state:Model,e:Event):Model{
   if(e.type==='patch')return {...state,...e.value}
   if(e.type==='view'){
     const prev=state[e.tab]
-    const keepSelection=e.continuation&&!!prev.view&&sameRef(prev.view.projection_ref,e.view.projection_ref)
-    const nextReading:Reading=keepSelection
-      ? {...prev,view:e.view,loadingRows:e.loadingRows}
-      : {view:e.view,loadingRows:e.loadingRows}
-    return {...state,tab:e.tab,[e.tab]:nextReading,opening:false,error:'',live:false,recovered:undefined}
+    if(e.continuation){
+      if(prev.openSeq!==e.openSeq||!prev.view||!sameRef(prev.view.projection_ref,e.view.projection_ref))return state
+      return {...state,tab:e.tab,[e.tab]:{...prev,view:e.view,loadingRows:e.loadingRows},opening:false,error:'',live:false,recovered:undefined}
+    }
+    return {...state,tab:e.tab,[e.tab]:{view:e.view,openSeq:e.openSeq,loadingRows:e.loadingRows},opening:false,error:'',live:false,recovered:undefined}
+  }
+  if(e.type==='clear_view'){
+    const prev=state[e.tab]
+    const shouldClear=e.openSeq==null||prev.openSeq===e.openSeq||!!prev.loadingRows
+    const next:Model={...state,opening:false,...(shouldClear?{[e.tab]:{}}:{})}
+    if(e.error!==undefined)next.error=e.error
+    return next
+  }
+  if(e.type==='select'){
+    const prev=state[e.tab]
+    if(!e.key){
+      return {...state,[e.tab]:{...prev,selected:undefined,layer:undefined,detail:undefined},error:'',live:false}
+    }
+    if(state.opening||!prev.view||prev.openSeq!==e.openSeq||!e.ref||
+      !sameRef(prev.view.projection_ref,e.ref)||!sameRef(e.key.ref,prev.view.projection_ref))return state
+    return {...state,[e.tab]:{...prev,selected:e.key,layer:e.layer,detail:undefined},opening:false,error:'',live:false}
+  }
+  if(e.type==='detail'){
+    const prev=state[e.tab]
+    if(!prev.view||prev.openSeq!==e.openSeq||!prev.selected||!sameKey(prev.selected,e.key)||
+      !sameRef(prev.view.projection_ref,e.key.ref)||!sameKey(e.key,e.detail.row.key))return state
+    return {...state,[e.tab]:{...prev,detail:e.detail}}
+  }
+  if(e.type==='detail_error'){
+    const prev=state[e.tab]
+    if(!prev.view||prev.openSeq!==e.openSeq||!prev.selected||!sameKey(prev.selected,e.key))return state
+    return {...state,[e.tab]:{...prev,selected:undefined,detail:undefined},error:e.error}
+  }
+  if(e.type==='switch_tab'){
+    const prev=state[state.tab]
+    return {...state,tab:e.tab,...(prev.loadingRows?{[state.tab]:{}}:{}),opening:false,live:false,error:'',recovered:undefined}
+  }
+  if(e.type==='return_to_task'){
+    const prev=state[state.tab]
+    return {...state,tab:e.tab,...(prev.loadingRows?{[state.tab]:{}}:{}),opening:false,live:true}
   }
   if(!newer(e.job,state.snap,e.value))return state
   return {...state,snap:e.value,pending:undefined,control:e.value.settled?undefined:state.control}
@@ -48,13 +89,13 @@ export function pollDelayMs(kind:Kind,visible:boolean,attempt:number){
 }
 
 export type CapsContext={gen:number;visible:boolean;externalBusy:boolean}
-export function decideCapsRefresh(prev:CapsContext,next:CapsContext,owner?:Caps['owner']){
-  if(!next.gen)return {refresh:false,recover:false}
-  if(next.gen!==prev.gen)return {refresh:true,recover:true}
-  if(next.visible&&!prev.visible)return {refresh:true,recover:true}
-  if(next.visible&&prev.externalBusy&&!next.externalBusy&&owner&&owner!=='idle')
-    return {refresh:true,recover:false}
-  return {refresh:false,recover:false}
+export function decideCapsRefresh(prev:CapsContext,next:CapsContext,owner?:Caps['owner'],capsPending=false){
+  if(!next.gen)return {refresh:false,recover:false,force:false}
+  if(next.gen!==prev.gen)return {refresh:true,recover:true,force:false}
+  if(next.visible&&!prev.visible)return {refresh:true,recover:true,force:false}
+  if(prev.externalBusy&&!next.externalBusy&&(capsPending||(owner!==undefined&&owner!=='idle')))
+    return {refresh:true,recover:false,force:capsPending}
+  return {refresh:false,recover:false,force:false}
 }
 
 export function createCapsCoalescer<T>(){
@@ -66,8 +107,9 @@ export function createCapsCoalescer<T>(){
         if(recover)flight.recover=true
         return flight.promise
       }
+      const inheritRecover=recover||(!!flight&&flight.generation===generation&&flight.recover)
       const query=++serial
-      const entry={generation,recover,query,promise:null as unknown as Promise<T>}
+      const entry={generation,recover:inheritRecover,query,promise:null as unknown as Promise<T>}
       flight=entry
       const promise=exec(query,()=>entry.recover).finally(()=>{
         if(flight===entry)flight=undefined
@@ -75,6 +117,7 @@ export function createCapsCoalescer<T>(){
       entry.promise=promise
       return promise
     },
+    pending(generation:number){return !!flight&&flight.generation===generation},
     current(){return serial},
     reset(){serial++;flight=undefined},
   }
@@ -85,7 +128,7 @@ type Session={workspace_id:string;generation:number}
 export function useStudy(session:Session|undefined,visible:boolean,externalBusy:boolean) {
   const gen=session?.generation??0
   const [state,dispatch]=useReducer(reducer,initial)
-  const current=useRef(0),ticket=useRef(0),openId=useRef(0),listing=useRef(0),visited=useRef(false)
+  const current=useRef(0),ticket=useRef(0),openId=useRef(0),openingOpenId=useRef<number|null>(null),listing=useRef(0),visited=useRef(false)
   const capsCoalescer=useRef(createCapsCoalescer<void>())
   const prevCapsContext=useRef<CapsContext>({gen:0,visible:false,externalBusy:false})
   const ownerRef=useRef<Caps['owner']|undefined>(undefined)
@@ -100,11 +143,13 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     if(tab===state.tab)return
     ticket.current++
     openId.current++
-    patch({tab,opening:false,live:false,error:'',recovered:undefined})
+    openingOpenId.current=null
+    dispatch({type:'switch_tab',generation:gen,tab})
   }
   async function open(item:Tiny,attempt:string|null=null,restoring=false,refresh=true):Promise<boolean>{
     ticket.current++
     const query=++openId.current
+    openingOpenId.current=query
     const live=()=>alive()&&openId.current===query
     const tab=tabFor(item)
     let showedPartial=false
@@ -112,20 +157,30 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     try{
       const view=await readView(gen,item,attempt,live,(partialView,loadingMore)=>{
         if(!live())return
+        if(openingOpenId.current===query)openingOpenId.current=null
         const continuation=showedPartial
         showedPartial=true
-        dispatch({type:'view',generation:gen,tab,view:partialView,loadingRows:loadingMore,continuation})
+        dispatch({type:'view',generation:gen,tab,openSeq:query,view:partialView,loadingRows:loadingMore,continuation})
       })
       if(!view||!live())return false
       if(view.item.integrity==='invalid')throw Error('此记录的证据损坏，已隔离。')
-      dispatch({type:'view',generation:gen,tab,view,loadingRows:false,continuation:showedPartial})
+      if(openingOpenId.current===query)openingOpenId.current=null
+      dispatch({type:'view',generation:gen,tab,openSeq:query,view,loadingRows:false,continuation:showedPartial})
       return true
     }catch(e){
       if(!live())return false
-      if(refresh&&e instanceof StudyError&&e.issue.code==='stale_revision'&&e.issue.current_revision)
+      if(openingOpenId.current===query)openingOpenId.current=null
+      ticket.current++
+      if(refresh&&e instanceof StudyError&&e.issue.code==='stale_revision'&&e.issue.current_revision){
+        if(showedPartial)dispatch({type:'clear_view',generation:gen,tab,openSeq:query})
         return open({...item,revision:e.issue.current_revision},attempt,restoring,false)
-      patch(showedPartial?{[tab]:{},opening:false}:{opening:false})
-      if(!restoring)fail(e)
+      }
+      const isolate=showedPartial||(e instanceof StudyError&&e.issue.code==='evidence_invalid')||String(e).includes('证据损坏')
+      if(isolate)dispatch({type:'clear_view',generation:gen,tab,openSeq:showedPartial?query:undefined,error:restoring?undefined:message(e)})
+      else{
+        patch({opening:false})
+        if(!restoring)fail(e)
+      }
       return false
     }
   }
@@ -158,15 +213,23 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
   }
   async function select(key?:Key,layer?:Layer){
     const {tab}=state,reading=state[tab],view=reading.view
+    if(!key){
+      ticket.current++
+      dispatch({type:'select',generation:gen,tab})
+      return
+    }
+    const openScope=reading.openSeq
+    if(openingOpenId.current!==null||openScope==null||!view||!sameRef(view.projection_ref,key.ref))return
     const query=++ticket.current
-    const openScope=openId.current
-    patch({[tab]:{...reading,view,selected:key,layer,detail:undefined},opening:false,error:'',live:false})
-    if(!key||!view)return
+    dispatch({type:'select',generation:gen,tab,openSeq:openScope,ref:view.projection_ref,key,layer})
     try{
       const detail=await study(gen,{op:'detail',key})
-      if(alive()&&query===ticket.current&&openScope===openId.current&&sameKey(key,detail.row.key))
-        patch({[tab]:{...reading,view,selected:key,layer,detail}})
-    }catch(e){if(alive()&&query===ticket.current&&openScope===openId.current){patch({[tab]:{...reading,view,selected:undefined,detail:undefined}});fail(e)}}
+      if(alive()&&query===ticket.current&&sameKey(key,detail.row.key))
+        dispatch({type:'detail',generation:gen,tab,openSeq:openScope,key,detail})
+    }catch(e){
+      if(alive()&&query===ticket.current)
+        dispatch({type:'detail_error',generation:gen,tab,openSeq:openScope,key,error:message(e)})
+    }
   }
   function accept(f:Flight,next:Snap){
     if(f!==flight.current||!alive()||f.generation!==gen)return
@@ -284,17 +347,19 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     const tab=family==='quick'||family==='quick_verify'?'quick':family&&!ephemeral(family)?'optimization':state.tab
     if(flight.current)flight.current.ticket=++ticket.current
     openId.current++
-    patch({tab,opening:false,live:true})
+    openingOpenId.current=null
+    dispatch({type:'return_to_task',generation:gen,tab})
   }
   useLayoutEffect(()=>{
     current.current=gen
     flight.current=undefined
     controlling.current=visited.current=false
     ownerRef.current=undefined
+    openingOpenId.current=null
     capsCoalescer.current.reset()
     prevCapsContext.current={gen:0,visible:false,externalBusy:false}
     dispatch({type:'reset',generation:gen})
-    return ()=>{current.current=0;ticket.current++;openId.current++;capsCoalescer.current.reset()}
+    return ()=>{current.current=0;ticket.current++;openId.current++;openingOpenId.current=null;capsCoalescer.current.reset()}
   },[gen])
   useLayoutEffect(()=>{inStudy.current=visible},[visible])
   useEffect(()=>{
@@ -302,8 +367,8 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     const next={gen,visible,externalBusy}
     prevCapsContext.current=next
     if(!gen)return
-    const decision=decideCapsRefresh(prev,next,ownerRef.current)
-    if(decision.refresh)void refreshCaps(decision.recover,false)
+    const decision=decideCapsRefresh(prev,next,ownerRef.current,capsCoalescer.current.pending(gen))
+    if(decision.refresh)void refreshCaps(decision.recover,decision.force)
     if(visible&&!visited.current){
       visited.current=true
       void history(true)

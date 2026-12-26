@@ -137,4 +137,19 @@ test('readView streams validated first-screen pages via onProgress without waiti
   ])
   assert.equal(final.rows.items.length,rows.length)
   assert.equal(final.rows.next_cursor,null)
+
+  // Page 2 marked integrity='invalid' must be rejected and never merged.
+  let p2Calls=0
+  await connect(()=>ok({...view,
+    item:{...view.item,integrity:p2Calls++===0?'valid':'invalid'},
+    rows:p2Calls===1?{items:rows.slice(0,3),next_cursor:c1}:{items:rows.slice(3,6),next_cursor:null}}))
+  await assert.rejects(api.readView(31,view.item,null,()=>true),/研究分页版本/)
+
+  // Page 1 marked integrity='invalid' with a cursor stops immediately without emitting progress or fetching page 2.
+  let p1Calls=0,progressCount=0
+  await connect(()=>{p1Calls++;return ok({...view,item:{...view.item,integrity:'invalid'},rows:{items:rows.slice(0,3),next_cursor:c1}})})
+  const invalidView=await api.readView(31,view.item,null,()=>true,()=>{progressCount++})
+  assert.equal(invalidView.item.integrity,'invalid')
+  assert.equal(p1Calls,1)
+  assert.equal(progressCount,0)
 })
