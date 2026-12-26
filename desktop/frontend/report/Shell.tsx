@@ -284,7 +284,8 @@ export function Shell({inspectSweep,openSettings,inspect,issue,clearIssue,sessio
 type Checks={scope:object;checked:Record<string,boolean>;readings:Record<string,SweepReading>}
 function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,generation:number|undefined,index:ReturnType<typeof evidenceIndex>){
   const [attempt,recheck]=useState(0)
-  const scope=useMemo(()=>({generation,id:doc?.id,hash:doc?.hash,attempt}),[generation,doc,attempt])
+  const threadScope=useMemo(()=>({generation,id:doc?.id,attempt}),[generation,doc?.id,attempt])
+  const runScope=useMemo(()=>({threadScope,hash:doc?.hash}),[threadScope,doc?.hash])
   const [state,mark]=useState<Checks>()
   const serial=useRef(Promise.resolve())
   useEffect(()=>{
@@ -296,8 +297,8 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
     const byKey=new Map(sets.map(s=>[evidenceKey(s),s]))
     const queueKey=(s:FactSet)=>owner.get(s.seq)??evidenceKey(s)
     function publish(checked:Checks['checked'],readings:Checks['readings']={}){
-      if(alive)mark(old=>old?.scope===scope?{scope,checked:{...old.checked,...checked},readings:{...old.readings,...readings}}:
-        {scope,checked,readings})
+      if(alive)mark(old=>old?.scope===threadScope?{scope:threadScope,checked:{...old.checked,...checked},readings:{...old.readings,...readings}}:
+        {scope:threadScope,checked,readings})
     }
     async function verify(key:string){
       if(!alive)return
@@ -369,7 +370,7 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
       document.removeEventListener('visibilitychange',wake)
       window.removeEventListener('focus',wake)
     }
-  },[scope])
-  const active=state?.scope===scope?state:undefined
+  },[runScope])
+  const active=state?.scope===threadScope?state:undefined
   return {checked:active?.checked??{},readings:active?.readings??{},retry:()=>recheck(n=>n+1)}
 }
