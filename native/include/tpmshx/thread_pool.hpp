@@ -186,6 +186,34 @@ public:
         return acc;
     }
 
+    // Reduce [begin, end) over a fixed logical partition count independent of
+    // physical thread count, so 1-thread and N-thread runs fold identically.
+    template <class T, class MapChunk, class Reduce>
+    static T deterministic_reduce(ThreadPool* pool, std::size_t begin, std::size_t end,
+                                  std::size_t logical_chunks, T identity,
+                                  MapChunk&& map_chunk, Reduce&& reduce) {
+        if (end <= begin) return identity;
+        const std::size_t total = end - begin;
+        const std::size_t chunks = std::clamp<std::size_t>(logical_chunks, 1, total);
+        if (chunks <= 1) return map_chunk(begin, end);
+        if (pool && pool->thread_count() > 1) {
+            std::vector<T> partials(chunks, identity);
+            pool->parallel_for_chunks(0, chunks, 1, [&](std::size_t lo, std::size_t hi, std::size_t) {
+                for (std::size_t i = lo; i < hi; ++i) {
+                    partials[i] = map_chunk(begin + total * i / chunks, begin + total * (i + 1) / chunks);
+                }
+            }, true);
+            T acc = identity;
+            for (std::size_t i = 0; i < chunks; ++i) acc = reduce(acc, partials[i]);
+            return acc;
+        }
+        T acc = identity;
+        for (std::size_t i = 0; i < chunks; ++i) {
+            acc = reduce(acc, map_chunk(begin + total * i / chunks, begin + total * (i + 1) / chunks));
+        }
+        return acc;
+    }
+
 private:
     struct Job {
         std::size_t begin = 0;

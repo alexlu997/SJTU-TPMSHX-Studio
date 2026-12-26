@@ -313,6 +313,7 @@ GmresStepOutcome solve_coupled_gmres(
         rebuild_precond();
         out.rebuilt_in_step = true;
         out.rebuild_reason = reason;
+        out.rebuild_krylov_offset = static_cast<std::size_t>(total_steps);
         // Recompute exact defect for the fresh Arnoldi cycle.
         apply_a(out.delta, ax);
         if (!fast_all_finite(ax.data(), n_sz, pool)) {
@@ -423,7 +424,7 @@ GmresStepOutcome solve_coupled_gmres(
             if (!std::isfinite(est_rel)) {
                 throw std::domain_error("nonfinite coupled model-h Arnoldi residual estimate");
             }
-            if (est_rel <= policy.true_residual_limit * 0.5 || h_next == 0.) {
+            if (est_rel <= policy.true_residual_limit * 0.85 || h_next == 0.) {
                 ++k;
                 break;
             }

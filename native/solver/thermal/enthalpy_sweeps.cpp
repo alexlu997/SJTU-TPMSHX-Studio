@@ -199,13 +199,17 @@ EnergyAudit thermal_energy_audit(const GridView& grid, const FluidEnergyView& a,
         }
         return loc;
     };
-    const Norms nrm = use_pool
-        ? pool->parallel_reduce(0, cells, 8192, Norms{}, scan_norms,
-            [](const Norms& u, const Norms& v) {
-                return Norms{u.fa0 + v.fa0, u.fa1 + v.fa1, std::max(u.fm0, v.fm0),
-                             std::max(u.fm1, v.fm1), u.sa + v.sa, (u.finite_ok && v.finite_ok) ? 1 : 0};
-            })
-        : scan_norms(0, cells);
+    // Use fixed logical partitions independent of physical worker count so
+    // checkpoint audit sums remain bit-identical across thread counts.
+    const std::size_t norm_chunks = (cells > 8192)
+        ? std::min<std::size_t>(16, cells / 8192)
+        : std::size_t{1};
+    const Norms nrm = ThreadPool::deterministic_reduce(
+        pool, 0, cells, norm_chunks, Norms{}, scan_norms,
+        [](const Norms& u, const Norms& v) {
+            return Norms{u.fa0 + v.fa0, u.fa1 + v.fa1, std::max(u.fm0, v.fm0),
+                         std::max(u.fm1, v.fm1), u.sa + v.sa, (u.finite_ok && v.finite_ok) ? 1 : 0};
+        });
     if (!nrm.finite_ok) throw std::domain_error("nonfinite energy residual");
     if (fluid_equations) {
         result.fluid_abs_sum[0] = nrm.fa0; result.fluid_abs_sum[1] = nrm.fa1;

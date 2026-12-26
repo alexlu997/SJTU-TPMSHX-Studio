@@ -1,5 +1,6 @@
 #include "tpmshx/enthalpy_driver.hpp"
 #include "tpmshx/conservative_energy.hpp"
+#include "tpmshx/kernel_timer.hpp"
 #include "tpmshx/thread_pool.hpp"
 
 #include "linalg/anderson.hpp"
@@ -176,7 +177,7 @@ struct EnthalpyRun::Impl {
 
     struct PropertyLane { EnthalpyEOS ordinary,trial; };
     std::vector<std::unique_ptr<PropertyLane>> property_lanes;
-    template<class F> bool property_cells(bool trial,F&& cell) {
+    template<class F> bool property_ranges(bool trial, F&& range_fn) {
         const auto lanes=std::min(control.cpu_threads,n);
         std::vector<std::exception_ptr> errors(lanes);
         std::atomic<bool> cancelled{false};
@@ -190,10 +191,9 @@ struct EnthalpyRun::Impl {
             try {
                 auto& local=lane ? (trial ? property_lanes[lane-1]->trial : property_lanes[lane-1]->ordinary)
                                  : (trial ? aa_eos : eos);
-                for(std::size_t p=n*lane/lanes;p<n*(lane+1)/lanes;++p) {
-                    if(trial && lane==0 && p%256==0) poll();
-                    if(cancelled.load() || !cell(lane,p,local)) break;
-                }
+                const std::size_t p_lo = n * lane / lanes;
+                const std::size_t p_hi = n * (lane + 1) / lanes;
+                range_fn(lane, p_lo, p_hi, local, cancelled, poll);
             } catch(...) { errors[lane]=std::current_exception(); }
         };
         if (pool_.thread_count() >= lanes && lanes > 1) {
@@ -217,6 +217,15 @@ struct EnthalpyRun::Impl {
         for(const auto& error:errors) if(error) std::rethrow_exception(error);
         return cancelled.load();
     }
+    template<class F> bool property_cells(bool trial,F&& cell) {
+        return property_ranges(trial, [&](std::size_t lane, std::size_t p_lo, std::size_t p_hi,
+                                          EnthalpyEOS& local, std::atomic<bool>& cancelled, auto& poll) {
+            for(std::size_t p = p_lo; p < p_hi; ++p) {
+                if(trial && lane==0 && (p & 255U)==0) poll();
+                if(cancelled.load(std::memory_order_relaxed) || !cell(lane,p,local)) break;
+            }
+        });
+    }
 
     Impl(const GridView& input_grid,const EnthalpySideView& input_a,const EnthalpySideView& input_b,
         ArrayView<const double> solid_k,EnthalpyStateView fields,const EnthalpyControl& options,
@@ -239,16 +248,41 @@ struct EnthalpyRun::Impl {
         if (saved.table_enabled != table_enabled())
             throw std::invalid_argument("saved HEOS table mask differs");
         result=saved.result;aa.restore(saved.acceleration);
-        side_a->hin = result.inlet_enthalpy[0];
-        side_b->hin = result.inlet_enthalpy[1];
-        if (saved.coarse_factor) restore_factor(*saved.coarse_factor);
+        const std::array<Side*,2> sides{&*side_a,&*side_b};
+        for(std::size_t s=0;s<2;++s) {
+            const auto& f = sides[s]->input;
+            const double expected_hin = eos.evaluate_state(
+                f.fluid, f.inlet_temperature, f.inlet_pressure,
+                s == 0 ? "T energy inlet A" : "T energy inlet B", f.energy).enthalpy;
+            if (result.inlet_enthalpy[s] != expected_hin)
+                throw std::invalid_argument("saved energy inlet enthalpy differs");
+            sides[s]->hin = expected_hin;
+        }
+        auto check_factor_k = [&](const EnthalpyFactorState& anchor) {
+            for (std::size_t s = 0; s < 2; ++s) {
+                const auto& inp = sides[s]->input;
+                if (inp.conductivity_source != ConductivitySource::local_eos) {
+                    const auto& fk = anchor.inputs[3 * s + 2];
+                    if (fk.size() != n)
+                        throw std::invalid_argument("true-h array length does not match grid");
+                    for (std::size_t p = 0; p < n; ++p) {
+                        if (fk[p] != inp.effective_conductivity[p])
+                            throw std::invalid_argument("saved HEOS factor conductivity differs");
+                    }
+                }
+            }
+        };
+        if (saved.coarse_factor) {
+            check_factor_k(*saved.coarse_factor);
+            restore_factor(*saved.coarse_factor);
+        }
         if (saved.factor) {
+            check_factor_k(*saved.factor);
             restore_factor(*saved.factor);
             if (saved.coarse_factor.has_value() != coarse_factor_.has_value())
                 throw std::invalid_argument("saved HEOS coarse factor differs");
             if (!saved.factor_valid) linear_.invalidate(true);
         }
-        const std::array<Side*,2> sides{&*side_a,&*side_b};
         for(std::size_t s=0;s<2;++s) {
             auto& side=*sides[s];const auto& from=saved.sides[s];
             side.cp=from.transport[0];side.dh=from.transport[1];side.k=from.transport[2];
@@ -256,12 +290,123 @@ struct EnthalpyRun::Impl {
         const ArrayView<double> fields_to_restore[]{state.h_a,state.h_b,state.a,state.b,state.solid};
         for(std::size_t i=0;i<5;++i)
             std::copy(saved.fields[i].begin(),saved.fields[i].end(),fields_to_restore[i].data);
+        auto verify_side_properties = [&](std::size_t s, const double* t_ptr, const double* h_ptr,
+                                          const double* cp_ptr, const double* k_ptr,
+                                          const double* dh_ptr, bool use_table, const char* err_msg) {
+            const auto& inp = sides[s]->input;
+            const bool local_eos_k = (inp.conductivity_source == ConductivitySource::local_eos);
+            const bool eos_h_tp = (inp.energy == EnergyRelation::eos_h_TP);
+            const bool fast_sc = !use_table && uses_co2_eos(inp.fluid) && eos_h_tp
+                && eos.is_verified_supercritical_box(inp.fluid, t_ptr, inp.pressure.data, n);
+            std::atomic<int> mismatch{0};
+            property_ranges(false, [&](std::size_t, std::size_t p_lo, std::size_t p_hi,
+                                       EnthalpyEOS& local, std::atomic<bool>&, auto&) {
+                if (mismatch.load(std::memory_order_relaxed)) return;
+                if (fast_sc) {
+                    const std::size_t cnt = p_hi - p_lo;
+                    std::vector<double> hc(cnt), cpc(cnt), kc(local_eos_k ? cnt : 0U);
+                    static const std::string empty;
+                    local.evaluate_supercritical_range(
+                        inp.fluid, t_ptr + p_lo, inp.pressure.data + p_lo, cnt,
+                        hc.data(), cpc.data(), local_eos_k ? kc.data() : nullptr,
+                        local_eos_k, empty);
+                    for (std::size_t i = 0; i < cnt; ++i) {
+                        const std::size_t p = p_lo + i;
+                        const double kv = local_eos_k ? inp.epsilon[p] * kc[i] : inp.effective_conductivity[p];
+                        const double dhv = kv / cpc[i];
+                        if (h_ptr[p] != hc[i] || cp_ptr[p] != cpc[i] || k_ptr[p] != kv
+                            || (dh_ptr && dh_ptr[p] != dhv)) {
+                            mismatch.store(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    return;
+                }
+                for (std::size_t p = p_lo; p < p_hi; ++p) {
+                    if (mismatch.load(std::memory_order_relaxed)) return;
+                    const double tp = t_ptr[p], pp = inp.pressure[p];
+                    EnthalpyPTState actual{};
+                    bool from_table = false;
+                    if (use_table && pt_table_[s].valid()) {
+                        from_table = pt_table_[s].lookup_energy(tp, pp, actual);
+                    }
+                    if (!from_table) {
+                        actual = eval_side_state_fast(s, tp, pp, p, "saved energy state", local, false);
+                    }
+                    double kv = 0.;
+                    if (!local_eos_k) {
+                        kv = inp.effective_conductivity[p];
+                    } else {
+                        const double raw_k = eos_h_tp ? actual.conductivity
+                            : local.conductivity(inp.fluid, tp, pp);
+                        kv = inp.epsilon[p] * raw_k;
+                    }
+                    const double dhv = kv / actual.cp;
+                    if (h_ptr[p] != actual.enthalpy || cp_ptr[p] != actual.cp || k_ptr[p] != kv
+                        || (dh_ptr && dh_ptr[p] != dhv)) {
+                        mismatch.store(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+            if (mismatch.load(std::memory_order_relaxed)) throw std::invalid_argument(err_msg);
+        };
+        for (std::size_t s = 0; s < 2; ++s) {
+            verify_side_properties(s, sides[s]->t.data, sides[s]->h.data,
+                sides[s]->cp.data(), sides[s]->k.data(), sides[s]->dh.data(),
+                using_pt_table_, "saved energy properties differ");
+        }
+        if (result.iterations == 1) {
+            const auto& prev = aa.x.front();
+            double expected_dt = 0., max_t_mag = 1.;
+            for (std::size_t p = 0; p < n; ++p) {
+                const double pa = prev[static_cast<Eigen::Index>(p)];
+                const double pb = prev[static_cast<Eigen::Index>(n + p)];
+                const double ps = prev[static_cast<Eigen::Index>(2 * n + p)];
+                expected_dt = std::max({expected_dt,
+                    std::abs(state.a[p] - pa),
+                    std::abs(state.b[p] - pb),
+                    std::abs(state.solid[p] - ps)});
+                max_t_mag = std::max({max_t_mag, std::abs(state.a[p]), std::abs(state.b[p]),
+                                      std::abs(state.solid[p]), std::abs(pa), std::abs(pb), std::abs(ps)});
+            }
+            const double dt_tol = 4.0 * std::numeric_limits<double>::epsilon() * max_t_mag;
+            if (!result.temperature_update || std::abs(*result.temperature_update - expected_dt) > dt_tol)
+                throw std::invalid_argument("saved energy temperature update differs");
+            auto verify_factor_anchor = [&](const EnthalpyFactorState& anchor, const char* err_msg) {
+                for (std::size_t s = 0; s < 2; ++s) {
+                    verify_side_properties(s, prev.data() + s * n,
+                        anchor.inputs[3 * s].data(),
+                        anchor.inputs[3 * s + 1].data(),
+                        anchor.inputs[3 * s + 2].data(),
+                        nullptr, pt_table_[s].valid(), err_msg);
+                }
+            };
+            if (saved.coarse_factor) {
+                verify_factor_anchor(*saved.coarse_factor, "saved HEOS coarse factor anchor differs");
+            }
+            if (saved.factor) {
+                verify_factor_anchor(*saved.factor, "saved HEOS factor anchor differs");
+            }
+        }
         // A saved audit contains the totals. Reconstruct the Newton right-hand side too.
         if (result.final_audit) {
             const auto audit = thermal_energy_audit_sou(grid, side_a->energy(), side_b->energy(),
                 view(state.solid), k_ss, output(ra), output(rb), output(rs), &pool_);
-            if (audit.equation_ratio != result.final_audit->equation_ratio
-                || audit.coupled_ratio != result.final_audit->coupled_ratio)
+            const auto& saved_audit = *result.final_audit;
+            const double expected_imbalance = std::abs(audit.net)
+                / std::max({std::abs(audit.q_a), std::abs(audit.q_b), 1e-30});
+            if (audit.q_a != saved_audit.q_a || audit.q_b != saved_audit.q_b
+                || audit.net != saved_audit.net || audit.denominator != saved_audit.denominator
+                || audit.solid_abs_sum != saved_audit.solid_abs_sum
+                || audit.fluid_abs_sum[0] != saved_audit.fluid_abs_sum[0]
+                || audit.fluid_abs_sum[1] != saved_audit.fluid_abs_sum[1]
+                || audit.fluid_cell_max[0] != saved_audit.fluid_cell_max[0]
+                || audit.fluid_cell_max[1] != saved_audit.fluid_cell_max[1]
+                || audit.equation_ratio != saved_audit.equation_ratio
+                || audit.coupled_ratio != saved_audit.coupled_ratio
+                || result.q_a != audit.q_a || result.q_b != audit.q_b
+                || result.energy_imbalance != expected_imbalance)
                 throw std::invalid_argument("saved energy residual differs");
         }
     }
@@ -381,7 +526,9 @@ struct EnthalpyRun::Impl {
                 p_min = std::min(p_min, inp[s]->pressure[p]);
                 p_max = std::max(p_max, inp[s]->pressure[p]);
             }
-            if (pt_table_[s].build_energy(inp[s]->fluid, inp[s]->energy, t_lo, t_hi, p_min, p_max, pool_, 1025, 9)) {
+            const std::size_t nt = control.skip_final_heos_refresh ? 513U : 1025U;
+            const std::size_t np = ((p_max - p_min) <= 0.02 * std::max(p_min, 1.0)) ? 3U : 9U;
+            if (pt_table_[s].build_energy(inp[s]->fluid, inp[s]->energy, t_lo, t_hi, p_min, p_max, pool_, nt, np)) {
                 using_pt_table_ = true;
             }
         }
@@ -428,6 +575,7 @@ struct EnthalpyRun::Impl {
     }
 
     void refresh_exact_heos() {
+        TPMSHX_TIMER(heos_refresh);
         auto& sa = *side_a;
         auto& sb = *side_b;
         const std::array<Side*, 2> sides{&sa, &sb};
@@ -436,11 +584,30 @@ struct EnthalpyRun::Impl {
             const auto& inp = sd.input;
             if (!uses_co2_eos(inp.fluid) || inp.energy != EnergyRelation::eos_h_TP) continue;
             const char* tag = (s == 0) ? "HEOS verify A" : "HEOS verify B";
-            property_cells(false, [&](std::size_t, std::size_t p, EnthalpyEOS& local) {
-                const auto actual = exact_state(local, inp, sd.t[p], inp.pressure[p], p, tag);
-                sd.h[p] = actual.enthalpy;
-                sd.transport(local, p, {actual.cp, actual.conductivity});
-                return true;
+            const bool warm_sc = eos.is_verified_supercritical_box(inp.fluid, sd.t.data, inp.pressure.data, n);
+            const bool local_eos_k = (inp.conductivity_source == ConductivitySource::local_eos);
+            property_ranges(false, [&](std::size_t, std::size_t p_lo, std::size_t p_hi,
+                                       EnthalpyEOS& local, std::atomic<bool>&, auto&) {
+                if (warm_sc) {
+                    static const std::string empty;
+                    local.evaluate_supercritical_range(
+                        inp.fluid, sd.t.data + p_lo, inp.pressure.data + p_lo, p_hi - p_lo,
+                        sd.h.data + p_lo, sd.cp.data() + p_lo, sd.k.data() + p_lo,
+                        local_eos_k, empty);
+                    for (std::size_t p = p_lo; p < p_hi; ++p) {
+                        const double kv = local_eos_k
+                            ? inp.epsilon[p] * sd.k[p]
+                            : inp.effective_conductivity[p];
+                        sd.k[p] = kv;
+                        sd.dh[p] = kv / sd.cp[p];
+                    }
+                } else {
+                    for (std::size_t p = p_lo; p < p_hi; ++p) {
+                        const auto actual = exact_state(local, inp, sd.t[p], inp.pressure[p], p, tag);
+                        sd.h[p] = actual.enthalpy;
+                        sd.transport(local, p, {actual.cp, actual.conductivity});
+                    }
+                }
             });
         }
         result.final_audit = thermal_energy_audit_sou(
@@ -499,6 +666,7 @@ struct EnthalpyRun::Impl {
     void ensure_newton_pattern() {
         if (pattern_ready_) return;
         enthalpy_detail::build_enthalpy_jacobian_pattern(grid, jacobian_sides(), jacobian_, pool_);
+        linear_.prepare_pattern(jacobian_, pool_);
         pattern_ready_ = true;
     }
 
@@ -506,6 +674,7 @@ struct EnthalpyRun::Impl {
     // second_order=true assembles exact J_SOU; second_order=false assembles M-matrix
     // J_FOU for defect-correction Newton globalization across non-smooth minmod kinks.
     void assemble_newton_jacobian(bool second_order = true) {
+        TPMSHX_TIMER(jac_asm);
         ensure_newton_pattern();
         enthalpy_detail::assemble_enthalpy_jacobian(grid, jacobian_sides(), k_ss, second_order, jacobian_, pool_);
     }
@@ -527,6 +696,7 @@ struct EnthalpyRun::Impl {
     }
 
     bool build_newton_preconditioner(bool second_order) {
+        TPMSHX_TIMER(gmg_build);
         const detail::EnergyMesh mesh(grid);
         const auto sv_a = side_a->coupled_view();
         const auto sv_b = side_b->coupled_view();
@@ -581,7 +751,8 @@ struct EnthalpyRun::Impl {
     // Execute one pure-Newton globalization attempt on the unified CoupledThermalLinearSolver.
     // mode: 0 = exact J_SOU adaptive GMRES, 1 = exact J_SOU tight 1e-7 GMRES,
     //       2 = M-matrix J_FOU defect-correction Newton (crosses non-smooth minmod kinks
-    //           without ever falling back to Gauss-Seidel Picard sweeps).
+    //           without ever falling back to Gauss-Seidel Picard sweeps),
+    //       3 = far-from-equilibrium J_FOU predictor (accepted only on strong exact-SOU drop).
     bool try_newton_step(int mode, const Eigen::VectorXd& rhs, const EnergyAudit& cur_audit,
                          double cur_res_norm, bool& cancelled_out, bool& linear_failed) {
         linear_failed = false;
@@ -589,11 +760,16 @@ struct EnthalpyRun::Impl {
         auto& sb = *side_b;
         const std::array<Side*, 2> sides{&sa, &sb};
 
-        const bool use_sou_jac = (mode != 2);
+        const bool use_sou_jac = (mode != 2 && mode != 3);
         assemble_newton_jacobian(use_sou_jac);
         bool factor_reused = true;
-        if (!linear_.valid() || mode == 1) {
-            if (mode == 1) linear_.invalidate(true);
+        const bool wrong_order = !factor_ || factor_->second_order != use_sou_jac;
+        // Large temperature steps shift active minmod branches; refresh only the fine
+        // RAS-ILU(0) subdomains while keeping the coarse hierarchy intact.
+        const bool stale_sou = use_sou_jac && factor_ && result.temperature_update
+            && *result.temperature_update > 2.5e-3;
+        if (!linear_.valid() || mode == 1 || wrong_order || stale_sou) {
+            if (mode == 1 || wrong_order || stale_sou) linear_.invalidate(true);
             if (!build_newton_preconditioner(use_sou_jac)) return false;
             factor_reused = false;
         }
@@ -601,17 +777,27 @@ struct EnthalpyRun::Impl {
         model_h_coupled::GmresPolicy policy = (grid.nz > 1)
             ? model_h_coupled::GmresPolicy{}
             : model_h_coupled::gmres_policy_2d();
+        if (grid.nz > 1 && n >= 100000) {
+            policy.mid_rebuild_krylov = 45;
+            policy.slow_invalidate_krylov = 55;
+        }
         const double eq_ratio = cur_audit.equation_ratio;
         if (n < 8192) {
             policy.true_residual_limit = (mode == 2) ? 1e-6 : 1e-8;
         } else if (mode == 1) {
             policy.true_residual_limit = 1e-7;
-        } else if (mode == 2) {
-            policy.true_residual_limit = 1e-4;
+        } else if (mode == 2 || mode == 3) {
+            policy.true_residual_limit = (mode == 3) ? 1e-3 : 1e-4;
+        } else if (control.skip_final_heos_refresh) {
+            policy.true_residual_limit = (eq_ratio > 1e-5) ? 3e-2 : 2e-2;
+        } else if (!result.temperature_update) {
+            policy.true_residual_limit = (eq_ratio > 1e-7) ? 2e-2 : 5e-3;
+        } else if (eq_ratio > 1e-8 && *result.temperature_update > 1e-5) {
+            policy.true_residual_limit = 2.5e-2;
+        } else if (eq_ratio > 1e-10) {
+            policy.true_residual_limit = 3e-3;
         } else {
-            // Adaptive inexact Newton forcing matching ModelHRun3D (1e-3..2e-3 far,
-            // tightening near convergence; Stage 1 automatically tightens to 1e-7 if needed).
-            policy.true_residual_limit = coupled_newton::adaptive_inexact_gmres_tol(eq_ratio);
+            policy.true_residual_limit = 1e-2;
         }
 
         auto rebuild_precond = [&]() {
@@ -698,132 +884,174 @@ struct EnthalpyRun::Impl {
         auto& ta = tr_ta_; auto& tb = tr_tb_; auto& ts = tr_ts_;
         auto& ha = tr_ha_; auto& hb = tr_hb_;
         auto& cra = tr_cra_; auto& crb = tr_crb_; auto& crs = tr_crs_;
-        const int max_ls = (mode == 2) ? 14 : 10;
+        auto eval_alpha = [&](double alpha, double& trial_dT, double& trial_dh,
+                              EnergyAudit& cand_audit, double& cand_res_norm) -> coupled_newton::TrialStatus {
+            TPMSHX_TIMER(trial_eval);
+            if (is_cancelled()) { cancelled_out = true; return coupled_newton::TrialStatus::cancelled; }
+            struct StepCheck { double dT = 0.; int ok = 1; };
+            auto upd_chunk = [&](std::size_t lo, std::size_t hi) {
+                StepCheck loc;
+                const double* dp = gmres_out.delta.data();
+                for (std::size_t p = lo; p < hi; ++p) {
+                    const double da = alpha * dp[3 * p + 0];
+                    const double db = alpha * dp[3 * p + 1];
+                    const double ds = alpha * dp[3 * p + 2];
+                    const double nta = sa.temperature_star[p] + da;
+                    const double ntb = sb.temperature_star[p] + db;
+                    const double nts = old_solid[p] + ds;
+                    ta[p] = nta; tb[p] = ntb; ts[p] = nts;
+                    if (!std::isfinite(nta) || !std::isfinite(ntb) || !std::isfinite(nts)
+                        || nta <= 0. || ntb <= 0.) {
+                        loc.ok = 0; break;
+                    }
+                    loc.dT = std::max({loc.dT, std::abs(da), std::abs(db), std::abs(ds)});
+                }
+                return loc;
+            };
+            const StepCheck sc = (pool_.thread_count() > 1 && n >= 16384)
+                ? pool_.parallel_reduce(0, n, 8192, StepCheck{}, upd_chunk,
+                    [](const StepCheck& u, const StepCheck& v) {
+                        return StepCheck{std::max(u.dT, v.dT), (u.ok && v.ok) ? 1 : 0};
+                    })
+                : upd_chunk(0, n);
+            if (!sc.ok) return coupled_newton::TrialStatus::rejected;
+            trial_dT = sc.dT;
+
+            bool ok = true;
+            const ArrayView<double> trial_t[2]{output(ta), output(tb)};
+            const ArrayView<double> trial_h[2]{output(ha), output(hb)};
+            trial_dh = 0.;
+            bool trial_cancelled = false;
+            for (std::size_t ord = 0; ord < 2 && ok; ++ord) {
+                const std::size_t s = side_order[ord];
+                const auto& prev_sd = *sides[s];
+                const auto& inp = prev_sd.input;
+                const auto lanes = std::min(control.cpu_threads, n);
+                std::vector<double> dh_lane(lanes, 0.);
+                std::vector<unsigned char> lane_ok(lanes, 1);
+                const double inv_h_scale = 1. / result.enthalpy_update_scale[s];
+                const char* trial_tag = s == 0 ? "Newton trial A" : "Newton trial B";
+                const bool local_eos_k = (inp.conductivity_source == ConductivitySource::local_eos);
+                const bool eos_h_tp = (inp.energy == EnergyRelation::eos_h_TP);
+                const double* t_ptr = trial_t[s].data;
+                const double* t_star_ptr = prev_sd.temperature_star.data();
+                const double* h_star_ptr = prev_sd.star.data();
+                const double* p_ptr = inp.pressure.data;
+                const double* eff_k_ptr = local_eos_k ? nullptr : inp.effective_conductivity.data;
+                const double* eps_ptr = local_eos_k ? inp.epsilon.data : nullptr;
+                double* h_out = trial_h[s].data;
+                double* cp_out = tr_cp_[s].data();
+                double* k_out = tr_k_[s].data();
+                double* dh_out = tr_dh_[s].data();
+                trial_cancelled = property_ranges(true, [&](std::size_t lane, std::size_t p_lo, std::size_t p_hi,
+                                                            EnthalpyEOS& local, std::atomic<bool>& cancelled, auto& poll) {
+                    // Keep lane accumulators in registers to eliminate cross-core false sharing.
+                    double loc_dh = 0.;
+                    bool loc_ok = true;
+                    for (std::size_t p = p_lo; p < p_hi; ++p) {
+                        if (lane == 0 && (p & 255U) == 0) poll();
+                        if (cancelled.load(std::memory_order_relaxed)) break;
+                        const double tp = t_ptr[p];
+                        if (tp == t_star_ptr[p]) {
+                            h_out[p] = h_star_ptr[p];
+                            cp_out[p] = prev_sd.cp[p];
+                            k_out[p] = prev_sd.k[p];
+                            dh_out[p] = prev_sd.dh[p];
+                            continue;
+                        }
+                        EnthalpyPTState actual{};
+                        try { actual = eval_side_state_fast(s, tp, p_ptr[p], p, trial_tag, local, true); }
+                        catch (const std::invalid_argument&) { loc_ok = false; break; }
+                        catch (const std::domain_error&) { loc_ok = false; break; }
+                        catch (const CoolProp::CoolPropBaseError&) { loc_ok = false; break; }
+                        h_out[p] = actual.enthalpy;
+                        cp_out[p] = actual.cp;
+                        double kv = 0.;
+                        if (!local_eos_k) {
+                            kv = eff_k_ptr[p];
+                        } else {
+                            const double raw_k = eos_h_tp ? actual.conductivity
+                                : local.conductivity(inp.fluid, tp, p_ptr[p]);
+                            kv = eps_ptr[p] * raw_k;
+                        }
+                        const double dhv = kv / actual.cp;
+                        if (!std::isfinite(kv) || !std::isfinite(dhv)) { loc_ok = false; break; }
+                        k_out[p] = kv;
+                        dh_out[p] = dhv;
+                        const double step_dh = std::abs(actual.enthalpy - h_star_ptr[p]) * inv_h_scale;
+                        if (step_dh > loc_dh) loc_dh = step_dh;
+                    }
+                    dh_lane[lane] = loc_dh;
+                    lane_ok[lane] = loc_ok ? 1 : 0;
+                });
+                for (std::size_t lane = 0; lane < lanes; ++lane) {
+                    trial_dh = std::max(trial_dh, dh_lane[lane]);
+                    ok = ok && (lane_ok[lane] != 0);
+                }
+                if (trial_cancelled) { cancelled_out = true; return coupled_newton::TrialStatus::cancelled; }
+            }
+            if (!ok || !std::isfinite(trial_dh)) return coupled_newton::TrialStatus::rejected;
+
+            const FluidEnergyView fev_a{view(ha), view(ta), a.hv, view(tr_k_[0]), a.mass_x, a.mass_y, a.mass_z, sa.hin};
+            const FluidEnergyView fev_b{view(hb), view(tb), b.hv, view(tr_k_[1]), b.mass_x, b.mass_y, b.mass_z, sb.hin};
+            try {
+                TPMSHX_TIMER(audit_sou);
+                cand_audit = thermal_energy_audit_sou(
+                    grid, fev_a, fev_b, view(ts), k_ss, output(cra), output(crb), output(crs), &pool_);
+            } catch (const std::domain_error&) {
+                return coupled_newton::TrialStatus::rejected;
+            }
+            if (is_cancelled()) { cancelled_out = true; return coupled_newton::TrialStatus::cancelled; }
+
+            auto sq_chunk = [&](std::size_t lo, std::size_t hi) {
+                double s = 0.;
+                for (std::size_t p = lo; p < hi; ++p)
+                    s += cra[p] * cra[p] + crb[p] * crb[p] + crs[p] * crs[p];
+                return s;
+            };
+            const double cand_res_sq = (pool_.thread_count() > 1 && n >= 16384)
+                ? pool_.parallel_reduce(0, n, 8192, 0., sq_chunk, [](double u, double v) { return u + v; })
+                : sq_chunk(0, n);
+            cand_res_norm = std::sqrt(cand_res_sq);
+            return std::isfinite(cand_res_norm)
+                ? coupled_newton::TrialStatus::accepted
+                : coupled_newton::TrialStatus::rejected;
+        };
+
+        auto commit_trial = [&]() {
+            auto copy_accepted = [&](std::size_t lo, std::size_t hi) {
+                std::copy_n(ta.data() + lo, hi - lo, sa.t.data + lo);
+                std::copy_n(ha.data() + lo, hi - lo, sa.h.data + lo);
+                std::copy_n(tb.data() + lo, hi - lo, sb.t.data + lo);
+                std::copy_n(hb.data() + lo, hi - lo, sb.h.data + lo);
+                std::copy_n(ts.data() + lo, hi - lo, state.solid.data + lo);
+            };
+            if (pool_.thread_count() > 1 && n >= 16384) pool_.parallel_for(0, n, 8192, copy_accepted);
+            else copy_accepted(0, n);
+            for (std::size_t s = 0; s < 2; ++s) {
+                auto& to = *sides[s];
+                to.cp.swap(tr_cp_[s]);
+                to.k.swap(tr_k_[s]);
+                to.dh.swap(tr_dh_[s]);
+            }
+            ra.swap(cra); rb.swap(crb); rs.swap(crs);
+        };
+
+        const int max_ls = (mode == 2) ? 14 : (mode == 3 ? 2 : 10);
         const auto ls_status = coupled_newton::backtrack_alpha(
             alpha0, 1. / 65536., max_ls, [&](int ls, double alpha) {
-                if (is_cancelled()) { cancelled_out = true; return coupled_newton::TrialStatus::cancelled; }
-                struct StepCheck { double dT = 0.; int ok = 1; };
-                auto upd_chunk = [&](std::size_t lo, std::size_t hi) {
-                    StepCheck loc;
-                    const double* dp = gmres_out.delta.data();
-                    for (std::size_t p = lo; p < hi; ++p) {
-                        const double da = alpha * dp[3 * p + 0];
-                        const double db = alpha * dp[3 * p + 1];
-                        const double ds = alpha * dp[3 * p + 2];
-                        const double nta = sa.temperature_star[p] + da;
-                        const double ntb = sb.temperature_star[p] + db;
-                        const double nts = old_solid[p] + ds;
-                        ta[p] = nta; tb[p] = ntb; ts[p] = nts;
-                        if (!std::isfinite(nta) || !std::isfinite(ntb) || !std::isfinite(nts)
-                            || nta <= 0. || ntb <= 0.) {
-                            loc.ok = 0; break;
-                        }
-                        loc.dT = std::max({loc.dT, std::abs(da), std::abs(db), std::abs(ds)});
-                    }
-                    return loc;
-                };
-                const StepCheck sc = (pool_.thread_count() > 1 && n >= 16384)
-                    ? pool_.parallel_reduce(0, n, 8192, StepCheck{}, upd_chunk,
-                        [](const StepCheck& u, const StepCheck& v) {
-                            return StepCheck{std::max(u.dT, v.dT), (u.ok && v.ok) ? 1 : 0};
-                        })
-                    : upd_chunk(0, n);
-                if (!sc.ok) return coupled_newton::TrialStatus::rejected;
-                const double trial_dT = sc.dT;
-
-                bool ok = true;
-                const ArrayView<double> trial_t[2]{output(ta), output(tb)};
-                const ArrayView<double> trial_h[2]{output(ha), output(hb)};
-                double trial_dh = 0.;
-                bool trial_cancelled = false;
-                for (std::size_t ord = 0; ord < 2 && ok; ++ord) {
-                    const std::size_t s = side_order[ord];
-                    const auto& prev_sd = *sides[s];
-                    const auto& inp = prev_sd.input;
-                    const auto lanes = std::min(control.cpu_threads, n);
-                    std::vector<double> dh_lane(lanes, 0.);
-                    std::vector<unsigned char> lane_ok(lanes, 1);
-                    trial_cancelled = property_cells(true, [&](std::size_t lane, std::size_t p, EnthalpyEOS& local) {
-                        const double tp = trial_t[s][p];
-                        if (tp == prev_sd.temperature_star[p]) {
-                            trial_h[s][p] = prev_sd.star[p];
-                            tr_cp_[s][p] = prev_sd.cp[p];
-                            tr_k_[s][p] = prev_sd.k[p];
-                            tr_dh_[s][p] = prev_sd.dh[p];
-                            return true;
-                        }
-                        const char* trial_tag = s == 0 ? "Newton trial A" : "Newton trial B";
-                        EnthalpyPTState actual{};
-                        try { actual = eval_side_state_fast(s, tp, inp.pressure[p], p, trial_tag, local, true); }
-                        catch (const std::invalid_argument&) { lane_ok[lane] = 0; }
-                        catch (const std::domain_error&) { lane_ok[lane] = 0; }
-                        catch (const CoolProp::CoolPropBaseError&) { lane_ok[lane] = 0; }
-                        if (!lane_ok[lane]) return false;
-                        trial_h[s][p] = actual.enthalpy;
-                        tr_cp_[s][p] = actual.cp;
-                        double kv = 0.;
-                        if (inp.conductivity_source != ConductivitySource::local_eos) {
-                            kv = inp.effective_conductivity[p];
-                        } else {
-                            const double raw_k = (inp.energy == EnergyRelation::eos_h_TP) ? actual.conductivity
-                                : local.conductivity(inp.fluid, tp, inp.pressure[p]);
-                            kv = inp.epsilon[p] * raw_k;
-                        }
-                        tr_k_[s][p] = kv;
-                        tr_dh_[s][p] = kv / actual.cp;
-                        dh_lane[lane] = std::max(dh_lane[lane], std::abs(actual.enthalpy - prev_sd.star[p]) / result.enthalpy_update_scale[s]);
-                        lane_ok[lane] = (std::isfinite(kv) && std::isfinite(tr_dh_[s][p])) ? 1 : 0;
-                        return lane_ok[lane] != 0;
-                    });
-                    for (std::size_t lane = 0; lane < lanes; ++lane) {
-                        trial_dh = std::max(trial_dh, dh_lane[lane]);
-                        ok = ok && (lane_ok[lane] != 0);
-                    }
-                    if (trial_cancelled) { cancelled_out = true; return coupled_newton::TrialStatus::cancelled; }
-                }
-                if (!ok || !std::isfinite(trial_dh)) return coupled_newton::TrialStatus::rejected;
-
-                const FluidEnergyView fev_a{view(ha), view(ta), a.hv, view(tr_k_[0]), a.mass_x, a.mass_y, a.mass_z, sa.hin};
-                const FluidEnergyView fev_b{view(hb), view(tb), b.hv, view(tr_k_[1]), b.mass_x, b.mass_y, b.mass_z, sb.hin};
+                double trial_dT = 0., trial_dh = 0., cand_res_norm = 0.;
                 EnergyAudit cand_audit{};
-                try {
-                    cand_audit = thermal_energy_audit_sou(
-                        grid, fev_a, fev_b, view(ts), k_ss, output(cra), output(crb), output(crs), &pool_);
-                } catch (const std::domain_error&) {
-                    return coupled_newton::TrialStatus::rejected;
-                }
-                if (is_cancelled()) { cancelled_out = true; return coupled_newton::TrialStatus::cancelled; }
+                const auto eval_st = eval_alpha(alpha, trial_dT, trial_dh, cand_audit, cand_res_norm);
+                if (eval_st != coupled_newton::TrialStatus::accepted) return eval_st;
 
-                auto sq_chunk = [&](std::size_t lo, std::size_t hi) {
-                    double s = 0.;
-                    for (std::size_t p = lo; p < hi; ++p)
-                        s += cra[p] * cra[p] + crb[p] * crb[p] + crs[p] * crs[p];
-                    return s;
-                };
-                const double cand_res_sq = (pool_.thread_count() > 1 && n >= 16384)
-                    ? pool_.parallel_reduce(0, n, 8192, 0., sq_chunk, [](double u, double v) { return u + v; })
-                    : sq_chunk(0, n);
-                const double cand_res_norm = std::sqrt(cand_res_sq);
                 const bool gates_now = check_convergence(trial_dT, cand_audit);
-                const bool improved = cand_res_norm < cur_res_norm || gates_now;
+                const bool improved = (mode == 3)
+                    ? (cand_res_norm < 0.78 * cur_res_norm || gates_now)
+                    : (cand_res_norm < cur_res_norm || gates_now);
                 const bool watchdog_ok = (mode == 2 && ls == 2 && cand_res_norm <= 1.05 * cur_res_norm);
-                if (std::isfinite(cand_res_norm) && (improved || watchdog_ok)) {
-                    auto copy_accepted = [&](std::size_t lo, std::size_t hi) {
-                        std::copy_n(ta.data() + lo, hi - lo, sa.t.data + lo);
-                        std::copy_n(ha.data() + lo, hi - lo, sa.h.data + lo);
-                        std::copy_n(tb.data() + lo, hi - lo, sb.t.data + lo);
-                        std::copy_n(hb.data() + lo, hi - lo, sb.h.data + lo);
-                        std::copy_n(ts.data() + lo, hi - lo, state.solid.data + lo);
-                    };
-                    if (pool_.thread_count() > 1 && n >= 16384) pool_.parallel_for(0, n, 8192, copy_accepted);
-                    else copy_accepted(0, n);
-                    for (std::size_t s = 0; s < 2; ++s) {
-                        auto& to = *sides[s];
-                        to.cp.swap(tr_cp_[s]);
-                        to.k.swap(tr_k_[s]);
-                        to.dh.swap(tr_dh_[s]);
-                    }
-                    ra.swap(cra); rb.swap(crb); rs.swap(crs);
+                if (improved || watchdog_ok) {
+                    commit_trial();
                     result.temperature_update = trial_dT;
                     result.residual = trial_dh;
                     result.final_audit = cand_audit;
@@ -887,6 +1115,18 @@ struct EnthalpyRun::Impl {
             bool accepted = false;
             bool cancelled_in_newton = false;
             bool linear_failed = false;
+            const bool want_fou_predictor = n >= 8192
+                && (!factor_ || !factor_->second_order)
+                && cur_audit.equation_ratio > (control.skip_final_heos_refresh ? 5e-4 : 2e-3);
+            if (want_fou_predictor) {
+                accepted = try_newton_step(3, rhs, cur_audit, cur_res_norm, cancelled_in_newton, linear_failed);
+                if (cancelled_in_newton) {
+                    result.final_audit.reset();
+                    phase = EnthalpyPhase::cancelled;
+                    return;
+                }
+                linear_failed = false;
+            }
             for (int mode = 0; mode < 3 && !accepted; ++mode) {
                 if (mode == 1 && linear_failed) continue;
                 accepted = try_newton_step(mode, rhs, cur_audit, cur_res_norm, cancelled_in_newton, linear_failed);
@@ -949,6 +1189,15 @@ struct EnthalpyRun::Impl {
         const auto& r=saved.result;
         if ((!saved.factor && (saved.coarse_factor || saved.factor_valid)) || (saved.factor && !r.iterations))
             throw std::invalid_argument("invalid saved HEOS factors");
+        auto validate_factor = [&](const EnthalpyFactorState& anchor) {
+            for (std::size_t s = 0; s < 2; ++s) {
+                check(view(anchor.inputs[3 * s]), n);
+                coefficient(view(anchor.inputs[3 * s + 1]), n, true);
+                coefficient(view(anchor.inputs[3 * s + 2]), n, false);
+            }
+        };
+        if (saved.factor) validate_factor(*saved.factor);
+        if (saved.coarse_factor) validate_factor(*saved.coarse_factor);
         for(const auto& field:saved.fields)check(view(field),n);
         if(r.algorithm!=control.algorithm || r.reference_independent_update!=control.reference_independent_update
             || r.stop!=EnthalpyStop::cancelled

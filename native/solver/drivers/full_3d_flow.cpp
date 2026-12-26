@@ -457,10 +457,19 @@ Simple3DControl FlowRun::call_control(std::size_t s, std::size_t cap, const Full
     // Pair the flow solves without changing the full-budget reduction tree.
     if (large_flow()) c.reduction_partitions = total_threads;
     // An ideal-gas warm step also refreshes the pressure-dependent density.
-    // Share lanes in a 5:3 ratio when only one side needs that extra work.
-    if (large_flow() && !sequential_large_flow() && !result.outer.empty()
-        && (input.a.fluid == Fluid::air) != (input.b.fluid == Fluid::air)) {
-        c.cpu_threads = c.ideal_gas ? 5 * total_threads / 8 : 3 * total_threads / 8;
+    // Share lanes asymmetrically when one side carries extra ideal-gas or
+    // same-fluid U-turn port work; fixed reduction_partitions keeps bit-exactness.
+    if (large_flow() && !sequential_large_flow()) {
+        if ((input.a.fluid == Fluid::air) != (input.b.fluid == Fluid::air)) {
+            if (input.b.fluid == Fluid::air) {
+                const std::size_t small_share = std::max<std::size_t>(1, 5 * total_threads / 16);
+                c.cpu_threads = c.ideal_gas ? std::max<std::size_t>(1, total_threads - small_share) : small_share;
+            } else if (!result.outer.empty()) {
+                c.cpu_threads = c.ideal_gas ? 5 * total_threads / 8 : 3 * total_threads / 8;
+            }
+        } else if (input.a.fluid == input.b.fluid && uses_co2_eos(input.a.fluid)) {
+            c.cpu_threads = (s == 1) ? 5 * total_threads / 8 : 3 * total_threads / 8;
+        }
     }
     return c;
 }
@@ -477,12 +486,11 @@ void FlowRun::start(std::size_t s, std::size_t cap, const Simple3DRunState* save
     auto& v = result.flow[s];
     auto c = call_control(s, cap, v);
     TPMSHX_TIMER(flow_start);
-    if (!saved) seed(s, v, v, *simple[s], c);
     if (worker) {
-        stop_second.store(false);
         c.cancel = [](void* context) { return static_cast<std::atomic<bool>*>(context)->load(); };
         c.context = &stop_second;
     }
+    if (!saved) seed(s, v, v, *simple[s], c);
     if (saved) simple[s]->restore_active(material(v), ports(v), flow_view(v), c, *saved);
     else simple[s]->start(material(v), ports(v), flow_view(v), c);
     if (simple[s]->phase() == SimplePhase::cancelled) throw Cancelled{};
@@ -513,10 +521,12 @@ void FlowRun::drain(std::size_t s) {
     while (simple[s]->phase() == SimplePhase::active) simple[s]->advance();
 }
 
-void FlowRun::advance_pair(const std::string& stage) {
+void FlowRun::advance_pair(const std::string& stage, bool start_initial_b) {
     TPMSHX_TIMER(pair);
-    auto second = std::async(std::launch::async, [this] {
+    if (start_initial_b) stop_second.store(false);
+    auto second = std::async(std::launch::async, [this, start_initial_b] {
         TPMSHX_TIMER(drain_b);
+        if (start_initial_b) start(1, control.initial_simple_iterations, nullptr, true);
         drain(1);
     });
     try {
@@ -540,6 +550,7 @@ void FlowRun::advance_pair(const std::string& stage) {
 
 void FlowRun::refresh(std::size_t s, std::size_t outer, const std::optional<PressurePortState>& pressure,
                       const Values& temperature, bool worker) {
+    if (worker) stop_second.store(false);
     prepare(s, outer, pressure, temperature, result.flow[s], ranges);
     start(s, control.warm_simple_iterations, nullptr, worker);
 }
@@ -568,9 +579,9 @@ void FlowRun::prepare(std::size_t s, std::size_t outer, const std::optional<Pres
     const auto physical_shape = shape(g);
     if (!local_sco2) properties.prefetch_parallel(s, temperature, control.enthalpy.cpu_threads);
     if (local_sco2 && rho_new.size() >= 8192 && control.enthalpy.cpu_threads > 1) {
-        const std::size_t lanes = std::min<std::size_t>(control.enthalpy.cpu_threads, 16);
+        auto& pool = properties.pool;
+        const std::size_t lanes = std::max<std::size_t>(1, pool.thread_count());
         std::vector<std::exception_ptr> errors(lanes);
-        ThreadPool pool(lanes);
         double t_min = next_temperature[0], t_max = next_temperature[0];
         double p_min = flow.pressure_reference + geometry.pressure[0], p_max = p_min;
         for (std::size_t p = 1; p < rho_new.size(); ++p) {
@@ -582,7 +593,7 @@ void FlowRun::prepare(std::size_t s, std::size_t outer, const std::optional<Pres
         }
         EosPtTable tbl;
         const bool have_tbl = tbl.build_transport(a.fluid, t_min, t_max, p_min, p_max, pool, 513, 9);
-        pool.parallel_for_chunks(0, rho_new.size(), 1024, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
+        pool.parallel_for_chunks(0, rho_new.size(), 4096, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
             try {
                 PropertyEvaluator local;
                 for (std::size_t p = lo; p < hi; ++p) {
@@ -739,27 +750,45 @@ namespace detail {
 void update_real(const GridView& real, const Full3DSide& side, Full3DFlowState& state, ThreadPool* pool) {
     using namespace full3d_detail;
     const auto g = grid(state);
-    const auto sn = shape(g);
-    const std::size_t count = g.nx * g.ny * g.nz;
+    const std::size_t nx = g.nx, ny = g.ny, nz = g.nz;
+    const std::size_t count = nx * ny * nz;
+    const bool use_pool = pool && pool->thread_count() > 1 && count >= 32768;
     const Values* components[]{&state.u, &state.v, &state.w};
+    Values cc(count);
     for (std::size_t d = 0; d < 3; ++d) {
         const double sign = (d == 1 && side.direction % 2) ? -1. : 1.;
         const auto real_axis = static_cast<std::size_t>(side.solver_axes[d]);
         state.face_velocity_real[real_axis] = to_real(real, side, view(*components[d]), static_cast<int>(d), sign, pool);
-        Values cc(count);
-        auto fs = sn;
-        ++fs[d];
-        for (std::size_t i = 0; i < g.nx; ++i)
-            for (std::size_t j = 0; j < g.ny; ++j)
-                for (std::size_t k = 0; k < g.nz; ++k) {
-                    std::array<std::size_t, 3> p{i, j, k}, next = p;
-                    ++next[d];
-                    cc[index(sn, p)] = .5 * ((*components[d])[index(fs, p)] + (*components[d])[index(fs, next)]);
+        const double* src = components[d]->data();
+        double* dst = cc.data();
+        const std::size_t fny = ny + (d == 1 ? 1U : 0U);
+        const std::size_t fnz = nz + (d == 2 ? 1U : 0U);
+        const std::size_t f_stride = (d == 0) ? (fny * fnz) : ((d == 1) ? fnz : 1U);
+        auto avg_slabs = [&](std::size_t i_lo, std::size_t i_hi) {
+            for (std::size_t i = i_lo; i < i_hi; ++i) {
+                for (std::size_t j = 0; j < ny; ++j) {
+                    const std::size_t c_row = (i * ny + j) * nz;
+                    const std::size_t f_row = (i * fny + j) * fnz;
+                    for (std::size_t k = 0; k < nz; ++k) {
+                        const std::size_t fp = f_row + k;
+                        dst[c_row + k] = 0.5 * (src[fp] + src[fp + f_stride]);
+                    }
                 }
+            }
+        };
+        if (use_pool) pool->parallel_for(0, nx, 2, avg_slabs);
+        else avg_slabs(0, nx);
         state.velocity_real[real_axis] = to_real(real, side, view(cc), -1, sign, pool);
     }
-    Values absolute = state.pressure;
-    for (double& p : absolute) p += state.pressure_reference;
+    Values absolute(count);
+    const double pref = state.pressure_reference;
+    const double* psrc = state.pressure.data();
+    double* pdst = absolute.data();
+    auto shift_p = [&](std::size_t lo, std::size_t hi) {
+        for (std::size_t p = lo; p < hi; ++p) pdst[p] = psrc[p] + pref;
+    };
+    if (use_pool) pool->parallel_for(0, count, 8192, shift_p);
+    else shift_p(0, count);
     state.pressure_real = to_real(real, side, view(absolute), -1, 1., pool);
     state.density_real = to_real(real, side, view(state.density), -1, 1., pool);
 }

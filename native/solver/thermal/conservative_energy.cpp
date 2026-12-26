@@ -248,10 +248,14 @@ double enthalpy_sou_correction_impl(
         }
         return loc;
     };
-    const CorrRes res = use_pool
-        ? pool->parallel_reduce(0, g.nx, 2, CorrRes{}, run_slabs,
-            [](const CorrRes& u, const CorrRes& v) { return CorrRes{u.boundary + v.boundary, (u.ok && v.ok) ? 1 : 0}; })
-        : run_slabs(0, g.nx);
+    const std::size_t slab_chunks = (cells >= 8192 && g.nx > 2)
+        ? std::min<std::size_t>(16, g.nx / 2)
+        : std::size_t{1};
+    const CorrRes res = ThreadPool::deterministic_reduce(
+        use_pool ? pool : nullptr, 0, g.nx, slab_chunks, CorrRes{}, run_slabs,
+        [](const CorrRes& u, const CorrRes& v) {
+            return CorrRes{u.boundary + v.boundary, (u.ok && v.ok) ? 1 : 0};
+        });
     if (!std::isfinite(res.boundary))
         throw std::domain_error("nonfinite SOU boundary correction");
     if (!res.ok)
@@ -373,12 +377,14 @@ EnergyAudit thermal_energy_audit_sou(
             }
             return loc;
         };
-        const SideNorm sn = use_pool
-            ? pool->parallel_reduce(0, cells, 8192, SideNorm{}, acc,
-                [](const SideNorm& u, const SideNorm& v) {
-                    return SideNorm{u.sum + v.sum, std::max(u.mx, v.mx), (u.ok && v.ok) ? 1 : 0};
-                })
-            : acc(0, cells);
+        const std::size_t norm_chunks = (cells > 8192)
+            ? std::min<std::size_t>(16, cells / 8192)
+            : std::size_t{1};
+        const SideNorm sn = ThreadPool::deterministic_reduce(
+            use_pool ? pool : nullptr, 0, cells, norm_chunks, SideNorm{}, acc,
+            [](const SideNorm& u, const SideNorm& v) {
+                return SideNorm{u.sum + v.sum, std::max(u.mx, v.mx), (u.ok && v.ok) ? 1 : 0};
+            });
         if (!sn.ok) throw std::domain_error("nonfinite SOU energy residual");
         result.fluid_abs_sum[side] = sn.sum;
         result.fluid_cell_max[side] = sn.mx;

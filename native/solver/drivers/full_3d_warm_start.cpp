@@ -333,9 +333,9 @@ void warm_start_true_h_coarse(const Full3DInput& input, const Full3DControl& con
             cc.context = control.context;
             cc.reference_independent_update = true;
             cc.max_iterations = have_prev ? 15 : 30;
-            cc.temperature_update_tolerance = have_prev ? 2e-2 : 1e-2;
-            cc.coupled_energy_tolerance = 1e-4;
-            cc.equation_energy_tolerance = 1e-4;
+            cc.temperature_update_tolerance = have_prev ? 1e-1 : 5e-2;
+            cc.coupled_energy_tolerance = 2e-3;
+            cc.equation_energy_tolerance = 1e-3;
             cc.skip_final_heos_refresh = true;
             const EnthalpySideView ca{
                 input.a.fluid, input.a.inlet_temperature, input.a.inlet_pressure, view(cpres[0]),

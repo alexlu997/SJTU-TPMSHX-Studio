@@ -16,6 +16,11 @@ enum class Fluid { air, water, sco2, co2 };
 constexpr bool uses_co2_eos(Fluid fluid) {
     return fluid == Fluid::sco2 || fluid == Fluid::co2;
 }
+// Certify that the entire continuous rectangle [t_lo, t_hi] x [p_lo, p_hi]
+// stays strictly inside one stable single-phase CO2/sCO2 region without
+// crossing or approaching saturation, melting, triple, or critical boundaries.
+bool is_certified_single_phase_co2_box(Fluid fluid, double t_lo, double t_hi,
+                                       double p_lo, double p_hi);
 const std::array<double,5>& model_h_coefficients(Fluid fluid);
 inline double model_enthalpy(double t,const std::array<double,5>& cp) {
     const double x=t-cp[3],x0=cp[4]-cp[3];

@@ -654,13 +654,14 @@ Full3DPhase Full3DRun::advance_step(bool drain_flow, bool allow_checkpoint_pair,
                 if (allow_checkpoint_pair && eligible && !saved)
                     saved = std::make_unique<CheckpointFlow>(runtime, initial, probe);
                 if (drain_flow && eligible) {
-                    if (initial) runtime.flow.start(1, control.initial_simple_iterations, nullptr, true);
-                    else {
+                    if (initial) {
+                        runtime.flow.advance_pair(stage, true);
+                    } else {
                         runtime.thermal.refresh_properties(outer - 1, true);
                         runtime.flow.refresh(1, outer - 1, runtime.result.outer.back().inlet_pressure[1], runtime.thermal.temperature[1], true);
+                        runtime.flow.advance_pair(stage, false);
+                        runtime.thermal.finish_deferred_a_density();
                     }
-                    runtime.flow.advance_pair(stage);
-                    if (!initial) runtime.thermal.finish_deferred_a_density();
                 } else if (*side == 1 && saved) {
                     if (!saved->advance_b(stage)) return;
                     saved.reset();

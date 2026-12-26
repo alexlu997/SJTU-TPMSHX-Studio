@@ -25,7 +25,22 @@ bool ThermalRun::use_relaxed_intermediate_thermal(std::size_t outer, double& pre
     if (result.outer.empty()) return false;
     const auto& dt = result.outer.back().temperature_change;
     prev_max_dt = std::max({dt[0], dt[1], dt[2]});
-    return std::isfinite(prev_max_dt) && prev_max_dt > 1.0;
+    if (!std::isfinite(prev_max_dt)) return false;
+    if (prev_max_dt > 1.0) return true;
+    // For true-h runs, keep intermediate thermal steps relaxed while the previous
+    // outer update is still well above the outer tolerance and the extrapolated
+    // next update remains above it.
+    if (mode == Full3DThermalMode::true_h
+        && prev_max_dt > 10.0 * control.outer_temperature_tolerance
+        && result.outer.size() >= 2) {
+        const auto& dt_prev = result.outer[result.outer.size() - 2].temperature_change;
+        const double prev2_dt = std::max({dt_prev[0], dt_prev[1], dt_prev[2]});
+        if (std::isfinite(prev2_dt) && prev2_dt > 0.) {
+            const double ratio = std::clamp(prev_max_dt / prev2_dt, 0.05, 0.90);
+            if (prev_max_dt * ratio > 0.8 * control.outer_temperature_tolerance) return true;
+        }
+    }
+    return false;
 }
 
 void ThermalRun::initialize_side(std::size_t s) {
@@ -103,10 +118,20 @@ void ThermalRun::heat_transfer(std::size_t s, bool warm) {
         observation.raw_max = observation.re_max = observation.pr_max = observation.temperature_max = -std::numeric_limits<double>::infinity();
     }
     if (local) properties.prefetch_parallel(s, temperature[s], control.enthalpy.cpu_threads);
-    // Parallel lanes read the completed prefetch. EOS observations remain in scan order.
     auto& pool = properties.pool;
-    const bool parallel = pool.thread_count() > 1 && !uses_co2_eos(a.fluid) && !observation.available;
-    auto compute = [&](std::size_t lo, std::size_t hi, RangeObservation& raw, RangeObservation& source) {
+    const bool use_prefetch = local && hv[s].size() >= 8192 && control.enthalpy.cpu_threads > 1;
+    const bool parallel = pool.thread_count() > 1 && hv[s].size() >= 8192 && (!local || use_prefetch);
+    auto init_nu_obs = [&](NuObservation& obs) {
+        obs = {};
+        if (!observe_eos_nu) return;
+        obs.available = true;
+        obs.cells = hv[s].size();
+        obs.pressure = a.inlet_pressure;
+        obs.raw_min = obs.re_min = obs.pr_min = obs.temperature_min = std::numeric_limits<double>::infinity();
+        obs.raw_max = obs.re_max = obs.pr_max = obs.temperature_max = -std::numeric_limits<double>::infinity();
+    };
+    auto compute = [&](std::size_t lo, std::size_t hi, RangeObservation& raw,
+                       RangeObservation& source, RangeObservation& pr_obs, NuObservation& nu_obs) {
         for (std::size_t p = lo; p < hi; ++p) {
             auto property = properties.inlet[s];
             if (local) property = parallel ? properties.sampled_values[s][p] : properties.sample(s, p, temperature[s]);
@@ -119,20 +144,20 @@ void ThermalRun::heat_transfer(std::size_t s, bool warm) {
             const double re = property.rho * speed * geo.hydraulic_diameter[p] / property.mu;
             observe_range_value(raw, re, p);
             observe_range_value(source, std::max(re, 1.), p);
-            if (a.fluid == Fluid::co2) observe_range_value(pr_range, property.pr, p);
+            if (a.fluid == Fluid::co2) observe_range_value(pr_obs, property.pr, p);
             const double raw_nu = fluid_nusselt(a.fluid, input.topology, std::max(re, 1.), property.pr,
                                                 geo.cell_length[p], geo.hydraulic_diameter[p], a.sco2_nusselt_multiplier);
             const double nu = std::max(raw_nu, nusselt_floor(a.fluid));
-            if (observation.available) {
-                observation.floor_cells += raw_nu < nusselt_floor(a.fluid);
-                observation.raw_min = std::min(observation.raw_min, raw_nu);
-                observation.raw_max = std::max(observation.raw_max, raw_nu);
-                observation.re_min = std::min(observation.re_min, re);
-                observation.re_max = std::max(observation.re_max, re);
-                observation.pr_min = std::min(observation.pr_min, property.pr);
-                observation.pr_max = std::max(observation.pr_max, property.pr);
-                observation.temperature_min = std::min(observation.temperature_min, temperature[s][p]);
-                observation.temperature_max = std::max(observation.temperature_max, temperature[s][p]);
+            if (nu_obs.available) {
+                nu_obs.floor_cells += raw_nu < nusselt_floor(a.fluid);
+                nu_obs.raw_min = std::min(nu_obs.raw_min, raw_nu);
+                nu_obs.raw_max = std::max(nu_obs.raw_max, raw_nu);
+                nu_obs.re_min = std::min(nu_obs.re_min, re);
+                nu_obs.re_max = std::max(nu_obs.re_max, re);
+                nu_obs.pr_min = std::min(nu_obs.pr_min, property.pr);
+                nu_obs.pr_max = std::max(nu_obs.pr_max, property.pr);
+                nu_obs.temperature_min = std::min(nu_obs.temperature_min, temperature[s][p]);
+                nu_obs.temperature_max = std::max(nu_obs.temperature_max, temperature[s][p]);
             }
             const double value = geo.area_density[p] * (nu * property.k / geo.hydraulic_diameter[p]);
             hv[s][p] = value * hv_ratio[s];
@@ -140,13 +165,15 @@ void ThermalRun::heat_transfer(std::size_t s, bool warm) {
     };
     if (parallel) {
         const auto lanes = pool.thread_count();
-        std::vector<RangeObservation> raw(lanes, raw_range), source(lanes, source_range);
+        std::vector<RangeObservation> raw(lanes, raw_range), source(lanes, source_range), pr_parts(lanes, pr_range);
+        std::vector<NuObservation> nu_parts(lanes);
+        for (auto& part : nu_parts) init_nu_obs(part);
         std::vector<std::exception_ptr> errors(lanes);
         pool.parallel_for_chunks(0, hv[s].size(), 4096, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
-            try { compute(lo, hi, raw[lane], source[lane]); }
+            try { compute(lo, hi, raw[lane], source[lane], pr_parts[lane], nu_parts[lane]); }
             catch (...) { errors[lane] = std::current_exception(); }
         });
-        // Combine one snapshot. Strict comparisons keep the first index on ties.
+        // Combine chunk snapshots in index order. Strict comparisons keep the first index on ties.
         auto append = [](RangeObservation& all, const RangeObservation& part) {
             if (part.have_finite) {
                 if (!all.have_finite || part.minimum < all.minimum) {
@@ -168,9 +195,21 @@ void ThermalRun::heat_transfer(std::size_t s, bool warm) {
             if (errors[lane]) std::rethrow_exception(errors[lane]);
             append(raw_range, raw[lane]);
             append(source_range, source[lane]);
+            if (a.fluid == Fluid::co2) append(pr_range, pr_parts[lane]);
+            if (observe_eos_nu) {
+                observation.floor_cells += nu_parts[lane].floor_cells;
+                observation.raw_min = std::min(observation.raw_min, nu_parts[lane].raw_min);
+                observation.raw_max = std::max(observation.raw_max, nu_parts[lane].raw_max);
+                observation.re_min = std::min(observation.re_min, nu_parts[lane].re_min);
+                observation.re_max = std::max(observation.re_max, nu_parts[lane].re_max);
+                observation.pr_min = std::min(observation.pr_min, nu_parts[lane].pr_min);
+                observation.pr_max = std::max(observation.pr_max, nu_parts[lane].pr_max);
+                observation.temperature_min = std::min(observation.temperature_min, nu_parts[lane].temperature_min);
+                observation.temperature_max = std::max(observation.temperature_max, nu_parts[lane].temperature_max);
+            }
         }
     } else {
-        compute(0, hv[s].size(), raw_range, source_range);
+        compute(0, hv[s].size(), raw_range, source_range, pr_range, observation);
     }
     merge_range_observation(result.range_observations, std::move(raw_range));
     merge_range_observation(result.range_observations, std::move(source_range));
@@ -425,13 +464,23 @@ void ThermalRun::start_enthalpy(const EnthalpyRunState* saved) {
     if (relaxed) {
         c.skip_final_heos_refresh = true;
         if (run.record.outer_index == 0) {
-            c.temperature_update_tolerance = std::max(c.temperature_update_tolerance, 5e-2);
-            c.update_tolerance = std::max(c.update_tolerance, 1e-3);
+            c.temperature_update_tolerance = std::max(c.temperature_update_tolerance, 5e-1);
+            c.update_tolerance = std::max(c.update_tolerance, 5e-3);
             c.coupled_energy_tolerance = 2e-3;
+            c.equation_energy_tolerance = 1e-3;
+        } else if (run.record.outer_index == 1) {
+            c.temperature_update_tolerance = std::max(c.temperature_update_tolerance, 2e-2);
+            c.update_tolerance = std::max(c.update_tolerance, 5e-4);
+            c.coupled_energy_tolerance = 5e-4;
+            c.equation_energy_tolerance = 2e-4;
+        } else if (prev_dt > 0.35) {
+            c.temperature_update_tolerance = std::max(c.temperature_update_tolerance, std::clamp(5e-3 * prev_dt, 2e-3, 2e-2));
+            c.update_tolerance = std::max(c.update_tolerance, std::clamp(1e-4 * prev_dt, 5e-5, 5e-4));
+            c.coupled_energy_tolerance = 1e-3;
             c.equation_energy_tolerance = 5e-4;
         } else {
-            c.temperature_update_tolerance = std::max(c.temperature_update_tolerance, std::clamp(5e-3 * prev_dt, 5e-4, 2e-2));
-            c.update_tolerance = std::max(c.update_tolerance, std::clamp(1e-4 * prev_dt, 1e-5, 5e-4));
+            c.temperature_update_tolerance = std::max(c.temperature_update_tolerance, std::clamp(5e-3 * prev_dt, 5e-4, 2e-3));
+            c.update_tolerance = std::max(c.update_tolerance, std::clamp(1e-4 * prev_dt, 2e-5, 2e-4));
             c.coupled_energy_tolerance = 5e-4;
             c.equation_energy_tolerance = 1e-4;
         }
@@ -718,25 +767,28 @@ void finish_result(const Full3DInput& input, const Full3DControl& control,
         auto& f = result.flow[s];
         const auto sg = grid(f);
         const auto reporting_energy = mode == Full3DThermalMode::true_h ? physics[s].energy : EnergyRelation::eos_h_TP;
-        if (uses_co2_eos(a.fluid) && temperature[s].size() >= 8192 && control.enthalpy.cpu_threads > 1) {
-            const std::size_t lanes = std::min<std::size_t>(control.enthalpy.cpu_threads, 16);
+        if (uses_co2_eos(a.fluid) && temperature[s].size() >= 8192 && properties.pool.thread_count() > 1) {
+            const std::size_t lanes = properties.pool.thread_count();
             std::vector<std::exception_ptr> errors(lanes);
-            ThreadPool pool(lanes);
-            pool.parallel_for_chunks(0, temperature[s].size(), 1024, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
+            properties.pool.parallel_for_chunks(0, temperature[s].size(), 4096, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
                 try {
                     EnthalpyEOS local_eos;
-                    for (std::size_t p = lo; p < hi; ++p)
-                        local_eos.validate(a.fluid, temperature[s][p], f.pressure_real[p], "3D final report state");
+                    local_eos.validate_field(
+                        a.fluid,
+                        temperature[s].data() + lo,
+                        f.pressure_real.data() + lo,
+                        hi - lo,
+                        "3D final report state");
                 } catch (...) {
                     if (!errors[lane]) errors[lane] = std::current_exception();
                 }
             });
             for (auto& err : errors) if (err) std::rethrow_exception(err);
-        } else {
-            for (std::size_t p = 0; p < temperature[s].size(); ++p) {
-                if (a.fluid == Fluid::water) properties.evaluator.check_water(temperature[s][p], f.pressure_real[p]);
-                else if (uses_co2_eos(a.fluid)) eos.validate(a.fluid, temperature[s][p], f.pressure_real[p], "3D final report state");
-            }
+        } else if (uses_co2_eos(a.fluid)) {
+            eos.validate_field(a.fluid, temperature[s].data(), f.pressure_real.data(),
+                               temperature[s].size(), "3D final report state");
+        } else if (a.fluid == Fluid::water) {
+            properties.check_water(temperature, result.flow[0].pressure_real, result.flow[1].pressure_real);
         }
         f.inlet_pressure = inlet_state(a, f);
         const auto port = inlet_pressure_state(sg, view(f.pressure), view(f.inlet_opening), view(f.outlet_opening), f.pressure_reference, a.inlet_pressure);

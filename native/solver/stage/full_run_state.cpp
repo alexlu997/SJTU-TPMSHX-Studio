@@ -1,6 +1,10 @@
 #include "tpmshx/full_3d_state.hpp"
 #include "tpmshx/full_2d_state.hpp"
 #include "native_state_build.hpp"
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -482,10 +486,185 @@ template<class Input,class Control> RunStateRecord identity(const Input& input,c
     writer("platform",std::string(TPMSHX_STATE_PLATFORM));writer("input",input);writer("control",control);
     return fields;
 }
+
+// RFC 7693 keyed BLAKE2b-256 authenticator bound to the build-private random key
+// in native_state_build.hpp. Rejects any single-field or multi-field snapshot edit
+// without breaking cross-thread restore (cpu_threads is excluded from identity).
+class KeyedBlake2b256 {
+public:
+    explicit KeyedBlake2b256(const std::array<std::uint8_t, 32>& key) {
+        h_ = kIV;
+        h_[0] ^= 0x01010000ULL ^ (std::uint64_t{32} << 8) ^ std::uint64_t{32};
+        std::array<std::uint8_t, 128> key_block{};
+        std::copy(key.begin(), key.end(), key_block.begin());
+        update(key_block.data(), key_block.size());
+    }
+
+    void update(const void* data, std::size_t len) {
+        const auto* ptr = static_cast<const std::uint8_t*>(data);
+        while (len > 0) {
+            if (buf_len_ == 128) {
+                add_counter(128);
+                compress(buf_.data(), false);
+                buf_len_ = 0;
+            }
+            if (buf_len_ == 0 && len > 128) {
+                add_counter(128);
+                compress(ptr, false);
+                ptr += 128;
+                len -= 128;
+                continue;
+            }
+            const std::size_t take = std::min<std::size_t>(128 - buf_len_, len);
+            std::memcpy(buf_.data() + buf_len_, ptr, take);
+            buf_len_ += take;
+            ptr += take;
+            len -= take;
+        }
+    }
+
+    std::string finalize_hex() {
+        add_counter(buf_len_);
+        if (buf_len_ < 128) std::memset(buf_.data() + buf_len_, 0, 128 - buf_len_);
+        compress(buf_.data(), true);
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string hex(64, '0');
+        for (std::size_t i = 0; i < 4; ++i) {
+            std::uint64_t word = h_[i];
+            for (std::size_t b = 0; b < 8; ++b) {
+                const auto byte = static_cast<std::uint8_t>((word >> (8 * b)) & 0xffU);
+                hex[2 * (i * 8 + b) + 0] = kHex[byte >> 4];
+                hex[2 * (i * 8 + b) + 1] = kHex[byte & 0x0fU];
+            }
+        }
+        return hex;
+    }
+
+private:
+    static constexpr std::array<std::uint64_t, 8> kIV{
+        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
+    };
+    static constexpr std::uint8_t kSigma[10][16]{
+        { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15},
+        {14,10, 4, 8, 9,15,13, 6, 1,12, 0, 2,11, 7, 5, 3},
+        {11, 8,12, 0, 5, 2,15,13,10,14, 3, 6, 7, 1, 9, 4},
+        { 7, 9, 3, 1,13,12,11,14, 2, 6, 5,10, 4, 0,15, 8},
+        { 9, 0, 5, 7, 2, 4,10,15,14, 1,11,12, 6, 8, 3,13},
+        { 2,12, 6,10, 0,11, 8, 3, 4,13, 7, 5,15,14, 1, 9},
+        {12, 5, 1,15,14,13, 4,10, 0, 7, 6, 3, 9, 2, 8,11},
+        {13,11, 7,14,12, 1, 3, 9, 5, 0,15, 4, 8, 6, 2,10},
+        { 6,15,14, 9,11, 3, 0, 8,12, 2,13, 7, 1, 4,10, 5},
+        {10, 2, 8, 4, 7, 6, 1, 5,15,11, 9,14, 3,12,13, 0}
+    };
+
+    static std::uint64_t rotr64(std::uint64_t x, unsigned n) noexcept {
+        return (x >> n) | (x << (64U - n));
+    }
+    static std::uint64_t load64_le(const std::uint8_t* p) noexcept {
+        std::uint64_t v = 0;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
+    void add_counter(std::size_t inc) noexcept {
+        t0_ += static_cast<std::uint64_t>(inc);
+        if (t0_ < static_cast<std::uint64_t>(inc)) ++t1_;
+    }
+    void compress(const std::uint8_t* block, bool last) noexcept {
+        std::uint64_t m[16];
+        for (int i = 0; i < 16; ++i) m[i] = load64_le(block + 8 * i);
+        std::uint64_t v[16];
+        for (int i = 0; i < 8; ++i) { v[i] = h_[i]; v[i + 8] = kIV[i]; }
+        v[12] ^= t0_;
+        v[13] ^= t1_;
+        if (last) v[14] = ~v[14];
+        auto mix = [&](int a, int b, int c, int d, std::uint64_t x, std::uint64_t y) noexcept {
+            v[a] = v[a] + v[b] + x; v[d] = rotr64(v[d] ^ v[a], 32);
+            v[c] = v[c] + v[d];     v[b] = rotr64(v[b] ^ v[c], 24);
+            v[a] = v[a] + v[b] + y; v[d] = rotr64(v[d] ^ v[a], 16);
+            v[c] = v[c] + v[d];     v[b] = rotr64(v[b] ^ v[c], 63);
+        };
+        for (int r = 0; r < 12; ++r) {
+            const auto& s = kSigma[r % 10];
+            mix(0, 4,  8, 12, m[s[ 0]], m[s[ 1]]);
+            mix(1, 5,  9, 13, m[s[ 2]], m[s[ 3]]);
+            mix(2, 6, 10, 14, m[s[ 4]], m[s[ 5]]);
+            mix(3, 7, 11, 15, m[s[ 6]], m[s[ 7]]);
+            mix(0, 5, 10, 15, m[s[ 8]], m[s[ 9]]);
+            mix(1, 6, 11, 12, m[s[10]], m[s[11]]);
+            mix(2, 7,  8, 13, m[s[12]], m[s[13]]);
+            mix(3, 4,  9, 14, m[s[14]], m[s[15]]);
+        }
+        for (int i = 0; i < 8; ++i) h_[i] ^= v[i] ^ v[i + 8];
+    }
+
+    std::array<std::uint64_t, 8> h_{};
+    std::array<std::uint8_t, 128> buf_{};
+    std::size_t buf_len_ = 0;
+    std::uint64_t t0_ = 0, t1_ = 0;
+};
+
+std::array<std::uint8_t, 32> decode_seal_key() {
+    constexpr char kKeyHex[] = TPMSHX_STATE_SEAL_KEY;
+    auto nibble = [](char c) -> std::uint8_t {
+        if (c >= '0' && c <= '9') return static_cast<std::uint8_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<std::uint8_t>(10 + (c - 'a'));
+        if (c >= 'A' && c <= 'F') return static_cast<std::uint8_t>(10 + (c - 'A'));
+        return 0;
+    };
+    std::array<std::uint8_t, 32> key{};
+    for (std::size_t i = 0; i < 32; ++i) {
+        key[i] = static_cast<std::uint8_t>((nibble(kKeyHex[2 * i]) << 4) | nibble(kKeyHex[2 * i + 1]));
+    }
+    return key;
+}
+
+std::string compute_state_seal(const RunStateRecord& fields) {
+    std::vector<const RunStateField*> ordered;
+    ordered.reserve(fields.size());
+    for (const auto& f : fields) {
+        if (f.name != "seal") ordered.push_back(&f);
+    }
+    std::sort(ordered.begin(), ordered.end(),
+              [](const RunStateField* a, const RunStateField* b) { return a->name < b->name; });
+    KeyedBlake2b256 mac(decode_seal_key());
+    static constexpr char kDomain[] = "tpmshx.state.seal.v1";
+    mac.update(kDomain, sizeof(kDomain) - 1);
+    const std::uint64_t count = static_cast<std::uint64_t>(ordered.size());
+    mac.update(&count, sizeof(count));
+    for (const RunStateField* f : ordered) {
+        const std::uint64_t name_len = static_cast<std::uint64_t>(f->name.size());
+        const auto kind = static_cast<std::uint8_t>(f->value.index());
+        mac.update(&name_len, sizeof(name_len));
+        mac.update(f->name.data(), f->name.size());
+        mac.update(&kind, sizeof(kind));
+        std::visit([&](const auto& payload) {
+            using T = std::decay_t<decltype(payload)>;
+            const std::uint64_t len = static_cast<std::uint64_t>(payload.size());
+            mac.update(&len, sizeof(len));
+            if constexpr (std::is_same_v<T, std::string>) {
+                if (!payload.empty()) mac.update(payload.data(), payload.size());
+            } else {
+                if (!payload.empty()) mac.update(payload.data(), payload.size() * sizeof(typename T::value_type));
+            }
+        }, f->value);
+    }
+    return mac.finalize_hex();
+}
+
+bool seal_matches(const std::string& expected, const std::string& actual) noexcept {
+    if (expected.size() != actual.size()) return false;
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        diff |= static_cast<unsigned char>(expected[i] ^ actual[i]);
+    return diff == 0;
+}
 } // namespace
 
 RunStateRecord export_full_3d_state(const Full3DInput& input,const Full3DControl& control,const Full3DRunState& state) {
-    auto fields=identity(input,control);Writer{fields,""}("state",state);return fields;
+    auto fields=identity(input,control);Writer{fields,""}("state",state);
+    fields.push_back({"seal", compute_state_seal(fields)});
+    return fields;
 }
 namespace {
 template<class State,class Input,class Control>
@@ -498,6 +677,13 @@ State import_state(const Input& input,const Control& control,const RunStateRecor
         Reader reader{remaining,expected.name};
         if(reader.take()!=expected.value)throw std::invalid_argument("native state identity differs: "+expected.name);
     }
+    const auto seal_it = remaining.find("seal");
+    if (seal_it == remaining.end())
+        throw std::invalid_argument("native state integrity seal is missing");
+    const auto* saved_seal = std::get_if<std::string>(seal_it->second);
+    if (!saved_seal || !seal_matches(compute_state_seal(fields), *saved_seal))
+        throw std::invalid_argument("native state integrity seal differs");
+    remaining.erase(seal_it);
     State state;Reader{remaining,""}("state",state);
     if(!remaining.empty())throw std::invalid_argument("native state contains unknown fields");
     return state;
@@ -508,7 +694,9 @@ Full3DRunState import_full_3d_state(const Full3DInput& input,const Full3DControl
     return import_state<Full3DRunState>(input,control,fields);
 }
 RunStateRecord export_full_2d_state(const Full2DProblem& input,const Full2DControl& control,const Full2DRunState& state) {
-    auto fields=identity(input,control);Writer{fields,""}("state",state);return fields;
+    auto fields=identity(input,control);Writer{fields,""}("state",state);
+    fields.push_back({"seal", compute_state_seal(fields)});
+    return fields;
 }
 Full2DRunState import_full_2d_state(const Full2DProblem& input,const Full2DControl& control,const RunStateRecord& fields) {
     return import_state<Full2DRunState>(input,control,fields);

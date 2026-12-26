@@ -271,6 +271,12 @@ private:
             dp_ = (p_hi_ - p_lo_) / static_cast<double>(np_ - 1);
             inv_dp_ = 1. / dp_;
         }
+        // Certify that the entire padded interpolation box stays inside one
+        // single-phase region so no interpolated point can cross saturation,
+        // melting, triple, or critical boundaries.
+        if (!is_certified_single_phase_co2_box(fluid, t_lo_, t_hi_, p_lo_, p_hi_)) {
+            return false;
+        }
         return true;
     }
 

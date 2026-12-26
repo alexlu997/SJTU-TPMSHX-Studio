@@ -31,6 +31,7 @@ GmresPolicy gmres_policy_2d();
 struct GmresStepOutcome {
     Eigen::VectorXd delta;
     std::size_t krylov_steps = 0;
+    std::size_t rebuild_krylov_offset = 0;
     bool rebuilt_in_step = false;
     std::uint8_t rebuild_reason = 0;  // 0=none, 1=initial, 2=slow_prev, 3=mid_budget, 4=stagnation
     double true_residual = 0.;

@@ -172,12 +172,65 @@ void TransportProperties::check_water(const std::array<Values, 3>& t, const Valu
     for (std::size_t s = 0; s < 2; ++s) {
         if (side(s).fluid != Fluid::water) continue;
         const auto& pressure = s == 0 ? pa : pb;
+        const std::size_t n = t[s].size();
+        const bool local_p = (s == 0 || input.solve_b);
+        const double p_in = side(s).inlet_pressure;
+        if (n >= 256) {
+            // On subcritical liquid water (P < 22 MPa), Ice Ih melting T decreases
+            // monotonically with P and saturation T increases monotonically with P.
+            // Checking the bounding-box corners certifies every interior cell.
+            struct Box {
+                double t_min = std::numeric_limits<double>::infinity();
+                double t_max = -std::numeric_limits<double>::infinity();
+                double p_min = std::numeric_limits<double>::infinity();
+                double p_max = -std::numeric_limits<double>::infinity();
+                int ok = 1;
+            };
+            auto scan = [&](std::size_t lo, std::size_t hi) {
+                Box b;
+                const double* tp = t[s].data();
+                const double* pp = local_p ? pressure.data() : nullptr;
+                for (std::size_t p = lo; p < hi; ++p) {
+                    const double tv = tp[p];
+                    const double pv = pp ? pp[p] : p_in;
+                    if (!std::isfinite(tv) || !std::isfinite(pv) || tv <= 0. || pv <= 0.) {
+                        b.ok = 0;
+                        return b;
+                    }
+                    if (tv < b.t_min) b.t_min = tv;
+                    if (tv > b.t_max) b.t_max = tv;
+                    if (pv < b.p_min) b.p_min = pv;
+                    if (pv > b.p_max) b.p_max = pv;
+                }
+                return b;
+            };
+            const Box box = (pool.thread_count() > 1 && n >= 8192)
+                ? pool.parallel_reduce(0, n, 8192, Box{}, scan,
+                    [](const Box& a, const Box& b) {
+                        return Box{std::min(a.t_min, b.t_min), std::max(a.t_max, b.t_max),
+                                   std::min(a.p_min, b.p_min), std::max(a.p_max, b.p_max),
+                                   (a.ok && b.ok) ? 1 : 0};
+                    })
+                : scan(0, n);
+            if (box.ok && box.p_min > 1.0e3 && box.p_max < 22.0e6) {
+                bool box_valid = false;
+                try {
+                    evaluator.check_water(box.t_min, box.p_min);
+                    evaluator.check_water(box.t_max, box.p_min);
+                    evaluator.check_water(box.t_max, box.p_max);
+                    box_valid = true;
+                } catch (const WaterStateError&) {
+                    box_valid = false;
+                }
+                if (box_valid) continue;
+            }
+        }
         std::vector<std::exception_ptr> errors(pool.thread_count());
-        pool.parallel_for_chunks(0, t[s].size(), 8192, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
+        pool.parallel_for_chunks(0, n, 8192, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
             try {
                 PropertyEvaluator local;
                 for (std::size_t p = lo; p < hi; ++p)
-                    local.check_water(t[s][p], (s == 0 || input.solve_b) ? pressure[p] : side(s).inlet_pressure);
+                    local.check_water(t[s][p], local_p ? pressure[p] : p_in);
             } catch (...) {
                 errors[lane] = std::current_exception();
             }
