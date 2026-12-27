@@ -15,6 +15,13 @@ using Shape = std::array<std::size_t, 3>;
 using Coefficients = std::array<double, 2>;
 using Bounds = std::array<double, 2>;
 
+// Keep the order of operations of the calibrated geometry.
+inline double carrier(Topology topology, double sx, double cx, double sy, double cy, double sz, double cz) {
+    return topology == Topology::diamond
+        ? sx*sy*sz + sx*cy*cz + cx*sy*cz + cx*cy*sz
+        : sx*cy + sy*cz + sz*cx;
+}
+
 struct Calibration {
     Coefficients level_set, solid_tortuosity;
     double area_correction;

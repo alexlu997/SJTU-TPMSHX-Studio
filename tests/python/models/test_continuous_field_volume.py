@@ -160,3 +160,28 @@ def test_volume_requires_full_valid_xyz_controls():
         replace(field, ctrl_z=np.array([0., .05, .042]))
     with pytest.raises(ValueError, match='bounds'):
         replace(field, t_bounds=(.3, np.nan))
+
+
+@pytest.mark.parametrize("nz", [1, 3])
+def test_phase_volume_original_z_and_no_duplicate_depth(nz):
+    from tm1.physical_models.tpms_phase import from_control_field
+
+    i, j, k = np.indices((3, 4, nz))
+    fc = _field(7.0 + 0.02 * i + 0.01 * k, 0.55 + 0.01 * j)
+    plan = from_control_field(fc, (17, 9, 7))
+    assert plan.domain_mm == (182.0, 42.0, 42.0)
+    source = fc.evaluate_volume(3, 4, 5)
+    assert source[0].shape == (3, 4, 5)
+    assert plan.P[0, 0, -1, 2] > 30
+    assert (np.ptp(plan.L[0, 0]) > 1e-8) == (nz > 1)
+    with pytest.raises(ValueError, match="depth"):
+        from_control_field(fc, (17, 9, 7), depth_mm=42.0)
+
+
+def test_xy_field_broadcast_at_archived_3d_centers():
+    fc = from_decision_vector([6.0, 7.0, 0.3, 0.4], "Gyroid", 1.0, 0.02, 0.01, 2, 1)
+    xy = ([0.001, 0.007, 0.015], [0.002, 0.006])
+    for actual, expected in zip(fc.evaluate_box(*xy, [0.001, 0.003, 0.011]), fc.evaluate_axes(*xy)):
+        np.testing.assert_array_equal(actual, np.broadcast_to(expected[..., None], (3, 2, 3)))
+    with pytest.raises(ValueError):
+        fc.evaluate_box(*xy, [0.001, 0.001])

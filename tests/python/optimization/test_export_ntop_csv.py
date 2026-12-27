@@ -230,3 +230,24 @@ def test_historical_geometry_export_keeps_failure_verdict(tmp_path):
     result = export_pareto_row(str(path), 0, str(tmp_path / 'geometry'),
         config=ARCHIVED_GEOMETRY, Nx_export=4, Ny_export=4)
     assert result['source']['evaluation_status'] == status
+
+
+def test_streamed_vector_map_canonical_bytes_across_block_boundary(monkeypatch):
+    axes = tuple(np.linspace(0.0, span, n) for span, n in zip((8.0, 3.0, 2.0), (129, 19, 14)))
+    shape = tuple(map(len, axes))
+    f = np.arange(np.prod(shape), dtype=float).reshape(shape)
+    f[0, 0, 0] = -0.0
+    monkeypatch.setattr(np, "meshgrid", lambda *a, **kw: pytest.fail("full coordinate mesh"))
+    monkeypatch.setattr(np, "column_stack", lambda *a, **kw: pytest.fail("full table"))
+    blocks = list(export_ntop_csv.csv_blocks(axes, (f, -f, f + 0.1)))
+    assert len(blocks) == 2
+    data = b"".join(blocks)
+    assert b"\r" not in data and data.startswith(b"0,0,0,0,0,0.10000000000000001\n")
+    lines = data.splitlines()
+    for i in (1, 129, 32767, 32768, len(lines) - 1):
+        key = np.unravel_index(i, shape, order="F")
+        xyz = tuple(v[j] for j, v in zip(key, axes))
+        assert lines[i].decode() == ",".join("%.17g" % v for v in (*xyz, f[key], -f[key], f[key] + 0.1))
+    f[-1, -1, -1] = np.inf
+    with pytest.raises(ValueError):
+        list(export_ntop_csv.csv_blocks(axes, (f,)))

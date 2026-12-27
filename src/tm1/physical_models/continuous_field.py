@@ -95,6 +95,24 @@ class ContinuousFieldConfig:
             kx, ky = min(self.spline_order, self.ctrl_x.size - 1), min(self.spline_order, self.ctrl_y.size - 1)
             self._L_spline = _native_continuous.XYFit(self.ctrl_x, self.ctrl_y, self.L_ctrl, kx, ky)
             self._t_spline = _native_continuous.XYFit(self.ctrl_x, self.ctrl_y, self.t_ctrl, kx, ky)
+    def evaluate_box(self, *coordinates):
+        """Extend XY controls along z. Use the original control domain in meters."""
+        if len(coordinates) == 3 and self.ctrl_z is None:
+            z = np.asarray(reject_boolean(coordinates[2]), dtype=float)
+            if z.ndim != 1 or not z.size or not np.isfinite(z).all() or z[0] < 0 or np.any(np.diff(z) <= 0):
+                raise ValueError('invalid extrusion axis')
+            return tuple(np.broadcast_to(v[..., None], (*v.shape, len(z)))
+                         for v in self.evaluate_axes(*coordinates[:2]))
+        return self.evaluate_axes(*coordinates)
+
+    def spline_coefficients(self, name):
+        """Return the knots in meters and the unclipped B-spline coefficients."""
+        if name not in ('L', 't'):
+            raise ValueError('unknown control field')
+        axes = (self.ctrl_x, self.ctrl_y) + (() if self.ctrl_z is None else (self.ctrl_z,))
+        return _native_continuous.coefficients(axes, getattr(self, name + '_ctrl'), self.spline_order,
+                                               getattr(self, '_' + name + '_spline', None))
+
     def evaluate_grid(self, Nx: int, Ny: int, dx_arr: Optional[np.ndarray] = None,
                       dy_arr: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
         if self.ctrl_z is not None: raise ValueError('use evaluate_volume for a three-dimensional control field')
@@ -139,3 +157,27 @@ def uniform_field(L_mm: float, t_mm: float, tpms_type: str, k_s: float, L_domain
         L_ctrl=np.full((n_ctrl_x, n_ctrl_y), reject_boolean(L_mm), dtype=np.float64),
         t_ctrl=np.full((n_ctrl_x, n_ctrl_y), reject_boolean(t_mm), dtype=np.float64),
         tpms_type=tpms_type, k_s=k_s, L_domain=L_domain, H_domain=H_domain)
+
+def bernstein_pieces(field, name):
+    """Split the native B-spline at each interior knot. Return span axes, then local axes."""
+    knots, coeff = field.spline_coefficients(name)
+    degrees = tuple(min(field.spline_order, n-1) for n in coeff.shape)
+    breaks = []
+    for axis, (t, p) in enumerate(zip(knots, degrees)):
+        if p == 0:
+            length = (field.L_domain, field.H_domain, field.Lz_domain)[axis]
+            breaks.append(np.array([0., length*1000]))
+            coeff = np.expand_dims(coeff, -1)
+            continue
+        from scipy.interpolate import BSpline
+        edges, multiplicity = np.unique(t, return_counts=True)
+        breaks.append(edges*1000)
+        spline = BSpline(t, np.moveaxis(coeff, axis, 0), p)
+        for knot, mult in zip(edges[1:-1], multiplicity[1:-1]):
+            if mult < p:
+                spline = spline.insert_knot(knot, p-int(mult))
+        index = np.arange(len(edges)-1)[:, None]*p + np.arange(p+1)
+        coeff = np.moveaxis(spline.c[index], (0, 1), (axis, -1))
+    if not np.isfinite(coeff).all():
+        raise ValueError('invalid spline coefficients')
+    return tuple(breaks), coeff

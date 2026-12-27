@@ -26,6 +26,7 @@ def lattice_cell_size(L_mm) -> tuple[float | None, str | None]:
 def signed_wall_grid(
     tpms_type: str, L_mm, box_mm, sample_counts, t_mm, delta=0.,
 ) -> tuple[dict[str, np.ndarray] | None, str | None]:
+    """Use the calibrated tm1_threshold_v1 geometry on a uniform period."""
     cell, reason = lattice_cell_size(L_mm)
     if reason is not None:
         return None, reason

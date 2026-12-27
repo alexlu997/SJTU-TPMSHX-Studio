@@ -10,6 +10,7 @@ public:
     XYFit(const double* x, std::size_t nx, const double* y, std::size_t ny,
           const double* values, std::size_t count, int degree_x, int degree_y);
     ~XYFit();
+    std::vector<Values> coefficients() const;
     XYFit(const XYFit&) = delete;
     XYFit& operator=(const XYFit&) = delete;
     Values sample(const double* current_values, std::size_t current_count,
@@ -20,6 +21,8 @@ private:
     std::unique_ptr<State> state_;
 };
 
+Values tensor_knots(const double* axis, std::size_t n, int order);
+Values axis_coefficients(const double* axis, std::size_t n, int order, const double* values, std::size_t count);
 Values sample_tensor(std::size_t dimension, const std::size_t* control_counts,
     const double* const* control_axes, const double* values, std::size_t value_count,
     int order, const std::size_t* sample_counts, const double* const* sample_axes,

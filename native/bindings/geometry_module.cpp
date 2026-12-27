@@ -21,6 +21,8 @@
 #include "tpmshx/geometry.hpp"
 #include "tpmshx/grid.hpp"
 #include "tpmshx/lattice_surface.hpp"
+#include "tpmshx/phase_wall.hpp"
+#include "tpmshx/lattice_qc.hpp"
 #include "tpmshx/zones.hpp"
 #include "../geometry/field_continuous.hpp"
 #include "../geometry/field_sigmoid.hpp"
@@ -569,7 +571,76 @@ void bind_fields(nb::module_& module) {
     }, "x"_a.noconvert(), "lower"_a, "upper"_a, "out"_a.noconvert());
 }
 
+using StopFlag = std::atomic<bool>;
+using Masks = nb::ndarray<nb::numpy, const std::uint8_t, nb::c_contig, nb::device::cpu>;
+using Maps = std::array<Input,4>;
+using Parameters = std::array<double,7>;
+
+g::PhaseGridView phase_view(std::uint32_t code, const g::Shape& shape, const g::Point& box,
+                            const Maps& maps, const Parameters& a, int k) {
+    return {topology(code),shape,box,view(field_input(maps[0])),view(field_input(maps[1])),
+            view(field_input(maps[2])),view(field_input(maps[3])),a[0],a[1],a[2],a[3],a[4],a[5],a[6],k};
+}
+
+void bind_phase(nb::module_& module) {
+    module.attr("PHASE_INTERFACE_VERSION") = 2;
+    nb::class_<StopFlag>(module,"PhaseCancel")
+        .def(nb::init<bool>())
+        .def("cancel",[](StopFlag& flag) { flag.store(true); })
+        .def("cancelled",[](const StopFlag& flag) { return flag.load(); });
+    module.def("phase_sample",[](std::uint32_t code, const g::Shape& shape, const g::Point& box,
+            const Maps& maps, const Parameters& params, int k, const Input& xyz, const Output& out,
+            std::size_t columns, std::size_t threads, const StopFlag& stop) {
+        const auto grid = phase_view(code,shape,box,maps,params,k);
+        const auto points = view(field_input(xyz));
+        const auto output = view(out);
+        return call<Family::geometry>([&] {
+            if (reinterpret_cast<std::uintptr_t>(output.data)%alignof(double))
+                throw std::invalid_argument("unaligned phase result");
+            g::sample_phase(grid,points,output,columns,threads,&stop);
+        });
+    }, "code"_a, "shape"_a, "box"_a, "maps"_a.noconvert(), "parameters"_a, "k"_a,
+       "xyz"_a.noconvert(), "out"_a.noconvert(), "columns"_a, "threads"_a, "stop"_a);
+    module.def("phase_surface",[](std::uint32_t code, const g::Shape& shape, const g::Point& box,
+            const Maps& maps, const Parameters& params, int k, const g::Shape& samples,
+            std::uint32_t phase, const std::array<std::size_t,6>& limits, const StopFlag& stop) {
+        const auto grid = phase_view(code,shape,box,maps,params,k);
+        g::LatticeSurface surface;
+        auto status = call<Family::geometry>([&] {
+            surface = g::extract_phase_surface(grid,samples,lattice_phase(phase),
+                {limits[0],limits[1],limits[2],limits[3],limits[4],limits[5]},&stop);
+        });
+        if (nb::cast<int>(status[0])) return status;
+        auto pos = take_vec_n3<float>(std::move(surface.positions),surface.vertex_count);
+        auto normals = take_vec_n3<float>(std::move(surface.normals),surface.vertex_count);
+        auto indices = take_vec_n3<std::uint32_t>(std::move(surface.indices),surface.triangle_count);
+        return nb::make_tuple(0,"",nb::make_tuple(pos,normals,indices));
+    }, "code"_a, "shape"_a, "box"_a, "maps"_a.noconvert(), "parameters"_a, "k"_a,
+       "samples"_a, "phase"_a, "limits"_a, "stop"_a);
+    nb::class_<g::Connectivity>(module,"Connectivity")
+        .def(nb::init<g::Shape,g::Shape,std::size_t>())
+        .def("push",[](g::Connectivity& scan, const Masks& masks, const Input& area) {
+            const ArrayView<const std::uint8_t> data{masks.data(),masks.size()};
+            const auto openings = view(field_input(area));
+            nb::gil_scoped_release release;
+            scan.push(data,openings);
+        }, "mask"_a.noconvert(),"area"_a.noconvert())
+        .def("finish",&g::Connectivity::finish,nb::call_guard<nb::gil_scoped_release>());
+    module.def("xy_coefficients",&f::XYFit::coefficients,nb::call_guard<nb::gil_scoped_release>());
+    module.def("tensor_knots",[](const Input& axis, int order) {
+        const auto nodes = view(field_input(axis));
+        nb::gil_scoped_release release;
+        return f::tensor_knots(nodes.data,nodes.size,order);
+    });
+    module.def("axis_coefficients",[](const Input& axis, int order, const Input& vals) {
+        const auto nodes = view(field_input(axis)), data = view(field_input(vals));
+        nb::gil_scoped_release release;
+        return f::axis_coefficients(nodes.data,nodes.size,order,data.data,data.size);
+    });
+}
+
 void bind_geometry(nb::module_& module) {
+    bind_phase(module);
     module.attr("INTERFACE_VERSION") = 5;
     module.attr("BUILD_ID") = TPMSHX_BINDING_BUILD_ID;
     bind_cells(module);

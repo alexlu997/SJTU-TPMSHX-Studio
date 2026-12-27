@@ -1,5 +1,6 @@
 #include "tpmshx/lattice_surface.hpp"
 #include "marching_cubes.hpp"
+#include "tpmshx/phase_wall.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -447,7 +448,47 @@ std::vector<float> build_cap_volume(
     return vol;
 }
 
+LatticeSurface extract_walls(
+    const Point& box_mm, const Shape& sample_shape, LatticePhase phase,
+    LatticeSurfaceLimits limits, const std::atomic<bool>* cancel,
+    std::unique_ptr<double[]> phi, std::unique_ptr<double[]> lower, std::unique_ptr<double[]> upper,
+    std::size_t phase_bytes = 0);
+
 }  // namespace
+
+LatticeSurface extract_phase_surface(const PhaseGridView& grid, const Shape& shape,
+        LatticePhase phase, LatticeSurfaceLimits limits, const std::atomic<bool>* cancel) {
+    check_cancel(cancel);
+    grid.validate();
+    const auto n = checked_sample_count(shape, std::min<std::size_t>(limits.max_sample_points, 4'000'000));
+    if (limits.max_vertices > 2'500'000 || limits.max_triangles > 4'000'000 ||
+        limits.max_raw_vertices > 5'000'000 || limits.max_raw_triangles > 8'000'000 ||
+        limits.max_threads == 0 || limits.max_threads > 8)
+        throw std::length_error("phase mesh exceeds the geometry limit");
+    std::unique_ptr<double[]> low(new double[n]), high(new double[n]);
+    {
+        ThreadPool pool(n >= 4096 ? limits.max_threads : 1);
+        pool.parallel_for(0,n,1024,[&](std::size_t begin, std::size_t end) {
+            for (auto i = begin; i < end; ++i) {
+                if (i%256 == 0) check_cancel(cancel);
+                const Shape index{i/(shape[1]*shape[2]),i/shape[2]%shape[1],i%shape[2]};
+                Point x{};
+                for (int a = 0; a < 3; ++a) x[a] = index[a]+1 == shape[a] ? grid.box[a] :
+                    static_cast<double>(index[a])*(grid.box[a]/static_cast<double>(shape[a]-1));
+                const auto w = wall_at(grid,x);
+                if (!w.resolved || !(w.low() > w.high()) || !std::isfinite(w.low()+w.high()))
+                    throw std::invalid_argument("unresolved normal offset at the sampled wall");
+                low[i] = w.low();
+                high[i] = w.high();
+            }
+        });
+    }
+    // Keep a single raw mesh and weld table while the phase plan is resident.
+    limits.max_threads = 1;
+    const auto bytes = (grid.phase.size+grid.jacobian.size+grid.cell.size+grid.wall.size+
+                        grid.shape[0]+grid.shape[1]+grid.shape[2])*sizeof(double);
+    return extract_walls(grid.box,shape,phase,limits,cancel,nullptr,std::move(low),std::move(high),bytes);
+}
 
 LatticeSurface extract_lattice_surface(
     Topology topology,
@@ -469,6 +510,19 @@ LatticeSurface extract_lattice_surface(
                      {phi.get(), count}, {lower.get(), count}, {upper.get(), count}, limits.max_threads);
     check_cancel(cancel);
 
+    return extract_walls(box_mm,sample_shape,phase,limits,cancel,
+                         std::move(phi),std::move(lower),std::move(upper));
+}
+
+namespace {
+LatticeSurface extract_walls(
+    const Point& box_mm, const Shape& sample_shape, LatticePhase phase,
+    LatticeSurfaceLimits limits, const std::atomic<bool>* cancel,
+    std::unique_ptr<double[]> phi, std::unique_ptr<double[]> lower, std::unique_ptr<double[]> upper,
+    std::size_t phase_bytes) {
+    const auto count = checked_sample_count(sample_shape, limits.max_sample_points);
+    auto low = [&](std::size_t i) { return phi ? phi[i]-lower[i] : lower[i]; };
+    auto high = [&](std::size_t i) { return phi ? phi[i]-upper[i] : upper[i]; };
     const auto workers = count >= 65536 ? std::min<std::size_t>(limits.max_threads, 8) : 1;
     ThreadPool pool(workers);
     struct Range {
@@ -479,8 +533,8 @@ LatticeSurface extract_lattice_surface(
         [&](std::size_t lo, std::size_t hi) {
             Range local;
             for (std::size_t i = lo; i < hi; ++i) {
-                local.maximum = std::max(local.maximum, std::max(std::fabs(phi[i] - lower[i]), std::fabs(phi[i] - upper[i])));
-                const double gap = upper[i] - lower[i];
+                local.maximum = std::max(local.maximum, std::max(std::fabs(low(i)), std::fabs(high(i))));
+                const double gap = phi ? upper[i] - lower[i] : lower[i] - upper[i];
                 if (gap > 0.) local.min_gap = std::min(local.min_gap, gap);
             }
             return local;
@@ -490,9 +544,9 @@ LatticeSurface extract_lattice_surface(
     std::vector<float> f_high(phase == LatticePhase::fluid_a ? 0 : count);
     pool.parallel_for(0, count, 16384, [&](std::size_t lo, std::size_t hi) {
         if (!f_low.empty())
-            for (std::size_t i = lo; i < hi; ++i) f_low[i] = perturb_near_zero(phi[i] - lower[i], eps);
+            for (std::size_t i = lo; i < hi; ++i) f_low[i] = perturb_near_zero(low(i), eps);
         if (!f_high.empty())
-            for (std::size_t i = lo; i < hi; ++i) f_high[i] = perturb_near_zero(phi[i] - upper[i], eps);
+            for (std::size_t i = lo; i < hi; ++i) f_high[i] = perturb_near_zero(high(i), eps);
     });
     // Release double-precision scratch buffers before running Marching Cubes.
     phi.reset();
@@ -523,9 +577,22 @@ LatticeSurface extract_lattice_surface(
         if (raw_v_used >= raw_v_cap || raw_t_used >= raw_t_cap) {
             throw std::length_error("marching cubes raw vertex or triangle budget exhausted");
         }
+        constexpr std::size_t working_limit = 768u*1024*1024;
+        std::size_t fixed = 0;
+        if (phase_bytes) {
+            // Include output growth, both fields, cap storage and allocator overhead.
+            fixed = phase_bytes + 8*count + 4*sh[0]*sh[1]*sh[2] +
+                    36*limits.max_vertices + 24*limits.max_triangles + (16u << 20);
+            const auto rolling_layers = 32*sh[1]*sh[2];
+            if (fixed+rolling_layers+36*(raw_v_cap-raw_v_used+raw_t_cap-raw_t_used) > working_limit)
+                throw std::length_error("phase mesh workspace exceeds 768 MiB");
+        }
         const marching_cubes::MeshBounds bounds{raw_v_cap - raw_v_used, raw_t_cap - raw_t_used, cancel};
         TPMSHX_TIMER(geometry_mc);
         auto raw = marching_cubes::mesh_bounded(vol.data(), sh[0], sh[1], sh[2], 0.0, bounds);
+        if (phase_bytes && fixed+12*(raw.vertices.capacity()+raw.faces.capacity())+
+                72*raw.vertices.size()+12*raw.faces.size() > working_limit)
+            throw std::length_error("phase mesh weld workspace exceeds 768 MiB");
         raw_v_used += raw.vertices.size();
         raw_t_used += raw.faces.size();
         return raw;
@@ -622,4 +689,5 @@ LatticeSurface extract_lattice_surface(
     return out;
 }
 
+}  // namespace
 }  // namespace tpmshx::geometry

@@ -3,6 +3,8 @@
 #include "tpmshx/geometry.hpp"
 #include "tpmshx/grid.hpp"
 #include "tpmshx/lattice_surface.hpp"
+#include "tpmshx/phase_wall.hpp"
+#include "tpmshx/lattice_qc.hpp"
 #include "tpmshx/model_coefficients.hpp"
 #include "tpmshx/zones.hpp"
 #include "../../native/geometry/field_continuous.hpp"
@@ -662,6 +664,41 @@ void check_lattice_surface() {
     }, "cancelled extraction was not stopped");
 }
 
+void check_phase_wall() {
+    const double k = 2.*std::acos(-1.)/7.;
+    const std::vector<double> p(24), j(72), cells(8,7.), walls(8,.6);
+    for (auto kind : {Topology::diamond, Topology::gyroid}) {
+        g::PhaseGridView grid{kind,{2,2,2},{7.,7.,7.},view(p),view(j),view(cells),view(walls),
+                              0.,.6,.6,k*1.e-8,3.*k,k,.6,12};
+        grid.validate();
+        for (double sign : {-1.,1.}) {
+            const double a = 3.5+sign*.3/std::sqrt(3.);
+            const auto w = g::wall_at(grid, {a,a,a});
+            check(w.resolved && std::abs(std::abs(w.distance)-.3) < 1.e-12,
+                  "normal offset changed on the diagonal");
+            check(std::abs(w.low()-w.high()-.6)<1.e-14,"normal wall gap");
+        }
+        auto mesh = g::extract_phase_surface(grid,{13,13,13},g::LatticePhase::solid);
+        check(mesh.triangle_count > 0 && mesh.vertex_count > 0,"empty phase surface");
+        rejects<std::length_error>([&] {
+            g::extract_phase_surface(grid,{13,13,13},g::LatticePhase::solid,{5000,4000,4000,64,64});
+        }, "phase surface ignored the combined raw quota");
+        std::atomic<bool> stop{true};
+        rejects<std::runtime_error>([&] {
+            g::extract_phase_surface(grid,{13,13,13},g::LatticePhase::fluid_b,{},&stop);
+        }, "phase surface ignored cancellation");
+        grid.iterations = 5;
+        rejects<std::invalid_argument>([&] { grid.validate(); },"invalid projection count accepted");
+    }
+    const std::uint8_t plane0[]{0,2,2,2}, plane1[]{2,2,2,1};
+    g::Connectivity scan({2,2,2},{0,1,2},1024*1024);
+    scan.push({plane0,4},{nullptr,0});
+    scan.push({plane1,4},{nullptr,0});
+    for (const auto& row : scan.finish()) if (row[1]==3 && row[2]==-1) {
+        check(row[6]==(row[0]==6 ? 0. : 1.),"diagonal void leak test failed");
+    }
+}
+
 int main() {
     try {
         const g::PhiIndex index({2, 2, 2}, {0., 1., 1., 1., 1., 1., 1., 2.});
@@ -701,6 +738,7 @@ int main() {
         check_gaussian();
         check_fields();
         check_lattice_surface();
+        check_phase_wall();
         std::cout << "geometry kernel checks passed\n";
         return 0;
     } catch (const std::exception& error) {
