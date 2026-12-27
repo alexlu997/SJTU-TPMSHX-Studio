@@ -326,6 +326,8 @@ def open_result_fields(
             key: parameters[key] for key in ('tpms_type', 'delta_levelset')
             if isinstance(parameters, Mapping) and isinstance(parameters.get(key), (str, int, float))
         }
+        if isinstance(parameters, Mapping) and isinstance(parameters.get('desktop_hx_v1'), bool):
+            geometry['desktop_hx_v1'] = parameters['desktop_hx_v1']
         design_specs = {}
         design = header.metadata.get('design_fields')
         if isinstance(design, Mapping):

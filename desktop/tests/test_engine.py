@@ -347,7 +347,7 @@ def reference_mesh(cfg, topology, phase, saved, sample_shape=None):
     return mesh, domain, centers
 
 
-@pytest.mark.parametrize('layout,topology,delta', [('XY', 'Gyroid', 0.01), ('XYZ', 'Diamond', -0.01)])
+@pytest.mark.parametrize('layout,topology,delta', [('', 'Gyroid', 0.0), ('XY', 'Gyroid', 0.01), ('XYZ', 'Diamond', -0.01)])
 def test_graded_mesh_blocks(tmp_path, layout, topology, delta):
     from tests.python.worker.test_desktop_hx_matrix import cfg
 
