@@ -1011,3 +1011,16 @@ def test_projection_uses_independent_audited_layers(monkeypatch):
         )
         assert flags[name]["formal_eligible"] is False and not flags[name]["front"]
     assert not view["front_order"] and not view["verified_order"]
+
+
+def test_study_security_relative_windows_reserved_fallback(monkeypatch):
+    from tm1.applications.worker import study_security
+
+    monkeypatch.setattr(study_security.os, "name", "nt")
+    monkeypatch.delattr(study_security.os.path, "isreserved", raising=False)
+    assert study_security.relative("optimization.json") == Path("optimization.json")
+    assert study_security.relative("trials/0001/run.json") == Path("trials/0001/run.json")
+    for bad in ("CON", "nul.txt", "sub/COM1", "sub/LPT\xb9.json", "CONIN$", "a<b", "a\x01b"):
+        with pytest.raises(ProtocolError) as err:
+            study_security.relative(bad)
+        assert err.value.data["code"] == "study.path_denied"

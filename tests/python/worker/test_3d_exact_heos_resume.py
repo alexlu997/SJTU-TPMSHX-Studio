@@ -581,15 +581,17 @@ def test_step1_dual_anchor_self_snapshot_resume(monkeypatch, tmp_path, shape, ts
             ), ckpt_path)
             reloaded = stage.stage_capture.state_dict(load_solver_checkpoint(ckpt_path).native_state)
 
+            base_threads = int(params[4])
+            target_sequence = tuple(dict.fromkeys((base_threads, 16, 8, 1)))
             for source in (saved, reloaded):
-                for target_threads in (16, 8, 1):
+                for target_threads in target_sequence:
                     with closing(typ(*params[:4], target_threads, *params[5:-1], source)) as moved:
                         assert moved.phase == 8
                         if run_to_end:
                             moved.drive()
                             cap = moved.take_result(False)
                             assert cap['converged']
-                            if target_threads == 16:
+                            if target_threads == base_threads:
                                 _compare_capture(ref_cap, cap)
                             else:
                                 np.testing.assert_allclose(cap['duty'], ref_cap['duty'], rtol=1e-5, atol=1e-5)

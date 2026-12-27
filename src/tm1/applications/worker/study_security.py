@@ -37,6 +37,26 @@ def read(path, limit=32 * 1024**2):
     return data
 
 
+_WIN_RESERVED_CHARS = frozenset(
+    {chr(i) for i in range(32)} | {'"', "*", ":", "<", ">", "?", "|", "/", "\\"}
+)
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{c}" for c in "123456789\xb9\xb2\xb3"}
+    | {f"LPT{c}" for c in "123456789\xb9\xb2\xb3"}
+)
+
+
+def _is_reserved_windows_name(part):
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(part)
+    if part[-1:] in (".", " "):
+        return part not in (".", "..")
+    if _WIN_RESERVED_CHARS.intersection(part):
+        return True
+    return part.partition(".")[0].rstrip(" ").upper() in _WIN_RESERVED_NAMES
+
+
 def relative(name):
     if (
         not isinstance(name, str)
@@ -45,7 +65,7 @@ def relative(name):
         or any(
             x in ("", ".", "..")
             or x.rstrip(" .") != x
-            or (os.name == "nt" and os.path.isreserved(x))
+            or (os.name == "nt" and _is_reserved_windows_name(x))
             for x in name.replace("\\", "/").split("/")
         )
     ):
