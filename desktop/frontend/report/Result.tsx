@@ -145,7 +145,7 @@ export function Result({binding,job,view,control,entries,proof,evidence,focus,se
       <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-P_in_B':undefined}><span>B 入口压力</span><strong>{pressure(proof.inlets.B.P_in_Pa)}</strong></div>
     </div>}
     {showH30&&h30MetricKeys.some(k=>k in m)&&<>
-      {isCrossFlowDirs(proof?.ports?.A?.dir,proof?.ports?.B?.dir)&&<p className="h30-basis-note">叉流按逆流端差计算，未作叉流修正（LMTD、UA、U、NTU 均为逆流基准表观值）。</p>}
+      {isCrossFlowDirs((proof?.ports??f.ports)?.A?.dir,(proof?.ports??f.ports)?.B?.dir)&&<p className="h30-basis-note">叉流按逆流端差计算，未作叉流修正（LMTD、UA、U、NTU 均为逆流基准表观值）。</p>}
       <div className="rp-facts rp-h30-grid">
       {h30MetricKeys.map(k=>{
         const v=m[k]

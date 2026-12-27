@@ -229,8 +229,14 @@ test('H30 metrics format cleanly without percent signs and compute baseline-rela
   assert.match(html,/id="fact-10-0-UA"/)
   assert.match(html,/id="fact-10-0-h_v_A"/)
   assert.match(html,/id="fact-10-0-h_A_A"/)
-  // P2-N02: cross-flow basis note appears for dir 0/3 runs.
+  // P2-N02: cross-flow basis note appears for dir 0/3 runs, including single verified point without PEC table.
   assert.match(html,/叉流按逆流端差计算，未作叉流修正/)
+  const singleView=structuredClone(checked)
+  singleView.points=singleView.points.map((p,idx)=>idx===0?p:{index:p.index,position:p.position,status:'pending'})
+  const singleHtml=renderToStaticMarkup(createElement(SweepCharts,{view:singleView,flow:{},sources:sH30,preferences:new Map([['batch',{mode:'trend',metric:'Q',side:'A'}]])}))
+  assert.doesNotMatch(singleHtml,/data-pec-baseline/)
+  assert.match(singleHtml,/id="fact-10-0-UA"/)
+  assert.match(singleHtml,/叉流按逆流端差计算，未作叉流修正/)
   // P2-F03: selected PEC baseline is placed first when included in compare selection.
   const pts=checked.points.filter(p=>p.status==='verified')
   assert.deepEqual(orderComparePoints(pts,[pts[0].index,pts[2].index],pts[2]).map(p=>p.index),[pts[2].index,pts[0].index])

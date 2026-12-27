@@ -218,7 +218,7 @@ fn quoted(msg: &Value, sets: &HashMap<u64, Value>, event_seq: u64) -> Reply<Stri
     if passage(&raw_probe) == HIDDEN {
         return Ok(HIDDEN.into());
     }
-    let clean: String = stitched.chars().take(1200).collect();
+    let clean = stitched;
     if clean.starts_with(['=', '+', '-']) {
         Ok(format!("’{clean}"))
     } else {
@@ -1234,6 +1234,28 @@ mod tests {
             {"text":"路径 /tmp/secret "},{"reference":{"seq":3,"column":0,"metric":"U","fact_set_id":"set"}}
         ]});
         assert_eq!(quoted(&bad_raw, &sets, 4).unwrap(), HIDDEN);
+        // P1-E02: verified numbers near/past 1200 chars must never be truncated mid-number.
+        let set_long = json!({"id":"set","runs":[{"number":1,"metrics":{
+            "Q":{"value":2801.7457671470206_f64,"unit":"W","status":"available"},
+            "U":{"value":817.329803_f64,"unit":"W/(m2 K)","status":"available"}
+        }}]});
+        let sets_long = HashMap::from([(2, set_long)]);
+        let long_msg = json!({"text":"","segments":[
+            {"reference":{"seq":2,"column":0,"metric":"Q","fact_set_id":"set"}},
+            {"text":format!("{}回值", "计算记录。".repeat(232))},
+            {"reference":{"seq":2,"column":0,"metric":"Q","fact_set_id":"set"}},
+            {"text":"，传热系数"},
+            {"reference":{"seq":2,"column":0,"metric":"U","fact_set_id":"set"}},
+            {"text":"。"}
+        ]});
+        let long_rendered = quoted(&long_msg, &sets_long, 3).unwrap();
+        assert_eq!(
+            long_rendered
+                .matches("〔#1 · Q 2801.7457671470206 W〕")
+                .count(),
+            2
+        );
+        assert!(long_rendered.contains("〔#1 · U 817.329803 W/(m2 K)〕"));
         assert!(quoted(&message, &sets, 3).is_err());
         message["segments"][1]["reference"]["fact_set_id"] = json!("other");
         assert!(quoted(&message, &sets, 4).is_err());

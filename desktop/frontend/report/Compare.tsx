@@ -100,7 +100,9 @@ export function Compare({set,narrow,focus,checked,inspect,compare,retry}:Props){
       <button className="fact-more" aria-expanded={more} onClick={()=>expand(!more)}>{more?'收起入口参数':'展开入口参数'}</button>
       {hasH30&&<button className="fact-more" data-h30-toggle aria-expanded={showH30} onClick={()=>toggleH30(!showH30)}>{showH30?'收起工程指标':'展开工程指标（H30）'}</button>}
     </div>
-    {diff&&<span className="diff-note">Δ 为各列减去基准 #{runs[0].number}{hasPec?'；PEC = (Nu/Nu₀)/(fD/fD₀)^(1/3)':''}{showH30&&runs.some(r=>isCrossFlowDirs(r.ports?.A?.dir,r.ports?.B?.dir))?'；含叉流工况，LMTD/UA/U/NTU 按逆流端差计算未作叉流修正':''}。多项工况同时变化时，不能归因于单一因素。</span>}
+    {showH30&&hasH30&&runs.some(r=>isCrossFlowDirs(r.ports?.A?.dir,r.ports?.B?.dir))&&
+      <p className="h30-basis-note">叉流按逆流端差计算，未作叉流修正（LMTD、UA、U、NTU 均为逆流基准表观值）。</p>}
+    {diff&&<span className="diff-note">Δ 为各列减去基准 #{runs[0].number}{hasPec?'；PEC = (Nu/Nu₀)/(fD/fD₀)^(1/3)':''}。多项工况同时变化时，不能归因于单一因素。</span>}
     {extra.map(v=><p key={v}>{v}</p>)}
     <Figures set={set} target={target} choose={choose}/>
   </section>

@@ -197,7 +197,7 @@ class _Evidence:
         version = _read(value, 'version', '')
         version_out = version if isinstance(version, str) else ''
         dim_raw = _read(value, 'dimension', 0)
-        dim_out = dim_raw if type(dim_raw) is int else 0
+        dim_out = dim_raw if (type(dim_raw) is int and dim_raw in (2, 3)) else 0
         sides_in = _read(value, 'sides', None)
         sides_out = {}
         if isinstance(sides_in, Mapping):
@@ -219,7 +219,7 @@ class _Evidence:
                 if not isinstance(row, Mapping):
                     raise TypeError(f'engineering_evidence.sides.{s} must be a mapping')
                 dir_raw = _read(row, 'direction', None)
-                packed = {'direction': dir_raw if type(dir_raw) is int else -1}
+                packed = {'direction': dir_raw if (type(dir_raw) is int and 0 <= dir_raw < 6) else -1}
                 for k in num_keys:
                     packed[k] = self.number(_read(row, k, None))
                 for flag_key in ('ref_properties_valid', 'max_enthalpy_valid'):

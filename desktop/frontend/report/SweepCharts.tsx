@@ -259,6 +259,8 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
                   const m=resolveFact(source,{...s.source,metric})
                   return m&&<p key={metric} tabIndex={-1} id={'fact-'+s.source.seq+'-0-'+metric}>{h30MetricName[metric]} {formatMetric(m,metric)}</p>
                 })}
+                {isCrossFlowDirs(source.runs[0]?.ports?.A?.dir,source.runs[0]?.ports?.B?.dir)&&h30MetricKeys.some(k=>resolveFact(source,{...s.source,metric:k}))&&
+                  <p className="h30-basis-note">叉流按逆流端差计算，未作叉流修正。</p>}
                 {s.changed_factors.map((v,i)=><p key={i}>{v}</p>)}
               </details>
               <button data-inspect-sweep={index} disabled={disabled||!inspect||saving} onClick={()=>inspect?.(view,index)}>查看原件</button>

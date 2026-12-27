@@ -42,7 +42,7 @@ export type Accepted={job:Job&{number:number};request_id:string;hash:string;prop
 export type Answer=Card|SweepCard|Accepted|{text:string;hash:string;memory_warning?:string}|{hash:string;compaction:CompactionData;stats:ContextStats}|{hash:string;runtime:SweepRuntimeSnapshot}
 export type Facts=Reference&{
   format:'RunFacts/v1';result_id:string;result_sha256:string;state:'completed'
-  metrics:Record<string,Metric>;eligibility:'eligible'|'rejected'|'unverified'
+  metrics:Record<string,Metric>;ports?:Record<'A'|'B',{dir?:number}>;eligibility:'eligible'|'rejected'|'unverified'
   converged:boolean|null;physics_ok:boolean|null;applicability_ok:boolean|null
   nu_only_applicability:boolean;reasons:string[];diagnostics:string[];actual_shape:number[];dimension:2|3
 }

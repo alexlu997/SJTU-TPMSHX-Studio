@@ -174,9 +174,11 @@ def test_h30_missing_max_enthalpy_and_effectiveness_upper_bound():
     ('string_false_ref', ('Nu_A', 'Re_A', 'f_D_A', 'f_F_A')),
     ('string_false_maxh', ('effectiveness', 'NTU')),
     ('bad_dimension', ('LMTD', 'Nu_A', 'f_D_A')),
+    ('huge_dimension', ('LMTD', 'Nu_A', 'f_D_A')),
+    ('huge_dir_a', ('LMTD', 'UA', 'U', 'NTU')),
 ])
 def test_h30_strict_engineering_evidence_validation(mutation, expected_invalid):
-    """P2-D01: malformed engineering_evidence fields reject dependent metrics strictly."""
+    """P2-D01/D02: malformed or overflow engineering_evidence fields reject dependent metrics safely."""
     def mutate(ev: dict) -> None:
         if mutation == 'bad_version':
             ev['version'] = 'unknown_v99'
@@ -188,12 +190,17 @@ def test_h30_strict_engineering_evidence_validation(mutation, expected_invalid):
             ev['sides']['A']['max_enthalpy_valid'] = 'false'
         elif mutation == 'bad_dimension':
             ev['dimension'] = 3
+        elif mutation == 'huge_dimension':
+            ev['dimension'] = 1 << 40
+        elif mutation == 'huge_dir_a':
+            ev['sides']['A']['direction'] = -(1 << 40)
 
     perf = evaluate(_synthetic_2d_result(dir_a=0, dir_b=0, ev_mutator=mutate))
+    assert perf.metrics['Q'].status == 'available'
     for key in expected_invalid:
         assert perf.metrics[key].status == 'invalid', f'{mutation}: expected {key} invalid'
         assert perf.metrics[key].value is None
-    if mutation == 'missing_dir_a':
+    if mutation in ('missing_dir_a', 'huge_dir_a'):
         assert perf.metrics['f_D_A'].status == 'available'
     if mutation == 'string_false_ref':
         assert perf.metrics['h_A_A'].status == 'available'
