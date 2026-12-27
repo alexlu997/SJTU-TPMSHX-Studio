@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -11,14 +12,19 @@ import pytest
 from desktop.scripts.templates import OUTPUT, render
 from tests.python.worker.client import HELLO, worker
 from tests.python.worker.test_m02_contracts import _shanghai_config
+from tests.python.worker.test_p2c_history_store import desktop_worker
+from tm1.applications.optimization.ntop_mapping import field as control_field
 from tm1.applications.worker.job_store import TERMINAL
 from tm1.applications.worker.nu_policy import is_nu_only_applicability
 from tm1.applications.worker.query import geometry, suggest_grid
 from tm1.compute import compute
 from tm1.cpp_interface import _native_geometry
+from tm1.data_types.portable_data import mutable_data
+from tm1.preprocess.desktop_hx import desktop_config
 from tm1.file_io.config_io import load_config
 from tm1.file_io.metrics_io import load_metrics
 from tm1.file_io.result_io import load_result
+from tm1.physical_models.tpms_phase import from_control_field
 from tm1.postprocess.lattice_mesh import extract_lattice_mesh_native, trilinear_sample_cell_field
 from tm1.run_control.module_ports import RunControl
 
@@ -40,6 +46,13 @@ DIGESTS = (
     'ac0b5b8ba9452cd136678c5cebd6f334d9031edd5160cc9e6de2ce2a75395aa7',
     '8d854bce8c241b5873fc72de37ddbe89af7c91d7bb640690ac0c3c51c79f2d60',
 )
+
+
+HX = json.loads((DESKTOP / 'tests/fixtures/goldens/desktop_hx_v1.json').read_text(encoding='utf-8'))
+
+
+def reference_hx_v1(i):
+    return desktop_config(reference(i) if i < len(SHAPES) else _shanghai_config(is_3d=i == 6))
 
 
 def test_template_sources():
@@ -108,22 +121,38 @@ def compare_config(folder, cfg, *, cpu_threads=1):
     return direct, saved, metrics, design, digest, actual_design
 
 
-def verify(folder, i, wire=None):
-    cfg = reference(i)
+def verify(folder, i, wire=None, *, legacy=False):
+    cfg = reference(i) if legacy else reference_hx_v1(i)
     recorded = load_result(folder / 'results.h5').metadata.get('runtime_resources') or {}
     threads = int(recorded.get('cpu_thread_limit', 1))
     direct, saved, metrics, design, digest, actual_design = compare_config(folder, cfg, cpu_threads=threads)
-    assert saved.fields['Ta'].shape == SHAPES[i]
-    if threads == 1:
-        assert digest == DIGESTS[i]
-    nu_only = is_nu_only_applicability(metrics.qualification, direct.run_status['converged'])
-    if i in (2, 3):
-        assert nu_only and design['status'] == 'rejected'
+    shape = SHAPES[i] if legacy else tuple(HX[i]['shape'])
+    assert saved.fields['Ta'].shape == shape
+    if legacy:
+        assert threads == 1 and digest == DIGESTS[i]
+        nu_only = is_nu_only_applicability(metrics.qualification, direct.run_status['converged'])
+        if i in (2, 3):
+            assert nu_only and design['status'] == 'rejected'
+    else:
+        nu_only = False
+        proof = mutable_data(direct.metadata['calibration_evidence'])
+        assert proof == mutable_data(saved.metadata['calibration_evidence'])
+        assert proof['stage'] == 'solved' and proof['policy_id'] == 'desktop_hx_v1'
+        assert proof['overall']['status'] == HX[i]['status'] == 'extrapolated'
+        assert any(r['code'] == 'measurement_unverified' for r in proof['overall']['reasons'])
+        assert proof['resources_sha256'] == HX[i]['resources_sha256']
+        assert direct.run_status['converged'] == HX[i]['converged'] and design['status'] == HX[i]['design']
+        if threads == 1:
+            assert digest == HX[i]['field_sha256']
+            assert proof['overall']['evidence_sha256'] == HX[i]['evidence_sha256']
+            assert metrics.metrics['Q'].value == HX[i]['Q_W']
+        if wire is not None:
+            assert wire['calibration_evidence'] == proof and wire['nuOnlyApplicability'] is False
     if wire is not None:
         assert wire['inletsK'] == [cfg.fluid_A.T_in_K, cfg.fluid_B.T_in_K]
         assert set(wire['metrics']) == {'Q', 'T_out_A', 'T_out_B', 'dP_A', 'dP_B', 'energy_imbalance_rel'}
         desc = wire['descriptor']
-        assert tuple(desc['cell_shape']) == SHAPES[i] and desc['result_id'] == saved.result_id
+        assert tuple(desc['cell_shape']) == shape and desc['result_id'] == saved.result_id
         assert wire['sha256'] == digest, (i, wire['sha256'], digest)
         assert wire['nuOnlyApplicability'] is nu_only
         assert wire['status'] == design['status'] and wire['requirements'] == design['requirements']
@@ -132,10 +161,51 @@ def verify(folder, i, wire=None):
             v = metrics.metrics[name]
             assert m == dict(value=v.value, status=v.status, unit=v.spec.unit), name
     assert not any(TABLES.iterdir())
-    print(SHAPES[i], 'fields:', len(saved.fields), 'metrics:', len(metrics.metrics), 'wire:', digest,
+    print(shape, 'fields:', len(saved.fields), 'metrics:', len(metrics.metrics), 'wire:', digest,
           'Q:', metrics.metrics['Q'].value, 'design:', design['status'], flush=True)
     return saved, dict(fields=len(saved.fields), design_fields=len(actual_design), metrics=len(metrics.metrics),
                        qualification=design['status'], digest=digest, converged=direct.run_status['converged'])
+
+
+def submit_hx(client, cfg):
+    client.call('history.compute_settings', dict(action='save', expected_revision=0,
+                                                choice=dict(mode='manual', threads=1)))
+    preview = client.call('case.preview_grid', dict(config=cfg))
+    e = client.call('case.preflight', dict(config=cfg))['calibration_evidence']
+    assert e['stage'] == 'prepared'
+    physics = dict(revision=1, resources_sha256=e['resources_sha256'],
+                   evidence_sha256=e['overall']['evidence_sha256'])
+    reply = client.call('history.submit', dict(kind='full', request_id=str(uuid4()), config=cfg, resolved=cfg,
+                        source=dict(kind='file', label='reference'), physics=physics,
+                        grid_summary=dict(actual_shape=preview['actual_shape'])))
+    jid = reply['job']['job_id']
+    job = client.wait_state(jid, TERMINAL, timeout=180)
+    assert job['state'] == 'completed' and job['runtime']['cpu_limit'] == 1, job
+    return job, preview, e
+
+
+@pytest.mark.parametrize('i', range(7))
+def test_desktop_hx_worker_matches_direct(tmp_path, i):
+    cfg = reference_hx_v1(i).to_dict()
+    with desktop_worker(tmp_path, f'{uuid4()}-1', hx=True) as (client, _):
+        hello = client.call('protocol.hello', HELLO)
+        assert hello['desktop_physics'] == 'hx-v1' and hello['phase_v2']
+        assert hello['build_fingerprint']['resources_sha256'] == HX[i]['resources_sha256']
+        job, preview, e = submit_hx(client, cfg)
+        assert preview['actual_shape'] == HX[i]['shape']
+        jid = job['job_id']
+        row, = client.call('history.list', dict(visibility='visible'))['items']
+        key = dict(job_id=jid, row_version=row['row_version'])
+        facts = client.call('history.report_facts', key)
+        assert row['nu_only_applicability'] is facts['nu_only_applicability'] is False
+        solved = client.call('history.open', key)['calibration_evidence']
+        assert solved == facts['calibration_evidence'] == client.call('job.status', dict(job_id=jid))['calibration_evidence']
+        assert solved['overall'] == row['calibration_summary']
+        folder = Path(job['outputs']['result']).parent
+        client.call('sys.shutdown', {})
+    saved, _ = verify(folder, i)
+    assert mutable_data(saved.metadata['calibration_evidence']) == solved
+    assert mutable_data(saved.metadata['parameters']['calibration_evidence']) == e
 
 
 def compare_sampler(edges, fields, points):
@@ -160,7 +230,6 @@ def compare_sampler(edges, fields, points):
 def test_auto_shanghai_worker_matches_direct(tmp_path):
     from uuid import uuid4
 
-    from tests.python.worker.test_p2c_history_store import desktop_worker
     from tm1.applications.worker.compute_settings import desktop_cpu_limit
 
     cfg = reference(3)
@@ -216,7 +285,7 @@ def test_pipeline(tmp_path, i):
             args=dict(config=request, output_dir=str(tmp_path / 'run'), checkpoint_interval_s=60)))
         job = client.wait_state(job['job_id'], TERMINAL)
         assert job['state'] == 'completed', job
-    saved, _ = verify(tmp_path / 'run', i)
+    saved, _ = verify(tmp_path / 'run', i, legacy=True)
     if i == 3:
         edges = [saved.grid[ax + '_edges'] for ax in 'xyz']
         points = np.random.default_rng(42).random((4096, 3)) * [a[-1] for a in edges]
@@ -252,20 +321,18 @@ def check_clip_ray(mesh, front, clip, domain):
     assert np.float32(clip['tipProbe']['world'][0]) <= limit < points[:, 0].astype(np.float32).min()
 
 
-def check_mesh(shot, cfg, topology, phase, saved=None, field=None, probe=None, clip=None):
-    transfer = shot['transfers']
-    desc = transfer['descriptor']
-    assert desc['format'] == 'tm1.surface-mesh/0' and desc['topology'] == topology
-    assert desc['phase'] == phase and desc['detail'] == 'low'
-    assert shot['occupied'] > 100 and shot['geometries'] == 3 and shot['textures'] == int(saved is not None)
+def reference_mesh(cfg, topology, phase, saved, sample_shape=None):
+    plan = None
     if saved is None:
-        assert desc['source'] == 'config' and desc['field'] is field is None
         g = cfg.geometry
         domain = (g.L_dom_m, g.H_dom_m, g.Lz_m)
         cell, wall, delta = g.L_cell_mm, g.t_wall_mm, g.delta_levelset
         centers = None
+        source = cfg.to_dict()
+        source['geometry']['tpms'] = topology
+        controls = control_field(source)
+        plan = from_control_field(controls, depth_mm=1000 * g.Lz_m if controls.ctrl_z is None else None, delta=delta)
     else:
-        assert desc['source'] == 'result' and desc['result_id'] == saved.result_id
         params = saved.metadata['parameters']
         assert params['tpms_type'] == topology
         design = saved.metadata['design_fields']
@@ -274,9 +341,61 @@ def check_mesh(shot, cfg, topology, phase, saved=None, field=None, probe=None, c
         edges = [saved.grid[ax + '_edges'] for ax in 'xyz']
         domain = tuple(a[-1] for a in edges)
         centers = tuple((a[1:] + a[:-1]) * .5 for a in edges)
-    np.testing.assert_array_equal(desc['domain_m'], domain)
     mesh = extract_lattice_mesh_native(topology=topology, phase=phase, detail='low', domain_m=domain,
-                                       L_mm=cell, t_mm=wall, delta=delta, centers_m=centers)
+                                       L_mm=cell, t_mm=wall, delta=delta, centers_m=centers,
+                                       phase_plan=plan, wall_rule='normal_offset_v2', sample_shape=sample_shape)
+    return mesh, domain, centers
+
+
+@pytest.mark.parametrize('layout,topology,delta', [('XY', 'Gyroid', 0.01), ('XYZ', 'Diamond', -0.01)])
+def test_graded_mesh_blocks(tmp_path, layout, topology, delta):
+    from tests.python.worker.test_desktop_hx_matrix import cfg
+
+    case = cfg(layout=layout, top=topology, delta=delta)
+    with desktop_worker(tmp_path, f'{uuid4()}-1', hx=True) as (client, _):
+        client.call('protocol.hello', HELLO)
+        job, _, _ = submit_hx(client, case.to_dict())
+        result = load_result(Path(job['outputs']['result']))
+        for saved in (None, result):
+            params = dict(phase='S', detail='low')
+            if saved is None:
+                desc = client.call('geometry.export_lattice_mesh', dict(params, config=case.to_dict()))
+                assert desc['source'] == 'config' and desc['field'] is None
+            else:
+                desc = client.call('result.export_surface_mesh', dict(params, job_id=job['job_id'], field='Ts',
+                                                                      expected_result_id=saved.result_id))
+                assert desc['source'] == 'result' and desc['result_id'] == saved.result_id
+            mesh, domain, centers = reference_mesh(case, topology, 'S', saved, tuple(desc['sample_shape']))
+            np.testing.assert_array_equal(desc['domain_m'], domain)
+            assert desc['format'] == 'tm1.surface-mesh/0' and desc['wall_rule'] == 'normal_offset_v2'
+            assert desc['delta'] == delta and desc['phase_plan_sha256'] == mesh.phase_plan_sha256
+            assert desc['source_mode'] == mesh.source_mode and desc['warnings_zh'] == list(mesh.warnings_zh)
+            expected = b''.join(a.tobytes() for a in (mesh.positions, mesh.normals, mesh.indices))
+            if saved is not None:
+                values = trilinear_sample_cell_field(saved.fields['Ts'], centers, mesh.positions)
+                expected += values.astype('<f4').tobytes()
+            block, = (tmp_path / 'v1/exchange').rglob(desc['resource_id'] + '.bin')
+            assert len(expected) == desc['byte_length'] and block.read_bytes() == expected
+            assert client.call('result.release_block', dict(resource_id=desc['resource_id']))['released']
+            assert not block.exists()
+        client.call('sys.shutdown', {})
+
+
+def check_mesh(shot, cfg, topology, phase, saved=None, field=None, probe=None, clip=None):
+    transfer = shot['transfers']
+    desc = transfer['descriptor']
+    assert desc['format'] == 'tm1.surface-mesh/0' and desc['topology'] == topology
+    assert desc['phase'] == phase and desc['detail'] == 'low'
+    assert shot['occupied'] > 100 and shot['geometries'] == 3 and shot['textures'] == int(saved is not None)
+    if saved is None:
+        assert desc['source'] == 'config' and desc['field'] is field is None
+    else:
+        assert desc['source'] == 'result' and desc['result_id'] == saved.result_id
+    mesh, domain, centers = reference_mesh(cfg, topology, phase, saved)
+    np.testing.assert_array_equal(desc['domain_m'], domain)
+    assert desc['wall_rule'] == mesh.wall_rule == 'normal_offset_v2'
+    assert desc['phase_plan_sha256'] == mesh.phase_plan_sha256
+    assert desc['source_mode'] == mesh.source_mode and desc['warnings_zh'] == list(mesh.warnings_zh)
     assert mesh.vertex_count == desc['vertex_count'] and mesh.triangle_count == desc['triangle_count']
     h = hashlib.sha256()
     for a in (mesh.positions, mesh.normals, mesh.indices):
@@ -324,7 +443,7 @@ def check_physical(report, label, saved, cfg):
     centers = tuple((a[1:] + a[:-1]) * .5 for a in edges)
     mesh = extract_lattice_mesh_native(topology=cfg.geometry.tpms, phase='S', detail='low',
                                        domain_m=tuple(a[-1] for a in edges), L_mm=cfg.geometry.L_cell_mm,
-                                       t_mm=cfg.geometry.t_wall_mm, delta=0, centers_m=centers)
+                                       t_mm=cfg.geometry.t_wall_mm, delta=0, centers_m=centers, wall_rule='normal_offset_v2')
     for mode in ('exterior', 'lattice', 'clipped'):
         for row in scene[mode]:
             p = row['p']
@@ -346,7 +465,7 @@ def check_physical(report, label, saved, cfg):
     for phase in 'AB':
         channel = extract_lattice_mesh_native(topology=cfg.geometry.tpms, phase=phase, detail='low',
                                               domain_m=tuple(a[-1] for a in edges), L_mm=cfg.geometry.L_cell_mm,
-                                              t_mm=cfg.geometry.t_wall_mm, delta=0, centers_m=centers)
+                                              t_mm=cfg.geometry.t_wall_mm, delta=0, centers_m=centers, wall_rule='normal_offset_v2')
         for prefix in ('P_report_', 'vmag_'):
             code = prefix + phase
             values = fields[code]
@@ -358,7 +477,7 @@ def check_physical(report, label, saved, cfg):
 
 
 def check_scene(report, label, saved, i):
-    cfg = reference(i)
+    cfg = reference_hx_v1(i)
     setup, scene = report[label + ' setup'], report[label + ' scene']
     meshes = []
     assert scene['shell']['geometries'] == 3 and scene['shell']['textures'] == 2
@@ -416,7 +535,7 @@ def check_history(report, saved):
         for key in ('grid', 'summary', 'status'):
             assert restored[key] == original[key]
         wire = restored['wire']
-        for key in ('sha256', 'metrics', 'inletsK', 'converged', 'requirements', 'status', 'nuOnlyApplicability'):
+        for key in ('sha256', 'metrics', 'inletsK', 'converged', 'requirements', 'status', 'nuOnlyApplicability', 'calibration_evidence'):
             assert wire[key] == original['wire'][key]
         desc = wire['descriptor']
         for key in ('job_id', 'result_id', 'cell_shape', 'format'):
@@ -434,7 +553,7 @@ def check_history(report, saved):
         assert transfer['descriptor']['resource_id'] != original['transfers']['descriptor']['resource_id']
         for key in ('geometryHash', 'lastHash', 'displayHash'):
             assert transfer[key] == original['transfers'][key]
-    cfg = reference(1)
+    cfg = reference_hx_v1(1)
     return [check_mesh(history['solid'], cfg, cfg.geometry.tpms, 'S', saved, 'Ts'),
             check_mesh(history['channel'], cfg, cfg.geometry.tpms, 'A', saved, 'Ta')]
 
@@ -468,14 +587,14 @@ def check_webview(v1):
         folder = by_id[wire['descriptor']['result_id']]
         check_job_inlets(folder.parent / 'jobs' / wire['descriptor']['job_id'] / 'job.json', wire['inletsK'])
         saved, row = verify(folder, i, wire)
-        check_physical(report, item['label'], saved, reference(i))
+        check_physical(report, item['label'], saved, reference_hx_v1(i))
         if len(SHAPES[i]) == 3:
             meshes.extend(check_scene(report, item['label'], saved, i))
         if i == 1:
             meshes.extend(check_history(report, saved))
         rows.append(row)
     stats = report['transfers']
-    assert stats['consumed'] == len(meshes) and stats['discarded'] == 1
+    assert stats['consumed'] == len(meshes) == 27 and stats['discarded'] == 1
     assert stats['described'] == stats['opened'] == len(meshes) + 1 and stats['pending'] == stats['errors'] == 0
     groups = report['groupTransfers']
     assert groups['described'] == groups['consumed'] + 1 and groups['discarded'] == 1 and not groups['errors']

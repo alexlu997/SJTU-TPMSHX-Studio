@@ -3,8 +3,9 @@ import {sameKey, sameRef, sampleCount} from './projection'
 import type {Err, JobKey, Key, Pick, Ref, Reply, Request, Responses, Save, Snap, Task, Template, Tiny, View} from './types'
 
 export class StudyError extends Error {
-  constructor(readonly issue:Err){
-    super((issue.field?issue.field+' · ':'')+issue.message_zh)
+  constructor(readonly issue:Err,requestId?:string){
+    super((issue.field?issue.field+' · ':'')+issue.message_zh+(issue.code==='publish_unknown'?
+      ` 请先核验原请求${requestId?' '+requestId:''}和目标文件夹，切勿重复发布。`:''))
   }
 }
 export const message = (e:unknown) => e instanceof Error?e.message:String(e)
@@ -58,15 +59,19 @@ function job(j:JobKey){
   exact(j,'request_id job_id')
   requireValue(id.test(j.request_id)&&id.test(j.job_id),'任务身份')
 }
+function validGrid(g:number[]){
+  return g.length===3&&g.every(v=>count(v,2))&&g.reduce((p,n)=>p*n,1)<=10_000_000
+}
+const optionalKeys=(v:object,keys:string)=>keys.split(' ').filter(k=>Object.hasOwn(v,k)).map(k=>' '+k).join('')
 function validateTask(t:Task) {
   if('base' in t){
     exact(t.base,'revision config')
     requireValue(count(t.base.revision,0,0xffffffff)&&!!t.base.config?.solver,'基准版本')
   }
   if('key' in t)key(t.key)
-  if('fine_grid' in t){
+  if(t.kind==='fine'||t.kind==='quick_verify'){
     for(const grid of [t.fine_grid,t.kind==='quick_verify'?t.coarse_grid:null])
-      requireValue(grid===null||grid.length===3&&grid.every(v=>count(v,2)),'三维网格')
+      requireValue(grid===null||validGrid(grid),'三维网格')
   }
   switch(t.kind){
     case 'seed':return exact(t,'kind base')
@@ -87,14 +92,18 @@ function validateTask(t:Task) {
         requireValue(s.kind==='candidate','构型来源')
         pick(s.pick)
       }
-      exact(t.sample,'counts sampling extrusion_depth_mm')
-      const {counts,sampling,extrusion_depth_mm:d}=t.sample
-      requireValue(['cell_centres','boundaries'].includes(sampling)&&(d===null||Number.isFinite(d)&&d>0),'采样参数')
-      sampleCount(counts,sampling,counts[2]===1?2:3,1_000_000)
+      exact(t.sample,'route counts sampling'+optionalKeys(t.sample,'extrusion_depth_mm min_wall_mm implicit_counts'))
+      const s2=t.sample
+      requireValue(s2.route==='phase_v2'&&s2.sampling==='boundaries'&&
+        (!('extrusion_depth_mm' in s2)||positive(s2.extrusion_depth_mm))&&(!('min_wall_mm' in s2)||positive(s2.min_wall_mm)),'采样参数')
+      sampleCount(s2.counts,s2.sampling,3,1_000_000)
+      if('implicit_counts' in s2)sampleCount(s2.implicit_counts!,s2.sampling,3,1_000_000)
       return
     }
     case 'quick':{
-      exact(t,'kind cases arrangement rho_s_kg_m3 k_s_W_mK prop_model height_m max_span_m max_length_m port_template based_on_sha256 mode refine '+(t.mode==='fixed'?'cell':'nodes'))
+      exact(t,'kind cases arrangement rho_s_kg_m3 k_s_W_mK prop_model height_m max_span_m max_length_m port_template based_on_sha256 mode refine desktop_hx_v1 parameter_version resources_sha256 '+
+        (t.mode==='full_3d'?'evaluation template_config envelopes_m'+optionalKeys(t,'coarse_grid fine_grid'):t.mode==='fixed'?'cell':'nodes'))
+      requireValue(t.desktop_hx_v1===true&&digest.test(t.resources_sha256)&&!!t.parameter_version,'实验标定版本')
       requireValue(t.based_on_sha256===null||digest.test(t.based_on_sha256),'基准摘要')
       template(t.port_template)
       requireValue(['cross','counter'].includes(t.arrangement)&&['const','mean'].includes(t.prop_model)&&
@@ -103,10 +112,15 @@ function validateTask(t:Task) {
       for(const c of t.cases){
         exact(c,'case hot_fluid T_in_hot_K P_in_hot_Pa mdot_hot_kg_s cold_fluid T_in_cold_K P_in_cold_Pa mdot_cold_kg_s Q_W dT_hot_K dP_hot_limit_frac dP_cold_limit_frac')
         requireValue([c.hot_fluid,c.cold_fluid].every(f=>['air','water','co2','sco2'].includes(f))&&
-          count(c.case,0)&&(c.Q_W===null)!==(c.dT_hot_K===null)&&Object.entries(c).every(([k,v])=>
+          c.T_in_hot_K>c.T_in_cold_K&&Math.max(c.dP_hot_limit_frac,c.dP_cold_limit_frac)<=1&&count(c.case,0)&&(c.Q_W===null)!==(c.dT_hot_K===null)&&Object.entries(c).every(([k,v])=>
           k==='case'||k.endsWith('_fluid')||v===null&&(k==='Q_W'||k==='dT_hot_K')||typeof v==='number'&&v>0),'工况 '+c.case+' 的目标或输入')
       }
-      if(t.mode==='fixed'){
+      if(t.mode==='full_3d'){
+        requireValue(t.evaluation==='full_3d'&&t.refine===false&&t.template_config.flags.desktop_hx_v1===true&&
+          t.template_config.solver.Nz>1&&count(t.envelopes_m.length,1,1024)&&t.envelopes_m.every(d=>d.length===3&&d.every(positive))&&
+          new Set(t.envelopes_m.map(d=>d.join())).size===t.envelopes_m.length&&
+          (!('coarse_grid' in t)||validGrid(t.coarse_grid!))&&(!('fine_grid' in t)||validGrid(t.fine_grid!)),'三维模板、包络或网格')
+      }else if(t.mode==='fixed'){
         requireValue(t.refine===false&&topology(t.cell.topology)&&positive(t.cell.L_cell_mm)&&positive(t.cell.t_wall_mm),'固定胞元')
         exact(t.cell,'topology L_cell_mm t_wall_mm')
       }else{
@@ -119,7 +133,7 @@ function validateTask(t:Task) {
     case 'continuous':
     case 'parametric':{
       const {n_init,n_iter,q_batch,seed,method}=t.search
-      exact(t,'kind base topology conditions search '+(t.kind==='parametric'?'parametric_space parametric_requirements':'field_spec objective_mode mass_requirements'))
+      exact(t,'kind base topology conditions search '+(t.kind==='parametric'?'parametric_space parametric_requirements':'field_spec objective_mode mass_requirements'+optionalKeys(t,'smoothness')))
       exact(t.search,'method n_init n_iter q_batch seed')
       requireValue(count(n_init)&&count(n_iter,0)&&count(q_batch)&&count(seed,0,2147483647)&&count(n_init+n_iter*q_batch,1,1024),'搜索预算或种子')
       const goal=t.kind==='continuous'?t.objective_mode:t.parametric_requirements.objective_mode
@@ -162,11 +176,19 @@ function validateTask(t:Task) {
       }else{
         requireValue(goal==='pareto_q_dp'?t.mass_requirements===null:goal==='min_mass'&&!!t.mass_requirements,'连续场目标')
         if(t.mass_requirements)exact(t.mass_requirements,'solid_density_kg_m3 conditions')
-        const field=t.field_spec,volume=t.base.config.solver.Nz>1
+        if('smoothness' in t){
+          const x=t.smoothness
+          requireValue(x?.kind==='spline_gradient_v1'&&Object.keys(x).length>1,'空间平滑梯度约束')
+          exact(x,'kind'+optionalKeys(x,'max_grad_L max_grad_t'))
+          requireValue(Object.entries(x).every(([k,v])=>k==='kind'||positive(v)),'梯度上限')
+        }
+        const field=t.field_spec,volume='n_ctrl_z' in field
+        requireValue(!volume||t.base.config.solver.Nz>1,'控制维度')
         exact(field,'n_ctrl_x n_ctrl_y symmetric_y spline_order L_bounds t_bounds'+(volume?' n_ctrl_z':''))
         requireValue([field.n_ctrl_x,field.n_ctrl_y,...(volume?[field.n_ctrl_z!]:[])].every(v=>count(v,1,32))&&
           count(field.spline_order,1,3)&&typeof field.symmetric_y==='boolean'&&
-          [field.L_bounds,field.t_bounds].every(pair=>pair.length===2&&pair.every(positive)&&pair[0]<pair[1]),'连续场控制点或范围')
+          [field.L_bounds,field.t_bounds].every(pair=>pair.length===2&&pair.every(positive)&&pair[0]<=pair[1])&&
+          (field.L_bounds[0]<field.L_bounds[1]||field.t_bounds[0]<field.t_bounds[1]),'连续场控制点或范围')
       }
       return
     }
@@ -225,7 +247,8 @@ export async function study<R extends Request>(generation:number,request:R):Prom
   return value
 }
 export async function save(generation:number,request:Save) {
-  exact(request,'request_id plan_sha256 preview_token')
+  exact(request,'request_id plan_sha256 preview_token'+optionalKeys(request,'confirmed_warning_sha256'))
+  if('confirmed_warning_sha256' in request)requireValue(digest.test(request.confirmed_warning_sha256!),'警告确认')
   requireValue(id.test(request.request_id)&&digest.test(request.preview_token)&&digest.test(request.plan_sha256),'预览凭据')
   const result=await send<Snap|null>('ntop_save',request,generation)
   if(result){

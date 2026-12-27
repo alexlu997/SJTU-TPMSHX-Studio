@@ -33,6 +33,8 @@ window.addEventListener('tm1-exited',e=>offline((e as CustomEvent<number>).detai
 export async function open(){
   const session=await invoke<Session>('connect')
   if (session.workspace_id!==(window as Window & {__TM1_WORKSPACE__?:string}).__TM1_WORKSPACE__) throw Error('工作区标识不匹配')
+  if(session.hello.desktop_physics!=='hx-v1'||!session.hello.phase_v2||!session.hello.resources_sha256)
+    throw Error('计算服务缺少桌面实验标定或相位建模能力，请检查版本。')
   document.documentElement.dataset.workspaceId=session.workspace_id
   document.documentElement.dataset.workspaceMode=session.workspace_mode
   generation=session.generation
@@ -92,7 +94,7 @@ export type Validated = {
   config: Case
   resolved: Case
   revision: number
-  report: {warnings:{message:string}[]}
+  report: {calibration_evidence?:import('./calibration').Evidence|null;errors?:{message:string}[];warnings:{message:string}[]}
 }
 export function preview(revision:number, config:Case, autoGrid:boolean,temporary=false) {
   if(config.solver.Nz>1&&!surface)warmSurface()

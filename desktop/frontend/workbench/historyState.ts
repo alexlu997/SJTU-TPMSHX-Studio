@@ -1,7 +1,8 @@
-import type {Case,Metric,Source,Topology} from '../data'
+import type {Case,Metric,Source,Topology,HistoryOrigin,Migration} from '../data'
 
 export type Visibility = 'visible' | 'hidden'
 export type Entry = {
+  physics_label?:string;read_only?:boolean;calibration_summary?:import('../calibration').Overall|null;legacy_co2?:import('../calibration').LegacyCO2
   number:number; root_job_id:string; job_id:string; row_version:number; hidden:boolean; state:string
   label:string; dimension:2|3; topology:Topology; actual_shape:number[]; same_build:boolean
   fluid_A:Case['fluid_A']['type']; fluid_B:Case['fluid_B']['type']
@@ -35,14 +36,14 @@ export function upsertEntry(list:Listing, row:Entry):Listing {
 export function sameEntry(a:Entry, b?:Entry) {
   return a.job_id===b?.job_id && a.root_job_id===b.root_job_id && a.row_version===b.row_version
 }
-export function historySource(row:Entry,config:Case): Source {
-  return {kind:'history',number:row.number,label:row.label,baseline:structuredClone(config)}
+export function historySource(origin:HistoryOrigin,config:Case,updates:Migration): Source {
+  return {...origin,baseline:structuredClone(config),migration:updates.migration,changes:updates.changes}
 }
 export function submissionSource(source:Source,c:Case) {
   const {kind,label}=source
   if(kind==='study')return {kind,label,pick:source.pick,config_sha256:source.config_sha256}
-  if(kind==='history')return {kind,label,number:source.number}
-  if(kind==='file')return {kind,label}
+  if(kind==='history')return {kind,label,number:source.number,job_id:source.job_id,config_sha256:source.config_sha256}
+  if(kind==='file')return {kind,label,file_sha256:source.file_sha256}
   const changed=(source.baseline.solver.Nz>1)!==(c.solver.Nz>1)
   return {kind,id:source.id,label:changed?label+' → '+(c.solver.Nz>1?'3D':'2D'):label}
 }

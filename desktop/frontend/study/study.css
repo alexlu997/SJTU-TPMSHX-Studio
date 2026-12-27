@@ -232,3 +232,10 @@
   .st-drawer[open] {animation:st-slide .17s ease-out}
   @keyframes st-slide {from {transform:translateX(20px);opacity:.6}}
 }
+
+.st-quality {border-block:1px solid var(--border-divider);padding-block:12px;overflow-wrap:anywhere}
+.st-quality details {padding-block:4px}
+.st-quality pre {max-height:240px;overflow:auto;white-space:pre-wrap}
+.st-modal .st-sampling .st-checkbox {grid-column:1/-1;display:flex;flex-direction:row;align-items:center}
+.st-modal .st-checkbox input {width:auto}
+.st-modal .st-actions {flex-wrap:wrap}

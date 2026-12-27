@@ -18,6 +18,54 @@ NAMES = (
     "provenance.json",
 )
 
+V2_NAMES = (*NAMES[:5], "phase_x.csv", "phase_y.csv", "phase_z.csv", "grad_phase_x.csv",
+            "grad_phase_y.csv", "grad_phase_z.csv", "ntop_formula_zh.md", *NAMES[-2:])
+IMPLICIT_NAMES = (*V2_NAMES[:-2], "tpms_implicit.csv", *V2_NAMES[-2:])
+
+
+def digest(obj):
+    text = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def check_phase(folder, mapping, proof, preview, names):
+    assert mapping["ordered_names"] == list(names) and mapping["sampling"] == "boundaries"
+    assert mapping["geometry_dimension"] == 3 and mapping["qc"]["export_allowed"]
+    assert mapping["wall"]["wall_rule"] == "normal_offset_v2"
+    assert mapping["phase"]["phase_plan_sha256"] == proof["phase_plan_sha256"]
+    assert mapping["warnings_zh"] == proof["warnings_zh"]
+    assert mapping["content_sha256"] == digest(mapping["files"])
+    body = {k: v for k, v in mapping.items() if k not in ("files", "plan_sha256")}
+    stamp = {k: v for k, v in proof.items() if k not in ("files", "plan_sha256", "created_utc")}
+    assert digest([body, stamp]) == proof["plan_sha256"]
+    if preview:
+        assert preview["export_allowed"] and preview["preview_token"]
+        for key in ("ordered_names", "qc", "implicit", "warnings_zh"):
+            assert preview[key] == mapping[key]
+        assert preview["phase_plan_sha256"] == proof["phase_plan_sha256"]
+        assert preview["sample"] == proof["configuration"]["sample"]
+        warnings = preview["warnings_zh"]
+        assert preview["warning_sha256"] == (digest([proof["plan_sha256"], warnings]) if warnings else None)
+    assert bool((folder / names[11]).read_text(encoding="utf-8").strip())
+    implicit = names == IMPLICIT_NAMES
+    assert mapping["implicit"]["requested"] is implicit
+    for name in (*names[5:11], *(("tpms_implicit.csv",) if implicit else ())):
+        grid = mapping["counts"]
+        if name == "tpms_implicit.csv":
+            assert mapping["implicit"]["eligible"] and mapping["implicit"]["estimated_bytes"] == (folder / name).stat().st_size
+            grid = proof["configuration"]["sample"]["implicit_counts"]
+        nx, ny, nz = grid
+        with (folder / name).open(encoding="utf-8", newline="") as stream:
+            count = 0
+            for i, row in enumerate(csv.reader(stream)):
+                assert len(row) == (6 if name.startswith("grad_") else 4)
+                xyz = list(map(float, row))
+                assert all(map(math.isfinite, xyz))
+                for j, u in enumerate((i % nx, i // nx % ny, i // (nx * ny))):
+                    assert math.isclose(xyz[j], u * mapping["domain_mm"][j] / (grid[j] - 1), abs_tol=1e-10)
+                count += 1
+            assert count == math.prod(grid)
+
 
 def member(p):
     with p.open("rb") as f:
@@ -26,16 +74,20 @@ def member(p):
 
 
 def verify(folder, preview=None, staged=None):
-    assert sorted(p.name for p in folder.iterdir()) == sorted(NAMES)
-    files = [member(folder / name) for name in NAMES]
-    mapping, proof = [
-        json.loads((folder / name).read_text(encoding="utf-8")) for name in NAMES[5:]
-    ]
-    assert (
-        mapping["format"] == "tm1.ntop-reverse-mapping/1"
-        and proof["format"] == "tm1.ntop-provenance/1"
-    )
-    assert mapping["files"] == files[:5] and proof["files"] == files[:6]
+    members = set(p.name for p in folder.iterdir())
+    names = next((n for n in (NAMES, V2_NAMES, IMPLICIT_NAMES) if set(n) == members), None)
+    assert names and all((folder / n).is_file() and not (folder / n).is_symlink() for n in names)
+    files = [member(folder / name) for name in names]
+    mapping, proof = [json.loads((folder / name).read_text(encoding="utf-8")) for name in names[-2:]]
+    v2 = names != NAMES
+    version = 2 if v2 else 1
+    assert mapping["format"] == f"tm1.ntop-reverse-mapping/{version}"
+    assert proof["format"] == f"tm1.ntop-provenance/{version}"
+    assert mapping["files"] == files[:-2] and proof["files"] == files[:-1]
+    if v2:
+        check_phase(folder, mapping, proof, preview, names)
+        if staged:
+            assert staged["include_implicit"] is (names == IMPLICIT_NAMES)
     assert (
         mapping["source"] == proof["source"]
         and mapping["plan_sha256"] == proof["plan_sha256"]
@@ -74,7 +126,7 @@ def verify(folder, preview=None, staged=None):
                     strict=True,
                 )
             ):
-                if j == 2 and mapping["dimension"] == 2:
+                if j == 2 and not v2 and mapping["dimension"] == 2:
                     assert n == 1 and v == 0
                     continue
                 u = (

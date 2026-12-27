@@ -8,7 +8,7 @@ import shutil
 import subprocess
 from time import perf_counter
 
-from test_engine import check_webview
+from test_engine import DIGESTS, HX, check_webview, reference_hx_v1, _shanghai_config
 from workspace_lab import Lab
 
 HERE = Path(__file__).resolve().parent
@@ -76,12 +76,20 @@ def main():
     assert report['passed'] and check.returncode == 0
     assert len(list((lab.v1 / 'runs').glob('*/run-*/results.h5'))) == 5
     assert not any((lab.v1 / 'exchange').iterdir())
+    fixed = [dict(config=config.to_dict(), digest=digest) for i in (5, 6) for config, digest in (
+        (_shanghai_config(is_3d=i == 6), DIGESTS[i]), (reference_hx_v1(i), HX[i]['field_sha256']))]
     audit = subprocess.check_output([dest / 'engine/python/python.exe', '-I', '-B', '-c',
                                      (HERE / 'check_embedded.py').read_text(encoding='utf-8'), lab.v1],
-                                    cwd=dest, env=env, text=True, timeout=90)
+                                    cwd=dest, env=env, text=True, input=json.dumps(fixed), timeout=300)
     embedded = json.loads(audit)
+    assert embedded['fixed'] == [f['digest'] for f in fixed]
+    assert embedded['resources_sha256'] == HX[0]['resources_sha256']
+    assert all(c['wire']['nuOnlyApplicability'] is False and
+               c['wire']['calibration_evidence']['resources_sha256'] == embedded['resources_sha256']
+               for c in report['cases'])
     print('Embedded checks:', embedded, flush=True)
     rows, meshes = check_webview(lab.v1)
+    assert len(rows) == 5 and len(meshes) == 27
     REPORTS.mkdir(exist_ok=True)
     (REPORTS / 'comparison.json').write_text(json.dumps(dict(rows=rows, meshes=meshes), indent=2), encoding='utf-8')
     print('History: Air 2D and 3D reloaded with new handles, identical fields, metrics, grids and pixels. Draft retained.')
@@ -119,12 +127,14 @@ def main():
         lines.append(f"| {label} | {row['fields']} + {row['design_fields']} | {row['metrics']} | "
                      f"{row['converged']} | {row['qualification']} | `{row['digest']}` |")
     transfers = report['transfers']
-    lines.extend(['', 'The desktop gate can omit Nu-only range failures. The archive retains the solver decision.', '',
+    lines.extend(['', 'The desktop uses desktop_hx_v1. All five runs retain the full solver decision and solved evidence.', '',
+                  'The embedded CPU ran both fixed Shanghai grids under both policies with one thread.',
+                  'See embedded.json for the four field digests and the calibration resource digest.', '',
                   '## Session history', '',
                   'After five solves, the WebView edited the Diamond draft and reopened Air 2D and Air 3D.',
                   'Both field exports had fresh handles and identical SHA-256, metrics, qualification and grid data.',
                   'All three 2D plots, the 3D exterior and the Ts and Ta lattice frames matched the first view.',
-                  'The draft retained all nine numeric inputs and its topology. No extra solve ran.', '',
+                  'The draft retained all numeric inputs and its topology. No extra solve ran.', '',
                   '## 3D rendering and transport', '',
                   f"All {len(meshes)} consumed mesh blocks ({sum(meshes):,} bytes) matched direct geometry and HDF5-based scalar SHA-256 digests.",
                   f"Of {transfers['opened']} nonempty mesh handles, {transfers['discarded']} late reply was deliberately superseded and discarded; "

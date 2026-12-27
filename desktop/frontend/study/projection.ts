@@ -43,7 +43,7 @@ export const samePick = (a:Pick,b:Pick) => sameKey(a.key,b.key)&&a.grid===b.grid
 export const sameSource = (a:Source,b:Source) => a.kind==='run'
   ? b.kind==='run'&&a.job_id===b.job_id&&a.row_version===b.row_version&&a.result_id===b.result_id
   : b.kind==='candidate'&&samePick(a.pick,b.pick)
-export const canResume = (v:View) => v.can_resume&&v.attempt_state==='paused'&&v.item.family!=='quick'&&
+export const canResume = (v:View) => !v.read_only&&!v.item.read_only&&v.can_resume&&v.attempt_state==='paused'&&v.item.family!=='quick'&&
   v.item.integrity==='valid'&&sameRef(v.ref,v.item.head)
 export const canUse = (view:View) => !view.partial&&view.attempt_state==='completed'&&!!view.ref&&view.item.integrity==='valid'
 
@@ -82,7 +82,7 @@ export function gridInput(raw:string,required=false):Grid|null {
   if(parts.length!==3)throw Error('请依次填写 x、y、z 三个方向的格数。')
   return parts.map(v=>integer(v,'网格',2)) as Grid
 }
-export function sampleCount(counts:Grid,sampling:Sample['sampling'],dimension:2|3,max:number) {
+export function sampleCount(counts:Grid,sampling:'cell_centres'|'boundaries',dimension:2|3,max:number) {
   let total=1
   if(counts.length!==3||dimension===2&&counts[2]!==1)throw Error('二维采样的 z 点数必须为 1。')
   const limit=Math.min(1_000_000,max)
@@ -94,17 +94,46 @@ export function sampleCount(counts:Grid,sampling:Sample['sampling'],dimension:2|
   })
   return total
 }
-export function matchesPlan(p:Preview,source:Source,s:Sample,dimension:2|3,max:number) {
-  return sameSource(p.stamp.source,source)&&p.dimension===dimension&&p.sample.sampling===s.sampling&&
-    p.sample.extrusion_depth_mm===s.extrusion_depth_mm&&s.counts.every((n,i)=>p.sample.counts[i]===n)&&
-    p.point_count===sampleCount(s.counts,s.sampling,dimension,max)&&p.port_count===4&&p.ports.length===4&&
-    p.checks.source&&p.checks.coordinates&&p.checks.fields&&p.checks.domain&&p.checks.ports&&Date.parse(p.expires_utc)>Date.now()
-}
+const sha=(h:unknown):h is string=>typeof h==='string'&&/^[a-f0-9]{64}$/.test(h)
 export const packageNames=['Lfield.csv','tfield.csv','geometry.csv','controls.csv','ports.csv','ntop_mapping.json','provenance.json']
-export function validReceipt(r:Receipt,id:string,plan:string) {
-  return r.request_id===id&&r.plan_sha256===plan&&r.files.length===packageNames.length&&
-    r.files.every((f,i)=>f.name===packageNames[i]&&Number.isSafeInteger(f.bytes)&&f.bytes>0&&/^[0-9a-f]{64}$/.test(f.sha256))&&
-    r.provenance_sha256===r.files[6].sha256
+export function phaseFiles(implicit:boolean){
+  return [...packageNames.slice(0,5),'phase_x.csv','phase_y.csv','phase_z.csv','grad_phase_x.csv','grad_phase_y.csv',
+    'grad_phase_z.csv','ntop_formula_zh.md',...(implicit?['tpms_implicit.csv']:[]),...packageNames.slice(-2)]
+}
+const equal=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b)
+// Keep a blocked diagnostic visible even if the Worker cannot build the optional grid.
+export function samePreview(p:Preview,source:Source,s:Sample,dimension:2|3,max:number){
+  const actual=p.sample
+  return sameSource(p.stamp.source,source)&&p.source_dimension===dimension&&p.dimension===dimension&&p.geometry_dimension===3&&
+    actual.route===s.route&&actual.sampling===s.sampling&&actual.extrusion_depth_mm===s.extrusion_depth_mm&&
+    actual.min_wall_mm===s.min_wall_mm&&equal(actual.counts,s.counts)&&equal(actual.implicit_counts,s.implicit_counts)&&
+    p.point_count===sampleCount(s.counts,s.sampling,3,max)&&p.implicit.requested===!!s.implicit_counts
+}
+export function canPublish(p:Preview):p is Preview&{preview_token:string}{
+  return p.export_allowed===true&&sha(p.preview_token)&&sha(p.plan_sha256)&&sha(p.phase_plan_sha256)&&
+    p.qc.export_allowed===true&&p.checks.geometry&&p.checks.source&&p.checks.coordinates&&p.checks.fields&&p.checks.domain&&p.checks.ports&&
+    p.port_count===4&&p.ports.length===4&&Date.parse(p.expires_utc)>Date.now()&&
+    p.implicit.requested===!!p.sample.implicit_counts&&(!p.implicit.requested||p.implicit.eligible===true)&&
+    equal(p.ordered_names,phaseFiles(p.implicit.requested))&&
+    (p.warnings_zh.length>0?sha(p.warning_sha256):p.warning_sha256===null)
+}
+export function matchesPlan(p:Preview,source:Source,s:Sample,dimension:2|3,max:number){
+  return samePreview(p,source,s,dimension,max)&&canPublish(p)
+}
+export function saveRequest(p:Preview,request_id:string,confirmed?:string){
+  if(!canPublish(p)||p.warning_sha256!==(confirmed??null))throw Error('请重新预览，并确认当前方案的全部警告。')
+  return {request_id,plan_sha256:p.plan_sha256,preview_token:p.preview_token,
+    ...(p.warning_sha256?{confirmed_warning_sha256:p.warning_sha256}:{})}
+}
+export function validReceipt(r:Receipt,id:string,plan:string,preview?:Preview) {
+  const v2=r.format==='tm1.ntop-reverse-mapping/2'
+  if(v2?typeof r.include_implicit!=='boolean':r.format!=null||r.include_implicit!=null)return false
+  const names=v2?phaseFiles(!!r.include_implicit):packageNames
+  if(preview&&(!v2||r.include_implicit!==preview.implicit.requested||!equal(names,preview.ordered_names)||
+      r.warning_sha256!==preview.warning_sha256||!equal(r.warnings_zh,preview.warnings_zh)))return false
+  return r.request_id===id&&sha(plan)&&r.plan_sha256===plan&&r.files.length===names.length&&
+    r.files.every((f,i)=>f.name===names[i]&&Number.isSafeInteger(f.bytes)&&f.bytes>0&&sha(f.sha256))&&
+    r.files.reduce((n,f)=>n+f.bytes,0)<=536870912&&r.provenance_sha256===r.files.at(-1)!.sha256
 }
 
 export type ChartPoint = {

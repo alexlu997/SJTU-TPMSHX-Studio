@@ -499,3 +499,60 @@ test('useStudy merges detail on current reading without reverting pages, blocks 
     }
   }
 })
+
+test('Quick uses server versions and all four fluid choices, full 3D binds the current template',()=>{
+  const r={...Q.quickInput(defaults),mode:'full_3d',envelopes:'.06 .03 .03;.08 .03 .03',coarse:'8 6 4',fine:'16 12 8'}
+  const c={...Q.caseInput(defaults,1,seed),Q_W:'500',dp_hot:'5',dp_cold:'3'}
+  for(const hot_fluid of defaults.quick_fluids)for(const cold_fluid of defaults.quick_fluids){
+    const t=Q.quickTask(r,[{...c,hot_fluid,cold_fluid}],caps,null,base)
+    assert.deepEqual([t.cases[0].hot_fluid,t.cases[0].cold_fluid],[hot_fluid,cold_fluid])
+    for(const key of ['desktop_hx_v1','resources_sha256','parameter_version'])assert.equal(t[key],defaults[key])
+    assert.equal(t.evaluation,'full_3d')
+    assert.equal(t.template_config,base.config)
+    assert.deepEqual(t.coarse_grid,[8,6,4])
+    assert.deepEqual(t.envelopes_m,[[.06,.03,.03],[.08,.03,.03]])
+    assert.ok(!('nodes' in t)&&!('cell' in t))
+  }
+  const disabled=structuredClone(caps)
+  disabled.features.full_3d.enabled=false
+  assert.throws(()=>Q.quickTask(r,[c],disabled,null,base),/全三维/)
+  assert.throws(()=>Q.quickTask(r,[c],caps,null),/三维工作台/)
+})
+test('spline gradients are absent when off and positive when enabled',()=>{
+  const field={...O.optimizationInput(defaults),kind:'continuous',method:'sobol',topology:'Gyroid',n_ctrl_x:'4',n_ctrl_y:'2',n_ctrl_z:'3',
+    spline_order:'1',L_min:'3',L_max:'9',t_min:'.3',t_max:'.6',smoothness:'1'}
+  const c=O.conditionInput(seed,'current')
+  const build=patch=>O.optimizationTask({...field,...patch},[c],base,caps)
+  assert.equal('smoothness' in build({smoothness:'0',max_grad_L:'.05'}),false)
+  assert.deepEqual(build({max_grad_t:'.02'}).smoothness,{kind:'spline_gradient_v1',max_grad_t:.02})
+  assert.deepEqual(build({max_grad_L:'.05',max_grad_t:'.02'}).smoothness,{kind:'spline_gradient_v1',max_grad_L:.05,max_grad_t:.02})
+  for(const max_grad_L of ['','0','-1','NaN','Infinity','1e999'])assert.throws(()=>build({max_grad_L}))
+  const disabled=structuredClone(caps)
+  disabled.features.spline_gradient_v1.enabled=false
+  assert.throws(()=>O.gradientLimits({...field,max_grad_L:'1'},disabled))
+  assert.deepEqual(O.gradientLimits({...field,kind:'parametric'},caps),{})
+  assert.equal(P.canResume({...view,read_only:true,can_resume:true}),false)
+})
+test('StudyLattice keeps only tangential port ranges and binds the locked source and geometry-only descriptor',async()=>{
+  const {StudyLattice,studyGrid}=await load('study/StudyLattice.tsx')
+  const {matchesMesh,meshRequest}=await load('mesh.ts')
+  const {renderToStaticMarkup}=await import('react-dom/server')
+  const {createElement}=await import('react')
+  const {locked:study,mesh}=fixtures()
+  const grid=studyGrid(study)
+  assert.deepEqual(grid.domain_m,mesh.domain_m)
+  for(const p of grid.ports){
+    const axes=Object.keys(p.physical_opening.ranges_m)
+    assert.equal(axes.length,2)
+    assert.equal(axes.includes(p.face[0]),false)
+  }
+  const source={study,generation:31,grid}
+  assert.deepEqual(meshRequest(source),{source:'study',study_token:study.study_token,pick:study.source.pick,config_sha256:study.source.config_sha256})
+  assert.equal(matchesMesh(mesh,source,'S','low'),true)
+  for(const patch of [{format:'tm1.surface-mesh/0'},{study_result_id:null},{geometry_only:false},{field:'Ts'},{pick},
+    {phase:'B'},{config_sha256:'x'},{wall_rule:'tm1_threshold_v1'},{domain_m:[1,2,3]},{byte_length:0}])
+    assert.equal(matchesMesh({...mesh,...patch},source,'S','low'),false)
+  const html=renderToStaticMarkup(createElement(StudyLattice,{load:study,generation:31}))
+  assert.match(html,/查看三维晶格.*仅几何预览（无热场）/s)
+  assert.equal(renderToStaticMarkup(createElement(StudyLattice,{load:{...study,shape:[4,4,1]}})),'')
+})

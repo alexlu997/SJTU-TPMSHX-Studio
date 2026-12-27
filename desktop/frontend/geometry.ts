@@ -1,7 +1,7 @@
 import * as T from 'three'
 import {cell, type Field, type Probe} from './data'
 import {defaultMap,tables,type ColorMap,type Limits} from './colormaps'
-import type {Preview} from './Plan'
+import type {SurfaceGrid} from './Plan'
 import type {SurfaceData} from './mesh'
 import {trilinearSampleCellField} from './recolor'
 
@@ -46,7 +46,7 @@ const output=`
   #include <colorspace_fragment>
 }`
 // Each opening is a zero-depth box in local meters. The fourth component identifies its side.
-function openings(grid:Preview){
+function openings(grid:SurfaceGrid){
   const centers:T.Vector4[]=[],extents:T.Vector3[]=[]
   for(const {physical_opening:{center_m,ranges_m},side} of grid.ports){
     centers.push(new T.Vector4(...center_m).setW(side==='A'?0:1))
@@ -72,7 +72,7 @@ const clay=`
     }
     return mix(base,tint/max(weight,.001),min(weight,1.)*.75);
   }`
-function studioMaterial(source:Field|Preview,domain:number[],clip:T.Vector4){
+function studioMaterial(source:Field|SurfaceGrid,domain:number[],clip:T.Vector4){
   const scalar=!('ports' in source)
   const mat=new T.ShaderMaterial({toneMapped:false,side:T.DoubleSide,
     uniforms:{domain:{value:new T.Vector3().fromArray(domain)},uClip:{value:clip},
@@ -130,7 +130,7 @@ export function visibleHit(hits:T.Intersection<T.Mesh<T.BufferGeometry,T.ShaderM
   })
 }
 
-export function lattice(data:SurfaceData,clip:T.Vector4,source:Field|Preview){
+export function lattice(data:SurfaceData,clip:T.Vector4,source:Field|SurfaceGrid){
   const g=new T.BufferGeometry()
   g.setAttribute('position',new T.BufferAttribute(data.positions,3))
   const normal=new T.BufferAttribute(data.normals,3)

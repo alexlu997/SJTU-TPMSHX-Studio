@@ -8,7 +8,7 @@ from time import sleep
 
 import installed_checks as win
 from reliability import Desktop
-from test_engine import DIGESTS, SHAPES, field_digest
+from test_engine import HX, SHAPES, field_digest
 from tm1.file_io.result_io import load_result
 from verify_kit import OUTPUT, REPORTS, copy_stage, sha
 
@@ -103,7 +103,9 @@ def solve(ui, index, config):
     terminal = json.loads((folder/'terminal.json').read_text(encoding='utf-8'))
     result = load_result(Path(terminal['outputs']['result']))
     digest = field_digest(result)
-    assert DIGESTS[index] == digest, (index, digest)
+    assert HX[index]['field_sha256'] == digest, (index, digest)
+    e = result.metadata['calibration_evidence']
+    assert e['stage'] == 'solved' and e['overall']['evidence_sha256'] == HX[index]['evidence_sha256']
     ui.js("click('算例')")
     ui.until(READY)
     return dict(job=job, digest=digest)
@@ -128,7 +130,8 @@ def roundtrip(ui, index, shots):
     ui.until("text('.status')==='已另存 JSON'&&!q('.project b')")
     config = json.loads(path.read_text(encoding='utf-8'))
     assert [config['solver'][k] for k in ('Nx', 'Ny', 'Nz')] == grid
-    assert config['extrap']['allow'] == (tid == 'air-3d')
+    assert config['flags']['desktop_hx_v1'] and config['df_mode'] == 'experimental'
+    assert config['extrap']['allow'] and config['sco2_nu']
     before = solve(ui, index, config)
     dialog(ui, False, path)
     ui.until(READY + '&&' + MANUAL + "&&button('还原文件')")
@@ -226,7 +229,7 @@ def main():
         shots.append(capture(ui, '01-menu'))
         ui.js("q('.project>button').click()")
         ui.until("!q('.menu')")
-        for index in range(len(DIGESTS)):
+        for index in range(len(HX)):
             row = roundtrip(ui, index, shots)
             report['cases'].append(row)
             print(row, flush=True)

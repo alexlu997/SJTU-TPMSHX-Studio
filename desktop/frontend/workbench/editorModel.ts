@@ -31,7 +31,7 @@ export function portPrefix(side:Side,end:End,second:boolean) {
 export function gridKey(c:Case){
   const g=c.geometry
   const co2=c.fluid_A.type==='co2'||c.fluid_B.type==='co2'
-  return JSON.stringify([co2,three(c),g.L_dom_m,g.H_dom_m,three(c)?g.Lz_m:null,g.tpms,g.L_cell_mm,g.t_wall_mm,g.k_s_W_mK])
+  return JSON.stringify([co2,three(c),g.L_dom_m,g.H_dom_m,three(c)?g.Lz_m:null,g.tpms,g.delta_levelset,c.zones,g.L_cell_mm,g.t_wall_mm,g.k_s_W_mK])
 }
 
 export function startEdit(config:Case,manual:boolean):Edit {
@@ -199,6 +199,12 @@ export function numeric(e:Edit,field:string,raw:string) {
   if(!s&&key==='Lz_m'&&record[key]===null&&!three(e.config))return
   if(!s&&key==='Lz_m'&&!three(e.config)){e.errors[field]='请使用「清除深度」确认移除';return}
   const n=Number(s), min=minimum[key]
+  if(key==='delta_levelset'){
+    if(!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)||!Number.isFinite(n))
+      e.errors[field]='请输入有限的等值面偏置'
+    else record[key]=n
+    return
+  }
   if(!/^[+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)||!Number.isFinite(n)) {
     e.errors[field]='请输入完整的有限数值'
   } else if(/^\+?\d+$/.test(s)&&!Number.isSafeInteger(n)) e.errors[field]='整数超出安全范围'

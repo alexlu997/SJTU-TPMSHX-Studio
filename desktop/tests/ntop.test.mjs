@@ -22,7 +22,7 @@ test('all active axes and safe integer product are checked before preview',()=>{
 test('depth, sampling, source, generation-bound token lifetime and hard checks invalidate save',()=>{
   const valid=(p=preview,s=source,sample=preview.sample)=>matchesPlan(p,s,sample,2,1000000)
   assert.equal(valid(),true)
-  for(const patch of [{sampling:'boundaries'},{counts:[10,20,1]},{extrusion_depth_mm:31}])
+  for(const patch of [{sampling:'cell_centres'},{counts:[10,20,1]},{extrusion_depth_mm:31}])
     assert.equal(valid(preview,source,{...preview.sample,...patch}),false)
   for(const patch of [{row_version:4},{result_id:'another'},{kind:'candidate',pick}])assert.equal(valid(preview,{...source,...patch}),false)
   assert.equal(valid({...preview,expires_utc:'2000-01-01T00:00:00Z'}),false)
@@ -46,7 +46,7 @@ test('single-flight preview retains only the latest input during a pending job',
   assert.deepEqual(started,[1,3])
   assert.deepEqual(seen,[3])
 })
-test('cancelled folder picker, accepted save, publishing, exact seven-file receipt and token-only reveal',async()=>{
+test('cancelled folder picker, accepted save, publishing, exact phase package receipt and token-only reveal',async()=>{
   const sent=[]
   const request={request_id:job.request_id,preview_token:preview.preview_token,plan_sha256:preview.plan_sha256}
   const data=[null,{...snap,kind:'export'},{...snap,kind:'export',state:'publishing',seq:2},
@@ -65,4 +65,52 @@ test('cancelled folder picker, accepted save, publishing, exact seven-file recei
   assert.deepEqual(sent.at(-1),['ntop_reveal',{request:{v:1,reveal_token:receipt.reveal_token},generation:31}])
   await assert.rejects(api.save(31,{...request,path:'forbidden'}))
   await assert.rejects(api.reveal(31,'folder'))
+})
+
+test('GeometryQuality exposes screening, walls, connectivity, ports and the blocked implicit plan',async()=>{
+  const {GeometryQuality}=await load('study/GeometryQuality.tsx')
+  const {createElement}=await import('react')
+  const {renderToStaticMarkup}=await import('react-dom/server')
+  const {phase,blocked}=fixtures()
+  const html=p=>renderToStaticMarkup(createElement(GeometryQuality,{plan:p}))
+  for(const label of ['全域体素检查','最小法向壁厚','最小对壁间隙','可达半径下界','雅可比','孤岛','对侧暴露','加密复核',
+    'tpms_implicit.csv','15 件',phase.phase_plan_sha256])assert.ok(html(phase).includes(label),label)
+  const rejected={...phase,...blocked,qc:{...phase.qc,coverage:'screening',failures:['failed-wall'],unresolved:['thin']},
+    implicit:{...phase.implicit,eligible:false,over_limit:true,reasons_zh:['需要更密的隐式图']}}
+  const result=html(rejected)
+  for(const label of ['抽样筛查','failed-wall','thin','需要更密的隐式图','请取消勾选隐式场后重新预览','已阻断'])assert.ok(result.includes(label),label)
+})
+test('NtopDialog never downgrades an implicit plan and confirms only the exact warnings and source',async()=>{
+  const {canPublish,samePreview,phaseFiles,saveRequest,packageNames}=await load('study/projection.ts')
+  const {phase,blocked}=fixtures()
+  const id=job.request_id
+  const plan={...phase,preview_token:'8'.repeat(64)}
+  assert.equal(matchesPlan(plan,plan.stamp.source,plan.sample,3,1e6),true)
+  for(const patch of [{...blocked},{preview_token:''},{warning_sha256:null},{export_allowed:false},
+    {qc:{...plan.qc,export_allowed:false}},{implicit:{...plan.implicit,eligible:false}},{ordered_names:phaseFiles(false)}]){
+    const rejected={...plan,...patch}
+    assert.equal(samePreview(rejected,plan.stamp.source,plan.sample,3,1e6),true)
+    assert.equal(canPublish(rejected),false)
+    assert.throws(()=>saveRequest(rejected,id,plan.warning_sha256))
+  }
+  assert.throws(()=>saveRequest(plan,id))
+  assert.throws(()=>saveRequest(plan,id,'e'.repeat(64)))
+  assert.throws(()=>saveRequest({...plan,warning_sha256:'e'.repeat(64)},id,plan.warning_sha256))
+  assert.equal(Object.hasOwn(saveRequest(preview,id),'confirmed_warning_sha256'),false)
+  const sent=[]
+  await connect((method,args)=>{sent.push([method,args]);return {v:1,ok:true,data:null}})
+  const request=saveRequest(plan,id,plan.warning_sha256)
+  assert.equal(await api.save(31,request),null)
+  assert.deepEqual(sent,[['ntop_save',{generation:31,request:{v:1,request_id:id,confirmed_warning_sha256:plan.warning_sha256,
+    preview_token:plan.preview_token,plan_sha256:plan.plan_sha256}}]])
+  const received={...receipt,include_implicit:true,plan_sha256:plan.plan_sha256,warning_sha256:plan.warning_sha256,
+    warnings_zh:plan.warnings_zh,files:phaseFiles(true).map(name=>({...receipt.files[0],name}))}
+  assert.ok(validReceipt(received,id,plan.plan_sha256,plan))
+  for(const patch of [{include_implicit:false},{files:receipt.files},{warnings_zh:plan.warnings_zh.toReversed()},{warning_sha256:null}])
+    assert.equal(validReceipt({...received,...patch},id,plan.plan_sha256,plan),false)
+  const legacy={...receipt,format:null,include_implicit:null,files:packageNames.map(name=>({...receipt.files[0],name}))}
+  assert.ok(validReceipt(legacy,id,preview.plan_sha256))
+  assert.equal(validReceipt(legacy,id,preview.plan_sha256,preview),false)
+  await connect(()=>({v:1,ok:false,error:{code:'publish_unknown',message_zh:'发布结果未知'}}))
+  await assert.rejects(api.save(31,request),/先核验原请求.*切勿重复发布/)
 })

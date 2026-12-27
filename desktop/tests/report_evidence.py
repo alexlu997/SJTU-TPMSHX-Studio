@@ -57,7 +57,11 @@ def seeds(ui):
     setup(ui)
     switch(ui, 'report')
     runs = facts(ui)
-    assert runs[1]['nu_only_applicability'] and not runs[2]['nu_only_applicability']
+    for r in runs.values():
+        assert r['nu_only_applicability'] is False and r['eligibility'] == 'rejected'
+        e = r['calibration_evidence']
+        assert e['policy_id'] == 'desktop_hx_v1' and e['stage'] == 'solved'
+        assert e['overall']['status'] == 'extrapolated'
     assert runs[2]['eligibility'] == 'rejected' and not runs[2]['applicability_ok']
     assert {r['metrics']['Q']['unit'] for r in runs.values()} == {'W', 'W/m'}
     ui.js("""window.transfersSeen=[];const oldFetch=window.fetch; window.fetch=function(url,...args){
@@ -132,7 +136,8 @@ def chats(ui, runs, report):
     ui.until("q('[data-fact=Q]')&&q('[data-fact=dP_B]')")
     snap = read_set(ui, [1, 2], runs)
     assert snap['seq'] == 5 and ui.js("transfersSeen.length===0")
-    assert ui.js("q('[data-fact=Q]').title").endswith(str(runs[1]['metrics']['Q']['value'])+' W/m')
+    title = ui.js("q('[data-fact=Q]').title")
+    assert str(runs[1]['metrics']['Q']['value'])+' W/m' in title and '实验标定外推' in title
     assert ui.js("!q('.rp-log').scrollLeft")
     report['shots'].append(capture(ui, '01-comparison-links-1300'))
     detect(ui, 'comparison')

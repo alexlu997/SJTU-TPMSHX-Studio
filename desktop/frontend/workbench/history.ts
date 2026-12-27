@@ -1,5 +1,5 @@
 import {benchmark, benchRun, call, connection, fieldTimings, warmSurface} from '../bridge'
-import {unpack, type Case, type Field, type Job, type Report, type Topology} from '../data'
+import {unpack, type HistoryOrigin,type Migration,type Case, type Field, type Job, type Report, type Topology} from '../data'
 import type {Preview} from '../Plan'
 import type {FactSet} from '../report/protocol'
 import {sameEntry,type Entry} from './historyState'
@@ -22,23 +22,30 @@ export function qualification(status: string) {
   return status === 'eligible' ? '通过计算门槛' : status === 'rejected' ? '未通过' : '未核实'
 }
 
-export type Candidate={job_id:string;number:number;config:Case;gridChanged:boolean;flowChanged:boolean}
+export type Original={job_id:string;number:number;config:Case;resolved:Case;config_sha256:string;physics_label:string;read_only:boolean}
+export type Candidate=Migration&{source:HistoryOrigin;job_id:string;number:number;config:Case;gridChanged:boolean;flowChanged:boolean}
 export function reference({job_id:jobId,row_version:rowVersion}:Entry){return {jobId,rowVersion}}
 export async function parameters(row:Entry){
-  const p=await call<Candidate>('history_parameters',reference(row))
+  const p=await call<Original>('history_parameters',reference(row))
   if(p.job_id!==row.job_id||p.number!==row.number)throw Error('历史条目已变更')
+  return p
+}
+export async function copyHistory(row:Entry){
+  const p=await call<Candidate>('history_copy',reference(row))
+  if(p.job_id!==row.job_id||p.number!==row.number||p.source.job_id!==row.job_id||p.source.number!==row.number||
+    p.source.kind!=='history'||!p.source.config_sha256)throw Error('历史来源已变更，请重新选择')
   return p
 }
 export async function archive(row:Entry):Promise<Run>{
   const opened=await call<Opened>('history_open',reference(row))
   return fromOpened(row,opened)
 }
-export type Opened=Pick<Run,'config'|'grid'|'resolved'>&{item:Entry;job_id:string;result_id:string;warnings:Job['warnings']}
+export type Opened=Pick<Run,'config'|'grid'|'resolved'>&{calibration_evidence:Job['calibration_evidence'];item:Entry;job_id:string;result_id:string;warnings:Job['warnings']}
 export function fromOpened(row:Entry,opened:Opened):Run{
   if(!sameEntry(row,opened.item)||opened.job_id!==row.job_id)throw Error('历史条目已变更')
-  return {entry:row,resultId:opened.result_id,number:row.number,label:row.label,topology:row.topology,grid:opened.grid,
+  return {entry:opened.item,resultId:opened.result_id,number:row.number,label:row.label,topology:row.topology,grid:opened.grid,
     config:opened.config,resolved:opened.resolved,
-    job:{id:row.job_id,state:row.state,progress:null,warnings:opened.warnings}}
+    job:{id:row.job_id,state:row.state,progress:null,warnings:opened.warnings,calibration_evidence:opened.calibration_evidence}}
 }
 
 export async function loadRun(run: Run,live=()=>true): Promise<Selection> {
@@ -76,7 +83,7 @@ export async function loadRun(run: Run,live=()=>true): Promise<Selection> {
   if ('__TM1_SELF_CHECK__' in window) {
     const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', raw))
     const sha256 = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
-    Object.assign(window, {tm1Field: field, tm1Check: {...report, sha256}})
+    Object.assign(window, {tm1Field: field, tm1Check: {...report, sha256,calibration_evidence:run.job.calibration_evidence}})
   }
   return {field,run}
 }

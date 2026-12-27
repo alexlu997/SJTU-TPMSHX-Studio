@@ -1,12 +1,12 @@
 import * as T from 'three'
-import {fluid,type Preview} from './Plan'
+import {fluid,type SurfaceGrid} from './Plan'
 import type {Case,Field} from './data'
 import {arrowPath,caption,flowSymbol,leaders,overlap,portArrow,portColors} from './leaders'
 
 const axes=['x','y','z']
 const cube=Array.from({length:8},(_,i)=>[i&1,(i>>1)&1,(i>>2)&1])
 const loop=[[0,0],[1,0],[1,1],[0,1],[0,0]]
-export function guides(grid:Preview){
+export function guides(grid:SurfaceGrid){
   const size=grid.domain_m,diag=Math.hypot(...size)
   const corners=cube.map(bits=>new T.Vector3().fromArray(size.map((s,i)=>s*bits[i])))
   const positions:number[]=[],colors:number[]=[]

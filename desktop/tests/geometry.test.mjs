@@ -6,7 +6,7 @@ import * as T from 'three'
 import {createServer} from 'vite'
 
 const root=fileURLToPath(new URL('../',import.meta.url))
-const server=await createServer({root,configFile:false,esbuild:{jsx:'automatic'},server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true}})
+const server=await createServer({root,configFile:false,esbuild:{jsx:'automatic'},server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
 const {legendStops,raster}=await server.ssrLoadModule('/frontend/capture.ts')
 const {arrows,arrowLines,velocityPlane}=await server.ssrLoadModule('/frontend/arrows.ts')
@@ -598,7 +598,7 @@ test('fieldGroups releases inactive 3D vector blocks on quantity switch or tab l
   let holdFieldGroup=null
   win.__TAURI_INTERNALS__={
     invoke:async(method,args)=>{
-      if(method==='connect')return {workspace_id:'groups-test',generation:9,workspace_mode:'test'}
+      if(method==='connect')return {hello:{desktop_physics:'hx-v1',phase_v2:true,resources_sha256:'c'.repeat(64)},workspace_id:'groups-test',generation:9,workspace_mode:'test'}
       if(method==='describe_group')return {
         format:'tm1.field-block/1',resource_id:'res-1',job_id:args.id,result_id:args.resultId,group:args.group,
         cell_shape:[3,2,2],edges,fields:vecFields,byte_length:rawBuf.byteLength

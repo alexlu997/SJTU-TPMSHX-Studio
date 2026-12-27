@@ -66,7 +66,11 @@ export function SetupInspector({edit, c, file, historyNumber, manual, recommend,
         {['Gyroid','Diamond'].map(tpms => <button key={tpms} disabled={locked}
           aria-pressed={form.tpms === tpms} onClick={() => change('tpms', tpms)}>{tpms}</button>)}
       </div></div>
+      <p>等值面偏置 δ · {c.geometry.delta_levelset}（在外域中编辑）</p>
+      {c.zones.enabled===true?<details className="archive-parameters"><summary>连续控制场 · 只读</summary>
+        <pre>{JSON.stringify(c.zones.config,null,2)}</pre></details>:<p>均匀胞元与壁厚</p>}
       {inputs.map(([k,name,symbol],i) => {
+        if(i<2&&c.zones.enabled)return null
         const mass = k==='ua' && c.fluid_A.mass_flow_kg_s!==null || k==='ub' && c.fluid_B.mass_flow_kg_s!==null
         const label = mass ? name.replace('速度','质量流量') : name, unit = mass ? 'kg/s' : symbol
         return <div key={k}>

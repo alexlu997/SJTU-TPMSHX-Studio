@@ -1,7 +1,9 @@
 import {call as invoke,connection} from './bridge'
 import {useEffectEvent, useLayoutEffect, useState} from 'react'
 import type {Field, Case} from './data'
-import type {Preview} from './Plan'
+import type {SurfaceGrid} from './Plan'
+import type {Load,Pick} from './study/types'
+import {samePick} from './study/projection'
 import {meshFailure} from './meshPolicy'
 import {clearDirectProjectionCache,fieldCodes,type ProjectionMessage,type ProjectionRequest,type ProjectionResult} from './recolor'
 
@@ -9,12 +11,33 @@ export const phaseCodes=['A','B','S'] as const
 export const levels=['low','medium','high'] as const
 export const MESH_CACHE_LIMIT=96*1024*1024
 type Descriptor={
-  format:string;resource_id:string|null;source:'config'|'result';job_id?:string;result_id?:string
-  phase:string;detail:string;topology:string;field?:string;phase_rule:string;domain_m:number[]
+  format:string;resource_id:string|null;source:'config'|'result'|'study';job_id?:string|null;result_id?:string|null
+  pick?:Pick;config_sha256?:string;study_result_id?:string|null;geometry_only?:boolean;unit?:string|null
+  phase_plan_sha256?:string;source_mode?:string;wall_rule?:string;warnings_zh?:string[]
+  phase:string;detail:string;topology:string;field?:string|null;phase_rule:string;domain_m:number[]
   vertex_count:number;triangle_count:number;byte_length:number
 }
 export type SurfaceData={descriptor:Descriptor;positions:Float32Array;normals:Float32Array;indices:Uint32Array;scalars?:Float32Array}
-export type Source={grid:Preview;input:Case;f?:never;field?:never}|{grid:Preview;f:Field;field:number;input?:never}
+export type Locked=Load & {mode:'locked'}
+type Owner=Field|Case|Locked
+export type Source={grid:SurfaceGrid} & (
+  {input:Case;f?:never;field?:never;study?:never}|{f:Field;field:number;input?:never;study?:never}|
+  {study:Locked;generation:number;input?:never;f?:never;field?:never})
+export function meshRequest({f,input,study}:Source){
+  if(study)return {source:'study',study_token:study.study_token,pick:study.source.pick,config_sha256:study.source.config_sha256}
+  return f?{source:'result',job_id:f.job_id,result_id:f.result_id}:{source:'config',config:input}
+}
+export function matchesMesh(d:Descriptor,{grid,f,input,study}:Source,phase:string,detail:string,initial?:string){
+  if(d.phase!==phase||d.detail!==detail||d.topology!==(f?.topology??input?.geometry.tpms??study?.topology)||
+     d.domain_m?.length!==3||!d.domain_m.every((v,i)=>Math.abs(v-grid.domain_m[i])<=1e-12)||
+     d.byte_length!==(f?28:24)*d.vertex_count+12*d.triangle_count)return false
+  if(study)return d.format==='tm1.surface-mesh/1'&&d.source==='study'&&d.geometry_only===true&&
+    d.job_id===null&&d.result_id===null&&d.field===null&&d.unit===null&&d.study_result_id===study.result_id&&
+    d.wall_rule==='normal_offset_v2'&&/^[a-f0-9]{64}$/.test(d.phase_plan_sha256??'')&&
+    d.config_sha256===study.source.config_sha256&&!!d.pick?.key?.ref&&samePick(d.pick,study.source.pick)
+  return d.format==='tm1.surface-mesh/0'&&(f?d.source==='result'&&d.result_id===f.result_id&&
+    d.job_id===f.job_id&&d.field===initial:d.source==='config')
+}
 type State={key:string;owner?:Field;mesh?:SurfaceData;error?:string}
 type Cached={mesh:SurfaceData;lastHash:string;geometryHash:string}
 export const testing='__TM1_SELF_CHECK__' in window
@@ -25,21 +48,21 @@ export const transfers={described:0,opened:0,consumed:0,discarded:0,pending:0,er
 // Generation- and source-isolated module cache survives <Activity> hides without leaking across cases.
 const meshStore={
   generation:-1,
-  owner:undefined as Field|Case|undefined,
+  owner:undefined as Owner|undefined,
   entries:new Map<string,Cached>(),
 }
-export function clearMeshCache(onlyOwner?:Field|Case){
+export function clearMeshCache(onlyOwner?:Owner){
   if(onlyOwner!==undefined&&meshStore.owner!==onlyOwner)return
   meshStore.entries.clear()
   meshStore.owner=undefined
   meshStore.generation=-1
   clearDirectProjectionCache()
 }
-export function cachedMeshPositions(owner?:Field|Case){
+export function cachedMeshPositions(owner?:Owner){
   if(meshStore.generation!==connection()||(owner!==undefined&&meshStore.owner!==owner))return [] as Float32Array[]
   return Array.from(meshStore.entries.values(),item=>item.mesh.positions)
 }
-function alignStore(generation:number,owner:Field|Case|undefined){
+function alignStore(generation:number,owner:Owner|undefined){
   if(meshStore.generation===generation&&meshStore.owner===owner)return
   meshStore.entries.clear()
   meshStore.generation=generation
@@ -63,11 +86,12 @@ export async function digest(data:ArrayBuffer|Uint8Array<ArrayBuffer>){
 // Serialize both mounted views. Pending generations only run if still current.
 let flight=Promise.resolve()
 export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabled:boolean,persistent=true){
-  const {f,input,field,grid}=source
-  const owner=f??input
+  const {f,input,field,grid,study}=source
+  const owner=f??input??study
   const phase=phaseCodes[phaseIndex],detail=levels[detailIndex]
-  const request=f?{source:'result',job_id:f.job_id,result_id:f.result_id}:{source:'config',config:input}
-  const key=enabled?JSON.stringify({generation:connection(),request:input?.geometry??request,phase,detail,policy:grid.mesh_risk?.[detail]}):''
+  const request=meshRequest(source)
+  const key=enabled?JSON.stringify({generation:study?source.generation:connection(),request:input?[input.geometry,input.zones]:request,
+    phase,detail,policy:grid.mesh_risk?.[detail]}):''
   const currentField=useEffectEvent(()=>f?fieldCodes[field]:undefined)
   const [state,set]=useState<State>({key:''})
   const [retry,again]=useState(0)
@@ -81,6 +105,7 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
       set({key:'',owner:f})
       return
     }
+    if(study&&source.generation!==generation){set({key,error:'研究构型已失效，请重新载入'});return}
     alignStore(generation,owner)
     function show(entry:Cached){
       // Hashes identify the displayed wire block. Counters count only RPCs.
@@ -105,14 +130,12 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
         const initial=currentField()
         transfers.described++
         const d=await invoke<Descriptor>('describe_mesh',{request:f?{...request,field:initial}:request,phase,detail},generation)
-        const match=d.format==='tm1.surface-mesh/0'&&d.source===request.source&&d.phase===phase&&d.detail===detail&&
-          d.topology===(f?.topology??input?.geometry.tpms)&&d.domain_m.every((v,i)=>Math.abs(v-grid.domain_m[i])<=1e-12)&&
-          (!f||(d.result_id===f.result_id&&d.job_id===f.job_id&&d.field===initial))
+        const match=matchesMesh(d,source,phase,detail,initial)
         let bytes=new ArrayBuffer(0)
         if(d.resource_id!==null){
           transfers.opened++
           if(testing&&hold){const wait=hold;hold=undefined;await wait()}
-          const discard=!active||!match
+          const discard=!active||!match||generation!==connection()
           bytes=await invoke<ArrayBuffer>('mesh_bytes',{id:d.resource_id,discard},generation)
           if(discard)transfers.discarded++;else transfers.consumed++
         }
@@ -147,7 +170,7 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
       }}
       finally{transfers.pending--}
     }
-    if(request.source==='result'){
+    if(request.source!=='config'){
       flight=flight.then(load)
       return ()=>{active=false}
     }

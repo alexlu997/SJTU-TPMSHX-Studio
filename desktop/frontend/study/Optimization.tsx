@@ -2,7 +2,7 @@ import {useState} from 'react'
 import {ArrowDownToLine, Plus, X} from 'lucide-react'
 import type {Topology} from '../data'
 import type {Study} from './state'
-import type {Arrangement, Base, Caps, Cond, Continuous, Defaults, FieldSpec, Limits, Mode, Param, Range, Search, Seed, Var} from './types'
+import type {Arrangement, Base, Caps, Cond, Continuous, Defaults, FieldSpec, Limits, Mode, Param, Range, Search, Seed, Smoothness, Var} from './types'
 import {message} from './api'
 import {goals, integer, numberInput} from './projection'
 import {Checkbox, Input, num, options, Ports, portTemplate, rawValues, Select, windowInput, type Edit, type Raw, type SeedDraft} from './QuickDesign'
@@ -45,7 +45,7 @@ function condition(c:Raw):Cond{
 }
 function bounds(r:Raw,k:string,label:string):Range{
   const lo=numberInput(r[k+'_min']??'',label+'下界',false),hi=numberInput(r[k+'_max']??'',label+'上界',false)
-  if(hi<=lo)throw Error(label+'上界应大于下界。')
+  if(hi<lo||hi===lo&&!['L','t'].includes(k))throw Error(label+'上界应大于下界。')
   return [lo,hi]
 }
 function limits(c:Raw,id:string,mustHeat:boolean){
@@ -54,6 +54,15 @@ function limits(c:Raw,id:string,mustHeat:boolean){
   if(mustHeat||c.Q_min_W)entry.Q_min_W=n('Q_min_W','换热下限')
   for(const [k,label] of Object.entries(optionalLimits))if(c[k])entry[k as keyof Limits]=n(k,label)
   return entry
+}
+export function gradientLimits(r:Raw,caps:Caps):{smoothness?:Smoothness}{
+  if(r.kind!=='continuous'||r.smoothness!=='1')return {}
+  if(!caps.features.spline_gradient_v1.enabled)throw Error('当前服务不支持空间平滑梯度约束。')
+  const smoothness:Smoothness={kind:'spline_gradient_v1'}
+  if(r.max_grad_L?.trim())smoothness.max_grad_L=num(r,'max_grad_L','胞元长度梯度上限')
+  if(r.max_grad_t?.trim())smoothness.max_grad_t=num(r,'max_grad_t','壁厚梯度上限')
+  if(!smoothness.max_grad_L&&!smoothness.max_grad_t)throw Error('请至少填写一个有限正数作为梯度上限。')
+  return {smoothness}
 }
 export function optimizationTask(r:Raw,rows:Raw[],base:Base,caps:Caps):Param|Continuous{
   const kind=r.kind,goal=r.goal as Mode,topology=r.topology as Topology
@@ -72,21 +81,25 @@ export function optimizationTask(r:Raw,rows:Raw[],base:Base,caps:Caps):Param|Con
   if(kind==='continuous'){
     if(goal==='min_volume')throw Error('连续场不支持最小体积。')
     const axis=(k:string)=>integer(r['n_ctrl_'+k],k+' 轴控制点',1,Math.min(32,caps.limits.control_axis))
-    const field_spec:FieldSpec={n_ctrl_x:axis('x'),n_ctrl_y:axis('y'),...(volume?{n_ctrl_z:axis('z')}:{}),
+    const field_spec:FieldSpec={n_ctrl_x:axis('x'),n_ctrl_y:axis('y'),...(volume&&r.layout!=='xy'?{n_ctrl_z:axis('z')}:{}),
       symmetric_y:r.symmetric_y==='1',spline_order:integer(r.spline_order,'样条阶数',1,3) as 1|2|3,
       L_bounds:bounds(r,'L','胞元长度'),t_bounds:bounds(r,'t','壁厚')}
-    if(goal==='pareto_q_dp')return {...common,kind,field_spec,objective_mode:goal,mass_requirements:null}
+    if(field_spec.L_bounds[0]===field_spec.L_bounds[1]&&field_spec.t_bounds[0]===field_spec.t_bounds[1])
+      throw Error('胞元长度与壁厚至少有一项可变。')
+    const limits=gradientLimits(r,caps)
+    if(goal==='pareto_q_dp')return {...common,...limits,kind,field_spec,objective_mode:goal,mass_requirements:null}
     if(!volume&&!base.config.geometry.Lz_m)throw Error('二维减重需要物理深度。请先在工作台填写，再带入基准。')
     const constraints=Object.fromEntries(ids.map((id,i)=>{
       const c=rows[i]
       return [id,{Q_min_W:num(c,'Q_min_W',id+' 换热下限'),dP_A_max_Pa:num(c,'dP_A_max_Pa',id+' A 压降上限'),
         dP_B_max_Pa:num(c,'dP_B_max_Pa',id+' B 压降上限')}]
     }))
-    return {...common,kind,field_spec,objective_mode:'min_mass',mass_requirements:{solid_density_kg_m3:density(),conditions:constraints}}
+    return {...common,...limits,kind,field_spec,objective_mode:'min_mass',mass_requirements:{solid_density_kg_m3:density(),conditions:constraints}}
   }
-  if(!volume||base.config.zones.enabled||base.config.geometry.delta_levelset!==0)
-    throw Error('参数化优化需要三维均匀对称基准，请在工作台调整后重新带入。')
+  if(!volume)throw Error('参数化优化需要三维基准，请在工作台调整后重新带入。')
   const selected=names.filter(k=>r['vary_'+k]==='1')
+  if(base.config.zones.enabled&&selected.some(k=>k==='L_cell_mm'||k==='t_wall_mm'))
+    throw Error('连续模板不能用均匀胞元或壁厚覆盖，请改选外域或端口变量。')
   if(selected.length<2)throw Error('请至少选择两个设计变量。')
   if(selected.some(k=>names.indexOf(k)>=5)&&r.port!=='partial_template')throw Error('窗口变量只能用于局部窗口模板。')
   if(goal!=='pareto_q_dp'&&!selected.some(k=>names.indexOf(k)<(goal==='min_volume'?3:5)))
@@ -126,7 +139,9 @@ export function Optimization({study,caps,base,seed}:{study:Study;caps:Caps;base:
     try{
       const data=await seed(),s=data.seed
       lock({...data,gen:study.state.generation})
-      update({...raw,...fieldInput(data.base.config.solver.Nz>1?d.field_3d:d.field_2d),topology:s.topology,
+      const {zones,solver}=data.base.config
+      const field=zones.enabled?zones.config as FieldSpec:solver.Nz>1?d.field_3d:d.field_2d
+      update({...raw,...fieldInput(field),layout:field.n_ctrl_z?'xyz':'xy',topology:s.topology,
         arrangement:s.arrangement??'',...windowInput(s.port_template),custom:'0'})
       setRows([conditionInput(s,'当前')])
     }catch(e){fail(message(e))}finally{wait(false)}
@@ -155,6 +170,7 @@ export function Optimization({study,caps,base,seed}:{study:Study;caps:Caps;base:
             disabled={['parametric','continuous'].filter(k=>!f[k as 'parametric'|'continuous'].enabled)}/>
           <Select edit={edit} name="goal" label="研究目标" items={param?goals:{pareto_q_dp:goals.pareto_q_dp,min_mass:goals.min_mass}}/>
           <Select edit={edit} name="method" label="方法" items={{bo:'贝叶斯优化',sobol:'Sobol 采样'}} disabled={[!f.bo.enabled?'bo':'',!f.sobol.enabled?'sobol':'']}/>
+          {!f.bo.enabled&&raw.method!=='sobol'&&<p className="st-warn st-span">贝叶斯优化不可用，请明确选择 Sobol 采样。</p>}
           {[f.parametric,f.continuous,f.bo,f.sobol].map((item,i)=>!item.enabled&&<p className="st-warn st-span" key={i}>{['参数化','连续场','贝叶斯优化','Sobol'][i]} · {item.reason_zh}</p>)}
           {Object.entries({n_init:'初始点',n_iter:'迭代数',q_batch:'每批点数',seed:'随机种子'}).map(([k,label])=><Input key={k} edit={edit} name={k} label={label}/>)}
           <small className="st-span">{raw.method==='sobol'?'Sobol 采样':pair?'qLogNEHVI':'qLogNEI'} · 预计 {Number.isSafeInteger(budget)&&budget>0?budget:'—'} 点{!param&&'，另算一批基准'}</small>
@@ -177,11 +193,19 @@ export function Optimization({study,caps,base,seed}:{study:Study;caps:Caps;base:
                 </fieldset>
               </div>)}
             </>:<>
-              <h3 className="st-span">{volume?'XYZ 体控制点':'XY 平面控制点'}</h3>
-              {(volume?['x','y','z']:['x','y']).map(k=><Input key={k} edit={edit} name={'n_ctrl_'+k} label={k+' 轴控制点'}/>)}
+              {volume&&<Select edit={edit} name="layout" label="控制场布局" wide items={{xyz:'XYZ 体控制点',xy:'XY 平面沿深度挤出'}}/>}
+              {(volume&&raw.layout!=='xy'?['x','y','z']:['x','y']).map(k=><Input key={k} edit={edit} name={'n_ctrl_'+k} label={k+' 轴控制点'}/>)}
               <Select edit={edit} name="spline_order" label="样条阶数" items={options(['1','2','3'])}/>
               <Checkbox edit={edit} name="symmetric_y" label="沿 y 对称"/>
               {Object.entries({L_min:'L 下界',L_max:'L 上界',t_min:'t 下界',t_max:'t 上界'}).map(([k,v])=><Input key={k} edit={edit} name={k} label={v+' / mm'}/>)}
+              {f.spline_gradient_v1.enabled&&<div className="st-span">
+                <Checkbox edit={edit} name="smoothness" label="空间平滑梯度约束（spline_gradient_v1）"/>
+                {raw.smoothness==='1'&&<div className="st-grid">
+                  <Input edit={edit} name="max_grad_L" label="L 梯度上限 / mm/mm"/>
+                  <Input edit={edit} name="max_grad_t" label="t 梯度上限 / mm/mm"/>
+                  <small className="st-span">至少填写一项，留空的场不设梯度上限。</small>
+                </div>}
+              </div>}
               <small className="st-span">每轴最多 {caps.limits.control_axis} 点，决策维数上限 {caps.limits.decision_dim}，由后端核验。</small>
             </>}
           </div>

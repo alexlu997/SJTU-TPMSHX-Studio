@@ -1,10 +1,10 @@
 import {useRef, useState} from 'react'
 import {ArrowDownToLine, Plus, X} from 'lucide-react'
 import {fluidNames, type Topology} from '../data'
-import type {Arrangement, Base, Caps, Defaults, Fluid, PortSide, Prop, Quick, QuickRow, Seed, Template} from './types'
+import type {Arrangement, Base, Caps, Defaults, Fluid, PortSide, Prop, Quick, QuickRow, Vec, Seed, Template} from './types'
 import type {Study} from './state'
 import {message} from './api'
-import {integer, numberInput} from './projection'
+import {integer, numberInput, gridInput} from './projection'
 
 export type SeedDraft=()=>Promise<{base:Base;seed:Seed}>
 export type Raw=Record<string,string>
@@ -103,16 +103,35 @@ function row(r:Raw,allowed:Fluid[]):QuickRow {
     dT_hot_K:r.target==='dT_hot_K'?num(r,'dT_hot_K',prefix+'热侧温降'):null,
     dP_hot_limit_frac:num(r,'dp_hot',prefix+'热侧压降上限')/100,dP_cold_limit_frac:num(r,'dp_cold',prefix+'冷侧压降上限')/100}
 }
-export function quickTask(r:Raw,rows:Raw[],caps:Caps,based_on_sha256:string|null):Quick{
+export function quickTask(r:Raw,rows:Raw[],caps:Caps,based_on_sha256:string|null,template?:Base):Quick{
   const d=caps.defaults!
   const cases=rows.map(x=>row(x,d.quick_fluids))
   if(!cases.length||cases.length>Math.min(4,caps.limits.conditions)||new Set(cases.map(c=>c.case)).size!==cases.length)
     throw Error('请检查工况数量，工况编号不能重复。')
-  const optional=(k:string,label:string)=>r[k]?num(r,k,label):null
-  const common={cases,arrangement:r.arrangement as Arrangement,rho_s_kg_m3:num(r,'rho_s_kg_m3','密度'),
+  if(!caps.features.desktop_hx_v1.enabled||!d.desktop_hx_v1||!d.resources_sha256||!d.parameter_version)
+    throw Error('当前服务缺少桌面实验标定能力。')
+  if(cases.some(c=>c.T_in_hot_K<=c.T_in_cold_K||Math.max(c.dP_hot_limit_frac,c.dP_cold_limit_frac)>1))
+    throw Error('热侧温度须高于冷侧，压降上限不得超过 100%。')
+  const optional=(k:string,label:string)=>r.mode!=='full_3d'&&r[k]?num(r,k,label):null
+  const common={cases,desktop_hx_v1:d.desktop_hx_v1,parameter_version:d.parameter_version,resources_sha256:d.resources_sha256,
+    arrangement:r.arrangement as Arrangement,rho_s_kg_m3:num(r,'rho_s_kg_m3','密度'),
     k_s_W_mK:num(r,'k_s_W_mK','导热率'),prop_model:r.prop_model as Prop,height_m:optional('height_m','固定高度'),
     max_span_m:optional('max_span_m','最大横跨'),max_length_m:optional('max_length_m','最大长度'),
     port_template:portTemplate(r),based_on_sha256}
+  if(r.mode==='full_3d'){
+    if(!caps.features.full_3d.enabled||!template?.config.flags.desktop_hx_v1||template.config.solver.Nz<2)
+      throw Error('全三维选型需要已预检的三维工作台模板。')
+    const envelopes_m=(r.envelopes??'').split(/[;；]/).map(s=>{
+      const values=s.trim().split(/[,，×xX\s]+/)
+      if(values.length!==3)throw Error('每组包络须填写长、宽、深三个值。')
+      return values.map(x=>numberInput(x,'三维包络')) as Vec
+    })
+    if(new Set(envelopes_m.map(d=>d.join())).size!==envelopes_m.length||envelopes_m.length>caps.limits.quick_combinations)
+      throw Error('包络不能重复或超出组合数上限。')
+    const coarse=gridInput(r.coarse??''),fine=gridInput(r.fine??'')
+    return {...common,kind:'quick',mode:'full_3d',evaluation:'full_3d',refine:false,template_config:template.config,
+      envelopes_m,...(coarse?{coarse_grid:coarse}:{}),...(fine?{fine_grid:fine}:{})}
+  }
   if(r.mode==='fixed')return {...common,kind:'quick',mode:'fixed',refine:false,
     cell:{topology:r.topology as Topology,L_cell_mm:num(r,'L_cell_mm','胞元长度'),t_wall_mm:num(r,'t_wall_mm','壁厚')}}
   const list=(k:string,label:string)=>r[k].trim().split(/[,，\s]+/).map(v=>numberInput(v,label))
@@ -122,10 +141,10 @@ export function quickTask(r:Raw,rows:Raw[],caps:Caps,based_on_sha256:string|null
   if(nodes.topologies.length*nodes.L_cell_mm.length*nodes.t_wall_mm.length>limit)throw Error('枚举组合超出 '+limit+' 项，请减少节点。')
   return {...common,kind:'quick',mode:'auto',nodes,refine:r.refine==='1'}
 }
-export function QuickDesign({study,caps,seed}:{study:Study;caps:Caps;seed:SeedDraft}){
+export function QuickDesign({study,caps,seed,base}:{study:Study;caps:Caps;seed:SeedDraft;base:()=>Promise<Base>}){
   const d=caps.defaults!,available=caps.features.quick
   const [raw,update]=useState(()=>quickInput(d)),[cases,setCases]=useState(()=>[caseInput(d,1)])
-  const [link,setLink]=useState<{hash:string;gen:number}>(),[warning,warn]=useState(''),[error,fail]=useState('')
+  const [link,setLink]=useState<{hash:string;gen:number;base:Base}>(),[warning,warn]=useState(''),[error,fail]=useState('')
   const [seeding,setSeeding]=useState(false),next=useRef(2)
   function edited(fromSeed=true){
     if(link&&fromSeed){setLink(undefined);warn('已改为手填，工作台关联已解除。')}
@@ -135,9 +154,10 @@ export function QuickDesign({study,caps,seed}:{study:Study;caps:Caps;seed:SeedDr
   async function bring(){
     setSeeding(true);fail('')
     try{
-      const {seed:value}=await seed()
-      setLink({hash:value.base_sha256,gen:study.state.generation})
-      const all={...raw,...windowInput(value.port_template??{kind:'full_open'}),k_s_W_mK:String(value.k_s_W_mK),
+      const {seed:value,base:input}=await seed()
+      const g=input.config.geometry
+      setLink({hash:value.base_sha256,base:input,gen:study.state.generation})
+      const all={...raw,envelopes:g.Lz_m?[g.L_dom_m,g.H_dom_m,g.Lz_m].join(' '):'',...windowInput(value.port_template??{kind:'full_open'}),k_s_W_mK:String(value.k_s_W_mK),
         topology:value.topology,arrangement:value.arrangement??d.arrangement}
       update(all)
       setCases([caseInput(d,1,value)])
@@ -147,11 +167,14 @@ export function QuickDesign({study,caps,seed}:{study:Study;caps:Caps;seed:SeedDr
   }
   const linked=link?.gen===study.state.generation
   const fluids=Object.fromEntries(d.quick_fluids.map(k=>[k,fluidNames[k]]))
-  function submit(){
+  async function submit(){
+    setSeeding(true)
     try{
-      const input=quickTask(raw,cases,caps,linked?link!.hash:null)
+      const template=raw.mode==='full_3d'||linked?await base():undefined
+      if(linked&&template?.revision!==link!.base.revision)throw Error('工作台已变更，请重新带入或解除关联。')
+      const input=quickTask(raw,cases,caps,linked?link!.hash:null,template)
       fail('');void study.submit(input)
-    }catch(e){fail(message(e))}
+    }catch(e){fail(message(e))}finally{setSeeding(false)}
   }
   return <div className="st-form st-pane">
     <div className="st-form-head"><h3>选型条件</h3>
@@ -184,13 +207,19 @@ export function QuickDesign({study,caps,seed}:{study:Study;caps:Caps;seed:SeedDr
         <button disabled={cases.length>=Math.min(4,caps.limits.conditions)} onClick={()=>{edited();setCases([...cases,caseInput(d,next.current++)])}}><Plus/>添加工况</button>
         <div className="st-group st-grid">
           <h3 className="st-span">胞元与端口</h3>
-          <Select edit={edit} name="mode" label="搜索方式" wide items={{auto:'自动枚举',fixed:'固定胞元'}}/>
+          <Select edit={edit} name="mode" label="搜索方式" wide items={{auto:'自动枚举',fixed:'固定胞元',full_3d:'全三维实算'}}
+            disabled={caps.features.full_3d.enabled?[]:['full_3d']}/>
+          <small className="st-span">{raw.mode==='full_3d'?'保留当前三维模板的控制场、拓扑与偏置。':'仅继承工况，搜索均匀候选。实算复核要求同一筛选记录的阻力来源一致，建议按拓扑和标定范围分开筛选。'}</small>
           {raw.mode==='auto'?<>
             {d.topologies.map(t=><Checkbox key={t} edit={edit} name={t} label={t}/>)}
             <Input edit={edit} name="L_nodes" label="胞元长度节点 L / mm" wide text/>
             <Input edit={edit} name="t_nodes" label="壁厚节点 t / mm" wide text/>
             <small className="st-span">节点间用空格或逗号分隔</small>
             <div className="st-span"><Checkbox edit={edit} name="refine" label="局部细化"/></div>
+          </>:raw.mode==='full_3d'?<>
+            <Input edit={edit} name="envelopes" label="包络（长 宽 深）/ m · 多组用分号分隔" wide text/>
+            <Input edit={edit} name="coarse" label="粗网格（可选）" placeholder="nx × ny × nz" text/>
+            <Input edit={edit} name="fine" label="精网格（可选）" placeholder="nx × ny × nz" text/>
           </>:<>
             <Select edit={edit} name="topology" label="拓扑" items={options(d.topologies)} wide/>
             <Input edit={edit} name="L_cell_mm" label="胞元长度 / mm"/>
@@ -204,7 +233,7 @@ export function QuickDesign({study,caps,seed}:{study:Study;caps:Caps;seed:SeedDr
           <Input edit={edit} name="rho_s_kg_m3" label="密度 / kg/m³"/>
           <Select edit={edit} name="prop_model" label="物性模式" wide
             items={Object.fromEntries(d.prop_models.map(k=>[k,k==='const'?'常物性':'平均物性']))}/>
-          {Object.entries({max_span_m:'最大横跨',max_length_m:'最大长度',height_m:'固定高度'}).map(([k,label])=>
+          {raw.mode!=='full_3d'&&Object.entries({max_span_m:'最大横跨',max_length_m:'最大长度',height_m:'固定高度'}).map(([k,label])=>
             <Input key={k} edit={edit} name={k} label={label+' / m'} placeholder="可选"/>)}
         </div>
       </fieldset>

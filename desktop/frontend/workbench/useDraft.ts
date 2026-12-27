@@ -138,7 +138,7 @@ export function useDraft(session: Session | undefined, onEdit: () => void,active
         const input=candidate(draft),key=gridKey(input)
         const reuse=draft.recommend&&recommendation.current?.key===key
         const next=await preview(revision,reuse?mergeCounts(input,recommendation.current!.config):input,draft.recommend&&!reuse)
-        if(draft.recommend&&next.revision===revision&&session.generation===activeGeneration.current)
+        if(sequence.current===revision&&draft.recommend&&next.revision===revision&&session.generation===activeGeneration.current)
           recommendation.current={key,config:next.config}
         if(sequence.current!==revision||session.generation!==activeGeneration.current)return
         if(next.revision!==revision)throw Error('试算版本不一致，请重新核验。')
@@ -147,7 +147,7 @@ export function useDraft(session: Session | undefined, onEdit: () => void,active
         latest.current={...draft,config:next.config,recommend:false,raw}
         receivePreview(next)
       } catch (e) {
-        if (sequence.current===revision){
+        if (sequence.current===revision&&session.generation===activeGeneration.current){
           setGridError(String(e))
           waiting.current?.reject(Error(String(e)))
           waiting.current=undefined

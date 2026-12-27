@@ -1,3 +1,4 @@
+import {FactCalibration} from './FactLink'
 import {solveLabel} from '../computeClient'
 import {Figures} from './Figure'
 import type {FactRef,FactSet} from './protocol'
@@ -124,6 +125,7 @@ export function Result({binding,job,view,control,entries,proof,evidence,focus,se
       {timing&&<small>{timing}{checked&&' · 原件已复核'}</small>}
       <button data-view disabled={!view} onClick={()=>view?.(row)}>在工作台查看场图<ArrowUpRight/></button>
     </div>
+    <FactCalibration run={f}/>
     <div className="rp-facts">
       <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-Q':undefined}><span>换热量 Q</span><strong data-q={m.Q.value} title={m.Q.value==null?undefined:m.Q.value+" "+m.Q.unit}>{heat(m.Q.value)} {m.Q.unit}</strong></div>
       <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-T_out_A':undefined}><span>A 侧出口温度</span><strong>{metric(m.T_out_A)}</strong></div>

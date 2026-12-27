@@ -1,3 +1,4 @@
+import {CalibrationBadge} from '../CalibrationBadge'
 import {applyKey} from './validation'
 import {useEffect,useLayoutEffect,useRef} from 'react'
 import {ArrowLeft,Check,ChevronRight,Info} from 'lucide-react'
@@ -65,6 +66,8 @@ function Domain({ui}:Props){
       {hasDepth(c)&&<button className="edit-link" data-clear-depth onClick={()=>ui.setPrompt({kind:'depth'})}>清除深度</button>}
     </>}
     {volume&&edit.manual&&<Value ui={ui} path="solver.Nz" label="Z 网格数 Nz"/>}
+    <Value ui={ui} path="geometry.delta_levelset" label="等值面偏置 δ"/>
+    <p>可填正值、负值或零。几何有效范围由预检确定。</p>
     <h4>固体导热</h4>
     <Value ui={ui} path="geometry.k_s_W_mK" label="导热率" unit="W/(m·K)"/>
     <p>局部端口尺寸不随外域变化。</p>
@@ -156,9 +159,6 @@ function Solver({ui}:Props){
     <h4>收敛模式</h4>
     <Options name="收敛模式" choices={['引擎默认','F2']} value={s.convergence_mode==='f2'?1:0}
       onChange={v=>ui.change(e=>{e.config.solver.convergence_mode=v?'f2':null})}/>
-    <label className="check-line"><input type="checkbox" data-field="extrap.allow" checked={c.extrap.allow}
-      onChange={ev=>ui.change(e=>{e.config.extrap.allow=ev.target.checked})}/>允许外推</label>
-    <p>外推不扩大模型适用范围。</p>
     <label className="check-line"><input type="checkbox" data-field="flags.variable_rho_cp" checked={c.flags.variable_rho_cp}
       onChange={ev=>ui.change(e=>{e.config.flags.variable_rho_cp=ev.target.checked})}/>变密度与比热</label>
     <details className="advanced">
@@ -291,6 +291,7 @@ export function CaseEditor({ui}:Props){
     }}>
       {confirm?<Confirm ui={ui}/>:<>
         <Page ui={ui}/>
+        {snapshot&&<CalibrationBadge calibration_evidence={snapshot.report.calibration_evidence}/>}
         {warnings.length>0&&<details className="advanced"><summary>预检提示（{warnings.length}）</summary>
           {warnings.map((w,i)=><p key={i}>{w.message}</p>)}</details>}
       </>}

@@ -24,6 +24,38 @@ python -m pip check
 
 In a linked worktree without local native builds, export `TPMSHX_GEOMETRY_EXTENSION`, `TPMSHX_PREPARATION_EXTENSION`, `TPMSHX_RESULT_EXTENSION`, and `TPMSHX_NATIVE_SOLVER_EXTENSION` pointing to the primary checkout's `native/lib/<host>/` directory.
 
+## Desktop v0.3.0
+
+From the repository root, use the interpreter in `.venv-path` and the matching published
+solver, preparation, result and geometry libraries. Install the locked desktop dependencies.
+Run these checks on Windows.
+
+```powershell
+pnpm --dir desktop run build
+node --experimental-strip-types --test desktop/tests/*.test.mjs
+node desktop/tests/fixtures/study_v1/browser.mjs
+$python = Get-Content .venv-path -TotalCount 1
+& $python -X utf8 -B -m pytest -q desktop/tests/test_engine.py desktop/tests/study_flow.py
+& $python -X utf8 -B -m ruff check .
+git diff --check
+```
+
+The browser fixture uses simulated IPC. It checks both layout sizes, cancellation,
+warning confirmation, implicit rejection, mesh discard and draft isolation. The Python
+checks use real Worker pipes. Compare all seven one-thread legacy digests and all seven
+[desktop digests](../desktop/tests/fixtures/goldens/desktop_hx_v1.json) independently.
+Verify the archived design fields, grid, metrics and solved evidence. The study test
+checks the seven-file archive and both phase packages before publication. It acknowledges
+the staged test packages as aborted.
+
+For each staged base and CPU BO kit, run `desktop/tests/verify_kit.py` and
+`desktop/tests/study_flow.py` in a fresh lab. Verify the installed libraries and
+resource digest. Check the four fixed Shanghai one-thread digests separately from
+automatic-thread runs. WebView2 must complete five cases, consume 27 meshes, discard
+one late reply, release all handles and GPU objects, reload history, and reproduce
+ray picks and local recoloring. Check native save, cancel, reveal and recovery with
+the actual host. Record visible desktop and performance evidence separately.
+
 ## CI workflows
 
 - `.github/workflows/ci.yml`: fast push/PR gate (skips docs-only edits completely). Runs `ruff`, generated header check, and path classification on Ubuntu, then dispatches only affected lanes in parallel:

@@ -28,7 +28,7 @@ function choose(group:string,item:string){
 }
 function checkSetupLabels(){
   const labels=[...document.querySelectorAll('.plan .port-leaders text')]
-  assert(labels.length===4&&labels.every(el=>/^[AB] (入口|出口) · (空气|水)$/.test(el.textContent!)),'setup port labels')
+  assert(labels.length===4&&labels.every(el=>/^[AB] (入口|出口) · (空气|水|sCO₂|CO₂)$/.test(el.textContent!)),'setup port labels')
 }
 function checkPortArrows(){
   checkSetupLabels()
@@ -434,7 +434,7 @@ async function checkScene(){
   const clipped=await physical3D('Ta')
   return {shell,shellProbe,clip,solid,meshProbe,domains,locked,recolored,recoloredProbe,restored,repeated,b,again,exterior,lattice,clipped}
 }
-type Wire = Report & {sha256:string}
+type Wire = Report & {sha256:string;calibration_evidence:import('./calibration').Evidence}
 const current = () => window as unknown as {tm1Check:Wire;tm1Field:Field}
 const plots = () => Promise.all([...document.querySelectorAll<HTMLCanvasElement>('.plot canvas')].map(canvas => {
   const pixels = canvas.getContext('2d')!.getImageData(0,0,canvas.width,canvas.height)
@@ -635,11 +635,15 @@ export async function verify(){
       await wait(()=>text('aside').includes('插值显示')&&pixel().some((v,j)=>v!==original[j]),'continuous mode')
       const {tm1Check:wire,tm1Field:{grid}}=current()
       assert(wire.descriptor.cell_shape.join()===shape.join(),'wire shape')
-      if(i===2||i===3){
-        assert(wire.nuOnlyApplicability&&wire.status==='rejected'&&!wire.requirements.applicability,'Shanghai recorded gates')
-        assert(text('.status').includes('通过计算门槛')&&!!q('.verdict.pass')&&!document.querySelector('.verdict .diagnostics'),'Shanghai desktop gates')
-        assert(document.querySelectorAll(`[data-run="${i+1}"] .run-badges .ok`).length===2,'Shanghai history badges')
-      }
+      const proof=wire.calibration_evidence
+      assert(wire.nuOnlyApplicability===false&&proof?.version==='CalibrationEvidence/v1'&&proof.policy_id==='desktop_hx_v1'&&
+        proof.stage==='solved'&&proof.overall.status==='extrapolated'&&proof.overall.reasons.some(r=>r.code==='measurement_unverified')&&
+        !!q('aside .calibration[data-stage="solved"]'),'desktop solved calibration')
+      assert(wire.status==='rejected'&&!q('.verdict.pass')&&!!q('.verdict .diagnostics'),'desktop design gates')
+      assert(text('.status').includes('适用范围未通过')===(wire.requirements.applicability===false),'desktop applicability')
+      const row=q(`[data-run="${ordinal+1}"]`) as HTMLButtonElement
+      assert(row?.dataset.job===wire.descriptor.job_id&&row.querySelectorAll('.run-badges .ok').length===1&&
+        row.textContent?.includes('实验标定外推'),'desktop history badges')
       if(i===3){
         const inlet=grid.ports.find(p=>p.side==='B'&&p.role==='inlet')!.discrete_coverage.axes.x
         assert(inlet.cell_count===13&&inlet.aligned_edges===false,'B inlet coverage')

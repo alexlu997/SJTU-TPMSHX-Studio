@@ -155,7 +155,9 @@ def reopen(ui, docs, report):
         row = rows(ui)[-doc['number']]
         assert row['job_id'] == doc['job_id'] and row['Q']['unit'] == live['unit']
         assert row['eligibility']['design'] == doc['terminal_summary']['design']
-        assert row['nu_only_applicability'] is doc['terminal_summary']['nu_only_applicability']
+        assert row['nu_only_applicability'] is doc['terminal_summary']['nu_only_applicability'] is False
+        assert not row['read_only'] and row['physics_label']
+        assert row['calibration_summary'] == doc['terminal_summary']['calibration_evidence']['overall']
         assert_error(ui, "rpc('describe',{id:'"+doc['job_id']+"'})", '本次会话')
         assert_error(ui, "rpc('show_files',{jobId:'"+doc['job_id']+"'})", '本次会话')
         assert_error(ui, "rpc('history_open',"+json.dumps(dict(**ref(row), generation=ui.generation+1))+")", '断开')
@@ -163,10 +165,12 @@ def reopen(ui, docs, report):
         if 'sco2' in (row['fluid_A'], row['fluid_B']):
             raw = read(output(ui, doc)/'metrics.json')['qualification']['design']
             assert 'model_scope' in raw['reasons'] and raw['requirements']['model_scope'] is None
+            assert 'calibration_transfer' in raw['reasons']
             assert not row['nu_only_applicability'] and row['eligibility']['design'] == 'rejected'
-            assert ui.js("text('.verdict h3')==='不可用于设计'&&text('.verdict [data-summary]').includes('模型适用域未获确认')")
+            assert ui.js("text('.verdict h3')==='不可用于设计'&&text('aside .calibration').includes('实验标定外推')")
             report.setdefault('scopeRejected', []).append(row['number'])
         opened = rpc(ui, 'history_open', **ref(row))
+        assert opened['calibration_evidence'] == doc['terminal_summary']['calibration_evidence']
         assert opened['config'] == doc['config'] and opened['resolved'] == doc['resolved']
         assert opened['grid']['actual_shape'] == row['actual_shape'] and opened['grid']['ports']
         assert all(k not in opened for k in ('output_dir', 'session_id', 'request_id'))
@@ -352,6 +356,8 @@ def drafts(ui, docs, report):
     ui.until(READY+"&&text('.grid-mode').includes('来自历史 #3')")
     descendant = solve(ui)
     assert descendant['source']['kind'] == 'history' and descendant['source']['number'] == 3
+    assert descendant['source']['job_id'] == docs[2]['job_id']
+    assert descendant['source']['config_sha256'] == rpc(ui, 'history_parameters', **ref(rows(ui)[-3]))['config_sha256']
     assert descendant['number'] == 6 and descendant['config'] == cfg
     setup(ui)
     select(ui, 6)
@@ -507,10 +513,10 @@ def main():
                 second.until(IDLE+"&&document.querySelectorAll('[data-history-id]').length===5")
                 assert len(rows(second)) == 5 and not list(session_dir(second).glob('*.bin'))
                 row = rows(second)[-1]
-                assert row['number'] == 1 and row['nu_only_applicability']
+                assert row['number'] == 1 and row['nu_only_applicability'] is False
                 assert row['eligibility'] == dict(physical='passed', applicability='failed', design='rejected')
                 samples = second.js('observeBadges.disconnect();badgeSamples')
-                assert samples and all(n == 2 and '资格通过' in t and '已收敛' in t for t, n in samples), samples
+                assert samples and all(n == 1 and '适用范围未通过' in t and '已收敛' in t for t, n in samples), samples
                 report['startupNu'] = dict(samples=samples, eligibility=row['eligibility'], metricsSHA256=before)
                 samples = second.js('firstInlets')
                 assert samples and all(len(scan) == 4 and all(len(t) == 2 and all(t) for t in scan)

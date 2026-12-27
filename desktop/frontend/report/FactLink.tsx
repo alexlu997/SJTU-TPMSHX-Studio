@@ -1,8 +1,19 @@
+import {calibrationLabel,type Physics} from '../calibration'
+import {CalibrationBadge} from '../CalibrationBadge'
 import {useState} from 'react'
 import {ArrowUpRight,Copy} from 'lucide-react'
-import type {Metric} from '../data'
-import {heat,pressure} from '../data'
-import {evidenceKey,resolveFact,type Block,type FactRef,type FactSet} from './protocol'
+import {heat,pressure,type Metric} from '../data'
+import {evidenceKey,resolveFact,type Block,type FactRef,type FactSet,type Facts} from './protocol'
+
+// Keep the sealed run intact. Only the view adds labels to legacy facts.
+export function factPhysics(run:Facts):Physics{
+  if(run.calibration_evidence||run.read_only===false||run.physics_label&&!run.read_only)return run
+  return {read_only:true,calibration_evidence:null,physics_label:run.physics_label??'历史原口径 · cfd_smooth',physics_note:run.physics_note}
+}
+export function FactCalibration({run}:{run:Facts}){
+  return <CalibrationBadge {...factPhysics(run)} converged={run.converged}
+    formal_eligible={run.eligibility==='unverified'?null:run.eligibility==='eligible'}/>
+}
 
 export type Inspect=(set:FactSet,column:number,metric?:string)=>void
 export const metricName:Record<string,string>={Q:'换热量',dP_A:'A 侧压降',dP_B:'B 侧压降',T_out_A:'A 侧出口温度',T_out_B:'B 侧出口温度',
@@ -47,7 +58,7 @@ export function FactLink({link,set,locate,inspect}:{link:FactRef;set?:FactSet;lo
   const related=!['Q','energy_imbalance_rel','LMTD','UA','U','effectiveness','NTU'].includes(link.metric)
   const name='#'+set.runs[link.column].number+' '+(allMetricName[link.metric]??link.metric)
   return <span className="fact-link">
-    <button title={name+' · '+m.value+' '+m.unit} data-fact={link.metric} onClick={()=>locate(link)}>{formatMetric(m,link.metric)}</button>
+    <button title={name+' · '+m.value+' '+m.unit+' · '+calibrationLabel(factPhysics(set.runs[link.column]))} data-fact={link.metric} onClick={()=>locate(link)}>{formatMetric(m,link.metric)}</button>
     {related&&<button aria-label={'在工作台查看'+name+'的相关场'} title="查看相关场，场值不等于汇总指标" disabled={!inspect}
       onClick={()=>inspect?.(set,link.column,link.metric)}><ArrowUpRight size={14}/></button>}
   </span>

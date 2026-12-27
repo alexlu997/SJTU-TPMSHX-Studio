@@ -1,3 +1,4 @@
+import {summaryLabel} from '../calibration'
 import {useEffect,useState} from 'react'
 import {call} from '../bridge'
 import {reference} from '../report/protocol'
@@ -43,6 +44,8 @@ function Summary({row}:{row:Entry}){
     <span className="run-title"><b>#{row.number}</b><strong>{row.label}</strong></span>
     <small>{row.topology} · {fluidNames[row.fluid_A]}–{fluidNames[row.fluid_B]}</small>
     <small>{row.dimension}D · {row.actual_shape?.join('×')}</small>
+    <small data-testid="history-physics">{row.physics_label||'口径未核实'}{row.read_only&&' · 只读'}</small>
+    {row.calibration_summary&&<small title={row.calibration_summary.evidence_sha256}>{summaryLabel(row.calibration_summary)}</small>}
     <Inlets row={row}/>
     {row.state==='completed'?<>
       <span className="quantity" data-q={Q.value} title={Q.value==null?undefined:Q.value+' '+Q.unit}>Q {heat(Q.value)} {Q.unit}</span>

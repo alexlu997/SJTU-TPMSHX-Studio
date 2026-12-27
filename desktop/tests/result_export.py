@@ -1,6 +1,7 @@
 """Check image composition, exact CSV values, and the native save boundary."""
 import csv
 from io import StringIO
+import math
 import json
 from pathlib import Path
 import re
@@ -105,10 +106,25 @@ def check_table(path, runs):
     assert raw.startswith(b'\xef\xbb\xbf') and b'\n' not in raw.replace(b'\r\n', b'')
     assert b':\\' not in raw and b'sk-' not in raw
     table = list(csv.reader(StringIO(raw.decode('utf-8-sig'))))
-    assert len(table) == 1+6*len(runs)
-    for j, row in enumerate(table[1:]):
-        run = runs[j//6]
-        assert len(row) == len(table[0]) == 33
+    core = ['Q', 'T_out_A', 'T_out_B', 'dP_A', 'dP_B', 'energy_imbalance_rel']
+    engineering = 'LMTD UA U effectiveness NTU h_v_A h_v_B h_A_A h_A_B Nu_A Nu_B Re_A Re_B f_D_A f_D_B f_F_A f_F_B'.split()
+    pec = ['PEC_A', 'PEC_B'] if len(runs) > 1 and any(k in r['metrics'] for k in engineering for r in runs) else []
+    expected = [(i, k) for i, r in enumerate(runs) for k in core + [k for k in engineering if k in r['metrics']] + pec]
+    assert len(table) == 1+len(expected)
+    for (index, key), row in zip(expected, table[1:], strict=True):
+        run = runs[index]
+        assert len(row) == len(table[0]) == 41 and row[18] == key
+        proof = run['calibration_evidence']
+        assert proof['stage'] == 'solved' and proof['overall']['status'] == 'extrapolated'
+        assert row[33:36] == ['实验标定 · 外推', proof['resources_sha256'], proof['overall']['evidence_sha256']]
+        assert row[36:40] == [value for side in ('A', 'B')
+                              for value in (proof['sides'][side]['source_fluid'], proof['sides'][side]['thermal']['mode'])]
+        assert json.loads(row[40]) == proof['overall']['reasons']
+        assert row[26:29] == [str(run[k]).lower() if run[k] is not None else ''
+                              for k in ('converged', 'physics_ok', 'applicability_ok')]
+        assert row[29] == run['eligibility'] and row[30] == 'false' and row[31] == '不可用于设计'
+        if len(runs) > 1:
+            assert row[0] == str(runs[0]['number']) and bool(row[32]) == (index > 0)
         assert row[1:6] == [str(run['number']), run['result_id'], str(run['dimension']), run['topology'],
                             '×'.join(map(str, run['actual_shape']))]
         for side, pos in [('A', 6), ('B', 12)]:
@@ -116,34 +132,38 @@ def check_table(path, runs):
             assert row[pos] == inlet['type'] and row[pos+4] == inlet['control']
             for i, k in [(1, 'T_in_K'), (2, 'P_in_Pa'), (3, 'u_mps'), (5, 'mass_flow_kg_s')]:
                 assert (float(row[pos+i]) if row[pos+i] else None) == inlet[k]
-        key = row[18]
-        m, base = run['metrics'][key], runs[0]['metrics'][key]
+        if key in pec:
+            side = key[-1]
+            nu0, f0, nu, f = [r['metrics'].get(k+side, {}).get('value') for r in (runs[0], run) for k in ('Nu_', 'f_D_')]
+            assert not row[22] and not row[24] and row[20] == '1'
+            if all(x and x > 0 for x in (nu0, f0, nu, f)):
+                assert row[21] == 'available' and math.isclose(float(row[19]), (nu/nu0)/(f/f0)**(1/3), rel_tol=1e-14)
+            else:
+                assert row[21] == 'unavailable' and not row[19] and row[25]
+            continue
+        m, base = run['metrics'][key], runs[0]['metrics'].get(key)
         assert row[20:22] == [m['unit'], m['status']]
         assert (float(row[19]) if row[19] else None) == m['value']
         assert row[23] == ('百分点' if key == 'energy_imbalance_rel' else m['unit'])
-        if j < 6 or m['unit'] != base['unit'] or None in (m['value'], base['value']):
+        if not index or not base or m['unit'] != base['unit'] or None in (m['value'], base['value']):
             assert not row[22] and not row[24]
         else:
             d = m['value']-base['value']
-            assert float(row[22]) == (d*100 if m['unit'] == '1' else d)
+            assert float(row[22]) == (d*100 if key == 'energy_imbalance_rel' else d)
             if base['value'] > 0:
                 assert float(row[24]) == d/base['value']*100
             else:
                 assert not row[24] and row[25]
-        assert row[26:29] == [str(run[k]).lower() if run[k] is not None else ''
-                              for k in ('converged', 'physics_ok', 'applicability_ok')]
         if len(runs) == 1:
             assert not row[0] and not row[25] and not row[32]
-        elif j < 6:
+        elif not index:
             assert row[25] == '基准'
+        elif not base:
+            assert row[25] == '指标不可用'
         elif m['unit'] != base['unit']:
             assert row[25] == '单位不同'
         elif base['value'] and base['value'] > 0 and m['value'] is not None:
             assert not row[25]
-        assert row[29] == run['eligibility'] and row[30] == str(run['nu_only_applicability']).lower()
-        assert (row[31] == '通过计算门槛') == (run['eligibility'] == 'eligible' or run['nu_only_applicability'])
-        if len(runs) > 1:
-            assert row[0] == str(runs[0]['number']) and bool(row[32]) == (j >= 6)
     return dict(rows=len(table)-1, columns=len(table[0]), sha256=sha(path))
 
 

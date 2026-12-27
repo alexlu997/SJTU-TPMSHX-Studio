@@ -1,3 +1,5 @@
+import {CalibrationBadge} from '../CalibrationBadge'
+import {summaryLabel,qualificationText} from '../calibration'
 import {Activity, useLayoutEffect, useRef, useState} from 'react'
 import {ArrowLeft, ArrowRight, ArrowUpDown, History, Pause, Square, X} from 'lucide-react'
 import {TopBar} from '../TopBar'
@@ -11,6 +13,7 @@ import {Modal, StudyHistory} from './StudyHistory'
 import {QuickDesign, templateNames, type SeedDraft} from './QuickDesign'
 import {Optimization} from './Optimization'
 import {ParetoChart, pointLabel} from './ParetoChart'
+import {StudyLattice} from './StudyLattice'
 import {PortTable, SavedPackage, type ExportTarget} from './NtopDialog'
 import type {Base, Detail, Evidence, Load, Metric, Pick, Progress, Row, View} from './types'
 
@@ -52,8 +55,10 @@ function Status({row}:{row:Row}){
   const status=row.status==='completed'?m.feasible===null?'未设约束':m.feasible?'可行':'不可行':
     {failed:'求解失败',rejected:'预筛拒绝',partial:'未完成'}[row.status]
   return <span className={m.check==='flipped'||row.status!=='completed'?'st-warn':m.feasible?'st-ok':''}>
-    {[status,m.check&&checks[m.check],m.recommended&&'推荐',m.formal_front&&'正式前沿',
-      m.formal_eligible&&'正式资格',m.exploration_eligible&&'探索资格'].filter(Boolean).join(' · ')}
+    {[status,m.check&&checks[m.check],m.recommended&&(m.formal_eligible?'正式推荐':m.exploration_eligible?'探索推荐':'推荐待核验'),
+      m.coarse_front&&'粗网格前沿',m.verified_front&&'复核前沿',m.formal_front&&'正式前沿',
+      '正式资格'+qualificationText(m.formal_eligible),'探索资格'+qualificationText(m.exploration_eligible),
+      ...new Set(row.calibration?.map(item=>summaryLabel(item.calibration_evidence)))].filter(Boolean).join(' · ')}
   </span>
 }
 function Tags({row}:{row:Row}){
@@ -129,7 +134,7 @@ function OptimizationResults({view,study,loadingRows}:{view:View;study:Study;loa
           return <tr key={p.index} aria-selected={p.index===selected} onClick={()=>select(p.index)}>
             <th><button disabled={study.state.opening} onClick={e=>{e.stopPropagation();select(p.index)}}>方案 {p.index}</button></th>
             {axes&&<><td title={String(p.xy?.x??'')}>{format(p.xy?.x,7)}</td><td title={String(p.xy?.y??'')}>{format(p.xy?.y,7)}</td></>}
-            <td>{pointLabel(p)}{row?.reason_zh&&<p>{row.reason_zh}</p>}</td>
+            <td>{pointLabel(p)}{row&&<div><Status row={row}/></div>}{row?.reason_zh&&<p>{row.reason_zh}</p>}</td>
           </tr>
         })}</tbody>
       </table></div>
@@ -177,6 +182,9 @@ function StudyResult({study,tab}:{study:Study;tab:Tab}){
         {v.item.integrity!=='valid'&&' · 证据待核验'}
         {v.item.mode&&' · '+goals[v.item.mode]}{v.track&&' · '+tracks[v.track]}
         {v.input&&v.input.kind!=='quick'&&' · '+v.input.topology+' · 基准版本 '+v.input.base.revision}</p>
+      <p>{v.physics_label}{v.read_only&&' · 只读，不能续算或复核'}
+        {v.input?.kind==='quick'&&(v.input.mode==='full_3d'?' · 全三维实算':' · 均匀胞元筛选')}</p>
+      {v.smoothness&&<p data-testid="gradient-policy">空间平滑梯度上限（mm/mm）· L {v.smoothness.max_grad_L??'未设'} · t {v.smoothness.max_grad_t??'未设'} · {v.proposal_policy}</p>}
       {v.search&&<p>{methods[v.search.method]??v.search.method} · 种子 {v.search.seed} · 已评估 {c.total}/{v.search.n_init+v.search.n_iter*v.search.q_batch}
         {' · 可用 '+c.usable+' · 失败 '+c.failed+' · 原始粗网格前沿 '+c.front}</p>}
       {loadingRows&&<p role="status">正在分页加载已核验构型（已加载 {v.rows.items.length} / {c.total}）…</p>}
@@ -204,6 +212,8 @@ export function EvidenceList({items}:{items:Evidence[]}){
   return <>{items.map((e,i)=><div key={i} className="st-group">
     <h3>{choiceLabel(e)}</h3>
     <small>{e.shape?.join(' × ')} · {e.eligible===null?'原生设计资格未定':e.eligible?'原生设计资格通过':'原生设计资格未通过'}</small>
+    {e.calibration_evidence&&<CalibrationBadge calibration_evidence={e.calibration_evidence}
+      exploration_eligible={e.exploration_eligible} formal_eligible={e.eligible}/>}
     <MetricList items={e.metrics}/>
     {e.reasons_zh.map((s,j)=><p key={j} className="st-warn">{s}</p>)}
   </div>)}</>
@@ -231,7 +241,7 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
   const layerLabel=layerName(layer,continuous)
   const enabled=canUse(v)&&row.status==='completed'
   const ready=enabled&&!study.blocked&&!loading
-  const verify=feature.enabled&&d.verify.enabled&&(quick?m.feasible:sameRef(v.ref,v.item.head)&&(continuous||v.recommendation_revision!=null))
+  const verify=!v.read_only&&!v.item.read_only&&!d.read_only&&feature.enabled&&d.verify.enabled&&(quick?m.feasible:sameRef(v.ref,v.item.head)&&(continuous||v.recommendation_revision!=null))
   const evidence=pick&&d.metrics.find(e=>matches(e,pick))
   const template=v.input?.kind==='quick'?v.input.port_template:v.input?.kind==='parametric'?v.input.parametric_space.port_template:null
   function check(){
@@ -243,15 +253,22 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
     }catch(e){fail(message(e))}
   }
   function exportPoint(){
-    const two=continuous&&v.input?.kind==='continuous'&&v.input.base.config.solver.Nz===1&&pick.grid!=='fine'
+    const sourceBase=v.input&&'base' in v.input?v.input.base.config:undefined
+    const two=evidence?.shape?evidence.shape[2]===1:sourceBase?.solver.Nz===1&&pick.grid!=='fine'
     ntop({source:{kind:'candidate',pick},dimension:two?2:3,shape:evidence?.shape,
-      needsDepth:two&&v.input?.kind==='continuous'&&!v.input.base.config.geometry.Lz_m,
+      needsDepth:two&&!!sourceBase&&!sourceBase.geometry.Lz_m,
       label:row.label_zh+' · 行 '+row.key.index+' · 版本 '+v.item.revision,qualification:qualification(d!,pick)})
   }
   return <>
     <div className="st-line"><h2>{row.label_zh} · 行 {row.key.index}</h2>
       <button aria-label="关闭候选详情" onClick={close}><X/></button></div>
     {quick?<Status row={row}/>:<p>{layerLabel} · {dot?pointLabel(projectDots([dot],layer)[0]):'此层无有效值'}</p>}
+    <p>{d.physics_label}{d.read_only&&' · 只读'}</p>
+    {Object.entries(d.smoothness_checks??{}).map(([field,x])=><section key={field} data-testid="gradient-check">
+      <h3>{field} 梯度 · {x.feasible?'可行':'不可行'}</h3>
+      <p>最大邻边斜率 {x.max_edge_slope} · 梯度上界 {x.grad_upper} · 限值 {x.limit} mm/mm</p>
+      <p>最差区间 [{x.worst_span.join(', ')}] · 缩放系数 {x.reduction_factor}</p>
+    </section>)}
     {!v.partial&&<Tags row={row}/>}
     <p>{row.topology} · {row.domain_mm?.map(n=>format(n)).join(' × ')??'尺寸无有效值'} mm</p>
     {quick&&<p>胞元 {format(row.L_mm)} mm · 壁厚 {format(row.t_mm)} mm</p>}
@@ -270,7 +287,7 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
         try{await load(pick,d)}catch(e){fail(message(e))}finally{wait(false)}
       }}>{quick?'载入工作台做 3D 复核':'载入到工作台'}</button>
       {!choice.load.enabled&&<small>{choice.load.reason_zh}</small>}
-      <button disabled={!ready||!choice.export.enabled||!features.ntop.enabled} onClick={exportPoint}>导出 nTop 逆向包</button>
+      <button disabled={!ready||!choice.export.enabled||!features.ntop.enabled||!features.phase_v2.enabled||!features.phase_qc.enabled} onClick={exportPoint}>导出 nTop 逆向包</button>
       {(!features.ntop.enabled||!choice.export.enabled)&&<small>{features.ntop.reason_zh||choice.export.reason_zh}</small>}
       </>}
     </div>}
@@ -292,8 +309,8 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
   </>
 }
 
-export function LockedDesign({load,detail,change,exit,ntop,reason}:{
-  load:Load;detail:Detail;change:Change;exit:()=>void;ntop:Export;reason?:string
+export function LockedDesign({load,detail,change,exit,ntop,reason,generation,mesh}:{
+  generation:number;mesh:boolean;load:Load&{mode:'locked'};detail:Detail;change:Change;exit:()=>void;ntop:Export;reason?:string
 }){
   const {pick,label}=load.source
   const availability=detail.choices.find(c=>samePick(c.pick,pick))?.export
@@ -311,6 +328,8 @@ export function LockedDesign({load,detail,change,exit,ntop,reason}:{
         dimension:load.shape[2]===1?2:3,shape:load.shape
       })}>导出 nTop 逆向包</button>
       <p>{reason??availability?.reason_zh}</p>
+      {mesh&&load.shape[2]>1&&<StudyLattice key={generation+load.study_token} load={load} generation={generation}
+        reload={()=>{exit();change('study')}}/>}
       <PortTable ports={load.ports}/><EvidenceList items={detail.metrics}/>
     </div>
   </div>
@@ -367,7 +386,7 @@ export function StudyWorkspace({study,change,activity,job,control,seed,base,load
     <div className={'st-body'+(hasDetail&&wide?' st-expanded':'')+(result?' st-show-results':'')}>
       <div className="st-inputs">
         {inputs?.defaults?<>
-          <Activity mode={tab==='quick'?'visible':'hidden'}><QuickDesign study={study} caps={inputs} seed={seed}/></Activity>
+          <Activity mode={tab==='quick'?'visible':'hidden'}><QuickDesign study={study} caps={inputs} seed={seed} base={base}/></Activity>
           <Activity mode={tab==='optimization'?'visible':'hidden'}><Optimization study={study} caps={inputs} base={base} seed={seed}/></Activity>
         </>:<div className="st-pane st-padded"><p>{offline||caps?.features.quick.reason_zh||'尚未取得后端默认输入，请刷新状态。'}</p>
           <button onClick={()=>void study.refreshCaps()}>刷新状态</button></div>}

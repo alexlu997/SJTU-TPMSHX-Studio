@@ -153,3 +153,36 @@ test('readView streams validated first-screen pages via onProgress without waiti
   assert.equal(p1Calls,1)
   assert.equal(progressCount,0)
 })
+
+test('shared study schema stays synchronized and validates the new optional fields at IPC',async()=>{
+  const {readFile}=await import('node:fs/promises')
+  const read=async path=>JSON.parse(await readFile(new URL(path,import.meta.url),'utf8'))
+  const schema=await read('./fixtures/study_v1/contract.json')
+  assert.deepEqual(schema,await read('../../src/tm1/applications/worker/study_v1.json'))
+  assert.ok(schema.Smoothness&&schema.Save&&schema.Sample)
+  const cont=await read('../../tests/python/worker/fixtures/study_v1/continuous_hx_request.json')
+  const sent=[]
+  await connect((_,{request:r})=>{sent.push(r);return ok({...snap,kind:r.task.kind,job:{...job,request_id:r.request_id}})})
+  await api.study(31,intent(cont))
+  const off=structuredClone(cont)
+  delete off.request.task.smoothness
+  await api.study(31,intent(off))
+  assert.equal('smoothness' in sent[1].task,false)
+  for(const x of [null,{},{kind:'spline_gradient_v1'},{kind:'spline_gradient_v1',max_grad_L:-1},
+    {kind:'spline_gradient_v1',max_grad_t:0},{kind:'spline_gradient_v1',max_grad_L:Infinity}]){
+    const bad=structuredClone(cont)
+    bad.request.task.smoothness=x
+    await assert.rejects(api.study(31,intent(bad)))
+  }
+  for(const patch of [{route:'legacy'},{sampling:'cell_centres'},{min_wall_mm:0},{implicit_counts:[3,1,2]},{extrusion_depth_mm:null}]){
+    const bad=structuredClone(p)
+    Object.assign(bad.request.task.sample,patch)
+    await assert.rejects(api.study(31,intent(bad)))
+  }
+  const full=structuredClone(q)
+  delete full.request.task.nodes
+  Object.assign(full.request.task,{mode:'full_3d',evaluation:'full_3d',template_config:base.config,
+    envelopes_m:[[.06,.03,.03]],coarse_grid:[8,6,4],fine_grid:[12,9,6]})
+  await api.study(31,intent(full))
+  assert.equal(sent.length,3)
+})

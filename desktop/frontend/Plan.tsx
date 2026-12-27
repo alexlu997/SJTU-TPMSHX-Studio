@@ -12,6 +12,7 @@ export type Preview={format:string;dimension:number;domain_m:number[];requested_
   mesh_risk?:Record<'low'|'medium'|'high',{sample_points:number;sample_limit:number;sample_exceeded:boolean;high_density_solid:boolean}>
   cell_count:number;grid_kind:string|null;axes:Record<string,{edges:number[];breaks:number[]}>|null;
   ports:Port[];warnings:Diagnostic[];errors:Diagnostic[]}
+export type SurfaceGrid=Pick<Preview,'domain_m'|'mesh_risk'>&{ports:Omit<Port,'discrete_coverage'>[]}
 const mm=(x:number)=>+(x*1000).toFixed(5)
 export function gridWarning({code,details:d,message}:Diagnostic) {
   switch(code){
@@ -58,7 +59,7 @@ function Diagram({p,mesh,input}:{p:Preview;mesh:boolean;input:Case}){
       p.axes![names[b]].breaks.map(v=>`M${pos(0,v)}L${pos(A,v)}`).join(''):''
     const outline=[pos(0,0),pos(A,0),pos(A,B),pos(0,B)].join(' ')
     return <g><polygon points={outline} fill={a===2?'#dbe3eb':b===2?'#fff':'#f6f9fc'}/>
-      {!mesh&&<Section input={input} u={a} v={b} fixed={fixed[3-a-b]} origin={pos(0,0)} width={A} height={B} scale={scale}/>}
+      {!mesh&&!input.zones.enabled&&!input.geometry.delta_levelset&&<Section input={input} u={a} v={b} fixed={fixed[3-a-b]} origin={pos(0,0)} width={A} height={B} scale={scale}/>}
       <polygon points={outline} fill="none" stroke="#3a4856" strokeWidth="1.4"/>
       <path data-grid-lines="" d={lines} fill="none" stroke="#526985" strokeWidth=".65" opacity=".66"/>
       <path d={breaks} fill="none" stroke="var(--accent-main)" strokeWidth="1.8"/></g>

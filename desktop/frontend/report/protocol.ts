@@ -1,3 +1,4 @@
+import type {Evidence,Physics} from '../calibration'
 import type {Case,Job,Metric} from '../data'
 import type {Entry} from '../workbench/historyState'
 import type {Thread} from './state'
@@ -8,7 +9,7 @@ export type Binding={job_id:string;request_id:string;number:number}
 export type ProposalData={
   preset:string;proposal_hash:string
   snapshot:{config:Case;resolved?:Case;grid?:{cell_count:number;actual_shape:number[]}
-    report?:{warnings:{message:string}[]};parent?:Reference}
+    report?:{calibration_evidence?:Evidence;warnings:{message:string}[]};parent?:Reference}
   sources:Record<string,{origin:string;quote?:string}>
 }
 export type MemoryView={
@@ -17,7 +18,7 @@ export type MemoryView={
 }
 export type SweepChangeView={field:string;field_label:string;quote:string}
 export type SweepPointView={
-  index:number;label:string;proposal_hash:string;actual_shape:number[];cell_count:number;warning_count:number;warnings:string[]
+  calibration_evidence?:Evidence;index:number;label:string;proposal_hash:string;actual_shape:number[];cell_count:number;warning_count:number;warnings:string[]
 }
 export type SweepProposed={
   format:'Sweep/v1';phase:'proposed';sweep_id:string;sweep_hash:string
@@ -40,7 +41,7 @@ export type SweepRuntimeSnapshot={
 export type Card={proposal:ProposalData;token:string;hash:string;memory_warning?:string}
 export type Accepted={job:Job&{number:number};request_id:string;hash:string;proposal_hash:string}
 export type Answer=Card|SweepCard|Accepted|{text:string;hash:string;memory_warning?:string}|{hash:string;compaction:CompactionData;stats:ContextStats}|{hash:string;runtime:SweepRuntimeSnapshot}
-export type Facts=Reference&{
+export type Facts=Reference&Physics&{
   format:'RunFacts/v1';result_id:string;result_sha256:string;state:'completed'
   metrics:Record<string,Metric>;ports?:Record<'A'|'B',{dir?:number}>;eligibility:'eligible'|'rejected'|'unverified'
   converged:boolean|null;physics_ok:boolean|null;applicability_ok:boolean|null
@@ -57,8 +58,9 @@ type Segment={text:string}|{reference:FactRef}
 type Cell={delta:number|null;relative_pct:number|null;reason:string}
 export type PecCell={value:number|null;unit:string;status:string;reason:string}
 type Comparison={
-  format:'Comparison/v1';baseline:number
-  columns:{number:number;changed_factors:string[];display_passed:boolean}[]
+  format:'Comparison/v1';baseline:number|null;grouped_only?:boolean
+  groups?:{policy_id:string;resources_sha256:string|null;formula_version:string|null;columns:number[]}[]
+  columns:{number:number;group?:number;physics_label?:string;changed_factors:string[];display_passed:boolean}[]
   rows:{metric:string;cells:Cell[]}[]
   engineering_rows?:{metric:string;cells:Cell[]}[]
   pec?:Record<'A'|'B',PecCell[]>
@@ -195,7 +197,7 @@ export type Trend=typeof trendKeys[number]
 export type ChartChoice={kind:'trend';metric:Trend}|{kind:'tradeoff';pressure_side:'A'|'B'}
 export type ChartSelection={sweep_id:string;sweep_hash:string;choice:ChartChoice;view_digest:string}
 export type VerifiedSample=Required<Omit<Reference,'expected_result_id'>>&{
-  result_id:string;source:{seq:number;fact_set_id:string;column:0}
+  calibration_evidence?:Evidence;result_id:string;source:{seq:number;fact_set_id:string;column:0}
   x:{kind:'numeric';value:number;unit:string}|{kind:'categorical';key:string}
   metrics:Record<Trend,Metric>
   engineering_metrics?:Record<string,Metric>
@@ -210,7 +212,7 @@ export type Axis={label:string;unit:string;min:number;max:number}
 export type Plot={choice:ChartChoice;available:boolean;reason_code?:string
   axes:{x:Axis;y:Axis};ticks:{x:Tick[];y:Tick[]};marks:{index:number;x:number;y:number;eligible:boolean}[]
   segments:[number,number][];nondominated_indices:number[];notes:string[]}
-export type SweepView={format:'SweepView/v1';generation:number;key:SweepKey;parameter:string;mode:string
+export type SweepView={grouped_only?:boolean;format:'SweepView/v1';generation:number;key:SweepKey;parameter:string;mode:string
   axis_kind:'numeric'|'categorical';points:SweepPoint[];plots:Plot[];view_digest:string}
 export type SweepBlock=Extract<Block,{kind:'sweep'}>
 export type SweepReading={checking?:boolean;view?:SweepView;error?:string}
@@ -300,7 +302,7 @@ export function checkView(view:SweepView,key:SweepKey,generation:number,plan:Swe
   if(view.format!=='SweepView/v1'||view.generation!==generation||!view.view_digest||
     view.parameter!==plan.parameter||view.mode!==plan.mode||
     (Object.keys(key) as (keyof SweepKey)[]).some(k=>view.key[k]!==key[k])||
-    view.points.length!==approved.selected_indices.length||view.plots.length!==7||
+    view.points.length!==approved.selected_indices.length||view.plots.length!==(view.grouped_only?0:7)||
     plan.sweep_id!==key.sweep_id||plan.sweep_hash!==key.sweep_hash||
     approved.sweep_id!==key.sweep_id||approved.sweep_hash!==key.sweep_hash)conflict()
   const jobs=new Set<string>()
@@ -320,6 +322,8 @@ export function checkView(view:SweepView,key:SweepKey,generation:number,plan:Swe
       s.row_version!==run.row_version||s.expected_sha256!==run.result_sha256||jobs.has(s.job_id))conflict()
     for(const k of ['converged','physics_ok','applicability_ok','eligibility','nu_only_applicability'] as const)
       if(s.qualification[k]!==run![k])conflict()
+    if(s.calibration_evidence?.overall.evidence_sha256!==run!.calibration_evidence?.overall.evidence_sha256||
+      s.calibration_evidence&&s.calibration_evidence.stage!=='solved')conflict()
     if(s.x.kind!==view.axis_kind||s.x.kind==='numeric'&&!Number.isFinite(s.x.value))conflict()
     const runX=expectedRunX(plan.parameter,run!)
     const planLabel=planByIndex.get(p.index)?.label
@@ -347,6 +351,8 @@ export function checkView(view:SweepView,key:SweepKey,generation:number,plan:Swe
     jobs.add(s.job_id)
   }
   const samples=verifiedPoints(view)
+  const policies=new Set(samples.map(({sample:{calibration_evidence:e}})=>JSON.stringify([e?.policy_id,e?.formula_version,e?.resources_sha256])))
+  if((policies.size>1)!==!!view.grouped_only)conflict()
   for(const [i,plot] of view.plots.entries()){
     const c=plot.choice
     if(i<5?c.kind!=='trend'||c.metric!==trendKeys[i]:c.kind!=='tradeoff'||c.pressure_side!==(i===5?'A':'B'))conflict()

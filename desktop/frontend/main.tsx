@@ -1,3 +1,6 @@
+import {ArchiveParameters,MigrationNotice} from './workbench/ArchiveParameters'
+import {CalibrationBadge} from './CalibrationBadge'
+import type {Migration} from './data'
 import {Activity, lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {flushSync} from 'react-dom'
 import {createRoot} from 'react-dom/client'
@@ -22,7 +25,7 @@ import {Settings,type SettingsTab} from './report/Settings'
 import {measureFrame,runtime,solveLabel,type Completion} from './computeClient'
 import {actionFor,modalOpen,workbenchKeys} from './hotkeys'
 import type {FactSet,SweepView} from './report/protocol'
-import {archive,fromOpened,type Opened,openEvidence,loadRun,parameters,reference,type Run,type Selection} from './workbench/history'
+import {archive,fromOpened,type Opened,openEvidence,loadRun,copyHistory,reference,type Run,type Selection} from './workbench/history'
 import {useReport} from './report/useReport'
 import {Shell} from './report/Shell'
 import {Drawer} from './Drawer'
@@ -56,6 +59,7 @@ function Metrics({metrics,config}: Pick<Field,'metrics'>&{config:Case}) {
 
 const smallScreen = matchMedia('(width < 1120px)')
 type ResumeCheck = {allowed:boolean;reason:string;mismatches:string[];job_id:string;number:number;checkpoint_phase:number|null}
+type Imported=Migration&{label:string;config:Case;file_sha256?:string}
 type Detail = {row:Entry;error?:string;resume?:ResumeCheck;checking?:boolean;continuing?:boolean}
 
 function App() {
@@ -84,7 +88,7 @@ function App() {
   const [origin,setOrigin]=useState<Entry>()
   const read=useRef(0)
   const [selection, setSelection] = useState<Selection>()
-  const [studyLock,setStudyLock]=useState<{load:Load;detail:StudyDetail}>()
+  const [studyLock,setStudyLock]=useState<{load:Load&{mode:'locked'};detail:StudyDetail;generation:number}>()
   const [loadedSource,setLoadedSource]=useState<Load>()
   const [ntop,setNtop]=useState<ExportTarget>()
   const [replacement,replaceStudy]=useState<{load:Load&{mode:'editable'};guard:LoadGuard}>()
@@ -99,7 +103,7 @@ function App() {
   const draft = useDraft(session, () => {setErr(''); setMsg('参数已更改')},mode==='workbench'&&!studyLock&&!selection&&!detail&&!loadingResult)
   const {source, form, c, snapshot} = draft
   const planPose=useMemo<import('./viewport').Pose&{mode?:number}>(()=>({}),[source])
-  const [pending,setPending]=useState<{label:string;config:Case;template?:Template;row?:Entry;changed?:string}>()
+  const [pending,setPending]=useState<Imported&{template?:Template;row?:Entry;changed?:string;origin?:string}>()
   const [choosing,setChoosing]=useState(false)
   const editor=useEditor(draft,session)
   const editing=!!editor.trial&&!!session
@@ -183,7 +187,7 @@ function App() {
     const loaded=result.value
     checkLoad(before,currentLoad(),pick,loaded)
     if(loaded.mode==='locked'){
-      setStudyLock({load:loaded,detail})
+      setStudyLock({load:loaded,detail,generation:before.generation!})
       setMode('workbench')
     }else if(draft.dirty)replaceStudy({load:loaded,guard:before})
     else await applyStudy(loaded,before)
@@ -272,8 +276,9 @@ function App() {
     setErr('')
     setMsg('就绪')
   }
-  function adopt(file:{label:string;config:Case}) {
-    draft.replace({kind:'file',label:file.label,baseline:file.config})
+  function adopt(file:Imported) {
+    if(!file.file_sha256)throw Error('导入文件缺少来源摘要')
+    draft.replace({kind:'file',label:file.label,file_sha256:file.file_sha256,baseline:file.config,migration:file.migration,changes:file.changes})
     setPending(undefined)
     setErr('')
     setup()
@@ -291,7 +296,7 @@ function App() {
           setMsg('已另存 JSON')
         }
       } else {
-        const candidate=await call<{label:string;config:Case}|null>('import_case')
+        const candidate=await call<Imported|null>('import_case')
         if(candidate&&current===epoch.current){
           if(draft.dirty)setPending(candidate)
           else adopt(candidate)
@@ -385,6 +390,7 @@ function App() {
       const resume=await call<ResumeCheck>('history_resume_check',reference(row))
       if(ticket!==read.current)return
       if(resume.job_id!==row.job_id||resume.number!==row.number)throw Error('暂停点已改变，请重新选择')
+      if(row.read_only)resume.allowed=false
       setDetail({row,resume})
       setMsg(resume.allowed?'可继续计算':'暂停点不可用')
     } catch(e){
@@ -594,19 +600,20 @@ function App() {
     setChoosing(true)
     setErr('')
     try{
-      const candidate=await parameters(row)
+      const candidate=await copyHistory(row)
+      const origin=JSON.stringify([candidate.source,candidate.migration,candidate.changes])
       if(current!==epoch.current||revision!==draft.currentRevision())return
       const changed=[candidate.gridChanged&&'实际网格',candidate.flowChanged&&'流量换算'].filter(Boolean).join('、')
-      if(!confirm&&(draft.dirty||changed)){
+      if(!confirm&&(draft.dirty||changed||candidate.migration||candidate.changes?.length)){
         close()
-        setPending({label:row.label,config:candidate.config,row,changed})
+        setPending({label:row.label,config:candidate.config,row,changed,origin,migration:candidate.migration,changes:candidate.changes})
         requestAnimationFrame(()=>document.querySelector<HTMLElement>('.replace-case button')?.focus())
         return
       }
-      if(confirm&&(!pending?.row||!sameEntry(row,pending.row)||pending.changed!==changed||
+      if(confirm&&(!pending?.row||!sameEntry(row,pending.row)||pending.changed!==changed||pending.origin!==origin||
           JSON.stringify(candidate.config)!==JSON.stringify(pending.config)))throw Error('历史参数已改变，请重新选择')
       setPending(undefined)
-      draft.replace(historySource(row,candidate.config))
+      draft.replace(historySource(candidate.source,candidate.config,candidate))
       setup()
       if(narrow)setDrawer('right')
     }catch(e){
@@ -713,7 +720,8 @@ function App() {
     finally{if(current===epoch.current)setChoosing(false)}
   }
   const report=(e:unknown)=>setErr(String(e))
-  const ntopFeature=study.state.caps?.features.ntop
+  const features=study.state.caps?.features
+  const ntopFeature=features&&[features.ntop,features.phase_v2,features.phase_qc].find(f=>!f.enabled)||features?.ntop
   const ntopReason=!ntopFeature?.enabled?ntopFeature?.reason_zh||'此计算服务暂不支持逆向包。':
     occupied||study.blocked?'任务占用中，请稍后再试。':undefined
   async function exportRun(){
@@ -759,16 +767,23 @@ function App() {
         {pauseRow&&!detail.continuing&&!detail.checking&&!detail.resume?.allowed&&
           <button disabled={occupied} onClick={()=>checkResume(detail.row)}>重试检查</button>}
         {!pauseRow&&detail.error&&<button disabled={occupied} onClick={()=>select(detail.row)}>重试</button>}
-        <button data-load-case disabled={!load} onClick={load}>载入参数到算例</button>
+        <p>{detail.row.physics_label}{detail.row.read_only&&' · 只读'}</p>
+        <ArchiveParameters key={detail.row.job_id+':'+detail.row.row_version} row={detail.row}/>
+        <button data-load-case disabled={!load} onClick={load}>{detail.row.read_only?'复制为当前实验口径草稿':'载入参数到算例'}</button>
         <button disabled={occupied||paused&&job.id===detail.row.job_id} title="不删除结果文件" onClick={()=>toggle(detail.row)}>{detail.row.hidden?'取消隐藏':'隐藏'}</button>
         <button disabled={readingBlocked||paused&&flow.sweepBusy} onClick={back}>{paused?'保留暂停点并返回草稿':'返回算例'}</button>
       </section>: session && c && <>
       {source?.kind==='study'&&loadedSource&&<section className="study-origin">
         <h3>{JSON.stringify(source.baseline)===JSON.stringify(c)?'来自研究构型':'基于研究修改'}</h3>
         <p>{source.label} · 版本 {source.pick.key.ref.revision} · 原行 {source.pick.key.index}</p>
-        <p>载入网格 {loadedSource.shape.join(' × ')} · 外推{c.extrap.allow?'开启':'关闭'}</p>
+        <p>载入网格 {loadedSource.shape.join(' × ')}</p>
         {loadedSource.warnings_zh.map((w,i)=><p key={i}>{w}</p>)}
         <small>重新计算后独立核查，不继承研究资格。</small>
+      </section>}
+      {source&&(source.kind==='history'||source.kind==='file')&&<MigrationNotice {...source}/>}
+      {snapshot&&!loadingResult&&<section>
+        <div data-testid="actual-shape">实际网格 · {snapshot.grid.actual_shape?.join(' × ')??'待核实'}</div>
+        <CalibrationBadge calibration_evidence={snapshot.report.calibration_evidence}/>
       </section>}
       <SetupInspector edit={snapshot?editor.open:undefined} c={c} manual={draft.manual} refine={draft.refine} fine={draft.fine} historyNumber={source?.kind==='history'?source.number:undefined} file={source?.kind==='file'} recommend={draft.recommend} form={form} locked={locked}
         paused={paused} warnings={snapshot?.report.warnings??[]} reset={resetCurrent} change={draft.change}/></>}
@@ -819,7 +834,7 @@ function App() {
     view={occupied||blocking?undefined:row=>{setMode('workbench');void select(row)}} change={change}
     openCase={locked||editor.saving?undefined:openExample} activity={activity}/>
     </Activity>}
-    {mode==='workbench'&&studyLock&&<Suspense fallback={null}><LockedDesign {...studyLock} change={change} exit={()=>setStudyLock(undefined)}
+    {mode==='workbench'&&studyLock&&<Suspense fallback={null}><LockedDesign {...studyLock} mesh={!!features?.study_mesh.enabled&&studyLock.generation===session?.generation} change={change} exit={()=>setStudyLock(undefined)}
       ntop={setNtop} reason={ntopReason}/></Suspense>}
     {(mode==='workbench'||visitedWorkbench)&&<Activity mode={mode==='workbench'&&!studyLock?'visible':'hidden'}>
     <div className="app" onClick={() => setProject(false)}>
@@ -834,6 +849,7 @@ function App() {
       {!narrow && history}
       <article>
         {pending && <div className="replace-case" role="alert">
+          <MigrationNotice {...pending}/>
           <span title={pending.label}>{pending.changed&&pending.changed+'与原记录不同。'}{draft.dirty&&'当前改动尚未保存。'}{pending.row?'用历史 #'+pending.row.number+' 的参数替换？':'用「'+pending.label+'」替换？'}</span>
           <button disabled={choosing} onClick={cancelReplace}>取消</button>
           <button className="primary" disabled={choosing} onClick={()=>pending.row?loadParameters(pending.row,true):pending.template?switchPreset(pending.template):adopt(pending)}>替换草稿</button>

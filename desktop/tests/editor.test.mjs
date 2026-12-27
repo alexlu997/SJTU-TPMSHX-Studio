@@ -244,3 +244,18 @@ test('cloneEdit isolates all mutable sections without deep-cloning untouched tre
   assert.equal(base.errors['solver.Nx'],undefined)
   assert.equal(base.undo.fields.length,1)
 })
+
+test('constant level-set offset accepts signed finite values and changes the grid key',()=>{
+  const e=edit('air-3d'),key=gridKey(e.config)
+  for(const text of ['-.01','+0.002','-1e-3','0']){
+    numeric(e,'geometry.delta_levelset',text)
+    assert.equal(e.errors['geometry.delta_levelset'],undefined)
+    assert.equal(e.config.geometry.delta_levelset,Number(text))
+    assert.equal(gridKey(e.config)===key,Number(text)===0)
+  }
+  for(const text of ['NaN','1e999','', '-', '1,2']){
+    numeric(e,'geometry.delta_levelset',text)
+    assert.ok(e.errors['geometry.delta_levelset'])
+    assert.equal(e.config.geometry.delta_levelset,0)
+  }
+})

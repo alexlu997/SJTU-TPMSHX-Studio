@@ -1,8 +1,8 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {CircleCheck, CircleX, FolderOpen} from 'lucide-react'
-import {validationQueue} from '../workbench/validation'
+import {GeometryQuality} from './GeometryQuality'
 import {message, reveal, StudyError} from './api'
-import {checks, choiceLabel, format, integer, matchesPlan, numberInput, phases, sampleCount, tracks} from './projection'
+import {checks, choiceLabel, format, integer, canPublish, samePreview, numberInput, phases, sampleCount, tracks} from './projection'
 import {Modal} from './StudyHistory'
 import type {Study} from './state'
 import type {Grid, Port, Preview, Receipt, Sample, Source} from './types'
@@ -12,8 +12,8 @@ export type ExportTarget={
 }
 const checklist=[
   '以 mm 建立右手坐标系，从原点建立外域。按映射核对 x、y、z，二维按声明深度沿 +z 拉伸，保持场不变。',
-  '分别用 Import Point Map 导入 Lfield.csv 和 tfield.csv。关闭标题行，前三列为位置，第四列为长度标量，均用 mm。按映射核对点数、角点或中心和范围。中心采样需检查外域面上的延拓。',
-  '按拓扑、方向和相位约定构建胞元，分别绑定周期与物理壁厚。变周期需自行选择并记录分级相位与插值方案。抽查周期、最薄处、两流道连通性，用 controls.csv 核对母场。',
+  '依照 ntop_formula_zh.md 和 ntop_mapping.json 导入相位与梯度图，核对未取模相位、角点、点数及插值设置。',
+  '按法向偏置规则构建双壁，检查最薄处和两流道连通。隐式场仅供通过准入的小件建模。',
   '按 ports.csv 在指定面建立矩形开孔，核对中心、切向范围、整面标志和两侧流向。裁切外域、加壳并布置集流腔后，检查两侧隔离、进出口贯通、最小壁厚及泄漏。表中仅含物理开口，壳厚、法兰和集流腔需另行设计。',
   '记录 nTop 版本、导入设置、设计编号及 provenance.json 摘要。分别验证导入结果、实体几何和性能。跨版本兼容性与可制造性仍需实测。'
 ]
@@ -42,7 +42,7 @@ function Summary({p}:{p:Preview}){
         {checkNames[k]}{p.checks[k]?'通过':'未通过'}</span>)}</div>
     {stamp.converged===false&&<p className="st-warn">求解未收敛，仅可核对几何。</p>}
     <p>{[stamp.check&&checks[stamp.check],stamp.track&&tracks[stamp.track]].filter(Boolean).join(' · ')}</p>
-    {[...stamp.warnings_zh,...p.warnings_zh].map((w,i)=><p key={i} className="st-warn">{w}</p>)}
+    <GeometryQuality plan={p}/>
     <dl>
       <div><dt>总采样点</dt><dd>{p.point_count.toLocaleString('zh-CN')}</dd></div>
       <div><dt>实际控制点</dt><dd>{p.control_count.toLocaleString('zh-CN')}</dd></div>
@@ -68,111 +68,144 @@ function Summary({p}:{p:Preview}){
 export function SavedPackage({receipt,generation}:{receipt:Receipt;generation:number}){
   const [error,fail]=useState('')
   return <div className="st-summary">
-    <h3>已发布七个文件</h3><p>{receipt.folder_label}</p>
-    <ul>{receipt.files.map(f=><li key={f.name} title={'SHA-256 '+f.sha256}>{f.name} · {f.bytes.toLocaleString('zh-CN')} 字节</li>)}</ul>
+    <h3>已发布 {receipt.files.length} 个文件</h3><p>{receipt.folder_label}</p>
+    <ul>{receipt.files.map(f=><li key={f.name} title={'SHA-256 '+f.sha256}>{f.name} · {f.bytes.toLocaleString('zh-CN')} 字节 · SHA-256 <code className="st-hash">{f.sha256}</code></li>)}</ul>
     <p>来源记录摘要　<code className="st-hash">{receipt.provenance_sha256}</code></p>
     {receipt.warnings_zh.map((w,i)=><p className="st-warn" key={i}>{w}</p>)}
     {receipt.reveal_token?<button onClick={()=>{fail('');void reveal(generation,receipt.reveal_token!).catch(e=>fail(message(e)))}}>
-      <FolderOpen/>在文件夹中显示</button>:<p>请在本次选择的父文件夹内查看。</p>}
+      <FolderOpen/>打开所在文件夹</button>:<p>请在本次选择的父文件夹内查看。</p>}
     {error&&<p role="alert">{error}</p>}
   </div>
 }
 export function NtopDialog({study,target,close}:{study:Study;target:ExportTarget;close:()=>void}){
+  return <PlanDialog key={study.state.generation+JSON.stringify(target)} study={study} target={target} close={close}/>
+}
+function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:()=>void}){
   const {dimension,source,shape}=target
-  const [counts,change]=useState(()=>[0,1,2].map(i=>i===2&&dimension===2?'1':String(shape?.[i]??'')))
-  const [sampling,method]=useState<Sample['sampling']>(source.kind==='candidate'&&source.pick.variant==='field'?'boundaries':'cell_centres')
-  const [needDepth,requireDepth]=useState(!!target.needsDepth),[depth,extrude]=useState('')
+  const [counts,change]=useState(()=>[0,1,2].map(i=>String(Math.max(2,shape?.[i]??2))))
+  const [extra,include]=useState(false),[implicit,resize]=useState(['','',''])
+  const [needDepth,requireDepth]=useState(!!target.needsDepth),[depth,extrude]=useState(''),[wall,setWall]=useState('')
   const [plan,ready]=useState<Preview>(),[receipt,saved]=useState<Receipt>()
-  const [error,fail]=useState(''),[status,notify]=useState(''),[saving,setSaving]=useState(false)
-  const [revision,bump]=useState(0),ticket=useRef(0)
-  const [queue]=useState(()=>validationQueue(180))
-  const immediateRef=useRef(false)
-  const runner=useRef(study.run)
-  runner.current=study.run
-  const max=study.state.caps?.limits.max_export_points??1_000_000
-  const savingRef=useRef(false)
-  function invalidate(immediate=false){
-    queue.cancel()
-    immediateRef.current=immediate
+  const [confirmed,confirm]=useState<string>()
+  const [error,fail]=useState(''),[status,notify]=useState('')
+  const [busy,working]=useState<'preview'|'save'>(),[unknown,block]=useState(false)
+  const ticket=useRef(0),active=useRef(false)
+  const {caps,snap,generation}=study.state
+  const saving=busy==='save',checking=busy==='preview'
+  const enabled=caps?.features.phase_v2.enabled&&caps.features.phase_qc.enabled
+  const max=caps?.limits.max_phase_points
+  function invalidate(){
     ticket.current++
-    bump(ticket.current)
-    ready(undefined);fail('');notify('')
+    ready(undefined);confirm(undefined);fail('');notify('')
   }
-  useLayoutEffect(()=>()=>{ticket.current++;queue.cancel()},[])
+  useLayoutEffect(()=>()=>{ticket.current++},[])
   useEffect(()=>{
-    const current=revision
-    if(current!==ticket.current||savingRef.current)return
-    const immediate=immediateRef.current
-    immediateRef.current=false
-    try{
-      const grid=counts.map(x=>integer(x,'采样分辨率')) as Grid
-      sampleCount(grid,sampling,dimension,max)
-      const sample={counts:grid,sampling,extrusion_depth_mm:needDepth?numberInput(depth,'建模拉伸深度'):null}
-      notify('等待预览…')
-      const cancel=queue.schedule(async()=>{
-        if(current!==ticket.current)return
-        notify('正在核验来源和采样计划…')
-        try{
-          const result=await runner.current({kind:'preview',source,sample})
-          if(current!==ticket.current)return
-          if(result?.type!=='preview'||!matchesPlan(result.value,source,sample,dimension,max))throw Error('预览与当前输入不一致或已过期，请重新预览。')
-          ready(result.value);notify('预览已核验')
-        }catch(e){
-          if(current!==ticket.current)return
-          if(e instanceof StudyError&&e.issue.code==='depth_required'&&dimension===2)requireDepth(true)
-          fail(message(e));notify('')
-        }
-      })
-      if(immediate)queue.flush()
-      return cancel
-    }catch(e){fail(message(e));notify('')}
-  },[revision,target,max])
-  useEffect(()=>{
-    if(!plan||saving)return
-    const timer=setTimeout(()=>{ready(undefined);notify('');fail('预览已过期，请重新预览。')},Math.max(0,Date.parse(plan.expires_utc)-Date.now()))
+    if(!plan?.preview_token||saving)return
+    const timer=setTimeout(()=>{invalidate();fail('预览已过期，请重新预览。')},Math.max(0,Date.parse(plan.expires_utc)-Date.now()))
     return ()=>clearTimeout(timer)
   },[plan,saving])
-  async function publish(){
-    if(savingRef.current||!plan||revision!==ticket.current||study.blocked)return
-    if(Date.parse(plan.expires_utc)<=Date.now()){invalidate();return}
-    savingRef.current=true
-    setSaving(true);fail('');notify('请选择已有的本地父文件夹…')
+  async function preview(){
+    if(active.current||!enabled||!max||study.blocked||unknown)return
+    invalidate()
+    const current=ticket.current
+    active.current=true
+    working('preview')
     try{
-      const result=await study.run({kind:'export',preview:plan})
+      const grid=(values:string[],limit:number)=>{
+        const n=values.map(x=>integer(x,'各轴采样点数',2)) as Grid
+        sampleCount(n,'boundaries',3,limit)
+        return n
+      }
+      const sample:Sample={route:'phase_v2',sampling:'boundaries',counts:grid(counts,max),
+        ...(wall.trim()?{min_wall_mm:numberInput(wall,'工艺最小壁厚')}:{}),
+        ...(needDepth?{extrusion_depth_mm:numberInput(depth,'建模拉伸深度')}:{}),
+        ...(extra?{implicit_counts:grid(implicit,caps.limits.max_implicit_points)}:{})}
+      notify('正在核验来源和芯体几何…')
+      const result=await study.run({kind:'preview',source,sample})
+      if(current!==ticket.current)return
+      if(result?.type!=='preview'||!samePreview(result.value,source,sample,dimension,max))
+        throw Error('预览与当前来源或采样不一致，请重新预览。')
+      const p=result.value
+      ready(p);notify('')
+      if(!canPublish(p))fail(p.reason_zh||'质检、预览凭据或文件清单不符合要求，请核对后重新预览。')
+      else notify(p.warning_sha256?'请阅读全部警告。':'预览已核验')
+    }catch(e){
+      if(current!==ticket.current)return
+      if(e instanceof StudyError&&e.issue.code==='depth_required'&&dimension===2)requireDepth(true)
+      fail(message(e));notify('')
+    }finally{active.current=false;working(undefined)}
+  }
+  const cancellable=checking&&snap?.kind==='preview'&&!snap.settled&&snap.actions.includes('cancel')&&!snap.cancel_requested&&!study.state.control
+  function cancel(){
+    if(!cancellable)return
+    invalidate()
+    notify('本次预览已取消，结果将丢弃。')
+    void study.control('cancel')
+  }
+  const allowed=!!plan&&canPublish(plan)&&(!plan.warning_sha256||confirmed===plan.warning_sha256)&&
+    !!enabled&&!busy&&!study.blocked&&!unknown
+  async function publish(){
+    if(!allowed||!plan||active.current)return
+    const current=ticket.current
+    active.current=true
+    working('save');fail('');notify('请选择已有的本地父文件夹…')
+    try{
+      const result=await study.run({kind:'export',preview:plan,confirmed})
+      if(current!==ticket.current)return
       if(!result){notify('已取消选择，未生成文件。');return}
       if(result.type!=='export')throw Error('回执不完整，请核对发布状态。')
       saved(result.value);ready(undefined);notify('已发布')
-    }catch(e){ready(undefined);fail(message(e));notify('')}
-    finally{savingRef.current=false;setSaving(false)}
+    }catch(e){
+      if(current!==ticket.current)return
+      if(e instanceof StudyError&&e.issue.code==='publish_unknown')block(true)
+      invalidate();fail(message(e))
+    }finally{active.current=false;working(undefined)}
   }
-  const snap=study.state.snap
+  function axes(values:string[],update:(v:string[])=>void,prefix:string){
+    return values.map((v,i)=><label key={i}>{prefix}{'xyz'[i]} 点数<input inputMode="numeric" value={v}
+      onChange={e=>{invalidate();update(values.map((n,j)=>i===j?e.target.value:n))}}/></label>)
+  }
   const progress=saving&&snap?.kind==='export'&&!snap.settled?
     snap.state==='publishing'?'正在发布，完成前请勿关闭':'正在生成，完成前请勿关闭 · '+(snap.progress?.stage_zh||phases[snap.state]):status
-  return <Modal label="导出 nTop 逆向包" variant="export" close={close} frozen={saving}>
+  return <Modal label="导出 nTop 逆向包" variant="export" close={close} frozen={!!busy}>
     <div className="st-scroll">
       <p><b>{target.label}</b> · {dimension}D{source.kind==='candidate'&&' · '+choiceLabel(source.pick)}</p>
       <p className="st-warn">{target.qualification}</p>
-      {receipt?<SavedPackage receipt={receipt} generation={study.state.generation}/>:<>
-        <fieldset className="st-sampling" disabled={saving}>
-          <label>采样方式<select value={sampling} onChange={e=>{invalidate(true);method(e.target.value as Sample['sampling'])}}>
-            <option value="cell_centres">均分格中心</option><option value="boundaries">含边界</option>
-          </select></label>
-          {counts.map((value,i)=><label key={i}>{'xyz'[i]} 点数<input inputMode="numeric" value={value}
-            disabled={dimension===2&&i===2} onBlur={queue.flush} onChange={e=>{invalidate();change(counts.map((n,j)=>i===j?e.target.value:n))}}/></label>)}
-          {needDepth&&<label>建模拉伸深度 mm<input value={depth} inputMode="decimal" onBlur={queue.flush} onChange={e=>{invalidate();extrude(e.target.value)}}/></label>}
+      {receipt?<SavedPackage receipt={receipt} generation={generation}/>:<>
+        <fieldset className="st-sampling" disabled={!!busy||unknown}>
+          <legend>相位公式包（14 件）· 含边界采样</legend>
+          {axes(counts,change,'相位 ')}
+          {needDepth&&<label>建模拉伸深度 mm<input name="extrusion_depth_mm" value={depth} inputMode="decimal" onChange={e=>{invalidate();extrude(e.target.value)}}/></label>}
+          <label>工艺最小壁厚 mm<input name="min_wall_mm" value={wall} placeholder="可选" inputMode="decimal" onChange={e=>{invalidate();setWall(e.target.value)}}/></label>
+          <label className="st-checkbox"><input type="checkbox" name="include_implicit" disabled={!caps?.features.implicit.enabled}
+            checked={extra} onChange={e=>{invalidate();include(e.target.checked)}}/>附带预采样隐式场 tpms_implicit.csv（15 件）</label>
+          {extra&&axes(implicit,resize,'隐式 ')}
         </fieldset>
-        <small>总点数上限 {Math.min(1_000_000,max).toLocaleString('zh-CN')}。{sampling==='cell_centres'?'均分格中心与求解网格中心可能不同，外域面没有采样点。':'有效轴包含两个端点。'}
-          {dimension===2&&'二维场在 z = 0 采样，沿 +z 拉伸不改变二维性能口径。'}</small>
-        {plan&&<Summary p={plan}/>}
+        <small>相位图上限 {max?.toLocaleString('zh-CN')} 点。隐式图另计，最多 {caps?.limits.max_implicit_points.toLocaleString('zh-CN')} 点。
+          {dimension===2&&'二维场沿 +z 拉伸，热工性能仍为二维结果。'}</small>
+        {!enabled&&<p role="alert">当前计算服务不支持相位建模与芯体质检。</p>}
+        {plan&&<><Summary p={plan}/>
+          {!!plan.warnings_zh.length&&<section className="st-warn" aria-label="全部几何警告">
+            <h3>全部几何警告（{plan.warnings_zh.length}）</h3>
+            <ol>{plan.warnings_zh.map((w,j)=><li key={j}>{w}</li>)}</ol>
+            {plan.warning_sha256&&<label className="st-checkbox"><input type="checkbox" data-testid="confirm-warnings"
+              disabled={saving||!canPublish(plan)} checked={confirmed===plan.warning_sha256}
+              onChange={e=>{
+                confirm(e.target.checked?plan.warning_sha256!:undefined)
+                notify(e.target.checked?'已确认当前方案的全部警告。':'请阅读全部警告。')
+              }}/>我已阅读上述全部几何警告并确认导出</label>}
+          </section>}
+        </>}
       </>}
       <h3>nTop 操作者核对清单</h3>
       <ol>{checklist.map((s,i)=><li key={i}>{s}</li>)}</ol>
     </div>
     <div className="st-actions">
       {error?<span role="alert">{error}</span>:<span role="status">{progress}</span>}
-      {!receipt&&!plan&&error&&<button disabled={study.busy} onClick={()=>invalidate(true)}>重新预览</button>}
-      <button disabled={saving} onClick={close}>{receipt?'完成':'关闭'}</button>
-      {!receipt&&<button className="primary" disabled={saving||!plan||revision!==ticket.current||study.blocked} onClick={publish}>选择文件夹并保存</button>}
+      {!receipt&&!checking&&<button data-testid="ntop-preview" disabled={!!busy||study.blocked||!enabled||unknown} onClick={preview}>检查几何并预览</button>}
+      {checking&&<button data-testid="cancel-preview" disabled={!cancellable} onClick={cancel}>取消预览</button>}
+      <button disabled={!!busy} onClick={close}>{receipt?'完成':'关闭'}</button>
+      {!receipt&&<button className="primary" data-testid="ntop-save" disabled={!allowed} onClick={publish}>选择文件夹并保存</button>}
     </div>
   </Modal>
 }

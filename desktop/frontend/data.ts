@@ -11,15 +11,17 @@ export type Case = {
   geometry: {tpms:Topology; L_cell_mm:number; t_wall_mm:number; k_s_W_mK:number; L_dom_m:number; H_dom_m:number; Lz_m:number|null; delta_levelset:number}
   fluid_A: Inlet; fluid_B: Inlet; bc_A:Port; bc_B:Port
   solver:{Nx:number;Ny:number;Nz:number} & Record<string,number|string|boolean|null>
-  flags:{temp_unit:string;variable_rho_cp:boolean}; extrap:{allow:boolean}; envelope_mode:string
+  flags:{desktop_hx_v1?:boolean;temp_unit:string;variable_rho_cp:boolean}; extrap:{allow:boolean}; envelope_mode:string
   zones:Record<string,unknown>; df_mode:string; sco2_nu:Record<string,unknown>
 }
 export type Template = {id:string;label:string;config:Case}
-export type Source = {kind:'history';number:number;label:string;baseline:Case} | {kind:'file';label:string;baseline:Case} | {kind:'template';id:string;label:string;baseline:Case}
+export type Migration={migration?:string|null;changes?:{field:string;before:unknown;after:unknown}[]}
+export type HistoryOrigin={kind:'history';number:number;label:string;job_id:string;config_sha256:string}
+export type Source = (HistoryOrigin & Migration & {baseline:Case}) | ({kind:'file';label:string;file_sha256:string;baseline:Case}&Migration) | {kind:'template';id:string;label:string;baseline:Case}
   | (import('./study/types').Origin & {baseline:Case})
 export function fluids(c:Case){return fluidNames[c.fluid_A.type]+'–'+fluidNames[c.fluid_B.type]}
 export function counts({Nx,Ny,Nz}:Case['solver']){return Nz>1?[Nx,Ny,Nz]:[Nx,Ny]}
-export type Session = { workspace_mode:'test'|'user'; workspace_id:string; generation:number; cases:Template[]; hello:{ protocol:string; package_version:string; native_libraries:{name:string}[] } }
+export type Session = { workspace_mode:'test'|'user'; workspace_id:string; generation:number; cases:Template[]; hello:{desktop_physics:string;phase_v2:boolean;resources_sha256:string; protocol:string; package_version:string; native_libraries:{name:string}[] } }
 export type JobRuntime = {
   job_id:string; attempt_no:number; result_id?:string
   outer_iteration?:number; outer_max?:number; pause_requested?:boolean; cancel_requested?:boolean
@@ -28,7 +30,7 @@ export type JobRuntime = {
   stage:'preparing'|'solving'|'writing'|'completed'|'paused'|'cancelled'|'failed'
   solve_ms?:number; postprocess_ms?:number; ready_age_ms?:number
 }
-export type Job = { started?:number; changed?:number; contact?:number; sending?:'pause'|'cancel'; controlError?:string; id:string; state:string; resumeFailed?:boolean; recovery?:{reason:'cancelled'|'interrupted'|'failed';parent:Job}; warnings:{message:string}[]; progress:number|null; error?:string; runtime?:JobRuntime }
+export type Job = { calibration_evidence?:import('./calibration').Evidence|null; started?:number; changed?:number; contact?:number; sending?:'pause'|'cancel'; controlError?:string; id:string; state:string; resumeFailed?:boolean; recovery?:{reason:'cancelled'|'interrupted'|'failed';parent:Job}; warnings:{message:string}[]; progress:number|null; error?:string; runtime?:JobRuntime }
 export type FirstFrame = {
   generation:number; job_id:string; result_id:string; view_epoch:number; field:'Ts'; mode:0
   submitted_ms:number; raf_ms:number; visible:boolean

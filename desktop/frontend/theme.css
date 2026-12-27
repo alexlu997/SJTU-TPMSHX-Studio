@@ -1442,3 +1442,12 @@ nav [role=status] {overflow-wrap:anywhere}
 .h30-side-table th,.h30-side-table td {padding:3px 2px;border-bottom:1px solid var(--border-divider);text-align:right;overflow-wrap:anywhere}
 .h30-side-table th:first-child {text-align:left;width:36%;font-weight:500;color:var(--text-secondary)}
 .h30-side-table thead th {font-size:11px;color:var(--text-muted);font-weight:600}
+
+.calibration,.archive-parameters,.migration {min-width:0; text-align:left; overflow-wrap:anywhere; white-space:normal; line-height:1.55; color:var(--text-secondary)}
+.calibration {padding:var(--space-sm) 0; font-size:12px}
+.calibration summary,.archive-parameters summary,.migration summary {cursor:pointer; color:var(--text-primary)}
+.calibration>summary {color:var(--warn);font-weight:600}
+.calibration details {border-inline-start:2px solid var(--border-divider);padding-inline-start:8px}
+.calibration p {margin:4px 0}
+.calibration pre,.archive-parameters pre,.migration pre {white-space:pre-wrap;word-break:break-word;max-height:32vh;overflow:auto}
+aside .calibration,aside .archive-parameters,aside .migration {padding-inline:var(--space-md)}

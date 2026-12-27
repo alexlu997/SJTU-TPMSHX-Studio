@@ -9,9 +9,9 @@ import assert from 'node:assert/strict'
 import {fixtures} from './mock.mjs'
 
 const desktop=fileURLToPath(new URL('../../../',import.meta.url))
-const evidence=resolve(desktop,'tmp/p6-views')
+const evidence=resolve(desktop,'tmp/v03-views')
 await mkdir(evidence,{recursive:true})
-const profile=await mkdtemp(resolve(desktop,'tmp/p6-chrome-'))
+const profile=await mkdtemp(resolve(desktop,'tmp/v03-chrome-'))
 console.log('profile',profile)
 const web=createServer(async(req,res)=>{
   const path=req.url==='/'?'index.html':req.url.slice(1)
@@ -25,7 +25,7 @@ const web=createServer(async(req,res)=>{
 await new Promise(done=>web.listen(0,'127.0.0.1',done))
 const url='http://127.0.0.1:'+web.address().port+'/'
 const child=spawn(process.env.CHROME_PATH??'C:/Program Files/Google/Chrome/Application/chrome.exe',[
-  '--headless=new','--disable-background-networking','--disable-default-apps','--disable-sync','--disable-component-update',
+  '--headless=new','--enable-unsafe-swiftshader','--disable-background-networking','--disable-default-apps','--disable-sync','--disable-component-update',
   '--disable-extensions','--no-first-run','--no-default-browser-check','--no-proxy-server','--disable-breakpad',
   '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0',
   '--user-data-dir='+profile,'about:blank'],{windowsHide:true,stdio:'ignore'})
@@ -122,7 +122,16 @@ try{
     await until("button('导出 nTop 逆向包')")
     await shot(width+'-candidate')
     await click('导出 nTop 逆向包')
-    await until("button('选择文件夹并保存') && !button('选择文件夹并保存').disabled")
+    await until("button('选择文件夹并保存')")
+    assert.equal(await evaluate("button('选择文件夹并保存').disabled"),true)
+    await click('检查几何并预览')
+    await until("visible('[data-testid=confirm-warnings]')")
+    const confirm=()=>evaluate("visible('[data-testid=confirm-warnings]').click();true")
+    await until("button('选择文件夹并保存')")
+    assert.equal(await evaluate("button('选择文件夹并保存').disabled"),true)
+    assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('[aria-label=全部几何警告] li'),e=>e.textContent)"),fixtures().phase.warnings_zh)
+    await confirm()
+    await until("!button('选择文件夹并保存').disabled")
     await shot(width+'-ntop')
     const footer=await evaluate("visible('.st-actions').getBoundingClientRect().bottom")
     await evaluate("visible('.st-export .st-scroll').scrollTop=10000")
@@ -132,18 +141,31 @@ try{
     await evaluate("inputValue(visible('.st-sampling input'),'999999');true")
     await until("button('选择文件夹并保存').disabled")
     await evaluate("inputValue(visible('.st-sampling input'),'31');true")
-    await until("previews.includes(31)")
-    await evaluate("inputValue(visible('.st-sampling input'),'33');inputValue(visible('.st-sampling input'),'32');true")
-    await delay(330)
-    assert.equal(await evaluate("button('选择文件夹并保存').disabled"),true)
+    await click('检查几何并预览')
+    await click('取消预览')
+    await until("button('检查几何并预览')&&!button('检查几何并预览').disabled")
+    assert.equal(await evaluate("!!visible('[data-testid=geometry-quality]')"),false)
+    await evaluate("inputValue(visible('.st-sampling input'),'32');visible('[name=include_implicit]').click();true")
+    await evaluate("for(const e of Array.from(document.querySelectorAll('.st-sampling input')).slice(-3))inputValue(e,'3')")
+    await click('检查几何并预览')
+    await until("document.body.innerText.includes('请取消勾选隐式场后重新预览')")
+    assert.equal(await evaluate("button('选择文件夹并保存').disabled && visible('[name=include_implicit]').checked"),true)
+    await shot(width+'-blocked')
+    await evaluate("visible('[name=include_implicit]').click()")
+    await click('检查几何并预览')
+    await until("visible('[data-testid=confirm-warnings]')")
+    assert.equal(await evaluate("button('选择文件夹并保存').disabled && !visible('[data-testid=confirm-warnings]').checked"),true)
+    await confirm()
     await until("!button('选择文件夹并保存').disabled")
-    assert.deepEqual(await evaluate('previews'),[20,31,32])
+    assert.deepEqual(await evaluate('previews'),[20,31,32,32])
     await click('选择文件夹并保存')
     await until("document.body.innerText.includes('已取消选择')")
     await click('选择文件夹并保存')
-    await until("button('在文件夹中显示')")
+    await until("button('打开所在文件夹')")
+    assert.deepEqual(await evaluate("calls.filter(c=>c.name==='ntop_save').map(c=>c.args.request.confirmed_warning_sha256)"),
+      [fixtures().phase.warning_sha256,fixtures().phase.warning_sha256])
     await shot(width+'-receipt')
-    await click('在文件夹中显示');await click('完成')
+    await click('打开所在文件夹');await click('完成')
     assert.equal(await evaluate("document.activeElement.innerText"),'导出 nTop 逆向包')
     await evaluate('window.holdLoad=true')
     await click('载入到工作台')
@@ -159,6 +181,25 @@ try{
     await click('载入到工作台')
     await until("button('退出并恢复草稿')")
     await shot(width+'-locked')
+    await click('查看三维晶格')
+    await until('window.releaseMesh')
+    await click('关闭三维晶格')
+    await evaluate("releaseMesh()")
+    await until("calls.some(c=>c.name==='mesh_bytes'&&c.args.discard===true)")
+    await click('查看三维晶格')
+    await until("visible('.scene[data-ready=true]')")
+    assert.equal(await evaluate("visible('.scene').dataset.field"),'')
+    const request=await evaluate("calls.find(c=>c.name==='describe_mesh').args")
+    assert.equal(request.request.source,'study')
+    assert.equal(request.generation,4)
+    assert.equal(request.request.study_token,fixtures().load.study_token)
+    assert.equal(request.request.config_sha256,fixtures().load.source.config_sha256)
+    assert.equal(Object.hasOwn(request.request,'field'),false)
+    await click('流体 A')
+    await until("visible('.scene[data-ready=true][data-phase=A]')")
+    await click('剖切')
+    await until("visible('.clip-controls')")
+    await shot(width+'-lattice')
     await click('退出并恢复草稿')
     await until("visible('.project')")
     await shot(width+'-workbench')
@@ -212,10 +253,32 @@ try{
     await evaluate("visible('[data-export-ntop]').click()")
     await until("visible('.st-sampling input:nth-last-child(1)')")
     await shot(width+'-2d-depth')
-    await evaluate("inputValue(visible('.st-sampling label:last-child input'),'30')")
+    await evaluate("inputValue(visible('[name=extrusion_depth_mm]'),'30')")
+    await click('检查几何并预览')
     await until("!button('选择文件夹并保存').disabled")
     assert.deepEqual(await evaluate("calls.filter(c=>c.args?.request?.task?.kind==='preview').at(-1).args.request.task.source"),fixtures().preview.stamp.source)
-    await click('关闭')
+    await evaluate("visible('[name=include_implicit]').click()")
+    await evaluate("for(const e of Array.from(document.querySelectorAll('.st-sampling input')).slice(-3))inputValue(e,'97')")
+    assert.equal(await evaluate("button('选择文件夹并保存').disabled"),true)
+    await click('检查几何并预览')
+    await until("!button('选择文件夹并保存').disabled")
+    assert.equal(await evaluate("!!visible('[data-testid=confirm-warnings]')"),false)
+    await evaluate('window.unknownSave='+(width!==940))
+    await click('选择文件夹并保存')
+    const last=await evaluate("calls.filter(c=>c.name==='ntop_save').at(-1).args.request")
+    assert.equal(Object.hasOwn(last,'confirmed_warning_sha256'),false)
+    if(width===940){
+      await until("document.body.innerText.includes('已发布 15 个文件')")
+      assert.equal(await evaluate("visible('.st-export').innerText.includes('tpms_implicit.csv')"),true)
+      await shot(width+'-receipt-15')
+      await click('完成')
+    }else{
+      await until("document.body.innerText.includes('切勿重复发布')")
+      assert.equal(await evaluate("document.body.innerText.includes('"+last.request_id+"') && button('选择文件夹并保存').disabled && button('检查几何并预览').disabled"),true)
+      assert.equal(await evaluate("calls.filter(c=>c.name==='ntop_save').length"),3)
+      await shot(width+'-publish-unknown')
+      await click('关闭')
+    }
     if(width===940)await evaluate("visible('[aria-label=收起面板]').click()")
     await click('选型与优化')
     if(await evaluate("!!visible('.st-detail')"))await evaluate("visible('[aria-label=关闭候选详情]').click();true")
@@ -228,6 +291,10 @@ try{
     assert.equal(await evaluate("calls.filter(c=>c.name==='simulate').length"),0)
     await evaluate("window.nextQuick=true")
     await click('选型与优化')
+    await click('开始选型')
+    await until("document.body.innerText.includes('工作台已变更')")
+    assert.equal(await evaluate("calls.filter(c=>c.args?.request?.task?.kind==='quick').length"),1)
+    await click('解除工作台关联')
     await click('开始选型')
     await until("visible('.st-results tbody tr')")
     await shot(width+'-ranking')
@@ -273,34 +340,51 @@ function install(m){
     active={request_id:crypto.randomUUID(),job_id:crypto.randomUUID()}
     statuses.set(active.job_id,{...m.snap,job:active,state:'running',progress:m.progress})
   }
-  const row={...m.preview.stamp.source,root_job_id:m.preview.stamp.source.job_id,number:1,label:'已选历史 · 较早结果',state:'completed',
+  const row={...m.preview.stamp.source,read_only:false,physics_label:'desktop_hx_v1',calibration_summary:m.solved.overall,root_job_id:m.preview.stamp.source.job_id,number:1,label:'已选历史 · 较早结果',state:'completed',
     dimension:2,topology:'Gyroid',hidden:false,actual_shape:[2,2],fluid_A:'air',fluid_B:'air',same_build:true,
     eligibility:{physical:'passed',applicability:'passed',design:'eligible'},converged:true,nu_only_applicability:false,Q:{value:20,unit:'W/m',status:'valid'}}
   const grid={dimension:2,domain_m:[0.182,0.042],actual_shape:[2,2],requested_shape:[2,2],cell_count:4,ports:[],warnings:[],errors:[],
     axes:{x:{edges:[0,0.091,0.182],breaks:[]},y:{edges:[0,0.021,0.042],breaks:[]}}}
   const metrics=Object.fromEntries(['Q','T_out_A','T_out_B','dP_A','dP_B','energy_imbalance_rel'].map(k=>[k,row.Q]))
+  w.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}}
   w.__TAURI_INTERNALS__={transformCallback:()=>1,invoke:async(name,args)=>{
     calls.push({name,args})
     const request=args?.request
-    if(name==='connect')return {generation:4,workspace_id:w.__TM1_WORKSPACE__,workspace_mode:'test',cases:m.templates,hello:{package_version:'test',native_libraries:[]}}
+    if(name==='connect')return {generation:4,workspace_id:w.__TM1_WORKSPACE__,workspace_mode:'test',cases:m.templates,hello:{...m.hello,package_version:'test',native_libraries:[]}}
     if(name==='history_list')return {index_revision:1,next_cursor:null,items:args.visibility==='hidden'?[]:
       [{...row,number:2,job_id:m.job.job_id,root_job_id:m.job.job_id,label:'较新结果'},row],total:args.visibility==='hidden'?0:2}
-    if(name==='history_open')return {item:row,job_id:row.job_id,result_id:row.result_id,grid,config:m.templates[0].config,resolved:m.templates[0].config,warnings:[]}
+    if(name==='history_open')return {item:row,calibration_evidence:m.solved,job_id:row.job_id,result_id:row.result_id,grid,config:m.templates[0].config,resolved:m.templates[0].config,warnings:[]}
     if(name==='describe')return {metrics,inletsK:[600,300],requirements:{physical:true,applicability:true},converged:true,status:'eligible',
       nuOnlyApplicability:false,descriptor:{format:'tm1.field-block/0',cell_shape:[2,2],byte_length:144,job_id:row.job_id,result_id:row.result_id,resource_id:'field'}}
     if(name==='fields')return new Float64Array([...grid.axes.x.edges,...grid.axes.y.edges,...Array.from({length:12},(_,i)=>310+i)]).buffer
     if(name==='report_threads')return {items:[],rebuilt:false}
     if(name==='report_settings')return {active:'',services:[]}
     if(name==='report_memory_read')return {enabled:false,content:{length:0}}
-    if(name==='preview')return {revision:args.revision,config:args.config,resolved:args.config,report:{warnings:[]},
+    if(name==='preview')return {revision:args.revision,config:args.config,resolved:args.config,report:{warnings:[],calibration_evidence:m.prepared},
       grid:{dimension:2,domain_m:[0.182,0.042],actual_shape:[2,2],requested_shape:[2,2],cell_count:4,ports:[],warnings:[],errors:[],
         axes:{x:{edges:[0,0.091,0.182],breaks:[]},y:{edges:[0,0.021,0.042],breaks:[]}}}}
+    if(name==='describe_mesh'){
+      if(!w.releaseMesh)await new Promise(resolve=>{w.releaseMesh=resolve})
+      return {...m.mesh,pick:request.pick,config_sha256:request.config_sha256,study_result_id:m.load.result_id,
+        phase:args.phase,detail:args.detail,domain_m:m.load.domain_mm.map(x=>x/1000),vertex_count:3,triangle_count:1,byte_length:84}
+    }
+    if(name==='mesh_bytes'){
+      if(args.discard)return new ArrayBuffer(0)
+      const block=new ArrayBuffer(84)
+      new Float32Array(block).set([0,0,0,.1,0,0,.05,.04,0,0,0,1,0,0,1,0,0,1])
+      new Uint32Array(block,72).set([0,1,2])
+      return block
+    }
     if(name==='ntop_reveal')return ok({shown:true})
     if(name==='ntop_save'){
       if(!saved++)return ok(null)
+      if(w.unknownSave)return {v:1,ok:false,error:{code:'publish_unknown',message_zh:'发布结果未知'}}
+      const receipt=request.confirmed_warning_sha256?
+        {...m.receipt,warning_sha256:m.phase.warning_sha256,warnings_zh:m.phase.warnings_zh}:
+        {...m.receipt,include_implicit:true,files:m.phase.ordered_names.map(name=>({...m.receipt.files[0],name}))}
       const job={request_id:request.request_id,job_id:crypto.randomUUID()}
       const frame={...m.snap,job,kind:'export',state:'publishing',actions:[]}
-      statuses.set(job.job_id,{...frame,state:'completed',seq:2,settled:true,result:{type:'export',value:{...m.receipt,request_id:job.request_id}}})
+      statuses.set(job.job_id,{...frame,state:'completed',seq:2,settled:true,result:{type:'export',value:{...receipt,request_id:job.request_id}}})
       return ok(frame)
     }
     if(name!=='study')return null
@@ -313,7 +397,7 @@ function install(m){
       const selection=quick?{...m.pick,key,condition_id:'1',grid:'screening',variant:'screening'}:{...m.pick,key}
       const row=studyView.rows.items.find(r=>r.key.index===key.index)
       return ok({...m.detail,row:quick?row:{...row,rank:null},
-        metrics:[{...m.detail.metrics[0],grid:selection.grid,variant:selection.variant,condition_id:selection.condition_id}],
+        metrics:[{...m.detail.metrics[0],calibration_evidence:quick?{...m.solved,stage:'screening'}:m.solved,grid:selection.grid,variant:selection.variant,condition_id:selection.condition_id}],
         choices:[{...m.detail.choices[0],pick:selection}]})
     }
     if(op==='control'){
@@ -350,9 +434,16 @@ function install(m){
       if(task.kind==='preview'){
         const {source,sample}=task
         previews.push(sample.counts[0])
-        if(sample.counts[0]===31)await new Promise(done=>setTimeout(done,700))
-        if(source.kind==='run')return done({...m.preview,sample,point_count:sample.counts.reduce((a,b)=>a*b)})
-        return done({...m.preview,sample,dimension:3,depth_source:'archive',point_count:sample.counts.reduce((a,b)=>a*b),
+        if(sample.counts[0]===31){
+          const frame={...m.snap,job,kind:'preview',state:'running',actions:['cancel']}
+          statuses.set(job.job_id,frame)
+          return ok(frame)
+        }
+        if(source.kind==='run')return done({...m.preview,sample,point_count:sample.counts.reduce((a,b)=>a*b),
+          ...(sample.implicit_counts?{implicit:m.phase.implicit,ordered_names:m.phase.ordered_names}:{})})
+        return done({...m.preview,sample,dimension:3,source_dimension:3,control_dimension:3,
+          warning_sha256:m.phase.warning_sha256,warnings_zh:m.phase.warnings_zh,
+          ...(sample.implicit_counts?{...m.blocked,implicit:{...m.phase.implicit,eligible:false}}:{}),depth_source:'archive',point_count:sample.counts.reduce((a,b)=>a*b),
           ranges_mm:[[2.5,97.5],[2,38],[3.75,26.25]],stamp:{...m.preview.stamp,source}})
       }
       active=job

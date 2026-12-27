@@ -1,3 +1,4 @@
+import {CalibrationBadge} from '../CalibrationBadge'
 import {useState} from 'react'
 import {Pencil,X} from 'lucide-react'
 import {fluidNames,pressure} from '../data'
@@ -87,6 +88,7 @@ export function Proposal({data,flow,active,locked,last}:Props){
     <div className="rp-grid-summary">{parent?'原网格':'自动推荐网格'}　<strong>{shape.join(' × ')}</strong>
       <span>外域　{[g.L_dom_m,g.H_dom_m,...(Nz>1?[g.Lz_m!]:[])].map(n=>Number((1000*n).toFixed(5))).join(' × ')} mm</span>
     </div>
+    {pending>0?<p>修改后请更新并核验，原预检证据已失效。</p>:<CalibrationBadge calibration_evidence={report?.calibration_evidence}/>}
     {report?.warnings?.length?<details><summary>预检提示（{report.warnings.length}）</summary>{report.warnings.map((w,i)=><p key={i}>{w.message}</p>)}</details>:null}
   </>
   if(!last)return <details className="rp-old"><summary>{title} · 查看参数</summary>{body}</details>
@@ -95,7 +97,7 @@ export function Proposal({data,flow,active,locked,last}:Props){
       {active&&!parent&&<ComputeLimit shape={shape}/>}
       {active&&(editing?<>{pending>0&&<span className="rp-pending">{pending} 项待核验</span>}
         <button className={pending?'primary':undefined} data-apply onClick={apply} disabled={flow.busy}>{pending?'更新并核验':'结束编辑'}</button></>:
-        <Approval locked={locked||flow.busy||!flow.card?.token} approve={flow.approve} resume={!!parent}/>)}
+        <Approval evidence={report?.calibration_evidence} locked={locked||flow.busy||!flow.card?.token} approve={flow.approve} resume={!!parent}/>)}
     </div>
     {error&&<p role="alert">{error}</p>}
     {body}

@@ -9,7 +9,7 @@ const axisLabel=(a:Axis)=>a.label_zh+' / '+a.unit+'（越'+(a.better==='min'?'�
 export const pointLabel=(p:ChartPoint)=>!p.xy?'此层无有效值':[
   p.feasible===null?'未设约束':p.feasible?'可行':'不可行',
   p.formalFront?'正式前沿':p.explorationFront?'探索前沿':p.front&&'前沿',p.formal&&'正式资格',p.exploration&&'探索资格',
-  p.checked&&'已复核',p.flipped&&'翻转',p.recommended&&'推荐'].filter(Boolean).join(' · ')
+  p.checked&&'已复核',p.flipped&&'翻转',p.recommended&&(p.formal?'正式推荐':p.exploration?'探索推荐':'推荐待核验')].filter(Boolean).join(' · ')
 
 function SymbolMark({p,selected}:{p:ChartPoint;selected?:boolean}){
   return <>

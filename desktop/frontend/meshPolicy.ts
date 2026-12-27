@@ -1,6 +1,6 @@
-import type {Preview} from './Plan'
+import type {SurfaceGrid} from './Plan'
 
-export function riskText(grid:Preview,phase:number){
+export function riskText(grid:SurfaceGrid,phase:number){
   const high=grid.mesh_risk?.high
   if(!high)return ''
   const count='高档 '+high.sample_points.toLocaleString('zh-CN')+' 个采样点'

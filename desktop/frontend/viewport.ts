@@ -3,7 +3,7 @@ import {Lease} from './report/figureCache'
 import * as T from 'three'
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js'
 import type {Case,Field} from './data'
-import type {Preview} from './Plan'
+import type {SurfaceGrid} from './Plan'
 import {testing,transfers} from './mesh'
 import {benchmark} from './bridge'
 import {observeSize,relative} from './dpi'
@@ -58,7 +58,7 @@ function pixels(r:T.WebGLRenderer){
 declare global {interface Window {tm1Rotate?:()=>number;tm1Pixels?:()=>ReturnType<typeof pixels>;tm1GPU?:()=>{geometries:number;textures:number}}}
 
 export type Pose={axis?:number;fraction?:number;position?:number[];zoom?:number}
-export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Intersection)=>void,onLost:()=>void,f?:Field,setup?:Case,initial?:"iso"|"reset",remember?:Pose){
+export function viewport(target:HTMLDivElement,grid:SurfaceGrid,onHit:(hit?:T.Intersection)=>void,onLost:()=>void,f?:Field,setup?:Case,initial?:"iso"|"reset",remember?:Pose){
   const r=sharedRenderer(f)
   if(!r||r.getContext().isContextLost())return
   const owner=target.closest('[data-lease]')?.getAttribute('data-lease')||'workbench'
@@ -146,7 +146,7 @@ export function viewport(target:HTMLDivElement,grid:Preview,onHit:(hit?:T.Inters
   const unobserve=observeSize(target,resize)
   // Recheck overlays when a modal drawer or a breakpoint changes the layout.
   const layout=new MutationObserver(()=>{measure();schedule()})
-  layout.observe(target.closest('main')!,{childList:true})
+  layout.observe(target.closest('main,.st-locked')!,{childList:true})
   let index:ReturnType<typeof picker>|undefined
   function setPicker(obj:T.Mesh|undefined,status:(message:string)=>void){
     index?.dispose();index=undefined

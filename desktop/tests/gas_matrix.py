@@ -213,7 +213,7 @@ def positive(ui, report, dim, pair, mass='', auto=False, resume=False, photograp
     job = launch(ui, row)
     full = read(job/'job.json')
     assert full['route'] == 'run.full'
-    flows = resolve_inlet_flow(cfg, True)
+    flows = resolve_inlet_flow(cfg, True, hx=True)
     for side in mass:
         cfg['fluid_'+side]['u_mps'] = flows['u_'+side+'_mps']
     assert full['args']['config'] == cfg, (full['args']['config'], cfg)
@@ -258,7 +258,7 @@ def exercise(label, run):
         first = perf_counter()
         flows = ui.js("rpc('resolve_flow',{revision:1,includeMassFlows:true,config:"+json.dumps(cfg)+"})")
         report['firstFlowMs'] = elapsed(first)
-        assert flows.pop('revision') == 1 and flows == resolve_inlet_flow(cfg, True), flows
+        assert flows.pop('revision') == 1 and flows == resolve_inlet_flow(cfg, True, hx=True), flows
         report['firstFlow'] = flows
         run(ui, report)
         clean(ui)
@@ -296,7 +296,7 @@ def full_faces(ui, report):
             positive(ui, report, dim, PAIRS[i], ('', 'A', 'B', 'AB')[i % 4], suffix='-full-face')
             assert report['rows'][-1]['qualification']['applicability'] == 'passed'
     positive(ui, report, 3, 'co2-water', auto=True, suffix='-reference')
-    assert report['rows'][-1]['qualification']['design'] == 'eligible'
+    assert report['rows'][-1]['qualification']['design'] == 'rejected' and report['rows'][-1]['calibration']
 
 
 if __name__ == '__main__':

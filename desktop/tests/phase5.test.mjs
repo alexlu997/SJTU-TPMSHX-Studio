@@ -64,7 +64,7 @@ test('consume or discard field descriptors and batch references in groups of at 
   let live=true
   window.__TAURI_INTERNALS__={invoke:async(method,args)=>{
     calls.push([method,args])
-    if(method==='connect')return {workspace_id:'local',workspace_mode:'test',generation:13}
+    if(method==='connect')return {hello:{desktop_physics:'hx-v1',phase_v2:true,resources_sha256:'c'.repeat(64)},workspace_id:'local',workspace_mode:'test',generation:13}
     if(method==='history_find')return {job_id:args.jobId}
     if(method==='history_batch')return Object.fromEntries(args.jobIds.map(id=>[id,{job_id:id}]))
     if(method==='describe'){live=false;return {descriptor:{job_id:'x',resource_id:'block'}}}

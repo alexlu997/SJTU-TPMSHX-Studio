@@ -378,7 +378,7 @@ def solve(ui, report):
     ui.js(f"""q('[data-thread="{tid}"] .rp-select').click()""")
     ui.until("q('[data-solving]')")
     ui.until("q('[data-facts]')", 90)
-    assert ui.js("text('[data-verdict]')==='通过计算门槛'&&text('[data-q]').endsWith('W/m')")
+    assert ui.js("text('[data-verdict]')==='不可用于设计'&&text('[data-q]').endsWith('W/m')")
     attempts = history_state(ui.v1)
     assert len(attempts) == 1 and attempts[0][2] == 'completed'
     assert ui.js("q('[data-facts]').dataset.facts") == attempts[0][1]
@@ -386,12 +386,12 @@ def solve(ui, report):
     ui.until(ROOM+"&&q('[data-facts]')")
     assert ui.js("q('[data-q]').title.startsWith(q('[data-q]').dataset.q)")
     report.update(fields=fields, stale=stale, attempts=attempts, abortKeptRun=True, q=ui.js("text('[data-q]')"))
-    assert ui.js("!q('[data-facts] .diagnostics')&&document.querySelectorAll('.rp-checks .green').length===3")
+    assert ui.js("q('[data-facts] .diagnostics')&&q('[data-facts] [data-stage=solved]')&&document.querySelectorAll('.rp-checks .green').length===2")
     assert ui.js("text('.rp-selected small').includes('已记录')&&!text('.rp-rail').includes('进行中')")
     assert ui.js("document.querySelectorAll('.rp-facts strong[title$=Pa]').length===2")
     assert ui.js("[...document.querySelectorAll('.rp-facts strong[title$=Pa]')].every(s=>s.innerText.endsWith(' kPa'))")
     ui.js("q('.rp-log').scrollTop=0")
-    snap(ui, report, '05-shanghai-report-passed')
+    snap(ui, report, '05-shanghai-report-extrapolated')
     report['shanghai'] = evidence(ui, False)
     hwnd = win.window(ui.proc.pid)
     assert win.post(hwnd, 0x112, 0xf030, 0)
@@ -404,11 +404,11 @@ def solve(ui, report):
     resize(ui, 1300, 760)
     ui.js("q('[data-view]').click()")
     ui.until("q('.plot canvas')")
-    assert ui.js("text('header').includes('#1')&&q('.result-folder:not(.primary)')&&!!q('.verdict.pass')&&!q('.verdict .diagnostics')")
-    assert ui.js("text('.run-badges').includes('资格通过')&&text('.quantity').includes(text('footer [data-q]'))")
-    assert ui.js("document.querySelectorAll('.run-badges .ok').length===2&&document.querySelectorAll('.status .ok').length===2")
-    assert ui.js("text('.status').includes('通过计算门槛')&&document.querySelectorAll('aside .badge.green').length===4")
-    snap(ui, report, '07-shanghai-workbench-passed')
+    assert ui.js("text('header').includes('#1')&&q('.result-folder:not(.primary)')&&!q('.verdict.pass')&&!!q('.verdict .diagnostics')")
+    assert ui.js("text('.run-badges').includes('适用范围未通过')&&text('.quantity').includes(text('footer [data-q]'))")
+    assert ui.js("document.querySelectorAll('.run-badges .ok').length===1&&document.querySelectorAll('.status .ok').length===1")
+    assert ui.js("text('.status').includes('适用范围未通过')&&document.querySelectorAll('aside .badge.green').length===2")
+    snap(ui, report, '07-shanghai-workbench-extrapolated')
     assert ui.js("q('.readings+section h3').getBoundingClientRect().bottom<=q('.scroll').getBoundingClientRect().bottom")
     ui.js("q('.setup').click()")
     ui.until("q('[data-edit=solver]')")
@@ -470,15 +470,18 @@ def check_policy(report):
         select(ui, '[data-policy]', 'auto')
         send('用空气三维预设直接计算', 'propose_case', dict(preset='air-3d', changes=[]))
         ui.until("q('[data-approve]:enabled')")
-        assert ui.js("text('.rp-log').includes('预检提示（2）')") and not history_state(ui.v1)
+        assert ui.js("text('.rp-log [data-stage=prepared]').includes('实验标定外推')") and not history_state(ui.v1)
         ui.js("q('[data-create]').click()")
         ui.until("q('[data-policy]:enabled')&&!q('.rp-log')")
         select(ui, '[data-policy]', 'auto')
         send('用空气二维预设直接计算', 'propose_case', dict(preset='air-2d', changes=[]))
-        ui.until("q('[data-facts]')", 90)
-        assert ui.js("text('[data-q]').endsWith(' W/m')&&q('[data-verdict]').dataset.verdict==='eligible'")
+        ui.until("q('[data-approve]:enabled')&&q('[data-proposal] [data-stage=prepared]')")
+        assert not history_state(ui.v1)
+        ui.js("q('[data-approve]').click()")
+        ui.until("q('[data-facts] [data-stage=solved]')", 90)
+        assert ui.js("text('[data-q]').endsWith(' W/m')&&q('[data-verdict]').dataset.verdict==='rejected'")
         direct_q = ui.js("text('[data-q]')")
-        assert direct_q == '31,145.09 W/m'
+        assert direct_q == '31,145.10 W/m'
         assert ui.js("q('[data-policy]').value==='ask'")
         job = ui.js("q('[data-facts]').dataset.facts")
         ui.until("q('.rp-refer select option:not([disabled])')")
@@ -524,16 +527,18 @@ def evidence(ui, mixed):
     saved = path.parents[2]/('run-'+rec['request_id'])/'metrics.json'
     assert sha(saved) == meta['metrics_sha256']
     raw = json.loads(saved.read_bytes())['qualification']
-    assert raw['design']['status'] == 'rejected' and raw['design']['reasons'] == ['applicability']
+    assert raw['design']['status'] == 'rejected' and raw['design']['reasons'] == ['applicability', 'calibration_transfer']
     failed = sorted({r['source'][0] for r in raw['applicability']['checks'] if not r['passed']})
     assert 'nu' in failed and 'nu_raw' in failed and ('property' in failed) == mixed
     facts = ui.js("""rpc('history_list',{visibility:'visible',limit:30}).then(({items})=>{
       const {number,job_id,row_version}=items.find(x=>x.job_id===q('[data-facts]').dataset.facts)
       return rpc('report_facts',{reference:{number,job_id,row_version}})})""")
-    assert facts['eligibility'] == 'rejected' and facts['reasons'] == ['applicability']
+    assert facts['eligibility'] == 'rejected' and facts['reasons'] == raw['design']['reasons']
     assert facts['converged'] and facts['physics_ok'] and not facts['applicability_ok']
     assert any('view=nu_raw,' in line for line in facts['diagnostics'])
-    assert meta['nu_only_applicability'] is facts['nu_only_applicability'] is not mixed
+    assert meta['nu_only_applicability'] is facts['nu_only_applicability'] is False
+    assert facts['calibration_evidence'] == meta['calibration_evidence']
+    assert facts['calibration_evidence']['overall']['status'] == 'extrapolated'
     return dict(job=job, failed=failed, nuOnly=facts['nu_only_applicability'], rawStatus=facts['eligibility'],
                 rawWarnings=len(facts['diagnostics']), metricsSHA256=meta['metrics_sha256'])
 

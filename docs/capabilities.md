@@ -41,6 +41,17 @@ A local kernel integration does not complete a full extension node or change its
 
 Unresolved H30 definitions block only their corresponding extended metrics. Do not invent an average h, friction-factor convention, or reference exchanger to fill values. H30, X10/X11, X20/X21/X22, X30, and Z10 track missing M-B work. Completion of M-A architecture does not show full V0.1 acceptance.
 
+## Desktop v0.3.0
+
+| Area | Supported scope | Limit |
+| --- | --- | --- |
+| Workbench and history | Each side can use air, water, sCO₂ or CO₂. Gyroid and Diamond support a constant level-set offset and uniform or continuous fields. | The desktop uses `desktop_hx_v1`. A legacy run stays read-only. Copy it to recheck the current policy. |
+| Report and comparison | Proposals and sweep points show preparation evidence. Results show archived calibration evidence. | Different policies, formulas or resources require separate groups. An extrapolated case needs explicit approval. |
+| Quick Design and optimization | Quick screening, selected verification, full 3D templates, parametric search and continuous spline gradient limits. | Verification needs one drag basis per screening study. If CPU BO is unavailable, select Sobol explicitly. An exploration recommendation does not establish formal eligibility. |
+| Geometry and nTop | [Locked 3D geometry](desktop-contracts/03-surface-mesh.md), a 14-file phase package and an optional sampled implicit field. | The locked mesh has no thermal field. Geometry screening cannot establish full coverage, manifold sealing or manufacturing acceptance. |
+
+See the [desktop protocol](api-contracts.md#desktop-v030) and [verification procedure](verification.md#desktop-v030).
+
 ## Open nodes
 
 | Node | State | Delivery and acceptance conditions |

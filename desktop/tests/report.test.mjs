@@ -145,7 +145,7 @@ test('useReport blocks stale send after choice failure and preserves drafts and 
     transformCallback:()=>cbId++,
     unregisterCallback(){},
     invoke:async(method,args)=>{
-      if(method==='connect')return {workspace_id:'report-test',generation:7,workspace_mode:'test'}
+      if(method==='connect')return {hello:{desktop_physics:'hx-v1',phase_v2:true,resources_sha256:'c'.repeat(64)},workspace_id:'report-test',generation:7,workspace_mode:'test'}
       if(method==='plugin:event|listen')return cbId++
       if(method==='plugin:event|unlisten')return null
       if(method==='report_settings'){

@@ -1,18 +1,22 @@
-import templates from '../../../fixtures/templates.json' with {type:'json'}
-import contract from './contract.json' with {type:'json'}
+import original from '../../../fixtures/templates.json' with {type:'json'}
+import examples from './examples.json' with {type:'json'}
 
 export function fixtures(){
-  const [q,f,p,stale]=structuredClone(contract)
+  const {q,f,p,stale,caps,policy,phase,blocked,prepared,solved,locked,mesh}=structuredClone(examples)
+  const templates=structuredClone(original)
+  for(const {config} of templates){
+    Object.assign(config,structuredClone(policy))
+    config.flags.desktop_hx_v1=true
+  }
+  const hello={desktop_physics:'hx-v1',phase_v2:true,resources_sha256:caps.defaults.resources_sha256}
+  const physics={physics_label:'desktop_hx_v1 · 实验标定外推',read_only:false}
   const key=f.request.task.key,ref=key.ref
   const available={enabled:true,reason_zh:null}
   const field={n_ctrl_x:3,n_ctrl_y:2,symmetric_y:true,spline_order:1,L_bounds:[5,9],t_bounds:[0.3,0.6]}
   const search={method:'qlognehvi',n_init:4,n_iter:3,q_batch:2,seed:47}
-  const caps={contract:'tm1.desktop-study/1',active:null,owner:'idle',
-    features:Object.fromEntries(['quick','quick_verify','parametric','continuous','bo','sobol','fine','continuous_fine','ntop'].map(k=>[k,available])),
-    limits:{max_export_points:1000000,quick_combinations:1024,design_budget:1024,conditions:4,control_axis:32,decision_dim:1024},
-    defaults:{nodes:q.request.task.nodes,topologies:['Diamond','Gyroid'],quick_fluids:['air','water','co2','sco2'],prop_models:['mean','const'],
-      k_s_W_mK:17,rho_s_kg_m3:7800,prop_model:'const',arrangement:'cross',min_cells_per_axis:2,min_port_width_m:0.002,
-      solid_density_kg_m3:7800,material_label:'钢',field_2d:field,field_3d:{...field,n_ctrl_z:2},search}}
+  caps.features.bo=available
+  Object.assign(caps.defaults,{nodes:q.request.task.nodes,k_s_W_mK:17,rho_s_kg_m3:7800,prop_model:'const',arrangement:'cross',
+    min_cells_per_axis:2,min_port_width_m:0.002,solid_density_kg_m3:7800,material_label:'钢',field_2d:field,field_3d:{...field,n_ctrl_z:2},search})
   const config=templates.find(t=>t.id==='shanghai-3d').config
   const base={revision:3,config}
   const seed={base_revision:3,base_sha256:'d'.repeat(64),topology:'Gyroid',hot_fluid:'air',cold_fluid:'water',
@@ -20,7 +24,7 @@ export function fixtures(){
     k_s_W_mK:17,arrangement:'cross',port_template:{kind:'full_open'},warnings_zh:[]}
   const axes=[{key:'R',label_zh:'最大归一化芯体压降',unit:'1',better:'min'},{key:'U',label_zh:'冷侧换热量',unit:'W',better:'max'}]
   const updated_utc='2026-12-26T12:00:00Z'
-  const item={study_id:ref.study_id,family:'parametric',mode:'pareto_q_dp',revision:4,updated_utc,state:'completed',head:ref,
+  const item={...physics,study_id:ref.study_id,family:'parametric',mode:'pareto_q_dp',revision:4,updated_utc,state:'completed',head:ref,
     last_attempt_id:ref.attempt_id,label_zh:'交叉流换热器 · 多工况参数化研究与精网格复核',integrity:'valid'}
   const rows=[7,2,3,4,5,6,0,1,8,9].map((i,j)=>({
     key:{...key,index:i},label_zh:i===7||i===2?'同名构型':'构型 '+i,status:i===9?'rejected':'completed',topology:'Gyroid',
@@ -40,15 +44,15 @@ export function fixtures(){
       min_cells_per_axis:2,min_port_width_m:0.002},
     parametric_requirements:{objective_mode:'pareto_q_dp',heat_aggregation:'worst_ratio',solid_density_kg_m3:7800,
       material_label:'钢',conditions:{current:{dP_A_max_Pa:1000,dP_B_max_Pa:2000}}}}
-  const view={item,attempt_id:ref.attempt_id,ref,projection_ref:ref,attempt_state:'completed',can_resume:false,partial:false,input:param,conditions:['current'],
+  const view={...physics,item,attempt_id:ref.attempt_id,ref,projection_ref:ref,attempt_state:'completed',can_resume:false,partial:false,input:param,conditions:['current'],
     search,recommendation_revision:1,track:'formal',coverage:'partial',verified_scope:'checked_subset_only',
     counts:{total:10,usable:9,feasible:8,failed:1,front:4,checked:3},axes,points,front_order:[7,2,3,4],verified_order:[7,2],
     rows:{items:rows,next_cursor:null},attempts:[{attempt_id:ref.attempt_id,kind:'parametric',state:'completed',updated_utc}],warnings_zh:[]}
   const pick={key,condition_id:'current',grid:'coarse',variant:'raw'}
   const metric={key:'Q',label_zh:'冷侧换热量',value:302,unit:'W',limit:300,residual:-2,reason_zh:null}
   const length={key:'L_cell_mm',value:7.1,label_zh:'胞元长度',unit:'mm',limit:null,residual:null,reason_zh:null}
-  const detail={row:rows[0],params:[length],rounded_params:[{...length,value:7}],
-    metrics:[{condition_id:'current',grid:'coarse',variant:'raw',shape:[20,10,4],case_id:'case-01',result_id:'result-01',eligible:true,metrics:[metric],reasons_zh:[]}],
+  const detail={...physics,row:rows[0],params:[length],rounded_params:[{...length,value:7}],
+    metrics:[{calibration_evidence:solved,condition_id:'current',grid:'coarse',variant:'raw',shape:[20,10,4],case_id:'case-01',result_id:'result-01',eligible:true,metrics:[metric],reasons_zh:[]}],
     choices:[{pick,load:available,export:available}],verify:available,flip_reasons_zh:[],rounding_applied:true,low_re_share:[0.1,0.3],warnings_zh:[]}
   const job={request_id:f.request.request_id,job_id:'77777777-7777-4777-8777-777777777777'}
   const snap={job,kind:'parametric',study_id:item.study_id,attempt_id:view.attempt_id,revision:4,state:'submitted',settled:false,seq:1,last_seq:0,
@@ -64,13 +68,16 @@ export function fixtures(){
   })))
   const stamp={source:p.request.task.source,config_sha256:token,source_sha256:token,result_sha256:token,metrics_sha256:token,
     case_id:'case-01',result_id:'result-01',integrity:'result_verified',converged:true,check:'passed_formal',track:'formal',warnings_zh:[]}
-  const preview={preview_token:token,plan_sha256,expires_utc:'2099-12-31T00:00:00Z',stamp,dimension:2,sample:p.request.task.sample,
-    topology:'Gyroid',domain_mm:[100,40,30],origin_mm:[0,0,0],ranges_mm:[[2.5,97.5],[2,38],[0,0]],depth_source:'user_extrusion',
-    point_count:200,control_count:1,estimated_bytes:25438,envelope_volume_mm3:120000,L_range_mm:[7,7],t_range_mm:[0.4,0.4],
-    port_count:4,ports,checks:{source:true,domain:true,coordinates:true,fields:true,ports:true},warnings_zh:[]}
-  const files=['Lfield.csv','tfield.csv','geometry.csv','controls.csv','ports.csv','ntop_mapping.json','provenance.json'].map(name=>({name,bytes:16384,sha256:token}))
-  const receipt={request_id:job.request_id,folder_label:'TM1-nTop-20261227-test',plan_sha256,provenance_sha256:token,files,reveal_token:token,warnings_zh:[]}
-  const load={base_revision:base.revision,source:{kind:'study',label:'已核验构型',pick,config_sha256:token},shape:[20,10,4],
+  phase.expires_utc=locked.expires_utc=new Date(Date.now()+600000).toISOString()
+  const ordered_names=phase.ordered_names.filter(n=>n!=='tpms_implicit.csv')
+  const preview={...phase,export_allowed:true,implicit:{...phase.implicit,requested:false,eligible:false},
+    warning_sha256:null,ordered_names,source_dimension:2,control_dimension:2,preview_token:token,plan_sha256,expires_utc:phase.expires_utc,stamp,dimension:2,sample:p.request.task.sample,
+    topology:'Gyroid',domain_mm:[100,40,30],origin_mm:[0,0,0],ranges_mm:[[0,100],[0,40],[0,30]],depth_source:'user_extrusion',
+    point_count:400,control_count:1,estimated_bytes:25438,envelope_volume_mm3:120000,L_range_mm:[7,7],t_range_mm:[0.4,0.4],
+    port_count:4,ports,checks:{geometry:true,source:true,domain:true,coordinates:true,fields:true,ports:true},warnings_zh:[]}
+  const files=ordered_names.map(name=>({name,bytes:16384,sha256:token}))
+  const receipt={format:'tm1.ntop-reverse-mapping/2',include_implicit:false,warning_sha256:null,request_id:job.request_id,folder_label:'TM1-nTop-20261227-test',plan_sha256,provenance_sha256:token,files,reveal_token:token,warnings_zh:[]}
+  const load={...locked,base_revision:base.revision,source:{kind:'study',label:'已核验构型',pick,config_sha256:token},shape:[20,10,4],
     domain_mm:preview.domain_mm,topology:'Gyroid',ports,L_range_mm:[7,7],t_range_mm:[0.4,0.4],warnings_zh:[],mode:'locked',study_token:token}
-  return {q,f,p,stale,ref,key,available,caps,base,seed,axes,item,rows,points,param,view,pick,detail,job,snap,progress,preview,receipt,load,templates}
+  return {hello,prepared,solved,phase,blocked,locked,mesh,q,f,p,stale,ref,key,available,caps,base,seed,axes,item,rows,points,param,view,pick,detail,job,snap,progress,preview,receipt,load,templates}
 }

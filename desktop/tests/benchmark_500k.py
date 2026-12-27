@@ -62,8 +62,10 @@ def stats(samples, limit=None):
 
 
 def fixture():
+    from tm1.applications.worker.case_config import normalize_draft
+
     templates = json.loads((DESKTOP / 'fixtures/templates.json').read_text(encoding='utf-8'))
-    return next(t['config'] for t in templates if t['id'] == 'shanghai-3d')
+    return normalize_draft(next(t['config'] for t in templates if t['id'] == 'shanghai-3d'))['config']
 
 
 def kernels():
@@ -81,7 +83,7 @@ def kernels():
             start = perf_counter()
             mesh = extract_lattice_mesh_native(
                 topology=geom['tpms'], domain_m=domain, L_mm=geom['L_cell_mm'], t_mm=geom['t_wall_mm'],
-                delta=geom['delta_levelset'], phase='S', detail=detail,
+                delta=geom['delta_levelset'], phase='S', detail=detail, wall_rule='normal_offset_v2',
             )
             extracted = perf_counter()
             expected = trilinear_sample_cell_field(values, centers, mesh.positions)
@@ -166,6 +168,7 @@ def check_jobs(lab, data, shape):
             raise ValueError('The job does not match the Shanghai fixture or the measured attempt.')
         folder = path.parents[2] / ('run-' + history['request_id'])
         terminal = history['terminal_summary']
+        assert terminal['calibration_evidence']['stage'] == 'solved' and terminal['nu_only_applicability'] is False
         if (terminal['state'] != 'completed' or not terminal['converged']
                 or terminal['result_id'] != frame['result_id']):
             raise ValueError('Missing or stale terminal record.')

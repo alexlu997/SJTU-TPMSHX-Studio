@@ -1,6 +1,6 @@
 import {useEffect, useLayoutEffect, useReducer, useRef} from 'react'
 import {message, readView, save, study, StudyError} from './api'
-import {sameKey, samePick, sameRef, validReceipt, type Layer} from './projection'
+import {sameKey, samePick, sameRef, saveRequest, validReceipt, type Layer} from './projection'
 import type {Action, Caps, Detail, JobKey, Key, Kind, Load, Page, Pick, Preview, Receipt, Ref, Result, Snap, Task, Tiny, View} from './types'
 
 export type Tab='quick'|'optimization'
@@ -138,7 +138,7 @@ export function createCapsCoalescer<T>(){
   }
 }
 
-type Flight={generation:number;request:string;job?:JobKey;snap?:Snap;kind?:Kind;ticket:number;plan?:string}
+type Flight={generation:number;request:string;job?:JobKey;snap?:Snap;kind?:Kind;ticket:number;preview?:Preview}
 type Session={workspace_id:string;generation:number}
 export function useStudy(session:Session|undefined,visible:boolean,externalBusy:boolean) {
   const gen=session?.generation??0
@@ -281,6 +281,11 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
         accept(f,frame)
       }catch(e){
         if(!alive())break
+        if(e instanceof StudyError&&e.issue.code==='publish_unknown'){
+          release(f)
+          sessionStorage.setItem(storage,f.request)
+          throw new StudyError(e.issue,f.request)
+        }
         fail(e)
         await new Promise(resolve=>setTimeout(resolve,1000))
       }
@@ -288,13 +293,18 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     if(!alive()||flight.current!==f||!f.snap?.settled)throw Error('会话已改变，请重新核对任务。')
     const {result,error,state:phase,attempt_id,kind}=f.snap
     release(f)
+    if(error?.code==='publish_unknown'){
+      sessionStorage.setItem(storage,f.request)
+      throw new StudyError(error,f.request)
+    }
     if(result?.type==='record'){
       void history()
       if(f.ticket===ticket.current)void open(result.item,attempt_id)
     }
     if(error)throw new StudyError(error)
+    if(kind==='preview'&&f.snap.cancel_requested)throw Error('预览已取消。')
     if(ephemeral(kind)&&(phase!=='completed'||result?.type!==kind))throw Error('未取得有效结果，请重新核对任务。')
-    if(result?.type==='export'&&!validReceipt(result.value,f.request,f.plan??result.value.plan_sha256))
+    if(result?.type==='export'&&!validReceipt(result.value,f.request,f.preview?.plan_sha256??result.value.plan_sha256,f.preview))
       throw Error('导出回执不完整，请核对发布状态。')
     return result
   }
@@ -321,10 +331,15 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
       }catch(e){if(alive()&&capsCoalescer.current.current()===query)fail(e)}
     })
   }
-  async function run(task:Task|{kind:'export';preview:Preview}){
+  async function run(task:Task|{kind:'export';preview:Preview;confirmed?:string}){
     if(!alive()||flight.current||externalBusy)throw Error('当前任务尚未结束，请稍后重试。')
+    if(task.kind==='fine'||task.kind==='quick_verify'||task.kind==='resume'){
+      const view=state[state.tab].view
+      if(view?.read_only||view?.item.read_only||state[state.tab].detail?.read_only)throw Error('旧研究只读，不能跨口径续算或复核。')
+    }
     const request=crypto.randomUUID()
-    const f:Flight={generation:gen,kind:task.kind,request,ticket:ticket.current,plan:task.kind==='export'?task.preview.plan_sha256:undefined}
+    const publication=task.kind==='export'?saveRequest(task.preview,request,task.confirmed):undefined
+    const f:Flight={generation:gen,kind:task.kind,request,ticket:ticket.current,preview:task.kind==='export'?task.preview:undefined}
     const record=!ephemeral(task.kind)
     if(record){
       f.ticket=++ticket.current
@@ -341,11 +356,18 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     let first:Snap|null
     try{
       first=task.kind==='export'?
-        await save(gen,{request_id:request,preview_token:task.preview.preview_token,plan_sha256:task.preview.plan_sha256}):
+        await save(gen,publication!):
         await study(gen,{op:'submit',request_id:request,task})
     }catch(e){
       if(!alive())throw e
-      if(e instanceof StudyError){release(f);throw e}
+      if(e instanceof StudyError){
+        release(f)
+        if(e.issue.code==='publish_unknown'){
+          sessionStorage.setItem(storage,request)
+          throw new StudyError(e.issue,request)
+        }
+        throw e
+      }
       // Resolve an ambiguous transport failure with the same request ID.
       try{first=await study(gen,{op:'lookup',request_id:request})}
       catch(lookupError){

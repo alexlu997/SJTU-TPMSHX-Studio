@@ -97,9 +97,12 @@ def verify_files(folder, report):
     events = [json.loads(line)['event'] for line in (folder / 'thread.jsonl').read_bytes().splitlines()]
     (fact,) = [json.loads(e['payload']) for e in events if e['kind'] == 'evidence']
     images = [json.loads(e['payload'])['png_sha256'] for e in events if e['kind'] == 'figure']
-    assert len(images) == 2 and fact['runs'][0]['nu_only_applicability']
-    expected = [fact['id'], *images, '原件已复核', '单位不同', '仅忽略 Nu 关联式范围超限']
+    assert len(images) == 2 and all(r['nu_only_applicability'] is False for r in fact['runs'])
+    expected = [fact['id'], *images, '原件已复核', '单位不同', 'desktop_hx_v1']
     for r in fact['runs']:
+        proof = r['calibration_evidence']
+        assert proof['stage'] == 'solved'
+        expected.extend([proof['overall']['evidence_sha256'], proof['resources_sha256']])
         expected.extend([r['metrics_sha256'], r['result_sha256'], r['eligibility']])
         expected.extend(
             ['通过计算门槛' if r['nu_only_applicability'] or r['eligibility'] == 'eligible' else '不可用于设计']

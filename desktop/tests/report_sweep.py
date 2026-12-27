@@ -43,6 +43,7 @@ def propose(ui, count):
     assert ui.js("q('[data-send]').disabled&&q('[data-compact]').disabled&&!!q('[data-discard-sweep]')")
     assert ui.js("text('[data-tool-trace]').includes('已执行')&&!text('[data-tool-trace]').includes('propose_sweep')")
     ui.js("window.card=q('[data-sweep-approve]').closest('[data-sweep]').dataset.sweep")
+    assert ui.js(f"""q('[data-sweep-approve]').closest('[data-sweep]').querySelectorAll('[data-stage=prepared]').length==={count}""")
     return '[data-sweep="'+ui.js('card')+'"]'
 
 
@@ -75,6 +76,8 @@ def project(ui, folder, selector, selected):
         sample = p['sample']
         facts = rpc(ui, 'report_facts', reference={k: sample[k] for k in ('job_id', 'row_version', 'number')})
         assert facts['result_id'] == sample['result_id'] and facts['result_sha256'] == sample['expected_sha256']
+        assert sample['calibration_evidence'] == facts['calibration_evidence']
+        assert sample['calibration_evidence']['stage'] == 'solved' and not facts['nu_only_applicability']
         assert sample['source']['column'] == 0 and sample['source']['seq'] <= key['through_seq']
         assert sample['x']['value'] == 15+p['index']
         for metric in METRICS:

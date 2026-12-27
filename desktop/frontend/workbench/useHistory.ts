@@ -58,13 +58,13 @@ export function useHistory(generation?:number) {
     })])
     clearTimeout(timer)
     if(!generation||generation!==connection())return
-    if(row&&(!resumed||row.root_job_id===resumed.root_job_id&&row.number===resumed.number&&
+    if(row&&row.job_id===jobId&&(!resumed||row.root_job_id===resumed.root_job_id&&row.number===resumed.number&&
       row.row_version>=resumed.row_version&&row.hidden===resumed.hidden))return row
     const page=await refresh(resumed?.hidden?'hidden':'visible',false,resumed?.root_job_id)
     return page?.items.find(item=>resumed?item.root_job_id===resumed.root_job_id:item.job_id===jobId)
   }
   function present(row:Entry) {
-    setList(current=>upsertEntry(current,row))
+    if(generation&&generation===connection())setList(current=>upsertEntry(current,row))
   }
   return {list,error,loading,undo,setUndo,refresh,locate,present}
 }

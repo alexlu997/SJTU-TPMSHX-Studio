@@ -1,3 +1,4 @@
+import {FactCalibration} from './FactLink'
 import {useEffect,useMemo,useRef,useState} from 'react'
 import {validationQueue} from '../workbench/validation'
 import {Download,X} from 'lucide-react'
@@ -26,6 +27,8 @@ function ExportDialog({doc,close,preferences}:{preferences:Preferences;doc:Docum
   const [markdown,format]=useState(false),[embed,images]=useState(false)
   const [flags,setFlags]=useState({include_prompts:false,include_ai_notes:false,include_incomplete_appendix:false})
   const [end,until]=useState(doc.seq)
+  const runs=useMemo(()=>[...new Map(evidenceIndex(project(doc.events.filter(e=>e.seq<=end))).sets
+    .flatMap(s=>s.runs).map(r=>[r.result_sha256,r])).values()],[doc,end])
   const [reply,setReply]=useState<{key:object;preview?:Preview;issue?:string;done?:string}>()
   const [saving,lock]=useState(false)
   const [stage,phase]=useState('正在核验原件…')
@@ -119,6 +122,8 @@ function ExportDialog({doc,close,preferences}:{preferences:Preferences;doc:Docum
         {(Object.keys(choices) as Array<keyof typeof choices>).map(k=><label key={k}>
           <input type="checkbox" name={k} checked={flags[k]} onChange={e=>setFlags({...flags,[k]:e.target.checked})}/>{choices[k]}</label>)}
       </fieldset>
+      {!!runs.length&&<details><summary>封存执行依据（{runs.length}）· 随核验事实导出，独立于 AI 解读</summary>
+        {runs.map(r=><div key={r.result_sha256}>#{r.number}<FactCalibration run={r}/></div>)}</details>}
       {!!prefix?.views.length&&<fieldset disabled={saving} data-export-charts>
         <legend>包含扫描图表</legend>
         {prefix.views.map(view=>{

@@ -46,7 +46,6 @@ def fixture(dim, pair, mass='', recommended=False, *, full_face=False):
     doc['geometry'].update(L_dom_m=.06, H_dom_m=.03, Lz_m=.03, L_cell_mm=7., t_wall_mm=.6, tpms=top)
     doc['solver'].update(Nx=8, Ny=6, Nz=3 if dim == 3 else 1, max_outer_ltne=100,
                          max_iter_simple=5000, outer_tol_K=.001)
-    doc['extrap']['allow'] = not full_face
     for side, fluid in zip('AB', pair.split('-'), strict=True):
         p = {'air': 2e5, 'water': 2e6, 'sco2': 12e6, 'co2': 8e6 if side == 'A' else 5e6}[fluid]
         u = {'air': 8., 'water': .1, 'sco2': .3, 'co2': .35}[fluid]
@@ -61,9 +60,9 @@ def fixture(dim, pair, mass='', recommended=False, *, full_face=False):
         if partial and dim == 3 and not full_face:
             port.update(in_z_ctr=.015, in_z_w=.015, out_z_ctr=.015, out_z_w=.015)
         doc['bc_'+side] = port
-    cfg = (suggest_grid_from_config if recommended else normalize_config)(doc)['config']
+    cfg = (suggest_grid_from_config if recommended else normalize_config)(doc, hx=True)['config']
     if mass:
-        flow = resolve_inlet_flow(cfg, True)
+        flow = resolve_inlet_flow(cfg, True, hx=True)
         for side in mass:
             cfg['fluid_'+side].update(mass_flow_kg_s=flow[f'mass_flow_{side}_kg_s'], u_mps=.12345)
     return cfg
@@ -114,7 +113,11 @@ def compare_job(folder, cfg, row, checkpoint=None, replay=None):
     assert actual_case.model_refs == direct_case.model_refs
     roles = actual_case.metadata['model_roles']
     record = saved.metadata['execution_record']
-    model = suggest_grid_from_config(cfg)
+    e = saved.metadata['calibration_evidence']
+    assert e == direct.metadata['calibration_evidence'] and e['stage'] == 'solved'
+    assert e['policy_id'] == 'desktop_hx_v1' and e['overall']['status'] == 'extrapolated'
+    row['calibration'] = e['overall']['evidence_sha256']
+    model = suggest_grid_from_config(cfg, hx=True)
     diameter = actual_case.parameters['thermal_geometry']['uniform']['D_h']
     assert model['D_h_m'] == diameter
     row.update(resultId=saved.result_id, digest=field_digest(saved), status=dict(saved.run_status),

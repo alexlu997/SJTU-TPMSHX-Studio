@@ -39,6 +39,7 @@ export function StudyHistory({study,close}:{study:Study;close:()=>void}){
           <b>{i===0?'最近 · ':''}{typeof item.label_zh==='string'?item.label_zh:'损坏的研究记录'}</b>
           <span>{Object.hasOwn(tasks,item.family)?tasks[item.family]:'未知研究'} · 版本 {item.revision} · {Object.hasOwn(phases,item.state)?phases[item.state]:'状态异常'}</span>
           <small>{new Date(item.updated_utc).toLocaleString('zh-CN')} · {{invalid:'证据损坏，已隔离',unchecked:'待核验',valid:'已核验'}[item.integrity]}</small>
+          <small>{item.physics_label}{item.read_only&&' · 只读'}</small>
           {typeof item.diagnostic_zh==='string'&&<small>{item.diagnostic_zh}</small>}
         </button>
         {v?.item.study_id===item.study_id&&<>

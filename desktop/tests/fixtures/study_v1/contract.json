@@ -1,113 +1,316 @@
-[
-  {
-    "request": {
-      "v": 1,
-      "op": "submit",
-      "request_id": "11111111-1111-4111-8111-111111111111",
-      "task": {
-        "kind": "quick",
-        "cases": [
-          {
-            "case": 1,
-            "hot_fluid": "air",
-            "T_in_hot_K": 420,
-            "P_in_hot_Pa": 101325,
-            "mdot_hot_kg_s": 0.02,
-            "cold_fluid": "water",
-            "T_in_cold_K": 300,
-            "P_in_cold_Pa": 200000,
-            "mdot_cold_kg_s": 0.05,
-            "Q_W": 500,
-            "dT_hot_K": null,
-            "dP_hot_limit_frac": 0.05,
-            "dP_cold_limit_frac": 0.03
-          }
-        ],
-        "arrangement": "cross",
-        "rho_s_kg_m3": 7800,
-        "k_s_W_mK": 17,
-        "prop_model": "const",
-        "height_m": null,
-        "max_span_m": 0.2,
-        "max_length_m": 0.3,
-        "port_template": {
-          "kind": "full_open"
-        },
-        "based_on_sha256": null,
-        "mode": "auto",
-        "nodes": {
-          "topologies": [
-            "Diamond",
-            "Gyroid"
-          ],
-          "L_cell_mm": [
-            6,
-            7
-          ],
-          "t_wall_mm": [
-            0.4
-          ]
-        },
-        "refine": false
+{
+  "Ref": {
+    "study_id": "ID",
+    "attempt_id": "ID",
+    "revision": "N",
+    "evidence_sha256": "H"
+  },
+  "Key": {
+    "ref": "Ref",
+    "index": "I",
+    "row_sha256": "H"
+  },
+  "Job": {
+    "request_id": "ID",
+    "job_id": "ID"
+  },
+  "Base": {
+    "revision": "I",
+    "config": "Case"
+  },
+  "Side": {
+    "dir": "I",
+    "in_ctr_frac": "F",
+    "in_w_frac": "P",
+    "out_ctr_frac": "F",
+    "out_w_frac": "P",
+    "in_z_ctr_frac?": "F",
+    "in_z_w_frac?": "P",
+    "out_z_ctr_frac?": "F",
+    "out_z_w_frac?": "P"
+  },
+  "Template": {
+    "@kind": {
+      "full_open": {},
+      "shanghai_staggered": {},
+      "partial_template": {
+        "side_A": "Side",
+        "side_B": "Side"
       }
     }
   },
-  {
-    "request": {
-      "v": 1,
-      "op": "submit",
-      "request_id": "22222222-2222-4222-8222-222222222222",
-      "task": {
-        "kind": "fine",
-        "key": {
-          "ref": {
-            "study_id": "33333333-3333-4333-8333-333333333333",
-            "attempt_id": "44444444-4444-4444-8444-444444444444",
-            "revision": 4,
-            "evidence_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  "Topo": "Diamond|Gyroid",
+  "Fluid": "air|water|sco2|co2",
+  "Arrangement": "cross|counter",
+  "Cell": {
+    "topology": "Topo",
+    "L_cell_mm": "P",
+    "t_wall_mm": "P"
+  },
+  "Nodes": {
+    "topologies": "Topo[]",
+    "L_cell_mm": "P[]",
+    "t_wall_mm": "P[]"
+  },
+  "QuickRow": {
+    "case": "I",
+    "hot_fluid": "Fluid",
+    "T_in_hot_K": "P",
+    "P_in_hot_Pa": "P",
+    "mdot_hot_kg_s": "P",
+    "cold_fluid": "Fluid",
+    "T_in_cold_K": "P",
+    "P_in_cold_Pa": "P",
+    "mdot_cold_kg_s": "P",
+    "Q_W": "P?",
+    "dT_hot_K": "P?",
+    "dP_hot_limit_frac": "P",
+    "dP_cold_limit_frac": "P"
+  },
+  "Cond": {
+    "condition_id": "Name",
+    "T_in_A_K": "P",
+    "P_in_A_Pa": "P",
+    "mass_flow_A_kg_s": "P",
+    "T_in_B_K": "P",
+    "P_in_B_Pa": "P",
+    "mass_flow_B_kg_s": "P"
+  },
+  "Search": {
+    "method": "qlognehvi|qlognei|sobol",
+    "n_init": "N",
+    "n_iter": "I",
+    "q_batch": "N",
+    "seed": "I"
+  },
+  "Var": "L_dom_m|H_dom_m|Lz_m|L_cell_mm|t_wall_mm|w_frac|in_ctr_frac|out_ctr_frac",
+  "Space": {
+    "variables": "Var[]",
+    "bounds": "Range[]",
+    "port_template": "Template",
+    "arrangement": "Arrangement",
+    "min_cells_per_axis": "N",
+    "min_port_width_m": "P"
+  },
+  "Limits": {
+    "dP_A_max_Pa": "P",
+    "dP_B_max_Pa": "P",
+    "Q_min_W?": "P",
+    "T_out_A_min_K?": "P",
+    "T_out_A_max_K?": "P",
+    "T_out_B_min_K?": "P",
+    "T_out_B_max_K?": "P",
+    "P_out_A_min_Pa?": "P",
+    "P_out_A_max_Pa?": "P",
+    "P_out_B_min_Pa?": "P",
+    "P_out_B_max_Pa?": "P"
+  },
+  "Requirements": {
+    "objective_mode": "pareto_q_dp|min_mass|min_volume",
+    "heat_aggregation": "worst_ratio|mean_ratio",
+    "solid_density_kg_m3": "P",
+    "material_label": "Name",
+    "M_max_kg?": "P",
+    "V_max_m3?": "P",
+    "Q_ref_W?": "P",
+    "conditions": "Map:Limits"
+  },
+  "FieldSpec": {
+    "n_ctrl_x": "N",
+    "n_ctrl_y": "N",
+    "n_ctrl_z?": "N",
+    "symmetric_y": "B",
+    "spline_order": "N",
+    "L_bounds": "Range",
+    "t_bounds": "Range"
+  },
+  "MassLimit": {
+    "Q_min_W": "P",
+    "dP_A_max_Pa": "P",
+    "dP_B_max_Pa": "P"
+  },
+  "Mass": {
+    "solid_density_kg_m3": "P",
+    "conditions": "Map:MassLimit"
+  },
+  "Pick": {
+    "key": "Key",
+    "condition_id": "Name",
+    "grid": "screening|coarse|fine",
+    "variant": "screening|raw|rounded|field|verified"
+  },
+  "Source": {
+    "@kind": {
+      "run": {
+        "job_id": "ID",
+        "row_version": "N",
+        "result_id": "S"
+      },
+      "candidate": {
+        "pick": "Pick"
+      }
+    }
+  },
+  "Sample": {
+    "@route?": {
+      "phase_v2": {
+        "counts": "Grid",
+        "sampling": "=boundaries",
+        "extrusion_depth_mm?": "P?",
+        "implicit_counts?": "Grid",
+        "min_wall_mm?": "P"
+      },
+      "": {
+        "counts": "Grid",
+        "sampling": "cell_centres|boundaries",
+        "extrusion_depth_mm": "P?"
+      }
+    }
+  },
+  "Smoothness": {
+    "kind": "=spline_gradient_v1",
+    "max_grad_L?": "P",
+    "max_grad_t?": "P"
+  },
+  "Envelope": "P[]",
+  "Origin": {
+    "kind": "=study",
+    "label": "S",
+    "pick": "Pick",
+    "config_sha256": "H"
+  },
+  "Task": {
+    "@kind": {
+      "seed": {
+        "base": "Base"
+      },
+      "quick": {
+        "cases": "QuickRow[]",
+        "desktop_hx_v1?": "B",
+        "parameter_version?": "S",
+        "resources_sha256?": "H",
+        "arrangement": "Arrangement",
+        "rho_s_kg_m3": "P",
+        "k_s_W_mK": "P",
+        "prop_model": "const|mean",
+        "height_m": "P?",
+        "max_span_m": "P?",
+        "max_length_m": "P?",
+        "port_template": "Template",
+        "based_on_sha256": "H?",
+        "refine": "B",
+        "@mode": {
+          "full_3d": {
+            "evaluation": "=full_3d",
+            "template_config": "Case",
+            "envelopes_m": "Envelope[]",
+            "coarse_grid?": "Grid",
+            "fine_grid?": "Grid"
           },
-          "index": 7,
-          "row_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        },
-        "recommendation_revision": 1,
-        "fine_grid": null
-      }
-    }
-  },
-  {
-    "request": {
-      "v": 1,
-      "op": "submit",
-      "request_id": "55555555-5555-4555-8555-555555555555",
-      "task": {
-        "kind": "preview",
-        "source": {
-          "kind": "run",
-          "job_id": "66666666-6666-4666-8666-666666666666",
-          "row_version": 3,
-          "result_id": "result-01"
-        },
-        "sample": {
-          "counts": [
-            20,
-            10,
-            1
-          ],
-          "sampling": "cell_centres",
-          "extrusion_depth_mm": 30
+          "auto": {
+            "nodes": "Nodes"
+          },
+          "fixed": {
+            "cell": "Cell"
+          }
         }
+      },
+      "parametric": {
+        "base": "Base",
+        "topology": "Topo",
+        "conditions": "Cond[]?",
+        "search": "Search",
+        "parametric_space": "Space",
+        "parametric_requirements": "Requirements"
+      },
+      "continuous": {
+        "base": "Base",
+        "topology": "Topo",
+        "conditions": "Cond[]?",
+        "search": "Search",
+        "field_spec": "FieldSpec",
+        "smoothness?": "Smoothness",
+        "objective_mode": "pareto_q_dp|min_mass",
+        "mass_requirements": "Mass?"
+      },
+      "quick_verify": {
+        "key": "Key",
+        "coarse_grid": "Grid?",
+        "fine_grid": "Grid?"
+      },
+      "resume": {
+        "ref": "Ref"
+      },
+      "fine": {
+        "key": "Key",
+        "recommendation_revision": "I?",
+        "fine_grid": "Grid?"
+      },
+      "load": {
+        "pick": "Pick",
+        "base": "Base"
+      },
+      "preview": {
+        "source": "Source",
+        "sample": "Sample"
+      },
+      "export": {
+        "preview_token": "H",
+        "plan_sha256": "H",
+        "confirmed_warning_sha256?": "H"
       }
     }
   },
-  {
-    "v": 1,
-    "ok": false,
-    "error": {
-      "code": "stale_revision",
-      "message_zh": "研究结果已更新，请刷新后重新选择方案。",
-      "field": "task.key.ref.revision",
-      "retryable": true,
-      "current_revision": 5
+  "Request": {
+    "v": "Version",
+    "@op": {
+      "caps": {},
+      "list": {
+        "limit": "N",
+        "cursor": "H?"
+      },
+      "open": {
+        "study_id": "ID",
+        "revision": "N",
+        "attempt_id": "ID?",
+        "limit": "N",
+        "cursor": "H?"
+      },
+      "detail": {
+        "key": "Key"
+      },
+      "submit": {
+        "request_id": "ID",
+        "task": "Task"
+      },
+      "status": {
+        "job": "Job"
+      },
+      "lookup": {
+        "request_id": "ID"
+      },
+      "control": {
+        "job": "Job",
+        "action": "pause|cancel"
+      }
     }
+  },
+  "Ack": {
+    "v": "Version",
+    "job": "Job",
+    "plan_sha256": "H",
+    "outcome": "published|aborted|unknown",
+    "provenance_sha256": "H?"
+  },
+  "Save": {
+    "v": "Version",
+    "request_id": "ID",
+    "preview_token": "H",
+    "plan_sha256": "H",
+    "confirmed_warning_sha256?": "H"
+  },
+  "Reveal": {
+    "v": "Version",
+    "reveal_token": "H"
   }
-]
+}

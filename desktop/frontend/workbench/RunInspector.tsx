@@ -1,3 +1,5 @@
+import {CalibrationBadge} from '../CalibrationBadge'
+import {ArchiveParameters} from './ArchiveParameters'
 import {center, idx, interpolated, phases, reading, type Field, type Metric, type Probe} from '../data'
 import {useLayoutEffect,useState} from 'react'
 import {runtime,type measureFrame} from '../computeClient'
@@ -128,8 +130,11 @@ export function RunInspector({ntop,receipt,updating,selection, groups, probe, on
       <p>{ok ? '当前算例通过核查，不代表实验验证。' : failed.length ? failed.join('、')+'。' : rejected ? '设计资格未通过。' : '核查信息不完整，请核实后再使用。'}</p>
       <Diagnostics key={selection.run.job.id} lines={lines} ok={ok} reasons={reasons}/>
     </section>
+    <CalibrationBadge {...selection.run.entry} calibration_evidence={selection.run.job.calibration_evidence}
+      converged={f.converged} formal_eligible={f.status==='eligible'?true:f.status==='rejected'?false:null}/>
+    {selection.run.entry&&<ArchiveParameters key={selection.run.job.id+':'+selection.run.entry.row_version} row={selection.run.entry}/>}
     {(selection.run.entry||ntop)&&<div className="result-save">
-      <button data-load-case disabled={!load} onClick={load}>载入参数到算例</button>
+      <button data-load-case disabled={!load} onClick={load}>{selection.run.entry?.read_only?'复制为当前实验口径草稿':'载入参数到算例'}</button>
       <button title="导出当前场图 PNG" aria-label="导出场图 PNG" data-export-png disabled={!save} onClick={()=>save?.('png')}>PNG</button>
       <button title="导出指标 CSV" aria-label="导出指标 CSV" data-export-csv disabled={!save} onClick={()=>save?.('csv')}>CSV</button>
       {ntop&&<button data-export-ntop title={ntop.reason} disabled={!!ntop.reason} onClick={ntop.open}>导出 nTop 逆向包</button>}

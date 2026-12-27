@@ -1,4 +1,5 @@
 import {fileURLToPath} from 'node:url'
+import {fixtures} from './mock.mjs'
 import {after} from 'node:test'
 import {createServer} from 'vite'
 
@@ -12,6 +13,6 @@ after(()=>{delete globalThis.window;delete globalThis.document;return server.clo
 export const load=path=>server.ssrLoadModule('/frontend/'+path)
 export async function connect(handler,generation=31){
   window.__TAURI_INTERNALS__={invoke:async(method,args)=>method==='connect'?
-    {workspace_id:window.__TM1_WORKSPACE__,generation,workspace_mode:'test'}:handler(method,args)}
+    {hello:fixtures().hello,workspace_id:window.__TM1_WORKSPACE__,generation,workspace_mode:'test'}:handler(method,args)}
   await (await load('bridge.ts')).open()
 }

@@ -1,3 +1,4 @@
+import {CalibrationBadge} from '../CalibrationBadge'
 import {useEffect,useState} from 'react'
 import {Play,Square} from 'lucide-react'
 import {fluidNames,pressure} from '../data'
@@ -40,8 +41,9 @@ export function Sweep({proposed,approved,card,runtime,reading,sources,focus,insp
   function togglePoint(idx:number){
     setSelected(prev=>prev.includes(idx)?prev.filter(i=>i!==idx):[...prev,idx].sort((a,b)=>a-b))
   }
+  const missingEvidence=proposed.points.some(p=>selected.includes(p.index)&&p.calibration_evidence?.stage!=='prepared')
   async function onApprove(){
-    if(!card||selected.length<2)return
+    if(!card||missingEvidence||selected.length<2)return
     await flow.approveSweep(proposed.sweep_id,proposed.sweep_hash,card.sweep_token,selected,policy)
   }
 
@@ -58,13 +60,17 @@ export function Sweep({proposed,approved,card,runtime,reading,sources,focus,insp
         {proposed.auto_grid?'自动推荐网格':'保留原网格'} · {approved?`${approved.selected_indices.length} 点`:`${selected.length}/${proposed.points.length} 点`}
       </span>
       {!approved&&card&&<button className="primary" data-sweep-approve
-        disabled={locked||flow.busy||flow.sweepBusy||selected.length<2}
+        disabled={locked||flow.busy||flow.sweepBusy||missingEvidence||selected.length<2}
         onClick={()=>void onApprove()}><Play size={14}/>批准并开始扫描（{selected.length} 点）</button>}
       {running&&live&&<button className="danger" data-sweep-stop
         disabled={live.state==='stopping'}
         onClick={()=>void flow.stopSweep(proposed.sweep_id)}><Square size={14}/>{live.state==='stopping'?'正在停止…':'停止扫描'}</button>}
     </div>
 
+    {proposed.base_kind==='run'&&proposed.points.some(p=>p.calibration_evidence)&&<p>历史基准已复制到当前实验口径，请逐点核对预检依据。</p>}
+    {approved&&<details><summary>已批准点位的预检依据</summary>
+      {proposed.points.filter(p=>approved.selected_indices.includes(p.index)).map(p=><div key={p.index}>{p.label}
+        <CalibrationBadge calibration_evidence={p.calibration_evidence}/></div>)}</details>}
     {!approved&&proposed.base_changes&&proposed.base_changes.length>0&&<p className="rp-sweep-note" data-sweep-base-changes>
       固定修改项：{proposed.base_changes.map(c=>`${c.field_label} = ${c.quote}`).join(' · ')}
     </p>}
@@ -120,7 +126,7 @@ export function Sweep({proposed,approved,card,runtime,reading,sources,focus,insp
             <input type="checkbox" aria-label={'选择点位 '+pt.label} disabled={!card||flow.busy}
               checked={selected.includes(pt.index)} onChange={()=>togglePoint(pt.index)}/>
           </label></td>
-          <td><strong>{pt.label}</strong></td>
+          <td><strong>{pt.label}</strong><CalibrationBadge calibration_evidence={pt.calibration_evidence}/></td>
           <td>{pt.actual_shape.join(' × ')}</td>
           <td>{pt.cell_count.toLocaleString('zh-CN')}</td>
           <td>{pt.warning_count>0?<details><summary>{pt.warning_count} 条提示</summary>

@@ -27,11 +27,15 @@ test('discard late pages after insert, filter change or cursor advance',()=>{
 test('history preserves the explicit grid and original mass target independently',()=>{
   const cfg=structuredClone(templates[0].config)
   cfg.fluid_A.mass_flow_kg_s=.02276073333333331
-  const source=historySource({...row(7),actual_shape:[5,5]},cfg)
+  const original={kind:'history',number:7,label:'算例 7',job_id:row(7).job_id,config_sha256:'5'.repeat(64)}
+  const changes=[{field:'df_mode',before:'cfd_smooth',after:'experimental'}]
+  const source=historySource(original,cfg,{migration:'复制后改用实验标定外推',changes})
+  assert.deepEqual(source.changes,changes)
+  assert.equal(source.migration,'复制后改用实验标定外推')
   const prior=structuredClone(cfg)
   cfg.solver.Nx=1
   cfg.fluid_A.mass_flow_kg_s=null
   assert.deepEqual(source.baseline,prior)
-  assert.deepEqual(submissionSource(source,cfg),{kind:'history',number:7,label:'算例 7'})
-  assert.deepEqual(submissionSource({kind:'file',label:'自定义.json',baseline:prior},cfg),{kind:'file',label:'自定义.json'})
+  assert.deepEqual(submissionSource(source,cfg),original)
+  assert.deepEqual(submissionSource({kind:'file',label:'自定义.json',file_sha256:'2'.repeat(64),baseline:prior},cfg),{kind:'file',label:'自定义.json',file_sha256:'2'.repeat(64)})
 })

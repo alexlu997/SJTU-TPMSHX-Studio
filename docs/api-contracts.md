@@ -5,6 +5,42 @@ inverse modeling pipelines, surrogate data generation, MCP servers, and AI
 agents. Every response includes `api_version` (`"1.0"`) and serializes with
 `allow_nan=False` (non-finite floats normalize to `null`).
 
+## Desktop v0.3.0
+
+The host starts the Worker with `--desktop-physics hx-v1`. Check `connect.hello` for
+`desktop_physics="hx-v1"`, `phase_v2=true` and `resources_sha256`. Keep the complete
+canonical case from the host, including `flags.desktop_hx_v1`, `df_mode="experimental"`,
+`extrap.allow=true` and `sco2_nu`. Discard responses from a different generation or draft
+revision. Use `preview.grid.actual_shape` for the cell counts.
+
+`CalibrationEvidence/v1` identifies the stage as `prepared`, `screening` or `solved`.
+Only a measured overall status with both measured matches, two nonempty campaign record
+IDs and no reasons identifies a measured case. Keep window checks, convergence,
+exploratory scoring and formal eligibility separate. Show the original policy and
+verified fixed CO₂ factors for read-only archives. Use `history_copy` to create a draft,
+show the changes and request a new preview. Keep sealed FactSets intact. A
+`Comparison/v1` with `grouped_only=true` permits separate groups without a common
+baseline, ranking, differences or PEC.
+
+Use the [study schema](../src/tm1/applications/worker/study_v1.json) with
+`study({generation, request})`. Quick requests copy `desktop_hx_v1`, `parameter_version`
+and `resources_sha256` from the defaults. Full 3D requests carry the template and
+envelopes. Omit `smoothness` when disabled. A continuous study can request
+`spline_gradient_v1` with at least one positive finite `max_grad_L` or `max_grad_t`
+in mm/mm. Check `proposal_policy` and the candidate's `smoothness_checks`.
+
+Use `sample.route="phase_v2"` and `sampling="boundaries"`. Supply an extrusion depth
+only for a 2D source without depth. Optional `implicit_counts` requests a fifteenth
+file. A failed implicit check requires an explicit change and a new preview.
+Cancel through `study` control only when the job lists `cancel`. Check `export_allowed`,
+the preview token, expiry and file list. For warnings, show the ordered list and
+require confirmation of the current `warning_sha256`. Send `ntop_save` the generation
+and a v1 request with `request_id`, `preview_token`, `plan_sha256` and, only on
+confirmation, `confirmed_warning_sha256`. A null response data value means the user
+canceled folder selection. For `publish_unknown`, check the original request and
+destination before another save. Verify the receipt and use its `reveal_token` with
+`ntop_reveal` in the same generation.
+
 ## Public Python functions
 
 | Function | Input | Output | Purpose |

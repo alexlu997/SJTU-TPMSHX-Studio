@@ -49,7 +49,7 @@ function Scene(props:Props){
   useLayoutEffect(()=>{if(props.remember)Object.assign(props.remember,{axis,fraction})},[props.remember,axis,fraction])
   const distance=grid.domain_m[axis]*fraction,clipping=mode===2,hasMesh=mode!==0
   const slider=useFrameValue(value=>{onPick?.(null);setFraction(value)})
-  const {mesh,error,key,retry}=useMesh(props,phase,detail,hasMesh&&!failed,!props.initial)
+  const {mesh,error,key,retry}=useMesh(props,phase,detail,hasMesh&&!failed,!props.initial&&!props.study)
   const d=mesh?.descriptor
   const [projectionError,setProjectionError]=useState('')
   const frame=useMemo(()=>({grid,f,mesh,hasMesh,key,code,scalar,limits}),[grid,f,mesh,hasMesh,key,code,scalar,limits])
@@ -242,6 +242,10 @@ function Scene(props:Props){
       <label className="mesh-auto"><input type="checkbox" checked={automatic} onChange={e=>setAutomatic(e.target.checked)}/>超限时自动降一档</label>
       <label className="port-switch"><input type="checkbox" checked={showPorts} onChange={e=>setShowPorts(e.target.checked)}/>端口标注</label>
     </div>}
+    {d?.phase_plan_sha256&&!props.initial&&<details className="mesh-method" data-testid="mesh-method">
+      <summary>{d.wall_rule} · {d.source_mode} · 相位方案 {d.phase_plan_sha256.slice(0,12)}{d.warnings_zh?.length?' · 有采样警告':''}</summary>
+      <code>{d.phase_plan_sha256}</code>{d.warnings_zh?.map((w,i)=><div key={i}>{w}</div>)}
+    </details>}
     <div className="scene-frame">
       <div className="surface" ref={target}/>
       {clipping&&<div className="clip-controls" onPointerDown={stop} onPointerUp={stop} onClick={stop} onWheel={stop}>
@@ -258,13 +262,13 @@ function Scene(props:Props){
       {props.legend}
     </div>
     {failed?<div className="scene-status">当前设备无法使用 WebGL 2
-      {!props.initial&&<button onClick={props.fallback??props.exit}>{f?'改用二维切片':'返回网格'}</button>}</div>:
+      {!props.initial&&<button onClick={props.fallback??props.exit}>{f?'改用二维切片':props.study?'关闭晶格':'返回网格'}</button>}</div>:
       status?<div className="scene-status" role={error||projectionError?'alert':'status'}>
         {tooLarge(error)?error!.includes('sampling')?'晶格采样点超过上限':error!.includes('geometry')?'晶格顶点或三角形超过上限':'晶格网格超过上限':status}
         {previous&&<div>{previous}</div>}
         {lower!==undefined&&<button onClick={()=>reduce(lower)}>改用{lower?'中':'低'}档</button>}
         {error&&!props.initial&&<button onClick={retry}>重新提取</button>}
-        {(error||projectionError||hasMesh&&d&&!d.vertex_count)&&props.exit&&<button onClick={props.exit}>{f?'返回外表面':'返回网格'}</button>}
+        {(error||projectionError||hasMesh&&d&&!d.vertex_count)&&props.exit&&<button onClick={props.exit}>{f?'返回外表面':props.study?'关闭晶格':'返回网格'}</button>}
       </div>:adjusted||picking?<div className="scene-note" role="status">{adjusted?'仅调整显示精细度，求解网格不变':picking}</div>:null}
   </div>
 }

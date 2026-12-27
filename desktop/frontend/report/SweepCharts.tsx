@@ -1,3 +1,4 @@
+import {FactCalibration} from './FactLink'
 import {memo,useLayoutEffect,useRef,useState} from 'react'
 import {GitCompare,Sparkles} from 'lucide-react'
 import {call} from '../bridge'
@@ -204,7 +205,8 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
     if(references.length===compare.length&&await flow.compare(references))choose([])
   }
   return <>
-    {points.length>=2&&<>
+    {view.grouped_only&&<p>口径不同，逐点列示原件。请选点对比以查看分组，不跨组排名或计算统一差值/PEC。</p>}
+    {!view.grouped_only&&points.length>=2&&<>
       <div className="rp-sweep-controls">
         <div className="seg" role="group" aria-label="扫描图类型">
           <button data-chart="trend" aria-pressed={pref.mode==='trend'} onClick={()=>change({mode:'trend'})}>趋势</button>
@@ -248,6 +250,7 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
                 id={'fact-'+s.source.seq+'-0-'+k}>{ok?formatMetric(m):'—'}</td>
             })}
             <td>
+              <FactCalibration run={source.runs[0]}/>
               <details><summary>#{s.number} · {qualified(s)?'原件已复核':'仅诊断'}</summary>
                 <p>{qualification(s)}</p>
                 <p>来源记录 {s.source.seq} · 第 1 列</p>
@@ -269,7 +272,7 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
         })}</tbody>
       </table>
     </div>
-    {hasH30&&points.length>=2&&activeBase&&<details className="rp-sweep-h30">
+    {!view.grouped_only&&hasH30&&points.length>=2&&activeBase&&<details className="rp-sweep-h30">
       <summary>工程性能指标（H30）与相对基准 PEC</summary>
       <div className="rp-sweep-h30-head">
         <label>PEC 基准点

@@ -307,6 +307,7 @@ def smoke(ui, report):
     shot(ui, report, '09-workbench-narrow-940')
     ui.js("click('开始计算')")
     ui.until("q('.plot canvas')", 90)
+    assert ui.js("!!q('.calibration[data-stage=solved]') && !q('.verdict.pass')")
     ui.js("click('压力')")
     ui.until("q('.physical')")
     report['result2d'] = []

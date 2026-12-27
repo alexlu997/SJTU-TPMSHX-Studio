@@ -1,4 +1,5 @@
 """Run with the installed interpreter in the sandbox root, without developer imports."""
+import hashlib
 import importlib.metadata
 import importlib.util
 import json
@@ -7,6 +8,15 @@ import subprocess
 import sys
 from time import perf_counter
 
+import numpy as np
+
+from tm1.applications.optimization.ntop_mapping import field as control_field
+from tm1.compute import compute
+from tm1.data_types.compute_config import ComputeConfig
+from tm1.file_io.config_io import load_config
+from tm1.physical_models.tpms_phase import from_control_field
+from tm1.preprocess.desktop_hx import desktop_config, resources_sha256
+from tm1.run_control.module_ports import RunControl
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.applications.worker.field_exchange import FieldExchange
 from tm1.applications.worker.surface_mesh import (
@@ -51,10 +61,23 @@ else:
     assert all(importlib.util.find_spec(pkg) is None for pkg in ('torch', 'botorch', 'gpytorch'))
 packages = sorted(f'{d.name}=={d.version}' for d in importlib.metadata.distributions())
 abi = extensions.load('geometry').module.INTERFACE_VERSION
-assert abi == 5
-cfg = json.loads(Path('engine/examples/cases/air_3d.json').read_text(encoding='utf8'))
+assert abi == 5 and extensions.load('geometry').module.PHASE_INTERFACE_VERSION == 2
+fixed = []
+for item in json.load(sys.stdin):
+    control = RunControl(cpu_threads=1, native_table_directory=str(v1 / 'tmp'))
+    _, result, _ = compute(ComputeConfig.from_dict(item['config']), case_id='reference', control=control)
+    arrays = [result.grid[axis + '_edges'] for axis in result.grid['axis_order']]
+    arrays.extend(result.fields[k] for k in ('Ta', 'Tb', 'Ts'))
+    digest = hashlib.sha256(b''.join(np.asarray(a, dtype='<f8').tobytes(order='C') for a in arrays)).hexdigest()
+    assert result.metadata['runtime_resources']['cpu_thread_limit'] == 1 and digest == item['digest']
+    fixed.append(digest)
+legacy = load_config(Path('engine/examples/cases/air_3d.json'))
+cfg = desktop_config(legacy).to_dict()
+controls = control_field(cfg)
+plan = from_control_field(controls, depth_mm=30 if controls.ctrl_z is None else None, delta=0.)
 cache = GeometryCache()
-params = dict(topology='Gyroid', domain_m=(.06, .03, .03), L_mm=7., t_mm=.6, delta=0., phase='S', detail='medium')
+params = dict(topology='Gyroid', domain_m=(.06, .03, .03), L_mm=7., t_mm=.6, delta=0., phase='S', detail='medium',
+              phase_plan=plan)
 start = perf_counter()
 cold = _extract_cached(cache, **params)
 mid = perf_counter()
@@ -66,12 +89,13 @@ cache.clear()
 assert cache.size_bytes == 0
 exchange = FieldExchange(v1 / 'exchange', cap_bytes=cold.nbytes)
 try:
-    desc = export_lattice_mesh(exchange, cache, config=cfg, phase='S')
+    desc = export_lattice_mesh(exchange, cache, config=cfg, phase='S', hx=True)
+    assert desc['phase_plan_sha256'] == plan.phase_plan_sha256 and desc['wall_rule'] == 'normal_offset_v2'
     assert desc['byte_length'] == cold.nbytes
     huge = dict(cfg, geometry=dict(cfg['geometry'], L_dom_m=10.0))
     for case, code in [(cfg, 'block.busy'), (huge, 'mesh.too_large')]:
         try:
-            export_lattice_mesh(exchange, cache, config=case, phase='S')
+            export_lattice_mesh(exchange, cache, config=case, phase='S', hx=True)
         except ProtocolError as exc:
             assert exc.data['code'] == code, exc.data
         else:
@@ -79,7 +103,8 @@ try:
     assert exchange._reserved_bytes == cold.nbytes
     assert exchange.release(desc['resource_id']) == {'released': True}
     assert exchange.release(desc['resource_id']) == {'released': False}
-    empty = dict(cfg, geometry=dict(cfg['geometry'], delta_levelset=10.))
+    empty = legacy.to_dict()
+    empty['geometry']['delta_levelset'] = 10.
     ed = export_lattice_mesh(exchange, cache, config=empty, phase='B')
     assert ed['resource_id'] is None and ed['bounds_m'] is None and ed['byte_length'] == 0
     assert not any(a['byte_length'] for a in ed['arrays'].values())
@@ -126,7 +151,7 @@ try:
 finally:
     exchange.close()
 assert not any((v1 / 'exchange').iterdir())
-print(json.dumps(dict(sqlite=sqlite, packages=packages, absent=absent, geometry_abi=abi, geometry_bytes=cold.nbytes,
+print(json.dumps(dict(sqlite=sqlite, fixed=fixed, resources_sha256=resources_sha256(), packages=packages, absent=absent, geometry_abi=abi, geometry_bytes=cold.nbytes,
                       cold_ms=(mid-start)*1000, hot_ms=(end-mid)*1000, result_cache_hits=1,
                       reserved_bytes=exchange._reserved_bytes,
                       checks=['block.busy', 'mesh.too_large', 'empty', 'repeat release', 'cache clear', 'Ts to Ta',
