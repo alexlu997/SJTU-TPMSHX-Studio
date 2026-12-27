@@ -1747,6 +1747,21 @@ pub async fn report_reconcile(
     actor.pending_sweep(&row, generation).await?;
     submission::reconcile(&mut w, &root, &mut row, after_seq.unwrap_or_default()).await
 }
+pub(super) fn decorate_report_facts(mut run: Value) -> Value {
+    let legacy = !run
+        .get("calibration_evidence")
+        .is_some_and(|v| !v.is_null());
+    run["physics_label"] = json!(facts::physics_label(&run));
+    if let Some(note) = facts::legacy_co2_note(&run) {
+        run["physics_note"] = json!(note);
+    }
+    if legacy {
+        run["read_only"] = json!(true);
+        run["calibration_evidence"] = Value::Null;
+    }
+    run
+}
+
 #[tauri::command]
 pub async fn report_facts(
     session: State<'_, Session>,
@@ -1754,12 +1769,8 @@ pub async fn report_facts(
     reference: Reference,
 ) -> Reply<Value> {
     let mut w = session.current(generation).await?;
-    let mut run = reference.read(&mut w).await?;
-    run["physics_label"] = json!(facts::physics_label(&run));
-    if let Some(note) = facts::legacy_co2_note(&run) {
-        run["physics_note"] = json!(note);
-    }
-    Ok(run)
+    let run = reference.read(&mut w).await?;
+    Ok(decorate_report_facts(run))
 }
 
 #[tauri::command]

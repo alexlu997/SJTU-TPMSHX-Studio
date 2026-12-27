@@ -57,7 +57,10 @@ pub const LEGACY: &str = "历史原口径 · cfd_smooth";
 pub const HX: &str = "desktop_hx_v1";
 
 pub fn policy(run: &Value) -> &'static str {
-    if run.get("calibration_evidence").is_some() {
+    if run
+        .get("calibration_evidence")
+        .is_some_and(|v| !v.is_null())
+    {
         HX
     } else {
         "cfd_smooth"
@@ -72,7 +75,7 @@ pub fn same_policy(a: &Value, b: &Value) -> bool {
 }
 
 pub fn physics_label(run: &Value) -> &'static str {
-    let Some(e) = run.get("calibration_evidence") else {
+    let Some(e) = run.get("calibration_evidence").filter(|v| !v.is_null()) else {
         return LEGACY;
     };
     match e["overall"]["status"].as_str() {
@@ -83,7 +86,9 @@ pub fn physics_label(run: &Value) -> &'static str {
 }
 
 pub fn legacy_co2_note(run: &Value) -> Option<&'static str> {
-    (run.get("calibration_evidence").is_none()
+    (!run
+        .get("calibration_evidence")
+        .is_some_and(|v| !v.is_null())
         && ["A", "B"]
             .iter()
             .any(|s| run["inlets"][*s]["type"] == "co2"))

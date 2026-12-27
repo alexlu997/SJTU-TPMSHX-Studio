@@ -1243,8 +1243,10 @@ def test_r2_03_legacy_full_3d_single_envelope_archive_loads_cleanly():
     legacy_v3d = {"candidates": [{"config_id": old_id, "Lx_m": 0.06, "s_m": 0.03, "height_m": 0.03}]}
     matched = match_full_3d_candidates([d], legacy_v3d)
     assert matched is not None and matched[0]["config_id"] == old_id
-    # New versioned scheme rejects legacy unhashed ID.
+    # New versioned scheme rejects legacy unhashed ID; unknown or explicit null schemes are rejected.
     assert match_full_3d_candidates([d], {**legacy_v3d, "candidate_id_scheme": ENVELOPE_ID_SCHEME}) is None
+    assert match_full_3d_candidates([d], {**legacy_v3d, "candidate_id_scheme": "unknown_scheme"}) is None
+    assert match_full_3d_candidates([d], {**legacy_v3d, "candidate_id_scheme": None}) is None
     # Swapped envelope size rejected even on legacy archive.
     assert match_full_3d_candidates([d], {"candidates": [{"config_id": old_id, "Lx_m": 0.065, "s_m": 0.03, "height_m": 0.03}]}) is None
     # Ambiguous two-envelope legacy archive rejected.
@@ -1254,3 +1256,50 @@ def test_r2_03_legacy_full_3d_single_envelope_archive_loads_cleanly():
         [d, d2],
         {"candidates": [{"config_id": old_id, "Lx_m": 0.06, "s_m": 0.03, "height_m": 0.03}, {"config_id": old_id, "Lx_m": 0.065, "s_m": 0.03, "height_m": 0.03}]},
     ) is None
+
+
+def test_r3_p2_02_quick_view_preserves_legacy_candidate_label(tmp_path):
+    from tm1.applications.design import record
+    from tm1.applications.design.report import legacy_cid
+    from tm1.applications.design.sizing import Design
+    from tm1.applications.optimization import study_view
+    from .test_desktop_hx_design import quick_case
+
+    d = Design(True, "Gyroid", 7.0, 0.6, 0.03, 0.06, "cross", 0.06 * 0.03 * 0.03, height=0.03)
+    d.fixed_template = {"mock": True}
+    d.weight = 0.2
+    d.dP_hot_max = 0.01
+    d.dP_cold_max = 0.01
+    d.T_out_hot_max = 340.0
+    d.Re_hot_max = 5000.0
+    d.Re_cold_max = 1000.0
+    old_id = legacy_cid(d)
+    case = quick_case()
+    case.desktop_hx_v1 = False
+    v3d = dict(
+        format="quick_design_verify_3d_v1",
+        recommendation_track="exploration",
+        recommended=dict(config_id=old_id),
+        candidates=[dict(
+            config_id=old_id, Lx_m=0.06, s_m=0.03, height_m=0.03,
+            track="exploration", fine_flip_reasons=[],
+            coarse_conditions=[], fine_conditions=[],
+        )],
+    )
+    record.write(
+        tmp_path / record.FILE_NAME,
+        cases_file="inline",
+        cases=[case],
+        options=dict(evaluation="full_3d"),
+        designs=[d],
+        termination_reason="completed",
+        elapsed_s=1.0,
+        provenance={},
+        verification_3d=v3d,
+    )
+    viewed = study_view.quick_view(
+        tmp_path,
+        dict(kind="quick", mode="full_3d", evaluation="full_3d", cases=[record.case_row(case)]),
+        {},
+    )
+    assert viewed["details"][0]["row"]["label_zh"] == old_id

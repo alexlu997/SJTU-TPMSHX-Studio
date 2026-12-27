@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
-from itertools import product
 import math
+import time
 
 import numpy as np
 
@@ -129,7 +129,7 @@ def _check_mode(rhs):
     return total
 
 
-def _poisson(cell, axes, steps, k0, workers, integral):
+def _poisson(cell, axes, steps, k0, workers, integral, cancel=None):
     from scipy.fft import dctn, idctn
 
     options = dict(type=1, norm="backward", orthogonalize=False, workers=workers, overwrite_x=True)
@@ -140,6 +140,8 @@ def _poisson(cell, axes, steps, k0, workers, integral):
     phase = np.empty((*cell.shape, 3))
     residuals, zero_modes = [], []
     for d, h in enumerate(steps):
+        if cancel is not None and cancel.cancelled():
+            raise RuntimeError("phase sampling cancelled")
         source = np.moveaxis(cell, d, 0)
         edge = _edge_average(source[:-1], source[1:]) - k0
         if d in integral:
@@ -313,6 +315,7 @@ def solve_phase(
     _dependence=None,
     _integral=None,
     _lower_bounds=None,
+    cancel=None,
 ):
     """Use scalar or boundary-node inputs in xyz order. Keep all phases unwrapped."""
     delta = float(reject_boolean(delta))
@@ -353,7 +356,7 @@ def solve_phase(
             d = varying[0]
             line = np.moveaxis(cell, d, 0)[:, 0, 0]
             integral[d] = _prefix(steps[d] * _edge_average(line[:-1], line[1:]))
-        P, residuals, zero_modes = _poisson(cell, axes, steps, k0, workers, integral)
+        P, residuals, zero_modes = _poisson(cell, axes, steps, k0, workers, integral, cancel=cancel)
         J = _derivatives(P, cell, steps, integral)
         sigma, extended = gradient_envelope(P, J, steps, float(wall.max()))
     if not np.isfinite(P).all() or not np.isfinite(J).all() or P[0, 0, 0].any():
@@ -426,6 +429,8 @@ def from_control_field(field, counts=None, *, depth_mm=None, delta=0.0, **option
     for a, length in zip(coordinates, (field.L_domain, field.H_domain, field.Lz_domain)):
         if length is not None:
             a[-1] = length
+    if options.get("cancel") is not None and options["cancel"].cancelled():
+        raise RuntimeError("phase sampling cancelled")
     cell, wall = field.evaluate_box(*coordinates)
     lower = []
     for name, ctrl, bounds in (("L", field.L_ctrl, field.L_bounds), ("t", field.t_ctrl, field.t_bounds)):
@@ -551,19 +556,7 @@ def _bernstein_split_matrix(degree, t, *, right=False):
     return M
 
 
-def _restrict_bernstein_1d(C, axis, u0, u1, a, b):
-    """Restrict Bernstein coefficients along `axis` from [u0, u1] to [a, b]."""
-    p = C.shape[axis] - 1
-    if p == 0 or (a <= u0 and b >= u1):
-        return C
-    span = u1 - u0
-    alpha = max(0.0, min(1.0, (a - u0) / span))
-    beta = max(0.0, min(1.0, (b - a) / max(u1 - a, 1e-30)))
-    mat = _bernstein_split_matrix(p, beta, right=False) @ _bernstein_split_matrix(p, alpha, right=True)
-    return np.moveaxis(np.tensordot(C, mat, axes=([axis], [1])), -1, axis)
-
-
-def _exact_univariate_error(plan, field, name, axis, tol=0.01):
+def _exact_univariate_error(plan, field, name, axis, tol=0.01, *, cancel=None):
     """Compute exact global max |plan/source - 1| for a 1D varying clipped spline."""
     from scipy.interpolate import PPoly
 
@@ -584,7 +577,7 @@ def _exact_univariate_error(plan, field, name, axis, tol=0.01):
     plan_moved = np.moveaxis(arr, axis, 0)
     plan_min = plan_moved.min(axis=(1, 2))
     plan_max = plan_moved.max(axis=(1, 2))
-    # Verify non-varying transverse axes have matching min/max slices.
+    # Verify non-varying transverse axes via exact pointwise min/max envelopes.
     slices = (plan_min,) if np.array_equal(plan_min, plan_max) else (plan_min, plan_max)
     p_axis = plan.axes[axis]
     d1 = poly.derivative(1) if degree >= 1 else None
@@ -598,6 +591,8 @@ def _exact_univariate_error(plan, field, name, axis, tol=0.01):
     for p1d in slices:
         g_cuts = np.interp(cuts, p_axis, p1d)
         for i in range(len(cuts) - 1):
+            if (i & 255) == 0 and cancel is not None and cancel.cancelled():
+                raise RuntimeError("phase sampling cancelled")
             a, b = float(cuts[i]), float(cuts[i + 1])
             h = b - a
             if h <= 0.0:
@@ -627,41 +622,41 @@ def _exact_univariate_error(plan, field, name, axis, tol=0.01):
     return float(worst), bool(worst <= tol)
 
 
-def _certified_multiaxis_error(plan, field, name, active_axes, tol=0.01):
-    """Certify |plan/source - 1| <= tol on all multi-axis spline/grid sub-boxes via Bernstein branch-and-bound."""
+def _certified_multiaxis_error(plan, field, name, active_axes, tol=0.01, *, cancel=None, seconds=30.0):
+    """Stream bounded batches of multi-axis Bernstein sub-boxes with cancel and memory guards."""
     from tm1.physical_models.continuous_field import bernstein_pieces
 
+    deadline = time.monotonic() + seconds
     lo, hi = field.L_bounds if name == "L" else field.t_bounds
     breaks_all, coeff_all = bernstein_pieces(field, name)
     ndim_f = len(breaks_all)
     arr = plan.L if name == "L" else plan.t
-    # Slice inactive axes cleanly; reject if plan varies along an inactive axis.
-    for d in range(3):
-        if d not in active_axes and np.ptp(arr, axis=d).max() > 0.0:
-            return math.inf, False
-    # Build exact 3D-aligned active axis slices (ndim_act = len(active_axes) in {2, 3}).
     k = len(active_axes)
-    # Reduce field Bernstein tensor along any field axis not in active_axes (constant degree-0 axes).
+    # Collapse inactive axes with exact pointwise min/max envelopes so ULP layer rounding
+    # never returns inf while real layer discrepancies are guaranteed to be caught.
+    inactive = tuple(d for d in range(3) if d not in active_axes)
+    if inactive:
+        plan_min = np.asarray(arr.min(axis=inactive), dtype=float)
+        plan_max = np.asarray(arr.max(axis=inactive), dtype=float)
+        plan_slices = (plan_min,) if np.array_equal(plan_min, plan_max) else (plan_min, plan_max)
+    else:
+        plan_slices = (np.asarray(arr, dtype=float),)
+
     coeff = coeff_all
     keep_f = [d for d in active_axes if d < ndim_f]
-    # Keep only active field axes (inactive field axes have degree 0 / constant value).
     drop_f = [d for d in range(ndim_f) if d not in keep_f]
     for d in sorted(drop_f, reverse=True):
         coeff = np.take(coeff, 0, axis=ndim_f + d)
         coeff = np.take(coeff, 0, axis=d)
-    # Now coeff has shape (ns_0, ..., ns_{k-1}, p_0+1, ..., p_{k-1}+1).
     degrees = tuple(coeff.shape[k + i] - 1 for i in range(k))
-    # Build merged strictly-increasing breakpoints per active axis (in mm, from field breaks and plan axes).
-    merged = []
-    field_breaks = []
-    for idx, d in enumerate(active_axes):
+    merged, field_breaks = [], []
+    for d in active_axes:
         fb = np.asarray(breaks_all[d], dtype=float).copy()
         fb[0], fb[-1] = 0.0, plan.domain_mm[d]
         field_breaks.append(fb)
         raw = np.concatenate([fb, plan.axes[d]])
         raw = raw[np.isfinite(raw) & (raw >= 0.0) & (raw <= plan.domain_mm[d])]
         u = np.unique(raw)
-        # Drop sub-ulp duplicates so every sub-box has strictly positive width.
         keep = [0]
         for j in range(1, len(u)):
             if u[j] - u[keep[-1]] > 1e-12 * max(1.0, plan.domain_mm[d]):
@@ -670,107 +665,157 @@ def _certified_multiaxis_error(plan, field, name, active_axes, tol=0.01):
             keep[-1] = len(u) - 1
         merged.append(u[keep])
 
-    # Extract plan array sliced to active_axes only.
-    idx_slice = [slice(None) if d in active_axes else 0 for d in range(3)]
-    plan_sub = np.asarray(arr[tuple(idx_slice)], dtype=float)
     plan_axes_sub = [plan.axes[d] for d in active_axes]
+    n_cells = tuple(len(m) - 1 for m in merged)
+    total_cells = math.prod(n_cells)
+    span_idx = [
+        np.clip(np.searchsorted(fb, 0.5 * (m[:-1] + m[1:]), side="right") - 1, 0, len(fb) - 2)
+        for fb, m in zip(field_breaks, merged)
+    ]
+    plan_cell_idx = [
+        np.clip(np.searchsorted(xp, 0.5 * (m[:-1] + m[1:]), side="right") - 1, 0, len(xp) - 2)
+        for xp, m in zip(plan_axes_sub, merged)
+    ]
 
-    def interp_plan_grid(coords_per_axis):
-        """Evaluate multilinear plan_sub on tensor product of 1D coordinate arrays."""
-        val = plan_sub
-        for ax, (x_q, x_p) in enumerate(zip(coords_per_axis, plan_axes_sub)):
-            j = np.clip(np.searchsorted(x_p, x_q, side="right") - 1, 0, len(x_p) - 2)
-            w = (x_q - x_p[j]) / (x_p[j + 1] - x_p[j])
-            w_view = w.reshape(tuple(-1 if m == ax else 1 for m in range(k)))
-            val = np.take(val, j, axis=ax) * (1.0 - w_view) + np.take(val, j + 1, axis=ax) * w_view
-        return val
+    # Precompute 1D restriction matrices and Greville linear blend weights once per axis.
+    R_mats = []
+    W_blends = []
+    for i in range(k):
+        p = degrees[i]
+        m = merged[i]
+        fb = field_breaks[i]
+        si = span_idx[i]
+        xp = plan_axes_sub[i]
+        pc = plan_cell_idx[i]
+        n = n_cells[i]
+        Rm = np.empty((n, p + 1, p + 1), dtype=float)
+        eye = np.eye(p + 1, dtype=float)
+        grev = np.array([0.0]) if p == 0 else np.linspace(0.0, 1.0, p + 1)
+        g_pts = m[:-1, None] + (m[1:] - m[:-1])[:, None] * grev[None, :]
+        w_hi = (g_pts - xp[pc, None]) / (xp[pc + 1, None] - xp[pc, None])
+        W_blends.append(np.stack([1.0 - w_hi, w_hi], axis=1))
+        for c in range(n):
+            a, b = float(m[c]), float(m[c + 1])
+            u0, u1 = float(fb[si[c]]), float(fb[si[c] + 1])
+            if p == 0 or (a <= u0 and b >= u1):
+                Rm[c] = eye
+            else:
+                alpha = max(0.0, min(1.0, (a - u0) / (u1 - u0)))
+                beta = max(0.0, min(1.0, (b - a) / max(u1 - a, 1e-30)))
+                Rm[c] = _bernstein_split_matrix(p, beta, right=False) @ _bernstein_split_matrix(p, alpha, right=True)
+        R_mats.append(Rm)
 
-    # Build initial list of (C_box, G_box) on every merged cell.
-    n_cells = [len(m) - 1 for m in merged]
-    C_list, G_list = [], []
-    # Map each merged cell index to its parent spline span index.
-    span_idx = [np.clip(np.searchsorted(fb, 0.5 * (m[:-1] + m[1:]), side="right") - 1, 0, len(fb) - 2) for fb, m in zip(field_breaks, merged)]
-    for cell in product(*(range(n) for n in n_cells)):
-        c_piece = coeff[tuple(span_idx[i][cell[i]] for i in range(k))]
-        coords = []
-        for i in range(k):
-            a, b = float(merged[i][cell[i]]), float(merged[i][cell[i] + 1])
-            s_i = span_idx[i][cell[i]]
-            u0, u1 = float(field_breaks[i][s_i]), float(field_breaks[i][s_i + 1])
-            c_piece = _restrict_bernstein_1d(c_piece, i, u0, u1, a, b)
-            p = degrees[i]
-            coords.append(np.array([a]) if p == 0 else np.linspace(a, b, p + 1))
-        g_piece = interp_plan_grid(coords)
-        C_list.append(c_piece)
-        G_list.append(g_piece)
-
-    C = np.stack(C_list, axis=0)
-    G = np.stack(G_list, axis=0)
     loc = tuple(range(1, k + 1))
-    # Precompute midpoint evaluation weights and half-split matrices per axis.
-    mid_w = []
-    left_m = []
-    right_m = []
-    for p in degrees:
-        w = np.array([math.comb(p, r) * (0.5**p) for r in range(p + 1)], dtype=float)
-        mid_w.append(w)
-        left_m.append(_bernstein_split_matrix(p, 0.5, right=False))
-        right_m.append(_bernstein_split_matrix(p, 0.5, right=True))
-
-    observed = 0.0
-    max_boxes = 65_536
+    mid_w = [np.array([math.comb(p, r) * (0.5**p) for r in range(p + 1)], dtype=float) for p in degrees]
+    left_m = [_bernstein_split_matrix(p, 0.5, right=False) for p in degrees]
+    right_m = [_bernstein_split_matrix(p, 0.5, right=True) for p in degrees]
     corner_slices = tuple(slice(None, None, max(1, p)) for p in degrees)
-    for depth in range(14):
-        # 1) Exact corner samples (corner Bernstein coeffs == exact values) + exact center sample.
-        c_corners = C[(slice(None), *corner_slices)]
-        g_corners = G[(slice(None), *corner_slices)]
-        err_c = float(np.max(np.abs(g_corners / np.clip(c_corners, lo, hi) - 1.0)))
-        c_mid, g_mid = C, G
-        for i in range(k):
-            c_mid = np.tensordot(c_mid, mid_w[i], axes=([1], [0]))
-            g_mid = np.tensordot(g_mid, mid_w[i], axes=([1], [0]))
-        err_m = float(np.max(np.abs(g_mid / np.clip(c_mid, lo, hi) - 1.0)))
-        observed = max(observed, err_c, err_m)
-        if observed > tol:
+    observed = 0.0
+    batch_size = 1024
+    max_sub_boxes = 16_384
+
+    def check_batch(C_init, G_init):
+        nonlocal observed
+        C, G = C_init, G_init
+        for depth in range(14):
+            if cancel is not None and cancel.cancelled():
+                raise RuntimeError("phase sampling cancelled")
+            if time.monotonic() > deadline:
+                return False
+            c_corners = C[(slice(None), *corner_slices)]
+            g_corners = G[(slice(None), *corner_slices)]
+            err_c = float(np.max(np.abs(g_corners / np.clip(c_corners, lo, hi) - 1.0)))
+            c_mid, g_mid = C, G
+            for i in range(k):
+                c_mid = np.tensordot(c_mid, mid_w[i], axes=([1], [0]))
+                g_mid = np.tensordot(g_mid, mid_w[i], axes=([1], [0]))
+            err_m = float(np.max(np.abs(g_mid / np.clip(c_mid, lo, hi) - 1.0)))
+            observed = max(observed, err_c, err_m)
+            if observed > tol:
+                return False
+            s_min = C.min(axis=loc)
+            s_max = C.max(axis=loc)
+            g_min = G.min(axis=loc)
+            g_max = G.max(axis=loc)
+            unclipped_safe = (
+                (s_min >= lo)
+                & (s_max <= hi)
+                & ((G - (1.0 + tol) * C).max(axis=loc) <= 0.0)
+                & (((1.0 - tol) * C - G).max(axis=loc) <= 0.0)
+            )
+            low_safe = (s_max <= lo) & (np.maximum(np.abs(g_min / lo - 1.0), np.abs(g_max / lo - 1.0)) <= tol)
+            high_safe = (s_min >= hi) & (np.maximum(np.abs(g_min / hi - 1.0), np.abs(g_max / hi - 1.0)) <= tol)
+            f_lo = np.clip(s_min, lo, hi)
+            f_hi = np.clip(s_max, lo, hi)
+            box_safe = np.maximum(np.abs(g_max / f_lo - 1.0), np.abs(g_min / f_hi - 1.0)) <= tol
+            undecided = ~(unclipped_safe | low_safe | high_safe | box_safe)
+            if not np.any(undecided):
+                return True
+            C = C[undecided]
+            G = G[undecided]
+            if len(C) * 2 > max_sub_boxes:
+                return False
+            split_ax = depth % k
+            ax_dim = split_ax + 1
+            LM, RM = left_m[split_ax], right_m[split_ax]
+            C = np.concatenate(
+                [
+                    np.moveaxis(np.tensordot(C, LM, axes=([ax_dim], [1])), -1, ax_dim),
+                    np.moveaxis(np.tensordot(C, RM, axes=([ax_dim], [1])), -1, ax_dim),
+                ],
+                axis=0,
+            )
+            G = np.concatenate(
+                [
+                    np.moveaxis(np.tensordot(G, LM, axes=([ax_dim], [1])), -1, ax_dim),
+                    np.moveaxis(np.tensordot(G, RM, axes=([ax_dim], [1])), -1, ax_dim),
+                ],
+                axis=0,
+            )
+        return False
+
+    for start in range(0, total_cells, batch_size):
+        if cancel is not None and cancel.cancelled():
+            raise RuntimeError("phase sampling cancelled")
+        if time.monotonic() > deadline:
             return float(observed), False
+        flat = np.arange(start, min(start + batch_size, total_cells), dtype=np.intp)
+        c_idx = np.unravel_index(flat, n_cells)
+        C_b = coeff[tuple(span_idx[i][c_idx[i]] for i in range(k))]
+        if k == 2:
+            C_b = np.einsum("brs,bsq->brq", R_mats[0][c_idx[0]], C_b)
+            C_b = np.einsum("bqs,bps->bpq", R_mats[1][c_idx[1]], C_b)
+        else:
+            C_b = np.einsum("brs,bstu->brtu", R_mats[0][c_idx[0]], C_b)
+            C_b = np.einsum("brs,btsu->btru", R_mats[1][c_idx[1]], C_b)
+            C_b = np.einsum("brs,btus->btur", R_mats[2][c_idx[2]], C_b)
+        p_idx = [plan_cell_idx[i][c_idx[i]] for i in range(k)]
+        Wb = [W_blends[i][c_idx[i]] for i in range(k)]
+        for p_sub in plan_slices:
+            if k == 2:
+                i0, i1 = p_idx
+                corners = np.stack(
+                    [
+                        np.stack([p_sub[i0, i1], p_sub[i0, i1 + 1]], axis=-1),
+                        np.stack([p_sub[i0 + 1, i1], p_sub[i0 + 1, i1 + 1]], axis=-1),
+                    ],
+                    axis=-2,
+                )
+                G_b = np.einsum("bxy,bxp,byq->bpq", corners, Wb[0], Wb[1])
+            else:
+                i0, i1, i2 = p_idx
+                corners = np.empty((len(flat), 2, 2, 2), dtype=float)
+                for a in (0, 1):
+                    for b in (0, 1):
+                        for c in (0, 1):
+                            corners[:, a, b, c] = p_sub[i0 + a, i1 + b, i2 + c]
+                G_b = np.einsum("bxyz,bxp,byq,bzr->bpqr", corners, Wb[0], Wb[1], Wb[2])
+            if not check_batch(C_b, G_b):
+                return float(observed), False
+    return float(observed), True
 
-        # 2) Certified pruning via exact Bernstein convex-hull enclosures.
-        s_min = C.min(axis=loc)
-        s_max = C.max(axis=loc)
-        g_min = G.min(axis=loc)
-        g_max = G.max(axis=loc)
-        unclipped_safe = (
-            (s_min >= lo)
-            & (s_max <= hi)
-            & ((G - (1.0 + tol) * C).max(axis=loc) <= 0.0)
-            & (((1.0 - tol) * C - G).max(axis=loc) <= 0.0)
-        )
-        low_safe = (s_max <= lo) & (np.maximum(np.abs(g_min / lo - 1.0), np.abs(g_max / lo - 1.0)) <= tol)
-        high_safe = (s_min >= hi) & (np.maximum(np.abs(g_min / hi - 1.0), np.abs(g_max / hi - 1.0)) <= tol)
-        f_lo = np.clip(s_min, lo, hi)
-        f_hi = np.clip(s_max, lo, hi)
-        box_safe = np.maximum(np.abs(g_max / f_lo - 1.0), np.abs(g_min / f_hi - 1.0)) <= tol
-        undecided = ~(unclipped_safe | low_safe | high_safe | box_safe)
-        if not np.any(undecided):
-            return float(observed), True
-        C = C[undecided]
-        G = G[undecided]
-        if len(C) * 2 > max_boxes:
-            return float(max(observed, tol + 1e-12)), False
-        # 3) Split remaining undecided boxes in half along round-robin active axis.
-        split_ax = depth % k
-        ax_dim = split_ax + 1
-        LM, RM = left_m[split_ax], right_m[split_ax]
-        C_l = np.moveaxis(np.tensordot(C, LM, axes=([ax_dim], [1])), -1, ax_dim)
-        C_r = np.moveaxis(np.tensordot(C, RM, axes=([ax_dim], [1])), -1, ax_dim)
-        G_l = np.moveaxis(np.tensordot(G, LM, axes=([ax_dim], [1])), -1, ax_dim)
-        G_r = np.moveaxis(np.tensordot(G, RM, axes=([ax_dim], [1])), -1, ax_dim)
-        C = np.concatenate([C_l, C_r], axis=0)
-        G = np.concatenate([G_l, G_r], axis=0)
-    return float(max(observed, tol + 1e-12)), False
 
-
-def _field_scalar_fidelity(plan, field, name, tol=0.01):
+def _field_scalar_fidelity(plan, field, name, tol=0.01, *, cancel=None):
     ctrl = field.L_ctrl if name == "L" else field.t_ctrl
     lo, hi = field.L_bounds if name == "L" else field.t_bounds
     arr = plan.L if name == "L" else plan.t
@@ -780,9 +825,9 @@ def _field_scalar_fidelity(plan, field, name, tol=0.01):
         err = float(np.max(np.abs(arr / exact - 1.0)))
         return err, bool(err <= tol), []
     if len(active) == 1:
-        err, ok = _exact_univariate_error(plan, field, name, active[0], tol=tol)
+        err, ok = _exact_univariate_error(plan, field, name, active[0], tol=tol, cancel=cancel)
         return err, ok, ([] if ok else ["xyz"[active[0]]])
-    err, ok = _certified_multiaxis_error(plan, field, name, active, tol=tol)
+    err, ok = _certified_multiaxis_error(plan, field, name, active, tol=tol, cancel=cancel)
     return err, ok, ([] if ok else ["xyz"[d] for d in active])
 
 
@@ -790,10 +835,10 @@ def _source_fidelity(plan, field, *, cancel=None):
     """Verify plan.L and plan.t directly against the clipped continuous control field without blind spots."""
     if cancel is not None and cancel.cancelled():
         raise RuntimeError("phase sampling cancelled")
-    err_L, ok_L, axes_L = _field_scalar_fidelity(plan, field, "L", tol=0.01)
+    err_L, ok_L, axes_L = _field_scalar_fidelity(plan, field, "L", tol=0.01, cancel=cancel)
     if cancel is not None and cancel.cancelled():
         raise RuntimeError("phase sampling cancelled")
-    err_t, ok_t, axes_t = _field_scalar_fidelity(plan, field, "t", tol=0.01)
+    err_t, ok_t, axes_t = _field_scalar_fidelity(plan, field, "t", tol=0.01, cancel=cancel)
     ctrl_dims = (len(field.ctrl_x), len(field.ctrl_y), 1 if field.ctrl_z is None else len(field.ctrl_z))
     varying_axes = set(_varying(field.L_ctrl)) | set(_varying(field.t_ctrl))
     refine_axes = list(dict.fromkeys([*axes_L, *axes_t]))
@@ -848,6 +893,7 @@ def check_refinement(plan, field, *, cancel=None):
         workers=plan.workers,
         iterations=plan.iterations,
         delta=plan.delta,
+        cancel=cancel,
     )
     error = (
         compare_plans(other, plan, cancel=cancel) if reverse else compare_plans(plan, other, cancel=cancel)

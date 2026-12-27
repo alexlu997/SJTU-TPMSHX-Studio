@@ -57,6 +57,9 @@ def main(argv):
     parser.add_argument('--desktop-engine-commit')
     parser.add_argument('--desktop-physics', choices=['hx-v1'])
     args = parser.parse_args(argv)
+    if args.desktop_workspace is not None and args.job_child is None:
+        for key in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'OMP_NUM_THREADS'):
+            os.environ[key] = '1'
     if args.desktop_physics:
         if args.desktop_workspace is None or args.job_child is not None:
             parser.error('--desktop-physics requires a desktop host')

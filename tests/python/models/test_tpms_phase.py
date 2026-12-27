@@ -399,3 +399,79 @@ def test_r2_p2_01_linear_cubic_25_grid_and_multiaxis_bernstein():
     assert not r_coarse["passed"] and r_coarse["source_relative_t"] > 0.01
     r_fine = check_refinement(from_control_field(fc2d, (33, 33, 3), depth_mm=7.0, delta=0.12), fc2d)
     assert r_fine["passed"]
+
+
+@pytest.mark.parametrize("order", [1, 2])
+@pytest.mark.parametrize("m", [2, 3])
+def test_r3_01_repeated_constant_control_layers_finite_and_pass(order, m):
+    import json
+    from dataclasses import replace
+    from tm1.physical_models.tpms_phase import check_refinement
+
+    base = np.array([0.40, 0.43, 0.43, 0.46]).reshape(2, 2)
+    t3 = np.repeat(base[:, :, None], m, axis=2)
+    L3 = np.full_like(t3, 7.0)
+    fc_t = from_decision_vector(
+        np.r_[L3.ravel(), t3.ravel()],
+        "Gyroid", 16.0, 0.007, 0.007, 2, 2, n_ctrl_z=m, Lz_domain=0.007,
+        symmetric_y=False, spline_order=order, L_bounds=(4.0, 8.0), t_bounds=(0.3, 0.6),
+    )
+    plan_t = from_control_field(fc_t, (9, 9, 9), delta=0.0)
+    res_t = check_refinement(plan_t, fc_t)
+    assert res_t["passed"] and math.isfinite(res_t["source_relative_t"]) and res_t["source_relative_t"] < 1e-10
+    json.dumps(res_t, allow_nan=False)
+
+    # Also test repeated constant layer along x (active y, z) for L
+    base_L = np.array([6.0, 6.5, 6.5, 7.2]).reshape(2, 2)
+    L3x = np.repeat(base_L[None, :, :], m, axis=0)
+    t3x = np.full_like(L3x, 0.45)
+    fc_L = from_decision_vector(
+        np.r_[L3x.ravel(), t3x.ravel()],
+        "Gyroid", 16.0, 0.014, 0.014, m, 2, n_ctrl_z=2, Lz_domain=0.014,
+        symmetric_y=False, spline_order=order, L_bounds=(4.0, 8.0), t_bounds=(0.3, 0.6),
+    )
+    plan_L = from_control_field(fc_L, (9, 9, 9), delta=0.0)
+    res_L = check_refinement(plan_L, fc_L)
+    assert res_L["passed"] and math.isfinite(res_L["source_relative_L"]) and res_L["source_relative_L"] < 1e-10
+    json.dumps(res_L, allow_nan=False)
+
+    # A genuinely tampered inactive layer (>1% deviation) must still fail with a finite error, never inf.
+    tampered = plan_t.t.copy()
+    tampered[:, :, -1] *= 1.05
+    tampered.flags.writeable = False
+    bad = check_refinement(replace(plan_t, t=tampered), fc_t)
+    assert not bad["passed"] and math.isfinite(bad["source_relative_t"]) and bad["source_relative_t"] > 0.04
+
+
+def test_r3_02_triaxial_57_cubic_streaming_and_prompt_cancel():
+    import time
+    from tm1.physical_models.tpms_phase import _certified_multiaxis_error
+
+    grid = np.meshgrid(np.arange(4), np.arange(4), np.arange(4), indexing="ij")
+    t_ctrl = 0.4 + 0.02 * (grid[0] + grid[1] + grid[2]) / 3.0
+    L_ctrl = np.full((4, 4, 4), 7.0)
+    fc = from_decision_vector(
+        np.r_[L_ctrl.ravel(), t_ctrl.ravel()],
+        "Gyroid", 16.0, 0.014, 0.014, 4, 4, n_ctrl_z=4, Lz_domain=0.014,
+        symmetric_y=False, spline_order=3, L_bounds=(4.0, 8.0), t_bounds=(0.3, 0.6),
+    )
+    plan = from_control_field(fc, (57, 57, 57), delta=0.0)
+    t0 = time.monotonic()
+    err, ok = _certified_multiaxis_error(plan, fc, "t", (0, 1, 2))
+    elapsed = time.monotonic() - t0
+    assert ok and math.isfinite(err) and err <= 0.01
+    assert elapsed < 5.0
+
+    class AfterCancel:
+        def __init__(self, limit):
+            self.n = 0
+            self.limit = limit
+
+        def cancelled(self):
+            self.n += 1
+            return self.n > self.limit
+
+    t1 = time.monotonic()
+    with pytest.raises(RuntimeError, match="phase sampling cancelled"):
+        _certified_multiaxis_error(plan, fc, "t", (0, 1, 2), cancel=AfterCancel(3))
+    assert time.monotonic() - t1 < 0.5

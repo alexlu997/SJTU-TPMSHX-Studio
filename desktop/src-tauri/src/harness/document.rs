@@ -12,8 +12,17 @@ pub const INVALID: &str = "报告证据已变化，请重新核对原始结果";
 
 pub(super) fn snapshot(mut run: Value) -> Value {
     let obj = run.as_object_mut().unwrap();
-    for k in ["label", "diagnostics", "physics_label", "physics_note"] {
+    for k in [
+        "label",
+        "diagnostics",
+        "physics_label",
+        "physics_note",
+        "read_only",
+    ] {
         obj.remove(k);
+    }
+    if obj.get("calibration_evidence").is_some_and(Value::is_null) {
+        obj.remove("calibration_evidence");
     }
     for m in obj
         .get_mut("metrics")

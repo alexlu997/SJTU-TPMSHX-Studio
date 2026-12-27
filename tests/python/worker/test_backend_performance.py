@@ -294,6 +294,7 @@ def test_projection_bytes_audit_and_token_lifetimes():
     cache.put("d", {"label": "large" * 100})
     assert cache.get("d") is None
     store = StudyStore.__new__(StudyStore)
+    store.locked = None
     stamp = datetime.now(timezone.utc)
     store.previews = {"old": (stamp, "a", {}), "ok": (stamp + timedelta(minutes=5), "b", {})}
     assert 0 < store.expire_previews() <= 300

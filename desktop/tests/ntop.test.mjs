@@ -90,7 +90,8 @@ test('NtopDialog never downgrades an implicit plan and confirms only the exact w
   assert.notEqual(await warningDigest(plan.plan_sha256,[...plan.warnings_zh,'extra']),plan.warning_sha256)
   for(const patch of [{...blocked},{preview_token:''},{warning_sha256:null},{export_allowed:false},
     {estimated_bytes:536870913},{qc:{...plan.qc,state:'fail'}},{qc:{...plan.qc,state:undefined}},
-    {qc:{...plan.qc,core:'random'}},{qc:{...plan.qc,failures:['wall']}},
+    {qc:{...plan.qc,core:'random'}},{qc:{...plan.qc,wall:null}},{qc:{...plan.qc,wall:undefined}},
+    {qc:{...plan.qc,failures:['wall']}},
     {qc:{...plan.qc,export_allowed:false}},{implicit:{...plan.implicit,eligible:false}},{ordered_names:phaseFiles(false)}]){
     const rejected={...plan,...patch}
     assert.equal(samePreview(rejected,plan.stamp.source,plan.sample,3,1e6),true)

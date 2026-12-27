@@ -323,7 +323,7 @@ def quick_view(folder, original, task):
         row = make_row(
             i,
             raw,
-            cid(d),
+            candidates[i]["config_id"] if chosen else cid(d),
             d.topo,
             "partial"
             if report["partial"]

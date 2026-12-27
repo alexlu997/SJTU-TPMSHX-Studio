@@ -4689,4 +4689,26 @@ fn calibration_groups_and_legacy_fact_identity() {
     assert!(cleaned["runs"][0].get("physics_note").is_none());
     assert!(cleaned["runs"][0].get("physics_label").is_none());
     document::validate(&row.id, row.seq, &cleaned).unwrap();
+    // R3-03: report_facts decoration adds read_only=true, calibration_evidence=null, physics_label, and CO2 note;
+    // document::record strips view fields to keep sealed FactSet/v1 hashes identical.
+    let dec_air = super::decorate_report_facts(sample_run(1, 12.0, 3.0, true));
+    assert_eq!(dec_air["read_only"], true);
+    assert!(dec_air["calibration_evidence"].is_null());
+    assert_eq!(dec_air["physics_label"], "历史原口径 · cfd_smooth");
+    assert!(dec_air.get("physics_note").is_none());
+    let mut co2_legacy = sample_run(1, 12.0, 3.0, true);
+    co2_legacy["inlets"]["B"]["type"] = json!("co2");
+    let dec_co2 = super::decorate_report_facts(co2_legacy.clone());
+    assert_eq!(dec_co2["read_only"], true);
+    assert!(dec_co2["calibration_evidence"].is_null());
+    assert_eq!(dec_co2["physics_label"], "历史原口径 · cfd_smooth");
+    assert!(dec_co2["physics_note"]
+        .as_str()
+        .unwrap()
+        .contains("普通 CO₂"));
+    let sealed_plain = document::snapshot(co2_legacy);
+    let sealed_dec = document::snapshot(dec_co2);
+    assert_eq!(sealed_dec, sealed_plain);
+    assert!(sealed_dec.get("read_only").is_none());
+    assert!(sealed_dec.get("calibration_evidence").is_none());
 }

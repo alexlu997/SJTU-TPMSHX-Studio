@@ -26,8 +26,12 @@ def match_full_3d_candidates(designs, verification_3d):
     candidates_list = verification_3d.get("candidates") or []
     if len(candidates_list) != len(designs):
         return None
-    scheme = verification_3d.get("candidate_id_scheme")
-    key_fns = (cid,) if scheme == ENVELOPE_ID_SCHEME else (cid, legacy_cid)
+    if "candidate_id_scheme" in verification_3d:
+        if verification_3d["candidate_id_scheme"] != ENVELOPE_ID_SCHEME:
+            return None
+        key_fns = (cid,)
+    else:
+        key_fns = (cid, legacy_cid)
     for key_fn in key_fns:
         by_id = {key_fn(d): i for i, d in enumerate(designs)}
         if len(by_id) != len(designs):

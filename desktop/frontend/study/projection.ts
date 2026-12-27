@@ -113,7 +113,7 @@ const publishableQc=(s:unknown)=>s==='pass'||s==='warn'
 export function canPublish(p:Preview):p is Preview&{preview_token:string}{
   return p.export_allowed===true&&sha(p.preview_token)&&sha(p.plan_sha256)&&sha(p.phase_plan_sha256)&&
     p.qc.export_allowed===true&&publishableQc(p.qc.state)&&publishableQc(p.qc.core)&&
-    (!p.qc.wall||publishableQc(p.qc.wall.state))&&
+    !!p.qc.wall&&publishableQc(p.qc.wall.state)&&
     Array.isArray(p.qc.failures)&&p.qc.failures.length===0&&
     Array.isArray(p.qc.unresolved)&&p.qc.unresolved.length===0&&
     Number.isSafeInteger(p.estimated_bytes)&&p.estimated_bytes>0&&p.estimated_bytes<=536870912&&

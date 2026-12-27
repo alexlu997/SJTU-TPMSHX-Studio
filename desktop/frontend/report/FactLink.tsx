@@ -1,4 +1,4 @@
-import {calibrationLabel,type Physics} from '../calibration'
+import {LEGACY_CO2_NOTE,calibrationLabel,type Physics} from '../calibration'
 import {CalibrationBadge} from '../CalibrationBadge'
 import {useState} from 'react'
 import {ArrowUpRight,Copy} from 'lucide-react'
@@ -6,11 +6,17 @@ import {heat,pressure,type Metric} from '../data'
 import {evidenceKey,resolveFact,type Block,type FactRef,type FactSet,type Facts} from './protocol'
 
 // Keep the sealed run intact. Only the view adds labels to legacy facts.
-export function factPhysics(run:Facts):Physics{
-  if(run.calibration_evidence||run.read_only===false||run.physics_label&&!run.read_only)return run
-  return {read_only:true,calibration_evidence:null,physics_label:run.physics_label??'历史原口径 · cfd_smooth',physics_note:run.physics_note}
+type FactPhysicsInput=Facts&{inlets?:Partial<Record<'A'|'B',{type?:string}>>}
+export function factPhysics(run:FactPhysicsInput):Physics{
+  if(run.calibration_evidence)return run
+  if(run.read_only===false)return {read_only:false,calibration_evidence:null}
+  const hasCo2=run.inlets?.A?.type==='co2'||run.inlets?.B?.type==='co2'
+  const note=run.physics_note===LEGACY_CO2_NOTE||(run.physics_note===undefined&&hasCo2)?LEGACY_CO2_NOTE:undefined
+  if(run.physics_label===undefined||run.physics_label==='历史原口径 · cfd_smooth')
+    return {read_only:true,calibration_evidence:null,physics_label:'历史原口径 · cfd_smooth',physics_note:note}
+  return {read_only:true,calibration_evidence:null,physics_label:run.physics_label}
 }
-export function FactCalibration({run}:{run:Facts}){
+export function FactCalibration({run}:{run:FactPhysicsInput}){
   return <CalibrationBadge {...factPhysics(run)} converged={run.converged}
     formal_eligible={run.eligibility==='unverified'?null:run.eligibility==='eligible'}/>
 }

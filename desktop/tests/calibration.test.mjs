@@ -68,6 +68,28 @@ test('old CO2 shows only the fixed corrections verified in its original, read-on
   old.legacy_co2.verified=false
   assert.doesNotMatch(badge(null,old),/固定修正/)
   assert.equal(calibrationLabel(factPhysics({read_only:false,calibration_evidence:null})),'实验口径未核实')
+  // R3-03: legacy report_facts payloads (with or without explicit read_only/null calibration_evidence) preserve cfd_smooth + CO2 note.
+  const baseRun={number:1,job_id:'j',dimension:2,topology:'Gyroid',actual_shape:[2,2],
+    metrics:{},eligibility:'rejected',converged:true}
+  for(const run of [
+    {...baseRun,inlets:{A:{type:'air'},B:{type:'water'}},physics_label:'历史原口径 · cfd_smooth'},
+    {...baseRun,inlets:{A:{type:'air'},B:{type:'water'}},read_only:true,calibration_evidence:null,physics_label:'历史原口径 · cfd_smooth'},
+    {...baseRun,inlets:{A:{type:'air'},B:{type:'water'}}},
+  ]){
+    const html=render(el(FactCalibration,{run}))
+    assert.ok(html.includes('历史原口径 · cfd_smooth · 只读'),html)
+    assert.equal(html.includes('实验口径未核实'),false,html)
+    assert.equal(html.includes(LEGACY_CO2_NOTE),false,html)
+  }
+  for(const run of [
+    {...baseRun,inlets:{A:{type:'co2'},B:{type:'water'}},physics_label:'历史原口径 · cfd_smooth',physics_note:LEGACY_CO2_NOTE},
+    {...baseRun,inlets:{A:{type:'co2'},B:{type:'water'}},read_only:true,calibration_evidence:null,physics_label:'历史原口径 · cfd_smooth',physics_note:LEGACY_CO2_NOTE},
+    {...baseRun,inlets:{A:{type:'co2'},B:{type:'water'}}},
+  ]){
+    const html=render(el(FactCalibration,{run}))
+    assert.ok(html.includes('历史原口径 · cfd_smooth · 只读'),html)
+    assert.ok(html.includes(LEGACY_CO2_NOTE),html)
+  }
 })
 test('history reload is read-only and copy validates the original job before applying migration',async()=>{
   const row={job_id:'original',row_version:8,root_job_id:'original',number:7,read_only:true}
