@@ -211,16 +211,22 @@ def _ensure_local_subtree(root: Path, target: Path, *, allow_missing_tail: bool 
     if _is_reparse_or_symlink(root):
         raise ProtocolError(-32000, 'history.path_invalid', 'Workspace root cannot be a symlink or reparse point.')
     cur = root
+    missing = False
     for part in rel.parts:
         if part in ('', '.', '..') or ':' in part or '\x00' in part:
             raise ProtocolError(-32000, 'history.path_invalid', 'Unsafe path component in workspace.')
         cur = cur / part
-        if _is_reparse_or_symlink(cur):
-            raise ProtocolError(-32000, 'history.path_invalid', f'Symlink or reparse point rejected: {part}.')
-        if not cur.exists():
+        if missing:
+            continue
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError as exc:
             if allow_missing_tail:
+                missing = True
                 continue
-            raise ProtocolError(-32000, 'history.missing', f'Expected workspace entry is missing: {part}.')
+            raise ProtocolError(-32000, 'history.missing', f'Expected workspace entry is missing: {part}.') from exc
+        if stat.S_ISLNK(st.st_mode) or (getattr(st, 'st_file_attributes', 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ProtocolError(-32000, 'history.path_invalid', f'Symlink or reparse point rejected: {part}.')
     return cur
 
 
@@ -1265,8 +1271,8 @@ class HistoryStore:
             return None, False
         inlets = None
         try:
-            sid = attempt['session_id']
-            folder = self.job_dir(sid, jid)
+            sid = _require_session_id(attempt['session_id'])
+            folder = self.runs_dir / sid / 'jobs' / _require_uuid(jid, 'job_id')
             with ExitStack() as pins:
                 _pin_members(pins, self.root, self._root_final_path, folder, ('history.json',))
                 rec = _read_bounded_json(self.root, folder / 'history.json')
