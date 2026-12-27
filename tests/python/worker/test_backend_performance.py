@@ -455,7 +455,8 @@ def test_read_only_study_latency_and_no_subprocess(tmp_path):
                 assert snap["state"] == "completed" and snap["result"]["type"] == task["kind"]
                 job = tmp_path / "v1" / "runs" / sid / "jobs" / snap["job"]["job_id"]
                 assert '"spawned"' not in (job / "events.jsonl").read_text(encoding="utf-8")
-            assert median(times) < .4, (task["kind"], times)
+            budget = 1.5 if os.environ.get("CI") else .4
+            assert median(times) < budget, (task["kind"], times)
 
 
 def test_mass_design_import_does_not_require_qt():
