@@ -10,7 +10,6 @@ from tm1.applications.protocol.catalog import Catalog
 from tm1.applications.worker.job_store import TERMINAL
 from tm1.file_io.text_file import read_json, write_json
 from tm1.run_control.module_ports import RunControl, resolve_control
-from tests.python.support.gui_worker_support import win as win
 from .client import Client, worker
 from .job_probe import wait_file
 from .test_jobs import run_args
@@ -249,26 +248,6 @@ def test_killed_worker_and_child_recover_through_the_lock(tmp_path):
     with worker(store) as replacement:
         state = replacement.wait_state(job['job_id'], TERMINAL)
         assert state['state'] == 'failed' and state['error']['code'] == 'worker.child_crashed'
-
-def test_real_window_remains_open_after_its_job_child_crashes(win, monkeypatch):
-    from dataclasses import replace
-    from PySide6.QtWidgets import QMessageBox
-    from shiboken6 import isValid
-    from tests.python.support.gui_worker_support import _configure, _wait_for
-    if library := os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'):
-        win.worker_link.control = replace(win.worker_link.control, native_library=library)
-    _configure(win, monkeypatch, '2d')
-    errors, children, running = [], [], []
-    monkeypatch.setattr(QMessageBox, 'critical', lambda *args: errors.append(args[-1]))
-    win.worker_link.job_snapshot.connect(lambda _, v: children.append(v['child_pid']) if v['child_pid'] else None)
-    win.worker_link.job_event.connect(lambda _, e: running.append(True) if e['type'] == 'state' and e['data']['state'] == 'running' else None)
-    win.show()
-    win.single_run.submit()
-    _wait_for(lambda: children and running, timeout=60)
-    os.kill(children[0], signal.SIGTERM)
-    _wait_for(win.single_run.is_idle, timeout=60)
-    assert isValid(win) and win.isVisible() and win.worker_link.ready and win.btn_compute.isEnabled()
-    assert errors and 'terminal record' in errors[0] and win._run_status_card.state == 'error' and not win.cache.has_any_results()
 
 def _running(pid):
     if os.name != 'nt':

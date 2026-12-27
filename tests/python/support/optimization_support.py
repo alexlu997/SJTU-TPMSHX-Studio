@@ -1,8 +1,5 @@
-from dataclasses import asdict, replace
 import json
 from pathlib import Path
-
-import numpy as np
 
 from tm1.applications.optimization import multi_condition_optimizer as search
 from tm1.data_types.compute_config import ComputeConfig, FluidConfig, GeometryConfig, SolverConfig
@@ -105,20 +102,3 @@ def _checkpoint_fault(monkeypatch, module, filename, when, *, persistent=False):
 def condition(name='one'):
     return dict(condition_id=name, T_in_A_K=400., P_in_A_Pa=130000., mass_flow_A_kg_s=.003,
                 T_in_B_K=295., P_in_B_Pa=120000., mass_flow_B_kg_s=.015)
-
-def report(window, *, status='completed'):
-    from tm1.physical_models.continuous_field import decision_dim
-    cfg = window.optimization.capture_case()
-    cfg = replace(cfg, fluid_A=replace(cfg.fluid_A, mass_flow_kg_s=.003),
-                  fluid_B=replace(cfg.fluid_B, mass_flow_kg_s=.015))
-    spec = window.optimization.field_spec()
-    count = decision_dim(spec['n_ctrl_x'], spec['n_ctrl_y'], spec['symmetric_y'],
-                         n_ctrl_z=spec.get('n_ctrl_z')) // 2
-    x = np.r_[np.linspace(5., 7., count), np.linspace(.35, .55, count)].tolist()
-    return dict(status=status, reason=None, dimension=3 if cfg.is_3d else 2,
-        method='qlognehvi', field_spec=spec,
-        conditions=[dict(condition_id='one', config=asdict(cfg), mass_flow_A_kg_s=.003,
-                         mass_flow_B_kg_s=.015)],
-        history=[dict(index=0, x_decision=x, directory='design_0000', status='completed',
-                      objectives=dict(heat_gain_percent=-2., pressure_ratio=.25))],
-        pareto_indices=[0], n_evaluated=1, n_usable=1, design_budget=4)

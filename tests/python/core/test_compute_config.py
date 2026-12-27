@@ -6,11 +6,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tm1.applications.gui.ui.shell.window_config import config_from_window
 from tm1.data_types.compute_config import (
     ComputeConfig, ExtrapPolicy, FeatureFlags, FluidConfig, GeometryConfig, PartialBCConfig, SolverConfig, ZoneInputConfig,
 )
-from tests.python.support.window_stubs import _StubCheckBox, _StubComboBox, _StubLineEdit, _StubWindow
 
 def _from_tmp_json(src: ComputeConfig | dict) -> ComputeConfig:
     with tempfile.TemporaryDirectory() as tmp:
@@ -20,20 +18,6 @@ def _from_tmp_json(src: ComputeConfig | dict) -> ComputeConfig:
         else:
             path.write_text(json.dumps(src), encoding='utf-8')
         return ComputeConfig.from_json(str(path))
-
-def _attach_pipe(window, side: str, label: str, idx: int, ctr: str, w: str,
-                 *, z_ctr: str | None = None, z_w: str | None = None, z_hidden: bool = False):
-    setattr(window, f'combo_dir{side}', _StubComboBox(label, index=idx))
-    for k, val in (('in_ctr', ctr), ('in_w', w), ('out_ctr', ctr), ('out_w', w)):
-        setattr(window, f'le_pipe{side}_{k}', _StubLineEdit(val))
-    if z_ctr is not None:
-        for k, val in (('in_z_ctr', z_ctr), ('in_z_w', z_w), ('out_z_ctr', z_ctr), ('out_z_w', z_w)):
-            setattr(window, f'le_pipe{side}_{k}', _StubLineEdit(val, hidden=z_hidden))
-
-def _window_3d_no_lz():
-    w = _StubWindow(Nz='5')
-    if hasattr(w, 'le_Lz'): del w.le_Lz
-    return w
 
 def test_default_compute_config_is_2d():
     cfg = ComputeConfig()
@@ -72,140 +56,16 @@ def test_repo_shanghai_baseline_loads():
     cfg = ComputeConfig.from_json(Path(__file__).resolve().parents[3] / 'src' / 'tm1' / 'model_configs' / 'shanghai_baseline.json')
     assert cfg.geometry.tpms == 'Gyroid' and cfg.geometry.L_cell_mm == pytest.approx(7.0) and cfg.geometry.L_dom_m == pytest.approx(0.182)
 
-def test_config_from_window_full_smoke():
-    cfg = config_from_window(_StubWindow(
-        tpms='Diamond', Lcell='8.0', t='0.5', ks='20.0', L='0.20', H='0.05', Lz='0.05', Nx='40', Ny='80', Nz='5',
-        fluidA='Air', fluidB='Water', uA='10.0', uB='2.0', TinA='400.0', TinB='300.0', PinA='200000.0', PinB='101325.0'))
-    assert (cfg.geometry.tpms, cfg.solver.Nz, cfg.solver.T_s_init_K, cfg.fluid_A.type, cfg.fluid_B.type, cfg.is_3d) == ('Diamond', 5, None, 'air', 'water', True)
-    assert cfg.geometry.L_cell_mm == pytest.approx(8.0) and cfg.geometry.Lz_m == pytest.approx(0.05) and cfg.fluid_A.u_mps == pytest.approx(10.0) and cfg.fluid_B.P_in_Pa == pytest.approx(101325.0)
-
-def test_config_from_window_optional_widgets_missing():
-    window = _StubWindow(Nz='1', fluidA='Air')
-    del window.le_Lz, window.combo_tpms
-    cfg = config_from_window(window)
-    assert (cfg.geometry.tpms, cfg.geometry.Lz_m, cfg.solver.T_s_init_K, cfg.solver.Nz, cfg.fluid_B.type, cfg.is_3d) == ('Gyroid', None, None, 1, 'air', False)
-
-@pytest.mark.parametrize('label', ['Helium', 'Heavy water', 'sCO₂ blend'])
-def test_config_from_window_rejects_unknown_fluid_label(label):
-    with pytest.raises(ValueError, match=label): config_from_window(_StubWindow(fluidB=label))
-
-def test_config_from_window_empty_fluid_uses_air():
-    assert config_from_window(_StubWindow(fluidB='')).fluid_B.type == 'air'
-
-def test_config_from_window_temp_to_K_hook_called():
-    window = _StubWindow(TinA='100', TinB='50')
-    window._temp_to_K = lambda widget: float(widget.text()) + 273.15
-    cfg = config_from_window(window)
-    assert cfg.fluid_A.T_in_K == pytest.approx(373.15) and cfg.fluid_B.T_in_K == pytest.approx(323.15)
-
-def test_config_from_window_blank_lineedit_uses_default():
-    cfg = config_from_window(_StubWindow(uA='', Nx='', Ny='', Lz='', TinA=''))
-    assert (cfg.fluid_A.u_mps, cfg.solver.Nx, cfg.solver.Ny, cfg.geometry.Lz_m, cfg.fluid_A.T_in_K) == (5.0, 30, 60, None, 300.0)
-
-def test_config_from_window_strict_passes_on_full_window():
-    assert config_from_window(_StubWindow(), strict=True).fluid_A.u_mps == pytest.approx(10.0)
-
-def test_config_from_window_strict_flags_blank_required_field():
-    with pytest.raises(ValueError) as exc: config_from_window(_StubWindow(uA='', H=''), strict=True)
-    assert 'Velocity A' in str(exc.value) and 'Domain Height' in str(exc.value)
-
-def test_config_from_window_strict_flags_non_numeric_grid():
-    with pytest.raises(ValueError, match='Grid Nx'): config_from_window(_StubWindow(Nx='abc'), strict=True)
-
-def test_config_from_window_strict_3d_requires_Lz_Nz():
-    with pytest.raises(ValueError, match='Width Lz'): config_from_window(_window_3d_no_lz(), strict=True, force_3d=True)
-
-def test_config_from_window_strict_autodetects_3d():
-    with pytest.raises(ValueError, match='Width Lz'): config_from_window(_window_3d_no_lz(), strict=True)
-
 def test_c4_new_dataclasses_have_safe_defaults():
     bc, zn, fl, ex = PartialBCConfig(), ZoneInputConfig(), FeatureFlags(), ExtrapPolicy()
     assert (bc.dir, bc.in_w, bc.in_ctr, bc.in_z_ctr, bc.out_z_w) == (0, 0.0, 0.0, None, None)
     assert (zn.enabled, zn.axis, zn.grid, zn.pareto_x_decision) == (False, 'y', None, None)
     assert (fl.fixed_port_x_cells, fl.variable_rho_cp, fl.temp_unit, ex.allow) == (None, True, 'K', False)
 
-def test_read_feature_flags_use_current_gui_transport_policy():
-    from types import SimpleNamespace
-    from tm1.applications.gui.ui.shell.window_config import _read_feature_flags
-    flags = _read_feature_flags(SimpleNamespace())
-    assert flags.variable_rho_cp and flags.fixed_port_x_cells is None
-
 def test_c4_compute_config_default_has_new_fields():
     cfg = ComputeConfig()
     assert all(isinstance(getattr(cfg, a), c) for a, c in (
         ('bc_A', PartialBCConfig), ('bc_B', PartialBCConfig), ('zones', ZoneInputConfig), ('flags', FeatureFlags), ('extrap', ExtrapPolicy)))
-
-def test_c4_config_from_window_reads_partial_bc_widgets():
-    window = _StubWindow()
-    _attach_pipe(window, 'A', '+x', 0, '0.021', '0.020')
-    _attach_pipe(window, 'B', '-y', 3, '0.091', '0.080')
-    cfg = config_from_window(window)
-    assert cfg.bc_A.dir == 0 and cfg.bc_A.in_ctr == pytest.approx(0.021) and cfg.bc_A.out_w == pytest.approx(0.020)
-    assert cfg.bc_B.dir == 3 and cfg.bc_B.in_w == pytest.approx(0.080)
-    assert cfg.bc_B.uniform_inlet_2d is True and cfg.bc_A.uniform_inlet_2d is True and cfg.bc_A.in_z_ctr is None and cfg.bc_B.in_z_w is None
-
-@pytest.mark.parametrize('hidden', [False, True])
-def test_c4_config_from_window_reads_partial_bc_z_in_3d(hidden):
-    window = _StubWindow()
-    _attach_pipe(window, 'A', '+x', 0, '0.02', '0.02', z_ctr='0.025', z_w='0.020', z_hidden=hidden)
-    cfg = config_from_window(window, force_3d=True, strict=True)
-    assert cfg.bc_A.in_z_ctr == pytest.approx(0.025) and cfg.bc_A.out_z_w == pytest.approx(0.020)
-
-def test_c4_config_from_window_skips_partial_bc_z_in_2d():
-    window = _StubWindow()
-    _attach_pipe(window, 'A', '+x', 0, '0.02', '0.02', z_ctr='0.025', z_w='0.020', z_hidden=True)
-    cfg = config_from_window(window, force_3d=False, strict=True)
-    assert cfg.bc_A.in_z_ctr is None and cfg.bc_A.out_z_w is None
-
-def test_c4_config_from_window_reads_zone_state():
-    from PySide6.QtWidgets import QTableWidget, QTableWidgetItem
-    window = _StubWindow()
-    window.chk_zones, window.combo_zone_axis = _StubCheckBox(checked=True), _StubComboBox('grid', index=2)
-    window.zone_table = QTableWidget(1, 6)
-    for col, value in enumerate(('0', '100', '0', '100', '6', '0.3')):
-        window.zone_table.setItem(0, col, QTableWidgetItem(value))
-    window._pareto_x_decision, window._pareto_y_trans_inlet, window._pareto_y_trans_outlet = [0.1, 0.2, 0.3], 0.15, 0.18
-    cfg = config_from_window(window)
-    assert cfg.zones.enabled is True and cfg.zones.axis == 'grid' and cfg.zones.grid is not None
-    assert cfg.zones.grid['tpms_type'] == 'Diamond' and cfg.zones.pareto_x_decision == [0.1, 0.2, 0.3]
-    assert cfg.zones.pareto_y_trans_inlet == pytest.approx(0.15) and not hasattr(window, '_zone_grid') and cfg.zones.config is None
-    window.zone_table.item(0, 4).setText('8')
-    window._pareto_x_decision[0] = 9
-    assert cfg.zones.grid['cells'][0]['L'] == 6 and cfg.zones.pareto_x_decision == [0.1, 0.2, 0.3]
-
-@pytest.mark.parametrize('nz', ['1', '5'])
-def test_headless_dimension_and_explicit_override(nz):
-    window = _StubWindow(Nz=nz)
-    assert config_from_window(window).is_3d == (nz == '5') and not config_from_window(window, force_3d=False).is_3d and window.le_Nz.text() == nz
-    if nz == '1':
-        with pytest.raises(ValueError, match='Nz'): config_from_window(window, force_3d=True)
-    else:
-        assert config_from_window(window, force_3d=True).is_3d
-
-def test_headless_invalid_nz_is_not_silently_repaired():
-    cfg = config_from_window(_StubWindow(Nz='0'))
-    assert cfg.solver.Nz == 0
-    with pytest.raises(ValueError, match='Nz'): cfg.validate()
-
-def test_c4_config_from_window_zone_defaults_when_widgets_absent():
-    zn = config_from_window(_StubWindow()).zones
-    assert (zn.enabled, zn.axis, zn.grid, zn.pareto_x_decision) == (False, 'y', None, None)
-
-def test_c4_config_from_window_reads_extrap_policy():
-    w = _StubWindow(); w.chk_allow_extrap = _StubCheckBox(checked=True)
-    assert config_from_window(w).extrap.allow is True
-
-def test_c4_config_from_window_extrap_default_when_widget_absent():
-    assert config_from_window(_StubWindow()).extrap.allow is False
-
-def test_c4_config_from_window_reads_feature_flags():
-    w = _StubWindow(); w._temp_unit = 'C'
-    fl = config_from_window(w).flags
-    assert fl.temp_unit == 'C'
-
-def test_c4_feature_flags_default_when_widgets_absent():
-    fl = config_from_window(_StubWindow()).flags
-    assert fl.temp_unit == 'K'
 
 def test_c4_json_roundtrip_includes_new_fields():
     cfg2 = _from_tmp_json(ComputeConfig(

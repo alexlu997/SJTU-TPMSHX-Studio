@@ -2,8 +2,6 @@ import os
 from pathlib import Path
 import sys
 
-import pytest
-
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 _SRC_ROOT = str(Path(__file__).resolve().parents[2] / 'src')
 for _entry in (_SRC_ROOT, _REPO_ROOT):
@@ -13,40 +11,7 @@ _INHERITED_PYTHONPATH = os.environ.get('PYTHONPATH')
 os.environ['PYTHONPATH'] = os.pathsep.join(
     part for part in (_SRC_ROOT, _REPO_ROOT, _INHERITED_PYTHONPATH) if part)
 
-os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-
 import tm1  # noqa: F401 — verify the current checkout is importable
-
-_app = None
-try:
-    import gc as _gc
-    _gc.disable()
-    from PySide6.QtWidgets import QApplication as _QApp
-    _app = _QApp.instance() or _QApp(['pytest', '-platform', 'offscreen'])
-except Exception:
-    _gc.enable()
-if _app is not None:
-    from tm1.applications.gui.controllers import main_thread_gc as _main_thread_gc
-    _main_thread_gc.install(_app)
-
-@pytest.fixture(scope='session', autouse=True)
-def _isolate_qt_user_storage(tmp_path_factory):
-    try:
-        from PySide6.QtCore import QStandardPaths
-    except Exception:
-        yield
-        return
-    base = tmp_path_factory.mktemp('tm1-user-storage')
-
-    def _writable_location(location):
-        name = getattr(location, 'name', str(location))
-        target = base / name
-        target.mkdir(parents=True, exist_ok=True)
-        return str(target)
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(QStandardPaths, 'writableLocation', _writable_location)
-        yield
 
 _FAST_TIER_MANIFEST = Path(__file__).with_name('_fast_tier_manifest.txt')
 

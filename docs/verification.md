@@ -7,12 +7,8 @@ Run checks from the repository root with the interpreter on line 1 of `.venv-pat
 python -m ruff check .
 
 # Core Python test suite (fast subset)
-QT_QPA_PLATFORM=offscreen MPLCONFIGDIR=.cache/mpl XDG_CACHE_HOME=.cache/xdg \
+MPLCONFIGDIR=.cache/mpl XDG_CACHE_HOME=.cache/xdg \
   python -m pytest -m "not slow and not heavy" tests/python
-
-# Offscreen GUI startup and navigation smoke
-PYTHONPATH=src QT_QPA_PLATFORM=offscreen MPLCONFIGDIR=.cache/mpl XDG_CACHE_HOME=.cache/xdg \
-  python -m tm1.dev_tools.smoke_ui_offscreen
 
 # Environment lock verification
 PYTHONPATH=src python -m tm1.dev_tools.check_locked_environment engineering/requirements/base.txt

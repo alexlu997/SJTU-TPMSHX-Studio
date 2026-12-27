@@ -15,7 +15,7 @@ Start with `src/tm1/compute.py` to trace the three-stage call order, or `src/tm1
 ## Repository map
 
 ```text
-├── main.py                      # Unified CLI / GUI / worker entry point
+├── main.py                      # Unified CLI & worker entry point
 ├── desktop/                     # Tauri + React studio workbench, AI report harness & packaging
 ├── src/tm1/                     # Python package (`tm1`)
 │   ├── api.py, compute.py       # Stateless JSON API & three-stage runner
@@ -26,8 +26,8 @@ Start with `src/tm1/compute.py` to trace the three-stage call order, or `src/tm1
 │   ├── physical_models/         # Fluid/TPMS/Nu/D-F models & surrogates
 │   ├── model_configs/           # Single-source JSON parameters & units
 │   ├── data_types/, file_io/, run_control/
-│   ├── applications/            # cli/, design/, optimization/, gui/, worker/, protocol/
-│   └── dev_tools/               # Environment lock checker & offscreen GUI smoke
+│   ├── applications/            # cli/, design/, optimization/, worker/, protocol/
+│   └── dev_tools/               # Environment lock checker
 ├── native/                      # C++20 computational core & nanobind bindings
 │   ├── geometry/, preprocess/, postprocess/, numerics/
 │   ├── solver/                  # drivers/, flow/, thermal/, linalg/, quick_design/, stage/
@@ -41,10 +41,10 @@ Start with `src/tm1/compute.py` to trace the three-stage call order, or `src/tm1
 
 ## Running TM1
 
-Full computation and GUI support macOS arm64 (Python 3.13) and Windows x64 (Python 3.12 or 3.13). Linux x86_64 supports independent result evaluation.
+Full computation supports macOS arm64 (Python 3.13) and Windows x64 (Python 3.12 or 3.13); the Tauri desktop studio (`desktop/` / `TM1.exe`) runs on Windows x64. Linux x86_64 supports independent result evaluation.
 
 ```bash
-python main.py                  # GUI
+python main.py                  # Show CLI / worker usage (launch TM1.exe for desktop studio)
 python main.py run case.json    # Full 2D/3D CLI solve
 python main.py design ...       # Quick Design sizing
 python main.py optimize ...     # Multi-condition / parametric BO
@@ -53,7 +53,7 @@ python main.py optimize ...     # Multi-condition / parametric BO
 ## Documentation
 
 - [Desktop studio & harness](desktop/README.md) · [Desktop contracts](docs/desktop-contracts/)
-- [First run & build](docs/first-run.md) · [GUI guide](docs/gui-guide.md)
+- [First run & build](docs/first-run.md)
 - [Architecture](docs/architecture.md) · [Native stages](docs/native-stages.md) · [Unified solver](docs/unified-solver.md)
 - [API contracts](docs/api-contracts.md) · [Numerical contracts](docs/numerical-contracts.md)
 - [Capabilities](docs/capabilities.md) · [Model resources](docs/model-resources.md) · [Data catalog](docs/data-catalog.md)

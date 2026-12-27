@@ -8,7 +8,6 @@ from tm1.preprocess.api import (
     prepare_case, prepare_inlet_mass_capacities, prepare_fixed_mass_flow_case, resolve_inlet_flow_config,
 )
 from tm1.preprocess.inlet_flow import total_inlet_mass_capacity
-from tests.python.support.gui_io_support import win as win
 
 def _config():
     return ComputeConfig(geometry=GeometryConfig(Lz_m=.042),
@@ -90,61 +89,7 @@ def test_explicit_batch_flow_overrides_stored_input_without_mutating_it():
         assert fluid['mass_flow_kg_s'] is None
         assert fluid['u_mps'] * total_inlet_mass_capacity(case.design_fields, case.parameters, case.grid, side) == pytest.approx(target, rel=1e-14)
 
-@pytest.fixture
-def mass_window(win):
-    win.case_files.load_named_preset('Shanghai (3D Gyroid)')
-    win._continuous_field_spec = None
-    win.chk_zones.setChecked(False)
-    win.optimization.conditions = None
-    win.le_Nx.setText('8'); win.le_Ny.setText('6'); win.le_Nz.setText('3')
-    win.combo_df_mode.setCurrentIndex(win.combo_df_mode.findData('cfd_smooth'))
-    for side in 'AB':
-        getattr(win, 'combo_inlet_mode' + side).setCurrentIndex(0)
-    return win
-
-def test_gui_mass_mode_autofill_save_and_single_condition_keep_target(mass_window, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
-    from tm1.applications.gui.ui.shell.window_config import config_from_window
-    from tm1.applications.optimization.optimization_job import condition_inputs
-    from tests.python.support.gui_worker_support import _wait_for
-
-    window = mass_window
-    initial = config_from_window(window, strict=True)
-    target = prepare_inlet_mass_capacities(initial)['A'] * initial.fluid_A.u_mps
-    window.combo_inlet_modeA.setCurrentIndex(1)
-    window.le_mass_flowA.setText('6 g/min')
-    window.le_mass_flowA.editingFinished.emit()
-    assert config_from_window(window, strict=True).fluid_A.mass_flow_kg_s == pytest.approx(.0001)
-    window.le_mass_flowA.setText(format(target, '.17g'))
-    window.le_uA.setText('obsolete')
-    cfg = config_from_window(window, strict=True)
-    assert cfg.fluid_A.mass_flow_kg_s == target and cfg.fluid_B.mass_flow_kg_s is None
-    assert window.le_uA.isReadOnly() and not window.le_uB.isReadOnly()
-    monkeypatch.setattr(QMessageBox, 'critical', lambda *args: pytest.fail(str(args)))
-    calls = []
-    call = window.worker_link.call
-    def capture(method, params, received, error):
-        if method == 'model.tpms_point':
-            calls.append(params['u_mps'])
-        return call(method, params, received, error)
-    monkeypatch.setattr(window.worker_link, 'call', capture)
-    window.auto_fill_fluid_a()
-    _wait_for(lambda: calls)
-    assert calls[-1] == pytest.approx(initial.fluid_A.u_mps, rel=1e-14)
-    assert float(window.le_uA.text()) == calls[-1]
-    preset = window.case_files.capture_current_preset('mass input')
-    window.case_files.validate_preset(preset, complete=True)
-    window.combo_inlet_modeA.setCurrentIndex(0)
-    window.case_files.apply_user_preset(preset, show_notice=False)
-    restored = config_from_window(window, strict=True)
-    assert restored.fluid_A.mass_flow_kg_s == target
-    row = condition_inputs(restored, None)[0]
-    assert row[2] == pytest.approx(target, rel=1e-14)
-    window.combo_dim.setCurrentIndex(0)
-    assert config_from_window(window, strict=True).fluid_A.mass_flow_kg_s is None
-    assert not window.le_uA.isReadOnly()
-
-def test_imported_optimization_flows_override_window_mass_input(mass_window):
+def test_imported_optimization_flows_override_stored_mass_input():
     from tm1.applications.optimization.optimization_job import condition_inputs
     from tests.python.support.optimization_support import condition
     cfg = _config()

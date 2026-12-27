@@ -26,8 +26,8 @@ across C++ and Python.
 1. Add a self-contained test executable under `tests/cpp/` and register it in the matching `native/*/CMakeLists.txt` (`warning_targets` so `/W4 /WX` and `-Wall -Wextra -Wpedantic -Werror` apply).
 2. Add the executable name to `engineering/scripts/build_native_dependencies.py` (`verify()`) so CI builds and runs it automatically on Windows and macOS.
 
-## Adding a GUI panel or dialog
+## Adding a desktop studio view or command
 
-1. Place widgets under `src/tm1/applications/gui/ui/` (`widgets/`, `panels/`, `vis3d/`, `plotting/`) and keep numerical logic out of Qt classes.
-2. Wire new pages through `src/tm1/applications/gui/ui/shell/wiring.py` and dispatch compute work via `WorkerLink` (`src/tm1/applications/gui/controllers/worker_link.py`).
-3. Verify offscreen startup with `PYTHONPATH=src python -m tm1.dev_tools.smoke_ui_offscreen`.
+1. Place React views under `desktop/frontend/` and keep numerical constants and solver logic out of frontend and Rust code.
+2. Expose new host commands in `desktop/src-tauri/src/` and dispatch compute work to `src/tm1/applications/worker/`.
+3. Verify desktop builds with `npx tsc --noEmit`, `node --experimental-strip-types --test`, and `cargo test --locked --offline`.

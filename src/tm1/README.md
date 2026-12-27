@@ -8,5 +8,5 @@
 - `data_types/` — `ComputeConfig`, `CaseData`, `FieldResult`, `PerformanceResult`, `MetricSpec`, validation.
 - `physical_models/`, `model_configs/` — standalone model queries, versioned JSON parameters, and surrogate CSV tables.
 - `file_io/`, `run_control/` — HDF5/JSON I/O, cancellation tokens, provenance, and `RunControl`.
-- `applications/` — desktop GUI (`gui/ui/{shell,builders,panels,plotting,vis3d,widgets,theme,mixins}`), CLI (`cli/`), Quick Design (`design/`), Bayesian optimization (`optimization/`), worker subprocess (`worker/`, `protocol/`), and run recovery (`recovery.py`).
-- `dev_tools/` — environment lock checker and offscreen GUI smoke tool.
+- `applications/` — CLI (`cli/`), Quick Design (`design/`), Bayesian optimization (`optimization/`), worker subprocess (`worker/`, `protocol/`), and run recovery (`recovery.py`).
+- `dev_tools/` — environment lock checker.
