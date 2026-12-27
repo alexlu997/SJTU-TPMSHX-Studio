@@ -11,7 +11,7 @@ from tm1.run_control.module_ports import RunControl
 
 
 def heos_case(steps, outer, shape=(16, 16, 16), swap=False, coupled=None):
-    path = Path(__file__).resolve().parents[3] / 'desktop/fixtures/templates.json'
+    path = Path(__file__).resolve().parents[3] / 'tests/python/worker/fixtures/templates_ff8fecfe.json'
     d = json.loads(path.read_text(encoding='utf-8'))[1]['config']
     d['geometry'].update(tpms='Gyroid', L_dom_m=.06, H_dom_m=.03, Lz_m=.03,
                          L_cell_mm=7., t_wall_mm=.6, k_s_W_mK=16., delta_levelset=0.)

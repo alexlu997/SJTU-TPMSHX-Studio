@@ -1,0 +1,426 @@
+[
+  {
+    "id": "air-2d",
+    "label": "空气 2D",
+    "config": {
+      "fluid_A": {
+        "type": "air",
+        "u_mps": 10.0,
+        "T_in_K": 600.0,
+        "P_in_Pa": 101325.0,
+        "mass_flow_kg_s": null
+      },
+      "fluid_B": {
+        "type": "air",
+        "u_mps": 10.0,
+        "T_in_K": 300.0,
+        "P_in_Pa": 101325.0,
+        "mass_flow_kg_s": null
+      },
+      "geometry": {
+        "tpms": "Gyroid",
+        "L_cell_mm": 7.0,
+        "t_wall_mm": 0.4,
+        "k_s_W_mK": 16.0,
+        "L_dom_m": 0.182,
+        "H_dom_m": 0.042,
+        "Lz_m": null,
+        "delta_levelset": 0.0
+      },
+      "solver": {
+        "max_outer_ltne": null,
+        "outer_tol_K": 0.01,
+        "max_iter_simple": null,
+        "simple_velocity_relaxation": null,
+        "Nx": 20,
+        "Ny": 40,
+        "Nz": 1,
+        "T_s_init_K": null,
+        "convergence_mode": null,
+        "mom_tol": null,
+        "mass_local_tol": null,
+        "mass_global_tol": null,
+        "enthalpy_algorithm": "temperature_sou",
+        "enthalpy_temperature_tol_K": 1e-08,
+        "model_h_max_iterations": null,
+        "model_h_temperature_tol_K": null,
+        "model_h_q_relative_tol": null,
+        "ltne_enthalpy_outer": null,
+        "ltne_enthalpy_nsweep": null,
+        "ltne_enthalpy_omega": null,
+        "ltne_enthalpy_tol": null,
+        "ltne_enthalpy_coupled_energy_tol": null,
+        "ltne_enthalpy_equation_energy_tol": null,
+        "require_enthalpy_update_on_temperature": false
+      },
+      "bc_A": {
+        "dir": 0,
+        "in_ctr": 0.0,
+        "in_w": 0.0,
+        "out_ctr": 0.0,
+        "out_w": 0.0,
+        "in_z_ctr": null,
+        "in_z_w": null,
+        "out_z_ctr": null,
+        "out_z_w": null,
+        "uniform_inlet_2d": false
+      },
+      "bc_B": {
+        "dir": 3,
+        "in_ctr": 0.0,
+        "in_w": 0.0,
+        "out_ctr": 0.0,
+        "out_w": 0.0,
+        "in_z_ctr": null,
+        "in_z_w": null,
+        "out_z_ctr": null,
+        "out_z_w": null,
+        "uniform_inlet_2d": false
+      },
+      "zones": {
+        "enabled": false,
+        "axis": "y",
+        "grid": null,
+        "config": null,
+        "pareto_x_decision": null,
+        "pareto_y_trans_inlet": 0.2,
+        "pareto_y_trans_outlet": 0.2
+      },
+      "extrap": {
+        "allow": false
+      },
+      "flags": {
+        "variable_rho_cp": true,
+        "temp_unit": "K"
+      },
+      "envelope_mode": "raise",
+      "df_mode": "cfd_smooth",
+      "sco2_nu": {
+        "mode": "cfd_smooth",
+        "alpha_D": null,
+        "alpha_G": null,
+        "parameter_version": "",
+        "source": "",
+        "applicability": ""
+      }
+    }
+  },
+  {
+    "id": "air-3d",
+    "label": "空气 3D",
+    "config": {
+      "fluid_A": {
+        "type": "air",
+        "u_mps": 10.0,
+        "T_in_K": 422.0,
+        "P_in_Pa": 192362.0,
+        "mass_flow_kg_s": null
+      },
+      "fluid_B": {
+        "type": "air",
+        "u_mps": 20.0,
+        "T_in_K": 322.0,
+        "P_in_Pa": 101325.0,
+        "mass_flow_kg_s": null
+      },
+      "geometry": {
+        "tpms": "Gyroid",
+        "L_cell_mm": 7.0,
+        "t_wall_mm": 0.6,
+        "k_s_W_mK": 16.0,
+        "L_dom_m": 0.06,
+        "H_dom_m": 0.03,
+        "Lz_m": 0.03,
+        "delta_levelset": 0.0
+      },
+      "solver": {
+        "max_outer_ltne": null,
+        "outer_tol_K": 0.01,
+        "max_iter_simple": null,
+        "simple_velocity_relaxation": null,
+        "Nx": 8,
+        "Ny": 6,
+        "Nz": 4,
+        "T_s_init_K": null,
+        "convergence_mode": null,
+        "mom_tol": null,
+        "mass_local_tol": null,
+        "mass_global_tol": null,
+        "enthalpy_algorithm": "temperature_sou",
+        "enthalpy_temperature_tol_K": 1e-08,
+        "model_h_max_iterations": null,
+        "model_h_temperature_tol_K": null,
+        "model_h_q_relative_tol": null,
+        "ltne_enthalpy_outer": null,
+        "ltne_enthalpy_nsweep": null,
+        "ltne_enthalpy_omega": null,
+        "ltne_enthalpy_tol": null,
+        "ltne_enthalpy_coupled_energy_tol": null,
+        "ltne_enthalpy_equation_energy_tol": null,
+        "require_enthalpy_update_on_temperature": false
+      },
+      "bc_A": {
+        "dir": 0,
+        "in_ctr": 0.015,
+        "in_w": 0.03,
+        "out_ctr": 0.015,
+        "out_w": 0.03,
+        "in_z_ctr": 0.015,
+        "in_z_w": 0.03,
+        "out_z_ctr": 0.015,
+        "out_z_w": 0.03,
+        "uniform_inlet_2d": false
+      },
+      "bc_B": {
+        "dir": 3,
+        "in_ctr": 0.03,
+        "in_w": 0.06,
+        "out_ctr": 0.03,
+        "out_w": 0.06,
+        "in_z_ctr": 0.015,
+        "in_z_w": 0.03,
+        "out_z_ctr": 0.015,
+        "out_z_w": 0.03,
+        "uniform_inlet_2d": false
+      },
+      "zones": {
+        "enabled": false,
+        "axis": "y",
+        "grid": null,
+        "config": null,
+        "pareto_x_decision": null,
+        "pareto_y_trans_inlet": 0.2,
+        "pareto_y_trans_outlet": 0.2
+      },
+      "extrap": {
+        "allow": true
+      },
+      "flags": {
+        "variable_rho_cp": true,
+        "temp_unit": "K"
+      },
+      "envelope_mode": "raise",
+      "df_mode": "cfd_smooth",
+      "sco2_nu": {
+        "mode": "cfd_smooth",
+        "alpha_D": null,
+        "alpha_G": null,
+        "parameter_version": "",
+        "source": "",
+        "applicability": ""
+      }
+    }
+  },
+  {
+    "id": "shanghai-2d",
+    "label": "上海 2D",
+    "config": {
+      "fluid_A": {
+        "type": "air",
+        "u_mps": 22.058558981502337,
+        "T_in_K": 422.0583382933427,
+        "P_in_Pa": 192362.40144727775,
+        "mass_flow_kg_s": null
+      },
+      "fluid_B": {
+        "type": "water",
+        "u_mps": 0.13366189204916,
+        "T_in_K": 300.0390824509739,
+        "P_in_Pa": 101972.60139558926,
+        "mass_flow_kg_s": null
+      },
+      "geometry": {
+        "tpms": "Gyroid",
+        "L_cell_mm": 7.0,
+        "t_wall_mm": 0.6,
+        "k_s_W_mK": 16.0,
+        "L_dom_m": 0.182,
+        "H_dom_m": 0.042,
+        "Lz_m": 0.042,
+        "delta_levelset": 0.0
+      },
+      "solver": {
+        "max_outer_ltne": null,
+        "outer_tol_K": 0.01,
+        "max_iter_simple": null,
+        "simple_velocity_relaxation": null,
+        "Nx": 84,
+        "Ny": 24,
+        "Nz": 1,
+        "T_s_init_K": null,
+        "convergence_mode": null,
+        "mom_tol": null,
+        "mass_local_tol": null,
+        "mass_global_tol": null,
+        "enthalpy_algorithm": "temperature_sou",
+        "enthalpy_temperature_tol_K": 1e-08,
+        "model_h_max_iterations": null,
+        "model_h_temperature_tol_K": null,
+        "model_h_q_relative_tol": null,
+        "ltne_enthalpy_outer": null,
+        "ltne_enthalpy_nsweep": null,
+        "ltne_enthalpy_omega": null,
+        "ltne_enthalpy_tol": null,
+        "ltne_enthalpy_coupled_energy_tol": null,
+        "ltne_enthalpy_equation_energy_tol": null,
+        "require_enthalpy_update_on_temperature": false
+      },
+      "bc_A": {
+        "dir": 0,
+        "in_ctr": 0.021,
+        "in_w": 0.042,
+        "out_ctr": 0.021,
+        "out_w": 0.042,
+        "in_z_ctr": null,
+        "in_z_w": null,
+        "out_z_ctr": null,
+        "out_z_w": null,
+        "uniform_inlet_2d": false
+      },
+      "bc_B": {
+        "dir": 3,
+        "in_ctr": 0.154,
+        "in_w": 0.042,
+        "out_ctr": 0.028,
+        "out_w": 0.042,
+        "in_z_ctr": null,
+        "in_z_w": null,
+        "out_z_ctr": null,
+        "out_z_w": null,
+        "uniform_inlet_2d": false
+      },
+      "zones": {
+        "enabled": false,
+        "axis": "y",
+        "grid": null,
+        "config": null,
+        "pareto_x_decision": null,
+        "pareto_y_trans_inlet": 0.2,
+        "pareto_y_trans_outlet": 0.2
+      },
+      "extrap": {
+        "allow": false
+      },
+      "flags": {
+        "variable_rho_cp": true,
+        "temp_unit": "K"
+      },
+      "envelope_mode": "raise",
+      "df_mode": "cfd_smooth",
+      "sco2_nu": {
+        "mode": "cfd_smooth",
+        "alpha_D": null,
+        "alpha_G": null,
+        "parameter_version": "",
+        "source": "",
+        "applicability": ""
+      }
+    }
+  },
+  {
+    "id": "shanghai-3d",
+    "label": "上海 3D",
+    "config": {
+      "fluid_A": {
+        "type": "air",
+        "u_mps": 22.058558981502337,
+        "T_in_K": 422.0583382933427,
+        "P_in_Pa": 192362.40144727775,
+        "mass_flow_kg_s": null
+      },
+      "fluid_B": {
+        "type": "water",
+        "u_mps": 0.13366189204916,
+        "T_in_K": 300.0390824509739,
+        "P_in_Pa": 101972.60139558926,
+        "mass_flow_kg_s": null
+      },
+      "geometry": {
+        "tpms": "Gyroid",
+        "L_cell_mm": 7.0,
+        "t_wall_mm": 0.6,
+        "k_s_W_mK": 16.0,
+        "L_dom_m": 0.182,
+        "H_dom_m": 0.042,
+        "Lz_m": 0.042,
+        "delta_levelset": 0.0
+      },
+      "solver": {
+        "max_outer_ltne": null,
+        "outer_tol_K": 0.01,
+        "max_iter_simple": null,
+        "simple_velocity_relaxation": null,
+        "Nx": 92,
+        "Ny": 14,
+        "Nz": 10,
+        "T_s_init_K": null,
+        "convergence_mode": null,
+        "mom_tol": null,
+        "mass_local_tol": null,
+        "mass_global_tol": null,
+        "enthalpy_algorithm": "temperature_sou",
+        "enthalpy_temperature_tol_K": 1e-08,
+        "model_h_max_iterations": null,
+        "model_h_temperature_tol_K": null,
+        "model_h_q_relative_tol": null,
+        "ltne_enthalpy_outer": null,
+        "ltne_enthalpy_nsweep": null,
+        "ltne_enthalpy_omega": null,
+        "ltne_enthalpy_tol": null,
+        "ltne_enthalpy_coupled_energy_tol": null,
+        "ltne_enthalpy_equation_energy_tol": null,
+        "require_enthalpy_update_on_temperature": false
+      },
+      "bc_A": {
+        "dir": 0,
+        "in_ctr": 0.021,
+        "in_w": 0.042,
+        "out_ctr": 0.021,
+        "out_w": 0.042,
+        "in_z_ctr": 0.021,
+        "in_z_w": 0.042,
+        "out_z_ctr": 0.021,
+        "out_z_w": 0.042,
+        "uniform_inlet_2d": false
+      },
+      "bc_B": {
+        "dir": 3,
+        "in_ctr": 0.154,
+        "in_w": 0.042,
+        "out_ctr": 0.028,
+        "out_w": 0.042,
+        "in_z_ctr": 0.021,
+        "in_z_w": 0.042,
+        "out_z_ctr": 0.021,
+        "out_z_w": 0.042,
+        "uniform_inlet_2d": false
+      },
+      "zones": {
+        "enabled": false,
+        "axis": "y",
+        "grid": null,
+        "config": null,
+        "pareto_x_decision": null,
+        "pareto_y_trans_inlet": 0.2,
+        "pareto_y_trans_outlet": 0.2
+      },
+      "extrap": {
+        "allow": false
+      },
+      "flags": {
+        "variable_rho_cp": true,
+        "temp_unit": "K"
+      },
+      "envelope_mode": "raise",
+      "df_mode": "cfd_smooth",
+      "sco2_nu": {
+        "mode": "cfd_smooth",
+        "alpha_D": null,
+        "alpha_G": null,
+        "parameter_version": "",
+        "source": "",
+        "applicability": ""
+      }
+    }
+  }
+]

@@ -12,7 +12,7 @@ from .test_p2c_history_store import desktop_worker
 
 @pytest.mark.parametrize('index,gas', [(0, False), (1, False), (2, False), (0, True)])
 def test_facts(tmp_path, index, gas):
-    config = json.loads((ROOT/'desktop/fixtures/templates.json').read_text(encoding='utf-8'))[index]['config']
+    config = json.loads((ROOT/'tests/python/worker/fixtures/templates_ff8fecfe.json').read_text(encoding='utf-8'))[index]['config']
     if gas:
         for side, temp in zip('AB', (350, 320), strict=True):
             config['fluid_'+side].update(type='sco2', T_in_K=temp, P_in_Pa=12e6, u_mps=.3)

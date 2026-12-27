@@ -65,7 +65,7 @@ def test_incomplete(qualification, section, key, value):
 
 @pytest.mark.parametrize('index,mixed', [(2, False), (3, False), (2, True)])
 def test_shanghai_restart(tmp_path, index, mixed):
-    cfg = json.loads((ROOT / 'desktop/fixtures/templates.json').read_text(encoding='utf8'))[index]['config']
+    cfg = json.loads((ROOT / 'tests/python/worker/fixtures/templates_ff8fecfe.json').read_text(encoding='utf8'))[index]['config']
     assert cfg['bc_B']['dir'] in (2, 3)
     cfg['solver'].update(zip(('Nx', 'Ny', 'Nz'), (132, 31, 1) if index == 2 else (53, 24, 24), strict=True))
     if mixed:
