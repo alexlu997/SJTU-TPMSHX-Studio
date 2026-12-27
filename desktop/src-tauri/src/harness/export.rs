@@ -182,10 +182,12 @@ fn quoted(msg: &Value, sets: &HashMap<u64, Value>, event_seq: u64) -> Reply<Stri
     let Some(parts) = msg["segments"].as_array() else {
         return Ok(passage(msg["text"].as_str().ok_or(INVALID)?));
     };
-    let mut text = String::new();
+    let mut raw_probe = String::new();
+    let mut stitched = String::new();
     for part in parts {
         if let Some(s) = part["text"].as_str() {
-            text.push_str(s);
+            raw_probe.push_str(s);
+            stitched.push_str(s);
             continue;
         }
         let r = &part["reference"];
@@ -202,7 +204,10 @@ fn quoted(msg: &Value, sets: &HashMap<u64, Value>, event_seq: u64) -> Reply<Stri
             .ok_or(INVALID)?;
         let k = r["metric"].as_str().ok_or(INVALID)?;
         let m = claims::metric(run, k).ok_or(INVALID)?;
-        text.push_str(&format!(
+        // Probe raw text with a neutral token so verified metric units (e.g. W/K, W/(m2 K))
+        // never trip the raw path/slash filter while untrusted raw segments remain scrubbed.
+        raw_probe.push_str("〔核验指标〕");
+        stitched.push_str(&format!(
             "〔#{} · {} {} {}〕",
             run["number"],
             k,
@@ -210,7 +215,15 @@ fn quoted(msg: &Value, sets: &HashMap<u64, Value>, event_seq: u64) -> Reply<Stri
             m["unit"].as_str().ok_or(INVALID)?
         ));
     }
-    Ok(passage(&text))
+    if passage(&raw_probe) == HIDDEN {
+        return Ok(HIDDEN.into());
+    }
+    let clean: String = stitched.chars().take(1200).collect();
+    if clean.starts_with(['=', '+', '-']) {
+        Ok(format!("’{clean}"))
+    } else {
+        Ok(clean)
+    }
 }
 fn shape(v: &Value) -> Reply<String> {
     let dims = v.as_array().ok_or(INVALID)?;
@@ -376,6 +389,55 @@ fn run_blocks(r: &Value, blocks: &mut Vec<Block>) -> Reply<()> {
         ]);
     }
     blocks.push(Table(vec!["求解指标", "原值", "单位"], metrics));
+    let h30_names = [
+        ("LMTD", "对数平均温差 LMTD"),
+        ("UA", "总热导 UA"),
+        ("U", "总传热系数 U"),
+        ("effectiveness", "换热有效度 ε"),
+        ("NTU", "传热单元数 NTU"),
+        ("h_v_A", "A 侧体积换热系数 hv"),
+        ("h_v_B", "B 侧体积换热系数 hv"),
+        ("h_A_A", "A 侧表面换热系数 hA"),
+        ("h_A_B", "B 侧表面换热系数 hA"),
+        ("Nu_A", "A 侧努塞尔数 Nu"),
+        ("Nu_B", "B 侧努塞尔数 Nu"),
+        ("Re_A", "A 侧雷诺数 Re"),
+        ("Re_B", "B 侧雷诺数 Re"),
+        ("f_D_A", "A 侧达西摩擦因子 fD"),
+        ("f_D_B", "B 侧达西摩擦因子 fD"),
+        ("f_F_A", "A 侧范宁摩擦因子 fF"),
+        ("f_F_B", "B 侧范宁摩擦因子 fF"),
+    ];
+    if let Some(obj) = r["metrics"].as_object() {
+        let mut h30_rows = vec![];
+        for (k, name) in h30_names {
+            if let Some(m) = obj.get(k) {
+                h30_rows.push(vec![
+                    name.into(),
+                    if m["value"].is_null() {
+                        "不可用".into()
+                    } else {
+                        num(&m["value"])?
+                    },
+                    m["unit"].as_str().ok_or(INVALID)?.into(),
+                ]);
+            }
+        }
+        if !h30_rows.is_empty() {
+            blocks.push(Table(vec!["工程性能指标（H30）", "原值", "单位"], h30_rows));
+            if let (Some(da), Some(db)) = (
+                r["ports"]["A"]["dir"].as_u64(),
+                r["ports"]["B"]["dir"].as_u64(),
+            ) {
+                if (da / 2) != (db / 2) {
+                    blocks.push(Foot(
+                        "叉流按逆流端差计算，未作叉流修正（LMTD、UA、U、NTU 均为逆流基准表观值）。"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
     let orig = r["eligibility"].as_str().ok_or(INVALID)?;
     blocks.push(Text(format!(
         "收敛{}　物理{}　适用范围{}。计算核查不代表实验验证。",
@@ -488,6 +550,60 @@ fn differences(set: &Value, blocks: &mut Vec<Block>) -> Reply<()> {
             ]);
         }
         blocks.push(Table(vec!["指标", "差值", "相对变化 / 限制"], rows));
+        if let Some(eng_rows) = d["engineering_rows"].as_array().filter(|a| !a.is_empty()) {
+            let mut h30_diff = vec![];
+            for side in ["A", "B"] {
+                let p = &d["pec"][side][i];
+                if !p.is_null() {
+                    let val = if p["status"] == "available" && p["value"].is_number() {
+                        num(&p["value"])?
+                    } else {
+                        "—".into()
+                    };
+                    let note = p["reason"].as_str().unwrap_or("");
+                    h30_diff.push(vec![
+                        format!("{side} 侧综合评价因子 PEC"),
+                        val,
+                        if note.is_empty() {
+                            "相对基准".into()
+                        } else {
+                            note.into()
+                        },
+                    ]);
+                }
+            }
+            for row in eng_rows {
+                let k = row["metric"].as_str().ok_or(INVALID)?;
+                let c = &row["cells"][i];
+                let unit = set["runs"][i]["metrics"][k]["unit"]
+                    .as_str()
+                    .or_else(|| set["runs"][0]["metrics"][k]["unit"].as_str())
+                    .unwrap_or("");
+                let reason = c["reason"].as_str().unwrap_or("");
+                let delta = if c["delta"].is_null() {
+                    "—".into()
+                } else if unit == "1" || unit.is_empty() {
+                    num(&c["delta"])?
+                } else {
+                    format!("{} {unit}", num(&c["delta"])?)
+                };
+                h30_diff.push(vec![
+                    k.into(),
+                    delta,
+                    if reason.is_empty() && c["relative_pct"].is_number() {
+                        format!("{} %", num(&c["relative_pct"])?)
+                    } else if reason.is_empty() {
+                        "—".into()
+                    } else {
+                        reason.into()
+                    },
+                ]);
+            }
+            blocks.push(Table(
+                vec!["工程性能指标 / PEC", "值或差值", "相对变化 / 限制"],
+                h30_diff,
+            ));
+        }
     }
     Ok(())
 }
@@ -1092,13 +1208,32 @@ mod tests {
     }
     #[test]
     fn sealed_reference_has_no_model_value() {
-        let set = json!({"id":"set","runs":[{"number":4,"metrics":{"Q":{"value":-1.25,"unit":"W","status":"available"}}}]});
+        let set = json!({"id":"set","runs":[{"number":4,"metrics":{
+            "Q":{"value":-1.25,"unit":"W","status":"available"},
+            "U":{"value":817.3,"unit":"W/(m2 K)","status":"available"},
+            "UA":{"value":112.4,"unit":"W/K","status":"available"},
+            "h_v_A":{"value":310085.0,"unit":"W/(m3 K)","status":"available"}
+        }}]});
         let sets = HashMap::from([(3, set)]);
         let mut message = json!({"text":"999 W","segments":[{"text":"结果 "},{"reference":{"seq":3,"column":0,"metric":"Q","fact_set_id":"set"}}]});
         assert_eq!(
             quoted(&message, &sets, 4).unwrap(),
             "结果 〔#4 · Q -1.25 W〕"
         );
+        // P2-E01: H30 units containing '/' (W/(m2 K), W/K, W/(m3 K)) pass cleanly while raw paths stay hidden.
+        let h30_msg = json!({"text":"","segments":[
+            {"text":"传热系数 "},{"reference":{"seq":3,"column":0,"metric":"U","fact_set_id":"set"}},
+            {"text":"，热导 "},{"reference":{"seq":3,"column":0,"metric":"UA","fact_set_id":"set"}},
+            {"text":"，体积换热 "},{"reference":{"seq":3,"column":0,"metric":"h_v_A","fact_set_id":"set"}}
+        ]});
+        let rendered = quoted(&h30_msg, &sets, 4).unwrap();
+        assert!(rendered.contains("〔#4 · U 817.3 W/(m2 K)〕"));
+        assert!(rendered.contains("〔#4 · UA 112.4 W/K〕"));
+        assert!(rendered.contains("〔#4 · h_v_A 310085.0 W/(m3 K)〕"));
+        let bad_raw = json!({"text":"","segments":[
+            {"text":"路径 /tmp/secret "},{"reference":{"seq":3,"column":0,"metric":"U","fact_set_id":"set"}}
+        ]});
+        assert_eq!(quoted(&bad_raw, &sets, 4).unwrap(), HIDDEN);
         assert!(quoted(&message, &sets, 3).is_err());
         message["segments"][1]["reference"]["fact_set_id"] = json!("other");
         assert!(quoted(&message, &sets, 4).is_err());

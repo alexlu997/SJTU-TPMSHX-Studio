@@ -2,8 +2,8 @@ import {memo,useLayoutEffect,useRef,useState} from 'react'
 import {GitCompare,Sparkles} from 'lucide-react'
 import {call} from '../bridge'
 import {fluidNames} from '../data'
-import {formatMetric,metricName} from './FactLink'
-import {computePec,qualified,resolveFact,sealed,trendKeys,usable,verifiedPoints,
+import {formatMetric,h30MetricKeys,h30MetricName,metricName} from './FactLink'
+import {computePec,isCrossFlowDirs,qualified,resolveFact,sealed,trendKeys,usable,verifiedPoints,
   type Axis,type ChartChoice,type FactRef,type FactSet,type InspectSweep,type Plot,type SweepView,type Trend,type VerifiedSample} from './protocol'
 import type {Flow} from './useReport'
 
@@ -136,6 +136,12 @@ const Graphic=memo(function Graphic({view,plot,selected,pick}:{view:SweepView;pl
   </figure>
 })
 
+export function orderComparePoints(points:ReturnType<typeof verifiedPoints>,compare:number[],activeBase?:ReturnType<typeof verifiedPoints>[number]){
+  const selectedPoints=points.filter(p=>compare.includes(p.index))
+  return activeBase&&selectedPoints.some(p=>p.index===activeBase.index)
+    ?[activeBase,...selectedPoints.filter(p=>p.index!==activeBase.index)]
+    :selectedPoints
+}
 export function SweepCharts({view,preferences,sources,focus,inspect,disabled,canChat,flow,retry}:Props){
   const {sweep_id}=view.key
   const points=verifiedPoints(view)
@@ -149,6 +155,10 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
   const preservedBase=pecBase===undefined?undefined:sameSamples(previous.current,view,[pecBase])[0]
   const activeBase=points.find(p=>p.index===preservedBase)??points[0]
   const hasH30=points.some(p=>p.sample.engineering_metrics&&Object.keys(p.sample.engineering_metrics).length>0)
+  const hasCrossFlow=points.some(p=>{
+    const r=sources.find(s=>s.id===p.sample.source.fact_set_id)?.runs[0]
+    return isCrossFlowDirs(r?.ports?.A?.dir,r?.ports?.B?.dir)
+  })
   useLayoutEffect(()=>{
     if(view===previous.current)return
     previous.current=view
@@ -186,7 +196,8 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
   }
   async function comparePoints(){
     if(disabled||saving||compare.length<2||compare.length>4)return
-    const references=points.filter(p=>compare.includes(p.index)).map(p=>{
+    const ordered=orderComparePoints(points,compare,activeBase)
+    const references=ordered.map(p=>{
       const set=sources.find(s=>s.id===p.sample.source.fact_set_id)!
       return sealed(set.runs[0])
     })
@@ -242,7 +253,11 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
                 <p>来源记录 {s.source.seq} · 第 1 列</p>
                 {['u_A','u_B','T_in_A','T_in_B','P_in_A','P_in_B','energy_imbalance_rel'].map(metric=>{
                   const m=resolveFact(source,{...s.source,metric})
-                  return m&&<p key={metric} tabIndex={-1} id={'fact-'+s.source.seq+'-0-'+metric}>{metricName[metric]} {formatMetric(m)}</p>
+                  return m&&<p key={metric} tabIndex={-1} id={'fact-'+s.source.seq+'-0-'+metric}>{metricName[metric]} {formatMetric(m,metric)}</p>
+                })}
+                {h30MetricKeys.map(metric=>{
+                  const m=resolveFact(source,{...s.source,metric})
+                  return m&&<p key={metric} tabIndex={-1} id={'fact-'+s.source.seq+'-0-'+metric}>{h30MetricName[metric]} {formatMetric(m,metric)}</p>
                 })}
                 {s.changed_factors.map((v,i)=><p key={i}>{v}</p>)}
               </details>
@@ -260,12 +275,12 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
             {points.map(p=><option key={p.index} value={p.index}>第 {p.index+1} 点 · #{p.sample.number} ({parameter(p.sample)})</option>)}
           </select>
         </label>
-        <small>PEC = (Nu / Nu₀) / (fD / fD₀)^(1/3)，实时按所选基准点重算</small>
+        <small>PEC = (Nu / Nu₀) / (fD / fD₀)^(1/3)，实时按所选基准点重算{hasCrossFlow?'；叉流按逆流端差计算，未作叉流修正':''}</small>
       </div>
       <div className="rp-sweep-table-wrap">
         <table className="rp-sweep-table" aria-label="扫描工程指标与 PEC">
           <thead><tr>
-            <th scope="col">点位</th><th scope="col">LMTD</th><th scope="col">U</th><th scope="col">ε</th><th scope="col">NTU</th>
+            <th scope="col">点位</th><th scope="col">LMTD</th><th scope="col">UA</th><th scope="col">U</th><th scope="col">ε</th><th scope="col">NTU</th>
             <th scope="col">Nu A / B</th><th scope="col">Re A / B</th><th scope="col">fD A / B</th><th scope="col">fF A / B</th>
             <th scope="col">PEC A</th><th scope="col">PEC B</th>
           </tr></thead>
@@ -278,6 +293,7 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
             return <tr key={index} data-pec-sweep-row={index} data-selected={isBase}>
               <th scope="row">{index+1} · {parameter(s)}{isBase&&' (基准)'}</th>
               <td>{em?.LMTD?.status==='available'?formatMetric(em.LMTD,'LMTD'):'—'}</td>
+              <td>{em?.UA?.status==='available'?formatMetric(em.UA,'UA'):'—'}</td>
               <td>{em?.U?.status==='available'?formatMetric(em.U,'U'):'—'}</td>
               <td>{em?.effectiveness?.status==='available'?formatMetric(em.effectiveness,'effectiveness'):'—'}</td>
               <td>{em?.NTU?.status==='available'?formatMetric(em.NTU,'NTU'):'—'}</td>

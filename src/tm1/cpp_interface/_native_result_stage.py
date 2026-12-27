@@ -192,6 +192,12 @@ class _Evidence:
                     required=[(self.text(r['group']), self.text(r['side']), [self.text(k) for k in r['source']]) for r in value['required']],
                     scope_notes=[self.text(i) for i in value['scope_notes']])
     def engineering(self, value):
+        if not isinstance(value, Mapping):
+            raise TypeError('engineering_evidence must be a mapping')
+        version = _read(value, 'version', '')
+        version_out = version if isinstance(version, str) else ''
+        dim_raw = _read(value, 'dimension', 0)
+        dim_out = dim_raw if type(dim_raw) is int else 0
         sides_in = _read(value, 'sides', None)
         sides_out = {}
         if isinstance(sides_in, Mapping):
@@ -212,13 +218,15 @@ class _Evidence:
                     continue
                 if not isinstance(row, Mapping):
                     raise TypeError(f'engineering_evidence.sides.{s} must be a mapping')
-                packed = {'direction': self.integer(_read(row, 'direction', -1))}
+                dir_raw = _read(row, 'direction', None)
+                packed = {'direction': dir_raw if type(dir_raw) is int else -1}
                 for k in num_keys:
                     packed[k] = self.number(_read(row, k, None))
-                packed['ref_properties_valid'] = bool(_read(row, 'ref_properties_valid', False))
-                packed['max_enthalpy_valid'] = bool(_read(row, 'max_enthalpy_valid', False))
+                for flag_key in ('ref_properties_valid', 'max_enthalpy_valid'):
+                    flag_raw = _read(row, flag_key, None)
+                    packed[flag_key] = flag_raw if isinstance(flag_raw, bool) else None
                 sides_out[s] = packed
-        return dict(dimension=self.integer(_read(value, 'dimension', 0)), sides=sides_out)
+        return dict(version=version_out, dimension=dim_out, sides=sides_out)
     def pack(self, result, query, declaration_dimension, raw_field_names, gate_names):
         meta, flux = result.metadata, result.boundary_fluxes
         out = dict(result_id=_text(result.result_id), applicability=self.convert(meta.get('applicability_evidence'), self.applicability))

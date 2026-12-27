@@ -12,7 +12,7 @@ globalThis.window=new EventTarget()
 after(()=>{delete globalThis.window;return server.close()})
 const load=name=>server.ssrLoadModule('/frontend/'+name)
 const {checkView,computePec,evidenceIndex,evidenceKey,project,qualified,sweepChecks,sweepKey,trendKeys,usable,verificationQueue}=await load('report/protocol.ts')
-const {SweepCharts,chartPosition,defaults}=await load('report/SweepCharts.tsx')
+const {SweepCharts,chartPosition,defaults,orderComparePoints}=await load('report/SweepCharts.tsx')
 const {addStep}=await load('report/ToolTrace.tsx')
 const {copiedAnswer,formatMetric}=await load('report/FactLink.tsx')
 const {measureFrame,overCapacity,solveLabel,runningLabel}=await load('computeClient.ts')
@@ -211,19 +211,44 @@ test('H30 metrics format cleanly without percent signs and compute baseline-rela
   const vH30=structuredClone(view)
   const sH30=structuredClone(sets)
   for(let i=0;i<vH30.points.length;i++){
-    const em={LMTD:metric(20+i,'K'),U:metric(150+10*i,'W/(m2 K)'),effectiveness:metric(0.6+0.05*i,'1'),NTU:metric(1.5+0.2*i,'1'),
+    const em={LMTD:metric(20+i,'K'),UA:metric(50+5*i,'W/K'),U:metric(150+10*i,'W/(m2 K)'),effectiveness:metric(0.6+0.05*i,'1'),NTU:metric(1.5+0.2*i,'1'),
+      h_v_A:metric(30000,'W/(m3 K)'),h_v_B:metric(40000,'W/(m3 K)'),h_A_A:metric(400,'W/(m2 K)'),h_A_B:metric(500,'W/(m2 K)'),
       Nu_A:metric(20+5*i,'1'),Nu_B:metric(25,'1'),Re_A:metric(600+100*i,'1'),Re_B:metric(300,'1'),
       f_D_A:metric(1.5+0.2*i,'1'),f_D_B:metric(2.0,'1'),f_F_A:metric((1.5+0.2*i)/4,'1'),f_F_B:metric(0.5,'1')}
     vH30.points[i].sample.engineering_metrics=em
     Object.assign(sH30[i].runs[0].metrics,em)
+    sH30[i].runs[0].ports={A:{dir:0},B:{dir:3}}
   }
   const checked=checkView(vH30,key,3,plan,approved,sH30)
   const html=renderToStaticMarkup(createElement(SweepCharts,{view:checked,flow:{},sources:sH30,preferences:new Map([['batch',{mode:'trend',metric:'Q',side:'A'}]])}))
   assert.match(html,/工程性能指标（H30）与相对基准 PEC/)
   assert.match(html,/data-pec-baseline/)
   assert.equal(html.match(/data-pec-sweep-row=/g).length,4)
-  // Tampered engineering_metrics must trigger conflict in checkView.
-  const badH30=structuredClone(vH30)
-  badH30.points[0].sample.engineering_metrics.Nu_A.value=999
-  assert.throws(()=>checkView(badH30,key,3,plan,approved,sH30),/冲突/)
+  // P2-F02: focusable fact targets exist for all H30 metrics including Nu_A, UA, h_v_A, h_A_A.
+  assert.match(html,/id="fact-10-0-Nu_A"/)
+  assert.match(html,/id="fact-10-0-UA"/)
+  assert.match(html,/id="fact-10-0-h_v_A"/)
+  assert.match(html,/id="fact-10-0-h_A_A"/)
+  // P2-N02: cross-flow basis note appears for dir 0/3 runs.
+  assert.match(html,/叉流按逆流端差计算，未作叉流修正/)
+  // P2-F03: selected PEC baseline is placed first when included in compare selection.
+  const pts=checked.points.filter(p=>p.status==='verified')
+  assert.deepEqual(orderComparePoints(pts,[pts[0].index,pts[2].index],pts[2]).map(p=>p.index),[pts[2].index,pts[0].index])
+  assert.deepEqual(orderComparePoints(pts,[pts[0].index,pts[1].index],pts[2]).map(p=>p.index),[pts[0].index,pts[1].index])
+  // P2-F01: tampered, omitted, emptied, or extra engineering_metrics must trigger conflict in checkView.
+  const badVal=structuredClone(vH30)
+  badVal.points[0].sample.engineering_metrics.Nu_A.value=999
+  assert.throws(()=>checkView(badVal,key,3,plan,approved,sH30),/冲突/)
+  const missingKey=structuredClone(vH30)
+  delete missingKey.points[0].sample.engineering_metrics.Nu_A
+  assert.throws(()=>checkView(missingKey,key,3,plan,approved,sH30),/冲突/)
+  const emptyObj=structuredClone(vH30)
+  emptyObj.points[0].sample.engineering_metrics={}
+  assert.throws(()=>checkView(emptyObj,key,3,plan,approved,sH30),/冲突/)
+  const omittedObj=structuredClone(vH30)
+  delete omittedObj.points[0].sample.engineering_metrics
+  assert.throws(()=>checkView(omittedObj,key,3,plan,approved,sH30),/冲突/)
+  const extraPec=structuredClone(vH30)
+  extraPec.points[0].sample.engineering_metrics.PEC_A=metric(1.1,'1')
+  assert.throws(()=>checkView(extraPec,key,3,plan,approved,sH30),/冲突/)
 })

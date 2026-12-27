@@ -573,11 +573,7 @@ fn fact_key(key: &str) -> bool {
         && seq.bytes().all(|b| b.is_ascii_digit())
         && seq.parse::<u64>().is_ok_and(|n| n > 0)
         && matches!(column, "1" | "2" | "3" | "4")
-        && (super::comparison::METRICS.contains(&metric)
-            || matches!(
-                metric,
-                "u_A" | "u_B" | "T_in_A" | "T_in_B" | "P_in_A" | "P_in_B"
-            ))
+        && super::claims::is_allowed_fact_metric(metric)
 }
 
 pub fn scrub_echo(reply: &str, active: Option<&MemorySnapshot>) -> String {

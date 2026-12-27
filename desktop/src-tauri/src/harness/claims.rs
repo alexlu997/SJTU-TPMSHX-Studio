@@ -12,6 +12,14 @@ pub struct Claims(HashMap<String, Value>);
 pub fn alias_for(seq: u64, column: usize) -> String {
     format!("r{seq}c{}", column + 1)
 }
+pub fn is_allowed_fact_metric(key: &str) -> bool {
+    METRICS.contains(&key)
+        || H30_METRICS.contains(&key)
+        || matches!(
+            key,
+            "u_A" | "u_B" | "T_in_A" | "T_in_B" | "P_in_A" | "P_in_B"
+        )
+}
 pub fn metric(run: &Value, key: &str) -> Option<Value> {
     if METRICS.contains(&key) || H30_METRICS.contains(&key) {
         let m = &run["metrics"][key];

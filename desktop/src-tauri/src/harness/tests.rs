@@ -4309,3 +4309,95 @@ fn deleting_inactive_provider_key_preserves_active_provider() {
     assert!(state.find("deepseek").unwrap().credential_id.is_none());
     assert!(state.find("openai").unwrap().credential_id.is_some());
 }
+
+#[test]
+fn legacy_v01_multi_run_journal_and_h30_anchor_protection() {
+    use crate::harness::{comparison, memory};
+    let make_run = |num: u64, jid: &str, q: f64| {
+        json!({
+            "format": "RunFacts/v1",
+            "job_id": jid,
+            "result_id": uuid().unwrap(),
+            "case_id": uuid().unwrap(),
+            "root_job_id": jid,
+            "attempt_no": 1,
+            "metrics_sha256": "a".repeat(64),
+            "build_sha256": "b".repeat(64),
+            "config_sha256": format!("{:064x}", num),
+            "axes_sha256": "c".repeat(64),
+            "geometry": {"tpms": "Gyroid", "L_cell_mm": 6.0, "t_wall_mm": 0.6},
+            "ports": {"A": {"dir": 0}, "B": {"dir": 3}},
+            "settings_sha256": "d".repeat(64),
+            "result_sha256": "e".repeat(64),
+            "number": num,
+            "label": format!("算例 #{num}"),
+            "row_version": 1,
+            "state": "completed",
+            "topology": "Gyroid",
+            "dimension": 3,
+            "actual_shape": [10, 6, 6],
+            "requested_shape": [10, 6, 6],
+            "cell_count": 360,
+            "inlets": {
+                "A": {"type": "air", "T_in_K": 360.0, "P_in_Pa": 101325.0, "u_mps": 10.0, "control": "velocity", "mass_flow_kg_s": null},
+                "B": {"type": "water", "T_in_K": 300.0, "P_in_Pa": 150000.0, "u_mps": 0.2, "control": "velocity", "mass_flow_kg_s": null}
+            },
+            "metrics": {
+                "Q": {"value": q, "unit": "W", "status": "available"},
+                "dP_A": {"value": 100.0, "unit": "Pa", "status": "available"},
+                "dP_B": {"value": 50.0, "unit": "Pa", "status": "available"},
+                "T_out_A": {"value": 340.0, "unit": "K", "status": "available"},
+                "T_out_B": {"value": 310.0, "unit": "K", "status": "available"},
+                "energy_imbalance_rel": {"value": 1e-6, "unit": "1", "status": "available"}
+            },
+            "converged": true,
+            "physics_ok": true,
+            "applicability_ok": true,
+            "eligibility": "eligible",
+            "diagnostics": [],
+            "nu_only_applicability": false,
+            "reasons": []
+        })
+    };
+    let r1 = make_run(1, "11111111-1111-4111-8111-111111111111", 100.0);
+    let r2 = make_run(2, "22222222-2222-4222-8222-222222222222", 120.0);
+    // P1-R01: legacy runs without H30 produce the exact 6-field Comparison/v1 object (no engineering_rows or pec).
+    let cmp = comparison::compare(&[r1.clone(), r2.clone()]).unwrap();
+    assert!(cmp.get("engineering_rows").is_none());
+    assert!(cmp.get("pec").is_none());
+    let root = paths().v1.join(format!("legacy-cmp-{}", uuid().unwrap()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut row = journal::create(&root).unwrap();
+    let set = document::record(
+        &root,
+        &mut row,
+        vec![r1.clone(), r2.clone()],
+        "compare_runs",
+    )
+    .unwrap();
+    assert!(set["comparison"].get("engineering_rows").is_none());
+    let reopened = journal::open_latest(&root, &row.id).unwrap();
+    assert_eq!(reopened.events.len(), 2);
+    let decoded = journal::data(&reopened.events[1]).unwrap();
+    assert_eq!(decoded["id"], set["id"]);
+    assert!(document::validate(&row.id, 2, &decoded).is_ok());
+    // Tampering a metric value must still be rejected by document::validate.
+    let mut tampered = decoded.clone();
+    tampered["runs"][0]["metrics"]["Q"]["value"] = json!(999.0);
+    assert!(document::validate(&row.id, 2, &tampered).is_err());
+    // Mixing legacy + H30 adds engineering_rows and pec cleanly.
+    let mut r2_h30 = r2;
+    r2_h30["metrics"]["Nu_A"] = json!({"value": 25.0, "unit": "1", "status": "available"});
+    let mixed = comparison::compare(&[r1, r2_h30]).unwrap();
+    assert!(mixed["engineering_rows"].is_array());
+    assert!(mixed["pec"]["A"].is_array());
+    // P2-A01: static instructions list H30 keys, and preference scrubbing preserves H30 [[fact:...]] anchors.
+    assert!(context::STATIC_INSTRUCTIONS.contains("LMTD"));
+    assert!(context::STATIC_INSTRUCTIONS.contains("Nu_A/B"));
+    let snap = context::MemorySnapshot {
+        content: "重点关注 Nu_A 与 LMTD 指标".into(),
+    };
+    let scrubbed = memory::scrub_echo("结果 [[fact:r2c1:Nu_A]] 与 [[fact:r2c1:LMTD]]", Some(&snap));
+    assert!(scrubbed.contains("[[fact:r2c1:Nu_A]]"));
+    assert!(scrubbed.contains("[[fact:r2c1:LMTD]]"));
+}

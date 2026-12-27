@@ -7,7 +7,7 @@ import {ArrowUpRight,CircleCheck,TriangleAlert} from 'lucide-react'
 import {call,connection,historyBatch} from '../bridge'
 import type {Job,Metric} from '../data'
 import type {Entry,Page} from '../workbench/historyState'
-import {checkFacts,reference,sealed,verdict,type EvidenceRun,type Facts,type Binding} from './protocol'
+import {checkFacts,isCrossFlowDirs,reference,sealed,verdict,type EvidenceRun,type Facts,type Binding} from './protocol'
 import {formatMetric,h30MetricKeys,h30MetricName,isH30Metric} from './FactLink'
 import {displayGate} from '../diagnostics'
 import {Diagnostics} from '../DiagnosticSummary'
@@ -144,7 +144,9 @@ export function Result({binding,job,view,control,entries,proof,evidence,focus,se
       <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-P_in_A':undefined}><span>A 入口压力</span><strong>{pressure(proof.inlets.A.P_in_Pa)}</strong></div>
       <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-P_in_B':undefined}><span>B 入口压力</span><strong>{pressure(proof.inlets.B.P_in_Pa)}</strong></div>
     </div>}
-    {showH30&&h30MetricKeys.some(k=>k in m)&&<div className="rp-facts rp-h30-grid">
+    {showH30&&h30MetricKeys.some(k=>k in m)&&<>
+      {isCrossFlowDirs(proof?.ports?.A?.dir,proof?.ports?.B?.dir)&&<p className="h30-basis-note">叉流按逆流端差计算，未作叉流修正（LMTD、UA、U、NTU 均为逆流基准表观值）。</p>}
+      <div className="rp-facts rp-h30-grid">
       {h30MetricKeys.map(k=>{
         const v=m[k]
         if(!v)return null
@@ -153,7 +155,7 @@ export function Result({binding,job,view,control,entries,proof,evidence,focus,se
           <strong title={v.value==null?undefined:v.value+' '+v.unit}>{formatMetric(v,k)}</strong>
         </div>
       })}
-    </div>}
+    </div></>}
     <div className="rp-grid-summary">实际网格　<strong>{f.actual_shape.join(' × ')}</strong>
       <span className="rp-checks">{([['收敛',f.converged],['物理',f.physics_ok],['适用范围',gate.applicability]] as const)
         .map(([name,v])=><span key={name} className={v?'badge green':'badge warn'}>

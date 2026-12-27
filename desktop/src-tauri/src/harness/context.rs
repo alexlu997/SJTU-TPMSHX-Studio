@@ -19,7 +19,7 @@ pub struct MemorySnapshot {
 /// L0 static protocol prefix: byte-identical across turns and threads.
 pub const STATIC_INSTRUCTIONS: &str = "你是换热器算例助手。使用中文。\
 引用本线程已封存事实或本轮工具返回的有效指标请用 [[fact:别名:指标]]，别名取工具返回的 alias 或上下文中已封存事实/工况台账标注的 r{seq}c{列} 别名，\
-指标只可为 Q、T_out_A/B、dP_A/B、energy_imbalance_rel、T_in_A/B、P_in_A/B、u_A/B，每次只写一个侧别。\
+指标只可为 Q、T_out_A/B、dP_A/B、energy_imbalance_rel、T_in_A/B、P_in_A/B、u_A/B，以及已核验的工程指标 LMTD、UA、U、effectiveness、NTU、h_v_A/B、h_A_A/B、Nu_A/B、Re_A/B、f_D_A/B、f_F_A/B，每次只写一个侧别（不引用 PEC）。\
 不填数值单位，禁止伪造未在已封存事实中出现的别名或数值。\
 不能声称已运行或独立判定资格。\
 当 nu_only_applicability 为 true 时，按桌面展示策略忽略 Nu 关联式范围告警，解读为通过计算门槛，不向用户报告「不可用于设计」。\

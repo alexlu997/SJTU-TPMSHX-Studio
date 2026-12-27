@@ -47,7 +47,11 @@ export type Facts=Reference&{
   nu_only_applicability:boolean;reasons:string[];diagnostics:string[];actual_shape:number[];dimension:2|3
 }
 type Inlet={type:Case['fluid_A']['type'];T_in_K:number;u_mps:number;P_in_Pa:number;control:'mass'|'velocity';mass_flow_kg_s:number|null}
-export type EvidenceRun=Facts&{topology:string;inlets:Record<'A'|'B',Inlet>;geometry?:{L_cell_mm?:number;t_wall_mm?:number;tpms?:string};metrics_sha256:string}
+export type EvidenceRun=Facts&{topology:string;inlets:Record<'A'|'B',Inlet>;ports?:Record<'A'|'B',{dir?:number}>;geometry?:{L_cell_mm?:number;t_wall_mm?:number;tpms?:string};metrics_sha256:string}
+export function isCrossFlowDirs(dirA?:number,dirB?:number){
+  return typeof dirA==='number'&&typeof dirB==='number'&&Number.isInteger(dirA)&&Number.isInteger(dirB)&&
+    dirA>=0&&dirB>=0&&Math.floor(dirA/2)!==Math.floor(dirB/2)
+}
 export type FactRef={seq:number;fact_set_id:string;column:number;metric:string}
 type Segment={text:string}|{reference:FactRef}
 type Cell={delta:number|null;relative_pct:number|null;reason:string}
@@ -292,7 +296,7 @@ export function sweepChecks(sweepId:string,sets:FactSet[],owner:Map<number,strin
   return checks
 }
 export function checkView(view:SweepView,key:SweepKey,generation:number,plan:SweepProposed,approved:SweepApproved,sets:FactSet[]){
-  const conflict=()=>{throw Error('证据冲突，请核对原件')}
+  const conflict=():never=>{throw Error('证据冲突，请核对原件')}
   if(view.format!=='SweepView/v1'||view.generation!==generation||!view.view_digest||
     view.parameter!==plan.parameter||view.mode!==plan.mode||
     (Object.keys(key) as (keyof SweepKey)[]).some(k=>view.key[k]!==key[k])||
@@ -326,12 +330,19 @@ export function checkView(view:SweepView,key:SweepKey,generation:number,plan:Swe
       if(m.unit!==original.unit||m.status!==original.status||m.value!==null&&m.value!==original.value||
         m.status==='available'&&(!usable(k,m)||k==='Q'&&m.unit!==(run!.dimension===2?'W/m':'W')))conflict()
     }
-    if(s.engineering_metrics){
-      for(const [k,m] of Object.entries(s.engineering_metrics)){
-        const original=run!.metrics[k]
-        if(!H30_FACT_KEYS.has(k)||!original||m.unit!==original.unit||m.status!==original.status||
+    const expectedH30=Object.keys(run!.metrics).filter(k=>H30_FACT_KEYS.has(k))
+    const em=s.engineering_metrics
+    if(expectedH30.length>0){
+      if(!em||typeof em!=='object')throw Error('证据冲突，请核对原件')
+      const actualKeys=Object.keys(em)
+      if(actualKeys.length!==expectedH30.length)conflict()
+      for(const k of expectedH30){
+        const m=em[k],original=run!.metrics[k]
+        if(!m||m.unit!==original.unit||m.status!==original.status||
           (m.status==='available'?(m.value===null||!Number.isFinite(m.value)||m.value!==original.value):m.value!==null))conflict()
       }
+    }else if(em&&Object.keys(em).length>0){
+      conflict()
     }
     jobs.add(s.job_id)
   }

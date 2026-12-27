@@ -353,6 +353,7 @@
 .fact-toggles {display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .rp-h30-grid {border-top:0;padding-top:8px;font-variant-numeric:tabular-nums}
 .rp-h30-grid strong {font-size:15px}
+.h30-basis-note {margin:6px 0 0;font-size:12px;line-height:1.4;color:var(--text-muted)}
 .comparison .pec-row th {color:var(--text-primary);font-weight:600}
 .comparison .pec-row td,.comparison .h30-compare-row td,.rp-sweep-h30 td {font-variant-numeric:tabular-nums}
 .comparison .pec-gain,.rp-sweep-h30 .pec-gain {color:var(--ok);font-weight:600}

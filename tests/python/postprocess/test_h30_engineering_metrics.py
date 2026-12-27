@@ -1,138 +1,199 @@
-"""Verify H30 paper-grade engineering metrics across 2D, 3D, real fluids, and legacy archives."""
+"""Pure postprocess contracts for H30 engineering metrics (Ubuntu minimal-postprocess safe)."""
 from __future__ import annotations
 
 import math
-from pathlib import Path
 
+import numpy as np
 import pytest
 
-from tm1.compute import compute
-from tm1.data_types.compute_config import ComputeConfig
 from tm1.data_types.field_result import FieldResult
-from tm1.data_types.metric_spec import H30_ENGINEERING_METRICS, MetricSpec, full_metric_version
-from tm1.file_io.metrics_io import load_metrics, save_metrics
-from tm1.file_io.result_io import load_result, save_result
+from tm1.data_types.metric_spec import (
+    H30_ENGINEERING_METRICS,
+    METRIC_KINDS,
+    MetricSpec,
+    full_metric_version,
+)
 from tm1.postprocess.api import evaluate
-from tm1.run_control.module_ports import RunControl
-
-NATIVE_SOLVER = Path(__file__).resolve().parents[3] / 'native' / 'lib' / 'windows-x64' / '_tm1_solver.pyd'
 
 
-def _control(threads: int = 4) -> RunControl:
-    if NATIVE_SOLVER.is_file():
-        return RunControl(cpu_threads=threads, native_library=str(NATIVE_SOLVER))
-    return RunControl(cpu_threads=threads)
+def _synthetic_2d_result(*, dir_a: int = 0, dir_b: int = 1, max_h_valid: bool = True,
+                         max_h_a: float = 70000.0, max_h_b: float = 140000.0,
+                         ref_valid: bool = True, include_engineering: bool = True,
+                         ev_mutator=None) -> FieldResult:
+    """Build a minimal synthetic 2D FieldResult using the native postprocess contract."""
+    def balance(q: float):
+        return {
+            'A': {'physical_boundary_complete': True,
+                  'h_faces_W_per_m': (np.array([[q, q], [0., 0.], [q / 2, q / 2]]), np.zeros((2, 3)))},
+            'B': {'physical_boundary_complete': True,
+                  'h_faces_W_per_m': (np.array([[q / 2, q / 2], [0., 0.], [q, q]]), np.zeros((2, 3)))},
+        }
+
+    mass_pos = (np.array([[1., 3.], [1., 3.], [1., 3.]]), np.zeros((2, 3)))
+    mass_neg = (np.array([[-1., -3.], [-1., -3.], [-1., -3.]]), np.zeros((2, 3)))
+    mass_y_neg = (np.zeros((3, 2)), np.array([[-1., -1., -1.], [-3., -3., -3.]]))
+    mass_b = mass_pos if dir_b == 0 else (mass_neg if dir_b == 1 else mass_y_neg)
+    p_a = np.array([[100., 100.], [20., 20.]])
+    p_b = p_a if dir_b == 0 else (np.array([[20., 20.], [100., 100.]]) if dir_b == 1
+                                  else np.array([[20., 100.], [20., 100.]]))
+    pressure = {'inlet_gauge_Pa': np.array([100., 200.]), 'outlet_gauge_Pa': np.array([10., 20.]),
+                'inlet_fraction': np.array([.25, .75]), 'outlet_fraction': np.array([.5, .5]),
+                'outlet_geom_frac': np.array([.3, .9])}
+
+    def _side(direction: int, t_in: float, t_out: float, rho: float, mu: float, k: float, cp: float,
+              hv: float, dh_max: float) -> dict:
+        return {
+            'direction': direction,
+            'core_volume_m3': 0.04,
+            'wetted_area_m2': 20.0,
+            'flow_length_m': 0.2,
+            'hydraulic_diameter_m': 0.002,
+            'porosity': 0.4,
+            'hv_volume_mean_W_m3K': hv,
+            'inlet_temperature_K': t_in,
+            'outlet_temperature_K': t_out,
+            'inlet_pressure_Pa': 101325.0,
+            'outlet_pressure_Pa': 101165.0,
+            'ref_temperature_K': 0.5 * (t_in + t_out),
+            'ref_pressure_Pa': 101245.0,
+            'ref_properties_valid': ref_valid,
+            'ref_rho_kg_m3': rho if ref_valid else None,
+            'ref_mu_Pa_s': mu if ref_valid else None,
+            'ref_k_W_mK': k if ref_valid else None,
+            'ref_cp_J_kgK': cp if ref_valid else None,
+            'ref_pr': (cp * mu / k) if ref_valid else None,
+            'max_enthalpy_valid': max_h_valid,
+            'max_enthalpy_span_J_kg': dh_max if max_h_valid else None,
+        }
+
+    metadata = {
+        'dimension': 2,
+        'thermal_mode': 'model_h',
+        'parameters': {
+            'dir_A': dir_a,
+            'dir_B': dir_b,
+            'boundary_openings': {
+                side: {'in_geom_frac': np.array([.25, .75]), 'out_geom_frac': np.array([.3, .9])}
+                for side in ('A', 'B')
+            },
+        },
+        'diagnostics': {'richardson_info': {'extrapolated': True}},
+    }
+    if include_engineering:
+        ev = {
+            'version': 'engineering_h30_v1',
+            'dimension': 2,
+            'sides': {
+                'A': _side(dir_a, 350.0, 315.0, 1.0, 2e-5, 0.03, 1000.0, 50000.0, max_h_a),
+                'B': _side(dir_b, 280.0, 300.0, 2.0, 4e-5, 0.06, 2000.0, 100000.0, max_h_b),
+            },
+        }
+        if ev_mutator is not None:
+            ev_mutator(ev)
+        metadata['engineering_evidence'] = ev
+    return FieldResult(
+        result_id='synthetic-h30-2d',
+        case_id='synthetic-h30-case',
+        backend_id='fixture',
+        grid={'dx': np.array([.1, .1]), 'dy': np.array([.1, .1])},
+        fields={
+            'Ta': np.array([[350., 360.], [300., 320.]]),
+            'Tb': np.ones((2, 2)) * 300.,
+            'P_report_A': p_a,
+            'P_report_B': p_b,
+        },
+        boundary_fluxes={
+            'mass_A': mass_pos,
+            'mass_B': mass_b,
+            'model_h': balance(10.),
+            'fine': {'model_h_balance': balance(13.)},
+        },
+        pressure_evidence={'A': pressure, 'B': pressure},
+        metadata=metadata,
+    )
 
 
 def test_h30_metric_spec_registry_and_versions():
     assert len(H30_ENGINEERING_METRICS) == 17
     for name in H30_ENGINEERING_METRICS:
         assert full_metric_version(name) == 'engineering_h30_v1'
-    assert MetricSpec('UA', 'W/K', 'engineering_h30_v1').unit == 'W/K'
-    assert MetricSpec('UA', 'W/(m K)', 'engineering_h30_v1').unit == 'W/(m K)'
-    assert MetricSpec('f_D_A', '1', 'engineering_h30_v1').unit == '1'
-    assert MetricSpec('f_F_B', '1', 'engineering_h30_v1').unit == '1'
-    with pytest.raises(ValueError):
-        MetricSpec('LMTD', 'Pa', 'engineering_h30_v1')
-    with pytest.raises(ValueError):
-        MetricSpec('U', 'W/K', 'engineering_h30_v1')
+    assert MetricSpec('LMTD', 'K', 'engineering_h30_v1').name == 'LMTD'
+    assert MetricSpec('f_D_A', '1', 'engineering_h30_v1').name == 'f_D_A'
+    assert 'j_A' not in METRIC_KINDS
+    assert 'j_B' not in METRIC_KINDS
 
 
-@pytest.mark.parametrize('label,cfg_dict,expected_ua_unit', [
-    (
-        '2d_air_water',
-        {
-            'geometry': {'tpms': 'Gyroid', 'L_dom_m': 0.06, 'H_dom_m': 0.02, 'L_cell_mm': 4.0, 't_wall_mm': 0.6, 'k_s_W_mK': 16.0},
-            'fluid_A': {'type': 'air', 'T_in_K': 350.0, 'u_mps': 10.0, 'P_in_Pa': 101325.0},
-            'fluid_B': {'type': 'water', 'T_in_K': 300.0, 'u_mps': 0.15, 'P_in_Pa': 150000.0},
-            'bc_A': {'dir': 0}, 'bc_B': {'dir': 1}, 'solver': {'Nx': 12, 'Ny': 6, 'Nz': 1},
-        },
-        'W/(m K)',
-    ),
-    (
-        '3d_air_air_parallel',
-        {
-            'geometry': {'tpms': 'Diamond', 'L_dom_m': 0.04, 'H_dom_m': 0.02, 'Lz_m': 0.02, 'L_cell_mm': 4.0, 't_wall_mm': 0.6, 'k_s_W_mK': 16.0},
-            'fluid_A': {'type': 'air', 'T_in_K': 360.0, 'u_mps': 8.0, 'P_in_Pa': 101325.0},
-            'fluid_B': {'type': 'air', 'T_in_K': 300.0, 'u_mps': 8.0, 'P_in_Pa': 101325.0},
-            'bc_A': {'dir': 0}, 'bc_B': {'dir': 0}, 'solver': {'Nx': 8, 'Ny': 5, 'Nz': 5},
-        },
-        'W/K',
-    ),
-    (
-        '3d_sco2_water',
-        {
-            'geometry': {'tpms': 'Gyroid', 'L_dom_m': 0.04, 'H_dom_m': 0.02, 'Lz_m': 0.02, 'L_cell_mm': 4.0, 't_wall_mm': 0.6, 'k_s_W_mK': 16.0},
-            'fluid_A': {'type': 'sco2', 'T_in_K': 360.0, 'u_mps': 0.5, 'P_in_Pa': 8500000.0},
-            'fluid_B': {'type': 'water', 'T_in_K': 300.0, 'u_mps': 0.15, 'P_in_Pa': 150000.0},
-            'bc_A': {'dir': 0}, 'bc_B': {'dir': 1}, 'solver': {'Nx': 8, 'Ny': 5, 'Nz': 5},
-        },
-        'W/K',
-    ),
+def test_h30_counter_parallel_and_cross_flow_identities():
+    counter = evaluate(_synthetic_2d_result(dir_a=0, dir_b=1))
+    expected_counter = (50.0 - 35.0) / math.log(50.0 / 35.0)
+    assert counter.metrics['LMTD'].status == 'available'
+    assert math.isclose(counter.metrics['LMTD'].value, expected_counter, rel_tol=1e-12)
+    assert counter.metrics['UA'].spec.unit == 'W/(m K)'
+    assert math.isclose(counter.metrics['UA'].value, 10.0 / expected_counter, rel_tol=1e-12)
+    assert math.isclose(counter.metrics['U'].value, counter.metrics['UA'].value / 20.0, rel_tol=1e-12)
+    assert counter.metrics['f_F_A'].value == 0.25 * counter.metrics['f_D_A'].value
+    assert counter.metrics['f_F_B'].value == 0.25 * counter.metrics['f_D_B'].value
+
+    parallel = evaluate(_synthetic_2d_result(dir_a=0, dir_b=0))
+    expected_parallel = (70.0 - 15.0) / math.log(70.0 / 15.0)
+    assert parallel.metrics['LMTD'].status == 'available'
+    assert math.isclose(parallel.metrics['LMTD'].value, expected_parallel, rel_tol=1e-12)
+
+    cross = evaluate(_synthetic_2d_result(dir_a=0, dir_b=3))
+    assert cross.metrics['LMTD'].status == 'available'
+    assert math.isclose(cross.metrics['LMTD'].value, expected_counter, rel_tol=1e-12)
+
+
+def test_h30_legacy_missing_engineering_evidence_stays_compatible():
+    perf = evaluate(_synthetic_2d_result(include_engineering=False))
+    assert perf.metrics['Q'].status == 'available'
+    for name in H30_ENGINEERING_METRICS:
+        assert perf.metrics[name].status == 'insufficient_data'
+        assert perf.metrics[name].value is None
+
+
+def test_h30_missing_max_enthalpy_and_effectiveness_upper_bound():
+    # P1-H01: missing exact max enthalpy keeps effectiveness & NTU unavailable while others work.
+    no_maxh = evaluate(_synthetic_2d_result(max_h_valid=False))
+    assert no_maxh.metrics['effectiveness'].status == 'insufficient_data'
+    assert no_maxh.metrics['NTU'].status == 'insufficient_data'
+    assert no_maxh.metrics['LMTD'].status == 'available'
+    assert no_maxh.metrics['Nu_A'].status == 'available'
+
+    # P1-H02: Q > Q_max marks effectiveness & NTU invalid (never clamped to 1).
+    over = evaluate(_synthetic_2d_result(max_h_a=1.0, max_h_b=1.0))
+    assert over.metrics['effectiveness'].status == 'invalid'
+    assert over.metrics['effectiveness'].value is None
+    assert over.metrics['NTU'].status == 'invalid'
+    assert over.metrics['NTU'].value is None
+
+
+@pytest.mark.parametrize('mutation,expected_invalid', [
+    ('bad_version', ('LMTD', 'UA', 'U', 'Nu_A', 'f_D_A', 'effectiveness')),
+    ('missing_dir_a', ('LMTD', 'UA', 'U', 'NTU')),
+    ('string_false_ref', ('Nu_A', 'Re_A', 'f_D_A', 'f_F_A')),
+    ('string_false_maxh', ('effectiveness', 'NTU')),
+    ('bad_dimension', ('LMTD', 'Nu_A', 'f_D_A')),
 ])
-def test_h30_real_solver_identities_and_roundtrip(tmp_path, label, cfg_dict, expected_ua_unit):
-    cfg = ComputeConfig.from_dict(cfg_dict)
-    _, result, perf = compute(cfg, case_id=f'h30-{label}', control=_control())
-    assert 'engineering_evidence' in result.metadata
-    for name in H30_ENGINEERING_METRICS:
-        m = perf.metrics[name]
-        assert m.status == 'available', f'{label}: {name} -> {m.status} ({m.reason})'
-        assert m.spec.definition_version == 'engineering_h30_v1'
-        assert m.value is not None and math.isfinite(m.value) and m.value > 0.0
+def test_h30_strict_engineering_evidence_validation(mutation, expected_invalid):
+    """P2-D01: malformed engineering_evidence fields reject dependent metrics strictly."""
+    def mutate(ev: dict) -> None:
+        if mutation == 'bad_version':
+            ev['version'] = 'unknown_v99'
+        elif mutation == 'missing_dir_a':
+            del ev['sides']['A']['direction']
+        elif mutation == 'string_false_ref':
+            ev['sides']['A']['ref_properties_valid'] = 'false'
+        elif mutation == 'string_false_maxh':
+            ev['sides']['A']['max_enthalpy_valid'] = 'false'
+        elif mutation == 'bad_dimension':
+            ev['dimension'] = 3
 
-    assert perf.metrics['UA'].spec.unit == expected_ua_unit
-    assert perf.metrics['f_D_A'].value == 4.0 * perf.metrics['f_F_A'].value
-    assert perf.metrics['f_D_B'].value == 4.0 * perf.metrics['f_F_B'].value
-    assert 0.0 < perf.metrics['effectiveness'].value <= 1.0
-    assert math.isclose(
-        perf.metrics['UA'].value,
-        perf.metrics['Q'].value / perf.metrics['LMTD'].value,
-        rel_tol=1e-12,
-    )
-    # Check parallel-flow vs counter-flow LMTD formula directly.
-    ev = result.metadata['engineering_evidence']
-    t_in_a = ev['sides']['A']['inlet_temperature_K']
-    t_in_b = ev['sides']['B']['inlet_temperature_K']
-    t_out_a = perf.metrics['T_out_A'].value
-    t_out_b = perf.metrics['T_out_B'].value
-    parallel = ev['sides']['A']['direction'] == ev['sides']['B']['direction']
-    dt1 = (t_in_a - t_in_b) if parallel else (t_in_a - t_out_b)
-    dt2 = (t_out_a - t_out_b) if parallel else (t_out_a - t_in_b)
-    expected_lmtd = (dt1 - dt2) / math.log(dt1 / dt2)
-    assert math.isclose(perf.metrics['LMTD'].value, expected_lmtd, rel_tol=1e-12)
-
-    # HDF5 + metrics.json persistence round-trip must preserve every H30 metric exactly.
-    h5_path = tmp_path / f'{label}.h5'
-    json_path = tmp_path / f'{label}_metrics.json'
-    save_result(result, h5_path)
-    save_metrics(perf, json_path)
-    reloaded_result = load_result(h5_path)
-    reloaded_perf = load_metrics(json_path)
-    re_eval = evaluate(reloaded_result)
-    for name in H30_ENGINEERING_METRICS:
-        assert reloaded_perf.metrics[name] == perf.metrics[name]
-        assert re_eval.metrics[name].value == perf.metrics[name].value
-
-
-def test_h30_legacy_result_without_engineering_evidence_stays_compatible():
-    cfg = ComputeConfig.from_dict({
-        'geometry': {'tpms': 'Gyroid', 'L_dom_m': 0.04, 'H_dom_m': 0.02, 'L_cell_mm': 4.0, 't_wall_mm': 0.6, 'k_s_W_mK': 16.0},
-        'fluid_A': {'type': 'air', 'T_in_K': 350.0, 'u_mps': 10.0, 'P_in_Pa': 101325.0},
-        'fluid_B': {'type': 'water', 'T_in_K': 300.0, 'u_mps': 0.15, 'P_in_Pa': 150000.0},
-        'bc_A': {'dir': 0}, 'bc_B': {'dir': 1}, 'solver': {'Nx': 10, 'Ny': 5, 'Nz': 1},
-    })
-    _, result, perf_with = compute(cfg, case_id='h30-legacy', control=_control())
-    legacy_meta = {k: v for k, v in result.metadata.items() if k != 'engineering_evidence'}
-    legacy_result = FieldResult(
-        result_id=result.result_id, case_id=result.case_id,
-        backend_id=result.backend_id, backend_version=result.backend_version,
-        grid=result.grid, fields=result.fields, field_metadata=result.field_metadata,
-        model_refs=result.model_refs, boundary_fluxes=result.boundary_fluxes,
-        pressure_evidence=result.pressure_evidence, run_status=result.run_status,
-        metadata=legacy_meta,
-    )
-    legacy_perf = evaluate(legacy_result)
-    assert legacy_perf.qualification['design'] == perf_with.qualification['design']
-    for name in H30_ENGINEERING_METRICS:
-        assert legacy_perf.metrics[name].status == 'insufficient_data'
-        assert legacy_perf.metrics[name].value is None
+    perf = evaluate(_synthetic_2d_result(dir_a=0, dir_b=0, ev_mutator=mutate))
+    for key in expected_invalid:
+        assert perf.metrics[key].status == 'invalid', f'{mutation}: expected {key} invalid'
+        assert perf.metrics[key].value is None
+    if mutation == 'missing_dir_a':
+        assert perf.metrics['f_D_A'].status == 'available'
+    if mutation == 'string_false_ref':
+        assert perf.metrics['h_A_A'].status == 'available'

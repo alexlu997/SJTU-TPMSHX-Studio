@@ -62,7 +62,15 @@ function Readings({f, probe, groups}: {f: Field; probe: Probe; groups: Groups}) 
   </>
 }
 
-function EngineeringMetrics({metrics}:{metrics?:Record<string,Metric>}){
+function isCrossFlowPreview(grid:Field['grid']){
+  const a=grid.ports?.find(p=>p.side==='A'&&p.role==='inlet')?.flow_direction
+  const b=grid.ports?.find(p=>p.side==='B'&&p.role==='inlet')?.flow_direction
+  if(!a||!b||a.length<2||b.length<2)return false
+  const dot=a[0]*b[0]+a[1]*b[1]+(a[2]??0)*(b[2]??0)
+  return Number.isFinite(dot)&&Math.abs(dot)<0.5
+}
+
+function EngineeringMetrics({metrics,crossFlow}:{metrics?:Record<string,Metric>;crossFlow:boolean}){
   if(!metrics||!Object.keys(metrics).length)return null
   const fmt=(k:string)=>{
     const m=metrics[k]
@@ -90,6 +98,7 @@ function EngineeringMetrics({metrics}:{metrics?:Record<string,Metric>}){
         <Row name="有效度 ε" value={fmt('effectiveness')}/>
         <Row name="传热单元数 NTU" value={fmt('NTU')}/>
       </div>
+      {crossFlow&&<p className="h30-basis-note">叉流按逆流端差计算，未作叉流修正。</p>}
       <table className="h30-side-table" aria-label="双侧流动与换热工程指标">
         <thead><tr><th scope="col">指标</th><th scope="col">A 侧</th><th scope="col">B 侧</th></tr></thead>
         <tbody>{sideRows.map(([label,ka,kb])=><tr key={label}>
@@ -134,7 +143,7 @@ export function RunInspector({ntop,receipt,updating,selection, groups, probe, on
       <Row name="适用范围" cls={badge(applicability)} value={check(applicability)}/>
       <Row name="设计资格" cls={badge(ok)} value={qualification(status)}/>
     </section>
-    <EngineeringMetrics metrics={f.engineeringMetrics}/>
+    <EngineeringMetrics metrics={f.engineeringMetrics} crossFlow={isCrossFlowPreview(f.grid)}/>
     <section className="readings" data-probe={!updating && probe && '__TM1_SELF_CHECK__' in window ?
       JSON.stringify({world: probe.world, index: probe.slice(), vertex: probe.vertex}) : undefined}>
       <h3>定点读数{probe && <button onClick={onClear}>清除</button>}</h3>

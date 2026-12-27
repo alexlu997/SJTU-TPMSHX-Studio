@@ -195,21 +195,23 @@ pub fn compare(runs: &[Value]) -> Reply<Value> {
             .as_object()
             .is_some_and(|m| H30_METRICS.iter().any(|k| m.contains_key(*k)))
     });
-    let engineering_rows: Vec<_> = if has_h30 {
-        H30_METRICS
-            .iter()
-            .map(|&k| {
-                let cells: Vec<_> = runs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| cell(&a["metrics"][k], &r["metrics"][k], k, i == 0))
-                    .collect();
-                json!({"metric":k,"cells":cells})
-            })
-            .collect()
-    } else {
-        vec![]
-    };
+    if !has_h30 {
+        return Ok(json!({
+            "format":"Comparison/v1","formula_version":1,"baseline":a["number"],
+            "columns":columns,"rows":rows,"design_eligible":runs.iter().all(eligible)
+        }));
+    }
+    let engineering_rows: Vec<_> = H30_METRICS
+        .iter()
+        .map(|&k| {
+            let cells: Vec<_> = runs
+                .iter()
+                .enumerate()
+                .map(|(i, r)| cell(&a["metrics"][k], &r["metrics"][k], k, i == 0))
+                .collect();
+            json!({"metric":k,"cells":cells})
+        })
+        .collect();
     let pec_a: Vec<_> = runs
         .iter()
         .enumerate()
