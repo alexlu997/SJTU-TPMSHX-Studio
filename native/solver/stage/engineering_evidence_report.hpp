@@ -5,10 +5,12 @@
 
 #include <cmath>
 #include <cstdint>
+#include <string>
 
 namespace tpmshx::stages {
 
-inline Report engineering_evidence_report(const tpmshx::EngineeringEvidence& ev) {
+inline result::stage::Report engineering_evidence_report(const tpmshx::EngineeringEvidence& ev) {
+    using Report = result::stage::Report;
     auto finite_or_null = [](double v) -> Report {
         return std::isfinite(v) ? Report(v) : Report();
     };
@@ -45,9 +47,23 @@ inline Report engineering_evidence_report(const tpmshx::EngineeringEvidence& ev)
         };
         sides.emplace(key, std::move(row));
     }
+    Report flow_arrangement;
+    const int max_dir = ev.dimension * 2;
+    if (ev.sides[0].available && ev.sides[1].available
+        && ev.sides[0].direction >= 0 && ev.sides[0].direction < max_dir
+        && ev.sides[1].direction >= 0 && ev.sides[1].direction < max_dir) {
+        if (ev.sides[0].direction == ev.sides[1].direction) {
+            flow_arrangement = Report("parallel");
+        } else if ((ev.sides[0].direction / 2) == (ev.sides[1].direction / 2)) {
+            flow_arrangement = Report("counter");
+        } else {
+            flow_arrangement = Report("cross");
+        }
+    }
     return Report::Object{
         {"version", "engineering_h30_v1"},
         {"dimension", static_cast<std::int64_t>(ev.dimension)},
+        {"flow_arrangement", std::move(flow_arrangement)},
         {"sides", std::move(sides)},
     };
 }

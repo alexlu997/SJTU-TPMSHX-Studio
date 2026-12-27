@@ -2,13 +2,16 @@
 
 #include <array>
 #include <limits>
+#include <string>
 
 namespace tpmshx {
 
 struct EngineeringSideEvidence {
     bool available = false;
     bool ref_properties_valid = false;
+    bool ref_properties_flag_invalid = false;
     bool max_enthalpy_valid = false;
+    bool max_enthalpy_flag_invalid = false;
     int direction = -1;
     double core_volume = 0.;
     double wetted_area = 0.;
@@ -31,6 +34,7 @@ struct EngineeringSideEvidence {
 };
 
 struct EngineeringEvidence {
+    std::string version = "engineering_h30_v1";
     int dimension = 0;
     std::array<EngineeringSideEvidence, 2> sides{};
 };

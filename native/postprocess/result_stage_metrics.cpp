@@ -6,6 +6,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace tpmshx::result::stage {
@@ -580,9 +581,13 @@ double MetricEvaluation::dp(std::size_t side) {
     return *dps[side];
 }
 double MetricEvaluation::engineering_metric(const std::string& name, std::size_t side) {
+    constexpr double kEffectivenessUpperTol = 1e-6;
     const auto& ev = need(result.engineering, "engineering_evidence");
+    if (ev.version != "engineering_h30_v1")
+        throw std::invalid_argument("unsupported engineering_evidence version");
     if (ev.dimension != result.dimension)
         throw std::invalid_argument("engineering evidence dimension disagrees with result");
+    const int max_dir = result.dimension * 2;
     auto require_positive = [](double v, const char* what) -> double {
         if (!std::isfinite(v) || !(v > 0.))
             throw std::invalid_argument(std::string("non-positive or non-finite ") + what);
@@ -592,7 +597,14 @@ double MetricEvaluation::engineering_metric(const std::string& name, std::size_t
         if (!ev.sides[s].available) throw Missing("engineering_evidence." + side_name(s));
         return ev.sides[s];
     };
+    auto require_direction = [&](const tpmshx::EngineeringSideEvidence& se, std::size_t s) -> int {
+        if (se.direction < 0 || se.direction >= max_dir)
+            throw std::invalid_argument("engineering evidence requires a valid flow direction for side " + side_name(s));
+        return se.direction;
+    };
     auto require_ref_props = [&](const tpmshx::EngineeringSideEvidence& se, std::size_t s) {
+        if (se.ref_properties_flag_invalid)
+            throw std::invalid_argument("engineering_evidence." + side_name(s) + ".ref_properties_valid must be a boolean");
         if (!se.ref_properties_valid) throw Missing("engineering_evidence." + side_name(s) + ".ref_properties");
     };
     auto channel_velocity = [&](std::size_t s, const tpmshx::EngineeringSideEvidence& se) -> double {
@@ -607,8 +619,10 @@ double MetricEvaluation::engineering_metric(const std::string& name, std::size_t
     auto max_duty = [&](double& dt_max_out) -> double {
         const auto& sa = require_side(0);
         const auto& sb = require_side(1);
+        if (sa.max_enthalpy_flag_invalid || sb.max_enthalpy_flag_invalid)
+            throw std::invalid_argument("engineering_evidence max_enthalpy_valid must be a boolean");
         if (!sa.max_enthalpy_valid || !sb.max_enthalpy_valid)
-            throw Missing("engineering_evidence.max_enthalpy_span");
+            throw Missing("exact maximum enthalpy span unavailable within approved fluid bounds");
         const double dt_max = std::abs(sa.inlet_temperature - sb.inlet_temperature);
         dt_max_out = require_positive(dt_max, "inlet temperature span");
         const double qa_max = require_positive(mass(0)[0], "mass flow A")
@@ -617,10 +631,24 @@ double MetricEvaluation::engineering_metric(const std::string& name, std::size_t
             * require_positive(sb.max_enthalpy_span, "max enthalpy span B");
         return std::min(qa_max, qb_max);
     };
+    auto check_effectiveness_ratio = [&](double q, double q_max) -> double {
+        const double eps = q / q_max;
+        if (!std::isfinite(eps) || !(eps > 0.))
+            throw std::invalid_argument("effectiveness must be finite and positive");
+        if (eps > 1.0 + kEffectivenessUpperTol) {
+            throw std::invalid_argument(
+                "effectiveness exceeds physical upper bound 1 (Q="
+                + std::to_string(q) + ", Q_max=" + std::to_string(q_max)
+                + "; small inlet temperature span or pressure-enthalpy work makes isobaric Q_max inapplicable)");
+        }
+        return eps;
+    };
     if (name == "LMTD" || name == "UA" || name == "U" || name == "NTU") {
         const auto& sa = require_side(0);
         const auto& sb = require_side(1);
-        const bool parallel = sa.direction >= 0 && sa.direction == sb.direction;
+        const int dir_a = require_direction(sa, 0);
+        const int dir_b = require_direction(sb, 1);
+        const bool parallel = dir_a == dir_b;
         const double lmtd = metrics::engineering_lmtd(
             sa.inlet_temperature, t_out(0), sb.inlet_temperature, t_out(1), parallel);
         if (name == "LMTD") return lmtd;
@@ -634,6 +662,7 @@ double MetricEvaluation::engineering_metric(const std::string& name, std::size_t
         }
         double dt_max = 0.;
         const double q_max = max_duty(dt_max);
+        (void)check_effectiveness_ratio(q, q_max);
         const double c_min = require_positive(q_max / dt_max, "effective C_min");
         return ua / c_min;
     }
@@ -641,7 +670,7 @@ double MetricEvaluation::engineering_metric(const std::string& name, std::size_t
         double dt_max = 0.;
         const double q_max = max_duty(dt_max);
         const double q = require_positive(metrics::duty_magnitude(duty(0, false)), "heat duty");
-        return q / q_max;
+        return check_effectiveness_ratio(q, q_max);
     }
     const auto& se = require_side(side);
     if (starts_with(name, "h_v_")) return require_positive(se.hv_volume_mean, "volume-mean hv");

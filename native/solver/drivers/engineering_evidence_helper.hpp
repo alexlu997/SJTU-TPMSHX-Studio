@@ -46,14 +46,9 @@ inline void fill_engineering_thermodynamics(
     }
     const double p_eval = (std::isfinite(nominal_inlet_pressure) && nominal_inlet_pressure > 0.)
         ? nominal_inlet_pressure : ev.inlet_pressure;
-    const auto fallback_cp_span = [&] {
-        if (!ev.ref_properties_valid) return;
-        const double span = ev.ref_cp * std::abs(ev.inlet_temperature - opposite_inlet_temperature);
-        if (std::isfinite(span)) {
-            ev.max_enthalpy_span = span;
-            ev.max_enthalpy_valid = true;
-        }
-    };
+    if (!std::isfinite(p_eval) || !(p_eval > 0.)) {
+        return;
+    }
     try {
         if (uses_co2_eos(fluid)) {
             const double h_in = eos.evaluate_state(
@@ -76,27 +71,20 @@ inline void fill_engineering_thermodynamics(
                 ev.max_enthalpy_valid = true;
             }
         } else if (fluid == Fluid::water) {
-            bool liquid_other = false;
-            try {
-                evaluator.check_water(opposite_inlet_temperature, p_eval);
-                liquid_other = true;
-            } catch (...) {
-                liquid_other = false;
-            }
-            if (liquid_other) {
-                const auto& coeffs = model_h_coefficients(Fluid::water);
-                const double span = std::abs(model_enthalpy(ev.inlet_temperature, coeffs)
-                                             - model_enthalpy(opposite_inlet_temperature, coeffs));
-                if (std::isfinite(span)) {
-                    ev.max_enthalpy_span = span;
-                    ev.max_enthalpy_valid = true;
-                }
-            } else {
-                fallback_cp_span();
+            evaluator.check_water(ev.inlet_temperature, p_eval);
+            evaluator.check_water(opposite_inlet_temperature, p_eval);
+            const auto& coeffs = model_h_coefficients(Fluid::water);
+            const double span = std::abs(model_enthalpy(ev.inlet_temperature, coeffs)
+                                         - model_enthalpy(opposite_inlet_temperature, coeffs));
+            if (std::isfinite(span)) {
+                ev.max_enthalpy_span = span;
+                ev.max_enthalpy_valid = true;
             }
         }
     } catch (...) {
-        fallback_cp_span();
+        // Keep exact enthalpy span invalid when either endpoint falls outside approved fluid bounds.
+        ev.max_enthalpy_valid = false;
+        ev.max_enthalpy_span = std::numeric_limits<double>::quiet_NaN();
     }
 }
 

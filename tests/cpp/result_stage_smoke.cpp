@@ -143,6 +143,43 @@ void cpp_contract() {
         require(res_noref.metrics.at("Nu_A").status == "insufficient_data", "missing ref props for Nu");
         require(res_noref.metrics.at("f_D_A").status == "insufficient_data", "missing ref props for f_D");
         require(res_noref.metrics.at("h_A_A").status == "available", "h_A independent of ref props");
+        // P1-H01: missing exact max enthalpy span -> effectiveness and NTU unavailable, other metrics stay available.
+        h30_in = fixture();
+        h30_in.engineering = ev;
+        h30_in.engineering->sides[0].max_enthalpy_valid = false;
+        const auto res_nomaxh = evaluate(h30_in);
+        require(res_nomaxh.metrics.at("effectiveness").status == "insufficient_data", "missing max enthalpy rejects effectiveness");
+        require(res_nomaxh.metrics.at("NTU").status == "insufficient_data", "missing max enthalpy rejects NTU");
+        require(res_nomaxh.metrics.at("LMTD").status == "available" && res_nomaxh.metrics.at("UA").status == "available", "LMTD/UA stay available without max enthalpy");
+        // P1-H02: Q > Q_max (effectiveness > 1) -> invalid effectiveness and NTU, never clamped to 1.
+        h30_in = fixture();
+        h30_in.engineering = ev;
+        h30_in.engineering->sides[0].max_enthalpy_span = 1.0; // Q_max_A = 4 * 1 = 4 < Q = 10 -> eps = 2.5
+        const auto res_eps_over = evaluate(h30_in);
+        require(res_eps_over.metrics.at("effectiveness").status == "invalid", "effectiveness > 1 marked invalid");
+        require(res_eps_over.metrics.at("NTU").status == "invalid", "NTU marked invalid when Q > Q_max");
+        // P2-D01: bad version, invalid direction, and non-bool flag markers rejected as invalid.
+        h30_in = fixture();
+        h30_in.engineering = ev;
+        h30_in.engineering->version = "unknown_v99";
+        require(evaluate(h30_in).metrics.at("LMTD").status == "invalid", "unknown H30 version rejected");
+        h30_in = fixture();
+        h30_in.engineering = ev;
+        h30_in.engineering->sides[0].direction = -1;
+        const auto res_baddir = evaluate(h30_in);
+        require(res_baddir.metrics.at("LMTD").status == "invalid", "invalid direction rejects LMTD");
+        require(res_baddir.metrics.at("UA").status == "invalid", "invalid direction rejects UA");
+        require(res_baddir.metrics.at("f_D_A").status == "available", "invalid direction keeps f_D independent");
+        h30_in = fixture();
+        h30_in.engineering = ev;
+        h30_in.engineering->sides[0].ref_properties_valid = false;
+        h30_in.engineering->sides[0].ref_properties_flag_invalid = true;
+        require(evaluate(h30_in).metrics.at("Nu_A").status == "invalid", "non-bool ref_properties_valid rejected");
+        // P2-N02: cross-flow (dir_A=0, dir_B=3) uses counter-flow LMTD basis.
+        h30_in = fixture();
+        h30_in.engineering = ev;
+        h30_in.engineering->sides[1].direction = 3;
+        require(near(*evaluate(h30_in).metrics.at("LMTD").value, expected_lmtd), "cross-flow uses counter-flow LMTD basis");
     }
     input.executed_sides.at("A").fluid = "sco2";
     output = evaluate(input);

@@ -256,7 +256,13 @@ struct Reader {
     }
     tpmshx::EngineeringEvidence engineering(const Row& row) const {
         tpmshx::EngineeringEvidence out{};
-        out.dimension = get<int>(row, "dimension").value_or(0);
+        out.version = get<std::string>(row, "version").value_or("");
+        const auto dim_obj = field(row, "dimension");
+        if (!dim_obj.is_none() && nb::isinstance<nb::int_>(dim_obj) && !nb::isinstance<nb::bool_>(dim_obj)) {
+            out.dimension = nb::cast<int>(dim_obj);
+        } else {
+            out.dimension = 0;
+        }
         const auto sides_obj = field(row, "sides");
         if (sides_obj.is_none()) return out;
         const Row sides = mapping(sides_obj);
@@ -267,7 +273,12 @@ struct Reader {
             const Row s = mapping(item);
             auto& side = out.sides[i];
             side.available = true;
-            side.direction = get<int>(s, "direction").value_or(-1);
+            const auto dir_obj = field(s, "direction");
+            if (!dir_obj.is_none() && nb::isinstance<nb::int_>(dir_obj) && !nb::isinstance<nb::bool_>(dir_obj)) {
+                side.direction = nb::cast<int>(dir_obj);
+            } else {
+                side.direction = -1;
+            }
             const auto nan = std::numeric_limits<double>::quiet_NaN();
             side.core_volume = get<double>(s, "core_volume_m3").value_or(nan);
             side.wetted_area = get<double>(s, "wetted_area_m2").value_or(nan);
@@ -281,7 +292,13 @@ struct Reader {
             side.outlet_pressure = get<double>(s, "outlet_pressure_Pa").value_or(nan);
             side.ref_temperature = get<double>(s, "ref_temperature_K").value_or(nan);
             side.ref_pressure = get<double>(s, "ref_pressure_Pa").value_or(nan);
-            side.ref_properties_valid = get<bool>(s, "ref_properties_valid").value_or(false);
+            const auto ref_valid = field(s, "ref_properties_valid");
+            if (nb::isinstance<nb::bool_>(ref_valid)) {
+                side.ref_properties_valid = nb::cast<bool>(ref_valid);
+            } else {
+                side.ref_properties_valid = false;
+                side.ref_properties_flag_invalid = true;
+            }
             if (side.ref_properties_valid) {
                 side.ref_rho = get<double>(s, "ref_rho_kg_m3").value_or(nan);
                 side.ref_mu = get<double>(s, "ref_mu_Pa_s").value_or(nan);
@@ -289,7 +306,13 @@ struct Reader {
                 side.ref_cp = get<double>(s, "ref_cp_J_kgK").value_or(nan);
                 side.ref_pr = get<double>(s, "ref_pr").value_or(nan);
             }
-            side.max_enthalpy_valid = get<bool>(s, "max_enthalpy_valid").value_or(false);
+            const auto max_h_valid = field(s, "max_enthalpy_valid");
+            if (nb::isinstance<nb::bool_>(max_h_valid)) {
+                side.max_enthalpy_valid = nb::cast<bool>(max_h_valid);
+            } else {
+                side.max_enthalpy_valid = false;
+                side.max_enthalpy_flag_invalid = true;
+            }
             if (side.max_enthalpy_valid) {
                 side.max_enthalpy_span = get<double>(s, "max_enthalpy_span_J_kg").value_or(nan);
             }

@@ -163,7 +163,7 @@ std::string description(const std::string& name) {
     if (name == "energy_imbalance_rel") return "Absolute sum of native signed A/B duties divided by their maximum absolute value.";
     if (starts_with(name, "dP_")) return "Geometric-area-weighted inlet minus outlet pressure, extrapolated to physical port faces from the final SIMPLE field.";
     if (starts_with(name, "P_out_")) return "Absolute pressure at the physical outlet face, weighted by geometric opening area.";
-    if (name == "LMTD") return "Counter-flow logarithmic mean temperature difference from native terminal temperatures (parallel-flow when dir_A == dir_B).";
+    if (name == "LMTD") return "Counter-flow logarithmic mean temperature difference from native terminal temperatures (parallel-flow when dir_A == dir_B; cross-flow uses the counter-flow LMTD basis without an F correction factor).";
     if (name == "UA") return "Overall thermal conductance Q / LMTD.";
     if (name == "U") return "Overall heat transfer coefficient UA / A_wet based on mean single-side wetted TPMS surface area.";
     if (name == "effectiveness") return "Thermodynamic effectiveness Q / Q_max using exact enthalpy spans at inlet pressure.";

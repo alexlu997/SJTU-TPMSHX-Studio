@@ -1068,8 +1068,19 @@ void Runtime::finish() {
         const double p_in_gauge = in_weights>1e-12?in/in_weights:row_mean(false);
         const double p_out_gauge = out_weights>1e-12?out/out_weights:row_mean(true);
         r.pressure_drop[side] = p_in_gauge - p_out_gauge;
-        port_in_pa[side] = (s.fluid==Fluid::air) ? (p_in_gauge + f.reference_pressure) : s.inlet_pressure;
-        port_out_pa[side] = port_in_pa[side] - r.pressure_drop[side];
+        // Match the physical port-face extrapolation used by P_report_A/B and dP_A/B.
+        const double depth = 1.;
+        const GridView flow_grid{f.dx.size(), f.dy.size(), 1, view(f.dx), view(f.dy), {&depth, 1}};
+        double port_shift = f.reference_pressure;
+        if (s.fluid != Fluid::air) {
+            const auto base = inlet_pressure_state(
+                flow_grid, view(f.pressure), s.inlet_geometry, s.outlet_geometry, 0., s.inlet_pressure);
+            port_shift = s.inlet_pressure - base.realized_Pa;
+        }
+        const auto port = inlet_pressure_state(
+            flow_grid, view(f.pressure), s.inlet_geometry, s.outlet_geometry, port_shift, s.inlet_pressure);
+        port_in_pa[side] = port.realized_Pa;
+        port_out_pa[side] = port.outlet_Pa;
         double mass=0.,heat=0.;
         for (std::size_t k=0;k<s.outlet_geometry.size;++k) {
             const int d=s.direction;
