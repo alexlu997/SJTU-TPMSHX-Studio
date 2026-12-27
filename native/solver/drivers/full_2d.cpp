@@ -7,6 +7,7 @@
 #include "../../numerics/contiguous_sum.hpp"
 #include "thermal/closure_ranges.hpp"
 #include "thermal/model_h_common.hpp"
+#include "drivers/engineering_evidence_helper.hpp"
 
 #include <exception>
 #include <condition_variable>
@@ -1046,6 +1047,7 @@ void Runtime::finish() {
     }
     if (r.cancelled) return;
     r.simple_ok=true; r.envelope_ok=true;
+    std::array<double,2> port_in_pa{}, port_out_pa{};
     for (std::size_t side=0;side<2;++side) {
         const auto& f=r.flow[side]; const auto& s=p.sides[side];
         const bool candidate=p.thermal_mode==Full2DThermalMode::true_h || (!r.thermal.temperature_algorithm.empty() && r.thermal.physical_audit.has_value());
@@ -1063,8 +1065,11 @@ void Runtime::finish() {
             for (std::size_t k=0;k<f.dx.size();++k) value+=f.pressure[k*f.dy.size()+(outlet?f.dy.size()-1:0)];
             return value/static_cast<double>(f.dx.size());
         };
-        r.pressure_drop[side]=(in_weights>1e-12?in/in_weights:row_mean(false))
-            -(out_weights>1e-12?out/out_weights:row_mean(true));
+        const double p_in_gauge = in_weights>1e-12?in/in_weights:row_mean(false);
+        const double p_out_gauge = out_weights>1e-12?out/out_weights:row_mean(true);
+        r.pressure_drop[side] = p_in_gauge - p_out_gauge;
+        port_in_pa[side] = (s.fluid==Fluid::air) ? (p_in_gauge + f.reference_pressure) : s.inlet_pressure;
+        port_out_pa[side] = port_in_pa[side] - r.pressure_drop[side];
         double mass=0.,heat=0.;
         for (std::size_t k=0;k<s.outlet_geometry.size;++k) {
             const int d=s.direction;
@@ -1096,6 +1101,50 @@ void Runtime::finish() {
         (std::get<ModelHResult2D>(r.thermal.result).audit.passed && std::get<ModelHResult2D>(r.refined->thermal.result).audit.passed);
     r.converged=r.outer_converged && r.simple_ok && r.thermal_ok && r.envelope_ok && r.pair_balance_ok && r.model_balance_ok
         && (!r.refined || (thermal_converged(r.refined->thermal) && r.refined->extrapolated));
+    const auto& g=p.grid;
+    double core_volume=0., area_vol_int=0., dh_vol_int=0.;
+    std::array<double,2> eps_vol_int{}, hv_vol_int{};
+    const double lx=sum(g.dx), ly=sum(g.dy);
+    for (std::size_t i=0;i<g.nx;++i) for (std::size_t j=0;j<g.ny;++j) {
+        const auto k=i*g.ny+j;
+        const double vol=g.dx[i]*g.dy[j]; // unit depth 1 m
+        core_volume+=vol;
+        area_vol_int+=p.area_density[k]*vol;
+        dh_vol_int+=p.hydraulic_diameter[k]*vol;
+        for (std::size_t s=0;s<2;++s) {
+            const double split=s==0?p.split_a:(1.-p.split_a);
+            eps_vol_int[s]+=p.total_porosity[k]*split*vol;
+            if (k < r.thermal.hv[s].size()) hv_vol_int[s]+=r.thermal.hv[s][k]*vol;
+        }
+    }
+    r.engineering={};
+    r.engineering.dimension=2;
+    EnthalpyEOS eos;
+    if (core_volume>0.) {
+        for (std::size_t side=0;side<2;++side) {
+            const auto& s=p.sides[side];
+            const double area_scale=(p.asymmetric && s.reference_area_density>0. && s.side_area_density>0.)
+                ? (s.side_area_density/s.reference_area_density) : 1.;
+            const double dh_scale=(p.asymmetric && s.reference_hydraulic_diameter>0. && s.side_hydraulic_diameter>0.)
+                ? (s.side_hydraulic_diameter/s.reference_hydraulic_diameter) : 1.;
+            auto& ev=r.engineering.sides[side];
+            ev.available=true;
+            ev.direction=s.direction;
+            ev.core_volume=core_volume;
+            ev.wetted_area=area_vol_int*area_scale;
+            ev.flow_length=s.direction<2?lx:ly;
+            ev.hydraulic_diameter=(dh_vol_int/core_volume)*dh_scale;
+            ev.porosity=eps_vol_int[side]/core_volume;
+            ev.hv_volume_mean=hv_vol_int[side]/core_volume;
+            ev.inlet_temperature=s.inlet_temperature;
+            ev.outlet_temperature=r.outlet_temperature[side];
+            ev.inlet_pressure=port_in_pa[side];
+            ev.outlet_pressure=port_out_pa[side];
+            tpmshx::detail::fill_engineering_thermodynamics(
+                ev, s.fluid, s.inlet_pressure, true, p.sides[1-side].inlet_temperature,
+                properties, eos);
+        }
+    }
 }
 } // namespace
 

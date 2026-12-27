@@ -211,7 +211,7 @@ struct TransportProperties {
     ThreadPool pool;
     TransportProperties(const Full3DInput& i, std::size_t threads) : input(i),
         pool(i.geometry.grid.nx * i.geometry.grid.ny * i.geometry.grid.nz >= 8192
-                 ? std::min<std::size_t>(threads, 16) : 1) {}
+                 ? std::min<std::size_t>(threads, 64) : 1) {}
     const Full3DSide& side(std::size_t s) const { return s ? input.b : input.a; }
     void check_water(const std::array<Values, 3>& temperature, const Values& pa, const Values& pb);
     void prefetch_parallel(std::size_t s, const Values& temperature, std::size_t cpu_threads);
@@ -238,7 +238,7 @@ struct FlowRun {
     }
 
     bool sequential_large_flow() const {
-        return large_flow() && (control.enthalpy.cpu_threads != 16 || control.simple.progress ||
+        return large_flow() && (control.enthalpy.cpu_threads < 16 || control.simple.progress ||
                                 std::thread::hardware_concurrency() < 16);
     }
 

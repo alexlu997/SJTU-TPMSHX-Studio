@@ -148,6 +148,10 @@ std::string full_version(const std::string& name) {
     if (starts_with(name, "dP_") || starts_with(name, "P_out_")) return "pressure_face_v1";
     if (name == "Q" || starts_with(name, "Q_") || starts_with(name, "T_out_") || starts_with(name, "mass_flow_") || name == "energy_imbalance_rel")
         return "native_boundary_v1";
+    if (name == "LMTD" || name == "UA" || name == "U" || name == "effectiveness" || name == "NTU"
+        || starts_with(name, "h_v_") || starts_with(name, "h_A_") || starts_with(name, "Nu_")
+        || starts_with(name, "Re_") || starts_with(name, "f_D_") || starts_with(name, "f_F_"))
+        return "engineering_h30_v1";
     return "three_module_v1";
 }
 std::string description(const std::string& name) {
@@ -159,12 +163,24 @@ std::string description(const std::string& name) {
     if (name == "energy_imbalance_rel") return "Absolute sum of native signed A/B duties divided by their maximum absolute value.";
     if (starts_with(name, "dP_")) return "Geometric-area-weighted inlet minus outlet pressure, extrapolated to physical port faces from the final SIMPLE field.";
     if (starts_with(name, "P_out_")) return "Absolute pressure at the physical outlet face, weighted by geometric opening area.";
+    if (name == "LMTD") return "Counter-flow logarithmic mean temperature difference from native terminal temperatures (parallel-flow when dir_A == dir_B).";
+    if (name == "UA") return "Overall thermal conductance Q / LMTD.";
+    if (name == "U") return "Overall heat transfer coefficient UA / A_wet based on mean single-side wetted TPMS surface area.";
+    if (name == "effectiveness") return "Thermodynamic effectiveness Q / Q_max using exact enthalpy spans at inlet pressure.";
+    if (name == "NTU") return "Number of transfer units UA / C_min_eff where C_min_eff = Q_max / |T_in,A - T_in,B|.";
+    if (starts_with(name, "h_v_")) return "Volume-averaged volumetric convective heat transfer coefficient for side " + side_name(ends_with(name, "_B") ? 1 : 0) + ".";
+    if (starts_with(name, "h_A_")) return "Wetted-area-averaged convective heat transfer coefficient for side " + side_name(ends_with(name, "_B") ? 1 : 0) + ".";
+    if (starts_with(name, "Nu_")) return "Mean Nusselt number h_A * D_h / k_ref evaluated at inlet-outlet mean state for side " + side_name(ends_with(name, "_B") ? 1 : 0) + ".";
+    if (starts_with(name, "Re_")) return "Channel Reynolds number rho_ref * u_ref * D_h / mu_ref using mass-conserving pore velocity for side " + side_name(ends_with(name, "_B") ? 1 : 0) + ".";
+    if (starts_with(name, "f_D_")) return "Darcy friction factor dP * D_h / (0.5 * rho_ref * u_ref^2 * L_flow) for side " + side_name(ends_with(name, "_B") ? 1 : 0) + ".";
+    if (starts_with(name, "f_F_")) return "Fanning friction factor f_D / 4 for side " + side_name(ends_with(name, "_B") ? 1 : 0) + ".";
     return {};
 }
 struct Definition {std::string name, kind, unit;};
 std::vector<Definition> definitions(const ResultEvidence& result) {
     const bool d3 = result.dimension == 3;
     const std::string power = d3 ? "W" : "W/m", flow = d3 ? "kg/s" : "kg/(s m)";
+    const std::string conductance = d3 ? "W/K" : "W/(m K)";
     std::vector<Definition> out{{"Q", "Q", power}, {"dP_A", "dP", "Pa"}, {"dP_B", "dP", "Pa"},
         {"T_out_A", "T_out", "K"}, {"T_out_B", "T_out", "K"},
         {"mass_flow_A", "mass_flow", flow}, {"mass_flow_B", "mass_flow", flow},
@@ -176,6 +192,17 @@ std::vector<Definition> definitions(const ResultEvidence& result) {
         out.push_back({"Q_A", "Q_A", power}); out.push_back({"Q_B", "Q_B", power});
         out.push_back({"P_out_A", "P_out", "Pa"}); out.push_back({"P_out_B", "P_out", "Pa"});
         if (!d3) {out.push_back({"Q_richardson_A", "Q_richardson_A", power}); out.push_back({"Q_richardson_B", "Q_richardson_B", power});}
+        out.push_back({"LMTD", "LMTD", "K"});
+        out.push_back({"UA", "UA", conductance});
+        out.push_back({"U", "U", "W/(m2 K)"});
+        out.push_back({"effectiveness", "effectiveness", "1"});
+        out.push_back({"NTU", "NTU", "1"});
+        out.push_back({"h_v_A", "h_v", "W/(m3 K)"}); out.push_back({"h_v_B", "h_v", "W/(m3 K)"});
+        out.push_back({"h_A_A", "h_A", "W/(m2 K)"}); out.push_back({"h_A_B", "h_A", "W/(m2 K)"});
+        out.push_back({"Nu_A", "Nu", "1"}); out.push_back({"Nu_B", "Nu", "1"});
+        out.push_back({"Re_A", "Re", "1"}); out.push_back({"Re_B", "Re", "1"});
+        out.push_back({"f_D_A", "f_D", "1"}); out.push_back({"f_D_B", "f_D", "1"});
+        out.push_back({"f_F_A", "f_F", "1"}); out.push_back({"f_F_B", "f_F", "1"});
     }
     return out;
 }

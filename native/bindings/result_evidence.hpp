@@ -254,6 +254,48 @@ struct Reader {
         for (auto note : items(row["scope_notes"])) out.scope_notes.emplace_back(nb::cast<std::string>(note));
         return out;
     }
+    tpmshx::EngineeringEvidence engineering(const Row& row) const {
+        tpmshx::EngineeringEvidence out{};
+        out.dimension = get<int>(row, "dimension").value_or(0);
+        const auto sides_obj = field(row, "sides");
+        if (sides_obj.is_none()) return out;
+        const Row sides = mapping(sides_obj);
+        const char* keys[2]{"A", "B"};
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto item = field(sides, keys[i]);
+            if (item.is_none()) continue;
+            const Row s = mapping(item);
+            auto& side = out.sides[i];
+            side.available = true;
+            side.direction = get<int>(s, "direction").value_or(-1);
+            const auto nan = std::numeric_limits<double>::quiet_NaN();
+            side.core_volume = get<double>(s, "core_volume_m3").value_or(nan);
+            side.wetted_area = get<double>(s, "wetted_area_m2").value_or(nan);
+            side.flow_length = get<double>(s, "flow_length_m").value_or(nan);
+            side.hydraulic_diameter = get<double>(s, "hydraulic_diameter_m").value_or(nan);
+            side.porosity = get<double>(s, "porosity").value_or(nan);
+            side.hv_volume_mean = get<double>(s, "hv_volume_mean_W_m3K").value_or(nan);
+            side.inlet_temperature = get<double>(s, "inlet_temperature_K").value_or(nan);
+            side.outlet_temperature = get<double>(s, "outlet_temperature_K").value_or(nan);
+            side.inlet_pressure = get<double>(s, "inlet_pressure_Pa").value_or(nan);
+            side.outlet_pressure = get<double>(s, "outlet_pressure_Pa").value_or(nan);
+            side.ref_temperature = get<double>(s, "ref_temperature_K").value_or(nan);
+            side.ref_pressure = get<double>(s, "ref_pressure_Pa").value_or(nan);
+            side.ref_properties_valid = get<bool>(s, "ref_properties_valid").value_or(false);
+            if (side.ref_properties_valid) {
+                side.ref_rho = get<double>(s, "ref_rho_kg_m3").value_or(nan);
+                side.ref_mu = get<double>(s, "ref_mu_Pa_s").value_or(nan);
+                side.ref_k = get<double>(s, "ref_k_W_mK").value_or(nan);
+                side.ref_cp = get<double>(s, "ref_cp_J_kgK").value_or(nan);
+                side.ref_pr = get<double>(s, "ref_pr").value_or(nan);
+            }
+            side.max_enthalpy_valid = get<bool>(s, "max_enthalpy_valid").value_or(false);
+            if (side.max_enthalpy_valid) {
+                side.max_enthalpy_span = get<double>(s, "max_enthalpy_span_J_kg").value_or(nan);
+            }
+        }
+        return out;
+    }
     TruthEvidence equality(nb::handle pair) const {
         auto out = declared(nb::cast<int>(pair[0]));
         if (!pair[1].is_none()) out.equals_false = Recorded<bool>(error(pair[1]));
@@ -356,6 +398,7 @@ struct Reader {
         out.split_a = array(row, "split_a"); out.solid_density = array(row, "solid_density");
         out.quick_model = get<std::string>(row, "quick_model"); out.arrangement = get<std::string>(row, "arrangement");
         out.hydraulic_diameter = get<double>(row, "hydraulic_diameter");
+        out.engineering = record(row, "engineering", &Reader::engineering);
         return out;
     }
 };

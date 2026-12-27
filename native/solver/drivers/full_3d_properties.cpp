@@ -251,7 +251,7 @@ void TransportProperties::prefetch_parallel(std::size_t s, const Values& tempera
     if (std::equal(sampled.begin(), sampled.end(), temperature.begin())) return;
     const Fluid fl = side(s).fluid;
     const double p_in = side(s).inlet_pressure;
-    const std::size_t lanes = std::min<std::size_t>(std::max<std::size_t>(1, cpu_threads), 16);
+    const std::size_t lanes = std::max<std::size_t>(1, pool.thread_count());
     EosPtTable table;
     if (uses_co2_eos(fl)) {
         double t_min = std::numeric_limits<double>::infinity(), t_max = -std::numeric_limits<double>::infinity();

@@ -2,6 +2,7 @@
 
 #include "tpmshx/property_sampling.hpp"
 #include "tpmshx/side_physics.hpp"
+#include "tpmshx/engineering_evidence.hpp"
 
 #include "tpmshx/enthalpy_driver.hpp"
 #include "tpmshx/model_h_2d.hpp"
@@ -145,6 +146,7 @@ struct Full2DResult {
     double q_total=0.,q_solid=0.,energy_imbalance=0.;
     std::array<NuObservation,2> nu_observations;
     std::vector<RangeObservation> range_observations;
+    EngineeringEvidence engineering{};
 };
 
 enum class Full2DPhase {

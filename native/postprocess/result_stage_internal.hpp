@@ -125,8 +125,13 @@ private:
     Diagnostics& diag;
     std::array<std::array<std::optional<double>, 2>, 2> duties;
     std::array<std::optional<std::array<double, 2>>, 2> masses;
+    std::array<std::optional<double>, 2> t_outs;
+    std::array<std::optional<double>, 2> dps;
     double duty(std::size_t side, bool fine);
     std::array<double, 2> mass(std::size_t side);
+    double t_out(std::size_t side);
+    double dp(std::size_t side);
+    double engineering_metric(const std::string& name, std::size_t side);
 };
 
 Object mass_summary(const std::vector<Tensor>& faces, const GridEvidence& grid, int dimension,

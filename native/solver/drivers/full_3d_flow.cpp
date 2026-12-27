@@ -465,10 +465,10 @@ Simple3DControl FlowRun::call_control(std::size_t s, std::size_t cap, const Full
                 const std::size_t small_share = std::max<std::size_t>(1, 5 * total_threads / 16);
                 c.cpu_threads = c.ideal_gas ? std::max<std::size_t>(1, total_threads - small_share) : small_share;
             } else if (!result.outer.empty()) {
-                c.cpu_threads = c.ideal_gas ? 5 * total_threads / 8 : 3 * total_threads / 8;
+                c.cpu_threads = std::max<std::size_t>(1, c.ideal_gas ? 5 * total_threads / 8 : 3 * total_threads / 8);
             }
         } else if (input.a.fluid == input.b.fluid && uses_co2_eos(input.a.fluid)) {
-            c.cpu_threads = (s == 1) ? 5 * total_threads / 8 : 3 * total_threads / 8;
+            c.cpu_threads = std::max<std::size_t>(1, (s == 1) ? 5 * total_threads / 8 : 3 * total_threads / 8);
         }
     }
     return c;

@@ -2,6 +2,7 @@
 
 #include "tpmshx/property_sampling.hpp"
 #include "tpmshx/side_physics.hpp"
+#include "tpmshx/engineering_evidence.hpp"
 
 #include "tpmshx/enthalpy_driver.hpp"
 #include "tpmshx/closure_evidence.hpp"
@@ -190,6 +191,7 @@ struct Full3DResult {
     std::array<double,2> solid_exchange{},interior_exchange{},physical_mass_in{},physical_mass_out{},mass_imbalance{};
     double energy_imbalance=0.,interior_duty=0.,interior_imbalance=0.;
     double enthalpy_imbalance=std::numeric_limits<double>::quiet_NaN();
+    EngineeringEvidence engineering{};
 };
 
 enum class Full3DPhase {

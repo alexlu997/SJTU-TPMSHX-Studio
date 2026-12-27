@@ -357,6 +357,7 @@ std::unique_ptr<PlaneRaw> SavedPlaneRun::transfer() {
         out->last_ranges = {owner.last_ranges.data(), owner.last_ranges.size()};
         out->sampling = {owner.property_sampling.data(), owner.property_sampling.size()};
         out->model_h = {owner.model_h_iterations.data(), owner.model_h_iterations.size()};
+        out->engineering = r.engineering;
         for (std::size_t side = 0; side < 2; ++side) {
             const auto& value = r.flow[side].result;
             if (value.iterations) out->methods[side] = {value.fixed_density_acceleration

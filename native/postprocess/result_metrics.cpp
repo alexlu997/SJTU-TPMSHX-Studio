@@ -189,4 +189,46 @@ double quick_energy_imbalance(double first,double second,Diagnostics& d) {
     if (a::less(denominator,floor)) denominator=floor;
     return a::divide(numerator,denominator,d).value;
 }
+double engineering_lmtd(double t_in_a,double t_out_a,double t_in_b,double t_out_b,bool parallel) {
+    if (!std::isfinite(t_in_a) || !std::isfinite(t_out_a) || !std::isfinite(t_in_b) || !std::isfinite(t_out_b))
+        throw NumericError(TPMSHX_RESULT_VALUE_ERROR,"non-finite terminal temperature prevents LMTD");
+    const bool a_hot = t_in_a > t_in_b;
+    const bool b_hot = t_in_b > t_in_a;
+    if (!a_hot && !b_hot)
+        throw NumericError(TPMSHX_RESULT_VALUE_ERROR,"zero inlet temperature difference prevents LMTD");
+    const double th_in = a_hot ? t_in_a : t_in_b;
+    const double th_out = a_hot ? t_out_a : t_out_b;
+    const double tc_in = a_hot ? t_in_b : t_in_a;
+    const double tc_out = a_hot ? t_out_b : t_out_a;
+    const double dt1 = parallel ? (th_in - tc_in) : (th_in - tc_out);
+    const double dt2 = parallel ? (th_out - tc_out) : (th_out - tc_in);
+    if (!(dt1 > 0.) || !(dt2 > 0.) || !std::isfinite(dt1) || !std::isfinite(dt2))
+        throw NumericError(TPMSHX_RESULT_VALUE_ERROR,"non-positive terminal temperature difference prevents LMTD");
+    const double diff = dt1 - dt2;
+    const double scale = dt1 > dt2 ? dt1 : dt2;
+    if (std::abs(diff) <= 1e-12 * scale) return 0.5 * (dt1 + dt2);
+    const double rel = diff / dt2;
+    const double denom = std::abs(rel) < 1e-6 ? std::log1p(rel) : std::log(dt1 / dt2);
+    if (!std::isfinite(denom) || denom == 0.)
+        throw NumericError(TPMSHX_RESULT_VALUE_ERROR,"degenerate logarithmic denominator in LMTD");
+    return diff / denom;
+}
+double engineering_reynolds(double rho,double velocity,double diameter,double mu) {
+    if (!std::isfinite(rho) || !(rho > 0.) || !std::isfinite(velocity) || !(velocity > 0.)
+        || !std::isfinite(diameter) || !(diameter > 0.) || !std::isfinite(mu) || !(mu > 0.))
+        throw NumericError(TPMSHX_RESULT_VALUE_ERROR,"non-positive or non-finite input prevents Reynolds number");
+    return (rho * velocity * diameter) / mu;
+}
+double engineering_darcy_friction(double dp,double diameter,double rho,double velocity,double length) {
+    if (!std::isfinite(dp) || !(dp > 0.) || !std::isfinite(diameter) || !(diameter > 0.)
+        || !std::isfinite(rho) || !(rho > 0.) || !std::isfinite(velocity) || !(velocity > 0.)
+        || !std::isfinite(length) || !(length > 0.))
+        throw NumericError(TPMSHX_RESULT_VALUE_ERROR,"non-positive or non-finite input prevents Darcy friction factor");
+    return (dp * diameter) / (0.5 * rho * velocity * velocity * length);
+}
+double engineering_fanning_friction(double darcy_f) {
+    if (!std::isfinite(darcy_f) || !(darcy_f > 0.))
+        throw NumericError(TPMSHX_RESULT_VALUE_ERROR,"non-positive or non-finite Darcy friction factor prevents Fanning factor");
+    return 0.25 * darcy_f;
+}
 }  // namespace tpmshx::result::metrics

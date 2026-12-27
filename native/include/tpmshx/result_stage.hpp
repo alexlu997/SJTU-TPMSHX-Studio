@@ -1,5 +1,6 @@
 #pragma once
 #include "tpmshx/diagnostic_codes.hpp"
+#include "tpmshx/engineering_evidence.hpp"
 #include "tpmshx/recorded_report.hpp"
 #include "tpmshx/result_arithmetic.hpp"
 #include "tpmshx/result_balance_types.hpp"
@@ -236,6 +237,7 @@ struct ResultEvidence {
     Recorded<std::string> quick_model, arrangement;
     std::array<QuickSideEvidence, 2> quick;
     Recorded<double> hydraulic_diameter;
+    Recorded<tpmshx::EngineeringEvidence> engineering;
     std::vector<std::string> absent_records;
     std::vector<std::string> transfer_flags;
     std::vector<std::string> speed_extrapolation_flags;

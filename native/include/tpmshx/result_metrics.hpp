@@ -41,4 +41,9 @@ Tensor pressure_difference_field(const Array& inlet,const Array& outlet,Diagnost
 double quick_duty(double inlet,double outlet,double mass,double cp,bool cold,Diagnostics&);
 double quick_reynolds(double rho,double velocity,double diameter,double mu,Diagnostics&);
 double quick_energy_imbalance(double first,double second,Diagnostics&);
+// Paper-grade H30 engineering metrics (strict IEEE-754 scalar arithmetic).
+double engineering_lmtd(double t_in_a,double t_out_a,double t_in_b,double t_out_b,bool parallel);
+double engineering_reynolds(double rho,double velocity,double diameter,double mu);
+double engineering_darcy_friction(double dp,double diameter,double rho,double velocity,double length);
+double engineering_fanning_friction(double darcy_f);
 }  // namespace tpmshx::result::metrics

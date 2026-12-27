@@ -73,7 +73,7 @@ ResultEvidence fixture() {
 void cpp_contract() {
     auto input = fixture();
     auto output = evaluate(input);
-    require(output.metrics.size() == 17, "full 2D definitions");
+    require(output.metrics.size() == 34, "full 2D definitions");
     require(output.metrics.at("Q").value == 10, "main A duty");
     require(output.metrics.at("Q_B").value == -10, "signed B duty");
     require(output.metrics.at("Q_richardson_A").value == 14, "fine duty remains separate");
@@ -81,8 +81,69 @@ void cpp_contract() {
     require(output.metrics.at("T_out_A").value == 315, "native outward weighting");
     require(output.metrics.at("mass_flow_A").value == 4, "native inflow");
     require(output.metrics.at("mass").status == "insufficient_data", "missing mass evidence");
+    require(output.metrics.at("LMTD").status == "insufficient_data", "missing engineering evidence");
+    require(output.metrics.at("f_D_A").status == "insufficient_data", "missing engineering evidence for friction");
     require(output.qualification.design_eligible == true, "recorded qualification gates");
     require(output.metrics.at("Q_A").spec.description.rfind("Signed A-side", 0) == 0, "metric definition text");
+    // Analytical H30 verification: counter-flow and parallel-flow, Darcy = 4 * Fanning.
+    {
+        auto h30_in = fixture();
+        tpmshx::EngineeringEvidence ev{};
+        ev.dimension = 2;
+        auto make_side = [](int dir, double tin, double tout, double rho, double mu, double k, double cp, double hv, double dh_max) {
+            tpmshx::EngineeringSideEvidence s{};
+            s.available = true; s.ref_properties_valid = true; s.max_enthalpy_valid = true;
+            s.direction = dir; s.core_volume = 0.04; s.wetted_area = 20.0; s.flow_length = 0.2;
+            s.hydraulic_diameter = 0.002; s.porosity = 0.4; s.hv_volume_mean = hv;
+            s.inlet_temperature = tin; s.outlet_temperature = tout;
+            s.inlet_pressure = 101325.0; s.outlet_pressure = 101165.0;
+            s.ref_temperature = 0.5 * (tin + tout); s.ref_pressure = 101245.0;
+            s.ref_rho = rho; s.ref_mu = mu; s.ref_k = k; s.ref_cp = cp; s.ref_pr = cp * mu / k;
+            s.max_enthalpy_span = dh_max;
+            return s;
+        };
+        // Fixture has T_out_A = 315, T_out_B = 300, Q = 10, dP_A = 160, m_dot_A = 4.
+        // Set T_in_A = 350, T_in_B = 280 -> counter-flow dT1 = 350 - 300 = 50, dT2 = 315 - 280 = 35.
+        ev.sides[0] = make_side(0, 350.0, 315.0, 1.0, 2e-5, 0.03, 1000.0, 50000.0, 70000.0);
+        ev.sides[1] = make_side(1, 280.0, 300.0, 2.0, 4e-5, 0.06, 2000.0, 100000.0, 140000.0);
+        h30_in.engineering = ev;
+        const auto res = evaluate(h30_in);
+        const auto near = [](double actual, double expected, double tol = 1e-12) {
+            return std::abs(actual - expected) <= tol * std::max(1.0, std::abs(expected));
+        };
+        const double expected_lmtd = (50.0 - 35.0) / std::log(50.0 / 35.0);
+        require(res.metrics.at("LMTD").status == "available" && near(*res.metrics.at("LMTD").value, expected_lmtd), "H30 counter-flow LMTD");
+        require(res.metrics.at("LMTD").spec.definition_version == "engineering_h30_v1", "H30 version");
+        require(res.metrics.at("UA").spec.unit == "W/(m K)" && near(*res.metrics.at("UA").value, 10.0 / expected_lmtd), "H30 UA 2D");
+        require(near(*res.metrics.at("U").value, (10.0 / expected_lmtd) / 20.0), "H30 U");
+        require(near(*res.metrics.at("effectiveness").value, 10.0 / (4.0 * 70000.0)), "H30 effectiveness");
+        require(near(*res.metrics.at("NTU").value, (10.0 / expected_lmtd) / (4.0 * 70000.0 / 70.0)), "H30 NTU");
+        require(near(*res.metrics.at("h_v_A").value, 50000.0), "H30 h_v_A");
+        require(near(*res.metrics.at("h_A_A").value, 50000.0 * 0.04 / 20.0), "H30 h_A_A");
+        require(near(*res.metrics.at("Nu_A").value, (100.0 * 0.002) / 0.03), "H30 Nu_A");
+        const double u_ref_a = (4.0 * 0.2) / (1.0 * 0.4 * 0.04); // 50 m/s
+        require(near(*res.metrics.at("Re_A").value, (1.0 * u_ref_a * 0.002) / 2e-5), "H30 Re_A");
+        const double expected_fd = (160.0 * 0.002) / (0.5 * 1.0 * u_ref_a * u_ref_a * 0.2);
+        require(near(*res.metrics.at("f_D_A").value, expected_fd), "H30 f_D_A");
+        require(*res.metrics.at("f_F_A").value == 0.25 * (*res.metrics.at("f_D_A").value), "H30 f_D == 4*f_F exact");
+        // Parallel-flow check (dir_A == dir_B = 0): dT1 = 350-280 = 70, dT2 = 315-300 = 15.
+        h30_in.engineering->sides[1].direction = 0;
+        const auto res_par = evaluate(h30_in);
+        const double expected_par = (70.0 - 15.0) / std::log(70.0 / 15.0);
+        require(near(*res_par.metrics.at("LMTD").value, expected_par), "H30 parallel-flow LMTD");
+        // Temperature cross -> invalid LMTD, UA, U, NTU, but per-side h_v / f_D still available.
+        h30_in.engineering->sides[1].direction = 1;
+        h30_in.engineering->sides[1].inlet_temperature = 320.0; // dT2 = 315 - 320 = -5 < 0
+        const auto res_cross = evaluate(h30_in);
+        require(res_cross.metrics.at("LMTD").status == "invalid", "temperature cross rejects LMTD");
+        require(res_cross.metrics.at("f_D_A").status == "available", "per-side f_D stays available on cross");
+        // Missing ref properties -> insufficient_data for Nu/Re/f_D/f_F, h_v/h_A stay available.
+        h30_in.engineering->sides[0].ref_properties_valid = false;
+        const auto res_noref = evaluate(h30_in);
+        require(res_noref.metrics.at("Nu_A").status == "insufficient_data", "missing ref props for Nu");
+        require(res_noref.metrics.at("f_D_A").status == "insufficient_data", "missing ref props for f_D");
+        require(res_noref.metrics.at("h_A_A").status == "available", "h_A independent of ref props");
+    }
     input.executed_sides.at("A").fluid = "sco2";
     output = evaluate(input);
     require(!output.qualification.design_eligible, "sCO2 model scope stays unverified");

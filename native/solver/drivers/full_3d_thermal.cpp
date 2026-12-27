@@ -6,6 +6,7 @@
 #include "thermal/true_h_preparation.hpp"
 #include "thermal/model_h_common.hpp"
 #include "drivers/full_3d_thermal_controls.hpp"
+#include "drivers/engineering_evidence_helper.hpp"
 
 #include <utility>
 
@@ -736,20 +737,39 @@ void finish_result(const Full3DInput& input, const Full3DControl& control,
     result.simple_ok = true;
     result.envelope_ok = true;
     const auto n = shape(g);
+    double core_volume = 0., area_vol_int = 0., dh_vol_int = 0.;
+    std::array<double, 2> eps_vol_int{}, hv_vol_int{};
+    const auto& geo = input.geometry;
     for (std::size_t i = 0; i < g.nx; ++i)
         for (std::size_t j = 0; j < g.ny; ++j)
             for (std::size_t k = 0; k < g.nz; ++k) {
                 const std::array<std::size_t, 3> cell{i, j, k};
                 const auto p = index(n, cell);
                 const double vol = g.dx[i] * g.dy[j] * g.dz[k];
+                core_volume += vol;
+                area_vol_int += geo.area_density[p] * vol;
+                dh_vol_int += geo.hydraulic_diameter[p] * vol;
                 for (std::size_t s = 0; s < 2; ++s) {
+                    const double cell_hv = (candidate || result.thermal.hv[s].size() == hv[s].size())
+                        ? result.thermal.hv[s][p] : hv[s][p];
                     const double exchange = ((candidate ? result.thermal.hv[s][p] : hv[s][p])
                         * (temperature[2][p] - temperature[s][p])) * vol;
                     result.solid_exchange[s] += exchange;
-                    if (active(s) && cell[side(s).direction / 2] > 0 && cell[side(s).direction / 2] + 1 < n[side(s).direction / 2])
-                        result.interior_exchange[s] += exchange;
+                    if (active(s)) {
+                        eps_vol_int[s] += epsilon(s)[p] * vol;
+                        hv_vol_int[s] += cell_hv * vol;
+                        if (cell[side(s).direction / 2] > 0 && cell[side(s).direction / 2] + 1 < n[side(s).direction / 2])
+                            result.interior_exchange[s] += exchange;
+                    }
                 }
             }
+    double domain_len[3]{0., 0., 0.};
+    for (std::size_t i = 0; i < g.nx; ++i) domain_len[0] += g.dx[i];
+    for (std::size_t j = 0; j < g.ny; ++j) domain_len[1] += g.dy[j];
+    for (std::size_t k = 0; k < g.nz; ++k) domain_len[2] += g.dz[k];
+    result.engineering = {};
+    result.engineering.dimension = 3;
+    std::array<double, 2> port_in_pa{}, port_out_pa{};
     result.energy_imbalance = std::abs(result.solid_exchange[0] + result.solid_exchange[1])
         / (std::abs(result.solid_exchange[0]) + std::abs(result.solid_exchange[1]) + 1e-30);
     result.interior_duty = result.interior_exchange[1] != 0.
@@ -793,6 +813,8 @@ void finish_result(const Full3DInput& input, const Full3DControl& control,
         f.inlet_pressure = inlet_state(a, f);
         const auto port = inlet_pressure_state(sg, view(f.pressure), view(f.inlet_opening), view(f.outlet_opening), f.pressure_reference, a.inlet_pressure);
         result.pressure_drop[s] = port.realized_Pa - port.outlet_Pa;
+        port_in_pa[s] = port.realized_Pa;
+        port_out_pa[s] = port.outlet_Pa;
         const auto local_temperature = to_solver(g, a, view(temperature[s]), &properties.pool);
         const auto eps = to_solver(g, a, epsilon(s), &properties.pool);
         double mass_in = 0., mass_out = 0., signed_in = 0., signed_out = 0., weighted_t = 0., weighted_h = 0., plain_t = 0., plain_h = 0.;
@@ -884,7 +906,30 @@ void finish_result(const Full3DInput& input, const Full3DControl& control,
     result.converged = result.simple_ok && result.thermal_ok && result.outer_ok && result.finite_fields && result.envelope_ok;
     result.final_conductivity = std::move(thermal.conductivity);
     result.final_rho_cp = std::move(thermal.rho_cp);
-    for (std::size_t s = 0; s < 2; ++s) result.inlet_cp[s] = properties.inlet[s].cp;
+    for (std::size_t s = 0; s < 2; ++s) {
+        result.inlet_cp[s] = properties.inlet[s].cp;
+        if (!active(s) || core_volume <= 0.) continue;
+        const auto& a = side(s);
+        const auto& z = a.heat_transfer_geometry;
+        const double area_scale = (geo.asymmetric && z[2] > 0. && z[0] > 0.) ? (z[0] / z[2]) : 1.;
+        const double dh_scale = (geo.asymmetric && z[3] > 0. && z[1] > 0.) ? (z[1] / z[3]) : 1.;
+        auto& ev = result.engineering.sides[s];
+        ev.available = true;
+        ev.direction = a.direction;
+        ev.core_volume = core_volume;
+        ev.wetted_area = area_vol_int * area_scale;
+        ev.flow_length = domain_len[a.direction / 2];
+        ev.hydraulic_diameter = (dh_vol_int / core_volume) * dh_scale;
+        ev.porosity = eps_vol_int[s] / core_volume;
+        ev.hv_volume_mean = hv_vol_int[s] / core_volume;
+        ev.inlet_temperature = a.inlet_temperature;
+        ev.outlet_temperature = result.outlet_temperature[s];
+        ev.inlet_pressure = port_in_pa[s];
+        ev.outlet_pressure = port_out_pa[s];
+        tpmshx::detail::fill_engineering_thermodynamics(
+            ev, a.fluid, a.inlet_pressure, input.solve_b, side(1 - s).inlet_temperature,
+            properties.evaluator, eos);
+    }
 }
 
 }  // namespace tpmshx::full3d_detail

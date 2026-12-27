@@ -446,6 +446,7 @@ std::unique_ptr<VolumeRaw> SavedVolumeRun::transfer() {
                             r.stop == Full3DStop::cancelled ? 0 : o.last_ranges.size()};
         out->sampling = {o.property_sampling.data(), o.property_sampling.size()};
         out->model_h_iterations = {o.model_h_iterations.data(), o.model_h_iterations.size()};
+        out->engineering = r.engineering;
         return out;
     });
 }

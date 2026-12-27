@@ -512,7 +512,9 @@ Object norm_record(const balance::NormValues& value) {
 double MetricEvaluation::get(const std::string& name) {
     if (result.mode == "quick_design") return quick_metric(result, name, diag);
     const std::size_t side = ends_with(name, "_B") ? 1 : 0;
-    if (result.dimension == 3 && (side || name == "energy_imbalance_rel") && !result.active_fluids[1])
+    const bool needs_both = name == "energy_imbalance_rel" || name == "LMTD" || name == "UA"
+        || name == "U" || name == "effectiveness" || name == "NTU";
+    if (result.dimension == 3 && (side || needs_both) && !result.active_fluids[1])
         throw Unsupported("fluid B is inactive in this prepared research case");
     if (name == "Q") return metrics::duty_magnitude(duty(0, false));
     if (name == "Q_A" || name == "Q_B") return duty(side, false);
@@ -527,13 +529,13 @@ double MetricEvaluation::get(const std::string& name) {
         const auto fine = duty(side, true);
         return metrics::richardson_duty(fine, duty(side, false));
     }
-    if (starts_with(name, "dP_") || starts_with(name, "P_out_")) {
+    if (starts_with(name, "dP_")) return dp(side);
+    if (starts_with(name, "P_out_")) {
         const auto p = pressures(result, side, diag);
-        if (starts_with(name, "dP_")) return host_call(diag, [&] {return metrics::pressure_difference(arithmetic::python_float(p[0]), arithmetic::python_float(p[1]), diag);}).value;
         return result.dimension == 2 ? p[1] : host_call(diag, [&] {return metrics::absolute_outlet_pressure(arithmetic::python_float(p[1]),
             arithmetic::python_float(need(need(result.pressure[side], side_name(side)).reference, "P_ref_abs")), diag);}).value;
     }
-    if (starts_with(name, "T_out_")) return outlet_temperature(result, side, diag);
+    if (starts_with(name, "T_out_")) return t_out(side);
     if (starts_with(name, "mass_flow_")) return mass(side)[0];
     if (starts_with(name, "mass_imbalance_rel_")) {const auto m = mass(side); return metrics::mass_imbalance(m[0], m[1]);}
     if (name == "energy_imbalance_rel") {
@@ -549,6 +551,11 @@ double MetricEvaluation::get(const std::string& name) {
         if (result.dimension == 2) return host_call(diag, [&] {return metrics::solid_mass_2d(epsilon.array(), density.array(), dx.array(), dy.array(), diag);});
         return host_call(diag, [&] {return metrics::solid_mass_3d(epsilon.array(), density.array(), dx.array(), dy.array(), need(result.grid.widths[2], "dz").array(), diag);});
     }
+    if (name == "LMTD" || name == "UA" || name == "U" || name == "effectiveness" || name == "NTU"
+        || starts_with(name, "h_v_") || starts_with(name, "h_A_") || starts_with(name, "Nu_")
+        || starts_with(name, "Re_") || starts_with(name, "f_D_") || starts_with(name, "f_F_")) {
+        return engineering_metric(name, side);
+    }
     throw Unsupported("unsupported metric: " + name);
 }
 double MetricEvaluation::duty(std::size_t side, bool fine) {
@@ -559,6 +566,105 @@ double MetricEvaluation::duty(std::size_t side, bool fine) {
 std::array<double, 2> MetricEvaluation::mass(std::size_t side) {
     if (!masses[side]) masses[side] = mass_flow(result, side, diag);
     return *masses[side];
+}
+double MetricEvaluation::t_out(std::size_t side) {
+    if (!t_outs[side]) t_outs[side] = outlet_temperature(result, side, diag);
+    return *t_outs[side];
+}
+double MetricEvaluation::dp(std::size_t side) {
+    if (!dps[side]) {
+        const auto p = pressures(result, side, diag);
+        dps[side] = host_call(diag, [&] {return metrics::pressure_difference(
+            arithmetic::python_float(p[0]), arithmetic::python_float(p[1]), diag);}).value;
+    }
+    return *dps[side];
+}
+double MetricEvaluation::engineering_metric(const std::string& name, std::size_t side) {
+    const auto& ev = need(result.engineering, "engineering_evidence");
+    if (ev.dimension != result.dimension)
+        throw std::invalid_argument("engineering evidence dimension disagrees with result");
+    auto require_positive = [](double v, const char* what) -> double {
+        if (!std::isfinite(v) || !(v > 0.))
+            throw std::invalid_argument(std::string("non-positive or non-finite ") + what);
+        return v;
+    };
+    auto require_side = [&](std::size_t s) -> const tpmshx::EngineeringSideEvidence& {
+        if (!ev.sides[s].available) throw Missing("engineering_evidence." + side_name(s));
+        return ev.sides[s];
+    };
+    auto require_ref_props = [&](const tpmshx::EngineeringSideEvidence& se, std::size_t s) {
+        if (!se.ref_properties_valid) throw Missing("engineering_evidence." + side_name(s) + ".ref_properties");
+    };
+    auto channel_velocity = [&](std::size_t s, const tpmshx::EngineeringSideEvidence& se) -> double {
+        require_ref_props(se, s);
+        const double mdot = require_positive(mass(s)[0], "mass flow");
+        const double l_flow = require_positive(se.flow_length, "flow length");
+        const double rho = require_positive(se.ref_rho, "reference density");
+        const double eps = require_positive(se.porosity, "side porosity");
+        const double vol = require_positive(se.core_volume, "core volume");
+        return (mdot * l_flow) / (rho * eps * vol);
+    };
+    auto max_duty = [&](double& dt_max_out) -> double {
+        const auto& sa = require_side(0);
+        const auto& sb = require_side(1);
+        if (!sa.max_enthalpy_valid || !sb.max_enthalpy_valid)
+            throw Missing("engineering_evidence.max_enthalpy_span");
+        const double dt_max = std::abs(sa.inlet_temperature - sb.inlet_temperature);
+        dt_max_out = require_positive(dt_max, "inlet temperature span");
+        const double qa_max = require_positive(mass(0)[0], "mass flow A")
+            * require_positive(sa.max_enthalpy_span, "max enthalpy span A");
+        const double qb_max = require_positive(mass(1)[0], "mass flow B")
+            * require_positive(sb.max_enthalpy_span, "max enthalpy span B");
+        return std::min(qa_max, qb_max);
+    };
+    if (name == "LMTD" || name == "UA" || name == "U" || name == "NTU") {
+        const auto& sa = require_side(0);
+        const auto& sb = require_side(1);
+        const bool parallel = sa.direction >= 0 && sa.direction == sb.direction;
+        const double lmtd = metrics::engineering_lmtd(
+            sa.inlet_temperature, t_out(0), sb.inlet_temperature, t_out(1), parallel);
+        if (name == "LMTD") return lmtd;
+        const double q = require_positive(metrics::duty_magnitude(duty(0, false)), "heat duty");
+        const double ua = q / lmtd;
+        if (name == "UA") return ua;
+        if (name == "U") {
+            const double area_a = require_positive(sa.wetted_area, "wetted area A");
+            const double area_b = require_positive(sb.wetted_area, "wetted area B");
+            return ua / (0.5 * (area_a + area_b));
+        }
+        double dt_max = 0.;
+        const double q_max = max_duty(dt_max);
+        const double c_min = require_positive(q_max / dt_max, "effective C_min");
+        return ua / c_min;
+    }
+    if (name == "effectiveness") {
+        double dt_max = 0.;
+        const double q_max = max_duty(dt_max);
+        const double q = require_positive(metrics::duty_magnitude(duty(0, false)), "heat duty");
+        return q / q_max;
+    }
+    const auto& se = require_side(side);
+    if (starts_with(name, "h_v_")) return require_positive(se.hv_volume_mean, "volume-mean hv");
+    if (starts_with(name, "h_A_") || starts_with(name, "Nu_")) {
+        const double hv_mean = require_positive(se.hv_volume_mean, "volume-mean hv");
+        const double vol = require_positive(se.core_volume, "core volume");
+        const double area = require_positive(se.wetted_area, "wetted area");
+        const double h_area = (hv_mean * vol) / area;
+        if (starts_with(name, "h_A_")) return h_area;
+        require_ref_props(se, side);
+        const double dh = require_positive(se.hydraulic_diameter, "hydraulic diameter");
+        const double k_ref = require_positive(se.ref_k, "reference conductivity");
+        return (h_area * dh) / k_ref;
+    }
+    if (starts_with(name, "Re_")) {
+        const double u_ref = channel_velocity(side, se);
+        return metrics::engineering_reynolds(se.ref_rho, u_ref, se.hydraulic_diameter, se.ref_mu);
+    }
+    const double u_ref = channel_velocity(side, se);
+    const double f_d = metrics::engineering_darcy_friction(
+        dp(side), se.hydraulic_diameter, se.ref_rho, u_ref, se.flow_length);
+    if (starts_with(name, "f_D_")) return f_d;
+    return metrics::engineering_fanning_friction(f_d);
 }
 
 Object mass_summary(const std::vector<Tensor>& faces, const GridEvidence& grid, int dimension,

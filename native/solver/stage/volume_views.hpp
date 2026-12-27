@@ -7,6 +7,7 @@
 #include "thermal/closure_evidence_types.hpp"
 #include "thermal/temperature_evidence_types.hpp"
 #include "stage/physical_ledger_types.hpp"
+#include "tpmshx/engineering_evidence.hpp"
 #include <memory>
 
 namespace tpmshx::stages {
@@ -178,6 +179,7 @@ struct VolumeRaw {
     tpmshx_range_observations_view_v1 last_ranges;
     tpmshx_property_sampling_v1 sampling;
     tpmshx_model_h_iteration_records_v1 model_h_iterations;
+    tpmshx::EngineeringEvidence engineering{};
     std::unique_ptr<VolumeBuffers> buffers;
     VolumeRaw() = default;
     ~VolumeRaw();

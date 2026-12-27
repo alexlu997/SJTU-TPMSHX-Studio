@@ -1,4 +1,5 @@
 #include "stage/execution_report.hpp"
+#include "stage/engineering_evidence_report.hpp"
 #include "stage/stage_algorithms.hpp"
 #include "tpmshx/diagnostic_codes.hpp"
 #include "tpmshx/preparation_df_data.hpp"
@@ -596,6 +597,8 @@ std::string volume_report(Capture3D& owner) {
             levels.push_back(level.has_model_h ? volume_balance(level.model_h, cells) : Report());
         }
         report.emplace("model_h", std::move(levels));
+        if (owner.raw->engineering.dimension == 3)
+            report.emplace("engineering_evidence", engineering_evidence_report(owner.raw->engineering));
         return report;
     }, error, sizeof(error));
     if (!text) throw std::runtime_error(error[0] ? error : "native stage returned no execution report");

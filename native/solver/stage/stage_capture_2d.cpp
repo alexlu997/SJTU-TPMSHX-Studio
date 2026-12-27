@@ -1,4 +1,5 @@
 #include "stage/execution_report.hpp"
+#include "stage/engineering_evidence_report.hpp"
 #include "stage/stage_algorithms.hpp"
 #include "stage/stage_records.hpp"
 #include "tpmshx/simple_convergence.hpp"
@@ -576,6 +577,8 @@ std::string plane_report(Capture2D& owner) {
                 owner.summary.model_h_cell_count[i], owner.summary.model_h_area_m2[i]) : Report());
         }
         report.emplace("model_h", std::move(levels));
+        if (owner.raw.engineering.dimension == 2)
+            report.emplace("engineering_evidence", engineering_evidence_report(owner.raw.engineering));
         return report;
     }, error, sizeof(error));
     if (!json) throw std::runtime_error(error[0] ? error : "native stage returned no execution report");
