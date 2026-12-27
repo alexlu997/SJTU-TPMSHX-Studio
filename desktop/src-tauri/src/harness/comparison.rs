@@ -8,6 +8,70 @@ pub const METRICS: [&str; 6] = [
     "dP_B",
     "energy_imbalance_rel",
 ];
+pub const H30_METRICS: [&str; 17] = [
+    "LMTD",
+    "UA",
+    "U",
+    "effectiveness",
+    "NTU",
+    "h_v_A",
+    "h_v_B",
+    "h_A_A",
+    "h_A_B",
+    "Nu_A",
+    "Nu_B",
+    "Re_A",
+    "Re_B",
+    "f_D_A",
+    "f_D_B",
+    "f_F_A",
+    "f_F_B",
+];
+pub fn h30_unit(k: &str, dim: u64) -> Option<&'static str> {
+    match k {
+        "LMTD" => Some("K"),
+        "UA" if dim == 2 => Some("W/(m K)"),
+        "UA" => Some("W/K"),
+        "U" | "h_A_A" | "h_A_B" => Some("W/(m2 K)"),
+        "h_v_A" | "h_v_B" => Some("W/(m3 K)"),
+        "effectiveness" | "NTU" | "Nu_A" | "Nu_B" | "Re_A" | "Re_B" | "f_D_A" | "f_D_B"
+        | "f_F_A" | "f_F_B" => Some("1"),
+        _ => None,
+    }
+}
+pub fn pec(base: &Value, run: &Value, side: &str, is_base: bool) -> Value {
+    let nu_key = if side == "B" { "Nu_B" } else { "Nu_A" };
+    let f_key = if side == "B" { "f_D_B" } else { "f_D_A" };
+    let unavailable =
+        |reason: &str| json!({"value":null,"unit":"1","status":"unavailable","reason":reason});
+    let bm_nu = &base["metrics"][nu_key];
+    let bm_f = &base["metrics"][f_key];
+    let rm_nu = &run["metrics"][nu_key];
+    let rm_f = &run["metrics"][f_key];
+    if bm_nu["unit"] != "1" || bm_f["unit"] != "1" || rm_nu["unit"] != "1" || rm_f["unit"] != "1" {
+        return unavailable("缺少 H30 指标");
+    }
+    let (Some(nu0), Some(f0)) = (value(bm_nu), value(bm_f)) else {
+        return unavailable("基准缺少 Nu 或 f_D");
+    };
+    if nu0 <= 0. || f0 <= 0. {
+        return unavailable("基准 Nu 或 f_D 非正");
+    }
+    if is_base {
+        return json!({"value":1.0,"unit":"1","status":"available","reason":"基准"});
+    }
+    let (Some(nu), Some(f)) = (value(rm_nu), value(rm_f)) else {
+        return unavailable("指标不可用");
+    };
+    if nu <= 0. || f <= 0. {
+        return unavailable("Nu 或 f_D 非正");
+    }
+    let ratio = (nu / nu0) / (f / f0).cbrt();
+    if !ratio.is_finite() || ratio <= 0. {
+        return unavailable("PEC 溢出");
+    }
+    json!({"value":ratio,"unit":"1","status":"available","reason":""})
+}
 pub fn eligible(r: &Value) -> bool {
     r["converged"] == true
         && r["physics_ok"] == true
@@ -25,6 +89,9 @@ fn cell(a: &Value, b: &Value, k: &str, base: bool) -> Value {
     let none = |reason: &str| json!({"delta":null,"relative_pct":null,"reason":reason});
     if base {
         return none("基准");
+    }
+    if a.is_null() || b.is_null() {
+        return none("指标不可用");
     }
     if a["unit"] != b["unit"] {
         return none("单位不同");
@@ -123,9 +190,41 @@ pub fn compare(runs: &[Value]) -> Reply<Value> {
         })
         .collect();
     let columns:Vec<_>=runs.iter().map(|r|json!({"number":r["number"],"changed_factors":factors(a,r),"display_passed":eligible(r)})).collect();
-    Ok(
-        json!({"format":"Comparison/v1","formula_version":1,"baseline":a["number"],"columns":columns,"rows":rows,"design_eligible":runs.iter().all(eligible)}),
-    )
+    let has_h30 = runs.iter().any(|r| {
+        r["metrics"]
+            .as_object()
+            .is_some_and(|m| H30_METRICS.iter().any(|k| m.contains_key(*k)))
+    });
+    let engineering_rows: Vec<_> = if has_h30 {
+        H30_METRICS
+            .iter()
+            .map(|&k| {
+                let cells: Vec<_> = runs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| cell(&a["metrics"][k], &r["metrics"][k], k, i == 0))
+                    .collect();
+                json!({"metric":k,"cells":cells})
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let pec_a: Vec<_> = runs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| pec(a, r, "A", i == 0))
+        .collect();
+    let pec_b: Vec<_> = runs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| pec(a, r, "B", i == 0))
+        .collect();
+    Ok(json!({
+        "format":"Comparison/v1","formula_version":1,"baseline":a["number"],
+        "columns":columns,"rows":rows,"engineering_rows":engineering_rows,
+        "pec":{"A":pec_a,"B":pec_b},"design_eligible":runs.iter().all(eligible)
+    }))
 }
 #[test]
 fn signed_and_unavailable() {
@@ -145,4 +244,24 @@ fn signed_and_unavailable() {
     let r = json!({"converged":true,"physics_ok":true,"applicability_ok":false,"eligibility":"rejected","nu_only_applicability":true});
     assert!(eligible(&r));
     assert!(compare(&[r.clone(), r]).is_err());
+    // PEC formula check: (Nu/Nu0) / (f_D/f_D0)^(1/3).
+    let base = json!({"metrics":{"Nu_A":m(20.0,"1"),"f_D_A":m(1.0,"1")}});
+    let cand = json!({"metrics":{"Nu_A":m(40.0,"1"),"f_D_A":m(8.0,"1")}});
+    let p0 = pec(&base, &base, "A", true);
+    let p1 = pec(&base, &cand, "A", false);
+    assert_eq!(p0["value"], 1.0);
+    assert_eq!(p0["reason"], "基准");
+    assert!((p1["value"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+    let cand_better = json!({"metrics":{"Nu_A":m(30.0,"1"),"f_D_A":m(1.0,"1")}});
+    assert!(
+        (pec(&base, &cand_better, "A", false)["value"]
+            .as_f64()
+            .unwrap()
+            - 1.5)
+            .abs()
+            < 1e-12
+    );
+    let zero_f = json!({"metrics":{"Nu_A":m(30.0,"1"),"f_D_A":m(0.0,"1")}});
+    assert_eq!(pec(&base, &zero_f, "A", false)["status"], "unavailable");
+    assert_eq!(pec(&base, &cand, "B", false)["status"], "unavailable");
 }

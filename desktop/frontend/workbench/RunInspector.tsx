@@ -1,8 +1,9 @@
-import {center, idx, interpolated, phases, reading, type Field, type Probe} from '../data'
+import {center, idx, interpolated, phases, reading, type Field, type Metric, type Probe} from '../data'
 import {useLayoutEffect,useState} from 'react'
 import {runtime,type measureFrame} from '../computeClient'
 import {fieldGate} from '../diagnostics'
 import {Diagnostics} from '../DiagnosticSummary'
+import {formatMetric} from '../report/FactLink'
 import {qualification, type Selection} from './history'
 import type {Groups} from '../fieldGroups'
 import {codes,displayed,units,type Quantity} from '../scalars'
@@ -61,6 +62,46 @@ function Readings({f, probe, groups}: {f: Field; probe: Probe; groups: Groups}) 
   </>
 }
 
+function EngineeringMetrics({metrics}:{metrics?:Record<string,Metric>}){
+  if(!metrics||!Object.keys(metrics).length)return null
+  const fmt=(k:string)=>{
+    const m=metrics[k]
+    return m?.status==='available'&&m.value!==null?formatMetric(m,k):'—'
+  }
+  const titleOf=(k:string)=>{
+    const m=metrics[k]
+    return m?.status==='available'&&m.value!==null?`${m.value} ${m.unit}`:undefined
+  }
+  const sideRows:[string,string,string][]= [
+    ['hv','h_v_A','h_v_B'],
+    ['hA','h_A_A','h_A_B'],
+    ['Nu','Nu_A','Nu_B'],
+    ['Re','Re_A','Re_B'],
+    ['fD (达西)','f_D_A','f_D_B'],
+    ['fF (范宁)','f_F_A','f_F_B'],
+  ]
+  return <section className="h30-section">
+    <details className="h30-panel" open>
+      <summary>工程性能指标（H30）</summary>
+      <div className="h30-group">
+        <Row name="LMTD" value={fmt('LMTD')}/>
+        <Row name="总热导 UA" value={fmt('UA')}/>
+        <Row name="总传热系数 U" value={fmt('U')}/>
+        <Row name="有效度 ε" value={fmt('effectiveness')}/>
+        <Row name="传热单元数 NTU" value={fmt('NTU')}/>
+      </div>
+      <table className="h30-side-table" aria-label="双侧流动与换热工程指标">
+        <thead><tr><th scope="col">指标</th><th scope="col">A 侧</th><th scope="col">B 侧</th></tr></thead>
+        <tbody>{sideRows.map(([label,ka,kb])=><tr key={label}>
+          <th scope="row">{label}</th>
+          <td title={titleOf(ka)}>{fmt(ka)}</td>
+          <td title={titleOf(kb)}>{fmt(kb)}</td>
+        </tr>)}</tbody>
+      </table>
+    </details>
+  </section>
+}
+
 export function RunInspector({ntop,receipt,updating,selection, groups, probe, onClear,load,save,timing,frame}: {ntop?:{open:()=>void;reason?:string};receipt?:string;updating?:boolean;timing?:string;frame?:ReturnType<typeof measureFrame>;save?:(kind:'png'|'csv')=>void;load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
   const {field: f, run: {job: {warnings}}} = selection
   const run=runtime(selection.run.job)
@@ -93,6 +134,7 @@ export function RunInspector({ntop,receipt,updating,selection, groups, probe, on
       <Row name="适用范围" cls={badge(applicability)} value={check(applicability)}/>
       <Row name="设计资格" cls={badge(ok)} value={qualification(status)}/>
     </section>
+    <EngineeringMetrics metrics={f.engineeringMetrics}/>
     <section className="readings" data-probe={!updating && probe && '__TM1_SELF_CHECK__' in window ?
       JSON.stringify({world: probe.world, index: probe.slice(), vertex: probe.vertex}) : undefined}>
       <h3>定点读数{probe && <button onClick={onClear}>清除</button>}</h3>

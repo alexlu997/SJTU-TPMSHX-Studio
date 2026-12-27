@@ -37,11 +37,11 @@ export type Metric = {value:number|null;unit:string;status:string}
 export type Field = {
   generation?:number; attempt_no?:number
   job_id:string; result_id:string; topology:Topology; grid:Preview; shape:number[]; limits:Limits; ranges:Limits[]; converged:boolean; nuOnlyApplicability:boolean;
-  inletsK:[number,number]; metrics:Record<string,Metric>; requirements:Record<string,boolean>; status:string;
+  inletsK:[number,number]; metrics:Record<string,Metric>; engineeringMetrics?:Record<string,Metric>; requirements:Record<string,boolean>; status:string;
   axes:Float64Array[]; values:Float64Array[]
 }
 export type Probe = [number,number,number] & {phase?:number;geometryEpoch?:number;resultId?:string;cursor?:[number,number];world?:[number,number,number];smooth?:boolean;vertex?:{field:string;value:number;indices:number[];weights:number[]}}
-export type Report = Pick<Field,'inletsK'|'metrics'|'requirements'|'status'|'converged'|'nuOnlyApplicability'> & {descriptor:{cell_shape:number[];job_id:string;result_id:string;resource_id:string;byte_length:number;format:string}}
+export type Report = Pick<Field,'inletsK'|'metrics'|'engineeringMetrics'|'requirements'|'status'|'converged'|'nuOnlyApplicability'> & {descriptor:{cell_shape:number[];job_id:string;result_id:string;resource_id:string;byte_length:number;format:string}}
 export const phases = ['流体 A','流体 B','固体']
 export function unpack(raw:ArrayBuffer,report:Report,topology:Topology,grid:Preview): Field {
   const {descriptor:d,...meta}=report, shape=d.cell_shape

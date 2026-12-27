@@ -573,6 +573,16 @@ fn assemble(generation: u32, key: &Key, batch: &Batch, states: Vec<State>) -> Re
                     metrics[k] =
                         json!({"unit":m["unit"],"status":m["status"],"value":comparison::value(m)});
                 }
+                let mut engineering_metrics = json!({});
+                if let Some(obj) = r["metrics"].as_object() {
+                    for &k in &comparison::H30_METRICS {
+                        if let Some(m) = obj.get(k) {
+                            engineering_metrics[k] = json!({
+                                "unit":m["unit"],"status":m["status"],"value":comparison::value(m)
+                            });
+                        }
+                    }
+                }
                 let mut qualification = json!({});
                 for k in [
                     "converged",
@@ -587,7 +597,7 @@ fn assemble(generation: u32, key: &Key, batch: &Batch, states: Vec<State>) -> Re
                 point["sample"] = json!({
                     "number":r["number"],"job_id":r["job_id"],"result_id":r["result_id"],"row_version":r["row_version"],"expected_sha256":r["result_sha256"],
                     "source":{"seq":set["seq"],"fact_set_id":set["id"],"column":0},
-                    "x":x_value(&batch.parameter,r)?,"metrics":metrics,"qualification":qualification,"changed_factors":factors
+                    "x":x_value(&batch.parameter,r)?,"metrics":metrics,"engineering_metrics":engineering_metrics,"qualification":qualification,"changed_factors":factors
                 });
                 verified.push(Verified {
                     index,

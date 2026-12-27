@@ -168,6 +168,7 @@ def copy_result(capture, control, cpu, resume_state):
     r_obs, r_warn, last_ranges = stage_capture.stage_closures((capture['observations'], capture['last_ranges']))
     out.update(
         {k: report[k] for k in ('effective_settings', 'property_sampling', 'model_h_iterations', 'enthalpy_update_normalization')},
+        **({'engineering_evidence': report['engineering_evidence']} if 'engineering_evidence' in report else {}),
         solver_notices=tuple(diagnostic_record(**row) for row in report['solver_notices']),
         convergence_gates={k: None if g[0] < 0 else bool(g[0]) for k, g in evidence['gates'].items()},
         range_observations=r_obs, range_warnings=r_warn, last_closure_ranges=last_ranges,

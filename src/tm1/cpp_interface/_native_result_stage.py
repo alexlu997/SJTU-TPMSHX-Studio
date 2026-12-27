@@ -191,6 +191,34 @@ class _Evidence:
                     inlet=self.ranges(value['inlet']), final=self.ranges(value['final']),
                     required=[(self.text(r['group']), self.text(r['side']), [self.text(k) for k in r['source']]) for r in value['required']],
                     scope_notes=[self.text(i) for i in value['scope_notes']])
+    def engineering(self, value):
+        sides_in = _read(value, 'sides', None)
+        sides_out = {}
+        if isinstance(sides_in, Mapping):
+            num_keys = (
+                'core_volume_m3', 'wetted_area_m2', 'flow_length_m', 'hydraulic_diameter_m',
+                'porosity', 'hv_volume_mean_W_m3K', 'inlet_temperature_K', 'outlet_temperature_K',
+                'inlet_pressure_Pa', 'outlet_pressure_Pa', 'ref_temperature_K', 'ref_pressure_Pa',
+                'ref_rho_kg_m3', 'ref_mu_Pa_s', 'ref_k_W_mK', 'ref_cp_J_kgK', 'ref_pr',
+                'max_enthalpy_span_J_kg',
+            )
+            for s in 'AB':
+                row = _read(sides_in, s, None)
+                if row is None:
+                    sides_out[s] = None
+                    continue
+                if isinstance(row, _Fault):
+                    sides_out[s] = row
+                    continue
+                if not isinstance(row, Mapping):
+                    raise TypeError(f'engineering_evidence.sides.{s} must be a mapping')
+                packed = {'direction': self.integer(_read(row, 'direction', -1))}
+                for k in num_keys:
+                    packed[k] = self.number(_read(row, k, None))
+                packed['ref_properties_valid'] = bool(_read(row, 'ref_properties_valid', False))
+                packed['max_enthalpy_valid'] = bool(_read(row, 'max_enthalpy_valid', False))
+                sides_out[s] = packed
+        return dict(dimension=self.integer(_read(value, 'dimension', 0)), sides=sides_out)
     def pack(self, result, query, declaration_dimension, raw_field_names, gate_names):
         meta, flux = result.metadata, result.boundary_fluxes
         out = dict(result_id=_text(result.result_id), applicability=self.convert(meta.get('applicability_evidence'), self.applicability))
@@ -243,7 +271,8 @@ class _Evidence:
         out.update(parameter_epsilon=self.array(_read(params, 'eps', _MISSING)),
                    design_epsilon=self.array(_read(meta.get('design_fields', {}), 'eps_arr', _MISSING)),
                    split_a=self.array(meta.get('split_A', _MISSING)),
-                   solid_density=self.array(meta.get('solid_density_kg_m3', _MISSING)))
+                   solid_density=self.array(meta.get('solid_density_kg_m3', _MISSING)),
+                   engineering=self.convert(meta.get('engineering_evidence'), self.engineering))
         return out
     def _quick(self, out, meta, flux, pressures):
         params, props = _read(meta, 'parameters'), _read(meta, 'properties')

@@ -215,7 +215,7 @@ def capture_result(case, cfg, prepared, native, *, application_hv, zone_summary,
     audit = {
         **{k: native[k] for k in ('continuation', 'runtime_resources', '_native_applicability', 'effective_settings',
                                   'enthalpy_update_normalization', 'simple_velocity_relaxation', 'simple_flow',
-                                  'model_h_iterations') if k in native},
+                                  'model_h_iterations', 'engineering_evidence') if k in native},
         **({'native': native['native_metadata']} if 'native_metadata' in native else {}),
         'diagnostic_records': tuple(records), '_last_closure_ranges': native['last_closure_ranges'],
     }

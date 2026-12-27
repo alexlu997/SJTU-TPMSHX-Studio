@@ -44,8 +44,19 @@ def _facts(item, config, resolved, attempt, header, perf, metrics_sha):
     _require(isinstance(build, str) and re.fullmatch('[a-f0-9]{64}', build))
     axes = [list(map(float, header.grid['d'+axis])) for axis in header.grid['axis_order']]
     metrics = {}
-    for name, unit in {'Q': 'W/m' if dim == 2 else 'W', 'dP_A': 'Pa', 'dP_B': 'Pa',
-                       'T_out_A': 'K', 'T_out_B': 'K', 'energy_imbalance_rel': '1'}.items():
+    core_specs = {
+        'Q': 'W/m' if dim == 2 else 'W', 'dP_A': 'Pa', 'dP_B': 'Pa',
+        'T_out_A': 'K', 'T_out_B': 'K', 'energy_imbalance_rel': '1',
+    }
+    h30_specs = {
+        'LMTD': 'K', 'UA': 'W/(m K)' if dim == 2 else 'W/K', 'U': 'W/(m2 K)',
+        'effectiveness': '1', 'NTU': '1',
+        'h_v_A': 'W/(m3 K)', 'h_v_B': 'W/(m3 K)',
+        'h_A_A': 'W/(m2 K)', 'h_A_B': 'W/(m2 K)',
+        'Nu_A': '1', 'Nu_B': '1', 'Re_A': '1', 'Re_B': '1',
+        'f_D_A': '1', 'f_D_B': '1', 'f_F_A': '1', 'f_F_B': '1',
+    }
+    def _record_metric(name, unit):
         metric = perf.metrics[name]
         _require(metric.spec.unit == unit and type(metric.value) is not bool)
         if metric.status == 'available':
@@ -53,6 +64,11 @@ def _facts(item, config, resolved, attempt, header, perf, metrics_sha):
         else:
             _require(metric.status in ('unsupported', 'insufficient_data', 'invalid') and metric.value is None)
         metrics[name] = dict(value=metric.value, unit=unit, status=metric.status, reason=metric.reason)
+    for name, unit in core_specs.items():
+        _record_metric(name, unit)
+    for name, unit in h30_specs.items():
+        if name in perf.metrics:
+            _record_metric(name, unit)
     design = perf.qualification['design']
     gates = design['requirements']
     physical, applicability = (_tri(gates[k]) for k in ('physical', 'applicability'))

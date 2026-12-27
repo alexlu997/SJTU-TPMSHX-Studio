@@ -8,6 +8,7 @@ import {call,connection,historyBatch} from '../bridge'
 import type {Job,Metric} from '../data'
 import type {Entry,Page} from '../workbench/historyState'
 import {checkFacts,reference,sealed,verdict,type EvidenceRun,type Facts,type Binding} from './protocol'
+import {formatMetric,h30MetricKeys,h30MetricName,isH30Metric} from './FactLink'
 import {displayGate} from '../diagnostics'
 import {Diagnostics} from '../DiagnosticSummary'
 import {Progress} from './Progress'
@@ -59,6 +60,7 @@ export function Result({binding,job,view,control,entries,proof,evidence,focus,se
   const [error,fail]=useState('')
   const [retry,refresh]=useState(0)
   const [more,expand]=useState(false)
+  const [showH30,toggleH30]=useState(false)
   const known=entries.find(r=>r.job_id===binding.job_id)
   useEffect(()=>{
     let live=true
@@ -92,13 +94,17 @@ export function Result({binding,job,view,control,entries,proof,evidence,focus,se
       expand(true)
       return
     }
+    if(isH30Metric(focus.metric)&&!showH30){
+      toggleH30(true)
+      return
+    }
     const frame=requestAnimationFrame(()=>{
       const el=document.getElementById('fact-'+evidence.seq+'-0-'+focus.metric)
       el?.focus({preventScroll:true})
       el?.scrollIntoView({block:'center'})
     })
     return ()=>cancelAnimationFrame(frame)
-  },[focus,evidence?.id,evidence?.seq,Boolean(result?.facts),more])
+  },[focus,evidence?.id,evidence?.seq,Boolean(result?.facts),more,showH30])
   if(active)return <Progress job={current} number={binding.number} control={control}/>
   if(evidence&&!checked)return <div className="rp-heading" data-evidence={evidence.seq} data-job={binding.job_id}>
     <strong>#{binding.number}</strong>{checked===false?'历史快照，原件未复核':'正在复核原件…'}
@@ -126,17 +132,28 @@ export function Result({binding,job,view,control,entries,proof,evidence,focus,se
       <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-dP_A':undefined}><span>A 侧压降</span><strong title={m.dP_A.value==null?undefined:m.dP_A.value+" Pa"}>{pressure(m.dP_A.value)}</strong></div>
       <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-dP_B':undefined}><span>B 侧压降</span><strong title={m.dP_B.value==null?undefined:m.dP_B.value+" Pa"}>{pressure(m.dP_B.value)}</strong></div>
     </div>
-    {proof&&<>
-      <button className="fact-more" aria-expanded={more} onClick={()=>expand(!more)}>{more?'收起入口参数':'展开入口参数'}</button>
-      {more&&<div className="rp-facts rp-inlets">
-        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-u_A':undefined}><span>A 入口速度</span><strong>{proof.inlets.A.u_mps} m/s</strong></div>
-        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-u_B':undefined}><span>B 入口速度</span><strong>{proof.inlets.B.u_mps} m/s</strong></div>
-        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-T_in_A':undefined}><span>A 入口温度</span><strong>{proof.inlets.A.T_in_K} K</strong></div>
-        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-T_in_B':undefined}><span>B 入口温度</span><strong>{proof.inlets.B.T_in_K} K</strong></div>
-        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-P_in_A':undefined}><span>A 入口压力</span><strong>{pressure(proof.inlets.A.P_in_Pa)}</strong></div>
-        <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-P_in_B':undefined}><span>B 入口压力</span><strong>{pressure(proof.inlets.B.P_in_Pa)}</strong></div>
-      </div>}
-    </>}
+    {(proof||h30MetricKeys.some(k=>k in m))&&<div className="fact-toggles">
+      {proof&&<button className="fact-more" aria-expanded={more} onClick={()=>expand(!more)}>{more?'收起入口参数':'展开入口参数'}</button>}
+      {h30MetricKeys.some(k=>k in m)&&<button className="fact-more" data-h30-toggle aria-expanded={showH30} onClick={()=>toggleH30(!showH30)}>{showH30?'收起工程指标':'展开工程指标（H30）'}</button>}
+    </div>}
+    {proof&&more&&<div className="rp-facts rp-inlets">
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-u_A':undefined}><span>A 入口速度</span><strong>{proof.inlets.A.u_mps} m/s</strong></div>
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-u_B':undefined}><span>B 入口速度</span><strong>{proof.inlets.B.u_mps} m/s</strong></div>
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-T_in_A':undefined}><span>A 入口温度</span><strong>{proof.inlets.A.T_in_K} K</strong></div>
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-T_in_B':undefined}><span>B 入口温度</span><strong>{proof.inlets.B.T_in_K} K</strong></div>
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-P_in_A':undefined}><span>A 入口压力</span><strong>{pressure(proof.inlets.A.P_in_Pa)}</strong></div>
+      <div tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-P_in_B':undefined}><span>B 入口压力</span><strong>{pressure(proof.inlets.B.P_in_Pa)}</strong></div>
+    </div>}
+    {showH30&&h30MetricKeys.some(k=>k in m)&&<div className="rp-facts rp-h30-grid">
+      {h30MetricKeys.map(k=>{
+        const v=m[k]
+        if(!v)return null
+        return <div key={k} tabIndex={-1} id={evidence?'fact-'+evidence.seq+'-0-'+k:undefined}>
+          <span>{h30MetricName[k]}</span>
+          <strong title={v.value==null?undefined:v.value+' '+v.unit}>{formatMetric(v,k)}</strong>
+        </div>
+      })}
+    </div>}
     <div className="rp-grid-summary">实际网格　<strong>{f.actual_shape.join(' × ')}</strong>
       <span className="rp-checks">{([['收敛',f.converged],['物理',f.physics_ok],['适用范围',gate.applicability]] as const)
         .map(([name,v])=><span key={name} className={v?'badge green':'badge warn'}>

@@ -3,7 +3,7 @@ import {GitCompare,Sparkles} from 'lucide-react'
 import {call} from '../bridge'
 import {fluidNames} from '../data'
 import {formatMetric,metricName} from './FactLink'
-import {qualified,resolveFact,sealed,trendKeys,usable,verifiedPoints,
+import {computePec,qualified,resolveFact,sealed,trendKeys,usable,verifiedPoints,
   type Axis,type ChartChoice,type FactRef,type FactSet,type InspectSweep,type Plot,type SweepView,type Trend,type VerifiedSample} from './protocol'
 import type {Flow} from './useReport'
 
@@ -142,13 +142,17 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
   const [pref,select]=useState<Preference>(()=>preferences.get(sweep_id)??{metric:'Q',side:'A',mode:'trend'})
   const [selection,pick]=useState<number>()
   const [checks,choose]=useState<number[]>(()=>points.length<=4?points.map(p=>p.index):[])
+  const [pecBase,setPecBase]=useState<number|undefined>(()=>points[0]?.index)
   const previous=useRef(view)
   const selected=selection===undefined?undefined:sameSamples(previous.current,view,[selection])[0]
   const compare=sameSamples(previous.current,view,checks)
+  const preservedBase=pecBase===undefined?undefined:sameSamples(previous.current,view,[pecBase])[0]
+  const activeBase=points.find(p=>p.index===preservedBase)??points[0]
+  const hasH30=points.some(p=>p.sample.engineering_metrics&&Object.keys(p.sample.engineering_metrics).length>0)
   useLayoutEffect(()=>{
     if(view===previous.current)return
     previous.current=view
-    pick(selected);choose(compare)
+    pick(selected);choose(compare);setPecBase(preservedBase)
   },[view])
   const [saving,lock]=useState(false),[notice,notify]=useState('')
   const table=useRef<HTMLTableElement>(null)
@@ -248,6 +252,50 @@ export function SweepCharts({view,preferences,sources,focus,inspect,disabled,can
         })}</tbody>
       </table>
     </div>
+    {hasH30&&points.length>=2&&activeBase&&<details className="rp-sweep-h30">
+      <summary>工程性能指标（H30）与相对基准 PEC</summary>
+      <div className="rp-sweep-h30-head">
+        <label>PEC 基准点
+          <select aria-label="PEC 基准点" data-pec-baseline value={activeBase.index} onChange={e=>setPecBase(Number(e.target.value))}>
+            {points.map(p=><option key={p.index} value={p.index}>第 {p.index+1} 点 · #{p.sample.number} ({parameter(p.sample)})</option>)}
+          </select>
+        </label>
+        <small>PEC = (Nu / Nu₀) / (fD / fD₀)^(1/3)，实时按所选基准点重算</small>
+      </div>
+      <div className="rp-sweep-table-wrap">
+        <table className="rp-sweep-table" aria-label="扫描工程指标与 PEC">
+          <thead><tr>
+            <th scope="col">点位</th><th scope="col">LMTD</th><th scope="col">U</th><th scope="col">ε</th><th scope="col">NTU</th>
+            <th scope="col">Nu A / B</th><th scope="col">Re A / B</th><th scope="col">fD A / B</th><th scope="col">fF A / B</th>
+            <th scope="col">PEC A</th><th scope="col">PEC B</th>
+          </tr></thead>
+          <tbody>{points.map(({index,sample:s})=>{
+            const em=s.engineering_metrics
+            const isBase=index===activeBase.index
+            const pA=computePec(activeBase.sample.engineering_metrics,em,'A',isBase)
+            const pB=computePec(activeBase.sample.engineering_metrics,em,'B',isBase)
+            const pair=(ka:string,kb:string)=>(em?.[ka]?.status==='available'?formatMetric(em[ka],ka):'—')+' / '+(em?.[kb]?.status==='available'?formatMetric(em[kb],kb):'—')
+            return <tr key={index} data-pec-sweep-row={index} data-selected={isBase}>
+              <th scope="row">{index+1} · {parameter(s)}{isBase&&' (基准)'}</th>
+              <td>{em?.LMTD?.status==='available'?formatMetric(em.LMTD,'LMTD'):'—'}</td>
+              <td>{em?.U?.status==='available'?formatMetric(em.U,'U'):'—'}</td>
+              <td>{em?.effectiveness?.status==='available'?formatMetric(em.effectiveness,'effectiveness'):'—'}</td>
+              <td>{em?.NTU?.status==='available'?formatMetric(em.NTU,'NTU'):'—'}</td>
+              <td>{pair('Nu_A','Nu_B')}</td>
+              <td>{pair('Re_A','Re_B')}</td>
+              <td>{pair('f_D_A','f_D_B')}</td>
+              <td>{pair('f_F_A','f_F_B')}</td>
+              <td className={!isBase&&pA.status==='available'&&pA.value!>1?'pec-gain':undefined} title={pA.reason||undefined}>
+                {pA.status==='available'&&pA.value!==null?Number(pA.value.toPrecision(4)):'—'}
+              </td>
+              <td className={!isBase&&pB.status==='available'&&pB.value!>1?'pec-gain':undefined} title={pB.reason||undefined}>
+                {pB.status==='available'&&pB.value!==null?Number(pB.value.toPrecision(4)):'—'}
+              </td>
+            </tr>
+          })}</tbody>
+        </table>
+      </div>
+    </details>}
     <div className="rp-sweep-actions">
       {(hasRetry||!flow.sweepBusy)&&<button data-recheck-sweep onClick={()=>retry()} disabled={saving}>重新核验</button>}
       {points.length>=2&&<button data-sweep-compare disabled={disabled||saving||compare.length<2} onClick={comparePoints}>

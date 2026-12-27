@@ -1,6 +1,6 @@
 //! Sealed FactSet/v1 records in this thread supply verifiable metric claims.
 use super::{
-    comparison::{value, METRICS},
+    comparison::{value, H30_METRICS, METRICS},
     events::Kind,
     journal::{self, Summary},
 };
@@ -13,7 +13,7 @@ pub fn alias_for(seq: u64, column: usize) -> String {
     format!("r{seq}c{}", column + 1)
 }
 pub fn metric(run: &Value, key: &str) -> Option<Value> {
-    if METRICS.contains(&key) {
+    if METRICS.contains(&key) || H30_METRICS.contains(&key) {
         let m = &run["metrics"][key];
         value(m)?;
         return Some(m.clone());
@@ -46,6 +46,7 @@ impl Claims {
         let run = &set["runs"][i];
         for k in METRICS
             .into_iter()
+            .chain(H30_METRICS)
             .chain(["u_A", "u_B", "T_in_A", "T_in_B", "P_in_A", "P_in_B"])
         {
             if metric(run, k).is_some() {

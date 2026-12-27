@@ -46,6 +46,7 @@ def run_case(case, control, *, resume_state=None, checkpoint=None, checkpoint_du
     detached.update(
         {k: report[k] for k in ('property_sampling', 'enthalpy_update_normalization', 'model_h_iterations', 'solver_warnings')},
         effective_settings=eff, _input_resolution=resolved_input_record(case, **report['input']),
+        **({'engineering_evidence': report['engineering_evidence']} if 'engineering_evidence' in report else {}),
         last_closure_ranges=output['last_closure_ranges'],
         stage_diagnostics=diagnostics(output['raw_diagnostics'], cfg, case.design_fields),
         execution_facts=link_execution(report, case, detached['true_h']),
@@ -254,7 +255,7 @@ def capture_result(case, cfg, p, r, abi):
                      _audit_m_dot_B_phys_out=r['physical_mass_out'][1] if has_b else None)
     backend_version = f"full_3d_v{r['entry_version']}"
     metadata = dict(
-        **{k: r[k] for k in ('continuation', 'runtime_resources') if k in r},
+        **{k: r[k] for k in ('continuation', 'runtime_resources', 'engineering_evidence') if k in r},
         **({'native': r['native_metadata']} if 'native_metadata' in r else {}),
         **({'temperature_transport': r['temperature_evidence']['definition']} if 'temperature_evidence' in r else {}),
         _last_closure_ranges=r['last_closure_ranges'], dimension=3, quantity_basis='total', thermal_mode=r['mode'],

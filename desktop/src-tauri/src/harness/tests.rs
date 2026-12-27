@@ -4270,3 +4270,42 @@ fn gate_p1_3_cross_thread_provenance_and_p2_2_expired_discard() {
     assert!(gate.discard(&row, 1, &sid_b, &sw_hash_b).is_ok());
     assert!(gate.discard(&row, 1, &sid, &sw_hash).is_err());
 }
+
+#[test]
+fn deleting_inactive_provider_key_preserves_active_provider() {
+    let root = paths()
+        .v1
+        .join(format!("profile-del-inactive-{}", uuid().unwrap()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut state = Settings::load(&root).unwrap();
+    let openai = state.find("openai").unwrap().service.clone();
+    state
+        .update(
+            &root,
+            openai,
+            Some(Secret::input("sk-openai-active-key-123456".into()).unwrap()),
+            false,
+        )
+        .unwrap();
+    assert_eq!(state.active, "openai");
+
+    let deepseek = state.find("deepseek").unwrap().service.clone();
+    state
+        .update(
+            &root,
+            deepseek.clone(),
+            Some(Secret::input("sk-deepseek-inactive-key-789012".into()).unwrap()),
+            false,
+        )
+        .unwrap();
+    // Switch active back to openai by updating openai without changing its key.
+    let openai_now = state.find("openai").unwrap().service.clone();
+    state.update(&root, openai_now, None, false).unwrap();
+    assert_eq!(state.active, "openai");
+
+    // Delete inactive deepseek key: active provider must remain openai.
+    state.update(&root, deepseek, None, true).unwrap();
+    assert_eq!(state.active, "openai");
+    assert!(state.find("deepseek").unwrap().credential_id.is_none());
+    assert!(state.find("openai").unwrap().credential_id.is_some());
+}

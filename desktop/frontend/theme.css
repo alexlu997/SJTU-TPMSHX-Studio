@@ -1433,3 +1433,11 @@ nav [role=status] {overflow-wrap:anywhere}
 @media (width < 1120px) {
   .app-bar .run-timing {display:none}
 }
+.h30-section {font-variant-numeric:tabular-nums}
+.h30-panel summary {cursor:pointer;font-size:13px;font-weight:600;color:var(--text-primary);user-select:none;padding-block:2px;border-radius:var(--radius-control)}
+.h30-panel summary:focus-visible {outline:2px solid var(--accent-focus);outline-offset:2px}
+.h30-group {margin-top:4px}
+.h30-side-table {width:100%;border-collapse:collapse;margin-top:6px;font-size:12px;table-layout:fixed}
+.h30-side-table th,.h30-side-table td {padding:3px 2px;border-bottom:1px solid var(--border-divider);text-align:right;overflow-wrap:anywhere}
+.h30-side-table th:first-child {text-align:left;width:36%;font-weight:500;color:var(--text-secondary)}
+.h30-side-table thead th {font-size:11px;color:var(--text-muted);font-weight:600}

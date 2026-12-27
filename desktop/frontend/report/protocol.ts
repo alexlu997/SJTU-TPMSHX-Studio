@@ -51,15 +51,40 @@ export type EvidenceRun=Facts&{topology:string;inlets:Record<'A'|'B',Inlet>;geom
 export type FactRef={seq:number;fact_set_id:string;column:number;metric:string}
 type Segment={text:string}|{reference:FactRef}
 type Cell={delta:number|null;relative_pct:number|null;reason:string}
-type Comparison={format:'Comparison/v1';baseline:number;columns:{number:number;changed_factors:string[];display_passed:boolean}[];rows:{metric:string;cells:Cell[]}[]}
+export type PecCell={value:number|null;unit:string;status:string;reason:string}
+type Comparison={
+  format:'Comparison/v1';baseline:number
+  columns:{number:number;changed_factors:string[];display_passed:boolean}[]
+  rows:{metric:string;cells:Cell[]}[]
+  engineering_rows?:{metric:string;cells:Cell[]}[]
+  pec?:Record<'A'|'B',PecCell[]>
+}
 export type FactSet={id:string;seq:number;format:'FactSet/v1';origin:string;thread_id:string;runs:EvidenceRun[];comparison:Comparison|null}
 export const sealed=(r:EvidenceRun):Reference=>({job_id:r.job_id,row_version:r.row_version,number:r.number,expected_result_id:r.result_id,expected_sha256:r.result_sha256})
+const H30_FACT_KEYS=new Set([
+  'LMTD','UA','U','effectiveness','NTU',
+  'h_v_A','h_v_B','h_A_A','h_A_B',
+  'Nu_A','Nu_B','Re_A','Re_B','f_D_A','f_D_B','f_F_A','f_F_B',
+])
+export function computePec(base:Record<string,Metric>|undefined,cand:Record<string,Metric>|undefined,side:'A'|'B',isBase:boolean):PecCell{
+  const nuKey=side==='B'?'Nu_B':'Nu_A',fKey=side==='B'?'f_D_B':'f_D_A'
+  const bad=(reason:string):PecCell=>({value:null,unit:'1',status:'unavailable',reason})
+  const bNu=base?.[nuKey],bF=base?.[fKey],cNu=cand?.[nuKey],cF=cand?.[fKey]
+  if(!bNu||!bF||!cNu||!cF||bNu.unit!=='1'||bF.unit!=='1'||cNu.unit!=='1'||cF.unit!=='1')return bad('缺少 H30 指标')
+  if(bNu.status!=='available'||bF.status!=='available'||bNu.value===null||bF.value===null||!Number.isFinite(bNu.value)||!Number.isFinite(bF.value)||bNu.value<=0||bF.value<=0)
+    return bad('基准缺少有效 Nu 或 f_D')
+  if(isBase)return {value:1,unit:'1',status:'available',reason:'基准'}
+  if(cNu.status!=='available'||cF.status!=='available'||cNu.value===null||cF.value===null||!Number.isFinite(cNu.value)||!Number.isFinite(cF.value)||cNu.value<=0||cF.value<=0)
+    return bad('指标不可用')
+  const val=(cNu.value/bNu.value)/Math.cbrt(cF.value/bF.value)
+  return Number.isFinite(val)&&val>0?{value:val,unit:'1',status:'available',reason:''}:bad('PEC 溢出')
+}
 export function resolveFact(set:FactSet,ref:FactRef):Metric|undefined{
   if(!Number.isSafeInteger(ref.column)||ref.column<0||set.seq!==ref.seq||set.id!==ref.fact_set_id)return
   const r=set.runs[ref.column]
   if(!r)return
   const key=ref.metric
-  if(['Q','T_out_A','T_out_B','dP_A','dP_B','energy_imbalance_rel'].includes(key)){
+  if(['Q','T_out_A','T_out_B','dP_A','dP_B','energy_imbalance_rel'].includes(key)||H30_FACT_KEYS.has(key)){
     const m=r.metrics[key]
     if(m?.status==='available'&&Number.isFinite(m.value))return m
   }
@@ -169,6 +194,7 @@ export type VerifiedSample=Required<Omit<Reference,'expected_result_id'>>&{
   result_id:string;source:{seq:number;fact_set_id:string;column:0}
   x:{kind:'numeric';value:number;unit:string}|{kind:'categorical';key:string}
   metrics:Record<Trend,Metric>
+  engineering_metrics?:Record<string,Metric>
   qualification:Pick<Facts,'converged'|'physics_ok'|'applicability_ok'|'eligibility'|'nu_only_applicability'>
   changed_factors:string[]
 }
@@ -299,6 +325,13 @@ export function checkView(view:SweepView,key:SweepKey,generation:number,plan:Swe
       const m=s.metrics[k],original=run!.metrics[k]
       if(m.unit!==original.unit||m.status!==original.status||m.value!==null&&m.value!==original.value||
         m.status==='available'&&(!usable(k,m)||k==='Q'&&m.unit!==(run!.dimension===2?'W/m':'W')))conflict()
+    }
+    if(s.engineering_metrics){
+      for(const [k,m] of Object.entries(s.engineering_metrics)){
+        const original=run!.metrics[k]
+        if(!H30_FACT_KEYS.has(k)||!original||m.unit!==original.unit||m.status!==original.status||
+          (m.status==='available'?(m.value===null||!Number.isFinite(m.value)||m.value!==original.value):m.value!==null))conflict()
+      }
     }
     jobs.add(s.job_id)
   }

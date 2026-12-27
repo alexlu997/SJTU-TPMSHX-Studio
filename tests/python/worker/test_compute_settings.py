@@ -18,9 +18,19 @@ def test_auto_thresholds(monkeypatch):
     monkeypatch.setattr(os, 'cpu_count', lambda: 24)
     monkeypatch.setattr(os, 'process_cpu_count', lambda: 18, raising=False)
     for shape, limit in [((500, 500, 1), 1), ((43, 3, 127), 1), ((32, 32, 16), 8),
-                         ((53, 24, 24), 8), ((257, 17, 15), 8), ((64, 64, 16), 16), ((200, 50, 50), 16)]:
+                         ((53, 24, 24), 8), ((257, 17, 15), 8), ((64, 64, 16), 16), ((200, 50, 50), 18)]:
         solver = dict(zip(('Nx', 'Ny', 'Nz'), shape, strict=True))
         assert cs.desktop_cpu_limit(dict(solver=solver)) == limit
+    monkeypatch.setattr(os, 'cpu_count', lambda: 64)
+    monkeypatch.setattr(os, 'process_cpu_count', lambda: 64, raising=False)
+    for shape, limit in [((500, 500, 1), 1), ((32, 32, 16), 8), ((64, 64, 16), 16),
+                         ((64, 64, 64), 64), ((200, 50, 50), 64)]:
+        solver = dict(zip(('Nx', 'Ny', 'Nz'), shape, strict=True))
+        assert cs.desktop_cpu_limit(dict(solver=solver)) == limit
+    monkeypatch.setattr(os, 'cpu_count', lambda: 48)
+    monkeypatch.setattr(os, 'process_cpu_count', lambda: 48, raising=False)
+    assert cs.desktop_cpu_limit(dict(solver=dict(Nx=200, Ny=50, Nz=50))) == 48
+    assert cs.desktop_cpu_limit(dict(solver=dict(Nx=64, Ny=64, Nz=16))) == 16
     monkeypatch.setattr(os, 'process_cpu_count', lambda: 6)
     assert cs.desktop_cpu_limit(dict(solver=solver)) == 6
 
@@ -72,7 +82,7 @@ def test_settings_runtime_and_replay(tmp_path):
                     dict(peek, dimension=1), dict(peek, dimension=3.0), dict(peek, choice={}),
                     *(dict(peek, cell_count=v) for v in (False, 0, 123.0, -1, 2**64)),
                     dict(save, choice=dict(mode='auto', threads=1)),
-                    *(dict(save, choice=dict(mode='manual', threads=v)) for v in (False, 0, 1.5, '1', -1, 17))]:
+                    *(dict(save, choice=dict(mode='manual', threads=v)) for v in (False, 0, 1.5, '1', -1, 65))]:
             assert client.response(client.send(op, bad))['error']['data']['code'] == 'protocol.invalid_arguments'
         assert client.call(op, save)['revision'] == 1
         assert client.call(op, peek) == dict(mode='manual', max_threads=cs.available_threads(), effective_threads=1)
@@ -123,7 +133,7 @@ def test_resources_and_rebuild_fail_closed(tmp_path, monkeypatch):
         service = SimpleNamespace(history=history, store=JobStore(jobs), spawn=lambda job: None)
         sub = dict(_submit(), cpu_limit=16, compute_meta=dict(mode='manual', policy_version=1))
         for bad in (dict(sub, cpu_limit=True), dict(sub, compute_meta={'mode': 'auto', 'policy_version': True}),
-                    dict(sub, compute_meta=None), dict(sub, cpu_limit=17)):
+                    dict(sub, compute_meta=None), dict(sub, cpu_limit=65)):
             with pytest.raises(ProtocolError):
                 history.submit(service, **bad)
         reply = history.submit(service, **sub)

@@ -578,7 +578,9 @@ impl Settings {
         }
         self.services
             .retain(|p| p.service.provider_id != s.provider_id);
-        self.active = s.provider_id.clone();
+        if !delete {
+            self.active = s.provider_id.clone();
+        }
         self.services.push(Entry {
             service: s,
             credential_id: if delete { None } else { previous.clone() },

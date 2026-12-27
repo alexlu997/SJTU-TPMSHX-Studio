@@ -3,21 +3,34 @@ import {useState,useLayoutEffect} from 'react'
 import {ArrowUpRight} from 'lucide-react'
 import {fluidNames} from '../data'
 import {displayGate} from '../diagnostics'
-import {formatMetric,metricName,type Inspect} from './FactLink'
-import {resolveFact,sealed,verdict,type FactSet,type FactRef,type Reference} from './protocol'
+import {formatMetric,h30MetricKeys,h30MetricName,isH30Metric,metricName,type Inspect} from './FactLink'
+import {computePec,resolveFact,sealed,verdict,type FactSet,type FactRef,type Reference} from './protocol'
 
 type Props={set:FactSet;narrow:boolean;checked?:boolean;focus?:FactRef;inspect?:Inspect;retry:()=>void;compare?:(refs:Reference[])=>void}
 function signed(x:number){return (x>0?'+':'')+Number(x.toPrecision(5))}
+function deltaUnitLabel(key:string,unit?:string){
+  if(unit==='Pa')return 'kPa'
+  if(key==='energy_imbalance_rel')return '百分点'
+  if(unit==='1')return ''
+  if(unit==='W/(m2 K)')return 'W/(m²·K)'
+  if(unit==='W/(m3 K)')return 'W/(m³·K)'
+  return unit??''
+}
 export function Compare({set,narrow,focus,checked,inspect,compare,retry}:Props){
   const {comparison:diff,runs}=set
   const [target,choose]=useState(1)
   const [more,expand]=useState(false)
+  const [showH30,toggleH30]=useState(false)
   const cols=runs.map((_,i)=>i).filter(i=>!narrow||!i||i===target)
   const keys=Object.keys(metricName)
+  const hasH30=runs.some(r=>h30MetricKeys.some(k=>k in r.metrics))
+  const pecFor=(side:'A'|'B',i:number)=>diff?.pec?.[side]?.[i]??computePec(runs[0]?.metrics,runs[i]?.metrics,side,i===0)
+  const hasPec=!!diff&&hasH30
   useLayoutEffect(()=>{
     if(!focus)return
     if(focus.column)choose(focus.column)
     if(keys.indexOf(focus.metric)>=6)expand(true)
+    if(isH30Metric(focus.metric))toggleH30(true)
     const frame=requestAnimationFrame(()=>{
       const el=document.getElementById('fact-'+set.seq+'-'+focus.column+'-'+focus.metric)
       el?.focus({preventScroll:true})
@@ -47,10 +60,35 @@ export function Compare({set,narrow,focus,checked,inspect,compare,retry}:Props){
       const m=resolveFact(set,{fact_set_id:set.id,seq:set.seq,column:i,metric:key})
       const cell=diff?.rows.find(r=>r.metric===key)?.cells[i]
       const unit=m?.unit
+      const dUnit=deltaUnitLabel(key,unit)
       return <td key={i} tabIndex={-1} id={'fact-'+set.seq+'-'+i+'-'+key} data-value={m?.value} title={m&&m.value+' '+unit}>
-        {m?formatMetric(m):'未核实'}
+        {m?formatMetric(m,key):'未核实'}
         {i>0&&cell&&<small data-delta={cell.delta} data-relative={cell.relative_pct}>
-          {cell.delta!==null&&<>Δ {signed(cell.delta/(unit==='Pa'?1000:1))} {unit==='Pa'?'kPa':unit==='1'?'百分点':unit} · </>}
+          {cell.delta!==null&&<>Δ {signed(cell.delta/(unit==='Pa'?1000:1))}{dUnit?' '+dUnit:''} · </>}
+          {cell.reason||signed(cell.relative_pct!)+'%'}</small>}
+      </td>
+    })}</tr>)}
+    {hasPec&&(['A','B'] as const).map(side=>{
+      const key=`PEC_${side}`
+      return <tr key={key} className="pec-row" data-pec-row={side}><th scope="row">{h30MetricName[key]}</th>{cols.map(i=>{
+        const p=pecFor(side,i)
+        const ok=p.status==='available'&&p.value!==null
+        const gain=ok&&i>0&&p.value!>1
+        return <td key={i} className={gain?'pec-gain':undefined} data-pec={ok?p.value:undefined} title={ok?`${p.value} (相对基准 #${runs[0].number})`:p.reason}>
+          {ok?Number(p.value!.toPrecision(4)):'—'}
+          <small>{i===0?(ok?'基准':p.reason):ok?signed((p.value!-1)*100)+'%':p.reason}</small>
+        </td>
+      })}</tr>
+    })}
+    {showH30&&hasH30&&h30MetricKeys.map(key=><tr key={key} className="h30-compare-row"><th scope="row">{h30MetricName[key]}</th>{cols.map(i=>{
+      const m=resolveFact(set,{fact_set_id:set.id,seq:set.seq,column:i,metric:key})
+      const cell=diff?.engineering_rows?.find(r=>r.metric===key)?.cells[i]
+      const unit=m?.unit
+      const dUnit=deltaUnitLabel(key,unit)
+      return <td key={i} tabIndex={-1} id={'fact-'+set.seq+'-'+i+'-'+key} data-value={m?.value} title={m&&m.value+' '+unit}>
+        {m?formatMetric(m,key):'未核实'}
+        {i>0&&cell&&<small data-delta={cell.delta} data-relative={cell.relative_pct}>
+          {cell.delta!==null&&<>Δ {signed(cell.delta/(unit==='Pa'?1000:1))}{dUnit?' '+dUnit:''} · </>}
           {cell.reason||signed(cell.relative_pct!)+'%'}</small>}
       </td>
     })}</tr>)}
@@ -58,8 +96,11 @@ export function Compare({set,narrow,focus,checked,inspect,compare,retry}:Props){
       const r=runs[i],gate=displayGate(r.nu_only_applicability,r.converged,r.physics_ok,r.applicability_ok,r.eligibility)
       return <td key={i} className={gate.ok?'green':'warn'} title={gate.notice}>{verdict(gate.status)}{gate.notice&&<small>未计入 Nu 范围</small>}</td>
     })}</tr></tbody></table>
-    <button className="fact-more" aria-expanded={more} onClick={()=>expand(!more)}>{more?'收起入口参数':'展开入口参数'}</button>
-    {diff&&<span className="diff-note">Δ 为各列减去基准 #{runs[0].number}。多项工况同时变化时，不能归因于单一因素。</span>}
+    <div className="fact-toggles">
+      <button className="fact-more" aria-expanded={more} onClick={()=>expand(!more)}>{more?'收起入口参数':'展开入口参数'}</button>
+      {hasH30&&<button className="fact-more" data-h30-toggle aria-expanded={showH30} onClick={()=>toggleH30(!showH30)}>{showH30?'收起工程指标':'展开工程指标（H30）'}</button>}
+    </div>
+    {diff&&<span className="diff-note">Δ 为各列减去基准 #{runs[0].number}{hasPec?'；PEC = (Nu/Nu₀)/(fD/fD₀)^(1/3)':''}。多项工况同时变化时，不能归因于单一因素。</span>}
     {extra.map(v=><p key={v}>{v}</p>)}
     <Figures set={set} target={target} choose={choose}/>
   </section>

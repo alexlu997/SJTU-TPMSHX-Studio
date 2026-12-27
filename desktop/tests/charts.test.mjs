@@ -11,10 +11,10 @@ const server=await createServer({root,configFile:false,server:{middlewareMode:tr
 globalThis.window=new EventTarget()
 after(()=>{delete globalThis.window;return server.close()})
 const load=name=>server.ssrLoadModule('/frontend/'+name)
-const {checkView,evidenceIndex,evidenceKey,project,qualified,sweepChecks,sweepKey,trendKeys,usable,verificationQueue}=await load('report/protocol.ts')
+const {checkView,computePec,evidenceIndex,evidenceKey,project,qualified,sweepChecks,sweepKey,trendKeys,usable,verificationQueue}=await load('report/protocol.ts')
 const {SweepCharts,chartPosition,defaults}=await load('report/SweepCharts.tsx')
 const {addStep}=await load('report/ToolTrace.tsx')
-const {copiedAnswer}=await load('report/FactLink.tsx')
+const {copiedAnswer,formatMetric}=await load('report/FactLink.tsx')
 const {measureFrame,overCapacity,solveLabel,runningLabel}=await load('computeClient.ts')
 
 const doc={id:'thread',hash:'head',seq:50}
@@ -189,4 +189,41 @@ test('settings uses a single unmodified Ctrl+, stroke outside dialogs and IME',a
     {altKey:true},{metaKey:true},{shiftKey:true}])assert.equal(actionFor({...stroke,...extra},false),undefined)
   assert.equal(actionFor({...stroke,key:'s'},false),'save')
   assert.equal(actionFor({...stroke,key:'Enter'},false),'run')
+})
+
+test('H30 metrics format cleanly without percent signs and compute baseline-relative PEC',()=>{
+  assert.equal(formatMetric({value:0.0125,unit:'1',status:'available'},'energy_imbalance_rel'),'1.25 %')
+  assert.equal(formatMetric({value:0.7041,unit:'1',status:'available'},'effectiveness'),'0.7041')
+  assert.equal(formatMetric({value:24.926,unit:'1',status:'available'},'Nu_A'),'24.93')
+  assert.equal(formatMetric({value:6335.25,unit:'1',status:'available'},'Re_A'),'6,335.3')
+  assert.equal(formatMetric({value:1.7312,unit:'1',status:'available'},'f_D_A'),'1.731')
+  assert.equal(formatMetric({value:0.4328,unit:'1',status:'available'},'f_F_A'),'0.4328')
+  assert.match(formatMetric({value:443.43,unit:'W/(m2 K)',status:'available'},'h_A_A'),/443\.43 W\/\(m²·K\)/)
+  assert.match(formatMetric({value:310085,unit:'W/(m3 K)',status:'available'},'h_v_A'),/3\.101e\+5 W\/\(m³·K\)/)
+  const base={Nu_A:metric(20,'1'),f_D_A:metric(1,'1'),Nu_B:metric(30,'1'),f_D_B:metric(2,'1')}
+  const cand={Nu_A:metric(40,'1'),f_D_A:metric(8,'1'),Nu_B:metric(45,'1'),f_D_B:metric(2,'1')}
+  assert.equal(computePec(base,base,'A',true).value,1)
+  assert.ok(Math.abs(computePec(base,cand,'A',false).value-1)<1e-12)
+  assert.ok(Math.abs(computePec(base,cand,'B',false).value-1.5)<1e-12)
+  assert.equal(computePec(base,{Nu_A:metric(40,'1'),f_D_A:metric(0,'1')},'A',false).status,'unavailable')
+  assert.equal(overCapacity({revision:1,choice:{mode:'manual',threads:64},max_threads:48,auto_threads:48,cpu_limit:64,policy_version:1}),true)
+  assert.equal(overCapacity({revision:1,choice:{mode:'manual',threads:48},max_threads:64,auto_threads:64,cpu_limit:48,policy_version:1}),false)
+  const vH30=structuredClone(view)
+  const sH30=structuredClone(sets)
+  for(let i=0;i<vH30.points.length;i++){
+    const em={LMTD:metric(20+i,'K'),U:metric(150+10*i,'W/(m2 K)'),effectiveness:metric(0.6+0.05*i,'1'),NTU:metric(1.5+0.2*i,'1'),
+      Nu_A:metric(20+5*i,'1'),Nu_B:metric(25,'1'),Re_A:metric(600+100*i,'1'),Re_B:metric(300,'1'),
+      f_D_A:metric(1.5+0.2*i,'1'),f_D_B:metric(2.0,'1'),f_F_A:metric((1.5+0.2*i)/4,'1'),f_F_B:metric(0.5,'1')}
+    vH30.points[i].sample.engineering_metrics=em
+    Object.assign(sH30[i].runs[0].metrics,em)
+  }
+  const checked=checkView(vH30,key,3,plan,approved,sH30)
+  const html=renderToStaticMarkup(createElement(SweepCharts,{view:checked,flow:{},sources:sH30,preferences:new Map([['batch',{mode:'trend',metric:'Q',side:'A'}]])}))
+  assert.match(html,/工程性能指标（H30）与相对基准 PEC/)
+  assert.match(html,/data-pec-baseline/)
+  assert.equal(html.match(/data-pec-sweep-row=/g).length,4)
+  // Tampered engineering_metrics must trigger conflict in checkView.
+  const badH30=structuredClone(vH30)
+  badH30.points[0].sample.engineering_metrics.Nu_A.value=999
+  assert.throws(()=>checkView(badH30,key,3,plan,approved,sH30),/冲突/)
 })

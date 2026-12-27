@@ -69,30 +69,31 @@ fn csv(runs: &[Value]) -> Reply<Vec<u8>> {
             .as_array()
             .map(|a| a.iter().map(text).collect::<Vec<_>>().join("、"))
             .unwrap_or_default();
-        for (j, k) in comparison::METRICS.iter().enumerate() {
-            let m = &r["metrics"][*k];
-            let c = &diff["rows"][j]["cells"][i];
-            let delta_unit = if *k == "energy_imbalance_rel" {
-                "百分点".into()
-            } else {
-                text(&m["unit"])
-            };
-            let gate = if comparison::eligible(r) {
-                "通过计算门槛"
-            } else if r["eligibility"] == "rejected" {
-                "不可用于设计"
-            } else {
-                "未核实"
-            };
+        let gate = if comparison::eligible(r) {
+            "通过计算门槛"
+        } else if r["eligibility"] == "rejected" {
+            "不可用于设计"
+        } else {
+            "未核实"
+        };
+        let push_row = |out: &mut String,
+                        metric_name: &str,
+                        val: &Value,
+                        unit: &Value,
+                        status: &Value,
+                        delta: &Value,
+                        delta_unit: String,
+                        rel_pct: &Value,
+                        reason: &Value| {
             let values = [
-                k.to_string(),
-                text(&m["value"]),
-                text(&m["unit"]),
-                text(&m["status"]),
-                text(&c["delta"]),
+                metric_name.to_string(),
+                text(val),
+                text(unit),
+                text(status),
+                text(delta),
                 delta_unit,
-                text(&c["relative_pct"]),
-                text(&c["reason"]),
+                text(rel_pct),
+                text(reason),
                 text(&r["converged"]),
                 text(&r["physics_ok"]),
                 text(&r["applicability_ok"]),
@@ -110,6 +111,63 @@ fn csv(runs: &[Value]) -> Reply<Vec<u8>> {
                     .join(","),
             );
             out.push_str("\r\n");
+        };
+        for (j, k) in comparison::METRICS.iter().enumerate() {
+            let m = &r["metrics"][*k];
+            let c = &diff["rows"][j]["cells"][i];
+            let delta_unit = if *k == "energy_imbalance_rel" {
+                "百分点".into()
+            } else {
+                text(&m["unit"])
+            };
+            push_row(
+                &mut out,
+                k,
+                &m["value"],
+                &m["unit"],
+                &m["status"],
+                &c["delta"],
+                delta_unit,
+                &c["relative_pct"],
+                &c["reason"],
+            );
+        }
+        if let Some(metrics_obj) = r["metrics"].as_object() {
+            for (j, k) in comparison::H30_METRICS.iter().enumerate() {
+                let Some(m) = metrics_obj.get(*k) else {
+                    continue;
+                };
+                let c = &diff["engineering_rows"][j]["cells"][i];
+                push_row(
+                    &mut out,
+                    k,
+                    &m["value"],
+                    &m["unit"],
+                    &m["status"],
+                    &c["delta"],
+                    text(&m["unit"]),
+                    &c["relative_pct"],
+                    &c["reason"],
+                );
+            }
+        }
+        if runs.len() > 1 {
+            for (side, key) in [("A", "PEC_A"), ("B", "PEC_B")] {
+                let p = &diff["pec"][side][i];
+                if p.is_object() {
+                    push_row(
+                        &mut out,
+                        key,
+                        &p["value"],
+                        &p["unit"],
+                        &p["status"],
+                        &Value::Null,
+                        String::new(),
+                        &Value::Null,
+                        &p["reason"],
+                    );
+                }
+            }
         }
     }
     Ok(out.into_bytes())

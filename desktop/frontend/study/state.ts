@@ -38,11 +38,17 @@ export function reducer(state:Model,e:Event):Model{
   }
   if(e.type==='view'){
     const prev=state[e.tab]
+    const other:Tab=e.tab==='quick'?'optimization':'quick'
     if(e.continuation){
       if(prev.openSeq!==e.openSeq||!prev.view||!sameRef(prev.view.projection_ref,e.view.projection_ref))return state
       return {...state,tab:e.tab,[e.tab]:{...prev,view:e.view,loadingRows:e.loadingRows},opening:false,live:false,recovered:undefined}
     }
-    return {...state,tab:e.tab,[e.tab]:{view:e.view,openSeq:e.openSeq,loadingRows:e.loadingRows},opening:false,error:'',live:false,recovered:undefined}
+    return {
+      ...state,tab:e.tab,
+      [e.tab]:{view:e.view,openSeq:e.openSeq,loadingRows:e.loadingRows},
+      ...(state[other].loadingRows?{[other]:{}}:{}),
+      opening:false,error:'',live:false,recovered:undefined,
+    }
   }
   if(e.type==='clear_view'){
     const prev=state[e.tab]
@@ -320,10 +326,18 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     const request=crypto.randomUUID()
     const f:Flight={generation:gen,kind:task.kind,request,ticket:ticket.current,plan:task.kind==='export'?task.preview.plan_sha256:undefined}
     const record=!ephemeral(task.kind)
-    if(record)f.ticket=++ticket.current
+    if(record){
+      f.ticket=++ticket.current
+      openId.current++
+      openingOpenId.current=null
+    }
     flight.current=f
     sessionStorage.setItem(storage,request)
-    patch({snap:undefined,pending:task.kind,error:'',live:record,opening:false,recovered:undefined})
+    patch({
+      snap:undefined,pending:task.kind,error:'',live:record,opening:false,recovered:undefined,
+      ...(record&&state.quick.loadingRows?{quick:{}}:{}) ,
+      ...(record&&state.optimization.loadingRows?{optimization:{}}:{}) ,
+    })
     let first:Snap|null
     try{
       first=task.kind==='export'?

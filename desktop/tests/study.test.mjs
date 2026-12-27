@@ -454,9 +454,9 @@ test('useStudy merges detail on current reading without reverting pages, blocks 
     p2Gate.resolve(ok(pageView(ref4444,rows4444.slice(50,60),null,60)))
     await openP
 
-    // Opening a quick-design record while optimization has partial 50/60 rows clears optimization's cancelled partial view.
+    // Opening a quick-design record (cross-family) while optimization has partial 50/60 rows clears optimization's cancelled partial view.
     p2Gate=deferred()
-    const quickItem={...fx.view.item,study_id:'11111111-1111-4111-8111-111111111111',kind:'quick_design'}
+    const quickItem={...fx.view.item,study_id:'11111111-1111-4111-8111-111111111111',family:'quick',kind:'quick_design'}
     handler=async(_m,{request:r})=>{
       if(r.op==='caps')return ok({...fx.caps,owner:capsOwner})
       if(r.op==='open'&&r.study_id===ref4444.study_id&&!r.cursor)return ok(pageView(ref4444,rows4444.slice(0,50),cursor,60))

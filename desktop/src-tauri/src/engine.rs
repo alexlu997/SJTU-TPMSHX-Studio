@@ -1955,6 +1955,15 @@ impl Worker {
             let m = &report["metrics"][k];
             metrics[k] = json!({"unit":m["spec"]["unit"],"value":m["value"],"status":m["status"]});
         }
+        let mut engineering_metrics = json!({});
+        if let Some(obj) = report["metrics"].as_object() {
+            for &k in &crate::harness::comparison::H30_METRICS {
+                if let Some(m) = obj.get(k) {
+                    engineering_metrics[k] =
+                        json!({"unit":m["spec"]["unit"],"value":m["value"],"status":m["status"]});
+                }
+            }
+        }
         bench::mark("metrics", start);
         let start = Instant::now();
         let desc = self
@@ -1989,7 +1998,7 @@ impl Worker {
         self.completed.get_mut(job).ok_or("任务已失效")?.result_id = Some(result.to_owned());
         self.handles.live_field = Some((id, layout));
         Ok(
-            json!({"descriptor":desc,"inletsK":inlets_k,"metrics":metrics,"status":design["status"],"requirements":design["requirements"],"converged":converged,
+            json!({"descriptor":desc,"inletsK":inlets_k,"metrics":metrics,"engineeringMetrics":engineering_metrics,"status":design["status"],"requirements":design["requirements"],"converged":converged,
                   "nuOnlyApplicability":nu_only_applicability(&report["qualification"],converged)}),
         )
     }

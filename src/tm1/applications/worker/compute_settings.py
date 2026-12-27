@@ -6,7 +6,7 @@ from tm1.applications.protocol.framing import ProtocolError
 from .job_store import publish
 
 POLICY_VERSION = 1
-MAX_THREADS = 16
+MAX_THREADS = 64
 
 
 def available_threads():
@@ -24,7 +24,11 @@ def desktop_cpu_limit(canon_res):
 def _auto_limit(cells, dimension, maximum):
     if dimension == 2 or cells < 16384:
         return 1
-    return min(maximum, 8 if cells < 65536 else MAX_THREADS)
+    if cells < 65536:
+        return min(maximum, 8)
+    if cells < 262144:
+        return min(maximum, 16)
+    return min(maximum, MAX_THREADS)
 
 
 def _invalid(message):

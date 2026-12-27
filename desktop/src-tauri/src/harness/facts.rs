@@ -147,6 +147,25 @@ pub fn check(r: &Value) -> Reply<()> {
             return Err(INVALID.into());
         }
     }
+    if let Some(metrics_obj) = r["metrics"].as_object() {
+        for &k in &super::comparison::H30_METRICS {
+            let Some(m) = metrics_obj.get(k) else {
+                continue;
+            };
+            let Some(unit) = super::comparison::h30_unit(k, dim) else {
+                return Err(INVALID.into());
+            };
+            if m["unit"] != unit
+                || !match m["status"].as_str() {
+                    Some("available") => super::comparison::value(m).is_some(),
+                    Some("unsupported" | "insufficient_data" | "invalid") => m["value"].is_null(),
+                    _ => false,
+                }
+            {
+                return Err(INVALID.into());
+            }
+        }
+    }
     Ok(())
 }
 impl Reference {

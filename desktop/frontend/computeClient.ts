@@ -6,7 +6,7 @@ export type ComputeView={
   revision:number;choice:Choice;max_threads:number;auto_threads:number;cpu_limit:number;policy_version:1
 }
 type Request={action:'read'}|{action:'save';expected_revision:number;choice:Choice}
-const MAX_THREADS=16
+const MAX_THREADS=64
 export const overCapacity=(v:ComputeView)=>v.choice.mode==='manual'&&v.choice.threads>v.max_threads
 export async function compute(request:Request={action:'read'}){
   const v=await call<ComputeView>('compute_settings',{request})
