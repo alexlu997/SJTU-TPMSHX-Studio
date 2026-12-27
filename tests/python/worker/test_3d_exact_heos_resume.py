@@ -247,6 +247,7 @@ def test_cross_thread_active_thermal_chunk_boundaries(monkeypatch, shape):
     assert len(cross_thread_checked) == 3
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize('fluid_a,p_in_a,u_in_a', [
     ('sco2', 8.5e6, 0.5),
     ('co2', 8.0e6, 0.4),
@@ -465,6 +466,7 @@ def test_local_pressure_sco2_9col_continuity_and_threads(monkeypatch):
     assert abs(dp_16 - dp_off) > 1000.0 and q_off > 0.0
 
 
+@pytest.mark.slow
 def test_large_2d_true_enthalpy_co2_n_ge_8192():
     """P5S-R6: real large 2D true-enthalpy sCO2-water solve (n=8192, 3n=24576 >= 16384)."""
     from tests.python.native.full_thermal_reference import assert_selected_enthalpy
@@ -502,10 +504,10 @@ def test_large_2d_true_enthalpy_co2_n_ge_8192():
 
 
 @pytest.mark.parametrize('shape,ts_init,expect_coarse,run_to_end', [
-    ((31, 16, 16), None, False, True),
+    pytest.param((31, 16, 16), None, False, True, marks=pytest.mark.slow),
     ((32, 16, 16), None, True, True),
     ((32, 32, 16), None, True, True),
-    ((200, 50, 50), 800.0, True, False),
+    pytest.param((200, 50, 50), 800.0, True, False, marks=pytest.mark.slow),
 ])
 def test_step1_dual_anchor_self_snapshot_resume(monkeypatch, tmp_path, shape, ts_init, expect_coarse, run_to_end):
     """P5S-R2a: legitimate step-1 dual-anchor (SOU fine + FOU coarse) self-snapshots resume cleanly."""

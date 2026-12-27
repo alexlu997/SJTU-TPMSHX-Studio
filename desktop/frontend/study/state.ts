@@ -29,8 +29,12 @@ export function reducer(state:Model,e:Event):Model{
   if(e.generation!==state.generation)return state
   if(e.type==='patch')return {...state,...e.value}
   if(e.type==='start_open'){
-    const prev=state[e.tab]
-    return {...state,opening:true,...(prev.loadingRows?{[e.tab]:{}}:{})}
+    const other:Tab=e.tab==='quick'?'optimization':'quick'
+    return {
+      ...state,opening:true,
+      ...(state[e.tab].loadingRows?{[e.tab]:{}}:{}),
+      ...(state[other].loadingRows?{[other]:{}}:{}),
+    }
   }
   if(e.type==='view'){
     const prev=state[e.tab]

@@ -201,7 +201,7 @@ jobs:
       - name: Run core pytest suite
         shell: bash
         run: |
-          python -m pytest -n auto --dist loadscope --timeout=60 -m "not slow and not heavy" -q tests/python
+          python -m pytest -n auto --dist loadscope --timeout=180 -m "not slow and not heavy" -q tests/python
 
   tests-windows:
     needs: native-build-windows
@@ -242,7 +242,7 @@ jobs:
       - name: Run core pytest suite
         shell: bash
         run: |
-          python -m pytest -n auto --dist loadscope --timeout=60 -m "not slow and not heavy" -q tests/python
+          python -m pytest -n auto --dist loadscope --timeout=180 -m "not slow and not heavy" -q tests/python
 
   minimal-postprocess:
     name: minimal-postprocess

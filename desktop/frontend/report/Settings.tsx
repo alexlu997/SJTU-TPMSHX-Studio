@@ -199,7 +199,7 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
     clear()
     try{
       const next=await pending
-      const confirms=remove==='key'?s.provider_id===next.active:remove?remove===data.active:s.provider_id===next.active
+      const confirms=remove==='key'?s.provider_id===data.active:remove?remove===data.active:s.provider_id===next.active
       update(next,confirms)
       if(!remove){ask(undefined);proceed();return}
       choose(next.services.find(p=>p.service.provider_id===next.active)!.service)

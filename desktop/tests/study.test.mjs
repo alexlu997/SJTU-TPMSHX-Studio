@@ -454,6 +454,24 @@ test('useStudy merges detail on current reading without reverting pages, blocks 
     p2Gate.resolve(ok(pageView(ref4444,rows4444.slice(50,60),null,60)))
     await openP
 
+    // Opening a quick-design record while optimization has partial 50/60 rows clears optimization's cancelled partial view.
+    p2Gate=deferred()
+    const quickItem={...fx.view.item,study_id:'11111111-1111-4111-8111-111111111111',kind:'quick_design'}
+    handler=async(_m,{request:r})=>{
+      if(r.op==='caps')return ok({...fx.caps,owner:capsOwner})
+      if(r.op==='open'&&r.study_id===ref4444.study_id&&!r.cursor)return ok(pageView(ref4444,rows4444.slice(0,50),cursor,60))
+      if(r.op==='open'&&r.study_id===ref4444.study_id&&r.cursor)return p2Gate.promise
+      if(r.op==='open'&&r.study_id===quickItem.study_id)return err('not_ready','快速选型未就绪')
+      return ok(null)
+    }
+    await React.act(async()=>{openP=apiRef.open(fx.view.item,ref4444.attempt_id)})
+    assert.equal(apiRef.state.optimization.loadingRows,true)
+    await React.act(async()=>{await apiRef.open(quickItem)})
+    assert.equal(apiRef.state.optimization.view,undefined,'cross-family open must clear prior tab partial view')
+    assert.equal(apiRef.state.optimization.loadingRows,undefined)
+    p2Gate.resolve(ok(pageView(ref4444,rows4444.slice(50,60),null,60)))
+    await openP
+
     // 7. P7-FE-05: hidden study with owner='run' refreshes caps on externalBusy true->false so blocked unlocks.
     capsOwner='run'
     let capsCalls=0

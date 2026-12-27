@@ -853,10 +853,9 @@ double arnoldi_axpy_sqnorm_f64_range(const double* V, std::size_t col_stride, co
         double wi = w[i];
         for (int j = 0; j < cols; ++j) wi -= V[static_cast<std::size_t>(j) * col_stride + i] * h[j];
         w[i] = wi;
-        if (next)
-            for (int j = 0; j < cols; ++j) next[j] += V[static_cast<std::size_t>(j) * col_stride + i] * wi;
         sq += wi * wi;
     }
+    if (next) arnoldi_dots_f64_range(V, col_stride, w, cols, lo, hi, next);
     return sq;
 }
 
