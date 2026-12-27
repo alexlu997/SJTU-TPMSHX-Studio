@@ -229,3 +229,38 @@ def wall_thickness(phi, C, delta, length_m, N, area_correction):
 def wall_from_sides(epsilon_total, area_a, area_b):
     return np.float64(_call('wall_from_sides', _module().wall_from_sides,
                             _scalar(epsilon_total), _scalar(area_a), _scalar(area_b)))
+
+def phase_module():
+    mod = _module()
+    if getattr(mod, 'PHASE_INTERFACE_VERSION', None) != 2:
+        raise RuntimeError('This geometry build lacks phase interface 2.')
+    return mod
+
+
+def phase_args(plan):
+    return (geometry_topology(plan.topology), plan.L.shape, plan.domain_mm,
+            (plan.P, plan.J, plan.L, plan.t),
+            (plan.delta, plan.radius, plan.t_min, plan.eps_g, plan.g_max,
+             plan.constant_k, plan.constant_t), plan.iterations)
+
+
+def phase_sample(plan, xyz, columns, threads, cancel):
+    mod = phase_module()
+    xyz = _array(xyz)
+    if xyz.ndim != 2 or xyz.shape[1] != 3 or len(xyz) > 1_048_576 or columns not in (4, 18, 28):
+        raise ValueError('invalid phase query shape')
+    out = np.empty((len(xyz), columns))
+    status, message, _ = mod.phase_sample(*phase_args(plan), xyz, out, columns, threads,
+                                          cancel or mod.PhaseCancel(False))
+    if status:
+        raise (ValueError if status == 1 else RuntimeError)(message)
+    return out
+
+
+def phase_surface(plan, samples, phase, limits, cancel):
+    mod = phase_module()
+    status, message, mesh = mod.phase_surface(*phase_args(plan), samples, _PHASE_CODES[phase],
+                                              limits, cancel or mod.PhaseCancel(False))
+    if status:
+        raise {4: OverflowError, 1: ValueError}.get(status, RuntimeError)(message)
+    return dict(zip(('positions', 'normals', 'indices'), mesh, strict=True))

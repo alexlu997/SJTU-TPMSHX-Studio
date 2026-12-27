@@ -30,8 +30,12 @@ class MeshLimitError(ValueError):
         self.details = details
 
 
-class GradedCellUnsupportedError(ValueError):
-    """Raised when a spatially varying L_mm field has no defined lattice phase rule."""
+class MissingCellCentersError(ValueError):
+    """A cell archive needs physical sampling coordinates."""
+
+
+# The version-0 Worker imports this name until the Study bridge changes.
+GradedCellUnsupportedError = MissingCellCentersError
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,10 @@ class LatticeMesh:
     domain_m: tuple[float, float, float]
     bounds_m: tuple[tuple[float, float, float], tuple[float, float, float]] | None
     phase_rule: str
+    wall_rule: str = 'tm1_threshold_v1'
+    source_mode: str = 'calibrated'
+    phase_plan_sha256: str | None = None
+    warnings_zh: tuple[str, ...] = ()
 
     @property
     def vertex_count(self) -> int:
@@ -207,6 +215,35 @@ def _uniform_or_grid(
     return trilinear_sample_grid(arr, centers_m, axes_m)
 
 
+def _source(topology, domain, L_mm, t_mm, delta, centers_m, phase_plan, wall_rule, workers):
+    from tm1.physical_models.tpms_phase import RULE, from_cell_fields, solve_phase
+
+    if wall_rule not in (None, RULE, 'tm1_threshold_v1'):
+        raise ValueError('unknown wall rule')
+    box = tuple(float(v)*1000 for v in domain)
+    if phase_plan is not None:
+        if (wall_rule == 'tm1_threshold_v1' or phase_plan.topology != topology
+                or phase_plan.domain_mm != box or np.ndim(delta) or phase_plan.delta != delta):
+            raise ValueError('phase plan and mesh request disagree')
+        return phase_plan.L_min, phase_plan
+    cell, _ = lattice_cell_size(L_mm)
+    if cell is not None and wall_rule != RULE:
+        return cell, None
+    if wall_rule == 'tm1_threshold_v1':
+        raise ValueError('a graded period requires normal_offset_v2')
+    offsets = np.asarray(reject_boolean(delta), dtype=float)
+    if not offsets.size or np.ptp(offsets):
+        raise ValueError('the phase plan requires constant delta')
+    opts = dict(topology=topology, delta=float(offsets.flat[0]), workers=workers)
+    if cell is not None and not np.ptp(t_mm):
+        return cell, solve_phase(box, cell, float(np.asarray(reject_boolean(t_mm)).flat[0]), **opts)
+    if centers_m is None:
+        raise MissingCellCentersError('variable L or t requires physical cell centers')
+    centers = tuple(np.asarray(reject_boolean(a), dtype=float)*1000 for a in centers_m)
+    plan = from_cell_fields(box, centers, L_mm, t_mm, **opts)
+    return plan.L_min, plan
+
+
 def extract_lattice_mesh_native(
     *,
     topology: str,
@@ -221,15 +258,19 @@ def extract_lattice_mesh_native(
     max_sample_points: int = MAX_SAMPLE_POINTS,
     max_vertices: int = MAX_VERTICES,
     max_triangles: int = MAX_TRIANGLES,
+    phase_plan=None, wall_rule=None, cancel=None, workers=1,
+    max_raw_vertices=0, max_raw_triangles=0,
 ) -> LatticeMesh:
     """Extract a closed 3D TPMS surface mesh in meters via the native _tm1_geometry kernel."""
     if topology not in TOPOLOGIES:
         raise ValueError(f"topology must be 'Diamond' or 'Gyroid', got {topology!r}")
     if phase not in PHASES:
         raise ValueError(f"phase must be one of {PHASES}, got {phase!r}")
-    cell_mm, reason = lattice_cell_size(L_mm)
-    if reason is not None or cell_mm is None:
-        raise GradedCellUnsupportedError(reason or 'The lattice phase rule for graded L is undefined.')
+    if sample_shape is not None and len(sample_shape) == 3 and math.prod(map(int,sample_shape)) > min(max_sample_points, MAX_SAMPLE_POINTS):
+        raise MeshLimitError('Lattice sample grid exceeds cap.', limit_sample_points=max_sample_points)
+    if cancel is not None and cancel.cancelled():
+        raise RuntimeError('phase mesh cancelled')
+    cell_mm, plan = _source(topology, domain_m, L_mm, t_mm, delta, centers_m, phase_plan, wall_rule, workers)
 
     dom = tuple(non_boolean_float(v) for v in domain_m)
     if len(dom) != 3 or any(not math.isfinite(v) or v <= 0.0 for v in dom):
@@ -243,25 +284,31 @@ def extract_lattice_mesh_native(
     if any(n < 2 for n in shape):
         raise ValueError('sample_shape must contain three integers >= 2')
     sample_count = math.prod(shape)
-    if sample_count > max_sample_points:
+    if (max_sample_points > MAX_SAMPLE_POINTS or max_vertices > MAX_VERTICES
+            or max_triangles > MAX_TRIANGLES or sample_count > max_sample_points):
         raise MeshLimitError(
             f'Lattice sample grid requires {sample_count} points, exceeding cap {max_sample_points}.',
             sample_points=sample_count, limit_sample_points=max_sample_points,
         )
 
-    axes_m = tuple(np.linspace(0.0, span, n, dtype=np.float64) for span, n in zip(dom, shape))
-    walls_input = _uniform_or_grid(t_mm, centers_m, axes_m)
-    delta_input = _uniform_or_grid(delta, centers_m, axes_m)
-    delta_scalar = float(delta_input) if np.ndim(delta_input) == 0 else None
-
     try:
-        raw = _native_geometry.lattice_surface(
-            topology, cell_mm, tuple(v * 1e3 for v in dom), shape,
-            walls_input, delta_input, phase,
-            max_sample_points=max_sample_points,
-            max_vertices=max_vertices,
-            max_triangles=max_triangles,
-        )
+        if plan is None:
+            axes_m = tuple(np.linspace(0., span, n) for span, n in zip(dom, shape))
+            walls_input = _uniform_or_grid(t_mm, centers_m, axes_m)
+            delta_input = _uniform_or_grid(delta, centers_m, axes_m)
+            raw = _native_geometry.lattice_surface(
+                topology, cell_mm, tuple(v * 1e3 for v in dom), shape,
+                walls_input, delta_input, phase,
+                max_sample_points=max_sample_points, max_vertices=max_vertices, max_triangles=max_triangles,
+            )
+            rule = phase_rule_text(phase, float(delta_input) if np.ndim(delta_input) == 0 else None)
+        else:
+            limits = (max_sample_points, max_vertices, max_triangles, max_raw_vertices, max_raw_triangles, workers)
+            if (any(type(v) is not int or v < 0 for v in limits) or max_raw_vertices > 2*MAX_VERTICES
+                    or max_raw_triangles > 2*MAX_TRIANGLES or not 1 <= workers <= 8):
+                raise MeshLimitError('Invalid phase mesh budget.')
+            raw = _native_geometry.phase_surface(plan, shape, phase, limits, cancel)
+            rule = 'normal_offset_v2 ' + {'A': 'd < -T/2', 'B': 'd > T/2', 'S': '|d| ≤ T/2'}[phase]
     except OverflowError as exc:
         raise MeshLimitError(str(exc), max_vertices=max_vertices, max_triangles=max_triangles) from exc
 
@@ -282,7 +329,12 @@ def extract_lattice_mesh_native(
         sample_shape=shape,
         domain_m=dom,
         bounds_m=bounds_m,
-        phase_rule=phase_rule_text(phase, delta_scalar),
+        phase_rule=rule,
+        wall_rule='normal_offset_v2' if plan is not None else 'tm1_threshold_v1',
+        phase_plan_sha256=None if plan is None else plan.phase_plan_sha256,
+        source_mode='calibrated' if plan is None else plan.source,
+        warnings_zh=('采样步长超过局部周期的八分之一，薄壁和开口需加密复核。',)
+                    if plan is not None and any(d/(n-1) > plan.ell_min/8 for d,n in zip(plan.domain_mm,shape)) else (),
     )
 
 
@@ -297,14 +349,13 @@ def extract_lattice_mesh_vtk_reference(
     detail: str = 'medium',
     centers_m: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     sample_shape: tuple[int, int, int] | None = None,
+    phase_plan=None, wall_rule=None, cancel=None, workers=1,
 ) -> dict[str, Any]:
     """Qt-free VTK/PyVista golden reference extractor matching lattice_worker._geometry (in meters)."""
     import pyvista as pv
     from vtkmodules.vtkFiltersCore import vtkStaticCleanPolyData
 
-    cell_mm, reason = lattice_cell_size(L_mm)
-    if reason is not None or cell_mm is None:
-        raise GradedCellUnsupportedError(reason or 'The lattice phase rule for graded L is undefined.')
+    cell_mm, plan = _source(topology, domain_m, L_mm, t_mm, delta, centers_m, phase_plan, wall_rule, workers)
     dom = tuple(non_boolean_float(v) for v in domain_m)
     lengths_mm = tuple(v * 1e3 for v in dom)
     shape = (
@@ -312,12 +363,20 @@ def extract_lattice_mesh_vtk_reference(
         if sample_shape is not None
         else compute_sample_shape(dom, cell_mm * 1e-3, detail)
     )
-    axes_m = tuple(np.linspace(0.0, span, n, dtype=np.float64) for span, n in zip(dom, shape))
-    walls_input = _uniform_or_grid(t_mm, centers_m, axes_m)
-    delta_input = _uniform_or_grid(delta, centers_m, axes_m)
-    samples, err = signed_wall_grid(topology, cell_mm, lengths_mm, shape, walls_input, delta_input)
-    if err is not None or samples is None:
-        raise ValueError(err or 'signed_wall_grid failed')
+    if len(shape) != 3 or min(shape) < 2 or math.prod(shape) > MAX_SAMPLE_POINTS:
+        raise MeshLimitError('Invalid VTK sample grid.')
+    if plan is None:
+        axes_m = tuple(np.linspace(0., span, n) for span, n in zip(dom, shape))
+        walls_input = _uniform_or_grid(t_mm, centers_m, axes_m)
+        delta_input = _uniform_or_grid(delta, centers_m, axes_m)
+        samples, err = signed_wall_grid(topology, cell_mm, lengths_mm, shape, walls_input, delta_input)
+        if err is not None or samples is None:
+            raise ValueError(err or 'signed_wall_grid failed')
+        low, high = (samples['phi'] - samples[k] for k in ('lower', 'upper'))
+    else:
+        from tm1.physical_models.tpms_phase import grid_axes, sample_phase_walls
+        samples = sample_phase_walls(plan, grid_axes(lengths_mm, shape, MAX_SAMPLE_POINTS), cancel=cancel)
+        low, high = samples['f_lo'], samples['f_hi']
     spacing_mm = tuple(span / (n - 1) for span, n in zip(lengths_mm, shape))
 
     def _contour(values: np.ndarray):
@@ -325,9 +384,7 @@ def extract_lattice_mesh_vtk_reference(
         grid.point_data['wall'] = values.ravel(order='F')
         return grid.contour([0.0], scalars='wall', method='flying_edges', compute_scalars=False)
 
-    fields = ([samples['phi'] - samples['lower']] if phase != 'B' else []) + (
-        [samples['phi'] - samples['upper']] if phase != 'A' else []
-    )
+    fields = ([low] if phase != 'B' else []) + ([high] if phase != 'A' else [])
     pieces = [_contour(f) for f in fields]
     if phase in ('A', 'S'):
         pieces[-1].flip_faces(inplace=True)

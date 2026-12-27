@@ -203,3 +203,42 @@ The separate XY C target uses local `-ffp-contract=fast` and explicit `fma` dire
 Gaussian uses explicit `std::fma` for the locked Apple-arm64 symmetric pair loop; other platforms keep separate multiply/add operations.
 MSVC uses `/fp:strict`; explicit fused operations remain explicit.
 These options preserve the intended arithmetic; they do not prove cross-platform identity.
+
+## Phase interface 2
+
+The module retains `INTERFACE_VERSION = 5`. Check `PHASE_INTERFACE_VERSION = 2`
+before a phase request. Rebuild the extension and restart the process after an
+upgrade. A stage that pins the published image must pin the new build separately.
+
+- `tm1.physical_models.tpms_phase` constructs a read-only `PhasePlan`. Supply a
+  control field and one physical depth, or supply complete cell centers for an
+  archive preview. The Neumann domain includes both ends of each axis. Lengths
+  use mm. Phases use rad. The last two Jacobian indices select phase and then
+  position. Arrays use C order. Only the CSV writer visits x first.
+- `phase_wall.cpp` evaluates the tensor Hermite polynomial and its derivative.
+  The derivative of the exterior extension includes the mixed terms tangent to
+  the clamped face. A fixed count of 4, 8 or 12 tangent projections locates a
+  foot on the middle surface. The wall width comes from that foot. Use
+  `normal_offset_v2` only for this geometry. The far distance is truncated.
+  Check the projection status before use.
+- `lattice_surface.cpp` sends both signed fields to the same bounded wall and
+  cap extractor. A phase request keeps one raw wall at a time. The legacy
+  `tm1_threshold_v1` path keeps its calibrated offsets and sample order.
+- `lattice_qc.cpp` carries dense active labels between scan planes. It labels
+  A, B and solid and separately propagates both seed bits in the void. Each
+  scan uses face or full adjacency. The box has no periodic connections.
+  `tm1.postprocess.lattice_qc.quality_check` reports core, opening and coverage
+  decisions separately. An unmodelled manifold has no seal verdict.
+- `PhaseCancel` owns an atomic stop flag. Keep its Python owner alive for
+  the request. The sampling and extraction bindings release the GIL during
+  native work. Arrays passed as inputs must remain unchanged until return.
+- `xy_coefficients`, `tensor_knots` and `axis_coefficients` return detached
+  copies before clipping. The gradient certificate uses the actual fitted
+  knots and degree-elevated Bernstein derivatives. It does not change fitting.
+
+The phase planner limits the grid to one million nodes. QC limits the full
+volume to 64 million voxels and the active frontier to 64 MiB. Start the
+Worker with its BLAS thread limits before importing NumPy or SciPy. The
+additional 512 MiB QC budget does not include an unconstrained BLAS runtime.
+The optional implicit map needs its own sampling, clearance and topology
+checks. A phase package cannot certify shell joints or manufacturing quality.

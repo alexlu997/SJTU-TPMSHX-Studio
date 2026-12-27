@@ -228,3 +228,40 @@ def test_asymmetric_field_matches_analytic_values_on_physical_grids(quadratic):
         for values, reference, bounds in zip(actual, expected, (cfg['L_bounds'], cfg['t_bounds'])):
             assert bounds[0] < reference.min() < reference.max() < bounds[1]
             np.testing.assert_allclose(values, reference, rtol=0.0, atol=1e-13)
+
+
+@pytest.mark.parametrize("shape", [(5, 6), (5, 1), (4, 5, 1), (5, 6, 4)])
+@pytest.mark.parametrize("degree", [1, 2, 3])
+def test_unclipped_native_coefficients_keep_tensor_and_fitpack_spans(shape, degree):
+    from scipy.interpolate import BSpline
+    from tm1.physical_models.continuous_field import bernstein_pieces
+    from tm1.applications.optimization.field_smoothness import gradient_certificate
+
+    rng = np.random.default_rng(14)
+    values = rng.uniform(4.0, 8.0, size=shape)
+    cfg = from_decision_vector(
+        np.r_[values.ravel(), np.full(values.size, 0.4)],
+        "Gyroid",
+        1.0,
+        0.02,
+        0.03,
+        *shape[:2],
+        False,
+        degree,
+        L_bounds=(5.0, 7.0),
+        n_ctrl_z=shape[2] if len(shape) == 3 else None,
+        Lz_domain=0.04 if len(shape) == 3 else None,
+    )
+    knots, c = cfg.spline_coefficients("L")
+    breaks, net = bernstein_pieces(cfg, "L")
+    x = [np.linspace(0, span, 11) for span in (0.02, 0.03, 0.04)[: len(shape)]]
+    for a, (t, n) in enumerate(zip(knots, shape)):
+        if n == 1:
+            c = np.repeat(c, len(x[a]), axis=a)
+        else:
+            np.testing.assert_array_equal(breaks[a], 1000 * np.unique(t))
+            c = BSpline(t, c, min(degree, n - 1), axis=a)(x[a])
+    np.testing.assert_allclose(cfg.evaluate_axes(*x)[0], np.clip(c, 5.0, 7.0), rtol=1e-12)
+    assert c.max() <= net.max() + 1e-12 and c.min() >= net.min() - 1e-12
+    upper, _ = gradient_certificate(cfg, "L")
+    assert all((np.abs(np.diff(c, axis=a)) / (v[1] * 1000)).max() <= upper + 1e-12 for a, v in enumerate(x))

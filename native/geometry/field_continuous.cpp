@@ -58,6 +58,14 @@ XYFit::XYFit(const double* x, std::size_t nx, const double* y, std::size_t ny,
 }
 XYFit::~XYFit() = default;
 
+std::vector<Values> XYFit::coefficients() const {
+    xy_fitpack_view fit{};
+    xy_status(xy_fitpack_get_view(state_->owner, &fit));
+    return {Values(fit.knots_x, fit.knots_x+fit.knots_x_count),
+            Values(fit.knots_y, fit.knots_y+fit.knots_y_count),
+            Values(fit.coefficients, fit.coefficients+fit.coefficient_count)};
+}
+
 Values XYFit::sample(const double* current_values, std::size_t current_count,
                      const double* x, std::size_t nx, const double* y, std::size_t ny,
                      double lower, double upper) const {

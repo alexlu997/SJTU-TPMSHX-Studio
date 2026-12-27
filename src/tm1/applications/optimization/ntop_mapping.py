@@ -1,6 +1,9 @@
-"""Create and verify the seven desktop nTop mapping files."""
+"""Verify historical parameter packages and publish checked phase point maps."""
 
 from dataclasses import dataclass
+from copy import deepcopy
+import hashlib
+import tempfile
 from datetime import datetime, timezone
 import math
 from pathlib import Path
@@ -19,6 +22,7 @@ from tm1.postprocess.lattice_mesh import phase_rule_text
 from tm1.preprocess.grid_preview import preview_grid_config, _FACE_BY_DIR, _ALIGN_TOL_M
 from .export_ntop_csv import (
     MAX_EXPORT_POINTS,
+    csv_blocks,
     sample_field,
     _write_scalar_field_csv,
     _write_geometry_csv,
@@ -54,6 +58,9 @@ class Plan:
     provenance: dict
     fields: tuple
     controls: tuple
+    phase: object = None
+    implicit_grid: object = None
+    card: bytes = b""
 
 
 def domain(cfg, depth):
@@ -141,7 +148,6 @@ def verify_ports(rows, domain_mm):
 def field(cfg):
     g = cfg["geometry"]
     xyz = cfg["solver"]["Nz"] > 1
-    dims = dict(Lz_domain=g["Lz_m"]) if xyz else {}
     if cfg.get("zones", {}).get("enabled"):
         if cfg["zones"]["axis"] != "continuous":
             reject("unsupported")
@@ -159,6 +165,7 @@ def field(cfg):
         )
         if xyz:
             spec["n_ctrl_z"] = 1
+    dims = dict(Lz_domain=g["Lz_m"]) if spec.get("n_ctrl_z") is not None else {}
     return from_decision_vector(
         x, g["tpms"], g["k_s_W_mK"], g["L_dom_m"], g["H_dom_m"], **spec, **dims
     )
@@ -222,6 +229,8 @@ def verify_result(cfg, fc, artifact, *, verified_result_sha256=None):
         edges = np.asarray(head.grid[k + "_edges"])
         if (
             widths.ndim != 1
+            or widths.size != cfg["solver"]["N"+k]
+            or not np.isfinite(widths).all()
             or not (widths > 0).all()
             or not np.array_equal(edges, np.r_[0.0, np.cumsum(widths)])
             or not math.isclose(edges[-1], g[key], abs_tol=_ALIGN_TOL_M)
@@ -230,7 +239,7 @@ def verify_result(cfg, fc, artifact, *, verified_result_sha256=None):
         centers.append((edges[1:] + edges[:-1]) / 2)
     with open_result_fields(path) as reader:
         for name, expected in zip(
-            ("L_field_m", "t_field_m"), fc.evaluate_axes(*centers)
+            ("L_field_m", "t_field_m"), fc.evaluate_box(*centers)
         ):
             sel = reader.load_design_field(name)
             if (
@@ -285,15 +294,21 @@ def tpms(cfg, fc):
     )
 
 
-def plan(cfg, task, accepted, source, artifact, batch, *, verified_result_sha256=None):
+def plan(cfg, task, accepted, source, artifact, batch, *, verified_result_sha256=None, cancel=None, workers=1):
     sample = task["sample"]
-    validate(sample, "Sample", "task.sample")
+    v2 = sample.get("route") == "phase_v2"
+    if v2:
+        _validate_sample(sample)
+        if source is None and artifact is None:
+            reject("evidence_invalid")
+    else:
+        validate(sample, "Sample", "task.sample")
     counts = sample["counts"]
     n = math.prod(counts)
     if n > MAX_EXPORT_POINTS:
         reject("point_limit")
-    dim, domain_mm, depth = domain(cfg, sample["extrusion_depth_mm"])
-    if (dim == 2 and counts[2] != 1) or (
+    dim, domain_mm, depth = domain(cfg, sample.get("extrusion_depth_mm"))
+    if (not v2 and dim == 2 and counts[2] != 1) or (
         sample["sampling"] == "boundaries" and min(counts[:dim]) < 2
     ):
         reject("invalid", "task.sample.counts")
@@ -330,6 +345,10 @@ def plan(cfg, task, accepted, source, artifact, batch, *, verified_result_sha256
     if source is None:
         fmt = "run"
         stamp["source_sha256"] = stamp["result_sha256"]
+        if v2 and accepted["archive"].get("metrics_sha256") not in (None, stamp["metrics_sha256"]):
+            reject("evidence_invalid")
+        if v2 and accepted["archive"].get("result_sha256") not in (None, stamp["result_sha256"]):
+            reject("evidence_invalid")
         if not accepted["archive"]["metrics_sha256"]:
             warnings.append("仅本次核算指标摘要。")
     else:
@@ -342,10 +361,9 @@ def plan(cfg, task, accepted, source, artifact, batch, *, verified_result_sha256
         stamp["source_sha256"] = _sha256_file_raw(path)
         pick = task["source"]["pick"]
         idx = pick["key"]["index"]
-        if (
-            digest(doc["rows" if quick else "history"][idx])
-            != pick["key"]["row_sha256"]
-        ):
+        rows = doc["rows" if quick else "history"]
+        if (type(idx) is not int or not 0 <= idx < len(rows)
+                or digest(rows[idx]) != pick["key"]["row_sha256"]):
             reject("stale_source")
         saved = read(source.parent / "view.json", 128 * 1024**2)
         stamp.update(
@@ -380,11 +398,13 @@ def plan(cfg, task, accepted, source, artifact, batch, *, verified_result_sha256
             case_yaml_sha256=_sha256_file_raw(artifact[0] / "case.yaml"),
             case_payload_sha256=_sha256_file_raw(artifact[0] / "case.h5"),
         )
-    lengths = (fc.L_domain, fc.H_domain) + ((fc.Lz_domain,) if dim == 3 else ())
+    if v2:
+        return _phase_plan(cfg, fc, dim, domain_mm, depth, sample, stamp, fmt, accepted, hashes,
+                           None if source is None else doc, cancel, workers)
+    lengths = (fc.L_domain, fc.H_domain) + ((cfg["geometry"]["Lz_m"],) if dim == 3 else ())
     coord, L, t = sample_field(fc, counts[:dim], lengths, sample["sampling"])
-    ctrl = tuple(x * 1000 for x in (fc.ctrl_x, fc.ctrl_y, fc.ctrl_z)[:dim])
+    ctrl = _controls(fc)[0]
     if dim == 2:
-        ctrl = (*ctrl, np.array([0.0]))
         coord = (*coord, np.array([0.0]))
         L, t = L[:, :, None], t[:, :, None]
         warnings.append("二维场沿 +z 拉伸，性能仍按原二维求解口径解释。")
@@ -526,8 +546,12 @@ def check_table(path, data, indices, header=None):
             reject("evidence_invalid")
 
 
-def verify_package(plan, folder):
-    if sorted(p.name for p in folder.iterdir()) != sorted(NAMES):
+def verify_package(plan, folder, *, expected_files=None):
+    folder = Path(folder)
+    if plan.phase is not None:
+        return _verify_v2(plan, folder, expected_files=expected_files)
+    if (folder.is_symlink() or folder.is_junction() or not folder.is_dir()
+            or sorted(p.name for p in folder.iterdir()) != sorted(NAMES)):
         reject("evidence_invalid")
     for name in NAMES:
         p = folder / name
@@ -548,11 +572,15 @@ def verify_package(plan, folder):
     for i, doc in ((5, plan.mapping), (6, plan.provenance)):
         if compact(read(folder / NAMES[i])) != compact(dict(doc, files=files[:i])):
             reject("evidence_invalid")
+    if expected_files is not None and expected_files != files:
+        reject("evidence_invalid")
     return files
 
 
-def write_package(plan, folder):
+def write_package(plan, folder, *, confirmed_warning_sha256=None):
     folder = Path(folder)
+    if plan.phase is not None:
+        return _write_v2(plan, folder, confirmed_warning_sha256)
     if shutil.disk_usage(folder.parent).free < plan.preview["estimated_bytes"]:
         reject("disk_full")
     folder.mkdir()
@@ -575,3 +603,449 @@ def write_package(plan, folder):
     return dict(
         plan_sha256=plan.preview["plan_sha256"], files=verify_package(plan, folder)
     )
+
+
+V2_NAMES = (
+    *NAMES[:5],
+    *(f"phase_{a}.csv" for a in "xyz"),
+    *(f"grad_phase_{a}.csv" for a in "xyz"),
+    "ntop_formula_zh.md",
+    *NAMES[-2:],
+)
+V2_IMPLICIT_NAMES = (*V2_NAMES[:-2], "tpms_implicit.csv", *V2_NAMES[-2:])
+PACKAGE_LIMIT = 512 << 20
+
+
+def _validate_sample(sample):
+    optional = {"extrusion_depth_mm", "implicit_counts", "min_wall_mm"}
+    if set(sample) - optional != {"counts", "sampling", "route"} or sample["sampling"] != "boundaries":
+        reject("invalid", "task.sample")
+    for name in ("counts", "implicit_counts"):
+        if name == "implicit_counts" and sample.get(name) is None:
+            continue
+        shape = sample[name]
+        if (
+            type(shape) is not list
+            or len(shape) != 3
+            or any(type(v) is not int or v < 2 or v >= 2**53 for v in shape)
+        ):
+            reject("invalid", "task.sample." + name)
+    for name in ("extrusion_depth_mm", "min_wall_mm"):
+        x = sample.get(name)
+        if x is not None and (type(x) not in (int, float) or not math.isfinite(x) or x <= 0):
+            reject("invalid", "task.sample." + name)
+
+
+def _controls(fc):
+    z = np.array([0.0]) if fc.ctrl_z is None else fc.ctrl_z * 1000
+    return (fc.ctrl_x * 1000, fc.ctrl_y * 1000, z), fc.L_ctrl.copy(), fc.t_ctrl.copy()
+
+
+def _smoothness(original, report, cfg):
+    from .field_smoothness import POLICY, normalize_smoothness, validate_decision
+
+    if ("smoothness" in original) != ("smoothness" in (report or {})):
+        reject("evidence_invalid")
+    if "smoothness" not in original:
+        if "proposal_policy" in (report or {}):
+            reject("evidence_invalid")
+        return {}
+    if (
+        original["kind"] != "continuous"
+        or report["smoothness"] != original["smoothness"]
+        or report.get("proposal_policy") != POLICY
+    ):
+        reject("evidence_invalid")
+    spec = dict(cfg["zones"]["config"])
+    x = spec.pop("x_decision")
+    g = cfg["geometry"]
+    limits = normalize_smoothness(original["smoothness"])
+    domain_m = [g["L_dom_m"], g["H_dom_m"]]
+    if spec.get("n_ctrl_z") is not None:
+        domain_m.append(g["Lz_m"])
+    return dict(
+        smoothness=limits,
+        proposal_policy=POLICY,
+        smoothness_check=validate_decision(x, spec, domain_m, limits),
+    )
+
+
+def _phase_plan(cfg, fc, dim, D, depth, sample, stamp, fmt, accepted, hashes, report, cancel, workers):
+    from tm1.physical_models.tpms_phase import from_control_field, check_refinement, RULE, PHASE_RULE
+    from tm1.postprocess.lattice_qc import quality_check, prepare_implicit
+    from .ntop_formula import parameters, render, VERSION
+
+    original = accepted["original"]
+    constraint = _smoothness(original, report, cfg)
+    warnings = stamp["warnings_zh"]
+    if dim == 2:
+        warnings.append("二维来源按指定深度沿 z 拉伸，热工性能仍为二维结果。")
+    model = tpms(cfg, fc)
+    co2 = model["geometry_model"] == "co2"
+    if co2:
+        warnings.append("CO₂ 校准模型未提供可复用的阈值，实体等价性待核对。")
+    model.update(
+        phase_variables="未取模的三轴相位，单位 rad",
+        phase_rule=PHASE_RULE,
+        phase_A="d < -T/2",
+        phase_B="d > T/2",
+        phase_solid="|d| ≤ T/2",
+    )
+    openings = ports(cfg, D)
+    phase = from_control_field(
+        fc,
+        sample["counts"],
+        depth_mm=D[2] if fc.ctrl_z is None else None,
+        delta=model["delta_levelset"],
+        workers=workers,
+    )
+    comparison = check_refinement(phase, fc, cancel=cancel)
+    qc = quality_check(
+        phase,
+        ports=openings,
+        min_wall_mm=sample.get("min_wall_mm"),
+        cancel=cancel,
+        refinement=comparison,
+        calibrated=not co2,
+    )
+    for code in qc["warnings"]:
+        if code.endswith("_cut_fragments"):
+            warnings.append(f"{code[0]} 相有裁切边角残片，按包围盒检查并连接壳体。")
+        elif code.startswith("port_exposed"):
+            warnings.append(f"开口 {int(code.split('_')[-1]) + 1} 暴露对侧流道，需选择性封堵。")
+        elif code == "screening":
+            warnings.append("超出全域体素预算，只能用于进一步建模。")
+        else:
+            warnings.append(f"几何检查 {code} 需复核最差点并加密。")
+    implicit, grid = prepare_implicit(
+        phase,
+        qc,
+        sample.get("implicit_counts"),
+        openings,
+        min_wall_mm=sample.get("min_wall_mm"),
+        cancel=cancel,
+    )
+    allowed = qc["export_allowed"] and (not implicit["requested"] or implicit["eligible"])
+    formula = parameters(phase, qc, implicit)
+    controls = _controls(fc)
+    for a in (*controls[0], *controls[1:]):
+        a.flags.writeable = False
+    names = V2_IMPLICIT_NAMES if grid is not None else V2_NAMES
+    units = {name: "mm" for name in names[:4]}
+    units.update({name: "rad" for name in names[5:8]})
+    units.update({name: "rad/mm" for name in names[8:11]})
+    units["ports.csv"] = "mm"
+    if grid is not None:
+        units["tpms_implicit.csv"] = "mm"
+    common = dict(
+        dimension=dim,
+        source_dimension=dim,
+        control_dimension=fc.L_ctrl.ndim,
+        geometry_dimension=3,
+        domain_mm=D,
+        origin_mm=[0, 0, 0],
+        depth_source=depth,
+        point_count=phase.L.size,
+        control_count=fc.L_ctrl.size,
+        port_count=4,
+        ports=openings,
+    )
+
+    def stats(v):
+        return dict(min_mm=float(v.min()), max_mm=float(v.max()), mean_mm=float(v.mean()))
+
+    mapping = dict(
+        common,
+        format="tm1.ntop-reverse-mapping/2",
+        source=stamp,
+        coordinate_units="mm",
+        axis_order=list("xyz"),
+        handedness="right",
+        counts=list(phase.L.shape),
+        sampling="boundaries",
+        row_order="x fastest, then y, then z",
+        control_counts=list(map(len, controls[0])),
+        control_extension_z=fc.ctrl_z is None,
+        coordinate_ranges_mm=[limits(a) for a in phase.axes],
+        fields=dict(L=stats(phase.L), t=stats(phase.t)),
+        field_units_by_file=units,
+        tpms=model,
+        phase=dict(
+            version=2,
+            algorithm=PHASE_RULE,
+            anchor_rad=[0, 0, 0],
+            axes=list("xyz"),
+            phase_units="rad",
+            gradient_units="rad/mm",
+            jacobian_rows=list("xyz"),
+            k0=phase.k0,
+            integral_axes=list(phase.integral_axes),
+            zero_modes=list(phase.zero_modes),
+            discrete_residual=list(phase.residuals),
+            gradient_residual=phase.gradient_residual,
+            unwrapped=True,
+            interpolation="tensor_hermite_zero_mixed",
+            scalar_interpolation="trilinear",
+            phase_plan_sha256=phase.phase_plan_sha256,
+            refinement=comparison,
+        ),
+        wall=dict(
+            wall_rule=RULE,
+            reference_rule="tm1_threshold_v1",
+            delta=phase.delta,
+            threshold_model=model["threshold_model"],
+            C=model["threshold_value"],
+            K=phase.iterations,
+            epsG=phase.eps_g,
+            R_mm=phase.radius,
+            Gmax=phase.g_max,
+            truncated_distance=True,
+            residual_limit_mm=1e-4 * phase.t_min,
+            tangent_limit_mm=1e-3 * phase.t_min,
+        ),
+        qc=qc,
+        implicit=implicit,
+        formula=formula,
+        ordered_names=list(names),
+        csv_format="utf8_lf_17g_positive_zero_v2",
+        warnings_zh=warnings,
+    )
+    proof = dict(
+        format="tm1.ntop-provenance/2",
+        mapping=names[-2],
+        source=stamp,
+        source_format=fmt,
+        configuration=dict(
+            topology=fc.tpms_type,
+            field_spec=original.get("field_spec"),
+            sample=sample,
+            port_template=original.get("port_template")
+            or original.get("parametric_space", {}).get("port_template"),
+        ),
+        software=accepted["software"],
+        warnings_zh=warnings,
+        formula_version=VERSION,
+        phase_plan_sha256=phase.phase_plan_sha256,
+        **hashes,
+        **constraint,
+    )
+    preview = dict(
+        common,
+        stamp=stamp,
+        sample=sample,
+        topology=fc.tpms_type,
+        ranges_mm=mapping["coordinate_ranges_mm"],
+        envelope_volume_mm3=math.prod(D),
+        L_range_mm=limits(phase.L),
+        t_range_mm=limits(phase.t),
+        checks=dict(source=True, domain=True, coordinates=True, fields=True, ports=True, geometry=allowed),
+        warnings_zh=warnings,
+        qc=qc,
+        implicit=implicit,
+        export_allowed=allowed,
+        phase_plan_sha256=phase.phase_plan_sha256,
+        ordered_names=list(names),
+    )
+    if not allowed:
+        preview["preview_token"] = None
+        preview["reason_zh"] = (
+            "；".join(implicit["reasons_zh"])
+            if qc["export_allowed"]
+            else ("芯体存在未通过或未决项目，请检查 " + "、".join(qc["failures"] + qc["unresolved"]))
+        )
+    obj = Plan(
+        deepcopy(preview),
+        deepcopy(mapping),
+        deepcopy(proof),
+        (phase.axes, phase.L, phase.t),
+        controls,
+        phase,
+        grid,
+        render(formula),
+    )
+    _seal(obj, cancel)
+    return obj
+
+
+def _members(plan):
+    return V2_IMPLICIT_NAMES if plan.implicit_grid is not None else V2_NAMES
+
+
+def _blocks(plan, name):
+    phase = plan.phase
+    if name == "ntop_formula_zh.md":
+        yield plan.card
+    elif name == "ports.csv":
+        for row in (PORTS, *port_lines(plan.mapping["ports"])):
+            cols = row.split(",")
+            yield (",".join("0" if x == "-0" else x for x in cols) + "\n").encode("utf-8")
+    elif name == "tpms_implicit.csv":
+        grid = plan.implicit_grid
+        yield from csv_blocks(grid.axes, (grid.values,))
+    elif name == "controls.csv":
+        yield from csv_blocks(plan.controls[0], plan.controls[1:], GEOMETRY)
+    elif name == "geometry.csv":
+        yield from csv_blocks(phase.axes, (phase.L, phase.t), GEOMETRY)
+    elif name in V2_NAMES[:2]:
+        yield from csv_blocks(phase.axes, (phase.L if name == "Lfield.csv" else phase.t,))
+    elif name in V2_NAMES[5:8]:
+        yield from csv_blocks(phase.axes, (phase.P[..., V2_NAMES.index(name) - 5],))
+    elif name in V2_NAMES[8:11]:
+        i = V2_NAMES.index(name) - 8
+        yield from csv_blocks(phase.axes, tuple(phase.J[..., i, j] for j in range(3)))
+    else:
+        reject("evidence_invalid")
+
+
+def _json_bytes(doc):
+    return (compact(doc) + "\n").encode("utf-8")
+
+
+def _record(name, blocks, cancel=None):
+    sha = hashlib.sha256()
+    n = 0
+    for block in blocks:
+        if cancel is not None and cancel.cancelled():
+            raise RuntimeError("nTop export cancelled")
+        sha.update(block)
+        n += len(block)
+    return dict(name=name, bytes=n, sha256=sha.hexdigest())
+
+
+def _documents(plan, records, created):
+    mapping = _json_bytes(dict(plan.mapping, files=records))
+    info = _record(NAMES[-2], (mapping,))
+    proof = _json_bytes(dict(plan.provenance, created_utc=created, files=[*records, info]))
+    return mapping, proof
+
+
+def _seal(obj, cancel):
+    records = []
+    if obj.preview["export_allowed"]:
+        for name in _members(obj)[:-2]:
+            records.append(_record(name, _blocks(obj, name), cancel))
+    if obj.implicit_grid is not None:
+        implicit_record = next(r for r in records if r["name"] == "tpms_implicit.csv")
+        for target in (obj.preview, obj.mapping):
+            target["implicit"]["estimated_bytes"] = implicit_record["bytes"]
+    obj.mapping["content_sha256"] = digest(records)
+    sha = digest([obj.mapping, obj.provenance])
+    obj.preview["plan_sha256"] = obj.mapping["plan_sha256"] = obj.provenance["plan_sha256"] = sha
+    obj.preview["warning_sha256"] = (
+        digest([sha, obj.mapping["warnings_zh"]]) if obj.mapping["warnings_zh"] else None
+    )
+    size = sum(r["bytes"] for r in records) + sum(
+        map(len, _documents(obj, records, "2000-01-01T00:00:00.000000Z"))
+    )
+    obj.preview["estimated_bytes"] = size
+    if size > PACKAGE_LIMIT:
+        obj.preview["checks"]["geometry"] = False
+        obj.preview.update(export_allowed=False, preview_token=None, reason_zh="包的总字节数超过 512 MiB。")
+        if obj.preview["implicit"]["requested"]:
+            obj.preview["implicit"]["eligible"] = False
+            obj.preview["implicit"]["reasons_zh"].append(obj.preview["reason_zh"])
+
+
+def _validate_seal(obj):
+    m, p = dict(obj.mapping), dict(obj.provenance)
+    if (
+        obj.preview["sample"] != p["configuration"]["sample"]
+        or obj.preview["warnings_zh"] != m["warnings_zh"]
+        or obj.preview["ordered_names"] != m["ordered_names"]
+        or obj.preview["qc"] != m["qc"]
+        or obj.preview["stamp"] != m["source"]
+        or obj.preview["implicit"] != m["implicit"]
+    ):
+        reject("stale_source")
+    sha = m.pop("plan_sha256")
+    if (
+        sha != p.pop("plan_sha256")
+        or sha != digest([m, p])
+        or sha != obj.preview["plan_sha256"]
+        or list(_members(obj)) != m["ordered_names"]
+        or m["phase"]["phase_plan_sha256"] != obj.phase.phase_plan_sha256
+        or not m["qc"]["export_allowed"]
+        or m["implicit"]["requested"] != (obj.implicit_grid is not None)
+        or (obj.implicit_grid is not None and not m["implicit"]["eligible"])
+        or not obj.preview["export_allowed"]
+        or obj.preview["estimated_bytes"] > PACKAGE_LIMIT
+    ):
+        reject("evidence_invalid")
+    verify_ports(m["ports"], m["domain_mm"])
+
+
+def _verify_v2(obj, folder, *, expected_files=None, expected_created=None):
+    _validate_seal(obj)
+    names = _members(obj)
+    if (
+        folder.is_symlink()
+        or folder.is_junction()
+        or not folder.is_dir()
+        or sorted(p.name for p in folder.iterdir()) != sorted(names)
+    ):
+        reject("evidence_invalid")
+    total = 0
+    for name in names:
+        path = folder / name
+        if not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1:
+            reject("path_denied")
+        total += path.stat().st_size
+    if total > PACKAGE_LIMIT or total != obj.preview["estimated_bytes"]:
+        reject("evidence_invalid")
+    files = []
+    for name in names[:-2]:
+        with (folder / name).open("rb") as stream:
+            for expected in _blocks(obj, name):
+                if stream.read(len(expected)) != expected:
+                    reject("evidence_invalid")
+            if stream.read(1):
+                reject("evidence_invalid")
+        files.append(file_info(folder / name))
+    if digest(files) != obj.mapping["content_sha256"]:
+        reject("evidence_invalid")
+    try:
+        created = read(folder / names[-1])["created_utc"]
+        if (
+            not isinstance(created, str)
+            or not created.endswith("Z")
+            or (expected_created is not None and created != expected_created)
+            or datetime.fromisoformat(created).isoformat(timespec="microseconds").replace("+00:00", "Z")
+            != created
+        ):
+            reject("evidence_invalid")
+    except (ValueError, KeyError, TypeError):
+        reject("evidence_invalid")
+    for name, expected in zip(names[-2:], _documents(obj, files, created)):
+        if (folder / name).read_bytes() != expected:
+            reject("evidence_invalid")
+        files.append(file_info(folder / name))
+    if expected_files is not None and files != expected_files:
+        reject("evidence_invalid")
+    return files
+
+
+def _write_v2(obj, folder, confirmation):
+    _validate_seal(obj)
+    warnings = obj.mapping["warnings_zh"]
+    expected = digest([obj.mapping["plan_sha256"], warnings]) if warnings else None
+    if confirmation != expected or obj.preview["warning_sha256"] != expected:
+        reject("invalid", "confirmed_warning_sha256")
+    if folder.exists() or folder.is_symlink():
+        reject("path_denied")
+    if shutil.disk_usage(folder.parent).free < obj.preview["estimated_bytes"]:
+        reject("disk_full")
+    with tempfile.TemporaryDirectory(dir=folder.parent, prefix=".ntop-") as tmp:
+        stage = Path(tmp) / "package"
+        stage.mkdir()
+        records = []
+        names = _members(obj)
+        for name in names[:-2]:
+            with (stage / name).open("xb") as out:
+                out.writelines(_blocks(obj, name))
+            records.append(file_info(stage / name))
+        created = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        for name, content in zip(names[-2:], _documents(obj, records, created)):
+            (stage / name).write_bytes(content)
+        files = _verify_v2(obj, stage, expected_created=created)
+        stage.rename(folder)
+    return dict(plan_sha256=obj.preview["plan_sha256"], files=files)

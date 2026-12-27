@@ -193,6 +193,16 @@ struct AxisSpline {
     }
 };
 
+Values tensor_knots(const double* axis, std::size_t n, int order) {
+    if (order < 1 || order > 3 || n < 2) throw std::invalid_argument("invalid tensor axis");
+    increasing(axis, n);
+    return knots(axis, n, static_cast<int>(std::min<std::size_t>(order,n-1)));
+}
+Values axis_coefficients(const double* axis, std::size_t n, int order, const double* values, std::size_t count) {
+    if (n < 2 || order < 1 || order > 3) throw std::invalid_argument("invalid tensor axis");
+    return AxisSpline(axis,n,values,count,count/n,static_cast<int>(std::min<std::size_t>(order,n-1))).coefficients;
+}
+
 Values sample_tensor(std::size_t dimension, const std::size_t* counts,
     const double* const* axes, const double* values, std::size_t value_count,
     int order, const std::size_t* samples, const double* const* points,

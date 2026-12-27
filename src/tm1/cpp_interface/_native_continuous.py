@@ -45,3 +45,21 @@ def tensor_sample(nodes, values, order, coordinates, bounds):
     _call('tensor_sample', _native_geometry._module().tensor_sample, axes, values, count(order, name='order'),
           samples, *_bounds(bounds), result)
     return result
+
+def coefficients(nodes, values, order, fit=None):
+    """Return detached knots and coefficients before scalar clipping."""
+    mod = _native_geometry.phase_module()
+    c = _array(values)
+    if fit is not None:
+        tx, ty, data = mod.xy_coefficients(fit.fit)
+        return (np.asarray(tx), np.asarray(ty)), np.asarray(data).reshape(c.shape)
+    knots = []
+    for i, axis in enumerate(_axes(nodes)):
+        if len(axis) == 1:
+            knots.append(None)
+            continue
+        knots.append(np.asarray(mod.tensor_knots(axis, order)))
+        packed = _array(np.moveaxis(c, i, 0))
+        solved = mod.axis_coefficients(axis, order, packed)
+        c = np.moveaxis(np.asarray(solved).reshape(packed.shape), 0, i)
+    return tuple(knots), c

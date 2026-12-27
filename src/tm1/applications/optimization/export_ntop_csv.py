@@ -34,20 +34,37 @@ MAX_EXPORT_POINTS = 1_000_000
 FIELD_CONFIG_KEYS = ('tpms_type', 'k_s', 'L_domain', 'H_domain', 'n_ctrl_x',
                      'n_ctrl_y', 'symmetric_y', 'spline_order', 'L_bounds', 't_bounds')
 
+def csv_blocks(axes, fields, header=None):
+    """Stream canonical LF records in x-fastest order."""
+    shape = tuple(len(a) for a in axes)
+    columns = tuple(np.asarray(a).reshape(shape) for a in fields)
+    if header is not None:
+        yield (header+'\n').encode('utf-8')
+    fmt = ','.join(['%.17g']*(len(axes)+len(columns)))+'\n'
+    for start in range(0,columns[0].size,32768):
+        indices = np.unravel_index(np.arange(start,min(start+32768,columns[0].size)),shape,order='F')
+        values = [a[i] for a,i in zip(axes,indices)] + [a[indices] for a in columns]
+        for v in values:
+            if not np.isfinite(v).all():
+                raise ValueError('nonfinite point map')
+            v[v == 0.] = 0.
+        yield ''.join(fmt % row for row in zip(*values)).encode('ascii')
+
+
 def _write_scalar_field_csv(path: Path, axes_mm: tuple[np.ndarray, ...], field: np.ndarray) -> None:
     if field.shape != tuple(axis.size for axis in axes_mm):
         raise ValueError('field shape must match its physical export coordinates')
     if len(axes_mm) == 2:
         axes_mm = (*axes_mm, np.array([0.0]))
-    coordinates = np.meshgrid(*axes_mm, indexing='ij')
-    arr = np.column_stack([value.ravel(order='F') for value in (*coordinates, field)])
-    np.savetxt(path, arr, delimiter=',', fmt='%.17g')
+    with Path(path).open('wb') as stream:
+        stream.writelines(csv_blocks(axes_mm, (field,)))
+
 
 def _write_geometry_csv(path, axes, L, t):
-    coordinates = np.meshgrid(*axes, indexing='ij')
-    values = np.column_stack([v.ravel(order='F') for v in (*coordinates, L, t)])
     header = ','.join(f'{axis}_mm' for axis in 'xyz'[:len(axes)]) + ',L_mm,t_mm'
-    np.savetxt(path, values, delimiter=',', header=header, comments='', fmt='%.17g')
+    with Path(path).open('wb') as stream:
+        stream.writelines(csv_blocks(axes, (L,t), header))
+
 
 def sample_field(fc, counts, lengths, sampling):
     from math import prod
@@ -57,7 +74,7 @@ def sample_field(fc, counts, lengths, sampling):
     axes = tuple(control_axis(count, length) if sampling == 'boundaries' else
                  (np.arange(count) + .5) * length / count
                  for count, length in zip(counts, lengths))
-    return tuple(points * 1000. for points in axes), *fc.evaluate_axes(*axes)
+    return tuple(points * 1000. for points in axes), *fc.evaluate_box(*axes)
 
 
 def export_decision_vector(x_decision: np.ndarray,
@@ -161,7 +178,8 @@ def export_ntop(args, context):
 
     if context is None and 'desktop_plan' in args:
         from .ntop_mapping import write_package
-        return write_package(args['desktop_plan'], args['output_dir'])
+        return write_package(args['desktop_plan'], args['output_dir'],
+                             confirmed_warning_sha256=args.get('confirmed_warning_sha256'))
     index = args['design_index']
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     directory = Path(args['out_parent']).resolve() / f'ntop-design{index}-{stamp}-{uuid4().hex[:6]}'
@@ -212,6 +230,14 @@ def continuous_export_input(report, history_index, counts):
         if geom.Lz_m is None or not np.isfinite(geom.Lz_m) or geom.Lz_m <= 0:
             raise ValueError('2D mass-design export requires the physical conversion depth')
         evidence['physical_depth_m'] = geom.Lz_m
+    if 'smoothness' in report or 'proposal_policy' in report:
+        from .field_smoothness import POLICY, normalize_smoothness, validate_decision
+        if report.get('proposal_policy') != POLICY:
+            raise ValueError('invalid gradient proposal policy')
+        settings = normalize_smoothness(report.get('smoothness'))
+        domain = (geom.L_dom_m, geom.H_dom_m) + ((geom.Lz_m,) if cfg.is_3d else ())
+        certificate = validate_decision(row['x_decision'], report['field_spec'], domain, settings)
+        evidence.update(smoothness=settings, proposal_policy=POLICY, smoothness_check=certificate)
     return cfg, row, evidence
 
 

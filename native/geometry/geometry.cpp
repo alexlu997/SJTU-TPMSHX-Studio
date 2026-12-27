@@ -37,9 +37,7 @@ void sample_phi(Topology topology, const PhaseAxis& x, const PhaseAxis& y, const
         const auto [sx, cx] = x[i];
         for (const auto& [sy, cy] : y)
             for (const auto& [sz, cz] : z)
-                *phi++ = topology == Topology::diamond
-                    ? sx*sy*sz + sx*cy*cz + cx*sy*cz + cx*cy*sz
-                    : sx*cy + sy*cz + sz*cx;
+                *phi++ = carrier(topology, sx, cx, sy, cy, sz, cz);
     }
 }
 

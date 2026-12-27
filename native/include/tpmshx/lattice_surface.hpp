@@ -36,6 +36,10 @@ struct LatticeSurface {
     std::size_t triangle_count = 0;
 };
 
+struct PhaseGridView;
+LatticeSurface extract_phase_surface(const PhaseGridView& grid, const Shape& sample_shape,
+    LatticePhase phase, LatticeSurfaceLimits limits = {}, const std::atomic<bool>* cancel = nullptr);
+
 // Extract a closed, crease-preserving TPMS phase surface in meters using the
 // native signed_wall_grid and Lewiner marching_cubes kernels.
 LatticeSurface extract_lattice_surface(
