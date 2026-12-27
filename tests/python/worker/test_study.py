@@ -845,8 +845,10 @@ def test_old_attempt_audit_does_not_lock_valid_head(tmp_path):
     with desktop_worker(tmp_path, f"{uuid4()}-2") as (client, _):
         assert _listed(client)[old["study_id"]]["integrity"] == "valid"
         assert view(client, current)["ref"]["attempt_id"] == current["attempt_id"]
-        assert (
-            rejected(
+        # Wait for the single-threaded background audit queue to finish checking the older attempt.
+        deadline = monotonic() + 30
+        while True:
+            code = rejected(
                 client,
                 "open",
                 study_id=old["study_id"],
@@ -855,8 +857,11 @@ def test_old_attempt_audit_does_not_lock_valid_head(tmp_path):
                 cursor=None,
                 limit=2,
             )
-            == "evidence_invalid"
-        )
+            if code != "not_ready":
+                break
+            assert monotonic() < deadline
+            sleep(0.05)
+        assert code == "evidence_invalid"
 
 
 def test_unfinished_or_missing_audit_never_confers_integrity():
