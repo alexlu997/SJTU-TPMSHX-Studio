@@ -213,16 +213,26 @@ def resolve_design(folder, original, pick, current=None):
             raw = data["rows"][i]
             if digest(raw) != pick["key"]["row_sha256"] or data["partial"]:
                 reject("stale_source")
-            d_obj = record.design(raw)
-            identity = verify_3d.cid(d_obj)
-            matches = [c for c in data["verification_3d"]["candidates"] if c["config_id"] == identity]
-            if len(matches) != 1:
-                reject("stale_source")
-            candidate = matches[0]
-            if (candidate["Lx_m"], candidate["s_m"], candidate["height_m"]) != (
-                d_obj.Lx, d_obj.s, d_obj.height or d_obj.s
-            ):
-                reject("stale_source")
+            from tm1.applications.design.report import match_full_3d_candidates
+
+            if original.get("evaluation") == "full_3d":
+                designs = [record.design(row) for row in data["rows"]]
+                matched = match_full_3d_candidates(designs, data["verification_3d"])
+                if matched is None or i not in matched:
+                    reject("stale_source")
+                candidate = matched[i]
+                identity = candidate["config_id"]
+            else:
+                d_obj = record.design(raw)
+                identity = verify_3d.cid(d_obj)
+                matches = [c for c in data["verification_3d"]["candidates"] if c["config_id"] == identity]
+                if len(matches) != 1:
+                    reject("stale_source")
+                candidate = matches[0]
+                if (candidate["Lx_m"], candidate["s_m"], candidate["height_m"]) != (
+                    d_obj.Lx, d_obj.s, d_obj.height or d_obj.s
+                ):
+                    reject("stale_source")
             grid = pick["grid"]
             condition = next(r for r in candidate[grid + "_conditions"] if str(r["case"]) == pick["condition_id"])
             prefix = (f'cand_{candidate["screening_rank"] - 1:02d}' if grid == "coarse"

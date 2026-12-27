@@ -27,6 +27,7 @@ export const reasons:Record<string,string>={
   nu_re:'努塞尔数关联式的雷诺数超出范围',nu_pr:'努塞尔数关联式的普朗特数超出范围'
 }
 export const APPROVED_MEASURED_INDEX = false
+export const LEGACY_CO2_NOTE = '含普通 CO₂。历史光滑口径可能含固定修正，请在历史详情核对原档倍率。'
 export function summaryLabel(o?:Overall|null){
   if(o?.status==='extrapolated')
     return o.reasons.some(r=>r.code==='measurement_unverified')?'实验标定外推（实测组合未核实）':'实验标定外推'

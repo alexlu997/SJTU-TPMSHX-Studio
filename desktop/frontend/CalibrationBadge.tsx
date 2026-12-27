@@ -1,4 +1,4 @@
-import {APPROVED_MEASURED_INDEX,calibrationLabel,qualificationText,reasons,stages,type Physics,type EvidenceSide,type LegacyCO2} from './calibration'
+import {APPROVED_MEASURED_INDEX,LEGACY_CO2_NOTE,calibrationLabel,qualificationText,reasons,stages,type Physics,type EvidenceSide,type LegacyCO2} from './calibration'
 import {fluidNames} from './data'
 
 const display=(x:unknown)=>x==null?'未提供':typeof x==='string'?x:JSON.stringify(x)
@@ -25,10 +25,10 @@ type Props=Physics&{legacy_co2?:LegacyCO2;converged?:boolean|null;exploration_el
 export function CalibrationBadge(p:Props){
   const {calibration_evidence:e,legacy_co2:old}=p
   const label=calibrationLabel(p)
+  const trustedNote=p.read_only&&e===null&&p.physics_note===LEGACY_CO2_NOTE?LEGACY_CO2_NOTE:null
   return <details className="calibration" data-testid="calibration" data-stage={e?.stage}>
     <summary>{e&&stages[e.stage]+' · '}{label}{p.read_only&&' · 只读'}</summary>
-    {p.physics_label&&label!==p.physics_label&&!/实测内/.test(p.physics_label)&&<p>{p.physics_label}</p>}
-    {p.physics_note&&<p>{p.physics_note}</p>}
+    {trustedNote&&<p>{trustedNote}</p>}
     {p.read_only&&e===null&&old?.verified===true&&<p>原档普通 CO₂ 固定修正 · {old.sides.join('、')} 侧 · {old.application_version}<br/>
       K 倍率 {display(old.scale_K)} · F 倍率 {display(old.scale_F)} · 压力倍率 {display(old.pressure_multiplier)} · Nu 倍率 {display(old.nu_multiplier)} · Nu 下限倍率 {display(old.nu_floor_multiplier)}</p>}
     {e?.stage==='prepared'?<p>预检仅预测适用范围，实际执行以求解终态为准。</p>:<>

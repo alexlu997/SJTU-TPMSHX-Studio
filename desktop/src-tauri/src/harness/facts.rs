@@ -100,6 +100,7 @@ fn hx_spec() -> &'static Value {
     })
 }
 
+#[cfg(test)]
 pub fn measurement_index_available() -> bool {
     hx_spec()["measurement_index"]
         .as_object()
@@ -173,7 +174,7 @@ pub fn calibration_ok_against(
         };
         let rid_ok = match s.get("campaign_record_id") {
             None | Some(Value::Null) => s["measured_match"] != true,
-            Some(Value::String(v)) => !v.trim().is_empty(),
+            Some(Value::String(v)) => s["measured_match"] == true && !v.trim().is_empty(),
             _ => false,
         };
         if s["drag"]["mode"] != "experimental"
@@ -265,6 +266,9 @@ pub fn projection(row: &Value) -> Value {
     out
 }
 pub fn check(r: &Value) -> Reply<()> {
+    if r.get("physics_label").is_some() || r.get("physics_note").is_some() {
+        return Err(INVALID.into());
+    }
     if let Some(e) = r.get("calibration_evidence") {
         if !calibration_ok(e, "solved")
             || e["dimension"] != r["dimension"]

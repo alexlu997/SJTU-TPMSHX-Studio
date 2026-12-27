@@ -60,7 +60,12 @@ export function portTemplate(r:Raw):Template {
     return {dir,in_ctr_frac:num(p,'in_ctr_frac',s+' 入口中心'),in_w_frac:num(p,'in_w_frac',s+' 入口宽度'),
       out_ctr_frac:num(p,'out_ctr_frac',s+' 出口中心'),out_w_frac:num(p,'out_w_frac',s+' 出口宽度'),...extra}
   }
-  return {kind:'partial_template',side_A:side('A'),side_B:side('B')}
+  const side_A=side('A'),side_B=side('B')
+  if(r.arrangement==='counter'&&(Math.floor(side_A.dir/2)!==Math.floor(side_B.dir/2)||side_A.dir===side_B.dir))
+    throw Error('逆流布置要求局部窗口的 A、B 侧流向在同一轴上反向。')
+  if(r.arrangement==='cross'&&Math.floor(side_A.dir/2)===Math.floor(side_B.dir/2))
+    throw Error('交叉流布置要求局部窗口的 A、B 侧流向位于不同坐标轴。')
+  return {kind:'partial_template',side_A,side_B}
 }
 export const templateNames={full_open:'整面开口',shanghai_staggered:'上海错列',partial_template:'局部窗口'}
 export function Ports({edit}:{edit:Edit}){
@@ -150,7 +155,18 @@ export function QuickDesign({study,caps,seed,base}:{study:Study;caps:Caps;seed:S
     if(link&&fromSeed){setLink(undefined);warn('已改为手填，工作台关联已解除。')}
     fail('')
   }
-  const edit={raw,set:(k:string,v:string)=>{edited(['k_s_W_mK','arrangement','port','topology'].includes(k)||/^[AB]/.test(k));update({...raw,[k]:v})}}
+  const edit={raw,set:(k:string,v:string)=>{
+    edited(['k_s_W_mK','arrangement','port','topology'].includes(k)||/^[AB]/.test(k))
+    const next={...raw,[k]:v}
+    if(k==='arrangement'&&next.port==='partial_template'){
+      const da=Number(next.Adir),db=Number(next.Bdir)
+      if(Number.isInteger(da)&&da>=0&&da<=5){
+        if(v==='counter'&&(Math.floor(da/2)!==Math.floor(db/2)||da===db))next.Bdir=String(da^1)
+        if(v==='cross'&&Math.floor(da/2)===Math.floor(db/2))next.Bdir=da<2?'3':'0'
+      }
+    }
+    update(next)
+  }}
   async function bring(){
     setSeeding(true);fail('')
     try{

@@ -1220,3 +1220,37 @@ def test_s3_04_s3_05_full_3d_honors_user_settings_and_multi_envelopes(tmp_path):
             assert snap["geometry"]["k_s_W_mK"] == 41.0
             assert snap["bc_B"]["dir"] == 1
             assert snap["geometry"]["delta_levelset"] == 0.12
+
+        # R2-02: conflicting partial_template directions vs arrangement must be rejected before solve.
+        bad_tpl = dict(
+            kind="partial_template",
+            side_A=dict(dir=0, in_ctr_frac=0.5, in_w_frac=0.8, out_ctr_frac=0.5, out_w_frac=0.8),
+            side_B=dict(dir=3, in_ctr_frac=0.5, in_w_frac=0.8, out_ctr_frac=0.5, out_w_frac=0.8),
+        )
+        assert rejected(client, "submit", request_id=str(uuid4()), task=dict(task, arrangement="counter", port_template=bad_tpl)) == "invalid"
+        bad_cross = dict(bad_tpl, side_B=dict(bad_tpl["side_B"], dir=1))
+        assert rejected(client, "submit", request_id=str(uuid4()), task=dict(task, arrangement="cross", port_template=bad_cross)) == "invalid"
+
+
+def test_r2_03_legacy_full_3d_single_envelope_archive_loads_cleanly():
+    from tm1.applications.design.report import ENVELOPE_ID_SCHEME, cid, legacy_cid, match_full_3d_candidates
+    from tm1.applications.design.sizing import Design
+
+    d = Design(True, "Gyroid", 7.0, 0.6, 0.03, 0.06, "cross", 0.06 * 0.03 * 0.03, height=0.03)
+    d.fixed_template = {"mock": True}
+    old_id, new_id = legacy_cid(d), cid(d)
+    assert old_id == "Gyroid_l7_t0.6" and new_id.startswith("Gyroid_l7_t0.6_env_")
+    legacy_v3d = {"candidates": [{"config_id": old_id, "Lx_m": 0.06, "s_m": 0.03, "height_m": 0.03}]}
+    matched = match_full_3d_candidates([d], legacy_v3d)
+    assert matched is not None and matched[0]["config_id"] == old_id
+    # New versioned scheme rejects legacy unhashed ID.
+    assert match_full_3d_candidates([d], {**legacy_v3d, "candidate_id_scheme": ENVELOPE_ID_SCHEME}) is None
+    # Swapped envelope size rejected even on legacy archive.
+    assert match_full_3d_candidates([d], {"candidates": [{"config_id": old_id, "Lx_m": 0.065, "s_m": 0.03, "height_m": 0.03}]}) is None
+    # Ambiguous two-envelope legacy archive rejected.
+    d2 = Design(True, "Gyroid", 7.0, 0.6, 0.03, 0.065, "cross", 0.065 * 0.03 * 0.03, height=0.03)
+    d2.fixed_template = {"mock": True}
+    assert match_full_3d_candidates(
+        [d, d2],
+        {"candidates": [{"config_id": old_id, "Lx_m": 0.06, "s_m": 0.03, "height_m": 0.03}, {"config_id": old_id, "Lx_m": 0.065, "s_m": 0.03, "height_m": 0.03}]},
+    ) is None

@@ -517,6 +517,12 @@ test('Quick uses server versions and all four fluid choices, full 3D binds the c
   disabled.features.full_3d.enabled=false
   assert.throws(()=>Q.quickTask(r,[c],disabled,null,base),/全三维/)
   assert.throws(()=>Q.quickTask(r,[c],caps,null),/三维工作台/)
+  // R2-02: partial_template directions must agree with arrangement.
+  const partial={...r,port:'partial_template',Adir:'0',Ain_ctr_frac:'0.5',Ain_w_frac:'0.8',Aout_ctr_frac:'0.5',Aout_w_frac:'0.8',
+    Bdir:'3',Bin_ctr_frac:'0.5',Bin_w_frac:'0.8',Bout_ctr_frac:'0.5',Bout_w_frac:'0.8'}
+  assert.throws(()=>Q.quickTask({...partial,arrangement:'counter'},[c],caps,null,base),/逆流/)
+  assert.throws(()=>Q.quickTask({...partial,arrangement:'cross',Bdir:'1'},[c],caps,null,base),/交叉流/)
+  assert.equal(Q.quickTask({...partial,arrangement:'counter',Bdir:'1'},[c],caps,null,base).port_template.side_B.dir,1)
 })
 test('spline gradients are absent when off and positive when enabled',()=>{
   const field={...O.optimizationInput(defaults),kind:'continuous',method:'sobol',topology:'Gyroid',n_ctrl_x:'4',n_ctrl_y:'2',n_ctrl_z:'3',

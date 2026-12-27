@@ -245,18 +245,11 @@ def quick_view(folder, original, task):
     candidates = {}
     if checked:
         if original.get("evaluation") == "full_3d":
-            by_id = {cid(d): i for i, d in enumerate(designs)}
-            if len(by_id) != len(designs) or len(checked["candidates"]) != len(designs):
+            from tm1.applications.design.report import match_full_3d_candidates
+
+            candidates = match_full_3d_candidates(designs, checked)
+            if candidates is None:
                 reject("evidence_invalid")
-            candidates = {}
-            for c in checked["candidates"]:
-                idx = by_id.get(c["config_id"])
-                if idx is None or idx in candidates:
-                    reject("evidence_invalid")
-                d_match = designs[idx]
-                if (c["Lx_m"], c["s_m"], c["height_m"]) != (d_match.Lx, d_match.s, d_match.height or d_match.s):
-                    reject("evidence_invalid")
-                candidates[idx] = c
         else:
             (candidate,) = checked["candidates"]
             selected = task["key"]["index"]

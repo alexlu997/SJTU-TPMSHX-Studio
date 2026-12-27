@@ -109,10 +109,11 @@ export function samePreview(p:Preview,source:Source,s:Sample,dimension:2|3,max:n
     actual.min_wall_mm===s.min_wall_mm&&equal(actual.counts,s.counts)&&equal(actual.implicit_counts,s.implicit_counts)&&
     p.point_count===sampleCount(s.counts,s.sampling,3,max)&&p.implicit.requested===!!s.implicit_counts
 }
+const publishableQc=(s:unknown)=>s==='pass'||s==='warn'
 export function canPublish(p:Preview):p is Preview&{preview_token:string}{
   return p.export_allowed===true&&sha(p.preview_token)&&sha(p.plan_sha256)&&sha(p.phase_plan_sha256)&&
-    p.qc.export_allowed===true&&p.qc.state!=='fail'&&p.qc.state!=='unresolved'&&
-    p.qc.core!=='fail'&&p.qc.core!=='unresolved'&&
+    p.qc.export_allowed===true&&publishableQc(p.qc.state)&&publishableQc(p.qc.core)&&
+    (!p.qc.wall||publishableQc(p.qc.wall.state))&&
     Array.isArray(p.qc.failures)&&p.qc.failures.length===0&&
     Array.isArray(p.qc.unresolved)&&p.qc.unresolved.length===0&&
     Number.isSafeInteger(p.estimated_bytes)&&p.estimated_bytes>0&&p.estimated_bytes<=536870912&&

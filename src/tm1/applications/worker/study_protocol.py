@@ -255,13 +255,12 @@ def _task(t):
             reject(field="task.sample.counts")
     if kind in ("quick", "parametric"):
         parent = t.get("parametric_space", t)
-        from tm1.applications.design.verify_3d import normalize_port_template
+        from tm1.applications.design.verify_3d import normalize_port_template, validate_port_arrangement
 
         template = normalize_port_template(parent["port_template"])
-        if (
-            template["kind"] == "shanghai_staggered"
-            and parent["arrangement"] != "cross"
-        ):
+        try:
+            validate_port_arrangement(parent["arrangement"], template)
+        except ValueError:
             reject(field="task.arrangement")
     if kind == "quick":
         if t["mode"] == "full_3d":

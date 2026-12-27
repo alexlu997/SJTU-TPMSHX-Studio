@@ -11,6 +11,7 @@ use std::{
 
 pub const DENIED: &str = "审批已失效，请重新核对参数";
 pub const MAX_ROUNDS: usize = 6;
+#[cfg(test)]
 fn automatic_with_index(p: &Proposal, index: Option<&serde_json::Map<String, Value>>) -> bool {
     let snap = &p.snapshot;
     let calibration = &snap["report"]["calibration_evidence"];

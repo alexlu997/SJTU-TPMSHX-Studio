@@ -472,6 +472,8 @@ def quick_evidence(params, shape, passes):
 def _verify_seal(record):
     check = mutable_data(record)
     stamp = check['overall'].pop('evidence_sha256')
+    has_index = measurement_index_available()
+    sides = check.get('sides')
     if (
         _digest(check) != stamp
         or check['version'] != _VERSION
@@ -480,6 +482,13 @@ def _verify_seal(record):
         or check['formula_version'] != _SPEC['formula_version']
         or check['geometry_model'] != _SPEC['geometry_model']
         or check['overall']['status'] != 'extrapolated'
+        or not isinstance(sides, Mapping)
+        or set(sides) != {'A', 'B'}
+        or any(
+            not isinstance(sides[s], Mapping)
+            or (not has_index and (sides[s].get('measured_match') is not False or sides[s].get('campaign_record_id') is not None))
+            for s in 'AB'
+        )
     ):
         raise ValueError('invalid desktop HX calibration evidence')
 

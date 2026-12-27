@@ -149,13 +149,31 @@ def fixed_port_template(snapshot):
     return normalize_port_template(template)
 
 
-def _build_port_bcs(arrangement: str, L_dom: float, H_dom: float, Lz: float,
-                    template: Mapping[str, Any]) -> tuple[PartialBCConfig, PartialBCConfig]:
+def validate_port_arrangement(arrangement: str, template: Mapping[str, Any]) -> None:
+    """Reject port templates whose flow directions contradict the declared arrangement."""
     kind = template['kind']
     if arrangement not in ('cross', 'counter'):
         raise ValueError(f'unsupported arrangement for 3D mapping: {arrangement!r}')
     if kind == 'shanghai_staggered' and arrangement != 'cross':
         raise ValueError('shanghai_staggered port template requires cross arrangement')
+    if kind == 'partial_template':
+        dir_a = (template.get('side_A') or {}).get('dir', 0)
+        dir_b = (template.get('side_B') or {}).get('dir', 3 if arrangement == 'cross' else 1)
+        if arrangement == 'counter':
+            if dir_a // 2 != dir_b // 2 or dir_a == dir_b:
+                raise ValueError(
+                    f'counter arrangement requires opposite partial_template flow directions on the same axis, got ({dir_a}, {dir_b})'
+                )
+        elif dir_a // 2 == dir_b // 2:
+            raise ValueError(
+                f'cross arrangement requires perpendicular partial_template flow directions, got ({dir_a}, {dir_b})'
+            )
+
+
+def _build_port_bcs(arrangement: str, L_dom: float, H_dom: float, Lz: float,
+                    template: Mapping[str, Any]) -> tuple[PartialBCConfig, PartialBCConfig]:
+    validate_port_arrangement(arrangement, template)
+    kind = template['kind']
 
     def _make_bc(direction: int, spec: Mapping[str, Any] = ()) -> PartialBCConfig:
         s = spec or {}
@@ -754,9 +772,13 @@ def verify_candidates_3d(
             'physical_validation': EXPERIMENTAL_VALIDATION_NOT_ESTABLISHED,
         }
 
-    return _build_report('completed', study_drag_sources=study_drag_sources, drag_basis_consistent=drag_basis_consistent,
-                         track=recommendation_track, final_checked=final_checked, rec_entry=recommended_entry,
-                         rec_summary=recommended_summary, candidates=entries)
+    report = _build_report('completed', study_drag_sources=study_drag_sources, drag_basis_consistent=drag_basis_consistent,
+                           track=recommendation_track, final_checked=final_checked, rec_entry=recommended_entry,
+                           rec_summary=recommended_summary, candidates=entries)
+    if any(e.get('evaluation') == 'full_3d' for e in entries):
+        from .report import ENVELOPE_ID_SCHEME
+        report['candidate_id_scheme'] = ENVELOPE_ID_SCHEME
+    return report
 
 def measure_three_grid_levels(
     design: Design, case: DesignCase, grids: Sequence[tuple[int, int, int]], *,

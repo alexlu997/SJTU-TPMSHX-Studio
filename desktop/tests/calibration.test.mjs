@@ -5,17 +5,17 @@ import {renderToStaticMarkup as render} from 'react-dom/server'
 import {load,connect} from './fixtures/study_v1/server.mjs'
 import {fixtures} from './fixtures/study_v1/mock.mjs'
 
-const {calibrationLabel,reasons}=await load('calibration.ts')
+const {calibrationLabel,LEGACY_CO2_NOTE,reasons}=await load('calibration.ts')
 const {CalibrationBadge}=await load('CalibrationBadge.tsx')
 const {Compare}=await load('report/Compare.tsx')
-const {factPhysics}=await load('report/FactLink.tsx')
+const {FactCalibration,factPhysics}=await load('report/FactLink.tsx')
 const {copyHistory,parameters,archive}=await load('workbench/history.ts')
 const {MigrationNotice}=await load('workbench/ArchiveParameters.tsx')
 const {solved,prepared}=fixtures()
 const label=e=>calibrationLabel({calibration_evidence:e})
 const badge=(e,props={})=>render(el(CalibrationBadge,{calibration_evidence:e,...props}))
 
-test('measured is never forged without an approved index and arbitrary physics labels are ignored',()=>{
+test('measured is never forged without an approved index and arbitrary physics labels or notes never leak',()=>{
   assert.equal(label(solved),'实验标定外推（实测组合未核实）')
   const e=structuredClone(solved)
   e.overall.status='measured'
@@ -24,11 +24,29 @@ test('measured is never forged without an approved index and arbitrary physics l
   for(const fake of ['','   ','NO-SUCH-CAMPAIGN','record']){
     for(const side of Object.values(e.sides))Object.assign(side,{measured_match:true,campaign_record_id:fake,reasons:[]})
     assert.equal(label(e),'实验口径未核实')
-    assert.doesNotMatch(badge(e,{physics_label:'原实测标定内'}),/实测内/)
+    for(const bad of ['原实测标定内','实验标定 · 实测内']){
+      const html=badge(e,{physics_label:bad,physics_note:bad})
+      assert.equal(html.includes('原实测标定内'),false)
+      assert.equal(html.includes('实测内'),false)
+    }
   }
-  assert.doesNotMatch(badge(solved,{physics_label:'实验标定 · 实测内'}),/实测内/)
+  for(const bad of ['原实测标定内','实验标定 · 实测内']){
+    for(const html of [
+      badge(solved,{physics_label:bad,physics_note:bad}),
+      badge(null,{read_only:true,physics_label:bad,physics_note:bad}),
+      render(el(FactCalibration,{run:{number:1,job_id:'j',dimension:2,topology:'Gyroid',actual_shape:[2,2],
+        inlets:{A:{type:'air'},B:{type:'water'}},metrics:{},eligibility:'rejected',converged:true,
+        calibration_evidence:solved,physics_label:bad,physics_note:bad}})),
+      render(el(FactCalibration,{run:{number:1,job_id:'j',dimension:2,topology:'Gyroid',actual_shape:[2,2],
+        inlets:{A:{type:'air'},B:{type:'water'}},metrics:{},eligibility:'rejected',converged:true,
+        read_only:true,calibration_evidence:null,physics_label:bad,physics_note:bad}})),
+    ]){
+      assert.equal(html.includes('原实测标定内'),false,html)
+      assert.equal(html.includes('实测内'),false,html)
+    }
+  }
   assert.equal(calibrationLabel({calibration_evidence:null,read_only:true,physics_label:'原实测标定内'}),'历史只读归档（口径未核实）')
-  assert.doesNotMatch(badge(null,{read_only:true,physics_label:'原实测标定内'}),/实测内/)
+  assert.ok(badge(null,{read_only:true,physics_label:'历史原口径 · cfd_smooth',physics_note:LEGACY_CO2_NOTE}).includes(LEGACY_CO2_NOTE))
   assert.equal(label({...e,overall:{...e.overall,status:'unverified'}}),'实验口径未核实')
   assert.equal(label(null),'实验口径未核实')
 })

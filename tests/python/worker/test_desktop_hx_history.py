@@ -176,3 +176,28 @@ def test_s3_06_thread_index_rejects_forged_measured_records():
     mixed["sides"]["A"]["measured_match"] = True
     with pytest.raises(ValueError):
         _check_calibration(mixed, "solved")
+    stray_id = deepcopy(valid)
+    stray_id["sides"]["A"]["campaign_record_id"] = "NO-SUCH-CAMPAIGN"
+    with pytest.raises(ValueError):
+        _check_calibration(stray_id, "solved")
+
+    # R2-P2-03: _verify_seal also rejects side measured_match=True or stray campaign_record_id even with recomputed hash.
+    from tm1.preprocess.desktop_hx import _digest, _verify_seal, resources_sha256
+
+    seal_base = dict(
+        version="CalibrationEvidence/v1", policy_id="desktop_hx_v1",
+        formula_version="hx-ratio-inertia-v1", geometry_model="normalized-porosity-coarea-192-512-tent10-v1",
+        resources_sha256=resources_sha256(),
+        overall=dict(status="extrapolated", reasons=[]),
+        sides=dict(A=dict(measured_match=False, campaign_record_id=None), B=dict(measured_match=False, campaign_record_id=None)),
+    )
+    ok_rec = deepcopy(seal_base)
+    ok_rec["overall"]["evidence_sha256"] = _digest(seal_base)
+    _verify_seal(ok_rec)
+    for patch in (dict(measured_match=True), dict(campaign_record_id="FAKE-ID")):
+        bad = deepcopy(seal_base)
+        bad["sides"]["A"].update(patch)
+        signed = deepcopy(bad)
+        signed["overall"]["evidence_sha256"] = _digest(bad)
+        with pytest.raises(ValueError):
+            _verify_seal(signed)

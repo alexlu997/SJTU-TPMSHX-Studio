@@ -4677,4 +4677,16 @@ fn calibration_groups_and_legacy_fact_identity() {
     contradictory["calibration_evidence"]["sides"]["A"]["measured_match"] = json!(true);
     assert!(crate::harness::facts::check(&contradictory).is_err());
     assert!(document::record(&root, &mut row, vec![contradictory], "get_run_result").is_err());
+    let mut stray_id = hx.clone();
+    stray_id["calibration_evidence"]["sides"]["A"]["campaign_record_id"] =
+        json!("NO-SUCH-CAMPAIGN");
+    assert!(crate::harness::facts::check(&stray_id).is_err());
+    let mut noted = hx.clone();
+    noted["physics_note"] = json!("原实测标定内");
+    noted["physics_label"] = json!("原实测标定内");
+    assert!(crate::harness::facts::check(&noted).is_err());
+    let cleaned = document::record(&root, &mut row, vec![noted], "get_run_result").unwrap();
+    assert!(cleaned["runs"][0].get("physics_note").is_none());
+    assert!(cleaned["runs"][0].get("physics_label").is_none());
+    document::validate(&row.id, row.seq, &cleaned).unwrap();
 }

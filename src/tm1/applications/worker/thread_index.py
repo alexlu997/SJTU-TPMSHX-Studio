@@ -68,11 +68,11 @@ def _check_calibration(record, stage):
                        or not isinstance(r.get('code'), str) or not isinstance(r.get('target'), str) for r in s['reasons'])):
             raise ValueError
         rid = s.get('campaign_record_id')
-        if rid is not None and (type(rid) is not str or not rid.strip()):
-            raise ValueError
         if s['measured_match']:
-            if not has_index or overall['status'] != 'measured' or s['reasons'] or not rid:
+            if not has_index or overall['status'] != 'measured' or s['reasons'] or type(rid) is not str or not rid.strip():
                 raise ValueError
+        elif rid is not None:
+            raise ValueError
         if overall['status'] == 'measured' and (s['reasons'] or not s['measured_match'] or not rid):
             raise ValueError
         count += len(s['reasons'])

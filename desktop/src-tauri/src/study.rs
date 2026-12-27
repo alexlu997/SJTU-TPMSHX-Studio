@@ -309,6 +309,29 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
             return Err("invalid");
         }
     }
+    if matches!(kind, "quick" | "parametric") {
+        let parent = task.get("parametric_space").unwrap_or(task);
+        let arr = parent["arrangement"].as_str().unwrap_or("");
+        let tpl = &parent["port_template"];
+        let tkind = tpl["kind"].as_str().unwrap_or("");
+        if tkind == "shanghai_staggered" && arr != "cross" {
+            return Err("invalid");
+        }
+        if tkind == "partial_template" {
+            let da = tpl["side_A"]["dir"].as_u64().unwrap_or(0);
+            let db = tpl["side_B"]["dir"]
+                .as_u64()
+                .unwrap_or(if arr == "cross" { 3 } else { 1 });
+            let ok = match arr {
+                "counter" => da / 2 == db / 2 && da != db,
+                "cross" => da / 2 != db / 2,
+                _ => false,
+            };
+            if !ok {
+                return Err("invalid");
+            }
+        }
+    }
     if kind == "quick" {
         if task["mode"] == "full_3d"
             && (task["refine"] != false

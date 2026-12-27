@@ -5,8 +5,13 @@ from pathlib import Path
 from tm1.file_io.file_set import staged_files
 from .select import pareto_tags
 
+ENVELOPE_ID_SCHEME = "envelope_sha256_v1"
+
+def legacy_cid(d) -> str:
+    return f"{d.topo}_l{d.l:g}_t{d.t:g}"
+
 def cid(d) -> str:
-    base = f"{d.topo}_l{d.l:g}_t{d.t:g}"
+    base = legacy_cid(d)
     if hasattr(d, "fixed_template") or (getattr(d, "drag_basis", None) or {}).get("evaluation") == "full_3d":
         import hashlib, json
         h = float(d.height if getattr(d, "height", 0.0) else d.s)
@@ -15,6 +20,33 @@ def cid(d) -> str:
         ).hexdigest()[:10]
         return f"{base}_env_{tag}"
     return base
+
+def match_full_3d_candidates(designs, verification_3d):
+    """Map full_3d design rows 1-to-1 to verified candidates. Allow legacy single-key fallback only on unversioned pre-fix archives."""
+    candidates_list = verification_3d.get("candidates") or []
+    if len(candidates_list) != len(designs):
+        return None
+    scheme = verification_3d.get("candidate_id_scheme")
+    key_fns = (cid,) if scheme == ENVELOPE_ID_SCHEME else (cid, legacy_cid)
+    for key_fn in key_fns:
+        by_id = {key_fn(d): i for i, d in enumerate(designs)}
+        if len(by_id) != len(designs):
+            continue
+        mapped = {}
+        ok = True
+        for c in candidates_list:
+            idx = by_id.get(c.get("config_id"))
+            if idx is None or idx in mapped:
+                ok = False
+                break
+            d = designs[idx]
+            if (c["Lx_m"], c["s_m"], c["height_m"]) != (d.Lx, d.s, d.height or d.s):
+                ok = False
+                break
+            mapped[idx] = c
+        if ok and len(mapped) == len(designs):
+            return mapped
+    return None
 def _H_mm(d): return round((d.height if getattr(d, "height", 0.0) else d.s) * 1e3, 2)
 def warning_text(d) -> str:
     return '\n'.join(f"[算例 {pc['case']}] {m}" for pc in getattr(d, 'percase', []) for m in pc.get('warnings', []))

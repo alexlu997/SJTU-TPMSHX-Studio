@@ -350,3 +350,52 @@ def test_s3_02_source_fidelity_catches_aliased_t_and_L_extrema():
     )
     ru = check_refinement(from_control_field(fc_u, (2, 2, 2)), fc_u)
     assert ru["passed"] and ru["direction"] == "analytic"
+
+
+@pytest.mark.parametrize(
+    "order,w,n,expected_err",
+    [
+        (2, [0.34, 0.30, 0.52], 9, 0.0144),
+        (3, [0.30, 0.33, 0.47, 0.54], 9, 0.0140),
+        (2, [0.35, 0.30, 0.48, 0.37, 0.58], 17, 0.0160),
+        (2, [0.59, 0.60, 0.45], 5, 0.0124),
+    ],
+)
+def test_r2_01_clipped_high_order_splines_caught_exactly(order, w, n, expected_err):
+    from tm1.physical_models.tpms_phase import check_refinement
+
+    fc = from_decision_vector(
+        [7.0] * len(w) + w,
+        "Gyroid", 16.0, 0.007, 0.007, len(w), 1, n_ctrl_z=1, Lz_domain=0.007,
+        symmetric_y=False, spline_order=order, L_bounds=(4.0, 8.0), t_bounds=(0.3, 0.6),
+    )
+    bad = check_refinement(from_control_field(fc, (n, n, n), delta=0.12), fc)
+    assert not bad["passed"]
+    assert bad["source_relative_t"] >= expected_err
+    assert "x" in bad["refine_axes"]
+    fine = check_refinement(from_control_field(fc, (65, 3, 3), delta=0.12), fc)
+    assert fine["passed"] and fine["source_relative_t"] <= 0.01
+
+
+def test_r2_p2_01_linear_cubic_25_grid_and_multiaxis_bernstein():
+    from tm1.physical_models.tpms_phase import check_refinement
+
+    fc25 = from_decision_vector(
+        [7.0] * 5 + [0.31, 0.3675, 0.425, 0.4825, 0.54],
+        "Gyroid", 16.0, 0.007, 0.007, 5, 1, n_ctrl_z=1, Lz_domain=0.007,
+        symmetric_y=False, spline_order=3, L_bounds=(4.0, 8.0), t_bounds=(0.3, 0.6),
+    )
+    r25 = check_refinement(from_control_field(fc25, (25, 25, 25), delta=0.12), fc25)
+    assert r25["passed"] and r25["source_relative_t"] < 1e-12
+
+    # 2D quadratic spline with clip kink in (x, y)
+    t2d = np.array([[0.34, 0.30, 0.52], [0.30, 0.30, 0.45], [0.52, 0.45, 0.58]])
+    fc2d = from_decision_vector(
+        np.r_[np.full(9, 7.0), t2d.ravel()],
+        "Gyroid", 16.0, 0.014, 0.014, 3, 3, symmetric_y=False, spline_order=2,
+        L_bounds=(4.0, 8.0), t_bounds=(0.3, 0.6),
+    )
+    r_coarse = check_refinement(from_control_field(fc2d, (5, 5, 3), depth_mm=7.0, delta=0.12), fc2d)
+    assert not r_coarse["passed"] and r_coarse["source_relative_t"] > 0.01
+    r_fine = check_refinement(from_control_field(fc2d, (33, 33, 3), depth_mm=7.0, delta=0.12), fc2d)
+    assert r_fine["passed"]

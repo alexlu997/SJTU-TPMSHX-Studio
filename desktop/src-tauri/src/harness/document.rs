@@ -12,7 +12,7 @@ pub const INVALID: &str = "报告证据已变化，请重新核对原始结果";
 
 pub(super) fn snapshot(mut run: Value) -> Value {
     let obj = run.as_object_mut().unwrap();
-    for k in ["label", "diagnostics", "physics_label"] {
+    for k in ["label", "diagnostics", "physics_label", "physics_note"] {
         obj.remove(k);
     }
     for m in obj
@@ -40,6 +40,9 @@ fn build(thread: &str, seq: u64, runs: &[Value], origin: &str) -> Reply<Value> {
 }
 pub fn record(root: &Path, row: &mut Summary, runs: Vec<Value>, origin: &str) -> Reply<Value> {
     let runs: Vec<_> = runs.into_iter().map(snapshot).collect();
+    for run in &runs {
+        facts::check(run)?;
+    }
     let set = build(&row.id, row.seq + 1, &runs, origin)?;
     journal::record(root, row, Kind::Evidence, set.clone())?;
     Ok(set)
