@@ -1169,3 +1169,54 @@ def test_hx_full_quick_and_parametric(tmp_path):
         pick = detail["choices"][0]["pick"]
         loaded = wait(client, submit(client, dict(kind="load", pick=pick, base=study["base"])))
         assert loaded["result"]["value"]["config"]["geometry"]["delta_levelset"] == 0.01
+
+
+def test_s3_04_s3_05_full_3d_honors_user_settings_and_multi_envelopes(tmp_path):
+    from tm1.applications.design import record
+    from tm1.file_io.case_io import load_case
+    from .test_desktop_hx_design import quick_case
+    from .test_desktop_hx_matrix import cfg
+
+    with desktop_worker(tmp_path, f"{uuid4()}-1", hx=True) as (client, _):
+        task = json.loads((FIXTURES / "quick_hx_request.json").read_text("utf-8"))["request"]["task"]
+        template = cfg(3, "co2", "sco2", layout="XYZ").to_dict()
+        assert template["geometry"]["k_s_W_mK"] == 16.0 and template["bc_B"]["dir"] == 3
+        case = record.case_row(quick_case())
+        envelopes = [[0.065, 0.03, 0.03], [0.06, 0.03, 0.03]]
+        task.update(
+            mode="full_3d", evaluation="full_3d", template_config=template, envelopes_m=envelopes,
+            coarse_grid=[8, 6, 4], fine_grid=[12, 9, 6], k_s_W_mK=41.0, rho_s_kg_m3=7900.0,
+            arrangement="counter", port_template={"kind": "full_open"},
+            height_m=None, max_span_m=None, max_length_m=None,
+            cases=[{k: case[k] for k in task["cases"][0]}],
+        )
+        del task["nodes"]
+        done = wait(client, submit(client, task))
+        assert done["state"] == "completed", done
+        opened = view(client, done)
+        rows = opened["rows"]["items"]
+        assert len(rows) == 2
+        assert len({r["label_zh"] for r in rows}) == 2
+        seen_L = set()
+        for row in rows:
+            detail = call(client, "detail", key=row["key"])
+            pick = detail["choices"][0]["pick"]
+            loaded = wait(client, submit(client, dict(kind="load", pick=pick, base=dict(config=template, revision=2))))
+            val = loaded["result"]["value"]
+            assert val["mode"] == "locked"
+            seen_L.add(round(val["domain_mm"][0], 3))
+            mesh = client.call("geometry.export_study_mesh", dict(
+                study_token=val["study_token"], pick=val["source"]["pick"],
+                config_sha256=val["source"]["config_sha256"], phase="S", detail="low",
+            ))
+            assert mesh["geometry_only"] is True and round(mesh["domain_m"][0] * 1000.0, 3) == round(val["domain_mm"][0], 3)
+            assert client.call("result.release_block", dict(resource_id=mesh["resource_id"]))["released"]
+        assert seen_L == {60.0, 65.0}
+        # Verify both coarse and fine case.yaml honor k_s=41.0, counter-flow B dir=1, and template delta=0.12
+        cases_yaml = list(tmp_path.rglob("case.yaml"))
+        assert len(cases_yaml) >= 3
+        for path in cases_yaml:
+            snap = load_case(path).config_snapshot
+            assert snap["geometry"]["k_s_W_mK"] == 41.0
+            assert snap["bc_B"]["dir"] == 1
+            assert snap["geometry"]["delta_levelset"] == 0.12

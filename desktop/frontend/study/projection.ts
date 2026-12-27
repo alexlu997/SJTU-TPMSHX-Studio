@@ -111,11 +111,22 @@ export function samePreview(p:Preview,source:Source,s:Sample,dimension:2|3,max:n
 }
 export function canPublish(p:Preview):p is Preview&{preview_token:string}{
   return p.export_allowed===true&&sha(p.preview_token)&&sha(p.plan_sha256)&&sha(p.phase_plan_sha256)&&
-    p.qc.export_allowed===true&&p.checks.geometry&&p.checks.source&&p.checks.coordinates&&p.checks.fields&&p.checks.domain&&p.checks.ports&&
+    p.qc.export_allowed===true&&p.qc.state!=='fail'&&p.qc.state!=='unresolved'&&
+    p.qc.core!=='fail'&&p.qc.core!=='unresolved'&&
+    Array.isArray(p.qc.failures)&&p.qc.failures.length===0&&
+    Array.isArray(p.qc.unresolved)&&p.qc.unresolved.length===0&&
+    Number.isSafeInteger(p.estimated_bytes)&&p.estimated_bytes>0&&p.estimated_bytes<=536870912&&
+    p.checks.geometry&&p.checks.source&&p.checks.coordinates&&p.checks.fields&&p.checks.domain&&p.checks.ports&&
     p.port_count===4&&p.ports.length===4&&Date.parse(p.expires_utc)>Date.now()&&
     p.implicit.requested===!!p.sample.implicit_counts&&(!p.implicit.requested||p.implicit.eligible===true)&&
     equal(p.ordered_names,phaseFiles(p.implicit.requested))&&
     (p.warnings_zh.length>0?sha(p.warning_sha256):p.warning_sha256===null)
+}
+export async function warningDigest(planSha:string,warnings:string[]):Promise<string|null>{
+  if(!warnings.length)return null
+  const bytes=new TextEncoder().encode(JSON.stringify([planSha,warnings]))
+  const buf=await crypto.subtle.digest('SHA-256',bytes)
+  return Array.from(new Uint8Array(buf),b=>b.toString(16).padStart(2,'0')).join('')
 }
 export function matchesPlan(p:Preview,source:Source,s:Sample,dimension:2|3,max:number){
   return samePreview(p,source,s,dimension,max)&&canPublish(p)

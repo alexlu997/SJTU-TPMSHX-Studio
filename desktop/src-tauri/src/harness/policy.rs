@@ -11,6 +11,27 @@ use std::{
 
 pub const DENIED: &str = "审批已失效，请重新核对参数";
 pub const MAX_ROUNDS: usize = 6;
+fn automatic_with_index(p: &Proposal, index: Option<&serde_json::Map<String, Value>>) -> bool {
+    let snap = &p.snapshot;
+    let calibration = &snap["report"]["calibration_evidence"];
+    snap.get("parent").is_none()
+        && snap["migration"].is_null()
+        && snap["report"]["migration"].is_null()
+        && snap["config"]["flags"]["desktop_hx_v1"] == true
+        && snap["config"]["df_mode"] == "experimental"
+        && snap["config"]["extrap"]["allow"] == true
+        && super::facts::calibration_ok_against(calibration, "prepared", index)
+        && super::facts::measured_against(calibration, index)
+        && snap["grid"]["cell_count"]
+            .as_u64()
+            .is_some_and(|n| (1..=50000).contains(&n))
+        && snap["report"]["warnings"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        && ["fluid_A", "fluid_B"]
+            .iter()
+            .all(|side| matches!(snap["config"][side]["type"].as_str(), Some("air" | "water")))
+}
 pub fn automatic(p: &Proposal) -> bool {
     let snap = &p.snapshot;
     let calibration = &snap["report"]["calibration_evidence"];
@@ -21,7 +42,7 @@ pub fn automatic(p: &Proposal) -> bool {
         && snap["config"]["df_mode"] == "experimental"
         && snap["config"]["extrap"]["allow"] == true
         && super::facts::calibration_ok(calibration, "prepared")
-        && calibration["overall"]["status"] == "measured"
+        && super::facts::measured(calibration)
         && snap["grid"]["cell_count"]
             .as_u64()
             .is_some_and(|n| (1..=50000).contains(&n))
@@ -35,6 +56,22 @@ pub fn automatic(p: &Proposal) -> bool {
 pub fn automatic_with_memory(p: &Proposal, user_text: &str, memory_active: bool) -> bool {
     let changed = p.sources.values().any(|s| s["origin"] == "你说的");
     automatic(p)
+        && (!memory_active || changed)
+        && !p.sources.values().any(|s| s["origin"] == "你改的")
+        && super::instruction::Instruction::parse(user_text).is_ok_and(|w| {
+            w.auto(&p.preset, changed)
+                && (changed || w.cover(&p.snapshot["config"], &[], None).is_ok())
+        })
+}
+#[cfg(test)]
+pub(crate) fn automatic_with_memory_and_index(
+    p: &Proposal,
+    user_text: &str,
+    memory_active: bool,
+    index: &serde_json::Map<String, Value>,
+) -> bool {
+    let changed = p.sources.values().any(|s| s["origin"] == "你说的");
+    automatic_with_index(p, Some(index))
         && (!memory_active || changed)
         && !p.sources.values().any(|s| s["origin"] == "你改的")
         && super::instruction::Instruction::parse(user_text).is_ok_and(|w| {

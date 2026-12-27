@@ -116,11 +116,13 @@ def run(task, original, source, out, context):
                 "sco2" in fluids and task["prop_model"] == "mean"
             ):
                 reject("unsupported", "task.cases")
+        excluded = {"kind", "cases", "based_on_sha256"}
+        if task.get("evaluation") != "full_3d":
+            excluded.add("port_template")
         args = {
             k: v
             for k, v in task.items()
-            if v is not None
-            and k not in ("kind", "cases", "port_template", "based_on_sha256")
+            if v is not None and k not in excluded
         }
         args.update(
             jobs=1,

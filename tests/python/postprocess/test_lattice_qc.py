@@ -262,3 +262,66 @@ def test_q02_injected_blocked_ports_and_cut_channels():
             verdict = qc.inspect_mask(damaged, x - 7.0, port_area=area)
             assert verdict["state"] == "fail"
             assert any(code.startswith("port_blocked_") for code in verdict["failures"])
+
+
+@pytest.mark.parametrize("delta", (0.12, -0.12))
+@pytest.mark.parametrize("n", (5, 9, 17))
+def test_s3_01_process_limit_rejects_below_clearance_lower_bound(delta, n):
+    from tm1.physical_models.continuous_field import from_decision_vector
+    from tm1.physical_models.tpms_phase import from_control_field
+
+    fc = from_decision_vector(
+        [7.0] * 5 + [0.6, 0.3, 0.6, 0.3, 0.6],
+        "Gyroid",
+        16.0,
+        0.007,
+        0.007,
+        5,
+        1,
+        n_ctrl_z=1,
+        Lz_domain=0.007,
+        symmetric_y=False,
+        spline_order=1,
+        L_bounds=(4.0, 8.0),
+        t_bounds=(0.3, 0.6),
+    )
+    plan = from_control_field(fc, (n, n, n), delta=delta)
+    blocked = qc.quality_check(plan, min_wall_mm=0.31)
+    assert not blocked["export_allowed"]
+    assert blocked["wall"]["state"] in ("fail", "unresolved")
+    assert blocked["wall"]["min_normal_mm"] < 0.305
+    assert blocked["wall"]["clearance_lower_mm"] == pytest.approx(0.3, abs=1e-12)
+    allowed = qc.quality_check(plan, min_wall_mm=0.30)
+    assert allowed["export_allowed"]
+    assert allowed["wall"]["state"] in ("pass", "warn")
+
+
+@pytest.mark.parametrize("delta", (0.55, -0.55, 0.12))
+def test_s3_03_far_field_saturated_seeds_are_rejected(delta):
+    from tm1.physical_models.continuous_field import from_decision_vector
+    from tm1.physical_models.tpms_phase import from_control_field
+
+    fc = from_decision_vector(
+        [7.0] * 27 + [0.31] * 13 + [0.30] + [0.31] * 13,
+        "Gyroid",
+        16.0,
+        0.007,
+        0.007,
+        3,
+        3,
+        n_ctrl_z=3,
+        Lz_domain=0.007,
+        symmetric_y=False,
+        spline_order=1,
+        L_bounds=(4.0, 8.0),
+        t_bounds=(0.3, 0.6),
+    )
+    plan = from_control_field(fc, (9, 9, 9), delta=delta)
+    pts, _, _, _ = qc._middle_points(plan, None, float("inf"))
+    sampled = plan.sample(pts, walls=False)
+    mag = np.linalg.norm(sampled["g"], axis=1)
+    assert float(np.max(np.abs(sampled["q"]) / np.maximum(mag, plan.eps_g))) <= 1e-4 * plan.t_min
+    verdict = qc.quality_check(plan)
+    assert verdict["wall"]["missing"] == 0
+    assert verdict["wall"]["state"] != "fail"
+    assert verdict["export_allowed"]

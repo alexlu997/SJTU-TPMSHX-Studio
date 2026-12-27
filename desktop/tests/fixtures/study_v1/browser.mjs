@@ -380,7 +380,7 @@ function install(m){
       if(!saved++)return ok(null)
       if(w.unknownSave)return {v:1,ok:false,error:{code:'publish_unknown',message_zh:'发布结果未知'}}
       const receipt=request.confirmed_warning_sha256?
-        {...m.receipt,warning_sha256:m.phase.warning_sha256,warnings_zh:m.phase.warnings_zh}:
+        {...m.receipt,plan_sha256:m.phase.plan_sha256,warning_sha256:m.phase.warning_sha256,warnings_zh:m.phase.warnings_zh}:
         {...m.receipt,include_implicit:true,files:m.phase.ordered_names.map(name=>({...m.receipt.files[0],name}))}
       const job={request_id:request.request_id,job_id:crypto.randomUUID()}
       const frame={...m.snap,job,kind:'export',state:'publishing',actions:[]}
@@ -441,7 +441,7 @@ function install(m){
         }
         if(source.kind==='run')return done({...m.preview,sample,point_count:sample.counts.reduce((a,b)=>a*b),
           ...(sample.implicit_counts?{implicit:m.phase.implicit,ordered_names:m.phase.ordered_names}:{})})
-        return done({...m.preview,sample,dimension:3,source_dimension:3,control_dimension:3,
+        return done({...m.preview,plan_sha256:m.phase.plan_sha256,sample,dimension:3,source_dimension:3,control_dimension:3,
           warning_sha256:m.phase.warning_sha256,warnings_zh:m.phase.warnings_zh,
           ...(sample.implicit_counts?{...m.blocked,implicit:{...m.phase.implicit,eligible:false}}:{}),depth_source:'archive',point_count:sample.counts.reduce((a,b)=>a*b),
           ranges_mm:[[2.5,97.5],[2,38],[3.75,26.25]],stamp:{...m.preview.stamp,source}})

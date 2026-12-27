@@ -26,16 +26,22 @@ export const reasons:Record<string,string>={
   dimension:'求解维度不同',grid:'网格不同',solver_settings:'求解设置不同',measurement_unverified:'实测组合未核实',
   nu_re:'努塞尔数关联式的雷诺数超出范围',nu_pr:'努塞尔数关联式的普朗特数超出范围'
 }
+export const APPROVED_MEASURED_INDEX = false
 export function summaryLabel(o?:Overall|null){
-  if(o?.status!=='extrapolated')return o?.status==='measured'?'需查看双侧实测记录':'实验口径未核实'
-  return o.reasons.some(r=>r.code==='measurement_unverified')?'实验标定外推（实测组合未核实）':'实验标定外推'
+  if(o?.status==='extrapolated')
+    return o.reasons.some(r=>r.code==='measurement_unverified')?'实验标定外推（实测组合未核实）':'实验标定外推'
+  return '实验口径未核实'
 }
 export function calibrationLabel({calibration_evidence:e,physics_label,read_only}:Physics){
-  if(e===null&&read_only&&physics_label)return physics_label
+  if(e===null&&read_only)
+    return physics_label==='历史原口径 · cfd_smooth'?physics_label:'历史只读归档（口径未核实）'
   if(!e||e.version!=='CalibrationEvidence/v1'||!Object.hasOwn(stages,e.stage))return '实验口径未核实'
-  if(e.overall.status!=='measured')return summaryLabel(e.overall)
-  return e.overall.reasons?.length===0&&[e.sides?.A,e.sides?.B].every(s=>
-    s?.measured_match===true&&typeof s.campaign_record_id==='string'&&s.campaign_record_id.trim()&&s.reasons?.length===0)
-    ?'原实测标定内':'实验口径未核实'
+  if(e.overall.status==='measured'){
+    if(!APPROVED_MEASURED_INDEX)return '实验口径未核实'
+    return e.overall.reasons?.length===0&&[e.sides?.A,e.sides?.B].every(s=>
+      s?.measured_match===true&&typeof s.campaign_record_id==='string'&&s.campaign_record_id.trim()&&s.reasons?.length===0)
+      ?'原实测标定内':'实验口径未核实'
+  }
+  return summaryLabel(e.overall)
 }
 export const qualificationText=(v?:boolean|null)=>v===true?'通过':v===false?'未通过':'未核实'

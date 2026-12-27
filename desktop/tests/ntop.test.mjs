@@ -81,12 +81,15 @@ test('GeometryQuality exposes screening, walls, connectivity, ports and the bloc
   for(const label of ['抽样筛查','failed-wall','thin','需要更密的隐式图','请取消勾选隐式场后重新预览','已阻断'])assert.ok(result.includes(label),label)
 })
 test('NtopDialog never downgrades an implicit plan and confirms only the exact warnings and source',async()=>{
-  const {canPublish,samePreview,phaseFiles,saveRequest,packageNames}=await load('study/projection.ts')
+  const {canPublish,samePreview,phaseFiles,saveRequest,packageNames,warningDigest}=await load('study/projection.ts')
   const {phase,blocked}=fixtures()
   const id=job.request_id
   const plan={...phase,preview_token:'8'.repeat(64)}
   assert.equal(matchesPlan(plan,plan.stamp.source,plan.sample,3,1e6),true)
+  assert.equal(await warningDigest(plan.plan_sha256,plan.warnings_zh),plan.warning_sha256)
+  assert.notEqual(await warningDigest(plan.plan_sha256,[...plan.warnings_zh,'extra']),plan.warning_sha256)
   for(const patch of [{...blocked},{preview_token:''},{warning_sha256:null},{export_allowed:false},
+    {estimated_bytes:536870913},{qc:{...plan.qc,state:'fail'}},{qc:{...plan.qc,failures:['wall']}},
     {qc:{...plan.qc,export_allowed:false}},{implicit:{...plan.implicit,eligible:false}},{ordered_names:phaseFiles(false)}]){
     const rejected={...plan,...patch}
     assert.equal(samePreview(rejected,plan.stamp.source,plan.sample,3,1e6),true)

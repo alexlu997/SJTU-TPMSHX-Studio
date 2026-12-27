@@ -310,8 +310,14 @@ fn calibration_blocks(r: &Value, blocks: &mut Vec<Block>) -> Reply<()> {
         let s = &e["sides"][side];
         let d = &s["drag"];
         let t = &s["thermal"];
-        let verified = if s["measured_match"] == true {
-            format!("实测内 · {}", s["campaign_record_id"])
+        let verified = if super::facts::measured(e)
+            && s["measured_match"] == true
+            && s["reasons"].as_array().is_some_and(Vec::is_empty)
+        {
+            match s["campaign_record_id"].as_str().map(str::trim) {
+                Some(id) if !id.is_empty() => format!("实测内 · {id}"),
+                _ => "实测组合未核实，按外推处理".into(),
+            }
         } else {
             "实测组合未核实，按外推处理".into()
         };

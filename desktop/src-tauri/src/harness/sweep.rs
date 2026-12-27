@@ -1547,3 +1547,12 @@ impl SweepLease {
 pub fn allow_single_auto(p: &proposal::Proposal, user_text: &str, memory_active: bool) -> bool {
     policy::automatic_with_memory(p, user_text, memory_active)
 }
+#[cfg(test)]
+pub(crate) fn allow_single_auto_with_index(
+    p: &proposal::Proposal,
+    user_text: &str,
+    memory_active: bool,
+    index: &serde_json::Map<String, Value>,
+) -> bool {
+    policy::automatic_with_memory_and_index(p, user_text, memory_active, index)
+}

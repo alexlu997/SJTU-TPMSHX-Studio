@@ -25,6 +25,12 @@ _DF = load_preparation_df_parameters()
 _HX = _DF['hx']
 
 
+def measurement_index_available():
+    """Return True only when an approved empirical combination index is bundled."""
+    index = _SPEC.get('measurement_index')
+    return isinstance(index, Mapping) and bool(index)
+
+
 def require_capability(module):
     if getattr(module, 'A1_INTERFACE_VERSION', None) != 1:
         raise RuntimeError('缺少 desktop_hx_v1 原生计算能力，请重新安装配套原生库。')

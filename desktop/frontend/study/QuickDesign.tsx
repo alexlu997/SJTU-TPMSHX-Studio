@@ -231,8 +231,9 @@ export function QuickDesign({study,caps,seed,base}:{study:Study;caps:Caps;seed:S
           <h3 className="st-span">材料与包络</h3>
           <Input edit={edit} name="k_s_W_mK" label="导热率 / W/(m·K)"/>
           <Input edit={edit} name="rho_s_kg_m3" label="密度 / kg/m³"/>
-          <Select edit={edit} name="prop_model" label="物性模式" wide
-            items={Object.fromEntries(d.prop_models.map(k=>[k,k==='const'?'常物性':'平均物性']))}/>
+          {raw.mode==='full_3d'?<small className="st-span">全三维实算使用实际变物性场，不采用一维常/平均物性近似。</small>:
+            <Select edit={edit} name="prop_model" label="物性模式" wide
+              items={Object.fromEntries(d.prop_models.map(k=>[k,k==='const'?'常物性':'平均物性']))}/>}
           {raw.mode!=='full_3d'&&Object.entries({max_span_m:'最大横跨',max_length_m:'最大长度',height_m:'固定高度'}).map(([k,label])=>
             <Input key={k} edit={edit} name={k} label={label+' / m'} placeholder="可选"/>)}
         </div>

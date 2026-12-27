@@ -1,4 +1,4 @@
-import {calibrationLabel,qualificationText,reasons,stages,type Physics,type EvidenceSide,type LegacyCO2} from './calibration'
+import {APPROVED_MEASURED_INDEX,calibrationLabel,qualificationText,reasons,stages,type Physics,type EvidenceSide,type LegacyCO2} from './calibration'
 import {fluidNames} from './data'
 
 const display=(x:unknown)=>x==null?'未提供':typeof x==='string'?x:JSON.stringify(x)
@@ -6,9 +6,11 @@ const name=(x:string)=>fluidNames[x as keyof typeof fluidNames]??x
 const windowText=(v?:boolean|null)=>v==null?'未知':v?'窗内':'窗外'
 function Side({side,s}:{side:string;s:EvidenceSide}){
   const {drag:d,thermal:t}=s
+  const recordText=APPROVED_MEASURED_INDEX&&s.measured_match&&s.reasons?.length===0&&typeof s.campaign_record_id==='string'&&s.campaign_record_id.trim()
+    ?s.campaign_record_id.trim():'未核实'
   return <details>
     <summary>{side} 侧 · {name(s.fluid)} · 标定速度{windowText(s.window_match.calibration)}</summary>
-    <p>{s.topology} · {s.role==='hot'?'热侧':'冷侧'} · 来源 {name(s.source_fluid)} · 实测记录 {s.campaign_record_id||'未核实'}</p>
+    <p>{s.topology} · {s.role==='hot'?'热侧':'冷侧'} · 来源 {name(s.source_fluid)} · 实测记录 {recordText}</p>
     <p>入口 {s.resolved_u_mps} m/s</p>
     <p>标定窗 {display(s.calibration_u_mps)} m/s · {windowText(s.window_match.calibration)}</p>
     <p>运行窗 {display(s.runtime_u_mps)} m/s · {windowText(s.window_match.runtime)}</p>
@@ -25,7 +27,7 @@ export function CalibrationBadge(p:Props){
   const label=calibrationLabel(p)
   return <details className="calibration" data-testid="calibration" data-stage={e?.stage}>
     <summary>{e&&stages[e.stage]+' · '}{label}{p.read_only&&' · 只读'}</summary>
-    {p.physics_label&&label!==p.physics_label&&!p.physics_label.includes('原实测标定内')&&<p>{p.physics_label}</p>}
+    {p.physics_label&&label!==p.physics_label&&!/实测内/.test(p.physics_label)&&<p>{p.physics_label}</p>}
     {p.physics_note&&<p>{p.physics_note}</p>}
     {p.read_only&&e===null&&old?.verified===true&&<p>原档普通 CO₂ 固定修正 · {old.sides.join('、')} 侧 · {old.application_version}<br/>
       K 倍率 {display(old.scale_K)} · F 倍率 {display(old.scale_F)} · 压力倍率 {display(old.pressure_multiplier)} · Nu 倍率 {display(old.nu_multiplier)} · Nu 下限倍率 {display(old.nu_floor_multiplier)}</p>}

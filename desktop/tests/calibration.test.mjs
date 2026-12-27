@@ -15,21 +15,20 @@ const {solved,prepared}=fixtures()
 const label=e=>calibrationLabel({calibration_evidence:e})
 const badge=(e,props={})=>render(el(CalibrationBadge,{calibration_evidence:e,...props}))
 
-test('measured requires both original records and no contradictory reasons',()=>{
+test('measured is never forged without an approved index and arbitrary physics labels are ignored',()=>{
   assert.equal(label(solved),'实验标定外推（实测组合未核实）')
   const e=structuredClone(solved)
   e.overall.status='measured'
   assert.equal(label(e),'实验口径未核实')
   e.overall.reasons=[]
-  for(const side of Object.values(e.sides))Object.assign(side,{measured_match:true,campaign_record_id:'record',reasons:[]})
-  assert.equal(label(e),'原实测标定内')
-  for(const side of ['A','B'])for(const patch of [{campaign_record_id:' '},{campaign_record_id:null},{measured_match:false},
-    {reasons:[solved.overall.reasons[0]]}]){
-    const changed=structuredClone(e)
-    Object.assign(changed.sides[side],patch)
-    assert.equal(label(changed),'实验口径未核实')
-    assert.doesNotMatch(badge(changed,{physics_label:'原实测标定内'}),/原实测标定内/)
+  for(const fake of ['','   ','NO-SUCH-CAMPAIGN','record']){
+    for(const side of Object.values(e.sides))Object.assign(side,{measured_match:true,campaign_record_id:fake,reasons:[]})
+    assert.equal(label(e),'实验口径未核实')
+    assert.doesNotMatch(badge(e,{physics_label:'原实测标定内'}),/实测内/)
   }
+  assert.doesNotMatch(badge(solved,{physics_label:'实验标定 · 实测内'}),/实测内/)
+  assert.equal(calibrationLabel({calibration_evidence:null,read_only:true,physics_label:'原实测标定内'}),'历史只读归档（口径未核实）')
+  assert.doesNotMatch(badge(null,{read_only:true,physics_label:'原实测标定内'}),/实测内/)
   assert.equal(label({...e,overall:{...e.overall,status:'unverified'}}),'实验口径未核实')
   assert.equal(label(null),'实验口径未核实')
 })

@@ -4,6 +4,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -89,7 +90,26 @@ pub fn legacy_co2_note(run: &Value) -> Option<&'static str> {
     .then_some("含普通 CO₂。历史光滑口径可能含固定修正，请在历史详情核对原档倍率。")
 }
 
-fn measured(e: &Value) -> bool {
+fn hx_spec() -> &'static Value {
+    static SPEC: OnceLock<Value> = OnceLock::new();
+    SPEC.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../../src/tm1/model_configs/desktop_hx_v1.json"
+        ))
+        .expect("bundled desktop_hx_v1.json must be valid JSON")
+    })
+}
+
+pub fn measurement_index_available() -> bool {
+    hx_spec()["measurement_index"]
+        .as_object()
+        .is_some_and(|m| !m.is_empty())
+}
+
+pub fn measured_against(e: &Value, index: Option<&serde_json::Map<String, Value>>) -> bool {
+    let Some(index) = index.filter(|m| !m.is_empty()) else {
+        return false;
+    };
     e["overall"]["status"] == "measured"
         && e["overall"]["reasons"]
             .as_array()
@@ -97,14 +117,32 @@ fn measured(e: &Value) -> bool {
         && ["A", "B"].iter().all(|&s| {
             let row = &e["sides"][s];
             row["measured_match"] == true
+                && row["reasons"].as_array().is_some_and(Vec::is_empty)
                 && row["campaign_record_id"]
                     .as_str()
-                    .is_some_and(|v| !v.is_empty())
-                && row["reasons"].as_array().is_some_and(Vec::is_empty)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| index.get(id))
+                    .is_some_and(|rec| {
+                        rec["side"] == s
+                            && rec["fluid"] == row["fluid"]
+                            && rec["topology"] == row["topology"]
+                            && rec["resources_sha256"] == e["resources_sha256"]
+                            && rec["formula_version"] == e["formula_version"]
+                    })
         })
 }
 
-pub fn calibration_ok(e: &Value, stage: &str) -> bool {
+pub fn measured(e: &Value) -> bool {
+    measured_against(e, hx_spec()["measurement_index"].as_object())
+}
+
+pub fn calibration_ok_against(
+    e: &Value,
+    stage: &str,
+    index: Option<&serde_json::Map<String, Value>>,
+) -> bool {
+    let is_measured = measured_against(e, index);
     if e["version"] != "CalibrationEvidence/v1"
         || e["stage"] != stage
         || e["policy_id"] != HX
@@ -116,7 +154,7 @@ pub fn calibration_ok(e: &Value, stage: &str) -> bool {
             .as_str()
             .is_some_and(crate::study::hash)
         || !e["sides"].as_object().is_some_and(|m| m.len() == 2)
-        || !(measured(e)
+        || !(is_measured
             || matches!(
                 e["overall"]["status"].as_str(),
                 Some("extrapolated" | "unverified")
@@ -133,12 +171,19 @@ pub fn calibration_ok(e: &Value, stage: &str) -> bool {
         let Some(local) = s["reasons"].as_array() else {
             return false;
         };
+        let rid_ok = match s.get("campaign_record_id") {
+            None | Some(Value::Null) => s["measured_match"] != true,
+            Some(Value::String(v)) => !v.trim().is_empty(),
+            _ => false,
+        };
         if s["drag"]["mode"] != "experimental"
             || s["drag"]["pressure_multiplier_applied"] != false
             || !s["drag"]["sK"].is_number()
             || !matches!(s["drag"]["sF_mode"].as_str(), Some("field" | "scalar"))
             || !s["resolved_u_mps"].is_number()
             || !s["measured_match"].is_boolean()
+            || (s["measured_match"] == true && (!is_measured || !local.is_empty()))
+            || !rid_ok
             || !s["source_fluid"].is_string()
             || !s["thermal"]["mode"].is_string()
             || (s["fluid"] == "sco2"
@@ -155,6 +200,10 @@ pub fn calibration_ok(e: &Value, stage: &str) -> bool {
         count += local.len();
     }
     count == reasons.len()
+}
+
+pub fn calibration_ok(e: &Value, stage: &str) -> bool {
+    calibration_ok_against(e, stage, hx_spec()["measurement_index"].as_object())
 }
 
 // Keep machine-local identifiers and raw warnings out of model messages.

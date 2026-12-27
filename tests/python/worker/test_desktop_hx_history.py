@@ -133,3 +133,46 @@ def test_legacy_co2_displays_original_fixed_corrections(tmp_path):
         assert note["scale_K"] == metadata["parameters"]["df_application"]["A"]["scale_K"] != 1
         client.call("sys.shutdown", {})
     assert sha256(result.read_bytes()).digest() == original
+
+
+def test_s3_06_thread_index_rejects_forged_measured_records():
+    from copy import deepcopy
+    from tm1.applications.worker.thread_index import _check_calibration
+    from tm1.preprocess.desktop_hx import measurement_index_available
+
+    assert not measurement_index_available()
+    base_side = dict(
+        fluid="air", measured_match=False, campaign_record_id=None, resolved_u_mps=1.0,
+        source_fluid="air",
+        drag=dict(mode="experimental", pressure_multiplier_applied=False, sK=1.0, sF_mode="scalar"),
+        thermal=dict(mode="correlation"),
+        reasons=[dict(side="A", code="measurement_unverified", target="measurement")],
+    )
+    valid = dict(
+        version="CalibrationEvidence/v1", policy_id="desktop_hx_v1", stage="solved",
+        resources_sha256="a" * 64, config_sha256="b" * 64,
+        overall=dict(
+            status="extrapolated", evidence_sha256="c" * 64,
+            reasons=[
+                dict(side="A", code="measurement_unverified", target="measurement"),
+                dict(side="B", code="measurement_unverified", target="measurement"),
+            ],
+        ),
+        sides=dict(
+            A=base_side,
+            B={**base_side, "reasons": [dict(side="B", code="measurement_unverified", target="measurement")]},
+        ),
+    )
+    _check_calibration(valid, "solved")
+    for fake_id in ("", "   ", "NO-SUCH-CAMPAIGN", "synthetic-indexed", None):
+        forged = deepcopy(valid)
+        forged["overall"]["status"] = "measured"
+        forged["overall"]["reasons"] = []
+        for s in ("A", "B"):
+            forged["sides"][s].update(measured_match=True, campaign_record_id=fake_id, reasons=[])
+        with pytest.raises(ValueError):
+            _check_calibration(forged, "solved")
+    mixed = deepcopy(valid)
+    mixed["sides"]["A"]["measured_match"] = True
+    with pytest.raises(ValueError):
+        _check_calibration(mixed, "solved")

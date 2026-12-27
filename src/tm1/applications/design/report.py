@@ -5,7 +5,16 @@ from pathlib import Path
 from tm1.file_io.file_set import staged_files
 from .select import pareto_tags
 
-def cid(d) -> str: return f"{d.topo}_l{d.l:g}_t{d.t:g}"
+def cid(d) -> str:
+    base = f"{d.topo}_l{d.l:g}_t{d.t:g}"
+    if hasattr(d, "fixed_template") or (getattr(d, "drag_basis", None) or {}).get("evaluation") == "full_3d":
+        import hashlib, json
+        h = float(d.height if getattr(d, "height", 0.0) else d.s)
+        tag = hashlib.sha256(
+            json.dumps([float(d.Lx), float(d.s), h], separators=(",", ":")).encode("ascii")
+        ).hexdigest()[:10]
+        return f"{base}_env_{tag}"
+    return base
 def _H_mm(d): return round((d.height if getattr(d, "height", 0.0) else d.s) * 1e3, 2)
 def warning_text(d) -> str:
     return '\n'.join(f"[算例 {pc['case']}] {m}" for pc in getattr(d, 'percase', []) for m in pc.get('warnings', []))

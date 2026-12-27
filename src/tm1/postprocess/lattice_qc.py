@@ -701,7 +701,60 @@ def _tube_bound(plan, cancel, deadline):
     )
 
 
-def _middle_points(plan, cancel, deadline):
+def _thin_region_roots(plan, threshold, cancel, deadline, limit=2048):
+    """Locate genuine mid-surface crossings inside cells where t reaches or drops below threshold."""
+    if limit <= 0 or plan.constant_t:
+        return np.empty((0, 3), dtype=float)
+    shape = plan.t.shape
+    cell_min = np.minimum.reduce(
+        [plan.t[a : a + shape[0] - 1, b : b + shape[1] - 1, c : c + shape[2] - 1] for a, b, c in product((0, 1), repeat=3)]
+    )
+    hits = np.argwhere(cell_min <= threshold)
+    if not len(hits):
+        return np.empty((0, 3), dtype=float)
+    order = np.argsort(cell_min[hits[:, 0], hits[:, 1], hits[:, 2]])
+    chosen = hits[order[:64]]
+    grid = np.indices((6,) * 3).reshape(3, -1).T * 0.2
+    indices = np.arange(216).reshape(6, 6, 6)
+    edges = np.concatenate(
+        [np.stack((v[:-1].ravel(), v[1:].ravel()), axis=1) for v in (np.moveaxis(indices, d, 0) for d in range(3))]
+    )
+    spans_list = []
+    for i, j, k in chosen:
+        _check(cancel, deadline)
+        lo = np.array([plan.axes[0][i], plan.axes[1][j], plan.axes[2][k]], dtype=float)
+        hi = np.array([plan.axes[0][i + 1], plan.axes[1][j + 1], plan.axes[2][k + 1]], dtype=float)
+        nodes = lo[None, :] + grid * (hi - lo)[None, :]
+        sampled = plan.sample(nodes, walls=False, cancel=cancel)
+        q, t_val = sampled["q"], sampled["t"]
+        crosses = (q[edges[:, 0]] < 0) != (q[edges[:, 1]] < 0)
+        eligible = edges[crosses]
+        if not len(eligible):
+            continue
+        mid_t = 0.5 * (t_val[eligible[:, 0]] + t_val[eligible[:, 1]])
+        pick = eligible[np.argsort(mid_t)[:32]]
+        spans_list.append(nodes[pick])
+    if not spans_list:
+        return np.empty((0, 3), dtype=float)
+    spans = np.concatenate(spans_list)[:limit]
+    roots = []
+    for start in range(0, len(spans), 8192):
+        _check(cancel, deadline)
+        a, b = spans[start : start + 8192].transpose(1, 0, 2)
+        neg = plan.sample(a, walls=False, cancel=cancel)["q"] < 0
+        for _ in range(24):
+            mid = (a + b) * 0.5
+            signs = plan.sample(mid, walls=False, cancel=cancel)["q"] < 0
+            a, b = np.where((signs == neg)[:, None], mid, a), np.where((signs == neg)[:, None], b, mid)
+        roots.append((a + b) * 0.5)
+    pts = np.unique(np.vstack(roots), axis=0)
+    check = plan.sample(pts, walls=False, cancel=cancel)
+    g_mag = np.linalg.norm(check["g"], axis=1)
+    ok = (g_mag > plan.eps_g) & (np.abs(check["q"]) / np.maximum(g_mag, plan.eps_g) < 1e-6 * plan.t_min)
+    return pts[ok][:limit]
+
+
+def _middle_points(plan, cancel, deadline, *, required=None):
     # Use five intervals to avoid repeated quarter-period zeros in the carrier.
     D = np.array(plan.domain_mm)
     cells = counts_for_step(D, plan.L_min)
@@ -799,10 +852,29 @@ def _middle_points(plan, cancel, deadline):
     seeds = np.vstack((coords, np.array(list(product(*((0.0, d) for d in D))))))
     probes = plan.sample(seeds, cancel=cancel)
     feet = probes["foot"]
-    ok = (probes["residual"] < 1e-6 * plan.t_min) & np.all((feet >= 0) & (feet <= D), axis=1)
-    extra = np.unique(feet[ok], axis=0)[: MAX_RAYS - len(group)]
+    in_band = (
+        probes["resolved"]
+        & (np.abs(probes["d"]) < plan.radius * (1.0 - 1e-12))
+        & (probes["residual"] < 1e-6 * plan.t_min)
+        & np.all((feet >= 0) & (feet <= D), axis=1)
+    )
+    cand_feet = np.unique(feet[in_band], axis=0)
+    if len(cand_feet):
+        f_eval = plan.sample(cand_feet, walls=False, cancel=cancel)
+        f_mag = np.linalg.norm(f_eval["g"], axis=1)
+        valid_feet = (f_mag > plan.eps_g) & (
+            np.abs(f_eval["q"]) / np.maximum(f_mag, plan.eps_g) < 1e-6 * plan.t_min
+        )
+        extra = cand_feet[valid_feet][: MAX_RAYS - len(group)]
+    else:
+        extra = np.empty((0, 3), dtype=float)
+    budget = max(0, MAX_RAYS - len(group) - len(extra))
+    thin_threshold = max(float(plan.t.min()) * (1.0 + 1e-9), float(required or 0.0))
+    thin_extra = _thin_region_roots(plan, thin_threshold, cancel, deadline, limit=min(2048, budget))
+    if len(thin_extra):
+        extra = np.unique(np.vstack([extra, thin_extra]) if len(extra) else thin_extra, axis=0)[: MAX_RAYS - len(group)]
     return (
-        np.vstack([*roots, extra]),
+        np.vstack([*roots, extra]) if len(extra) else np.vstack(roots),
         np.r_[group, np.full(len(extra), -1, dtype=int)],
         n,
         dict(same_sign_center_checks=center_checks, hidden_crossings=hidden),
@@ -886,7 +958,7 @@ def thickness(plan, *, implicit=None, min_wall_mm=None, cancel=None, deadline=ma
         raise ValueError("invalid process limit")
     proof = _tube_bound(plan, cancel, deadline)
     required = max(0.98 * plan.t_min, min_wall_mm or 0.0)
-    y, groups, total, middle = _middle_points(plan, cancel, deadline)
+    y, groups, total, middle = _middle_points(plan, cancel, deadline, required=required)
     clipped = missing = multiple = 0
     curvature = 0.0
     g_min = math.inf
@@ -900,6 +972,8 @@ def thickness(plan, *, implicit=None, min_wall_mm=None, cancel=None, deadline=ma
         g_min = min(g_min, float(mag.min()))
         if g_min <= plan.eps_g:
             raise ValueError("critical_middle_surface")
+        if float(np.max(np.abs(sample["q"]) / np.maximum(mag, plan.eps_g))) > 1e-4 * plan.t_min:
+            raise ValueError("non_midsurface_seed")
         normal = g / mag[:, None]
         proj = np.eye(3) - normal[:, :, None] * normal[:, None, :]
         step = 1e-5 * plan.t_min
@@ -946,9 +1020,11 @@ def thickness(plan, *, implicit=None, min_wall_mm=None, cancel=None, deadline=ma
     numerical = min(clearance, float(widths.min()))
     if implicit is not None:
         proof = dict(proof, certified=False, clearance_lower_mm=None)
+    lower = proof["clearance_lower_mm"]
+    lower_certified = bool(proof["certified"] and lower is not None and lower >= required)
     fail = curvature >= 1 or missing or multiple or rel[worst] > 0.05 or numerical + uncertainty < required
-    unresolved = numerical - uncertainty < required and not (proof["certified"] and required <= plan.t_min)
-    if min_wall_mm is not None and not proof["certified"] and implicit is None:
+    unresolved = (numerical - uncertainty < required) and not lower_certified
+    if min_wall_mm is not None and implicit is None and not lower_certified:
         unresolved = True
     state = (
         "fail"

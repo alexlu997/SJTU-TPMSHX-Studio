@@ -507,31 +507,135 @@ def compare_plans(plan, reference, *, cancel=None):
     """Compare anchored fields at all nodes of the finer grid, including its midpoints."""
     if plan.domain_mm != reference.domain_mm or plan.topology != reference.topology or plan.delta != reference.delta:
         raise ValueError("different phase domains")
-    worst = np.zeros(3)
+    worst = np.zeros(4)
     for _, points in point_blocks(reference.axes, 16384):
         a, b = (p.sample(points, walls=False, cancel=cancel) for p in (plan, reference))
         error = np.linalg.norm(a["J"] - b["J"], ord=2, axis=(1, 2)) * b["L"] / TAU
         worst = np.maximum(
-            worst, [np.abs(a["P"] - b["P"]).max(), error.max(), np.max(np.abs(a["t"] / b["t"] - 1))]
+            worst,
+            [
+                np.abs(a["P"] - b["P"]).max(),
+                error.max(),
+                np.max(np.abs(a["L"] / b["L"] - 1)),
+                np.max(np.abs(a["t"] / b["t"] - 1)),
+            ],
         )
     return dict(
         max_phase_rad=float(worst[0]),
         relative_J=float(worst[1]),
-        relative_t=float(worst[2]),
+        relative_L=float(worst[2]),
+        relative_t=float(worst[3]),
         passed=bool(np.all(worst <= 0.01)),
+    )
+
+
+def _source_check_axes(plan, field):
+    """Build deterministic verification axes covering every control node, spline knot and span midpoint."""
+    knots = field.spline_coefficients("L")[0]
+    raw_ctrl = (field.ctrl_x * 1000.0, field.ctrl_y * 1000.0, None if field.ctrl_z is None else field.ctrl_z * 1000.0)
+    varying_axes = set(_varying(field.L_ctrl)) | set(_varying(field.t_ctrl))
+    order = int(field.spline_order)
+    base_axes, mid_axes, fine_axes = [], [], []
+    for d, span in enumerate(plan.domain_mm):
+        if raw_ctrl[d] is None or d not in varying_axes:
+            pts = np.array([0.0, 0.5 * span, span], dtype=float)
+            base_axes.append(pts)
+            mid_axes.append(pts)
+            fine_axes.append(pts)
+            continue
+        k_pts = np.asarray(knots[d], dtype=float) * 1000.0 if d < len(knots) else np.empty(0, dtype=float)
+        k_pts = k_pts[np.isfinite(k_pts) & (k_pts >= 0.0) & (k_pts <= span)]
+        base = np.unique(np.concatenate([np.array([0.0, span]), raw_ctrl[d], k_pts]))
+        mids = 0.5 * (base[:-1] + base[1:]) if base.size > 1 else np.empty(0, dtype=float)
+        with_mid = np.unique(np.concatenate([base, mids]))
+        extra = [with_mid]
+        if order >= 2 and base.size > 1:
+            extra.extend([0.75 * base[:-1] + 0.25 * base[1:], 0.25 * base[:-1] + 0.75 * base[1:]])
+        if 1 < len(plan.axes[d]) <= 65:
+            extra.append(0.5 * (plan.axes[d][:-1] + plan.axes[d][1:]))
+        base_axes.append(base)
+        mid_axes.append(with_mid)
+        fine_axes.append(np.unique(np.concatenate(extra)))
+    for candidate in (fine_axes, mid_axes, base_axes):
+        if math.prod(len(a) for a in candidate) <= 262_144:
+            return tuple(candidate)
+    return tuple(base_axes)
+
+
+def _source_fidelity(plan, field, *, cancel=None):
+    """Compare the trilinear nodal L/t maps directly against the source continuous control field."""
+    check_axes = _source_check_axes(plan, field)
+    coords = [a / 1000.0 for a in check_axes]
+    for a, length in zip(coords, (field.L_domain, field.H_domain, field.Lz_domain)):
+        if length is not None:
+            a[-1] = length
+    L_exact, t_exact = field.evaluate_box(*coords)
+    L_flat, t_flat = L_exact.ravel(), t_exact.ravel()
+    rel_L = np.empty_like(L_flat)
+    rel_t = np.empty_like(t_flat)
+    for sl, points in point_blocks(check_axes, 16384):
+        sampled = plan.sample(points, walls=False, cancel=cancel)
+        rel_L[sl] = np.abs(sampled["L"] / L_flat[sl] - 1.0)
+        rel_t[sl] = np.abs(sampled["t"] / t_flat[sl] - 1.0)
+    max_L, max_t = float(rel_L.max()), float(rel_t.max())
+    shape = tuple(len(a) for a in check_axes)
+    rel_L_3d, rel_t_3d = rel_L.reshape(shape), rel_t.reshape(shape)
+    ctrl_dims = (len(field.ctrl_x), len(field.ctrl_y), 1 if field.ctrl_z is None else len(field.ctrl_z))
+    varying_axes = set(_varying(field.L_ctrl)) | set(_varying(field.t_ctrl))
+    refine_axes = []
+    for d, name in enumerate("xyz"):
+        if d not in varying_axes:
+            continue
+        under_ctrl = plan.L.shape[d] < ctrl_dims[d]
+        axis_err = max(
+            float(np.ptp(rel_L_3d, axis=d).max()) if shape[d] > 1 else 0.0,
+            float(np.ptp(rel_t_3d, axis=d).max()) if shape[d] > 1 else 0.0,
+        )
+        if under_ctrl or axis_err > 0.01:
+            refine_axes.append(name)
+    if (max_L > 0.01 or max_t > 0.01) and not refine_axes:
+        refine_axes = ["xyz"[d] for d in sorted(varying_axes)]
+    return dict(
+        source_relative_L=max_L,
+        source_relative_t=max_t,
+        refine_axes=refine_axes,
+        passed=bool(max_L <= 0.01 and max_t <= 0.01),
     )
 
 
 def check_refinement(plan, field, *, cancel=None):
     if not np.ptp(field.L_ctrl) and not np.ptp(field.t_ctrl):
-        return dict(direction="analytic", max_phase_rad=0.0, relative_J=0.0, relative_t=0.0, passed=True)
+        return dict(
+            direction="analytic",
+            max_phase_rad=0.0,
+            relative_J=0.0,
+            relative_L=0.0,
+            relative_t=0.0,
+            source_relative_L=0.0,
+            source_relative_t=0.0,
+            refine_axes=[],
+            passed=True,
+        )
+    source = _source_fidelity(plan, field, cancel=cancel)
     shape = plan.L.shape
-    refined = tuple(2 * n - 1 for n in shape)
+    ctrl_sizes = (len(field.ctrl_x), len(field.ctrl_y), 1 if field.ctrl_z is None else len(field.ctrl_z))
+    varying_any = set(_varying(field.L_ctrl)) | set(_varying(field.t_ctrl))
+    varies_L = bool(np.ptp(field.L_ctrl))
+    refined = tuple(
+        max(2 * n - 1, ctrl_sizes[d] if d in varying_any else 2, 3 if varies_L else 2)
+        for d, n in enumerate(shape)
+    )
     reverse = math.prod(refined) > MAX_POINTS
     if reverse:
         refined = tuple((n + 1) // 2 for n in shape)
-    if min(refined) < 2 or (np.ptp(field.L_ctrl) and min(refined) < 3):
-        return dict(direction="unresolved", passed=False)
+    if min(refined) < 2 or (varies_L and min(refined) < 3):
+        return dict(
+            direction="unresolved",
+            source_relative_L=source["source_relative_L"],
+            source_relative_t=source["source_relative_t"],
+            refine_axes=source["refine_axes"],
+            passed=False,
+        )
     other = from_control_field(
         field,
         refined,
@@ -543,7 +647,19 @@ def check_refinement(plan, field, *, cancel=None):
     error = (
         compare_plans(other, plan, cancel=cancel) if reverse else compare_plans(plan, other, cancel=cancel)
     )
-    return dict(direction="coarser" if reverse else "finer", reference_counts=list(refined), **error)
+    passed = bool(error["passed"] and source["passed"])
+    refine_axes = list(source["refine_axes"])
+    if not passed and not refine_axes:
+        refine_axes = ["xyz"[d] for d in sorted(varying_any)]
+    return {
+        "direction": "coarser" if reverse else "finer",
+        "reference_counts": list(refined),
+        **error,
+        "source_relative_L": source["source_relative_L"],
+        "source_relative_t": source["source_relative_t"],
+        "refine_axes": refine_axes,
+        "passed": passed,
+    }
 
 
 def sample_phase_walls(plan, axes_mm, rule=RULE, *, cancel=None):

@@ -280,11 +280,11 @@ def check_screening_basis(design, cases):
 
 def build_3d_config(
     design: Design, case: DesignCase, *, grid: tuple[int, int, int],
-    port_template: str | Mapping[str, Any] = 'full_open',
+    port_template: str | Mapping[str, Any] | None = None,
     k_s: float = K_STEEL, df_mode: str = 'cfd_smooth',
 ) -> ComputeConfig:
-    if hasattr(design, 'fixed_template') and port_template == 'full_open':
-        port_template = design.drag_basis.get('port_template', port_template)
+    if port_template is None:
+        port_template = design.drag_basis.get('port_template', 'full_open') if hasattr(design, 'fixed_template') else 'full_open'
     template = normalize_port_template(port_template)
     _validate_df_mode_and_ports(df_mode, template, [case])
     if not (math.isfinite(case.T_in_h) and math.isfinite(case.T_in_c) and case.T_in_h > case.T_in_c):
@@ -310,7 +310,7 @@ def build_3d_config(
                     != (design.topo, design.l, design.t)):
                 raise ValueError('full_3d requires the original cell geometry and desktop HX model')
             config = replace(config, flags=fixed.flags, zones=fixed.zones,
-                             geometry=replace(fixed.geometry, L_dom_m=L_dom, H_dom_m=H_dom, Lz_m=Lz),
+                             geometry=replace(fixed.geometry, k_s_W_mK=float(k_s), L_dom_m=L_dom, H_dom_m=H_dom, Lz_m=Lz),
                              solver=replace(fixed.solver, Nx=nx, Ny=ny, Nz=nz))
         return desktop_config(config)
     return config
@@ -760,12 +760,12 @@ def verify_candidates_3d(
 
 def measure_three_grid_levels(
     design: Design, case: DesignCase, grids: Sequence[tuple[int, int, int]], *,
-    port_template: str | Mapping[str, Any] = 'full_open',
+    port_template: str | Mapping[str, Any] | None = None,
     k_s: float = K_STEEL, df_mode: str = 'cfd_smooth', allow_low_re_corners: bool = False,
     max_low_re_heat_share: float = DEFAULT_MAX_LOW_RE_HEAT_SHARE, control: RunControl | None = None,
 ) -> dict[str, Any]:
-    if hasattr(design, 'fixed_template') and port_template == 'full_open':
-        port_template = design.drag_basis.get('port_template', port_template)
+    if port_template is None:
+        port_template = design.drag_basis.get('port_template', 'full_open') if hasattr(design, 'fixed_template') else 'full_open'
     template = normalize_port_template(port_template)
     _validate_df_mode_and_ports(df_mode, template, [case])
     _validate_low_re_corner_policy(allow_low_re_corners, max_low_re_heat_share)

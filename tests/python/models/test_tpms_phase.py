@@ -301,3 +301,52 @@ def test_w02_footpoint_thickness_for_each_fixed_iteration_count(topology, iterat
         assert abs(result["T"][0] - result["t"][0]) > 0.001
         distances.append(d)
     assert sum(distances) == pytest.approx(0.55, rel=0.002)
+
+
+def test_s3_02_source_fidelity_catches_aliased_t_and_L_extrema():
+    from tm1.physical_models.tpms_phase import check_refinement
+
+    # 5-point alternating t missed by both 2^3 and 3^3
+    fc5 = from_decision_vector(
+        [7.0] * 5 + [0.6, 0.3, 0.6, 0.3, 0.6],
+        "Gyroid", 16.0, 0.007, 0.007, 5, 1, n_ctrl_z=1, Lz_domain=0.007,
+        symmetric_y=False, spline_order=1, L_bounds=(4.0, 8.0), t_bounds=(0.3, 0.6),
+    )
+    p2 = from_control_field(fc5, (2, 2, 2), delta=0.12)
+    r2 = check_refinement(p2, fc5)
+    assert not r2["passed"]
+    assert r2["source_relative_t"] > 0.9
+    assert "x" in r2["refine_axes"]
+    p5 = from_control_field(fc5, (5, 5, 5), delta=0.12)
+    assert check_refinement(p5, fc5)["passed"]
+
+    # 9-point alternating t missed by both 3^3 and 5^3
+    fc9t = from_decision_vector(
+        [7.0] * 9 + [0.6, 0.3, 0.6, 0.3, 0.6, 0.3, 0.6, 0.3, 0.6],
+        "Gyroid", 16.0, 0.007, 0.007, 9, 1, n_ctrl_z=1, Lz_domain=0.007,
+        symmetric_y=False, spline_order=1, L_bounds=(4.0, 8.0), t_bounds=(0.3, 0.6),
+    )
+    r3t = check_refinement(from_control_field(fc9t, (3, 3, 3), delta=0.12), fc9t)
+    assert not r3t["passed"] and r3t["source_relative_t"] > 0.9 and "x" in r3t["refine_axes"]
+
+    # 9x9 alternating L missed by both 3^3 and 5^3
+    L9 = np.full((9, 9), 7.0)
+    L9[1::2, 1::2] = 5.5
+    fc9L = from_decision_vector(
+        np.r_[L9.ravel(), np.full(81, 0.6)],
+        "Gyroid", 16.0, 0.028, 0.028, 9, 9, symmetric_y=False, spline_order=1,
+        L_bounds=(4.0, 8.0), t_bounds=(0.3, 0.6),
+    )
+    r3L = check_refinement(from_control_field(fc9L, (3, 3, 3), depth_mm=14.0, delta=0.12), fc9L)
+    assert not r3L["passed"]
+    assert r3L["source_relative_L"] > 0.25
+    assert r3L["max_phase_rad"] > 0.01
+    assert set(r3L["refine_axes"]) >= {"x", "y"}
+
+    # Uniform field remains analytic and passing
+    fc_u = from_decision_vector(
+        [7.0, 0.5], "Gyroid", 16.0, 0.007, 0.007, 1, 1, n_ctrl_z=1, Lz_domain=0.007,
+        symmetric_y=False, spline_order=1, L_bounds=(4.0, 8.0), t_bounds=(0.3, 0.6),
+    )
+    ru = check_refinement(from_control_field(fc_u, (2, 2, 2)), fc_u)
+    assert ru["passed"] and ru["direction"] == "analytic"

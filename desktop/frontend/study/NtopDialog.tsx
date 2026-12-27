@@ -2,7 +2,7 @@ import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {CircleCheck, CircleX, FolderOpen} from 'lucide-react'
 import {GeometryQuality} from './GeometryQuality'
 import {message, reveal, StudyError} from './api'
-import {checks, choiceLabel, format, integer, canPublish, samePreview, numberInput, phases, sampleCount, tracks} from './projection'
+import {checks, choiceLabel, format, integer, canPublish, samePreview, numberInput, phases, sampleCount, tracks, warningDigest} from './projection'
 import {Modal} from './StudyHistory'
 import type {Study} from './state'
 import type {Grid, Port, Preview, Receipt, Sample, Source} from './types'
@@ -126,6 +126,9 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
       if(result?.type!=='preview'||!samePreview(result.value,source,sample,dimension,max))
         throw Error('预览与当前来源或采样不一致，请重新预览。')
       const p=result.value
+      const expectedWarn=await warningDigest(p.plan_sha256,p.warnings_zh)
+      if(current!==ticket.current)return
+      if(p.warning_sha256!==expectedWarn)throw Error('警告摘要与警告内容不一致，请重新预览。')
       ready(p);notify('')
       if(!canPublish(p))fail(p.reason_zh||'质检、预览凭据或文件清单不符合要求，请核对后重新预览。')
       else notify(p.warning_sha256?'请阅读全部警告。':'预览已核验')

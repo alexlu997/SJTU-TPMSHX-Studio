@@ -796,14 +796,52 @@ pub(crate) async fn real_report(worker: Worker) {
     submission::faults(&mut w, &root, &snapshot).await;
 }
 
-fn indexed_preflight() -> Value {
-    let side = json!({"measured_match":true,"campaign_record_id":"synthetic-indexed",
-        "resolved_u_mps":1.0,"drag":{"mode":"experimental","pressure_multiplier_applied":false,"sK":1.0,"sF_mode":"scalar"},
-        "source_fluid":"air","thermal":{"mode":"correlation"},"reasons":[]});
-    json!({"version":"CalibrationEvidence/v1","policy_id":"desktop_hx_v1","stage":"prepared",
+fn extrapolated_calibration(stage: &str) -> Value {
+    let reason = |side: &str| {
+        json!({"target":"measurement","side":side,"code":"measurement_unverified",
+            "observed":null,"reference":null,"unit":"1","count":1,"sample_index":null})
+    };
+    let make_side = |side: &str, fluid: &str| {
+        json!({"fluid":fluid,"measured_match":false,"campaign_record_id":Value::Null,
+            "resolved_u_mps":1.0,"drag":{"mode":"experimental","campaign":"water-air-hx-7-6","scope":"HX-effective","pressure_multiplier_applied":false,"sK":1.0,"sF_mode":"scalar","sF_or_range":1.0},
+            "source_fluid":fluid,"thermal":{"base_model":"fixed","mode":"correlation","alpha_applied":false,"alpha":Value::Null,"parameter_version":Value::Null,"floor_rule":"none"},"reasons":[reason(side)]})
+    };
+    json!({"version":"CalibrationEvidence/v1","policy_id":"desktop_hx_v1","formula_version":"hx-ratio-inertia-v1","stage":stage,
+        "resources_sha256":"a".repeat(64),"config_sha256":"b".repeat(64),
+        "overall":{"status":"extrapolated","reasons":[reason("A"),reason("B")],"evidence_sha256":"c".repeat(64)},
+        "sides":{"A":make_side("A","air"),"B":make_side("B","water")}})
+}
+
+fn synthetic_measured(stage: &str, record_id: Value) -> Value {
+    let side = |id: &Value| {
+        json!({"fluid":"air","topology":"Gyroid","measured_match":true,"campaign_record_id":id,
+            "resolved_u_mps":1.0,"drag":{"mode":"experimental","pressure_multiplier_applied":false,"sK":1.0,"sF_mode":"scalar"},
+            "source_fluid":"air","thermal":{"mode":"correlation"},"reasons":[]})
+    };
+    json!({"version":"CalibrationEvidence/v1","policy_id":"desktop_hx_v1","formula_version":"hx-ratio-inertia-v1","stage":stage,
         "resources_sha256":"a".repeat(64),"config_sha256":"b".repeat(64),
         "overall":{"status":"measured","reasons":[],"evidence_sha256":"c".repeat(64)},
-        "sides":{"A":side,"B":side}})
+        "sides":{"A":side(&record_id),"B":side(&record_id)}})
+}
+
+fn test_measured_pair() -> (Value, serde_json::Map<String, Value>) {
+    let make_side = |id: &str| {
+        json!({"fluid":"air","topology":"Gyroid","measured_match":true,"campaign_record_id":id,
+            "resolved_u_mps":1.0,"drag":{"mode":"experimental","pressure_multiplier_applied":false,"sK":1.0,"sF_mode":"scalar"},
+            "source_fluid":"air","thermal":{"mode":"correlation"},"reasons":[]})
+    };
+    let ev = json!({"version":"CalibrationEvidence/v1","policy_id":"desktop_hx_v1","formula_version":"hx-ratio-inertia-v1","stage":"prepared",
+        "resources_sha256":"a".repeat(64),"config_sha256":"b".repeat(64),
+        "overall":{"status":"measured","reasons":[],"evidence_sha256":"c".repeat(64)},
+        "sides":{"A":make_side("test-rec-A"),"B":make_side("test-rec-B")}});
+    let idx = json!({
+        "test-rec-A": {"side":"A","fluid":"air","topology":"Gyroid","resources_sha256":"a".repeat(64),"formula_version":"hx-ratio-inertia-v1"},
+        "test-rec-B": {"side":"B","fluid":"air","topology":"Gyroid","resources_sha256":"a".repeat(64),"formula_version":"hx-ratio-inertia-v1"}
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    (ev, idx)
 }
 
 #[test]
@@ -815,23 +853,34 @@ fn gate_competition_and_limits() {
     let mut p = Proposal {
         preset: "air-2d".into(),
         sources: Default::default(),
-        snapshot: json!({"config":{"fluid_A":{"type":"air"},"fluid_B":{"type":"water"},"flags":{"desktop_hx_v1":true},"extrap":{"allow":true},"df_mode":"experimental"},"grid":{"cell_count":4000},"report":{"warnings":[],"calibration_evidence":indexed_preflight()}}),
+        snapshot: json!({"config":{"fluid_A":{"type":"air"},"fluid_B":{"type":"water"},"flags":{"desktop_hx_v1":true},"extrap":{"allow":true},"df_mode":"experimental"},"grid":{"cell_count":4000},"report":{"warnings":[],"calibration_evidence":extrapolated_calibration("prepared")}}),
         proposal_hash: "a".repeat(64),
     };
-    assert!(policy::automatic(&p));
+    assert!(!crate::harness::facts::measurement_index_available());
+    assert!(!policy::automatic(&p));
+    for fake_id in [
+        json!(""),
+        json!("   "),
+        json!("NO-SUCH-CAMPAIGN"),
+        json!("synthetic-indexed"),
+        Value::Null,
+    ] {
+        let mut fake = p.clone();
+        let ev = synthetic_measured("prepared", fake_id);
+        assert!(!crate::harness::facts::calibration_ok(&ev, "prepared"));
+        assert!(!crate::harness::facts::measured(&ev));
+        fake.snapshot["report"]["calibration_evidence"] = ev;
+        assert!(!policy::automatic(&fake));
+    }
     for (path, value) in [
         ("/report/calibration_evidence", Value::Null),
         (
             "/report/calibration_evidence/overall/status",
-            json!("extrapolated"),
+            json!("unverified"),
         ),
         (
             "/report/calibration_evidence/sides/B/measured_match",
-            json!(false),
-        ),
-        (
-            "/report/calibration_evidence/sides/A/campaign_record_id",
-            Value::Null,
+            json!(true),
         ),
         ("/config/flags/desktop_hx_v1", json!(false)),
     ] {
@@ -2030,61 +2079,80 @@ fn memory_lifecycle_guards_and_auto_solve_policy() {
     assert!(scrubbed.contains("建议调整速度"));
 
     // 10) Auto-solve preset drift guard: requires unique positive preset + user-quoted change.
+    let (ev_idx, test_idx) = test_measured_pair();
     let mut card = Proposal {
         preset: "shanghai-2d".into(),
         sources: Default::default(),
         snapshot: json!({
             "config": crate::engine::fixture("shanghai-2d"),
             "grid": {"cell_count": 4000},
-            "report": {"warnings": [],"calibration_evidence":indexed_preflight()}
+            "report": {"warnings": [],"calibration_evidence":ev_idx}
         }),
         proposal_hash: "d".repeat(64),
     };
     assert!(!policy::automatic_with_memory(
         &card,
-        "跑一个默认算例",
+        "用上海 2D 算一下",
         false
     ));
+    assert!(!policy::automatic_with_memory_and_index(
+        &card,
+        "跑一个默认算例",
+        false,
+        &test_idx
+    ));
     // Empty changes (no "你说的") must fall back to confirmation card when memory is active.
-    assert!(!policy::automatic_with_memory(
+    assert!(!policy::automatic_with_memory_and_index(
         &card,
         "用上海 2D 算一下",
-        true
+        true,
+        &test_idx
     ));
     card.sources.insert(
         "fluid_A.u_mps".into(),
         json!({"origin": "你说的", "quote": "22 m/s"}),
     );
-    assert!(!policy::automatic_with_memory(
+    assert!(!policy::automatic_with_memory_and_index(
         &card,
         "跑一个默认算例",
-        true
+        true,
+        &test_idx
     ));
-    assert!(!policy::automatic_with_memory(
+    assert!(!policy::automatic_with_memory_and_index(
         &card,
         "不要用 shanghai-2d，换一个",
-        true
+        true,
+        &test_idx
     ));
-    assert!(!policy::automatic_with_memory(&card, "不要用 AIR-2D", true));
-    assert!(policy::automatic_with_memory(
+    assert!(!policy::automatic_with_memory_and_index(
+        &card,
+        "不要用 AIR-2D",
+        true,
+        &test_idx
+    ));
+    assert!(policy::automatic_with_memory_and_index(
         &card,
         "用上海 2D 算一下 22 m/s",
-        true
+        true,
+        &test_idx
     ));
-    assert!(policy::automatic_with_memory(
+    assert!(policy::automatic_with_memory_and_index(
         &card,
         "用 shanghai-2d 算空气和水 22 m/s",
-        true
+        true,
+        &test_idx
     ));
-    assert!(policy::automatic_with_memory(
+    assert!(policy::automatic_with_memory_and_index(
         &card,
         "用上海 2D 算空气和水 22 m/s",
-        true
+        true,
+        &test_idx
     ));
-    assert!(!policy::automatic_with_memory(
+    assert!(!policy::automatic_with_memory_and_index(
         &card,
         "用上海 3D 算一下 22 m/s",
-        true
+        true,
+        &test_idx
     ));
     // Ambiguous dual-preset prompt must require confirmation.
     assert!(!policy::automatic_with_memory(
@@ -2141,6 +2209,7 @@ fn sweep_linspace_gate_journal_lease_and_guards() {
             "expected downgrade rejection for: {prompt}"
         );
     }
+    let (ev_idx, test_idx) = test_measured_pair();
     let auto_card = Proposal {
         preset: "shanghai-2d".into(),
         sources: std::collections::BTreeMap::from([(
@@ -2150,49 +2219,62 @@ fn sweep_linspace_gate_journal_lease_and_guards() {
         snapshot: json!({
             "config": crate::engine::fixture("shanghai-2d"),
             "grid": {"cell_count": 4000},
-            "report": {"warnings": [],"calibration_evidence":indexed_preflight()}
+            "report": {"warnings": [],"calibration_evidence":ev_idx}
         }),
         proposal_hash: "e".repeat(64),
     };
     assert!(!sweep::allow_single_auto(
         &auto_card,
-        "用上海 2D 扫一下 25 m/s",
-        false
-    ));
-    assert!(!sweep::allow_single_auto(
-        &auto_card,
-        "扫 15～25 m/s",
-        false
-    ));
-    assert!(!sweep::allow_single_auto(
-        &auto_card,
-        "用上海 2D 算 15～25 m/s",
-        false
-    ));
-    assert!(!sweep::allow_single_auto(
-        &auto_card,
-        "用上海 2D 分别计算 15、20 以及 25 m/s",
-        false
-    ));
-    assert!(!sweep::allow_single_auto(
-        &auto_card,
-        "计算速度 15 20 25 m/s",
-        false
-    ));
-    assert!(!sweep::allow_single_auto(
-        &auto_card,
-        "用上海 2D 算 15 TO 25 m/s",
-        false
-    ));
-    assert!(!sweep::allow_single_auto(
-        &auto_card,
-        "速度 15 或取 25 m/s",
-        false
-    ));
-    assert!(sweep::allow_single_auto(
-        &auto_card,
         "用上海 2D 计算 25 m/s",
         false
+    ));
+    assert!(!sweep::allow_single_auto_with_index(
+        &auto_card,
+        "用上海 2D 扫一下 25 m/s",
+        false,
+        &test_idx
+    ));
+    assert!(!sweep::allow_single_auto_with_index(
+        &auto_card,
+        "扫 15～25 m/s",
+        false,
+        &test_idx
+    ));
+    assert!(!sweep::allow_single_auto_with_index(
+        &auto_card,
+        "用上海 2D 算 15～25 m/s",
+        false,
+        &test_idx
+    ));
+    assert!(!sweep::allow_single_auto_with_index(
+        &auto_card,
+        "用上海 2D 分别计算 15、20 以及 25 m/s",
+        false,
+        &test_idx
+    ));
+    assert!(!sweep::allow_single_auto_with_index(
+        &auto_card,
+        "计算速度 15 20 25 m/s",
+        false,
+        &test_idx
+    ));
+    assert!(!sweep::allow_single_auto_with_index(
+        &auto_card,
+        "用上海 2D 算 15 TO 25 m/s",
+        false,
+        &test_idx
+    ));
+    assert!(!sweep::allow_single_auto_with_index(
+        &auto_card,
+        "速度 15 或取 25 m/s",
+        false,
+        &test_idx
+    ));
+    assert!(sweep::allow_single_auto_with_index(
+        &auto_card,
+        "用上海 2D 计算 25 m/s",
+        false,
+        &test_idx
     ));
 
     // 2b) Local-group unit matching, compact "20m/s" unconsumed check, clause side affinity,
@@ -2652,15 +2734,21 @@ fn check_case(pid: &str, text: &str, pairs: &[(&str, &str)]) -> Result<Value, St
 }
 #[test]
 fn p1_01_02_named_preset_auto_only() {
+    let (ev_idx, test_idx) = test_measured_pair();
     let mut p = crate::harness::proposal::Proposal {
         preset: "air-2d".into(),
         sources: Default::default(),
-        snapshot: json!({"grid":{"cell_count":3388},"config":crate::engine::fixture("air-2d"),"report":{"warnings":[],"calibration_evidence":indexed_preflight()}}),
+        snapshot: json!({"grid":{"cell_count":3388},"config":crate::engine::fixture("air-2d"),"report":{"warnings":[],"calibration_evidence":ev_idx}}),
         proposal_hash: String::new(),
     };
     let t = "用空气二维预设直接计算";
-    assert!(policy::automatic_with_memory(&p, t, false));
-    assert!(!policy::automatic_with_memory(&p, t, true));
+    assert!(!policy::automatic_with_memory(&p, t, false));
+    assert!(policy::automatic_with_memory_and_index(
+        &p, t, false, &test_idx
+    ));
+    assert!(!policy::automatic_with_memory_and_index(
+        &p, t, true, &test_idx
+    ));
     for s in [
         "用预设直接计算",
         "用空气二维生成算例",
@@ -2670,14 +2758,18 @@ fn p1_01_02_named_preset_auto_only() {
         "先解释空气二维的计算方法",
         "用空气2D把B侧换成sCO2直接计算",
     ] {
-        assert!(!policy::automatic_with_memory(&p, s, false), "{s}");
+        assert!(
+            !policy::automatic_with_memory_and_index(&p, s, false, &test_idx),
+            "{s}"
+        );
     }
     p.preset = "air-3d".into();
     p.snapshot["report"]["warnings"] = json!([{}, {}]);
-    assert!(!policy::automatic_with_memory(
+    assert!(!policy::automatic_with_memory_and_index(
         &p,
         "用空气三维预设直接计算",
-        false
+        false,
+        &test_idx
     ));
 }
 #[test]
@@ -3984,17 +4076,21 @@ fn gate_p0_1_fluid_side_subject_and_explicit_fluid_change() {
         ],
     )
     .is_err());
-    // Auto-solve allows the right-side proposal, never the wrong-side one.
+    // Auto-solve allows the right-side proposal only when an approved index backs it, never without one.
+    let (ev_idx, test_idx) = test_measured_pair();
     let mut sources = std::collections::BTreeMap::new();
     sources.insert("fluid_A.T_in_K".into(), json!({"origin":"你说的"}));
     sources.insert("fluid_B.u_mps".into(), json!({"origin":"你说的"}));
     let p_good = Proposal {
         preset: "shanghai-2d".into(),
         sources,
-        snapshot: json!({"grid":{"cell_count":4092},"config":ok_cfg,"report":{"warnings":[],"calibration_evidence":indexed_preflight()}}),
+        snapshot: json!({"grid":{"cell_count":4092},"config":ok_cfg,"report":{"warnings":[],"calibration_evidence":ev_idx}}),
         proposal_hash: "a".repeat(64),
     };
-    assert!(policy::automatic_with_memory(&p_good, text, false));
+    assert!(!policy::automatic_with_memory(&p_good, text, false));
+    assert!(policy::automatic_with_memory_and_index(
+        &p_good, text, false, &test_idx
+    ));
     // Sweep mixed-side subject: 水侧 resolves to b_velocity, rejects a_velocity.
     let sweep_text = "用上海二维计算，扫描水侧入口速度，分别取 0.1、0.2、0.3 m/s";
     let words = Instruction::parse(sweep_text).unwrap();
@@ -4544,16 +4640,15 @@ fn calibration_groups_and_legacy_fact_identity() {
         set
     );
     let mut hx = sample_run(2, 14.0, 3.0, false);
-    let mut evidence = indexed_preflight();
+    let mut evidence = extrapolated_calibration("solved");
     evidence["dimension"] = json!(2);
-    evidence["stage"] = json!("solved");
     for side in ["A", "B"] {
         evidence["sides"][side]["fluid"] = hx["inlets"][side]["type"].clone();
         evidence["sides"][side]["resolved_u_mps"] = hx["inlets"][side]["u_mps"].clone();
         evidence["sides"][side]["topology"] = hx["topology"].clone();
     }
     hx["calibration_evidence"] = evidence;
-    let pair = document::record(&root, &mut row, vec![legacy, hx], "local").unwrap();
+    let pair = document::record(&root, &mut row, vec![legacy, hx.clone()], "local").unwrap();
     let d = &pair["comparison"];
     assert_eq!(d["grouped_only"], true);
     assert_eq!(d["design_eligible"], false);
@@ -4564,4 +4659,22 @@ fn calibration_groups_and_legacy_fact_identity() {
     tampered["runs"][1]["calibration_evidence"]["resources_sha256"] = json!("f".repeat(64));
     assert!(document::validate(&row.id, row.seq, &tampered).is_err());
     document::validate(&row.id, row.seq, &pair).unwrap();
+    // Unverified/synthetic measured campaign IDs and mixed measured_match flags must all be rejected.
+    for fake_id in [json!(""), json!("   "), json!("NO-SUCH-CAMPAIGN")] {
+        let mut forged = hx.clone();
+        let mut fe = synthetic_measured("solved", fake_id);
+        fe["dimension"] = json!(2);
+        for side in ["A", "B"] {
+            fe["sides"][side]["fluid"] = forged["inlets"][side]["type"].clone();
+            fe["sides"][side]["resolved_u_mps"] = forged["inlets"][side]["u_mps"].clone();
+            fe["sides"][side]["topology"] = forged["topology"].clone();
+        }
+        forged["calibration_evidence"] = fe;
+        assert!(crate::harness::facts::check(&forged).is_err());
+        assert!(document::record(&root, &mut row, vec![forged], "get_run_result").is_err());
+    }
+    let mut contradictory = hx.clone();
+    contradictory["calibration_evidence"]["sides"]["A"]["measured_match"] = json!(true);
+    assert!(crate::harness::facts::check(&contradictory).is_err());
+    assert!(document::record(&root, &mut row, vec![contradictory], "get_run_result").is_err());
 }

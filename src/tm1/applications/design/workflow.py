@@ -214,12 +214,17 @@ def full_3d_candidates(cases, template_config, envelopes_m, *, arrangement, cont
     if study.get('policy_id') != 'desktop_hx_v1':
         raise ValueError('full_3d requires desktop HX conditions')
     designs = []
+    seen_envelopes = set()
     for lengths in envelopes_m:
         control.check_cancelled()
         if len(lengths) != 3 or not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in lengths):
             raise ValueError('full_3d requires three positive finite envelope lengths in m')
-        length, span, height = lengths
-        candidate = Design(True, *cell, span, length, arrangement, math.prod(lengths), height=height)
+        length, span, height = (float(v) for v in lengths)
+        key = (length, span, height)
+        if key in seen_envelopes:
+            raise ValueError('full_3d requires unique candidate envelopes')
+        seen_envelopes.add(key)
+        candidate = Design(True, *cell, span, length, arrangement, math.prod(key), height=height)
         candidate.fixed_template = fixed.to_dict()
         candidate.drag_basis = candidate_drag_basis(cases, *cell, study, field=fixed.zones.enabled)
         candidate.drag_basis.update(evaluation='full_3d', template_sha256=_digest(candidate.fixed_template))

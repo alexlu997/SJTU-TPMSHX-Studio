@@ -40,6 +40,8 @@ _UNSAFE_TOKENS = ('sk-', 'bearer ', 'basic ', 'api_key', 'api-key', 'apikey', 'a
 
 
 def _check_calibration(record, stage):
+    from tm1.preprocess.desktop_hx import measurement_index_available
+
     if (not isinstance(record, dict) or record.get('policy_id') != 'desktop_hx_v1'
             or record.get('version') != 'CalibrationEvidence/v1' or record.get('stage') != stage
             or not _is_hex64(record.get('resources_sha256')) or not _is_hex64(record.get('config_sha256'))
@@ -48,7 +50,9 @@ def _check_calibration(record, stage):
             or not isinstance(record.get('sides'), dict) or set(record['sides']) != {'A', 'B'}):
         raise ValueError
     overall = record['overall']
-    if overall.get('status') not in ('extrapolated', 'unverified', 'measured') or not isinstance(overall.get('reasons'), list):
+    has_index = measurement_index_available()
+    allowed_statuses = ('extrapolated', 'unverified', 'measured') if has_index else ('extrapolated', 'unverified')
+    if overall.get('status') not in allowed_statuses or not isinstance(overall.get('reasons'), list):
         raise ValueError
     count = 0
     for side, s in record['sides'].items():
@@ -63,8 +67,13 @@ def _check_calibration(record, stage):
                 or any(not isinstance(r, dict) or r.get('side') != side or r not in overall['reasons']
                        or not isinstance(r.get('code'), str) or not isinstance(r.get('target'), str) for r in s['reasons'])):
             raise ValueError
-        if overall['status'] == 'measured' and (s['reasons'] or not s['measured_match']
-                or not isinstance(s.get('campaign_record_id'), str) or not s['campaign_record_id']):
+        rid = s.get('campaign_record_id')
+        if rid is not None and (type(rid) is not str or not rid.strip()):
+            raise ValueError
+        if s['measured_match']:
+            if not has_index or overall['status'] != 'measured' or s['reasons'] or not rid:
+                raise ValueError
+        if overall['status'] == 'measured' and (s['reasons'] or not s['measured_match'] or not rid):
             raise ValueError
         count += len(s['reasons'])
     if count != len(overall['reasons']):
