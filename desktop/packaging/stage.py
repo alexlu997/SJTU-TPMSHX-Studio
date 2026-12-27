@@ -20,7 +20,7 @@ PUBLISHED = Path(os.environ.get('TM1_NATIVE_DIR', ROOT / NATIVE))
 PYTHON_SHA256 = '76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0'
 
 # Pin the published builds independently of the checkout that supplies the Worker.
-BASE_NATIVE = 'acd295ecd791a4cf48cd47b41775587f35b7078f'
+BASE_NATIVE = 'db7d30eebb6c19903cc8ba8f190cfac9370ff010'
 BUILDS = {
     'geometry': (BASE_NATIVE, 5),
     'preparation': (BASE_NATIVE, 5),
@@ -184,8 +184,17 @@ def stage_native(engine):
 import importlib, json, sys
 sys.path.insert(0, 'native/lib/windows-x64')
 modules = {name: importlib.import_module('_tm1_' + name) for name in sys.argv[1:]}
-if not callable(modules['geometry'].lattice_surface):
+geom = modules['geometry']
+if not callable(geom.lattice_surface):
     raise ValueError('Missing lattice_surface')
+if getattr(geom, 'PHASE_INTERFACE_VERSION', None) != 2:
+    raise ValueError(f'Unexpected PHASE_INTERFACE_VERSION: {getattr(geom, "PHASE_INTERFACE_VERSION", None)!r}')
+for sym in ('phase_sample', 'phase_surface', 'PhaseCancel', 'Connectivity', 'xy_coefficients', 'tensor_knots', 'axis_coefficients'):
+    if not callable(getattr(geom, sym, None)):
+        raise ValueError(f'Missing geometry symbol {sym}')
+for stage in ('preparation', 'solver', 'result'):
+    if getattr(modules[stage], 'A1_INTERFACE_VERSION', None) != 1:
+        raise ValueError(f'Unexpected {stage} A1_INTERFACE_VERSION: {getattr(modules[stage], "A1_INTERFACE_VERSION", None)!r}')
 print(json.dumps({key: module.INTERFACE_VERSION for key, module in modules.items()}))
 '''
     actual = subprocess.check_output([engine / 'python/python.exe', '-B', '-c', probe, *BUILDS],

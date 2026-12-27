@@ -19,6 +19,17 @@ if TYPE_CHECKING:
 
 _ModT = TypeVar('_ModT', bound=ModuleType)
 _VERSIONS = {'result': 3, 'geometry': 5, 'preparation': 5, 'solver': 3}
+A1_INTERFACE_VERSION = 1
+PHASE_INTERFACE_VERSION = 2
+_PHASE_REQUIRED_SYMBOLS = (
+    'phase_sample',
+    'phase_surface',
+    'PhaseCancel',
+    'Connectivity',
+    'xy_coefficients',
+    'tensor_knots',
+    'axis_coefficients',
+)
 _LOCK = threading.Lock()
 _Identity = tuple[int, int, int, int]
 
@@ -143,3 +154,48 @@ def load(stage: str, path: str | Path | None = None) -> Loaded[ModuleType]:
         result = Loaded(module, selected, digest, published, {pair})
         _loaded[stage] = result
         return result
+
+
+def require_desktop_hx_capability(
+    *,
+    preparation_path: str | Path | None = None,
+    solver_path: str | Path | None = None,
+    result_path: str | Path | None = None,
+) -> dict[str, int]:
+    """Verify that loaded preparation, solver, and result extensions support desktop_hx_v1."""
+    paths = {
+        'preparation': preparation_path,
+        'solver': solver_path,
+        'result': result_path,
+    }
+    versions: dict[str, int] = {}
+    for stage, path in paths.items():
+        loaded = load(stage, path)
+        actual = getattr(loaded.module, 'A1_INTERFACE_VERSION', None)
+        if actual != A1_INTERFACE_VERSION:
+            raise RuntimeError(
+                f'native {stage} extension at {loaded.path} lacks desktop_hx_v1 capability '
+                f'(A1_INTERFACE_VERSION={actual!r}, expected {A1_INTERFACE_VERSION}); '
+                'rebuild or reinstall the matching native libraries'
+            )
+        versions[stage] = int(actual)
+    return versions
+
+
+def require_phase_capability(geometry_path: str | Path | None = None) -> int:
+    """Verify that the loaded geometry extension supports Route 2 phase and QC kernels."""
+    loaded = load('geometry', geometry_path)
+    actual = getattr(loaded.module, 'PHASE_INTERFACE_VERSION', None)
+    if actual != PHASE_INTERFACE_VERSION:
+        raise RuntimeError(
+            f'native geometry extension at {loaded.path} lacks Route 2 phase capability '
+            f'(PHASE_INTERFACE_VERSION={actual!r}, expected {PHASE_INTERFACE_VERSION}); '
+            'rebuild or reinstall the matching native libraries'
+        )
+    missing = [name for name in _PHASE_REQUIRED_SYMBOLS if not callable(getattr(loaded.module, name, None))]
+    if missing:
+        raise RuntimeError(
+            f'native geometry extension at {loaded.path} is missing required Route 2 symbols: '
+            f'{", ".join(missing)}'
+        )
+    return int(actual)
