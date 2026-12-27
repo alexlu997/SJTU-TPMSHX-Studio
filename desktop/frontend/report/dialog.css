@@ -6,15 +6,15 @@
   .rp-modal .rp-form:has([data-base]) .rp-add-model {gap:6px}
 }
 .rp-modal[open] {display:flex;flex-direction:column}
-.rp-settings-tabs {display:inline-flex;align-items:center;gap:2px;margin-left:10px;padding:3px;border-radius:8px;background:var(--surface-muted)}
-.rp-settings-tabs button {height:26px;padding:0 10px;font-size:12.5px;border-radius:6px;color:var(--text-secondary)}
-.rp-settings-tabs button[aria-selected=true] {background:var(--surface-input);color:var(--accent-focus);box-shadow:var(--shadow-panel);border-color:var(--border-panel);font-weight:600}
+.rp-settings-tabs {display:inline-flex;align-items:center;gap:2px;margin-left:10px;padding:3px;border-radius:9px;background:var(--surface-muted)}
+.rp-settings-tabs button {height:26px;padding:0 11px;font-size:12.5px;border-radius:7px;color:var(--text-muted);font-weight:500}
+.rp-settings-tabs button[aria-selected=true] {background:var(--surface-input);color:var(--text-primary);box-shadow:var(--shadow-pill);border-color:transparent;font-weight:600}
 .rp-modal .rp-scroll {overflow:auto;scrollbar-width:thin}
 .rp-providers {max-height:134px;overflow-y:auto;scrollbar-width:thin}
 .rp-providers>div,.rp-secret,.rp-model-row,.rp-model-actions,.rp-add-model>div {display:flex;align-items:center;gap:6px}
-.rp-providers>div {border-radius:7px;padding-inline:3px}
-.rp-providers .rp-picked {background:#ecf3ff}
-.rp-providers button[data-provider] {height:35px;flex:1;min-width:0;justify-content:start;gap:9px;color:var(--accent-focus)}
+.rp-providers>div {border-radius:8px;padding-inline:4px}
+.rp-providers .rp-picked {background:var(--surface-muted)}
+.rp-providers button[data-provider] {height:35px;flex:1;min-width:0;justify-content:start;gap:9px;color:var(--text-primary)}
 .rp-providers [data-provider] strong {overflow:hidden;text-overflow:ellipsis;color:var(--text-primary)}
 .rp-providers small {font-weight:500}
 .rp-providers [data-health-key] {display:flex;gap:6px;align-items:center;margin-left:auto;color:var(--text-secondary);font-size:12px}
@@ -52,10 +52,10 @@
 .rp-effort-edit {display:grid;grid-template-columns:72px minmax(0,1fr);align-items:start;gap:0;color:var(--text-secondary)}
 .rp-effort-edit>span {line-height:30px}
 .rp-effort-edit-col {display:grid;gap:5px;min-width:0}
-.rp-effort-segs {display:flex;flex-wrap:wrap;gap:3px;padding:3px;border-radius:var(--radius-control);background:var(--surface-muted);border:1px solid var(--border-divider)}
-.rp-effort-segs button {flex:1;min-width:52px;height:26px;padding:0 8px;font-size:12px;color:var(--text-secondary);border-radius:5px}
-.rp-effort-segs button[data-natural-default=true] {border-color:var(--border-panel);background:rgba(255,255,255,.7);color:var(--text-primary)}
-.rp-effort-segs button[aria-pressed=true] {background:var(--surface-input);color:var(--accent-focus);border-color:var(--border-panel);box-shadow:var(--shadow-panel);font-weight:600}
+.rp-effort-segs {display:flex;flex-wrap:wrap;gap:3px;padding:3px;border-radius:8px;background:var(--surface-muted);border:none}
+.rp-effort-segs button {flex:1;min-width:52px;height:26px;padding:0 8px;font-size:12px;color:var(--text-muted);border-radius:6px}
+.rp-effort-segs button[data-natural-default=true] {border-color:transparent;background:rgba(255,255,255,.55);color:var(--text-primary)}
+.rp-effort-segs button[aria-pressed=true] {background:var(--surface-input);color:var(--text-primary);border-color:transparent;box-shadow:var(--shadow-pill);font-weight:600}
 .rp-effort-edit-meta {display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px}
 .rp-effort-edit-meta small {color:var(--text-muted);font-size:11.5px}
 .rp-effort-edit-meta button {height:24px;padding:0 6px;font-size:11.5px;color:var(--accent-focus)}

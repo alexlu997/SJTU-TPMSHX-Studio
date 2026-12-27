@@ -34,8 +34,8 @@
   inset: 0;
   isolation: isolate;
   border-radius: 10px;
-  background: linear-gradient(180deg, #f3f6fb 0%, #dce6f2 100%);
-  box-shadow: inset 0 0 0 1px #cfdbe9;
+  background: linear-gradient(180deg, #f8f9fb 0%, #eaecf1 100%);
+  box-shadow: inset 0 0 0 1px #e2e4ea;
   overflow: hidden;
 }
 .surface canvas {
@@ -67,14 +67,14 @@
   bottom: 10px;
   left: 50%;
   transform: translateX(-50%);
-  background: #fffffff2;
+  background: rgba(255, 255, 255, 0.94);
   border: 1px solid var(--border-panel);
   box-shadow: var(--shadow-panel);
-  border-radius: 8px;
-  padding: 3px 10px 3px 3px;
+  border-radius: 10px;
+  padding: 4px 10px 4px 4px;
   font-size: 12px;
 }
-.clip-controls input {accent-color: var(--accent-main); width: clamp(90px, 22cqw, 190px); margin: 0;}
+.clip-controls input {accent-color: var(--ink-primary); width: clamp(90px, 22cqw, 190px); margin: 0;}
 .clip-controls output {width: 82px; font: 12px var(--font-mono); text-align: right;}
 .scene-status {
   text-align: center;
@@ -104,7 +104,7 @@
 .setup-guides > path {fill-opacity: .92; stroke: #ffffffd9; stroke-width: 1.5; paint-order: stroke;}
 .setup-guides[hidden], .setup-guides [hidden], .port-leaders [hidden] {display: none;}
 .mesh-auto,.port-switch {display: inline-flex; align-items: center; gap: 3px; cursor: pointer;}
-.mesh-auto input,.port-switch input {accent-color: var(--accent-main);}
+.mesh-auto input,.port-switch input {accent-color: var(--ink-primary);}
 .gizmo {
   position: absolute;
   left: 12px;
