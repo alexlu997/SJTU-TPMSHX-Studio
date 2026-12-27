@@ -229,13 +229,10 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       const jobs=project(next.events).flatMap(b=>b.kind==='binding'?[b.binding.job_id]:[])
       if(jobs.length)setOwners(all=>new Map([...all,...jobs.map(job=>[job,next!.id] as const)]))
       const svc=overrideService??serviceRef.current??data?.services.find(p=>p.service.provider_id===data.active)?.service
-      setContextStats(undefined)
-      void loadStats(next,svc).then(stats=>{
-        if(n===count.current){
-          setContextStats(stats)
-          setMemoryWarning(stats.memory_warning??'')
-        }
-      }).catch(()=>{})
+      const stats=await loadStats(next,svc).catch(()=>undefined)
+      if(n!==count.current)return
+      setContextStats(stats)
+      if(stats)setMemoryWarning(stats.memory_warning??'')
     }else setContextStats(undefined)
     if(n!==count.current)return
     docIdRef.current=next?.id

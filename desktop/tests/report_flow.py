@@ -162,7 +162,7 @@ def configure(ui, report):
     assert ui.js("getComputedStyle(q('.rp-composer')).outlineWidth==='2px'")
     assert ui.js("q('h1')&&q('.rp-refer select').disabled&&q('.rp-refer').title==='完成计算后可引用'")
     assert ui.js("getComputedStyle(q('[data-send]')).borderTopColor==='rgba(0, 0, 0, 0)'")
-    assert ui.js("text('.rp-examples button').includes('空气 2D')&&text('.rp-examples').includes('上海 2D 空气–水换热算例')")
+    assert ui.js("!q('.rp-examples')")
     contrast(ui, report, 'placeholder', '[data-prompt]', '::placeholder')
     snap(ui, report, '01-report-home-1300')
     modal(ui)
@@ -189,6 +189,7 @@ def configure(ui, report):
         ui.until(f"q('[data-switch-model=\"deepseek:{model}\"]')")
         ui.js(f"q('[data-switch-model=\"deepseek:{model}\"]').click()")
         ui.until(ROOM+f"&&text('[data-model-pill]').includes('{model}')")
+    assert ui.js("text('.rp-examples button').includes('空气 2D')&&text('.rp-examples').includes('上海 2D 空气–水换热算例')")
     assert ui.js("window.transfers") == 4
     report.update(masked=True, keySubmissions=4, rotated=True, deleted=True, customApis=2, modelSelection=True)
     audit(ui, report, [*FAKES, HIDDEN])

@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
 import {call,connection,historyFind} from '../bridge'
-import {appendPage,empty,type Entry,type Listing,type Page,type Visibility} from './historyState'
+import {appendPage,empty,upsertEntry,type Entry,type Listing,type Page,type Visibility} from './historyState'
 
 export function useHistory(generation?:number) {
   const [list,setList]=useState<Listing>(empty)
@@ -63,6 +63,9 @@ export function useHistory(generation?:number) {
     const page=await refresh(resumed?.hidden?'hidden':'visible',false,resumed?.root_job_id)
     return page?.items.find(item=>resumed?item.root_job_id===resumed.root_job_id:item.job_id===jobId)
   }
-  return {list,error,loading,undo,setUndo,refresh,locate}
+  function present(row:Entry) {
+    setList(current=>upsertEntry(current,row))
+  }
+  return {list,error,loading,undo,setUndo,refresh,locate,present}
 }
 export type HistoryState=ReturnType<typeof useHistory>

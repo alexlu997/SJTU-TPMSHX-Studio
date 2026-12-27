@@ -516,16 +516,19 @@ function App() {
           }
           missing();refresh();return
         }
+        rail.present(entry)
         if(resumed)await display(entry)
         else await display(entry,{entry,number:entry.number,label:entry.label,job:s,topology:entry.topology,grid:grid!,
           config:snapshot!.config,resolved:snapshot!.resolved})
         if(current===epoch.current)refresh()
       } else if(resumed&&entry?.state==='paused'){
+        rail.present(entry)
         refresh()
         if(s.resumeFailed)setErr(s.state==='cancelled'?'已取消续算，原暂停点已保留。':'续算未完成，原暂停点已保留。请核查后重试。')
         if(narrow)setDrawer('right')
         await checkResume(entry)
       } else if (s.state === 'paused') {
+        if(entry)rail.present(entry)
         refresh()
         setOrigin(entry)
         setMsg('已暂停 · 可恢复')

@@ -311,12 +311,14 @@ def check_reset_drawer(ui):
 
 def check_bar(ui):
     row = ui.js("""(()=>{
-      const bar=q('header'), height=innerWidth<1120?46:48
+      const bar=q('header'), height=48
       const rect=e=>{const b=e.getBoundingClientRect();return [b.x,b.y,b.width,b.height]}
       const logo=q('.app-identity b'), brand=logo.getBoundingClientRect()
-      if(logo.textContent!=='SJTU-TPMSHX'||logo.getClientRects().length!==1||
+      if(logo.textContent!=='SJTU-TPMSHX')throw Error('Brand text mismatch')
+      if(innerWidth>=1120&&(logo.getClientRects().length!==1||
          brand.right>q('.mode-switch').getBoundingClientRect().left+.1||brand.height>30||
-         logo.scrollWidth>logo.clientWidth+1)throw Error('Brand does not fit')
+         logo.scrollWidth>logo.clientWidth+1))throw Error('Brand does not fit')
+      if(innerWidth<1120&&logo.getClientRects().length!==0)throw Error('Brand should collapse below 1120px')
       const items=[...bar.children].filter(e=>e.offsetWidth>0)
       const bad=items.filter((e,i)=>{
         const r=e.getBoundingClientRect()
@@ -329,7 +331,7 @@ def check_bar(ui):
         bad:[...bad,...clipped].map(e=>e.outerHTML.slice(0,140)),
         marks:['.brand','.app-identity b','[data-mode=report]','[data-mode=workbench]'].map(s=>rect(q(s)))}
     })()""")
-    assert row['height'] == (46 if row['width'] < 1120 else 48), row
+    assert row['height'] == 48, row
     assert row['overflow'] == 0 and not row['bad'] and row['marks'][0][2:] == [28, 28], row
     return row
 

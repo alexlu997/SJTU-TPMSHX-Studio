@@ -197,7 +197,7 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
     if(['submitted','running'].includes(job.state))status.set(owner,'计算中')
   }
   const sidebar=<ThreadList status={status} homeDraft={!!current&&flow.homeDraft} items={items} busy={busy||!session} id={current?.id}
-    memoryActive={memoryActive} openSettings={()=>settings('models')}
+    memoryActive={memoryActive} openSettings={active?()=>settings('models'):undefined}
     act={(kind,row)=>{
     if(kind==='create'||kind==='open'||kind==='home')showRail(false)
     enqueue([]);void act(kind,row)

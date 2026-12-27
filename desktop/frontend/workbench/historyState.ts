@@ -22,6 +22,16 @@ export function appendPage(list:Listing, page:Page, cursor:string) {
   return {...list,...page,items:[...rows.values()].sort((a,b)=>b.number-a.number)}
 }
 
+export function upsertEntry(list:Listing, row:Entry):Listing {
+  if((list.visibility==='hidden')!==row.hidden) return list
+  const existing = list.items.find(item=>item.root_job_id===row.root_job_id)
+  if(existing && row.row_version<existing.row_version) return list
+  const items = existing
+    ? list.items.map(item=>item.root_job_id===row.root_job_id ? row : item)
+    : [row,...list.items].sort((a,b)=>b.number-a.number)
+  return {...list,items,total:existing ? list.total : list.total+1}
+}
+
 export function sameEntry(a:Entry, b?:Entry) {
   return a.job_id===b?.job_id && a.root_job_id===b.root_job_id && a.row_version===b.row_version
 }
