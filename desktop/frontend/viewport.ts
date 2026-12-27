@@ -92,7 +92,10 @@ export function viewport(target:HTMLDivElement,grid:SurfaceGrid,onHit:(hit?:T.In
   }
   function render(){
     if(pending!==undefined){cancelAnimationFrame(pending);pending=undefined}
-    if(!ticket.live()||r!==renderer||!w||!h)return false
+    if(!ticket.live()||r!==renderer)return false
+    // Sync viewport geometry before drawing if siblings resized the frame ahead of ResizeObserver.
+    if(target.clientWidth!==w||target.clientHeight!==h){if(!syncSize())return false}
+    if(!w||!h)return false
     shadow.visible=data.children.length>0
     r!.render(scene,camera)
     axes.draw(camera)
@@ -129,9 +132,9 @@ export function viewport(target:HTMLDivElement,grid:SurfaceGrid,onHit:(hit?:T.In
     const fullWidth=parseFloat(getComputedStyle(overlays[scaleIndex]).getPropertyValue('--physical-scale'))
     return Math.min(left,right-fullWidth-10)-w/2-10
   }
-  function resize(){
+  function syncSize(){
     w=target.clientWidth;h=target.clientHeight
-    if(!w||!h)return
+    if(!w||!h)return false
     // Leave room for the legend without shrinking the model to a sliver on narrow screens.
     const offset=f?Math.max(0,(720-w)/4):0,clearance=measure()+offset
     const radius=diag*Math.max(.64,.64*h/w,h/(4*clearance))
@@ -141,7 +144,10 @@ export function viewport(target:HTMLDivElement,grid:SurfaceGrid,onHit:(hit?:T.In
     if(r!.getPixelRatio()!==dpr)r!.setPixelRatio(dpr)
     camera.updateProjectionMatrix()
     if(canvas.width!==Math.floor(w*dpr)||canvas.height!==Math.floor(h*dpr)||canvas.style.width!==w+'px')r!.setSize(w,h)
-    schedule()
+    return true
+  }
+  function resize(){
+    if(syncSize())schedule()
   }
   const unobserve=observeSize(target,resize)
   // Recheck overlays when a modal drawer or a breakpoint changes the layout.
@@ -190,6 +196,7 @@ export function viewport(target:HTMLDivElement,grid:SurfaceGrid,onHit:(hit?:T.In
     return r.info.render.triangles
   }
   function capture(){
+    if(target.clientWidth!==w||target.clientHeight!==h)syncSize()
     if(!r||!ticket.live()||r!==renderer||!w||!h||r.getContext().isContextLost())throw Error('三维画布不可用')
     const image=document.createElement('canvas')
     const scale=Math.min(2,2400/w,1800/h)
