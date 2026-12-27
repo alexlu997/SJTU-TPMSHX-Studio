@@ -11,6 +11,9 @@
 #include <vector>
 
 namespace tpmshx::preparation {
+// Return the inertial factor. The desktop policy keeps K unchanged.
+double resolve_hx_v1(std::uint32_t topology,std::uint32_t fluid,double cell_mm,double wall_mm);
+
 
 struct DfPair { double K, cF; };
 using DfPressure = tpmshx_preparation_df_pressure_v1;

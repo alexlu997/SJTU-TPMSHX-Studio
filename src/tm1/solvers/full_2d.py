@@ -45,6 +45,8 @@ def _plain_zone(zone):
     return all(isinstance(row, dict) and req <= row.keys() <= req | opt for row in zone['zones'])
 
 def saved_inputs(case, shape, *, port_windows_fit, checked_geometry=False, packing=nullcontext):
+    from tm1.data_types.persistence_validation import validate_forchheimer_scale_field
+    validate_forchheimer_scale_field(case,shape)
     cfg = dict(case.parameters)
     if not checked_geometry: validate_thermal_geometry(cfg['thermal_geometry'], shape)
     if set(cfg['flow_inputs']) != {'A', 'B'}: raise ValueError('prepared flow inputs require both physical sides')
@@ -243,6 +245,9 @@ def _capture_result(case, stage_fields, native, application, diags, *, audit, fa
         **{k: native[k] for k in ('input_resolution', 'property_sampling') if k in native},
         reporting_reference={k: diags[k] for k in ('Q_total', 'dP_A', 'dP_B', 'T_out_A_K', 'T_out_B_K')})
     metadata['execution_record'] = execution_record('cpp', backend_version, metadata, roles=case.metadata['model_roles'], **facts)
+    if case.parameters.get('desktop_hx_v1'):
+        from tm1.preprocess.desktop_hx import record_solution
+        record_solution(metadata)
     return FieldResult(
         result_id=str(uuid4()), case_id=case.case_id, backend_id='cpp', backend_version=backend_version,
         grid=case.grid, fields=fields, field_metadata=field_metadata, model_refs=case.model_refs,
@@ -265,6 +270,12 @@ def run_case(case, control=RunControl(), *, resume_state=None, checkpoint=None, 
         driver = full_2d_stage.StageDriver(control.native_library, table_directory=control.native_table_directory)
     except Exception:
         execution_grid(case); raise
+    if case.parameters.get('desktop_hx_v1'):
+        from tm1.preprocess.desktop_hx import require_capability, bind_continuation
+        require_capability(driver.module)
+        resume_state, checkpoint = bind_continuation(case, resume_state, checkpoint)
+    elif resume_state is not None and 'desktop_hx_v1' in resume_state:
+        raise ValueError('incompatible desktop HX checkpoint')
     checked = driver.mesh_shape(case)
     cfg, prepared, experiment_spec = saved_inputs(
         case, execution_grid(case, checked), checked_geometry=checked is not None,

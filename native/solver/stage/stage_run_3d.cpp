@@ -5,6 +5,8 @@
 #include "stage/buffer_checks.hpp"
 #include "thermal/enthalpy_c_views.hpp"
 #include "tpmshx/grid.hpp"
+#include "tpmshx/preparation_df.hpp"
+#include "tpmshx/full_3d.hpp"
 #include "tpmshx/model_coefficients.hpp"
 #include "tpmshx/simple_convergence.hpp"
 
@@ -77,6 +79,34 @@ void validate_saved_3d(const SavedVolume& saved, VolumeInput& input) {
     for (size_t s = 0; s < 2; ++s) {
         const auto& axes = saved.axes[s]; auto& side = input.sides[s];
         side.sco2_nusselt_multiplier = saved.sco2_nu.mode ? saved.sco2_nu.alpha[input.topology] : 1.;
+        if (input.desktop_hx_v1) {
+            const auto field=side.forchheimer_scale_field;
+            std::size_t expected=0;
+            std::array<std::size_t,3> dims{input.shape[0],input.shape[1],input.shape[2]};
+            while (input.spatial && *std::min_element(dims.begin(),dims.end())/2>=bootstrap_min_coarse_axis) {
+                for (auto& n:dims) n/=2;
+                const auto size=dims[0]*dims[1]*dims[2];
+                expected+=3*size;
+                if (size<=bootstrap_auto_cell_threshold) break;
+            }
+            if (input.hx_bootstrap[s].size!=expected)
+                throw std::invalid_argument("incorrect desktop HX startup field size");
+            for (size_t k=0;k<expected;++k) {
+                const auto v=input.hx_bootstrap[s].data[k];
+                if (!(v>0. && std::isfinite(v))) throw std::invalid_argument("invalid desktop HX startup field");
+            }
+            if (saved.df_mode!=1 || !saved.sco2_nu.mode || !input.solve_b || side.permeability_scale!=1.
+                || input.sampled_cell.size!=cells || input.sampled_wall.size!=cells
+                || input.hx_area[s].size!=cells || input.hx_diameter[s].size!=cells
+                || field.size!=(input.spatial?cells:0) || !(side.inlet_velocity>0. && std::isfinite(side.inlet_velocity)))
+                throw std::invalid_argument("inconsistent desktop HX volume model");
+            for (size_t i=0;i<cells;++i) {
+                const double scale=preparation::resolve_hx_v1(input.topology,side.fluid,
+                    input.sampled_cell.data[i],input.sampled_wall.data[i]);
+                if (scale!=(field.size?field.data[i]:side.forchheimer_scale))
+                    throw std::invalid_argument("invalid desktop HX volume inertial scale");
+            }
+        }
         const auto label = std::string("prepared fluid ") + (s ? "B" : "A");
         const auto direction = axes.port.direction;
         flag(axes.port.active);

@@ -200,6 +200,33 @@ def _verify_screening(args, directory, control):
                  termination_reason='completed', elapsed_s=saved['elapsed_s'], provenance=saved['provenance'], verification_3d=result)
     return dict(state='completed', outputs=dict(record=str(path)), summary={}, error=None)
 
+def full_3d_candidates(cases, template_config, envelopes_m, *, arrangement, control):
+    """Keep the cell field and offset. Only vary the three envelope lengths."""
+    from tm1.data_types.compute_config import ComputeConfig
+    from tm1.preprocess.quick_design import candidate_drag_basis, resolve_study_drag_basis
+    from tm1.preprocess.desktop_hx import _digest
+    fixed = ComputeConfig.from_dict(template_config)
+    if not fixed.is_3d or not fixed.flags.desktop_hx_v1 or not envelopes_m:
+        raise ValueError('full_3d requires an explicit 3D desktop HX template and candidate envelopes')
+    ge = fixed.geometry
+    cell = (ge.tpms, ge.L_cell_mm, ge.t_wall_mm)
+    study = resolve_study_drag_basis(cases, [cell], df_mode='experimental')
+    if study.get('policy_id') != 'desktop_hx_v1':
+        raise ValueError('full_3d requires desktop HX conditions')
+    designs = []
+    for lengths in envelopes_m:
+        control.check_cancelled()
+        if len(lengths) != 3 or not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in lengths):
+            raise ValueError('full_3d requires three positive finite envelope lengths in m')
+        length, span, height = lengths
+        candidate = Design(True, *cell, span, length, arrangement, math.prod(lengths), height=height)
+        candidate.fixed_template = fixed.to_dict()
+        candidate.drag_basis = candidate_drag_basis(cases, *cell, study, field=fixed.zones.enabled)
+        candidate.drag_basis.update(evaluation='full_3d', template_sha256=_digest(candidate.fixed_template))
+        designs.append(candidate)
+    return designs
+
+
 def search(args, context):
     from . import record
     from .cases import load_cases
@@ -234,8 +261,36 @@ def search(args, context):
             from .verify_3d import _validate_unique_case_ids
             _validate_unique_case_ids(cases)
         control.check_cancelled()
-        designs, best = run_design(cases, **_arguments(args), control=control, completed=designs, provenance=provenance, **callbacks)
-        verification = _run_verification_3d(designs, cases, args, control)
+        if args.get('evaluation') == 'full_3d':
+            designs = full_3d_candidates(cases, args['template_config'], args['envelopes_m'],
+                                         arrangement=args['arrangement'], control=control)
+            spec = dict(args.get('verify_3d') or {}, enabled=True, top_k=len(designs), df_mode='experimental')
+            if 'selected_index' in spec or args.get('refine'):
+                raise ValueError('full_3d evaluates all supplied envelopes without L/t refinement')
+            from .verify_3d import fixed_port_template, normalize_port_template
+            ports = spec.get('port_template', args.get('port_template'))
+            spec['port_template'] = (normalize_port_template(ports) if ports is not None else
+                                     fixed_port_template(designs[0].fixed_template))
+            for candidate in designs:
+                candidate.drag_basis['port_template'] = spec['port_template']
+            verification = _run_verification_3d(designs, cases, dict(args, verify_3d=spec), control,
+                artifact_dir=directory / 'fields' if output_dir else None)
+            for item in verification['candidates']:
+                candidate = next(d for d in designs if (d.Lx, d.s, d.height) ==
+                                 (item['Lx_m'], item['s_m'], item['height_m']))
+                candidate.feasible = item['coarse_summary']['exploration_eligible']
+                candidate.weight = item['weight_kg']
+                values = [row.get('metrics') or {} for row in item['coarse_conditions']]
+                for attr, key in (('dP_hot_max','dP_hot_frac'), ('dP_cold_max','dP_cold_frac'),
+                                  ('T_out_hot_max','T_out_hot_K')):
+                    setattr(candidate, attr, max((v[key] for v in values if v.get(key) is not None),default=None))
+                candidate.Re_hot_max = candidate.Re_cold_max = None
+            best = min((d for d in designs if d.feasible), key=lambda d: d.V, default=None)
+        else:
+            if args.get('evaluation', 'quick') != 'quick' or 'template_config' in args:
+                raise ValueError('use evaluation=full_3d to preserve a field or offset')
+            designs, best = run_design(cases, **_arguments(args), control=control, completed=designs, provenance=provenance, **callbacks)
+            verification = _run_verification_3d(designs, cases, args, control)
     except CancelledError as stopped:
         context.cause, state = stopped, 'cancelled'
     except Exception as failure:

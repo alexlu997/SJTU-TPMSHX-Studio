@@ -19,6 +19,7 @@ struct PlaneSide {
 };
 
 struct PlaneConfig {
+    tpmshx_model_h_array_v1 hx_porosity[2]{},hx_area[2]{},hx_diameter[2]{};
     uint32_t topology,thermal_mode,asymmetric,have_solid_seed,pressure_shooting,spatial_geometry;
     PlaneSide sides[2];
     double reference_cell_length,reference_porosity,split_a,sco2_nu_multiplier,solid_seed;

@@ -29,8 +29,39 @@ def _side_drag(fluid, scale_f, campaign, scope, geom_transfer):
     return dict(fluid=fluid, scale_K=1.0, scale_F=float(scale_f), campaign=str(campaign),
                 scope=str(scope), geometry_transfer=bool(geom_transfer))
 
+def desktop_cases(cases, df_mode):
+    selected = {getattr(case, 'desktop_hx_v1', False) for case in cases}
+    if True in selected and (len(selected) != 1 or df_mode != 'experimental'):
+        raise ValueError('desktop_hx_v1 requires one experimental policy for all conditions')
+    return True in selected
+
+
+def _desktop_sides(topo, fluids, length, wall, *, field=False):
+    from tm1.cpp_interface._native_df import resolve_hx_v1
+    from tm1.preprocess.desktop_hx import drag_basis
+    result = {}
+    for side, fluid in zip('AB', fluids, strict=True):
+        signature = drag_basis(topo, fluid, side)
+        if field:
+            result[side] = dict(fluid=fluid, campaign=signature['campaign'], scope='HX-effective',
+                                scale_F_mode='field', drag_basis=signature, pressure_multiplier_applied=False)
+            continue
+        scale = resolve_hx_v1(topo, fluid, length, wall).item()
+        row = _side_drag(fluid, scale, signature['campaign'], 'HX-effective',
+                         not (length == 7. and wall == .6))
+        result[side] = dict(row, drag_basis=signature, pressure_multiplier_applied=False)
+    return result
+
+
 def resolve_study_drag_basis(cases, combos, df_mode: str = 'cfd_smooth') -> dict:
     _df_mode_code(df_mode)
+    if desktop_cases(cases, df_mode):
+        from tm1.preprocess.desktop_hx import POLICY, drag_basis
+        groups = {topo: {str(case.case): {s: drag_basis(topo, fluid, s)
+                  for s, fluid in zip('AB', (case.hot_fluid, case.cold_fluid))}
+                  for case in cases} for topo, _, _ in combos}
+        return dict(_basis(df_mode, df_mode, refine_bounds=((4., 8.), (.3, .6))),
+                    policy_id=POLICY, groups=groups)
     if df_mode == 'cfd_smooth': return _basis('cfd_smooth', 'cfd_smooth')
     fluid_pairs = list(dict.fromkeys((_fluid_name(c.hot_fluid), _fluid_name(c.cold_fluid)) for c in cases))
     side_keys, sample_sides, unsupported = {'A': {}, 'B': {}}, {'A': None, 'B': None}, []
@@ -63,7 +94,15 @@ def resolve_study_drag_basis(cases, combos, df_mode: str = 'cfd_smooth') -> dict
             hx_l, hx_t = df_params['hx']['geometry_mm']
             l_lo = l_hi = float(hx_l); t_lo = t_hi = float(hx_t)
     return _basis('experimental', 'experimental', False, '', sample_sides, ((l_lo, l_hi), (t_lo, t_hi)))
-def candidate_drag_basis(cases, topo: str, l_mm: float, t_mm: float, study_basis: dict | None) -> dict | None:
+def candidate_drag_basis(cases, topo: str, l_mm: float, t_mm: float, study_basis: dict | None, *, field=False) -> dict | None:
+    if desktop_cases(cases, (study_basis or {}).get('effective_df_mode')):
+        conditions = {str(c.case): _desktop_sides(topo, (c.hot_fluid, c.cold_fluid), l_mm, t_mm, field=field) for c in cases}
+        expected = {key: {s: row[s]['drag_basis'] for s in 'AB'} for key, row in conditions.items()}
+        if (study_basis.get('policy_id') != 'desktop_hx_v1' or study_basis.get('stayed_smooth')
+                or study_basis.get('groups', {}).get(topo) != expected):
+            raise ValueError('inconsistent desktop HX study basis')
+        return dict(_basis('experimental', 'experimental', sides=conditions[str(cases[0].case)]),
+                    policy_id='desktop_hx_v1', conditions=conditions)
     if study_basis is None or study_basis.get('requested_df_mode', 'cfd_smooth') == 'cfd_smooth': return None
     record = {k: v for k, v in study_basis.items() if k != 'refine_bounds'}
     if study_basis.get('stayed_smooth') or study_basis.get('effective_df_mode') != 'experimental': return record
@@ -74,6 +113,12 @@ def candidate_drag_basis(cases, topo: str, l_mm: float, t_mm: float, study_basis
 def _format_drag_basis(state) -> dict | None:
     if state.df_mode == 'cfd_smooth' or (raw := getattr(state, 'drag_info', None)) is None: return None
     raw_sides, stayed_smooth, reason = raw
+    if desktop_cases([state.case], state.df_mode):
+        sides = _desktop_sides(state.topo, state.fluids, state.l, state.t)
+        if stayed_smooth or any(sides[s]['scale_F'] != row[0] or row[1] != 'desktop_hx_v1'
+                                 for s, row in zip('AB', raw_sides, strict=True)):
+            raise ValueError('inconsistent Quick Design drag')
+        return dict(_basis('experimental', 'experimental', sides=sides), policy_id='desktop_hx_v1')
     return dict(requested_df_mode='experimental', effective_df_mode='cfd_smooth' if stayed_smooth else 'experimental',
                 stayed_smooth=bool(stayed_smooth), reason=str(reason),
                 sides={s: _side_drag(fl, *entry) for s, fl, entry in zip(('A', 'B'), state.fluids, raw_sides)})
@@ -124,6 +169,7 @@ def _check_warm_start(ta, tb, ts):
 def _state(case, topo, l, t, s, length, arrangement, height, *, init, conductivity, prop_model,
            tolerance, df_options, full, df_mode='cfd_smooth'):
     df_mode_code = _df_mode_code(df_mode)
+    desktop_cases([case], df_mode)
     if topo not in tpms_geometry.TOPOLOGIES: raise ValueError(f"tpms_type must be 'Diamond' or 'Gyroid', got '{topo}'")
     for value in (l, t):
         reject_boolean(value)
@@ -165,6 +211,8 @@ def prepare_values(case, topo, l, t, s, Lx, arrangement='cross', *, init=None, k
     state.units = output.cell_length_m, output.wall_thickness_m
     state.geometry = dict(A_0=np.float64(output.area_density_per_m), D_h=np.float64(output.hydraulic_diameter_m))
     state.config, state.environment = asdict(case), capture_environment()
+    if not state.config.get("desktop_hx_v1"):
+        state.config.pop("desktop_hx_v1", None)
     state.operating = {n: getattr(case, n) for n in ('hot_fluid', 'cold_fluid', 'T_in_h', 'T_in_c', 'P_in_h', 'P_in_c', 'mdot_h', 'mdot_c')}
     state.model_refs = (ModelRef('quick_design', MODEL_VERSIONS['quick_design']),
                         ModelRef('fluid', MODEL_VERSIONS['fluid'], {'fluid': case.hot_fluid}),
@@ -188,6 +236,12 @@ def prepare_quick_design(case, topo, l, t, s, Lx, arrangement='cross', *, case_i
         df_options=state.df_options, _environment=state.environment,
         inlet_pressure_fractions=dict(zip(('A', 'B'), fractions)),
         **({'df_mode': df_mode, 'drag_basis': drag_basis} if drag_basis is not None else {}))
+    if state.config.get('desktop_hx_v1'):
+        from tm1.preprocess.desktop_hx import sco2_effective_nu_config
+        if drag_basis is None:
+            raise ValueError('missing Quick Design evidence')
+        params.update(quick_desktop_hx_v1=True, L_cell_mm=float(state.l), t_wall_mm=float(state.t),
+                      sco2_nu=asdict(sco2_effective_nu_config()))
     return CaseData(
         case_id=case_id, config_snapshot=state.config, grid=grid, design_fields=fields,
         parameters=params, model_refs=state.model_refs,

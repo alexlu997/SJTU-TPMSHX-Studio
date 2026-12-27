@@ -47,9 +47,9 @@ def _saved_case(case):
             raise ValueError(f'prepared {axis} grid disagrees with physical extent')
     return shape, p, op, widths, fixed
 
-def _record_pass(records):
+def _record_pass(records, desktop=False):
     for key, sample in records.items():
-        if key[:2] == ('nu', 'sco2'):
+        if not desktop and key[:2] == ('nu', 'sco2'):
             from tm1.physical_models.nu_correlations import record_quick_sco2_pr_notice
             record_quick_sco2_pr_notice()
         record_sample(key, sample)
@@ -81,6 +81,21 @@ def run_case(case, control):
         raise ValueError('cpp requires RunControl.native_library for this host')
     solver = QuickSolver(control.native_library)
     shape, p, op, widths, fixed = _saved_case(case)
+    desktop = p.get('quick_desktop_hx_v1', False)
+    if desktop != case.config_snapshot.get('desktop_hx_v1', False):
+        raise ValueError('invalid Quick Design policy')
+    if desktop:
+        from dataclasses import asdict
+        from tm1.preprocess.quick_design import _desktop_sides
+        from tm1.preprocess.desktop_hx import sco2_effective_nu_config
+        expected = _desktop_sides(p['topology'], (op.hot_fluid, op.cold_fluid),
+                                  p['L_cell_mm'], p['t_wall_mm'])
+        basis = p['drag_basis']
+        if (p['L_cell_m'] != p['L_cell_mm']/1000. or p['t_wall_m'] != p['t_wall_mm']/1000.
+                or p['df_mode'] != 'experimental' or basis.get('policy_id') != 'desktop_hx_v1'
+                or basis['effective_df_mode'] != 'experimental' or basis['stayed_smooth']
+                or basis['sides'] != expected or p['sco2_nu'] != asdict(sco2_effective_nu_config())):
+            raise ValueError('invalid Quick Design drag or Nu basis')
     pass_ranges = []
     try:
         output = solver.run(
@@ -91,14 +106,18 @@ def run_case(case, control):
             range_output=lambda: pass_ranges if current_warnings() is not None else None)
     finally:
         for records in pass_ranges:
-            _record_pass(records)
+            _record_pass(records, desktop)
     if not pass_ranges:
         from tm1.physical_models.design_fluids import record_native_design_ranges
     pass_info = []
     for index, (native_pass, decision) in enumerate(zip(output.passes, output.decisions, strict=True)):
         pass_info.append(dict(converged=decision['converged'], iterations=native_pass.iterations,
                               residual=native_pass.residual, delegated_to_2d=decision['delegated_to_2d']))
-        if not pass_ranges:
+        if desktop:
+            pass_info[-1].update(property_state='inlet' if not index else 'mean',
+                sides={s: dict(T_K=row.evaluation_temperature, u_mps=row.speed, Pr=row.pr, Re=row.reynolds, h_v=row.hv)
+                       for s, row in zip('AB', native_pass.sides, strict=True)})
+        if not pass_ranges and not desktop:
             stage = 'design-inlet-pass' if index == 0 else 'design-mean-pass'
             for side, fluid, evidence in zip(('A', 'B'), (op.hot_fluid, op.cold_fluid), native_pass.sides):
                 with range_context(side=side, stage=stage, layout='scalar'):
@@ -106,7 +125,7 @@ def run_case(case, control):
     records = []
     for samples in output.ranges:
         for key, sample in samples.items():
-            if key[:2] == ('nu', 'sco2'):
+            if not desktop and key[:2] == ('nu', 'sco2'):
                 from tm1.physical_models.nu_correlations import DESIGN_NU_REFERENCE_STATES, record_quick_sco2_pr_notice
                 with warning_scope({}) as notices:
                     record_quick_sco2_pr_notice()
@@ -144,6 +163,10 @@ def field_result(case, fields, props_a, props_b, u_a, u_b, pass_info, *,
             diagnostic_records.append(stage_notice(notice['code'], message, 'quick_design', notice['stage'],
                 tuple(notice['source']), iterations=notice['iterations'],
                 residual=pass_info[-1]['residual'], stop=notice['stop'], **{'pass': notice['pass']}))
+    evidence = {}
+    if case.parameters.get('quick_desktop_hx_v1'):
+        from tm1.preprocess.desktop_hx import quick_evidence
+        evidence['calibration_evidence'] = quick_evidence(case.parameters, fields['Ta'].shape, pass_info)
     return FieldResult(
         result_id=result_id, case_id=case.case_id, backend_id=backend_id,
         backend_version='quick_design_v1', grid=case.grid, fields=fields,
@@ -155,9 +178,9 @@ def field_result(case, fields, props_a, props_b, u_a, u_b, pass_info, *,
                          (('A', op.mdot_h, op.T_in_h, props_a, u_a), ('B', op.mdot_c, op.T_in_c, props_b, u_b))},
         model_refs=case.model_refs,
         run_status=dict(execution='completed', converged=converged, screening=True,
-                        physical_validation='not_established', passes=pass_info),
+                        physical_validation='not_established', passes=pass_info, **evidence),
         metadata=dict(mode='quick_design', dimension=3, quantity_basis='total',
-                      model=case.metadata['model'], parameters=case.parameters,
+                      model=case.metadata['model'], parameters=case.parameters, **evidence,
                       **({'diagnostic_records': tuple(diagnostic_records)} if diagnostic_records is not None else {}),
                       **({'effective_settings': effective_settings} if effective_settings is not None else {}),
                       properties={'A': asdict(props_a), 'B': asdict(props_b)},

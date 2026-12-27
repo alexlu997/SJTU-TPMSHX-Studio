@@ -1,0 +1,11 @@
+{
+  "policy_id": "desktop_hx_v1",
+  "formula_version": "hx-ratio-inertia-v1",
+  "geometry_model": "normalized-porosity-coarea-192-512-tent10-v1",
+  "transfer_law": {"air": "normalized-clamped-specimen", "water": "fixed-hx", "sco2": "fixed-hx", "co2": "sco2-inertia-only"},
+  "campaign": {"water": "water-air-hx-7-6", "sco2": "sco2-hx-hot-ok-dp"},
+  "grid": {"air": [92, 14, 10], "sco2": [104, 24, 12]},
+  "cold_port_centres_m": [0.028, 0.154],
+  "size_rtol": 1e-9,
+  "measurement_index": null
+}

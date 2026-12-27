@@ -37,7 +37,7 @@ PortInput2D checked_port(PortInput2D port,const GridInput2D& grid,const std::str
 }
 
 void prepare_drag(const CaseInput2D& input,std::size_t index,DfPair base,PreparedSide2D& side,Records& records,
-                  const std::vector<DfPair>* local=nullptr,const PhysicalGrid2D* grid=nullptr) {
+                  const std::vector<DfPair>* local=nullptr,const PhysicalGrid2D* grid=nullptr,const HxFields* hx=nullptr) {
     auto& evidence=side.drag_evidence;
     const bool experimental=side.inlet.fluid!=Fluid::co2 && input.df_mode==1;
     const auto factors=drag_factors(input,side.inlet,index,records,evidence,local!=nullptr,"solver-row");
@@ -48,13 +48,15 @@ void prepare_drag(const CaseInput2D& input,std::size_t index,DfPair base,Prepare
     if (local) {
         const auto cross=side.cross_widths.size(),stream=side.stream_widths.size();
         std::vector<double> base_k(count(cross,stream)),base_f(base_k.size());
+        std::vector<double> scale_k(base_k.size(),factors.K),scale_f(base_f.size(),factors.cF);
         const auto direction=side.inlet.port.direction;
         for (std::size_t row=0;row<cross;++row) for (std::size_t column=0;column<stream;++column) {
             const auto physical=(direction==1 || direction==3)?stream-1-column:column;
             const auto source=direction<2?physical*grid->ny+row:row*grid->ny+physical;
+            if (hx) scale_f[row*stream+column]=hx->scale[index][source];
             base_k[row*stream+column]=(*local)[source].K;base_f[row*stream+column]=(*local)[source].cF;
         }
-        const std::vector<double> scale_k(base_k.size(),factors.K),scale_f(base_f.size(),factors.cF);
+
         side.permeability=df_apply_scale({base_k.data(),base_k.size()},{scale_k.data(),scale_k.size()},experimental);
         side.forchheimer=df_apply_scale({base_f.data(),base_f.size()},{scale_f.data(),scale_f.size()},experimental);
         const auto rows=df_row_means(cross,stream,{side.permeability.data(),side.permeability.size()},
@@ -67,7 +69,11 @@ void prepare_drag(const CaseInput2D& input,std::size_t index,DfPair base,Prepare
         evidence.applied_permeability=df_summary({side.permeability.data(),side.permeability.size()},side.permeability.size()==1);
         evidence.applied_forchheimer=df_summary({side.forchheimer.data(),side.forchheimer.size()},side.forchheimer.size()==1);
         evidence.scale_permeability=factors.K;evidence.scale_forchheimer=factors.cF;
-        if (experimental) {
+        if (hx) {
+            evidence.scale_forchheimer=1.;
+            evidence.scale_forchheimer_mode="field";
+            evidence.scale_forchheimer_summary=df_summary({scale_f.data(),scale_f.size()},false);
+        } else if (experimental) {
             evidence.geometry_application="continuous-field-extrapolation";
             evidence.reference_geometry_mm=std::array<double,2>{input.geometry.cell_length_mm,input.geometry.wall_thickness_mm};
             evidence.application_scope="Exploratory continuous L/t trend prediction using "
@@ -141,7 +147,7 @@ std::array<InletInput2D,2> validate(const CaseInput2D& input,CaseScope scope,boo
         if (input.df_mode) throw std::invalid_argument("native 2D preparation currently requires df_mode='cfd_smooth'");
     } else {
         validate_nu(input.sco2_nu);
-        if (continuous && input.geometry.delta_levelset!=0.)
+        if (!input.desktop_hx_v1 && continuous && input.geometry.delta_levelset!=0.)
             throw std::invalid_argument("Continuous spatial fields require delta_levelset=0");
         if (input.df_mode>1) throw std::invalid_argument("native 2D preparation DF mode must be CFD or experimental");
     }
@@ -180,16 +186,16 @@ std::array<InletInput2D,2> validate(const CaseInput2D& input,CaseScope scope,boo
     if (scope!=CaseScope::air_cfd_v1) {
         for (std::size_t side=0;side<2;++side) if (sides[side].fluid==Fluid::sco2) {
             check_sco2_inlet(sides[side],side);
-            check_sco2_geometry(false,geometry.delta_levelset);
+            if (!input.desktop_hx_v1) check_sco2_geometry(false,geometry.delta_levelset);
         }
-        if (co2_geometry(input)) check_co2_geometry(false,geometry.delta_levelset);
+        if (!input.desktop_hx_v1 && co2_geometry(input)) check_co2_geometry(false,geometry.delta_levelset);
     }
     if (!static_only) for (std::size_t side=0;side<2;++side)
         positive(sides[side].velocity_m_s,std::string("fluid_")+(side?"B":"A")+".u_mps");
     if (scope==CaseScope::air_cfd_v1) for (const auto& side:sides) if (side.fluid!=Fluid::air)
         throw std::invalid_argument("native 2D preparation currently supports air/air only");
     for (const auto& side:sides) fluid_name(side.fluid);
-    if (!static_only && input.df_mode) {
+    if (!input.desktop_hx_v1 && !static_only && input.df_mode) {
         const double domain[]{input.grid.length_m,input.grid.height_m};
         validate_experiment_scope(input,sides,input.geometry_mode,{domain,2});
     }
@@ -213,7 +219,7 @@ std::array<InletInput2D,2> validate(const CaseInput2D& input,CaseScope scope,boo
             decimal(length)+" m exceeds 10.0 m. Likely unit slip — GUI expects meters here, while L_cell and t use millimeters. Re-check input.");
     }
     topology_name(geometry.topology);
-    if (geometry.delta_levelset!=0. && !static_only && scope!=CaseScope::offset_v10)
+    if (!input.desktop_hx_v1 && geometry.delta_levelset!=0. && !static_only && scope!=CaseScope::offset_v10)
         throw std::invalid_argument("native 2D preparation currently requires symmetric delta_levelset=0 geometry");
     return sides;
 }
@@ -310,8 +316,19 @@ LocalGeometry2D local_geometry(const CaseInput2D& input,const PhysicalGrid2D& gr
     }
     return output;
 }
+void plane_hx(const CaseInput2D& input,const PreparationOptions& options,HxFields& hx,
+        const PhysicalGrid2D& grid,const geometry::Geometry& uniform,const std::optional<LocalGeometry2D>& local) {
+    if (local) {
+        hx.cell_mm=local->cell_mm;hx.wall_mm=local->wall_mm;
+        prepare_hx_fields(input,options,hx,uniform,local->epsilon,local->area,local->diameter);
+    } else {
+        const std::vector<double> epsilon(count(grid.nx,grid.ny),uniform.epsilon);
+        prepare_hx_fields(input,options,hx,uniform,epsilon,{},{});
+    }
+}
+
 void prepare_thermal_sides(PreparedCase2D& output,const CaseInput2D& input) {
-    if (!input.offset_scope || input.geometry.delta_levelset==0.) return;
+    if (input.desktop_hx_v1 || !input.offset_scope || input.geometry.delta_levelset==0.) return;
     const auto& model=input.geometry;
     const auto value=geometry::asym::prepare_from_index(*geometry_index(model.topology,128),
         geometry::calibration(model.topology),model.cell_length_mm,model.wall_thickness_mm,model.delta_levelset);
@@ -331,7 +348,7 @@ PreparedCase2D prepare_case(const CaseInput2D& input,const PreparationOptions& o
     output.uniform_geometry=material_geometry(input,options);
     const auto& uniform=output.uniform_geometry.geometry;
     output.hydraulic_radius_m=geometry::hydraulic_radius(uniform.hydraulic_diameter);
-    preflight(input,options,inlets,records);
+    if (!input.desktop_hx_v1) preflight(input,options,inlets,records);
     // The original first field construction precedes conductivity and mesh checks.
     if (input.continuous) {control_axes(input,records);sampling_axes(input);}
     // Full host preparation reads both conductivities before and after its mesh.
@@ -357,13 +374,33 @@ PreparedCase2D prepare_case(const CaseInput2D& input,const PreparationOptions& o
         local_drag=fixed_df_batch(static_cast<std::uint32_t>(model.topology),
             {local->cell_mm.data(),local->cell_mm.size()},{local->wall_mm.data(),local->wall_mm.size()});
     }
+    if (input.desktop_hx_v1) {
+        if (inlet_geometry) output.hx=inlet_geometry->hx;
+        else plane_hx(input,options,output.hx,output.grid,uniform,local);
+    }
     const auto drag=fixed_df(static_cast<std::uint32_t>(model.topology),model.cell_length_mm,model.wall_thickness_mm);
     for (std::size_t i=0;i<2;++i) {
         auto& side=output.sides[i];
         if (inlet_geometry) side=inlet_geometry->sides[i];
         side.inlet=inlets[i];
         if (!inlet_geometry) prepare_ports(output.grid,side);
-        prepare_drag(input,i,drag,side,records,local?&local_drag:nullptr,local?&output.grid:nullptr);
+        prepare_drag(input,i,drag,side,records,local?&local_drag:nullptr,local?&output.grid:nullptr,
+                     input.desktop_hx_v1?&output.hx:nullptr);
+    }
+    if (input.desktop_hx_v1) {
+        std::array<std::vector<double>,2> diameters;
+        for (std::size_t i=0;i<2;++i) {
+            const auto& side=output.sides[i];
+            const auto direction=side.inlet.port.direction;
+            const bool x=direction<2;
+            const auto entry=direction%2?(x?output.grid.nx:output.grid.ny)-1:0;
+            for (std::size_t j=0;j<side.inlet_geometry.size();++j) {
+                if (side.inlet_geometry[j]<=0.) continue;
+                const auto flat=x?entry*output.grid.ny+j:j*output.grid.ny+entry;
+                diameters[i].push_back(output.hx.diameter[i][flat]);
+            }
+        }
+        preflight(input,options,inlets,records,&diameters);
     }
     // The thermal and final geometry facades use the same scalar cache.
     output.uniform_geometry=material_geometry(input,options);
@@ -374,6 +411,11 @@ PreparedCase2D prepare_case(const CaseInput2D& input,const PreparationOptions& o
             [&] {return material_geometry(input,options).geometry;},records);
         side.property_geometry=value.geometry;
         side.properties=value.properties;
+        if (input.desktop_hx_v1 && local) {
+            auto& conductivity=output.fluid_conductivity[i];
+            for (std::size_t k=0;k<conductivity.size();++k)
+                conductivity[k]=output.hx.porosity[i][k]*side.properties.k_f;
+        }
     }
     output.uniform_geometry=material_geometry(input,options);
     const auto cells=count(output.grid.nx,output.grid.ny);
@@ -414,23 +456,23 @@ PreparedCase2D prepare_case(const CaseInput2D& input,const PreparationOptions& o
 
 void prepare_capacities(const CaseInput2D& input,const PhysicalGrid2D& grid,
     const std::array<PreparedSide2D,2>& sides,double uniform_epsilon,const std::vector<double>* spatial_epsilon,
-    Records& records,InletFlow2D& flow) {
+    Records& records,InletFlow2D& flow,const HxFields* hx) {
     std::array<double,2> densities;
     for (std::size_t i=0;i<2;++i)
         densities[i]=property(0,sides[i].inlet,"unbound","unbound",records);
     for (std::size_t i=0;i<2;++i) {
         if (!input.physical_depth_m || !std::isfinite(*input.physical_depth_m) || *input.physical_depth_m<=0.)
             throw std::invalid_argument("2D total mass flow requires a positive physical Lz_m");
-        if (input.geometry.delta_levelset!=0.)
+        if (!hx && input.geometry.delta_levelset!=0.)
             throw std::invalid_argument("2D fixed-flow optimization currently requires delta_levelset=0");
         const auto& side=sides[i];
         std::vector<double> epsilon(side.cross_widths.size(),uniform_epsilon);
-        if (spatial_epsilon) {
+        if (spatial_epsilon || hx) {
             const auto direction=side.inlet.port.direction;
             for (std::size_t j=0;j<epsilon.size();++j) {
                 const auto index=direction==0?j:direction==1?(grid.nx-1)*grid.ny+j:
                     direction==2?j*grid.ny:j*grid.ny+grid.ny-1;
-                epsilon[j]=(*spatial_epsilon)[index];
+                epsilon[j]=hx?2.*hx->porosity[i][index]:(*spatial_epsilon)[index];
             }
         }
         const auto field=[](const std::vector<double>& values) {return FlowValues{values.data(),values.size()};};
@@ -453,8 +495,9 @@ InletGeometry2D prepare_inlet_geometry(const CaseInput2D& input,
     output.grid=physical_grid(input.grid,inlets);
     for (std::size_t i=0;i<2;++i) {output.sides[i].inlet=inlets[i];prepare_ports(output.grid,output.sides[i]);}
     if (input.continuous) output.local=local_geometry(input,output.grid,options,records);
+    if (input.desktop_hx_v1) plane_hx(input,options,output.hx,output.grid,output.material.geometry,output.local);
     prepare_capacities(input,output.grid,output.sides,output.material.geometry.epsilon,
-        output.local?&output.local->epsilon:nullptr,records,flow);
+        output.local?&output.local->epsilon:nullptr,records,flow,input.desktop_hx_v1?&output.hx:nullptr);
     finish_warnings(records);return output;
 }
 

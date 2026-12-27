@@ -8,11 +8,35 @@ from tm1.applications.worker.study_protocol import reject
 from tm1.applications.worker.study_security import digest
 from tm1.preprocess.api import resolve_fixed_mass_flow_config
 from . import record, verify_3d, workflow
-from .sizing import _QUICK_FLUIDS
+from .defaults import _DESKTOP_QUICK_FLUIDS, _QUICK_FLUIDS
+
+
+def _conditions(task):
+    from tm1.preprocess.desktop_hx import resources_sha256
+    desktop = task.get('desktop_hx_v1', False)
+    if type(desktop) is not bool:
+        reject("invalid", "task.desktop_hx_v1")
+    if desktop:
+        from tm1.physical_models.nu_correlations import sco2_effective_nu_config
+        if (task.get("parameter_version") != sco2_effective_nu_config().parameter_version
+                or task.get("resources_sha256") != resources_sha256()):
+            reject("evidence_invalid")
+        return [dict(r, desktop_hx_v1=True, resources_sha256=resources_sha256()) for r in task["cases"]]
+    return task["cases"]
 
 
 def seed(base):
-    cfg, dim, _ = decode_desktop_config(base["config"])
+    from tm1.preprocess.desktop_hx import resources_sha256
+    raw = base["config"]
+    if (isinstance(raw, dict) and isinstance(raw.get("flags"), dict)
+            and raw["flags"].get("desktop_hx_v1") is True):
+        from tm1.data_types.compute_config import ComputeConfig
+        cfg = ComputeConfig.from_dict(raw)
+        if cfg.to_dict() != raw:
+            reject("evidence_invalid")
+        dim = 3 if cfg.is_3d else 2
+    else:
+        cfg, dim, _ = decode_desktop_config(raw)
     data = cfg.to_dict()
     warnings = []
     if dim == 2 and not cfg.geometry.Lz_m:
@@ -24,7 +48,9 @@ def seed(base):
     a, b = cfg.fluid_A, cfg.fluid_B
     if a.T_in_K <= b.T_in_K:
         warnings.append("请确认 A 为热侧，B 为冷侧。")
-    if {a.type, b.type} - set(_QUICK_FLUIDS):
+    if cfg.flags.desktop_hx_v1 and (cfg.geometry.delta_levelset or cfg.zones.enabled):
+        warnings.append("快速选型仅继承工况，搜索均匀对称候选。保留原场或偏置须用完整三维评估。")
+    if {a.type, b.type} - set(_DESKTOP_QUICK_FLUIDS if cfg.flags.desktop_hx_v1 else _QUICK_FLUIDS):
         warnings.append("当前流体不支持快速选型。")
     directions = (cfg.bc_A.dir, cfg.bc_B.dir)
     arrangement = {(0, 3): "cross", (0, 1): "counter"}.get(directions)
@@ -71,14 +97,22 @@ def seed(base):
         arrangement=arrangement,
         port_template=template,
         warnings_zh=warnings,
+        **({"desktop_hx_v1": True, "parameter_version": cfg.sco2_nu.parameter_version,
+            "resources_sha256": resources_sha256()}
+           if cfg.flags.desktop_hx_v1 else {}),
     )
 
 
 def run(task, original, source, out, context):
+    desktop = (task if task["kind"] == "quick" else original).get("desktop_hx_v1", False)
+    mode = "experimental" if desktop else "cfd_smooth"
+    if desktop and task["kind"] != "quick":
+        if _conditions(original) != record.read(source / record.FILE_NAME)["inputs"]["cases"]:
+            reject("evidence_invalid")
     if task["kind"] == "quick":
         for r in task["cases"]:
             fluids = {r["hot_fluid"], r["cold_fluid"]}
-            if fluids - set(_QUICK_FLUIDS) or (
+            if fluids - set(_DESKTOP_QUICK_FLUIDS if desktop else _QUICK_FLUIDS) or (not desktop and
                 "sco2" in fluids and task["prop_model"] == "mean"
             ):
                 reject("unsupported", "task.cases")
@@ -90,8 +124,8 @@ def run(task, original, source, out, context):
         }
         args.update(
             jobs=1,
-            df_mode="cfd_smooth",
-            inline_cases=task["cases"],
+            df_mode=mode,
+            inline_cases=_conditions(task),
             cases_file="desktop-inline",
         )
     else:
@@ -103,7 +137,7 @@ def run(task, original, source, out, context):
                 coarse_grid=task["coarse_grid"],
                 fine_grid=task["fine_grid"],
                 port_template=original["port_template"],
-                df_mode="cfd_smooth",
+                df_mode=mode,
             ),
         )
     return workflow.search(dict(args, output_dir=str(out)), context)
@@ -115,17 +149,22 @@ def resolve(folder, original, pick):
     d = record.design(data["rows"][index])
     case = next(
         record.design_case(r)
-        for r in original["cases"]
+        for r in _conditions(original)
         if str(r["case"]) == pick["condition_id"]
     )
     if not d.feasible or data["partial"] or data["termination_reason"] != "completed":
         reject("not_ready")
+    if case.desktop_hx_v1:
+        if record.case_row(case) not in data["inputs"]["cases"]:
+            reject("evidence_invalid")
+        verify_3d.check_screening_basis(d, [case])
     template = original["port_template"]
     k = original["k_s_W_mK"]
     artifact = None
     grid = pick["grid"]
     if grid == "screening":
-        dh = verify_3d.tpms_geometry(d.topo, d.l, d.t, k)["D_h"]
+        from .sizing import design_geometry
+        dh = design_geometry([case], d.topo, d.l, d.t, k)["D_h"]
         shape = verify_3d.select_verification_grids(
             *verify_3d._design_lengths(d),
             dh,
@@ -150,7 +189,8 @@ def resolve(folder, original, pick):
             / f"case_{case.case}"
         )
         artifact = (directory, directory, row["case_id"], row["result_id"])
-    cfg = verify_3d.build_3d_config(d, case, grid=shape, port_template=template, k_s=k)
+    cfg = verify_3d.build_3d_config(d, case, grid=shape, port_template=template, k_s=k,
+                                   df_mode="experimental" if case.desktop_hx_v1 else "cfd_smooth")
     resolved = resolve_fixed_mass_flow_config(
         cfg, mass_flow_A_kg_s=case.mdot_h, mass_flow_B_kg_s=case.mdot_c
     )

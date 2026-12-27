@@ -220,8 +220,17 @@ def _run_single_point_solve(
 
     def _make_fc(*, rc_ev, fine_ev, rc_dir, status, fail_kind, flips, comparison=None, diag_cmp=None,
                  fine_obj=None, fine_chk=None, phys_fail=(), qual_flips=(), du_c=None, dr_c=None, du_f=None, dr_f=None):
+        risk = {}
+        if space.base_config.flags.desktop_hx_v1:
+            def changes(left, right):
+                if not left or not right:
+                    return None
+                before = set(left['stage_summary']['extrapolation_flags'])
+                after = set(right['stage_summary']['extrapolation_flags'])
+                return dict(added=sorted(after-before), removed=sorted(before-after))
+            risk['risk_change'] = dict(rounding=changes(raw_coarse_ev, rc_ev), refinement=changes(rc_ev, fine_ev))
         return {
-            'format': FINE_CHECK_FORMAT, 'design_index': design_index, 'trigger': trigger,
+            **risk, 'format': FINE_CHECK_FORMAT, 'design_index': design_index, 'trigger': trigger,
             'directory': final_rel_dir, 'record_file': f'{final_rel_dir}/fine_check.json',
             'coarse_grid': list(space.coarse_grid), 'fine_grid': list(fine_grid),
             'coarse_fixed_port_x_cells': coarse_fixed, 'fine_fixed_port_x_cells': fine_fixed,

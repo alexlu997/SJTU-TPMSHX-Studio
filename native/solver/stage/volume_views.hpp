@@ -33,6 +33,8 @@ struct VolumeInput {
     uint32_t topology, spatial, asymmetric, solve_b;
     VolumeSide sides[2];
     VolumeArray sources[3];
+    VolumeArray hx_area[2]{},hx_diameter[2]{},sampled_cell{},sampled_wall{},hx_bootstrap[2]{};
+    bool desktop_hx_v1=false;
 };
 
 struct VolumeControl {

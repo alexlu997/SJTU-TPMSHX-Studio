@@ -206,6 +206,22 @@ void bind_preparation_df(nb::module_& module) {
     }, "inv_k"_a, "eff_cf"_a, "flux"_a, "temperature"_a, "pressure"_a,
        "viscosity"_a, "slice_length"_a, "strict"_a);
 
+    module.def("resolve_hx_v1", [](std::uint32_t topology, std::uint32_t fluid,
+            nb::handle length_obj, nb::handle wall_obj, nb::handle out_obj) {
+        const auto length = DoubleReadView::from(length_obj, "length");
+        const auto wall = DoubleReadView::from(wall_obj, "wall");
+        const auto out = DoubleWriteView::from(out_obj, "out");
+        return call_df([&] {
+            if (!length.size || length.size != wall.size || out.size != length.size)
+                throw std::invalid_argument("invalid desktop HX field extents");
+            reject_output_overlap(out, length, wall);
+            std::vector<double> result(length.size);
+            for (std::size_t i=0;i<length.size;++i)
+                result[i]=prep::resolve_hx_v1(topology,fluid,length.view()[i],wall.view()[i]);
+            copy_out(result,out,"invalid desktop HX output");
+        });
+    }, "topology"_a, "fluid"_a, "length"_a, "wall"_a, "out"_a);
+
     module.def("df_gyroid_air_hx_sf", [](nb::handle length_obj, nb::handle wall_obj, nb::handle out_obj) {
         const auto length = DoubleReadView::from(length_obj, "length");
         const auto wall = DoubleReadView::from(wall_obj, "wall");

@@ -112,9 +112,14 @@ class QuickSolver:
         models = [(*(_model_text(model_refs, index, key, value) for key, value in
                      (('name', ref.name), ('version', ref.version), ('fluid', ref.parameters.get('fluid', '')))),
                    len(ref.parameters)) for index, ref in enumerate(model_refs)]
+        policy = ()
+        if p.get('quick_desktop_hx_v1'):
+            from tm1.preprocess.desktop_hx import require_capability
+            require_capability(self.module)
+            policy = (p['sco2_nu']['alpha_' + p['topology'][0]],)
         run = self.module.run_quick(labels, widths, fields, initial, geometry, sides, tol, direction,
                                controls['maxit'], controls['chunk'], alpha, qtol, models,
-                               lambda: cancel is not None and bool(int(cancel())), report_progress)
+                               lambda: cancel is not None and bool(int(cancel())), report_progress, *policy)
         if run.status:
             failure = SimpleNamespace(**run.water_failure) if run.status == 3 else None
             raise _quick_error(run.status, run.message.decode('utf-8', errors='replace'), failure, shape)

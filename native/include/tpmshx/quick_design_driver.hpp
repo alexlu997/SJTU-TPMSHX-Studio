@@ -45,6 +45,8 @@ struct QuickDesignControl {
     bool (*cancel)(void*) = nullptr;
     void (*progress)(void*, unsigned percent) = nullptr;
     void* context = nullptr;
+    bool desktop_hx_v1 = false;
+    double sco2_multiplier = 1.;
 };
 
 struct QuickDesignPassSide {

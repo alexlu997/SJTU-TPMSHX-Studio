@@ -29,6 +29,7 @@ template<class Archive,class Value> void walk(Archive& archive,Value& value,Full
     FIELD(fluid) FIELD(direction) FIELD(solver_axes) FIELD(inlet_temperature) FIELD(inlet_pressure)
     FIELD(inlet_velocity) FIELD(inlet_rectangle) FIELD(outlet_rectangle) FIELD(inlet_opening) FIELD(outlet_opening)
     FIELD(permeability_scale) FIELD(forchheimer_scale) FIELD(dispersion) FIELD(sco2_nusselt_multiplier) FIELD(heat_transfer_geometry)
+    if(value.hx_area.size) { FIELD(hx_area) FIELD(hx_diameter) }
     if(value.forchheimer_scale_field.size) FIELD(forchheimer_scale_field)
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,Full3DInput*) {
@@ -268,6 +269,7 @@ template<class Archive,class Value> void walk(Archive& archive,Value& value,Full
     FIELD(outlet_profile) FIELD(outlet_u_fraction) FIELD(inlet_lo) FIELD(inlet_hi) FIELD(outlet_lo)
     FIELD(outlet_hi) FIELD(uniform_inlet) FIELD(side_area_density) FIELD(side_hydraulic_diameter) FIELD(reference_area_density)
     FIELD(reference_hydraulic_diameter)
+    if(value.hx_area.size) { FIELD(hx_porosity) FIELD(hx_area) FIELD(hx_diameter) }
 }
 template<class Archive,class Value> void walk(Archive& archive,Value& value,Full2DProblem*) {
     FIELD(grid) FIELD(sides) FIELD(topology) FIELD(thermal_mode) FIELD(fluid_conductivity)

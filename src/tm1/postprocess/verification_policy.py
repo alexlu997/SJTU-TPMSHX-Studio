@@ -102,14 +102,24 @@ def validate_strict_refinement(coarse: Sequence[int], fine: Sequence[int]) -> No
 
 def drag_source_entry(side: str, df_app_side: Any, df_meta_side: Any, df_mode: str | None) -> dict[str, Any]:
     merged: dict[str, Any] = {'mode': str(df_mode)} if df_mode else {}
-    conflict = False
+    desktop = any(isinstance(e, Mapping) and ('drag_basis' in e or 'pressure_multiplier_applied' in e or e.get('transfer_policy') == 'desktop_hx_v1')
+                  for e in (df_app_side, df_meta_side))
+    conflict = desktop and not all(isinstance(e, Mapping) and isinstance(e.get('drag_basis'), Mapping)
+                                   and e['drag_basis'].get('side') == side
+                                   and e.get('transfer_policy') == 'desktop_hx_v1'
+                                   and e.get('pressure_multiplier_applied') is False
+                                   for e in (df_app_side, df_meta_side))
     if isinstance(df_app_side, Mapping) and isinstance(df_meta_side, Mapping):
+        if desktop and df_app_side.get('drag_basis') != df_meta_side.get('drag_basis'):
+            conflict = True
         for k in ('campaign', 'scope', 'scale_F_mode', 'scale_F_sha256'):
             av, mv = df_app_side.get(k), df_meta_side.get(k)
             if av is not None and mv is not None and av != mv:
                 conflict = True
     for src in (df_meta_side, df_app_side):
         if isinstance(src, Mapping):
+            if desktop:
+                merged.update({k: src[k] for k in ('drag_basis', 'pressure_multiplier_applied') if k in src})
             for k in ('mode', 'campaign', 'scope', 'application_scope', 'transfer_policy', 'geometry_application',
                       'scale_K', 'scale_F', 'scale_F_mode', 'scale_F_min', 'scale_F_max', 'scale_F_sha256', 'extrapolated'):
                 if k in src and src[k] is not None:
@@ -124,6 +134,18 @@ def drag_source_entry(side: str, df_app_side: Any, df_meta_side: Any, df_mode: s
 def known_side_source_key(entry: Any) -> tuple[str | None, str | None, str | None] | None:
     if not isinstance(entry, Mapping) or (entry.get('campaign') is None and entry.get('scope') is None):
         return None
+    if 'drag_basis' in entry or 'pressure_multiplier_applied' in entry or entry.get('transfer_policy') == 'desktop_hx_v1':
+        from tm1.preprocess.desktop_hx import drag_basis, _digest
+        basis = entry.get('drag_basis')
+        if (not isinstance(basis, Mapping) or basis.get('fluid') not in ('air', 'water', 'sco2', 'co2')
+                or basis.get('topology') not in ('Diamond', 'Gyroid') or basis.get('side') not in ('A', 'B')
+                or basis != drag_basis(basis['topology'], basis['fluid'], basis['side'])
+                or entry.get('source_conflict') or entry.get('campaign') != basis['campaign']
+                or entry.get('mode') != 'experimental' or entry.get('transfer_policy') != 'desktop_hx_v1'
+                or entry.get('pressure_multiplier_applied') is not False or entry.get('scale_K') != 1.
+                or entry.get('scope') != 'HX-effective'):
+            return None
+        return ('experimental', basis['campaign'], _digest(basis))
     return tuple(str(entry[k]) if entry.get(k) is not None else None for k in ('mode', 'campaign', 'scope'))
 
 
@@ -159,13 +181,22 @@ def collect_per_side_drag_sources(conditions: Sequence[Mapping[str, Any]]):
             seen.add(pair)
             pairs.append((pair, {'A': ds.get('A'), 'B': ds.get('B')}))
     consistent = len(known['A']) <= 1 and len(known['B']) <= 1
+    if any(row.get('policy_id') == 'desktop_hx_v1' or
+           (row.get('eligibility') or {}).get('policy_id') == 'desktop_hx_v1' or
+           (row.get('acceptance') or {}).get('policy_id') == 'desktop_hx_v1' or
+           any(isinstance(e, Mapping) and ('drag_basis' in e or 'pressure_multiplier_applied' in e or e.get('transfer_policy') == 'desktop_hx_v1')
+               for e in _row_drag_sources(row).values()) for row in conditions):
+        consistent = consistent and all(
+            known_side_source_key(e := _row_drag_sources(row).get(s)) is not None
+            and isinstance(e.get('drag_basis'), Mapping) and e['drag_basis'].get('side') == s
+            for row in conditions for s in 'AB')
     merged = {s: (next(iter(known[s].values())) if known[s] else fallback[s]) for s in ('A', 'B') if known[s] or s in fallback}
     records, sigs = [], []
     entries = [((next(iter(known['A']), None), next(iter(known['B']), None)), merged)] if consistent else pairs
     for (ka, kb), pds in entries:
         if ka is None and kb is None:
             continue
-        sig = ', '.join([format_side_source_key('A', ka)] * (ka is not None) + [format_side_source_key('B', kb)] * (kb is not None))
+        sig = ', '.join(format_side_source_key(side, key) for side, key in (('A', ka), ('B', kb)) if key is not None)
         sigs.append(sig)
         records.append({'signature': sig, 'A': pds.get('A'), 'B': pds.get('B')})
     return merged, records, consistent, sigs
@@ -344,9 +375,28 @@ def detect_transfer_and_extrapolation_flags(
         if approved_t and t_excs:
             exceptions_used.extend(t_excs)
 
+    extra = {}
+    if params.get('desktop_hx_v1'):
+        from tm1.preprocess.desktop_hx import verify_solution
+        formal_eligible = False
+        record = field_metadata['calibration_evidence']
+        from tm1.data_types.portable_data import mutable_data
+        drag_sources = mutable_data(drag_sources)
+        extra = dict(policy_id='desktop_hx_v1', calibration_evidence=mutable_data(record))
+        valid = (not rc_issues and not cap_violations and verify_solution(field_metadata)
+                 and research_admitted and qualification.get('exploratory_scorable') is True
+                 and acceptance.get('evidence_sha256') == record['overall']['evidence_sha256']
+                 and all(known_side_source_key(drag_sources.get(s)) is not None
+                         and drag_sources[s].get('drag_basis') == record['sides'][s]['drag_basis'] for s in 'AB'))
+        if valid:
+            exceptions_used = ['desktop_hx_v1']
+            unapproved = []
+            extrap_flags.extend(f"{r['side']}:{r['code']}" for r in record['overall']['reasons'])
+        else:
+            unapproved.append('desktop_hx_v1_not_scorable')
     exploration_eligible = not formal_eligible and research_admitted and bool(exceptions_used) and not unapproved
     return {
-        'design_eligible': design_eligible, 'strict_optimization_passed': strict_opt, 'research_admitted': research_admitted,
+        **extra, 'design_eligible': design_eligible, 'strict_optimization_passed': strict_opt, 'research_admitted': research_admitted,
         'formal_eligible': formal_eligible, 'exploration_eligible': exploration_eligible,
         'exceptions_used': list(dict.fromkeys(exceptions_used)), 'transfer_flags': list(dict.fromkeys(transfer_flags)),
         'transfer_sources': transfer_sources, 'extrapolation_flags': list(dict.fromkeys(extrap_flags)),
@@ -510,3 +560,24 @@ def check_fine_grid_flips(
         lt = dp_tol if lm in DP_FINE_METRICS else tol
         flips.append(f'fine_grid_diff_exceeds_{lt * 100:.2g}pct({lm}={comparison.get("limiting_rel_diff", comparison.get("max_rel_diff"))})')
     return list(dict.fromkeys(flips))
+
+
+def validate_desktop_eligibility(eligibility, config):
+    """Bind a persisted verdict to the two executed side models."""
+    from tm1.preprocess.desktop_hx import POLICY, _verify_seal, drag_basis
+    try:
+        record = eligibility['calibration_evidence']
+        _verify_seal(record)
+        if (eligibility['policy_id'] != POLICY or record['stage'] != 'solved'
+                or record['delta_levelset'] != config['geometry']['delta_levelset']
+                or eligibility['formal_eligible'] is not False or eligibility['design_eligible'] is not False
+                or eligibility['strict_optimization_passed'] is not False):
+            raise ValueError('inconsistent desktop HX qualification')
+        for s in 'AB':
+            source = eligibility['drag_sources'][s]
+            expected = drag_basis(config['geometry']['tpms'], config['fluid_'+s]['type'], s)
+            if (known_side_source_key(source) is None or source['drag_basis'] != expected
+                    or record['sides'][s]['drag_basis'] != expected):
+                raise ValueError('inconsistent desktop HX drag source on '+s)
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError('missing desktop HX eligibility evidence') from exc

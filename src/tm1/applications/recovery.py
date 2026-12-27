@@ -46,6 +46,11 @@ def read_run_checkpoint(path):
     saved = load_solver_checkpoint(path)
     case = load_checkpoint_case(saved, case_file=path.parent / 'case.h5')
     check_run_case(record, case.case_id)
+    if case.parameters.get('desktop_hx_v1') or 'desktop_hx_v1' in record or 'desktop_hx_v1' in saved.native_state:
+        stamp = case.parameters.get('calibration_evidence', {}).get('overall', {}).get('evidence_sha256')
+        if (not stamp or record.get('desktop_hx_v1', {}).get('prepared_sha256') != stamp
+                or saved.native_state.get('desktop_hx_v1') != stamp):
+            raise ValueError('desktop HX checkpoint and case disagree')
     expected = f"full_{case.grid['dimension']}d_continuation_v1"
     if saved.state_format != expected:
         raise ValueError('saved run and checkpoint dimensions differ')
@@ -105,6 +110,9 @@ def _execute(config, directory, *, checkpoint_interval_s, case_id, control, prog
         raise ValueError('saved runs require an absolute native library path')
     library = library.resolve(strict=True)
     config.validate()
+    if saved_case is not None and (config.flags.desktop_hx_v1 or saved_case.parameters.get('desktop_hx_v1')):
+        if config.to_dict() != mutable_data(saved_case.config_snapshot):
+            raise ValueError('saved desktop HX config differs from requested model')
     directory = Path(directory).resolve()
     _make_output(directory, new=True)
     with ExitStack() as direct:
@@ -148,6 +156,12 @@ def _execute_locked(config, directory, checkpoint_interval_s, case_id, control, 
         case = saved_case if saved_case is not None else prepare_case(config, case_id=case_id)
         if case.metadata.get('mode', 'full') != 'full':
             raise ValueError('saved runs require the full solver')
+        if case.parameters.get('desktop_hx_v1'):
+            source = case.parameters['calibration_evidence']
+            record['desktop_hx_v1'] = {key: source[key] for key in (
+                'policy_id', 'formula_version', 'resources_sha256', 'geometry_model',
+                'config_sha256', 'control_sha256', 'delta_levelset')}
+            record['desktop_hx_v1']['prepared_sha256'] = source['overall']['evidence_sha256']
         save_case(case, directory / 'case.yaml')
         return case
 
@@ -224,6 +238,8 @@ def _execute_locked(config, directory, checkpoint_interval_s, case_id, control, 
         with staged_files([directory / 'results.h5', directory / 'metrics.json']) as stage:
             save_result(result, stage / 'results.h5')
             save_metrics(performance, stage / 'metrics.json')
+        if 'desktop_hx_v1' in record:
+            record['desktop_hx_v1']['solved_sha256'] = result.metadata['execution_record']['desktop_hx_v1']
         publish_status('completed', result_id=result.result_id,
                        converged=bool(result.run_status['converged']))
         return case, result, performance

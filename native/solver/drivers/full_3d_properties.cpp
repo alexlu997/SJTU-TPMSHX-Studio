@@ -62,6 +62,10 @@ void validate(const Full3DInput& in, const Full3DControl& c) {
         for (double v : {s.inlet_temperature, s.inlet_pressure, s.permeability_scale, s.forchheimer_scale,
                          s.sco2_nusselt_multiplier, x.reference_cell_length, x.reference_hydraulic_diameter})
             if (!std::isfinite(v) || v <= 0.) throw std::invalid_argument("invalid full 3D scalar input");
+        if (s.hx_area.size) {
+            extent(s.hx_area,n,true);
+            extent(s.hx_diameter,n,true);
+        }
         if (s.forchheimer_scale_field.size) {
             extent(s.forchheimer_scale_field, n, true);
             if (s.forchheimer_scale != 1.)

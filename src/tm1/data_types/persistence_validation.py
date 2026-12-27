@@ -109,6 +109,14 @@ def _audit_study_rule_c_core(params, design, shape, *, grid_dimension=None, df_m
     df_meta_map = df_meta if isinstance(df_meta, Mapping) else {}
     issues: list[str] = []
 
+    if 'desktop_hx_v1' in params or 'calibration_evidence' in params or 'sampled_L_mm' in design:
+        from tm1.preprocess.desktop_hx import validate_fields
+        try:
+            validate_fields(params, design, shape, descriptors=allow_descriptors, df_meta=df_meta)
+        except (AttributeError, KeyError, IndexError, ValueError, TypeError) as exc:
+            issues.append(f'invalid desktop_hx_v1: {exc}')
+        return None, False, False, issues
+
     extra_scale = sorted(k for k in design if isinstance(k, str) and k.startswith('forchheimer_scale_') and k != 'forchheimer_scale_A')
     if extra_scale:
         issues.append(f'unsupported per-cell Forchheimer scale keys: {extra_scale}')
@@ -169,6 +177,10 @@ def audit_rule_c_provenance(params, design, shape, *, grid_dimension=None, df_me
 
 
 def validate_forchheimer_scale_field(case, shape):
+    if (getattr(case, 'config_snapshot', {}).get('flags', {}).get('desktop_hx_v1')
+            or getattr(case, 'parameters', {}).get('desktop_hx_v1')):
+        from tm1.preprocess.desktop_hx import validate_snapshot
+        validate_snapshot(case)
     _, _, issues = audit_rule_c_provenance(
         getattr(case, 'parameters', None),
         getattr(case, 'design_fields', None),
@@ -188,6 +200,8 @@ def audit_study_rule_c(metadata, grid=None) -> tuple[str | None, bool, bool, lis
         axes = grid.get('axis_order')
         if isinstance(axes, (list, tuple)) and all(('d' + str(a)) in grid for a in axes):
             shape = tuple(len(grid['d' + str(a)]) for a in axes)
+    if shape is None and params.get('desktop_hx_v1') and dim == 2:
+        shape = (params.get('N_x'), params.get('N_y'))
     if shape is None and all(_is_real_number(params.get(k)) for k in ('Nx', 'Ny', 'Nz')):
         shape = (int(params['Nx']), int(params['Ny']), int(params['Nz']))
     return _audit_study_rule_c_core(params, meta.get('design_fields'), shape, grid_dimension=dim, df_meta=meta.get('df_metadata'))
@@ -263,6 +277,12 @@ def validate_result(result, *, allow_descriptors: bool = False):
         if np.shape(value) != shape:
             raise ValueError(f'field {key} shape disagrees with grid')
     meta = result.metadata if isinstance(result.metadata, Mapping) else {}
+    if meta.get('mode') == 'quick_design' and (meta.get('parameters') or {}).get('quick_desktop_hx_v1'):
+        from tm1.preprocess.desktop_hx import _verify_seal
+        _verify_seal(meta['calibration_evidence'])
+    elif (meta.get('parameters') or {}).get('desktop_hx_v1') or 'calibration_evidence' in meta:
+        from tm1.preprocess.desktop_hx import verify_solution
+        verify_solution(meta)
     _, _, issues = audit_rule_c_provenance(
         meta.get('parameters'), meta.get('design_fields'), shape,
         grid_dimension=result.grid.get('dimension'), df_meta=meta.get('df_metadata'),

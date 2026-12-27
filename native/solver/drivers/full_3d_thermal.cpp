@@ -57,7 +57,7 @@ void ThermalRun::initialize_side(std::size_t s) {
     dispersion[s] = a.dispersion > 0.
         ? a.dispersion * properties.inlet[s].rho * properties.inlet[s].cp * std::abs(a.inlet_velocity) * input.geometry.reference_hydraulic_diameter : 0.;
     for (std::size_t p = 0; p < n; ++p) conductivity[s][p] = epsilon(s)[p] * properties.inlet[s].k + dispersion[s];
-    if (input.geometry.asymmetric) {
+    if (input.geometry.asymmetric && !a.hx_area.size) {
         const auto& z = a.heat_transfer_geometry;
         ranges.property(s, "property", "inlet", "scalar-hv-property", {}, {&a.inlet_temperature, 1}, a.fluid == Fluid::air ? 6 : 15);
         std::size_t geometry_call = 0;
@@ -142,12 +142,14 @@ void ThermalRun::heat_transfer(std::size_t s, bool warm) {
             }
             const double speed = std::abs(std::sqrt(velocity[0][p] * velocity[0][p] + velocity[1][p] * velocity[1][p]
                                                     + velocity[2][p] * velocity[2][p])) + 1e-12;
-            const double re = property.rho * speed * geo.hydraulic_diameter[p] / property.mu;
+            const auto diameter=a.hx_diameter.size?a.hx_diameter[p]:geo.hydraulic_diameter[p];
+            const auto area=a.hx_area.size?a.hx_area[p]:geo.area_density[p];
+            const double re = property.rho * speed * diameter / property.mu;
             observe_range_value(raw, re, p);
             observe_range_value(source, std::max(re, 1.), p);
             if (a.fluid == Fluid::co2) observe_range_value(pr_obs, property.pr, p);
             const double raw_nu = fluid_nusselt(a.fluid, input.topology, std::max(re, 1.), property.pr,
-                                                geo.cell_length[p], geo.hydraulic_diameter[p], a.sco2_nusselt_multiplier);
+                                                geo.cell_length[p], diameter, a.sco2_nusselt_multiplier);
             const double nu = std::max(raw_nu, nusselt_floor(a.fluid));
             if (nu_obs.available) {
                 nu_obs.floor_cells += raw_nu < nusselt_floor(a.fluid);
@@ -160,7 +162,7 @@ void ThermalRun::heat_transfer(std::size_t s, bool warm) {
                 nu_obs.temperature_min = std::min(nu_obs.temperature_min, temperature[s][p]);
                 nu_obs.temperature_max = std::max(nu_obs.temperature_max, temperature[s][p]);
             }
-            const double value = geo.area_density[p] * (nu * property.k / geo.hydraulic_diameter[p]);
+            const double value = area * (nu * property.k / diameter);
             hv[s][p] = value * hv_ratio[s];
         }
     };
@@ -738,7 +740,7 @@ void finish_result(const Full3DInput& input, const Full3DControl& control,
     result.envelope_ok = true;
     const auto n = shape(g);
     double core_volume = 0., area_vol_int = 0., dh_vol_int = 0.;
-    std::array<double, 2> eps_vol_int{}, hv_vol_int{};
+    std::array<double, 2> eps_vol_int{}, hv_vol_int{}, side_area{}, side_dh{};
     const auto& geo = input.geometry;
     for (std::size_t i = 0; i < g.nx; ++i)
         for (std::size_t j = 0; j < g.ny; ++j)
@@ -756,6 +758,10 @@ void finish_result(const Full3DInput& input, const Full3DControl& control,
                         * (temperature[2][p] - temperature[s][p])) * vol;
                     result.solid_exchange[s] += exchange;
                     if (active(s)) {
+                        if (side(s).hx_area.size) {
+                            side_area[s]+=side(s).hx_area[p]*vol;
+                            side_dh[s]+=side(s).hx_diameter[p]*vol;
+                        }
                         eps_vol_int[s] += epsilon(s)[p] * vol;
                         hv_vol_int[s] += cell_hv * vol;
                         if (cell[side(s).direction / 2] > 0 && cell[side(s).direction / 2] + 1 < n[side(s).direction / 2])
@@ -917,9 +923,9 @@ void finish_result(const Full3DInput& input, const Full3DControl& control,
         ev.available = true;
         ev.direction = a.direction;
         ev.core_volume = core_volume;
-        ev.wetted_area = area_vol_int * area_scale;
+        ev.wetted_area = a.hx_area.size?side_area[s]:area_vol_int * area_scale;
         ev.flow_length = domain_len[a.direction / 2];
-        ev.hydraulic_diameter = (dh_vol_int / core_volume) * dh_scale;
+        ev.hydraulic_diameter = a.hx_area.size?side_dh[s]/core_volume:(dh_vol_int / core_volume) * dh_scale;
         ev.porosity = eps_vol_int[s] / core_volume;
         ev.hv_volume_mean = hv_vol_int[s] / core_volume;
         ev.inlet_temperature = a.inlet_temperature;

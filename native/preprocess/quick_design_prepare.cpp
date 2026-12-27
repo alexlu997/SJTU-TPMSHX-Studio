@@ -152,7 +152,12 @@ struct Engine {
 
     void prepare_geometry(bool full) {
         tp = parse_topology(input.topology);
-        result.geometry = p::cached_geometry(static_cast<tpmshx::Topology>(tp),
+        const bool co2 = input.desktop_hx_v1 &&
+            (parse_fluid(input.fluids[0]) == 3 || parse_fluid(input.fluids[1]) == 3);
+        result.geometry = co2
+            ? geo::Co2GeometryTable::from_generated(static_cast<tpmshx::Topology>(tp)).evaluate(
+                input.values[quick_value_cell], input.values[quick_value_wall]).geometry
+            : p::cached_geometry(static_cast<tpmshx::Topology>(tp),
             input.values[quick_value_cell], input.values[quick_value_wall], data::quick_design_geometry_resolution);
         material(false, full);
     }
@@ -257,7 +262,15 @@ struct Engine {
             side_flows[side] = p::quick_design_flow(input.values[quick_value_mass_a + side], sections[side * 2],
                                                     air ? 0. : q[0], air);
         }
-        if (input.df_mode == 1) {
+        if (input.desktop_hx_v1) {
+            if (input.df_mode != 1)
+                throw std::invalid_argument("desktop_hx_v1 requires experimental drag");
+            for (std::size_t side = 0; side < 2; ++side) {
+                scales[side] = p::resolve_hx_v1(tp, fluids[side], cell, wall);
+                result.pressure.drag[side] = {scales[side], "desktop_hx_v1", "HX-effective",
+                    cell != df_data::hx_geometry_mm[0] || wall != df_data::hx_geometry_mm[1]};
+            }
+        } else if (input.df_mode == 1) {
             std::array<p::QuickDragSelection, 2> sel{
                 p::df_quick_side_selection(tp, fluids[0], cell, wall),
                 p::df_quick_side_selection(tp, fluids[1], cell, wall),

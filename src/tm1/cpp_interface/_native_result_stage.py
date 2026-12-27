@@ -354,6 +354,17 @@ class _Evidence:
                 except (TypeError, ValueError) as error: fl = self.fault(error)
             executed[_text(name)] = self.text(_read(row, 'fluid', None)), fl
         out['transfer_flags'], out['speed_extrapolation_flags'] = _collect_c1_flags(result.metadata, params, result.grid)
+        if isinstance(params, Mapping) and not params.get('quick_desktop_hx_v1') and (params.get('desktop_hx_v1') or 'calibration_evidence' in result.metadata):
+            from tm1.preprocess.desktop_hx import require_capability, verify_solution
+            from tm1.cpp_interface import extensions
+            require_capability(extensions.load('result').module)
+            out['desktop_hx_v1'] = True
+            try:
+                out['calibration_verified'] = verify_solution(result.metadata) and all(
+                    f in ('A:transfer_policy=desktop_hx_v1','B:transfer_policy=desktop_hx_v1')
+                    for f in out['transfer_flags']) and len(out['transfer_flags']) == 2
+            except (KeyError,ValueError,TypeError,AttributeError):
+                out['calibration_verified'] = False
 def _iter_labels(raw):
     items = raw if isinstance(raw, (list, tuple)) else ((raw,) if isinstance(raw, str) else ())
     return [label for item in items if (label := str(item).strip())]

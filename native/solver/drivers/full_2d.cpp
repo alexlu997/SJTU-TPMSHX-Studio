@@ -129,7 +129,15 @@ void validate(const Full2DProblem& p,const Full2DControl& c) {
         const auto& s=p.sides[side];
         if (s.direction<0 || s.direction>3 || (s.fluid!=Fluid::air && s.fluid!=Fluid::water && !uses_co2_eos(s.fluid)))
             throw std::invalid_argument("invalid full2D side direction/fluid");
-        if (p.thermal_mode==Full2DThermalMode::model_h && (uses_co2_eos(s.fluid) || p.asymmetric))
+        if (s.hx_porosity.size) {
+            const auto cells=g.nx*g.ny;
+            for (auto field:{s.hx_porosity,s.hx_area,s.hx_diameter})
+                model_h_common::coefficient(field,cells,true);
+            for (std::size_t k=0;k<cells;++k)
+                if (std::abs(s.hx_porosity[k]+p.sides[1-side].hx_porosity[k]-p.total_porosity[k])>1e-12)
+                    throw std::invalid_argument("invalid desktop HX plane porosity partition");
+        }
+        if (p.thermal_mode==Full2DThermalMode::model_h && (uses_co2_eos(s.fluid) || (p.asymmetric && !s.hx_porosity.size)))
             throw std::invalid_argument("full2D model-h requires symmetric air/water");
         for (double value:{s.inlet_temperature,s.inlet_pressure,s.initial_viscosity,s.seed_permeability})
             if (!std::isfinite(value) || value<=0) throw std::invalid_argument("invalid full2D inlet/seed");
@@ -165,7 +173,7 @@ void validate(const Full2DProblem& p,const Full2DControl& c) {
         same_port(s.outlet_geometry,outlet.first,"outlet_geometry");
         same_port(s.outlet_profile,outlet.second,"outlet_profile");
         same_port(s.outlet_u_fraction,port_overlap_1d(widths,s.outlet_lo,s.outlet_hi,true),"outlet_u_fraction");
-        if (p.asymmetric) for (double value:{s.side_area_density,s.side_hydraulic_diameter,
+        if (p.asymmetric && !s.hx_porosity.size) for (double value:{s.side_area_density,s.side_hydraulic_diameter,
                                              s.reference_area_density,s.reference_hydraulic_diameter})
             if (!std::isfinite(value) || value<=0) throw std::invalid_argument("invalid offset-side geometry");
     }
@@ -232,7 +240,7 @@ void build_physical_evidence(const Full2DProblem& p,std::size_t side,Full2DFlow&
     const auto rho=to_real(view(f.density),g,direction);
     const double split=side==0?p.split_a:1.-p.split_a;
     Vector rho_eps(count);
-    for (std::size_t k=0;k<count;++k) rho_eps[k]=rho[k]*(p.total_porosity[k]*split);
+    for (std::size_t k=0;k<count;++k) rho_eps[k]=rho[k]*(s.hx_porosity.size?s.hx_porosity[k]:p.total_porosity[k]*split);
     f.mass_x.resize((g.nx+1)*g.ny); f.mass_y.resize(g.nx*(g.ny+1));
     for (std::size_t i=0;i<=g.nx;++i) for (std::size_t j=0;j<g.ny;++j) {
         double velocity;
@@ -273,7 +281,9 @@ Full2DFlow prepare_flow(const Full2DProblem& p,const Full2DControl& c,std::size_
     f.density=to_flow(view(current.density[side]),g,s.direction);
     f.viscosity=to_flow(view(current.viscosity[side]),g,s.direction);
     f.temperature=outer?to_flow(view(current.thermal.temperature[side]),g,s.direction):Vector(count,s.inlet_temperature);
-    f.epsilon=to_flow(p.total_porosity,g,s.direction); f.effective_viscosity.resize(count);
+    f.epsilon=to_flow(s.hx_porosity.size?s.hx_porosity:p.total_porosity,g,s.direction);
+    if (s.hx_porosity.size) for (auto& value:f.epsilon) value*=2.;
+    f.effective_viscosity.resize(count);
     PropertyEvaluator local;
     for (std::size_t k=0;k<count;++k) {
         if (s.fluid==Fluid::air) f.viscosity[k]=local.transport(Fluid::air,f.temperature[k],s.inlet_pressure).mu;
@@ -499,8 +509,8 @@ void prepare_thermal(const Full2DProblem& p,const std::array<SidePhysics,2>& phy
         }
         if (selected.conductivity==ConductivitySource::prepared)
             record_property_samples(t.property_sampling,side,outer,"thermal","prepared_property_state","inlet","inlet",
-                p.asymmetric?"copy_with_side_porosity_ratio":"copy",{"conductivity"});
-        if (p.asymmetric)
+                p.asymmetric && !s.hx_porosity.size?"copy_with_side_porosity_ratio":"copy",{"conductivity"});
+        if (p.asymmetric && !s.hx_porosity.size)
             record_property_samples(t.property_sampling,side,outer,"thermal_hv_ratio",provider,"inlet","inlet",
                 "scalar_evaluation",{"density","viscosity","Pr"});
         const auto& reference=inlet[side];
@@ -509,7 +519,7 @@ void prepare_thermal(const Full2DProblem& p,const std::array<SidePhysics,2>& phy
                 {&s.inlet_temperature,1},{"conductivity"});
         }
         double ratio=1.;
-        if (p.asymmetric) {
+        if (p.asymmetric && !s.hx_porosity.size) {
             temperature_ranges(r.range_observations,s.fluid,side,"property","asym-ratio","scalar",{},
                 {&s.inlet_temperature,1},{"density","viscosity"});
             const auto reduced=[&](double area,double diameter,const char* layout) {
@@ -539,17 +549,19 @@ void prepare_thermal(const Full2DProblem& p,const std::array<SidePhysics,2>& phy
         }
         for (std::size_t k=0;k<n;++k) {
             const double speed=std::sqrt(f.uc[k]*f.uc[k]+f.vc[k]*f.vc[k]);
+            const double diameter=s.hx_diameter.size?s.hx_diameter[k]:p.hydraulic_diameter[k];
+            const double area=s.hx_area.size?s.hx_area[k]:p.area_density[k];
             double re,pr,conductivity;
             if (selected.local_heat_transfer()) {
                 const auto props=properties.transport(selected.transport_fluid,t.temperature[side][k],s.inlet_pressure);
-                re=props.rho*std::abs(speed)*p.hydraulic_diameter[k]/std::max(props.mu,1e-30);
+                re=props.rho*std::abs(speed)*diameter/std::max(props.mu,1e-30);
                 pr=props.cp*props.mu/std::max(props.k,1e-30); conductivity=props.k;
             } else {
-                re=mean_rho*(std::abs(speed)+1e-12)*p.hydraulic_diameter[k]/mean_mu;
+                re=mean_rho*(std::abs(speed)+1e-12)*diameter/mean_mu;
                 pr=reference.pr; conductivity=reference.k;
             }
             const double nu=fluid_nusselt_ratio(s.fluid,p.topology,std::max(re,1.),pr,
-                                               p.nu_geometry_ratio[k],p.sco2_nu_multiplier);
+                                               s.hx_diameter.size?diameter/p.cell_length[k]:p.nu_geometry_ratio[k],p.sco2_nu_multiplier);
             observe_range_value(raw_re,re,k); observe_range_value(source_re,std::max(re,1.),k);
             if (s.fluid==Fluid::co2) observe_range_value(pr_range,pr,k);
             if (observation.available) {
@@ -560,9 +572,9 @@ void prepare_thermal(const Full2DProblem& p,const std::array<SidePhysics,2>& phy
                 observation.temperature_min=std::min(observation.temperature_min,t.temperature[side][k]);
                 observation.temperature_max=std::max(observation.temperature_max,t.temperature[side][k]);
             }
-            t.hv[side][k]=p.area_density[k]*std::max(nu,nusselt_floor(s.fluid))*conductivity/p.hydraulic_diameter[k];
-            if (p.asymmetric) t.hv[side][k]*=ratio;
-            t.conductivity[side][k]=p.fluid_conductivity[side][k]*(p.asymmetric?2.*split:1.);
+            t.hv[side][k]=area*std::max(nu,nusselt_floor(s.fluid))*conductivity/diameter;
+            if (p.asymmetric && !s.hx_porosity.size) t.hv[side][k]*=ratio;
+            t.conductivity[side][k]=p.fluid_conductivity[side][k]*(p.asymmetric && !s.hx_porosity.size?2.*split:1.);
         }
         merge_range_observation(r.range_observations,std::move(raw_re));
         if (s.fluid!=Fluid::air) temperature_ranges(r.range_observations,s.fluid,side,"property","main-hv","real-cell(x,y)",
@@ -611,7 +623,8 @@ struct ThermalRun {
             z.assign(n*2,0.);
             for(std::size_t side=0;side<2;++side) {
                 epsilon[side].resize(n);const double split=side==0?p.split_a:1.-p.split_a;
-                for(std::size_t k=0;k<n;++k)epsilon[side][k]=p.total_porosity[k]*split;
+                for(std::size_t k=0;k<n;++k)epsilon[side][k]=p.sides[side].hx_porosity.size?
+                    p.sides[side].hx_porosity[k]:p.total_porosity[k]*split;
                 if(const auto* error=port_check::energy_error(g,p.sides[side],t.mass_x[side],t.mass_y[side]))
                     throw std::invalid_argument(error);
             }
@@ -1114,7 +1127,7 @@ void Runtime::finish() {
         && (!r.refined || (thermal_converged(r.refined->thermal) && r.refined->extrapolated));
     const auto& g=p.grid;
     double core_volume=0., area_vol_int=0., dh_vol_int=0.;
-    std::array<double,2> eps_vol_int{}, hv_vol_int{};
+    std::array<double,2> eps_vol_int{}, hv_vol_int{}, side_area{}, side_dh{};
     const double lx=sum(g.dx), ly=sum(g.dy);
     for (std::size_t i=0;i<g.nx;++i) for (std::size_t j=0;j<g.ny;++j) {
         const auto k=i*g.ny+j;
@@ -1124,7 +1137,12 @@ void Runtime::finish() {
         dh_vol_int+=p.hydraulic_diameter[k]*vol;
         for (std::size_t s=0;s<2;++s) {
             const double split=s==0?p.split_a:(1.-p.split_a);
-            eps_vol_int[s]+=p.total_porosity[k]*split*vol;
+            const auto& spec=p.sides[s];
+            if (spec.hx_area.size) {
+                side_area[s]+=spec.hx_area[k]*vol;
+                side_dh[s]+=spec.hx_diameter[k]*vol;
+            }
+            eps_vol_int[s]+=(spec.hx_porosity.size?spec.hx_porosity[k]:p.total_porosity[k]*split)*vol;
             if (k < r.thermal.hv[s].size()) hv_vol_int[s]+=r.thermal.hv[s][k]*vol;
         }
     }
@@ -1142,9 +1160,9 @@ void Runtime::finish() {
             ev.available=true;
             ev.direction=s.direction;
             ev.core_volume=core_volume;
-            ev.wetted_area=area_vol_int*area_scale;
+            ev.wetted_area=s.hx_area.size?side_area[side]:area_vol_int*area_scale;
             ev.flow_length=s.direction<2?lx:ly;
-            ev.hydraulic_diameter=(dh_vol_int/core_volume)*dh_scale;
+            ev.hydraulic_diameter=s.hx_area.size?side_dh[side]/core_volume:(dh_vol_int/core_volume)*dh_scale;
             ev.porosity=eps_vol_int[side]/core_volume;
             ev.hv_volume_mean=hv_vol_int[side]/core_volume;
             ev.inlet_temperature=s.inlet_temperature;
@@ -1349,7 +1367,10 @@ void validate_continuation(const Full2DProblem& p,const Full2DControl& c,const F
             throw std::invalid_argument("full 2D continuation grid differs from input");
         for(std::size_t j=0;j<stream.size;++j)if(f.dy[j]!=stream[direction%2?stream.size-1-j:j])
             throw std::invalid_argument("full 2D continuation grid differs from input");
-        if(f.epsilon!=to_flow(p.total_porosity,g,direction))
+        const auto pore=p.sides[side].hx_porosity;
+        auto expected_eps=to_flow(pore.size?pore:p.total_porosity,g,direction);
+        if (pore.size) for (auto& value:expected_eps) value*=2.;
+        if(f.epsilon!=expected_eps)
             throw std::invalid_argument("full 2D continuation geometry differs from input");
         for(const auto* field:{&f.density,&f.viscosity,&f.effective_viscosity,&f.temperature})check(*field,n,true);
         for(const auto* field:{&f.pressure,&f.pressure_correction})check(*field,n);

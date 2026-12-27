@@ -33,6 +33,7 @@ struct Full2DSide {
     bool uniform_inlet;
     // Original scalar side/reference geometry used only for nonzero offset.
     double side_area_density, side_hydraulic_diameter, reference_area_density, reference_hydraulic_diameter;
+    ArrayView<const double> hx_porosity{},hx_area{},hx_diameter{};
 };
 
 struct Full2DProblem {

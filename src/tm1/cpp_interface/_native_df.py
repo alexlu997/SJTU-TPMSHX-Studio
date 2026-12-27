@@ -171,3 +171,13 @@ def row_means(permeability, inertial):
     return kr, fr
 _UNPATCHED_PRESSURE = pressure
 _UNPATCHED_QUICK_SIDE_SELECTION = quick_side_selection
+
+
+def resolve_hx_v1(topology, fluid, lengths, walls):
+    from tm1.preprocess.desktop_hx import require_capability
+    module = _module()
+    require_capability(module)
+    lengths, _, l_flat, t_flat = _matching_fields(lengths, walls, 'desktop HX fields must have matching extents')
+    out = np.empty(lengths.shape, dtype=np.float64)
+    _call(module.resolve_hx_v1, TOPOLOGY_CODES[topology], _fluid_code(fluid), l_flat, t_flat, out)
+    return out

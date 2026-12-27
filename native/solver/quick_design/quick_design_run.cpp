@@ -27,7 +27,7 @@ std::vector<double> copy(ArrayView<const double> source, std::size_t expected) {
 }
 
 std::vector<QuickRange> pass_ranges(const QuickDesignPassSide& pass, Fluid fluid, Topology topology,
-                                    std::size_t index, std::size_t side) {
+                                    std::size_t index, std::size_t side, bool desktop) {
     std::vector<RangeObservation> samples;
     const auto* stage = index ? "design-mean-pass" : "design-inlet-pass";
     const auto add = [&](RangeObservation row, double scalar) {
@@ -42,9 +42,15 @@ std::vector<QuickRange> pass_ranges(const QuickDesignPassSide& pass, Fluid fluid
         property("viscosity"); property("conductivity"); property("cp");
     };
     if (fluid == Fluid::air || fluid == Fluid::water) properties(stage, pass.evaluation_temperature);
-    if (fluid == Fluid::water)
+    if (!desktop && fluid == Fluid::water)
         properties("design-nu-representative-pr", model_coefficients::water_nu_reference_state[0]);
     add(closure_ranges::nu(fluid, topology, side, "nu", stage, "scalar", {}), pass.reynolds);
+    if (desktop && fluid == Fluid::co2) {
+        auto pr = closure_ranges::nu(fluid, topology, side, "nu", stage, "scalar", {});
+        pr.view = "nu_pr";
+        pr.bounds = model_coefficients::co2_nu_pr_range;
+        add(std::move(pr), pass.properties.pr);
+    }
 
     std::vector<tpmshx_range_observation_v1> views;
     for (const auto& sample : samples) views.push_back(range_observation_view(sample));
@@ -68,7 +74,8 @@ void execute(SavedQuickCase& input, QuickRun& run) {
     if (input.direction != (cross ? 2u : 1u))
         throw std::invalid_argument("quick-design flow direction disagrees with arrangement");
     for (std::size_t i = 0; i < 2; ++i)
-        input.sides[i].fluid = static_cast<Fluid>(select(input.fluids[i], {"air","water","sco2"}, "unsupported quick-design fluid"));
+        input.sides[i].fluid = input.control.desktop_hx_v1 && input.fluids[i] == "co2" ? Fluid::co2
+            : static_cast<Fluid>(select(input.fluids[i], {"air","water","sco2"}, "unsupported quick-design fluid"));
 
     auto& grid = input.grid;
     const bool plane = grid.nz == 1;
@@ -117,7 +124,7 @@ void execute(SavedQuickCase& input, QuickRun& run) {
         passes.emplace_back(Report::Object{{"pass",i ? "mean" : "inlet"},{"converged",pass.thermal.stop == TemperatureStop::converged},
             {"delegated_to_2d",plane}});
         for (std::size_t side = 0; side < 2; ++side)
-            run.ranges[i][side] = pass_ranges(pass.sides[side], input.sides[side].fluid, topology, i, side);
+            run.ranges[i][side] = pass_ranges(pass.sides[side], input.sides[side].fluid, topology, i, side, control.desktop_hx_v1);
     }
     const auto& last = raw.passes[raw.completed_passes-1];
     if (raw.stop != TemperatureStop::converged)

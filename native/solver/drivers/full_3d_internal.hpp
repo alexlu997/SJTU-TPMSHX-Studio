@@ -135,7 +135,7 @@ inline constexpr std::size_t model_h_3d_default_budget = 100;
 inline constexpr double water_startup_alpha_min = 1. / 4096.;
 
 inline bool strict_model_h(const Full3DInput& in) {
-    return in.geometry.asymmetric || (in.a.fluid == Fluid::water && in.b.fluid == Fluid::water);
+    return (in.geometry.asymmetric && !in.a.hx_area.size) || (in.a.fluid == Fluid::water && in.b.fluid == Fluid::water);
 }
 
 inline Full3DThermalMode thermal_mode(const Full3DInput& in, const Full3DControl& c) {

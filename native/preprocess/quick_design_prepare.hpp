@@ -41,6 +41,7 @@ struct QuickDesignInput {
     std::optional<double> chi;
     bool strict = false;
     std::uint32_t df_mode = 0;
+    bool desktop_hx_v1 = false;
     bool warm_start = false;
     std::array<std::size_t, 3> initial_shape{};
     std::array<ArrayView<const double>, 3> initial{};

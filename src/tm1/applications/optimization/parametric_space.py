@@ -152,6 +152,17 @@ def resolve_parametric_drag_basis(
 ) -> dict[str, Any]:
     if df_mode not in ('cfd_smooth', 'experimental'):
         raise ValueError(f'unsupported df_mode: {df_mode!r}')
+    if any(cfg.flags.desktop_hx_v1 for _, cfg, _, _ in conditions):
+        from tm1.preprocess.desktop_hx import POLICY, drag_basis
+        pair = conditions[0][1].fluid_A.type, conditions[0][1].fluid_B.type
+        for cid, cfg, _, _ in conditions:
+            cfg.validate_static_inputs()
+            if (not cfg.flags.desktop_hx_v1 or cfg.df_mode != df_mode or cfg.geometry.tpms != topology
+                    or (cfg.fluid_A.type, cfg.fluid_B.type) != pair):
+                raise ValueError(f'{cid}: inconsistent desktop HX study')
+        return dict(df_mode=df_mode, policy_id=POLICY, topology=topology, consistent=True,
+                    sides={side: dict(fluid=fluid, scope='HX-effective', drag_basis=drag_basis(topology, fluid, side))
+                           for side, fluid in zip('AB', pair, strict=True)})
     df_params = load_preparation_df_parameters()
     if df_mode == 'cfd_smooth':
         sides: dict[str, dict[str, Any]] = {}
@@ -251,6 +262,8 @@ class ParametricSpace:
         }
 
     def _speed_window_used(self) -> str | None:
+        if self.base_config.flags.desktop_hx_v1:
+            return None
         return None if self.base_config.df_mode != 'experimental' else ('application_u_mps' if self.allow_df_speed_admission else 'runtime_u_mps')
 
     def _hx_side_windows(self, hx: Mapping[str, Any], sw: str, cfg: ComputeConfig) -> list[tuple[str, str, tuple[float, float] | None]]:
@@ -297,7 +310,7 @@ class ParametricSpace:
         bc_a, bc_b = self._build_bcs_for_params(params)
         return [
             (cid, replace(cfg, geometry=replace(cfg.geometry, L_dom_m=params['L_dom_m'], H_dom_m=params['H_dom_m'], Lz_m=params['Lz_m'],
-                                                L_cell_mm=params['L_cell_mm'], t_wall_mm=params['t_wall_mm'], delta_levelset=0.0),
+                                                L_cell_mm=params['L_cell_mm'], t_wall_mm=params['t_wall_mm']),
                           bc_A=bc_a, bc_B=bc_b), ma, mb)
             for cid, cfg, ma, mb in self.conditions
         ]
@@ -319,6 +332,8 @@ class ParametricSpace:
     def _air_scale_f(self, l_cell: float, t_wall: float, sf_cache: dict[tuple[float, float], float] | None = None, quick_sel_fn: Any = None) -> float:
         if self.base_config.df_mode != 'experimental':
             return 1.0
+        if self.base_config.flags.desktop_hx_v1:
+            return _native_df.resolve_hx_v1(self.base_config.geometry.tpms, 'air', l_cell, t_wall).item()
         qfn, tpms = quick_sel_fn or _native_df.quick_side_selection, self.base_config.geometry.tpms
         if sf_cache is None:
             return float(qfn(tpms, 'air', l_cell, t_wall)['scale_F'])
@@ -385,6 +400,9 @@ class ParametricSpace:
         reasons, stage, speed_extrap = [], None, []
         inlet_speeds, inlet_re, air_1d_df, port_mask_spans = {}, {}, {}, {}
         port_mask_sig = port_mask_support_sig = port_fraction_state = None
+        desktop = self.base_config.flags.desktop_hx_v1
+        if desktop:
+            capacity_reference = df_cache = None
         speed_window = self._speed_window_used()
         try:
             arr = np.asarray(reject_boolean(x), dtype=np.float64)
@@ -406,7 +424,10 @@ class ParametricSpace:
         if not t_ok:
             reasons.append(f'cell_out_of_cfd_domain:t_wall_mm={t_wall:g}')
 
-        cell_m, dims_positive = l_cell * 1e-3, True
+        template = self.base_config.zones.enabled
+        cell_m = (max(self.base_config.zones.config['x_decision'][:len(self.base_config.zones.config['x_decision'])//2])
+                  if template else l_cell) * 1e-3
+        dims_positive = True
         for ax in ('L_dom_m', 'H_dom_m', 'Lz_m'):
             length = params[ax]
             if length <= 0.0:
@@ -483,12 +504,12 @@ class ParametricSpace:
             if l_ok and t_ok:
                 core_mass = core_solid_mass_kg(tpms, l_cell, t_wall, params['L_dom_m'], params['H_dom_m'], params['Lz_m'],
                                                solid_density_kg_m3=self.solid_density_kg_m3, uses_co2=uses_co2, material_label=self.material_label)['core_mass_kg']
-                if self.M_max_kg is not None and core_mass > self.M_max_kg:
+                if not desktop and self.M_max_kg is not None and core_mass > self.M_max_kg:
                     reasons.append(f'exceeds_M_max_kg:{core_mass:g} > {self.M_max_kg:g}')
         if reasons:
             stage = 'bounds_cell_grid_mass_vol'
 
-        cond_configs, g_info = None, None
+        cond_configs, g_info, porosity = None, None, {}
         inlet_props_ref = (capacity_reference.get('inlet_props') or {}) if capacity_reference is not None else {}
         if not reasons:
             hx, u_tol, cond_configs, ref_scale = df_params['hx'], float(df_params['hx']['velocity_absolute_tolerance_mps']), self.build_condition_configs(arr), None
@@ -505,8 +526,20 @@ class ParametricSpace:
                     used_exact = self._is_near_ref_bounds(cid, cfg, {'A': u_a, 'B': u_b}, hx, u_tol, speed_window, re_bounds_cache, g_info, inlet_props_ref)
                 if used_exact:
                     try:
+                        if desktop:
+                            from tm1.preprocess.prepare_3d import screen_desktop_inlet
+                            speeds, epsilon, porosity = screen_desktop_inlet(cfg, mdot_a, mdot_b)
+                            core_mass = volume * self.solid_density_kg_m3 * (1. - epsilon)
+                            if self.M_max_kg is not None and core_mass > self.M_max_kg:
+                                reasons.append(f'exceeds_M_max_kg:{core_mass:g} > {self.M_max_kg:g}')
+                                continue
+                            inlet_speeds[cid] = speeds
+                            for side, fluid, win in self._hx_side_windows(hx, 'calibration_u_mps', cfg):
+                                if win and not win[0]-u_tol <= speeds[side] <= win[1]+u_tol:
+                                    speed_extrap.append(f'{cid}:{side}:df_velocity_extrapolated')
+                            continue
                         caps = prepare_inlet_mass_capacities(cfg)
-                    except ValueError as exc:
+                    except (ValueError, _native_properties.StateError) as exc:
                         reasons.append(f'{cid}:inlet_capacity_failed:{exc}')
                         continue
                     cap_a, cap_b = float(caps['A']), float(caps['B'])
@@ -566,7 +599,7 @@ class ParametricSpace:
             if reasons:
                 stage = 'l1c_inlet_re'
 
-        if not reasons and self.screen_air_1d_df:
+        if not reasons and self.screen_air_1d_df and not template:
             assert g_info is not None
             eps_side, sF_air = 0.5 * float(g_info['epsilon']), self._air_scale_f(l_cell, t_wall, sf_cache=sf_cache)
             lengths = (params['L_dom_m'], params['H_dom_m'], params['Lz_m'])
@@ -578,7 +611,7 @@ class ParametricSpace:
                     if df_cache[df_k]:
                         reasons.append(f'{cid}:{side}:air_1d_pressure_collapse_risk(no_positive_outlet)')
                     continue
-                G = mdot / (eps_side * A_face)
+                G = mdot / (porosity.get(side, eps_side) * A_face)
                 dp, out_sq, no_pos = _native_df.pressure(tpms, l_cell, t_wall, sF_air * G, T_min, P_in, mu, L_flow / sF_air, compressible=True, strict=False)
                 if df_cache is not None:
                     df_cache[df_k] = bool(no_pos)
@@ -620,6 +653,8 @@ class ParametricSpace:
         return raw
 
     def build_capacity_reference(self) -> dict[str, Any] | None:
+        if self.base_config.flags.desktop_hx_v1:
+            return None
         base = self.base_parameters()
         probes = (0.5 * (self.lower + self.upper), np.clip(np.asarray([base[v] for v in self.variables], dtype=np.float64), self.lower, self.upper))
         uses_co2 = uses_plain_co2_geometry(self.base_config.fluid_A.type, self.base_config.fluid_B.type)
@@ -677,7 +712,9 @@ class ParametricSpace:
         n = arr.shape[0]
         if n == 0:
             return np.zeros(0, dtype=bool), np.zeros(0, dtype=np.int8), 0
-        if capacity_reference is None:
+        if self.base_config.flags.desktop_hx_v1:
+            capacity_reference = None
+        elif capacity_reference is None:
             capacity_reference = self.build_capacity_reference()
 
         lower, upper = self.lower, self.upper
@@ -995,7 +1032,7 @@ class ParametricSpace:
             'bounds': [[float(lo), float(hi)] for lo, hi in self.bounds], 'arrangement': self.arrangement,
             'port_template': deepcopy(self.port_template), 'objective_mode': self.objective_mode,
             'coarse_grid': list(self.coarse_grid),
-            'df_mode': self.base_config.df_mode, 'topology': self.base_config.geometry.tpms, 'delta_levelset': 0.0,
+            'df_mode': self.base_config.df_mode, 'topology': self.base_config.geometry.tpms, 'delta_levelset': float(self.base_config.geometry.delta_levelset),
             'allow_df_speed_admission': self.allow_df_speed_admission, 'allow_low_re_corners': self.allow_low_re_corners,
             'max_low_re_heat_share': self.max_low_re_heat_share, 'allow_calibration_transfer': self.allow_calibration_transfer,
             'allow_nu_re_extrapolation': False, 'solid_density_kg_m3': self.solid_density_kg_m3,
@@ -1003,6 +1040,8 @@ class ParametricSpace:
             'min_cells_per_axis': self.min_cells_per_axis, 'min_port_width_m': self.min_port_width_m,
             'drag_basis': deepcopy(self.drag_basis),
         }
+        if self.base_config.flags.desktop_hx_v1:
+            result.update(evaluation_policy='desktop_hx_v1', fixed_template=asdict(self.base_config.zones))
         if self.base_config.flags.fixed_port_x_cells is not None:
             result['fixed_port_x_cells'] = list(self.base_config.flags.fixed_port_x_cells)
         return result
@@ -1028,8 +1067,8 @@ def build_parametric_space(
         if not isinstance(cfg, ComputeConfig):
             raise TypeError(f'{cid}: config must be ComputeConfig')
         for bad, msg in ((not cfg.is_3d, 'a 3D ComputeConfig (Nz >= 2)'),
-                         (float(cfg.geometry.delta_levelset) != 0.0, 'symmetric channels (delta_levelset == 0.0)'),
-                         (cfg.zones.enabled, 'uniform cell geometry (zones disabled)')):
+                         (not cfg.flags.desktop_hx_v1 and float(cfg.geometry.delta_levelset) != 0.0, 'symmetric channels (delta_levelset == 0.0)'),
+                         (cfg.zones.enabled and not cfg.flags.desktop_hx_v1, 'uniform cell geometry (zones disabled)')):
             if bad:
                 raise ValueError(f'{cid}: parametric_v1 requires {msg}')
         validate_inlet_temperatures(cid, cfg.fluid_A.T_in_K, cfg.fluid_B.T_in_K)
@@ -1048,7 +1087,9 @@ def build_parametric_space(
         raise ValueError(f'unsupported arrangement: {arrangement!r}')
     if template['kind'] == 'shanghai_staggered' and arrangement != 'cross':
         raise ValueError('shanghai_staggered port_template requires cross arrangement')
-    if base_config.df_mode == 'experimental' and template['kind'] == 'partial_template':
+    if base_config.flags.desktop_hx_v1 and preparation_extrap_allow is False:
+        raise ValueError('desktop_hx_v1 requires preparation extrapolation')
+    if not base_config.flags.desktop_hx_v1 and base_config.df_mode == 'experimental' and template['kind'] == 'partial_template':
         for side in ('A', 'B'):
             if template.get(f'side_{side}'):
                 for cid, cfg, _, _ in inputs:
@@ -1061,6 +1102,8 @@ def build_parametric_space(
         allow_df_speed_admission=allow_df_speed_admission, allow_calibration_transfer=eff_transfer,
     )
     var_tuple = tuple(variables)
+    if base_config.zones.enabled and set(var_tuple).intersection(('L_cell_mm', 't_wall_mm')):
+        raise ValueError('fixed continuous template conflicts with L/t variables')
     if not (2 <= len(var_tuple) <= 8) or len(set(var_tuple)) != len(var_tuple):
         raise ValueError('parametric_v1 requires 2 to 8 unique active decision variables')
     if unknown_vars := [v for v in var_tuple if v not in ALL_PARAMETRIC_VARIABLES]:

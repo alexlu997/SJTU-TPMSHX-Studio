@@ -191,6 +191,13 @@ QuickDesignResult solve_quick_design(
         for (std::size_t side = 0; side < 2; ++side) {
             auto& output = pass.sides[side];
             output.evaluation_temperature = evaluation[side];
+            const auto& inlet = sides[side];
+            if (control.desktop_hx_v1 && index && uses_co2_eos(inlet.fluid)
+                && !is_certified_single_phase_co2_box(inlet.fluid,
+                    std::min(inlet.inlet_temperature, evaluation[side]),
+                    std::max(inlet.inlet_temperature, evaluation[side]),
+                    result.pressure[side].outlet, inlet.inlet_pressure))
+                throw std::invalid_argument("desktop_hx_v1 requires full_3d for this mean state");
             try { output.properties = evaluator.evaluate(sides[side].fluid,evaluation[side],sides[side].inlet_pressure); }
             catch (const WaterStateError& error) {
                 throw WaterStateError(stage+(side == 0 ? " A properties: " : " B properties: ")+error.what());
@@ -199,7 +206,12 @@ QuickDesignResult solve_quick_design(
             const double span = side == 1 && cross ? geometry.length : geometry.span;
             output.speed = sides[side].mass_flow/(props.rho*(eps_a*span*geometry.height));
             output.reynolds = props.rho*std::abs(output.speed)*geometry.hydraulic_diameter/props.mu;
-            const double nu = evaluator.quick_design_nu(sides[side].fluid,topology,output.reynolds,
+            const auto fluid = sides[side].fluid;
+            const double nu = control.desktop_hx_v1
+                ? std::max(nusselt_floor(fluid), fluid_nusselt(fluid, topology, output.reynolds,
+                    props.pr, geometry.cell_length, geometry.hydraulic_diameter,
+                    fluid == Fluid::sco2 ? control.sco2_multiplier : 1.))
+                : evaluator.quick_design_nu(sides[side].fluid,topology,output.reynolds,
                                                         geometry.cell_length,geometry.hydraulic_diameter);
             output.hv = geometry.area_density*nu*props.k/geometry.hydraulic_diameter;
             output.conductivity = eps_a*props.k;

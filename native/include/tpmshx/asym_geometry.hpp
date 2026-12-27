@@ -14,6 +14,12 @@ inline Levels double_levels(double C, double delta) {
 struct Porosity { double a, b, total; };
 struct SplitFields { std::vector<double> a, b; };
 struct ThermalSide { double area, diameter, reference_area, reference_diameter; };
+struct HxCell {
+    Sides porosity,area,diameter;
+};
+// Keep the symmetric material and split only its connected pore volume.
+HxCell hx_cell(Topology topology,double length_mm,double wall_mm,double delta,bool co2,
+               double epsilon,double area,double diameter,std::size_t index);
 struct PreparedSides {
     double split_a;
     std::optional<std::array<ThermalSide, 2>> sides;

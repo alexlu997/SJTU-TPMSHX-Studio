@@ -243,7 +243,10 @@ InletQueryResult inlet_property_values(const InletPropertyQuery& query,Records& 
     validate_host(8);
     const auto drag=fixed_df(static_cast<std::uint32_t>(input.geometry.topology),cell,input.geometry.wall_thickness_mm);
     output[7]=drag.K;output[8]=drag.cF;
-    if (query.exact_co2_drag) {
+    if (input.desktop_hx_v1) {
+        output[8]*=resolve_hx_v1(static_cast<std::uint32_t>(input.geometry.topology),
+            static_cast<std::uint32_t>(input.fluid),cell,input.geometry.wall_thickness_mm);
+    } else if (query.exact_co2_drag) {
         const auto factors=df_co2_factors();
         output[7]=df_apply_scale({&drag.K,1},{&factors.K,1},false).front();
         output[8]=df_apply_scale({&drag.cF,1},{&factors.cF,1},false).front();

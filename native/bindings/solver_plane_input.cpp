@@ -26,6 +26,7 @@ template<class T, size_t N> void numbers(nb::handle value, T (&out)[N]) {
 
 stages::PlaneExperiment plane_experiment(nb::dict data) {
     stages::PlaneExperiment spec{};
+    spec.desktop_hx_v1 = data.contains("desktop_hx_v1") && nb::cast<bool>(data["desktop_hx_v1"], false);
     spec.topology = number<uint32_t>(data["topology"]);
     spec.geometry_mode = number<uint32_t>(data["mode"]);
     auto domain = nb::cast<nb::tuple>(data["domain"], false);

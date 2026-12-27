@@ -359,15 +359,30 @@ Qualification evaluate_qualification(const ResultEvidence& result, const std::ma
         catch (const std::invalid_argument& error) {out.physical = verdict(false, out.physical.source, {{"checks", List{}}, {"reason", error.what()}});}
         catch (const std::out_of_range& error) {out.physical = verdict(false, out.physical.source, {{"checks", List{}}, {"reason", error.what()}});}
     } else out.physical.details.emplace("reason", "Quick Design does not provide a full physical solve");
+    bool known_ranges=false;
     try {
         const auto application = evaluate_applicability(result, host);
         List checks_list;
         const auto found = application.details.find("checks");
         if (found != application.details.end()) {
             const auto& groups = std::get<Object>(found->second.value);
+            const auto missing=application.details.find("missing");
+            known_ranges=result.desktop_hx_v1 && missing!=application.details.end()
+                && std::get<List>(missing->second.value).empty();
             for (const auto& group : {"inlet", "final"}) {
-                for (const auto& input : std::get<List>(groups.at(group).value)) {
+                const auto& observations=std::get<List>(groups.at(group).value);
+                if (observations.empty()) known_ranges=false;
+                for (const auto& input : observations) {
                     const auto& row = std::get<Object>(input.value);
+                    if (result.desktop_hx_v1 && (!std::holds_alternative<bool>(row.at("within_limit").value) || !std::get<bool>(row.at("within_limit").value))) {
+                        const auto& source=std::get<List>(row.at("source").value);
+                        const auto* name=source.empty()?nullptr:std::get_if<std::string>(&source.front().value);
+                        const auto* quantity=std::get_if<std::string>(&row.at("quantity").value);
+                        if (!name || !quantity || !std::holds_alternative<bool>(row.at("within_limit").value)
+                            || !(((*name=="nu" || *name=="nu_raw") && *quantity=="Re")
+                                || (*name=="nu_pr" && *quantity=="Pr")
+                                || *name=="df-experimental")) known_ranges=false;
+                    }
                     checks_list.emplace_back(Object{{"group", group}, {"side", row.at("side")}, {"source", row.at("source")},
                         {"quantity", row.at("quantity")}, {"status", row.at("status")}, {"passed", row.at("within_limit")}});
                 }
@@ -420,7 +435,12 @@ Qualification evaluate_qualification(const ResultEvidence& result, const std::ma
         optimization_values.push_back(requirement.second);
         if (requirement.second != true) optimization_reasons.emplace_back(requirement.first);
     }
-    const bool has_transfer = !result.transfer_flags.empty();
+    const bool has_transfer = result.desktop_hx_v1 || !result.transfer_flags.empty();
+    if (result.desktop_hx_v1) {
+        out.exploratory_scorable=result.calibration_verified && full_compute && recorded && completed==true
+            && out.convergence.passed==true && out.physical.passed==true && available==true
+            && known_ranges && out.applicability.passed.has_value() && !out.applicability.details.count("reason");
+    }
     const bool has_speed_extrap = !result.speed_extrapolation_flags.empty();
     if (has_transfer) {
         optimization_values.push_back(false);
@@ -523,11 +543,13 @@ Report report(const PhysicalBalance& value) {
 Report report(const Qualification& value) {
     Object design{{"status", value.design_status}, {"eligible", Report(value.design_eligible)}};
     for (const auto& row : value.design_details) design.emplace(row.first, row.second);
-    return Object{{"definition", value.definition}, {"source_result_id", value.source_result_id},
+    Object record{{"definition", value.definition}, {"source_result_id", value.source_result_id},
         {"execution", verdict_report(value.execution)}, {"convergence", verdict_report(value.convergence)},
         {"physical", verdict_report(value.physical)}, {"applicability", verdict_report(value.applicability)},
         {"metrics", verdict_report(value.metrics)}, {"model_scope", verdict_report(value.model_scope)},
         {"optimization", verdict_report(value.optimization)}, {"design", design}};
+    if (value.exploratory_scorable) record.emplace("exploratory_scorable",*value.exploratory_scorable);
+    return record;
 }
 Report report(const Evaluation& value) {
     Object metrics_record;

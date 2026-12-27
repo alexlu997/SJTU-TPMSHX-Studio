@@ -302,7 +302,7 @@ def _run_parametric_optimization(
     if not raw_inputs or len(raw_inputs) > 4:
         raise ValueError('parametric_v1 requires 1 to 4 operating conditions')
     for cid, cfg, _, _ in raw_inputs:
-        if isinstance(cfg, ComputeConfig) and cfg.zones.enabled:
+        if isinstance(cfg, ComputeConfig) and cfg.zones.enabled and not cfg.flags.desktop_hx_v1:
             raise ValueError(f'{cid}: parametric_v1 requires uniform cell geometry (zones disabled)')
     ids = tuple(row[0] for row in raw_inputs)
     requirements = validate_parametric_requirements(parametric_requirements, ids)
@@ -701,6 +701,10 @@ def _run_parametric_optimization(
             coarse_formal, coarse_expl = _summarize_coarse_qualification(cond_elig, ids)
             design_cond_rows = list(result.get('conditions', ()))
             basis_check = check_study_drag_basis_consistency([*all_completed_condition_rows, *design_cond_rows])
+            if space.base_config.flags.desktop_hx_v1:
+                from tm1.postprocess.verification_policy import validate_desktop_eligibility
+                for cid in ids:
+                    validate_desktop_eligibility(cond_elig[cid], summaries[cid]['config_snapshot'])
             if not basis_check['consistent']:
                 raise ValueError('parametric study mixed incompatible per-side drag sources: ' + '; '.join(basis_check['signatures']))
             all_completed_condition_rows.extend(design_cond_rows)

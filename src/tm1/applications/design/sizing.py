@@ -37,7 +37,9 @@ _NAN_CASE_FIELDS = {k: math.nan for k in (
     'dP_hot_pa', 'dP_cold_frac', 'dP_cold_pa', 'Re_hot', 'Re_cold')}
 
 def _water_cache_key(case, topo, l, t, s, arrangement, tgt, k_s, prop_model, height, lo, hi, df_mode):
-    return (case.case, case.hot_fluid, case.T_in_h, case.P_in_h, case.mdot_h,
+    from tm1.preprocess.desktop_hx import resources_sha256
+    policy = resources_sha256() if getattr(case, 'desktop_hx_v1', False) else None
+    return (policy, case.case, case.hot_fluid, case.T_in_h, case.P_in_h, case.mdot_h,
             case.cold_fluid, case.T_in_c, case.P_in_c, case.mdot_c, case.Q, case.dPlim_h, case.dPlim_c, case.dT,
             topo, l, t, s, arrangement, tgt, k_s, prop_model, height, lo, hi, df_mode)
 
@@ -338,6 +340,13 @@ def _certificate_inputs_allowed(cases, geo, s_lo, lo_lx, arrangement, k_s, prop_
                 return False
     return True
 
+def design_geometry(cases, topo, length, wall, conductivity):
+    if any(getattr(c, 'desktop_hx_v1', False) and 'co2' in (c.hot_fluid, c.cold_fluid) for c in cases):
+        from tm1.physical_models.co2_correlations import geometry
+        return geometry(topo, length, wall, conductivity)
+    return tpms_geometry(topo, length, wall, conductivity, N=GEOM_N)
+
+
 def size_fixed_cell(cases, topo, l, t, arrangement="cross", rho_s=RHO_S, k_s=K_STEEL, prop_model="const",
                     height=None, control: RunControl | None = None, max_span_m: float | None = None,
                     max_length_m: float | None = None, df_mode: str = "cfd_smooth",
@@ -353,7 +362,8 @@ def size_fixed_cell(cases, topo, l, t, arrangement="cross", rho_s=RHO_S, k_s=K_S
                     resolve_study_drag_basis(cases, [(topo, l, t)], df_mode=df_mode) if df_mode != 'cfd_smooth' else None)
         eff_df = resolved['effective_df_mode'] if resolved is not None else 'cfd_smooth'
         drag_basis = candidate_drag_basis(cases, topo, l, t, resolved)
-        geo = tpms_geometry(topo, l, t, k_s, N=GEOM_N)
+        desktop = bool(drag_basis and drag_basis.get('policy_id') == 'desktop_hx_v1')
+        geo = design_geometry(cases, topo, l, t, k_s)
         EPS, _sz = geo["epsilon"], ((lambda sv: sv) if height is None else (lambda _sv: height))
         cool_gov = max(cases, key=_cool_proxy)
         s_lo, lo_lx = max(0.010, N_MIN * l / 1000.0), max(2.0 * l / 1000.0, 1e-3)
@@ -363,7 +373,7 @@ def size_fixed_cell(cases, topo, l, t, arrangement="cross", rho_s=RHO_S, k_s=K_S
                 _candidate(topo, l, t, 'span_search', 'governing_condition', condition_id=cool_gov.case,
                            target_kind=_target_kind(cool_gov), Lx_bounds_m=(lo_lx, lx_max), span_bounds_m=(s_lo, s_hi))), drag_basis=drag_basis)
         s_hi_clamp = None
-        if eff_df == 'experimental':
+        if eff_df == 'experimental' and not desktop:
             w_lo, w_hi, win_err, s_hi_clamp = _window_s_bounds(cases, topo, l, t, s_lo, s_hi, arrangement, lo_lx, lx_max, height)
             if w_lo is None:
                 return _rejected(topo, l, t, arrangement, _velocity_window_record(
@@ -372,7 +382,7 @@ def size_fixed_cell(cases, topo, l, t, arrangement="cross", rho_s=RHO_S, k_s=K_S
             w_lo, w_hi = s_lo, s_hi
 
         def _lx_win(s):
-            return (lo_lx, lx_max, None, None) if eff_df != 'experimental' else _window_lx_bounds(
+            return (lo_lx, lx_max, None, None) if desktop or eff_df != 'experimental' else _window_lx_bounds(
                 cases, topo, l, t, s, arrangement, lo_lx, lx_max, height)
 
         def _hot_screen(s):
@@ -552,7 +562,7 @@ def size_fixed_cell(cases, topo, l, t, arrangement="cross", rho_s=RHO_S, k_s=K_S
                     raise _Phase1ProbeError() from exc
             return (None, None) if lx_dp is None else (_native_flow.volume(sv, _sz(sv), lx_dp), lx_dp)
 
-        if _certificate_inputs_allowed(cases, geo, s_lo, lo_lx, arrangement, k_s, prop_model, height):
+        if not desktop and _certificate_inputs_allowed(cases, geo, s_lo, lo_lx, arrangement, k_s, prop_model, height):
             try:
                 dp_best = _minimize_span(_eval_s_dp)
             except _Phase1ProbeError:
@@ -638,5 +648,14 @@ def size_fixed_cell(cases, topo, l, t, arrangement="cross", rho_s=RHO_S, k_s=K_S
         return _build_design(s_star, Lx_star, [(c, _final_case(c, s_star, Lx_star)) for c in cases])
 
     token = _WATER_SEARCH_CACHE.set({})
-    try: return _run()
-    finally: _WATER_SEARCH_CACHE.reset(token)
+    try:
+        return _run()
+    except (ValueError, ArithmeticError) as exc:
+        if not cases or not getattr(cases[0], 'desktop_hx_v1', False):
+            raise
+        basis = resolve_study_drag_basis(cases, [(topo, l, t)], df_mode=df_mode)
+        return _rejected(topo, l, t, arrangement, diagnostic_record(
+            'quick.invalid_candidate', str(exc), _candidate(topo, l, t, 'screening', 'desktop_hx_v1')),
+            drag_basis=candidate_drag_basis(cases, topo, l, t, basis))
+    finally:
+        _WATER_SEARCH_CACHE.reset(token)

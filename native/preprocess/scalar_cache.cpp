@@ -101,7 +101,7 @@ auto inlet_key(const PreparationInletKey& key) {
     std::optional<decltype(nu_key(Sco2NuSelection{}))> selection;
     if (key.sco2_nu) selection = nu_key(*key.sco2_nu);
     return std::make_tuple(key.geometry.topology, bits(key.geometry.cell_length_mm), bits(key.geometry.wall_thickness_mm),
-        key.fluid, bits(key.velocity_m_s), bits(key.temperature_K), bits(key.pressure_Pa), selection, key.co2_geometry);
+        key.fluid, bits(key.velocity_m_s), bits(key.temperature_K), bits(key.pressure_Pa), selection, key.co2_geometry, key.desktop_hx_v1);
 }
 
 using TableKey = std::tuple<Topology, std::size_t, std::vector<double>, std::vector<double>, std::array<bool,2>>;

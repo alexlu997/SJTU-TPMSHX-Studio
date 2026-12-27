@@ -99,6 +99,7 @@ def pack_input(config, targets, inlet_speed, max_cells):
         'k_s_W_mK': solid_k,
         'delta_levelset': delta,
         'sides': tuple(sides),
+        **({'desktop_hx_v1': True} if config.flags.desktop_hx_v1 else {}),
         'geometry_mode': geometry_mode,
         'df_mode': df_mode,
         'sco2_nu': host.pack_nu(config.sco2_nu),
@@ -177,7 +178,7 @@ def _copy_case(result):
         )
     }
     continuous = snap['continuous']
-    side_b_porosity = None if continuous else _detach_array(snap['side_b_porosity'], shape)
+    side_b_porosity = None if snap['side_b_porosity'] is None else _detach_array(snap['side_b_porosity'], shape)
     thermal_fields = None
     if snap['thermal_fields'] is not None:
         area_raw, dh_raw, por_raw = snap['thermal_fields']
@@ -193,6 +194,8 @@ def _copy_case(result):
     model_evidence = host.model_evidence(snap['model_evidence'])
     notices = list(snap['notices'])
     return SimpleNamespace(
+        hx={k: _detach_array(v, shape) for k, v in snap.get('desktop_hx_v1', {}).items()},
+        hx_bootstrap=tuple(_detach_array(v) for v in snap.get('hx_bootstrap', ())),
         continuous=continuous,
         widths=widths,
         edges=edges,

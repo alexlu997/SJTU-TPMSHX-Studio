@@ -212,6 +212,11 @@ def _geometry_from_summary(summary: Mapping[str, Any]) -> tuple[str, float, floa
             uses_plain_co2_geometry(cfg['fluid_A']['type'], cfg['fluid_B']['type']))
 
 
+def prepared_porosity(case):
+    from tm1.preprocess.prepare_3d import volume_porosity
+    return volume_porosity(case.design_fields['eps_arr'], [case.grid['d'+a] for a in 'xyz'])
+
+
 def evaluate_parametric_observation(summaries: Mapping[str, Mapping[str, Any]], requirements: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     req = _normalize_requirements(requirements)
     cids = tuple(req['conditions'])
@@ -222,6 +227,13 @@ def evaluate_parametric_observation(summaries: Mapping[str, Mapping[str, Any]], 
         if _geometry_from_summary(summaries[cid]) != geom0:
             raise ValueError(f'{cid}: geometry or fluid model disagrees with condition {cids[0]}')
     mass_info = core_solid_mass_kg(*geom0[:6], solid_density_kg_m3=req['solid_density_kg_m3'], uses_co2=geom0[6], material_label=req['material_label'])
+    first = summaries[cids[0]]
+    if first['config_snapshot'].get('flags', {}).get('desktop_hx_v1'):
+        eps = first['eligibility']['mean_porosity']
+        if any(s['eligibility']['mean_porosity'] != eps for s in summaries.values()):
+            raise ValueError('inconsistent prepared porosity')
+        mass_info.update(epsilon=eps, geometry_model='desktop_hx_v1',
+                         core_mass_kg=mass_info['envelope_volume_m3']*req['solid_density_kg_m3']*(1.-eps))
     core_mass, env_vol = mass_info['core_mass_kg'], mass_info['envelope_volume_m3']
     checks, q_cold_map, q_ratio_map = {}, {}, {}
     dp_a_res, dp_b_res, heat_res, all_res = [], [], [], []

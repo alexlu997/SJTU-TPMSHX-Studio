@@ -229,26 +229,28 @@ void bind_preparation_quick(nb::module_& module) {
     module.def("prepare_quick_design",
         [](nb::handle values_obj, nb::handle topology_obj, nb::handle arrangement_obj,
            nb::handle property_mode_obj, nb::handle fluids_obj, nb::handle have_height_obj,
-           nb::handle chi_obj, nb::handle strict_obj, nb::handle initial_obj, nb::handle df_mode_obj) {
+           nb::handle chi_obj, nb::handle strict_obj, nb::handle initial_obj, nb::handle df_mode_obj, bool desktop_hx_v1) {
             auto unpacked = unpack_quick_input(
                 values_obj, topology_obj, arrangement_obj, property_mode_obj,
                 fluids_obj, have_height_obj, chi_obj, strict_obj, initial_obj, df_mode_obj);
+            unpacked.input.desktop_hx_v1 = desktop_hx_v1;
             return run_quick_call([&] { return prep::prepare_quick_design(unpacked.input); });
         },
         "values"_a, "topology"_a, "arrangement"_a, "property_mode"_a, "fluids"_a,
-        "have_height"_a, "chi"_a.none(), "strict"_a, "initial"_a.none(), "df_mode"_a = 0);
+        "have_height"_a, "chi"_a.none(), "strict"_a, "initial"_a.none(), "df_mode"_a = 0, "desktop_hx_v1"_a.noconvert() = false);
 
     module.def("quick_pressure_fractions",
         [](nb::handle values_obj, nb::handle topology_obj, nb::handle arrangement_obj,
            nb::handle property_mode_obj, nb::handle fluids_obj, nb::handle have_height_obj,
-           nb::handle chi_obj, nb::handle strict_obj, nb::handle df_mode_obj) {
+           nb::handle chi_obj, nb::handle strict_obj, nb::handle df_mode_obj, bool desktop_hx_v1) {
             auto unpacked = unpack_quick_input(
                 values_obj, topology_obj, arrangement_obj, property_mode_obj,
                 fluids_obj, have_height_obj, chi_obj, strict_obj, nb::none(), df_mode_obj);
+            unpacked.input.desktop_hx_v1 = desktop_hx_v1;
             return run_quick_call([&] { return prep::quick_pressure_fractions(unpacked.input); });
         },
         "values"_a, "topology"_a, "arrangement"_a, "property_mode"_a, "fluids"_a,
-        "have_height"_a, "chi"_a.none(), "strict"_a, "df_mode"_a = 0);
+        "have_height"_a, "chi"_a.none(), "strict"_a, "df_mode"_a = 0, "desktop_hx_v1"_a.noconvert() = false);
 }
 
 }  // namespace tpmshx::bindings

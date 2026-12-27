@@ -229,6 +229,19 @@ VolumeInputHolder::VolumeInputHolder(nb::dict data, nb::dict settings) {
     auto widths = group(data["widths"], 3);
     for (size_t d = 0; d < 3; ++d) input.widths[d] = array(widths[d]);
     auto fields = nb::cast<nb::dict>(data["fields"], false);
+    if (data.contains("desktop_hx_v1") && nb::cast<bool>(data["desktop_hx_v1"], false)) {
+        input.desktop_hx_v1=true;
+        if (data.contains("hx_bootstrap")) {
+            const auto levels=group(data["hx_bootstrap"],2);
+            for (size_t i=0;i<2;++i) input.hx_bootstrap[i]=array(levels[i]);
+        }
+        input.sampled_cell=array(fields["sampled_L_mm"]);
+        input.sampled_wall=array(fields["sampled_t_mm"]);
+        for (size_t i=0;i<2;++i) {
+            input.hx_area[i]=array(fields[i?"A_0_B":"A_0_A"]);
+            input.hx_diameter[i]=array(fields[i?"D_h_B":"D_h_A"]);
+        }
+    }
     input.epsilon = array(fields["epsilon"]);
     input.epsilon_a = array(fields["epsilon_a"]);
     input.epsilon_b = array(fields["epsilon_b"]);

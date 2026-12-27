@@ -1,4 +1,5 @@
 #include "preparation_case_internal.hpp"
+#include "tpmshx/full_3d.hpp"
 
 namespace tpmshx::preparation {
 using namespace case_detail;
@@ -144,7 +145,7 @@ CaseInput3D validate_3d(CaseInput3D input,CaseScope3D scope,bool allow_mass=fals
     } else if (input.geometry_mode || input.geometry.delta_levelset!=0.)
         throw std::invalid_argument("native 3D preparation currently requires symmetric uniform geometry");
     validate_nu(input.sco2_nu);
-    if (input.continuous && input.geometry.delta_levelset!=0.)
+    if (!input.desktop_hx_v1 && input.continuous && input.geometry.delta_levelset!=0.)
         throw std::invalid_argument("Continuous spatial fields require delta_levelset=0");
     if (input.df_mode>1) throw std::invalid_argument("native 3D preparation DF mode must be CFD or experimental");
     if (allow_mass) for (std::size_t i=0;i<2;++i) if (input.sides[i].mass_flow_kg_s)
@@ -172,13 +173,13 @@ CaseInput3D validate_3d(CaseInput3D input,CaseScope3D scope,bool allow_mass=fals
         if (inlet.fluid==Fluid::air) check_air_inlet(inlet,i);
         if (inlet.fluid==Fluid::sco2) check_sco2_inlet(inlet,i);
     }
-    if (scope==CaseScope3D::spatial_v4) {
+    if (!input.desktop_hx_v1 && scope==CaseScope3D::spatial_v4) {
         const bool sco2=std::any_of(input.sides.begin(),input.sides.end(),[](const auto& side) {return side.fluid==Fluid::sco2;});
         if (sco2) check_sco2_geometry(input.geometry_mode==2,model.delta_levelset);
         if (co2_geometry(input)) check_co2_geometry(input.geometry_mode==2,model.delta_levelset);
     }
     if (velocities) for (std::size_t i=0;i<2;++i) positive(input.sides[i].velocity_m_s,std::string("fluid_")+(i?"B":"A")+".u_mps");
-    if (velocities && input.df_mode) {
+    if (!input.desktop_hx_v1 && velocities && input.df_mode) {
         if (per_cell_hx_transfer) {
             for (std::size_t side=0;side<2;++side) {
                 try {
@@ -328,7 +329,7 @@ void continuous_geometry_3d(PreparedCase3D& output,Records& records) {
     for (std::size_t field=0;field<2;++field) {
         thermal[field].resize(local_count);
         for (std::size_t i=0;i<local_count;++i)
-            thermal[field][i]=output.options.per_cell_hx_transfer?sampled[field][i]:(sampled[field][i]*1e-3)*1e3;
+            thermal[field][i]=(input.desktop_hx_v1 || output.options.per_cell_hx_transfer)?sampled[field][i]:(sampled[field][i]*1e-3)*1e3;
     }
     std::vector<double> epsilon(local_count),area(local_count),diameter(local_count),thermal_epsilon(local_count);
     if (co2_geometry(input)) {
@@ -378,6 +379,9 @@ void continuous_geometry_3d(PreparedCase3D& output,Records& records) {
         }
         output.sampled_cell_mm=cell_mm;
         output.sampled_wall_mm=wall_mm;
+    }
+    if (input.desktop_hx_v1) {
+        output.hx.cell_mm=cell_mm;output.hx.wall_mm=wall_mm;
     }
     store_spatial_fields_3d(output,std::move(cell_mm),std::move(wall_mm));
 }
@@ -463,14 +467,18 @@ void prepare_geometry_3d(PreparedCase3D& output,Records& records,bool check_spee
     if (input.continuous) continuous_geometry_3d(output,records);
     else if (input.geometry_mode==2) grid_geometry_3d(output,records);
     else {
-        prepare_thermal_sides_3d(output);
+        if (!input.desktop_hx_v1) prepare_thermal_sides_3d(output);
         output.total_porosity.assign(cells,uniform.epsilon);
         output.side_porosity.assign(cells,uniform.epsilon_a);
         const auto drag=fixed_df_batch(static_cast<std::uint32_t>(model.topology),
             {&model.cell_length_mm,1},{&model.wall_thickness_mm,1}).front();
         output.permeability.assign(cells,drag.K);output.forchheimer.assign(cells,drag.cF);
     }
-    if (model.delta_levelset!=0.) {
+    if (input.desktop_hx_v1) {
+        prepare_hx_fields(input,options,output.hx,uniform,output.total_porosity,output.area_density,output.hydraulic_diameter);
+        output.side_porosity=output.hx.porosity[0];
+        output.side_b_porosity=output.hx.porosity[1];
+    } else if (model.delta_levelset!=0.) {
         auto split=geometry::asym::split_porosity({output.total_porosity.data(),cells},output.thermal_sides.split_a);
         output.side_porosity=std::move(split.a);output.side_b_porosity=std::move(split.b);
     }
@@ -506,6 +514,7 @@ void air_uniform_ranges_3d(const PreparedCase3D& output,std::size_t side,Records
 
 void preflight_per_cell_3d(const PreparedCase3D& output,Records& records) {
     const auto& input=output.input;
+    std::array<std::vector<double>,2> diameters;
     const auto& options=output.options;
     const std::array<std::size_t,3> dims{
         output.widths[0].size(),output.widths[1].size(),output.widths[2].size()};
@@ -536,10 +545,15 @@ void preflight_per_cell_3d(const PreparedCase3D& output,Records& records) {
                 idx[stream_axis]=entry_index;
                 idx[cross2_axis]=ic2;
                 const std::size_t flat=(idx[0]*dims[1]+idx[1])*dims[2]+idx[2];
+                if (input.desktop_hx_v1) {
+                    diameters[i].push_back(output.hx.diameter[i][flat]);
+                    continue;
+                }
                 re_values.push_back(reynolds_point(
                     rho,inlet.velocity_m_s,output.hydraulic_diameter[flat],mu,events));
             }
         }
+        if (input.desktop_hx_v1) continue;
         records.floating(events);
         if (re_values.empty()) {
             throw PreparationError(1,"Fluid "+side+": inlet face has no open cells",
@@ -587,9 +601,44 @@ void preflight_per_cell_3d(const PreparedCase3D& output,Records& records) {
                 records.callbacks.observe_notice(records.callbacks.context,1,static_cast<std::uint32_t>(i),0.,reasons.front());
         }
     }
+    if (input.desktop_hx_v1) preflight(input,options,input.sides,records,&diameters);
+}
+
+// Rebuild the physical spline on the exact SIMPLE startup grid. Odd stream
+// counts put the extra cell at opposite ends for the two flow directions.
+void bootstrap_material(PreparedCase3D& output,Records& records) {
+    for (std::size_t side=0;side<2;++side) {
+        const auto direction=output.input.sides[side].port.direction;
+        auto widths=output.widths;
+        auto& packed=output.hx_bootstrap[side];
+        while (std::all_of(widths.begin(),widths.end(),[](const auto& axis) {
+                return axis.size()/2>=bootstrap_min_coarse_axis;})) {
+            for (std::size_t d=0;d<3;++d) {
+                auto& fine=widths[d];
+                const auto n=fine.size()/2;
+                const bool reverse=direction%2 && static_cast<std::size_t>(direction/2)==d;
+                if (reverse) std::reverse(fine.begin(),fine.end());
+                std::vector<double> coarse(n);
+                for (std::size_t i=0;i<fine.size();++i) coarse[std::min(i/2,n-1)]+=fine[i];
+                if (reverse) std::reverse(coarse.begin(),coarse.end());
+                fine=std::move(coarse);
+            }
+            PreparedCase3D level{};
+            level.input=output.input;level.options=output.options;level.widths=widths;
+            continuous_geometry_3d(level,records);
+            prepare_hx_fields(level.input,level.options,level.hx,output.uniform_geometry.geometry,
+                level.total_porosity,level.area_density,level.hydraulic_diameter);
+            const auto cells=level.permeability.size();
+            packed.insert(packed.end(),level.permeability.begin(),level.permeability.end());
+            for (std::size_t i=0;i<cells;++i) packed.push_back(level.forchheimer[i]*level.hx.scale[side][i]);
+            for (const auto v:level.hx.porosity[side]) packed.push_back(2.*v);
+            if (cells<=bootstrap_auto_cell_threshold) break;
+        }
+    }
 }
 
 void finish_case_3d(PreparedCase3D& output,Records& records) {
+    if (output.input.desktop_hx_v1 && output.input.continuous) bootstrap_material(output,records);
     const auto& input=output.input;
     const auto cells=output.total_porosity.size();
     for (std::size_t i=0;i<2;++i) if (input.sides[i].fluid==Fluid::air) {
@@ -701,6 +750,19 @@ void finish_case_3d(PreparedCase3D& output,Records& records) {
             continue;
         }
         const auto factors=drag_factors(input,inlet,i,records,evidence,input.continuous.has_value(),"scalar");
+        if (input.desktop_hx_v1 && input.continuous) {
+            side.forchheimer_scale_field=output.hx.scale[i];
+            const auto& scales=side.forchheimer_scale_field;
+            evidence.scale_forchheimer_mode="field";
+            evidence.scale_forchheimer=1.;
+            evidence.scale_forchheimer_summary=df_summary({scales.data(),cells},false);
+            evidence.base_permeability=df_summary({output.permeability.data(),cells},false);
+            evidence.applied_permeability=evidence.base_permeability;
+            evidence.base_forchheimer=df_summary({output.forchheimer.data(),cells},false);
+            const auto applied=df_apply_scale({output.forchheimer.data(),cells},{scales.data(),cells},false);
+            evidence.applied_forchheimer=df_summary({applied.data(),cells},false);
+            continue;
+        }
         const bool scalar_summary=inlet.fluid!=Fluid::co2;
         const std::size_t size=scalar_summary?1:cells;
         const std::vector<double> scale_k(size,factors.K),scale_f(size,factors.cF);
@@ -723,9 +785,12 @@ void finish_case_3d(PreparedCase3D& output,Records& records) {
     model_evidence(input,output.evidence,input.continuous.has_value() || input.geometry_mode==2);
     const std::vector<std::size_t> shape{output.widths[0].size(),output.widths[1].size(),output.widths[2].size()};
     if (input.continuous || input.geometry_mode==2) {
-        auto cell_mm=output.cell_length,wall_mm=output.wall_thickness;
-        for (auto& value:cell_mm) value*=1e3;
-        for (auto& value:wall_mm) value*=1e3;
+        auto cell_mm=input.desktop_hx_v1?output.hx.cell_mm:output.cell_length;
+        auto wall_mm=input.desktop_hx_v1?output.hx.wall_mm:output.wall_thickness;
+        if (!input.desktop_hx_v1) {
+            for (auto& value:cell_mm) value*=1e3;
+            for (auto& value:wall_mm) value*=1e3;
+        }
         records.range({"geometry","L_field_m"},"shared","prepared-geometry","physical-cell","fixed geometry domain","cell length","mm",
             {df_data::df_L_nodes.front(),df_data::df_L_nodes.back()},cell_mm,shape);
         records.range({"geometry","t_field_m"},"shared","prepared-geometry","physical-cell","fixed geometry domain","wall thickness","mm",
@@ -773,8 +838,9 @@ PreparedCase3D prepare_case_3d(const CaseInput3D& requested,const PreparationOpt
     output.input=validate_3d(requested,scope,false,true,options);
     output.options=options;
     Records records{output.evidence,callbacks,{},{}};
-    prepare_geometry_3d(output,records,!options.per_cell_hx_transfer);
-    if (options.per_cell_hx_transfer) preflight_per_cell_3d(output,records);
+    const bool local=options.per_cell_hx_transfer || output.input.desktop_hx_v1;
+    prepare_geometry_3d(output,records,!local);
+    if (local) preflight_per_cell_3d(output,records);
     finish_case_3d(output,records);
     return output;
 }
@@ -818,7 +884,7 @@ PreparedFlowCase3D prepare_flow_case_3d(const InletFlowRequest3D& request,const 
     finish_warnings(preliminary);
     resolve_speeds(targets,output.flow,scope,options);
     prepared.input=output.flow.input;
-    if (options.per_cell_hx_transfer) preflight_per_cell_3d(prepared,records);
+    if (options.per_cell_hx_transfer || prepared.input.desktop_hx_v1) preflight_per_cell_3d(prepared,records);
     else preflight(prepared.input,options,prepared.input.sides,records);
     finish_case_3d(prepared,records);return output;
 }

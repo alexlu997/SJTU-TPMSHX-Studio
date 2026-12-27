@@ -251,6 +251,7 @@ class FeatureFlags:
     graded_t_study: bool = False
     graded_l_study: bool = False
     graded_lt_sensitivity_study: bool = False
+    desktop_hx_v1: bool = False
 
 
 def validate_fixed_port_grid(cells, *, nx, is_3d):
@@ -365,7 +366,7 @@ class ComputeConfig:
             data['flags'].pop('fixed_port_x_cells')
         else:
             data['flags']['fixed_port_x_cells'] = list(self.flags.fixed_port_x_cells)
-        for k in ('per_cell_hx_transfer', 'graded_t_study', 'graded_l_study', 'graded_lt_sensitivity_study'):
+        for k in ('desktop_hx_v1', 'per_cell_hx_transfer', 'graded_t_study', 'graded_l_study', 'graded_lt_sensitivity_study'):
             if not getattr(self.flags, k):
                 data['flags'].pop(k)
         return data
@@ -390,7 +391,7 @@ class ComputeConfig:
         self.validate_static_inputs(_native_preparation=native_preparation)
         _validate_inlet_speeds(self.fluid_A, self.fluid_B, resolved_inlet_speeds)
         ge = self.geometry
-        if self.df_mode == 'experimental' and not native_preparation:
+        if self.df_mode == 'experimental' and not native_preparation and not self.flags.desktop_hx_v1:
             from tm1.cpp_interface import _native_df
             from tm1.model_configs.df_domain import CASE_GEOMETRY_LIMITS, TRAIN_L, TRAIN_T
             from tm1.model_configs.model_parameters import load_preparation_df_parameters
@@ -484,7 +485,7 @@ def _validate_static_settings(values, is_3d, *, _native_preparation=False, port_
         raise ValueError('ComputeConfig.solver.require_enthalpy_update_on_temperature must be boolean')
     for name, v in (
         ('zones.enabled', zones.enabled), ('extrap.allow', extrap.allow),
-        ('flags.variable_rho_cp', flags.variable_rho_cp),
+        ('flags.variable_rho_cp', flags.variable_rho_cp), ('flags.desktop_hx_v1', flags.desktop_hx_v1),
         ('flags.per_cell_hx_transfer', flags.per_cell_hx_transfer), ('flags.graded_t_study', flags.graded_t_study),
         ('flags.graded_l_study', flags.graded_l_study), ('flags.graded_lt_sensitivity_study', flags.graded_lt_sensitivity_study),
     ):
@@ -506,9 +507,21 @@ def _validate_static_settings(values, is_3d, *, _native_preparation=False, port_
             if act != exp:
                 raise ValueError(f'ComputeConfig.zones.{k}={act!r} conflicts with main geometry value {exp!r}')
     nu.validate()
+    if flags.desktop_hx_v1:
+        from tm1.physical_models.nu_correlations import sco2_effective_nu_config
+        from tm1.model_configs.df_domain import TRAIN_L, TRAIN_T
+        if df_mode != 'experimental' or not extrap.allow or nu != sco2_effective_nu_config():
+            raise ValueError('desktop_hx_v1 requires experimental D-F, extrap.allow and the exact Nu resource version')
+        if (flags.per_cell_hx_transfer or flags.fixed_port_x_cells is not None or flags.graded_t_study
+                or flags.graded_l_study or flags.graded_lt_sensitivity_study or zones.enabled and zones.axis != 'continuous'):
+            raise ValueError('desktop_hx_v1 requires uniform or continuous production geometry')
+        if (not _is_finite_real(ge.delta_levelset) or ge.tpms not in ('Diamond', 'Gyroid')
+                or not _is_finite_real(ge.L_cell_mm) or not TRAIN_L[0] <= ge.L_cell_mm <= TRAIN_L[1]
+                or not _is_finite_real(ge.t_wall_mm) or not TRAIN_T[0] <= ge.t_wall_mm <= TRAIN_T[1]):
+            raise ValueError('desktop_hx_v1 geometry outside the CFD domain')
     if zones.enabled and zones.axis == 'continuous':
         assert zones.config is not None
-        if ge.delta_levelset != 0.0:
+        if not flags.desktop_hx_v1 and ge.delta_levelset != 0.0:
             raise ValueError('Continuous spatial fields require delta_levelset=0')
         if not is_3d() and 'n_ctrl_z' in zones.config:
             raise ValueError('2D continuous fields cannot supply n_ctrl_z')
@@ -639,7 +652,7 @@ def _validate_static_settings(values, is_3d, *, _native_preparation=False, port_
         if fluid in fluids:
             if zones.enabled and zones.axis != 'continuous' and fluid in _GEOMETRY_RESTRICTIONS['discrete_zones']:
                 raise ValueError(f'{label} does not support discrete zones')
-            if ge.delta_levelset != 0. and fluid in _GEOMETRY_RESTRICTIONS['levelset_offset']:
+            if not flags.desktop_hx_v1 and ge.delta_levelset != 0. and fluid in _GEOMETRY_RESTRICTIONS['levelset_offset']:
                 raise ValueError('CO2 requires symmetric delta_levelset=0 geometry' if fluid == 'co2' else 'sCO2 V2 requires delta_levelset=0')
 
 

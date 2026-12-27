@@ -444,6 +444,24 @@ def audit_fine_check_evidence(
             except Exception as exc:
                 errors.append(f'invalid optimization-input.json: {exc}')
     history = record.get('history') if isinstance(record.get('history'), list) else []
+    if isinstance(frozen, Mapping) and (frozen.get('parametric_space') or {}).get('evaluation_policy') == 'desktop_hx_v1':
+        from .fine_check_policy import _validate_saved_parametric_policy
+        from tm1.postprocess.verification_policy import validate_desktop_eligibility, known_side_source_key
+        try:
+            _validate_saved_parametric_policy(frozen, 'optimization-input.json')
+            if frozen['parametric_space'] != record.get('parametric_space'):
+                raise ValueError('inconsistent frozen desktop HX policy')
+            for point in history:
+                if point.get('status') != 'completed':
+                    continue
+                for cond in frozen['conditions']:
+                    elig = point['condition_eligibility'][cond['condition_id']]
+                    validate_desktop_eligibility(elig, cond['config'])
+                    for s in 'AB':
+                        if known_side_source_key(point['drag_sources'][s]) != known_side_source_key(elig['drag_sources'][s]):
+                            raise ValueError('inconsistent desktop HX candidate basis')
+        except (ValueError, KeyError, TypeError) as exc:
+            errors.append(f'invalid desktop HX evidence: {exc}')
     audited_fine_checks: dict[int, dict[str, Any]] = {}
     raw_fcs = record.get('fine_checks') if isinstance(record.get('fine_checks'), Mapping) else {}
     for k, v in raw_fcs.items():

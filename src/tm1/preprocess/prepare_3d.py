@@ -97,7 +97,7 @@ def _parameters(config, uniform, context):
         params[name] = current != '0' if name == 'use_adaptive_amg_tol' else current == selected
     return params
 
-def _case(detached, config, case_id, context):
+def _case(detached, config, case_id, context, targets=None):
     widths, shape = detached.widths, detached.shape
     grid = dict(dimension=3, axis_order=('x', 'y', 'z'), length_unit='m')
     for index, axis in enumerate('xyz'):
@@ -137,7 +137,7 @@ def _case(detached, config, case_id, context):
         if current.drag is not None:
             drag[side] = shared.drag_application_metadata(current.drag, params['u_' + side])
         scale_field = getattr(current, 'forchheimer_scale_field', None)
-        if scale_field is not None:
+        if scale_field is not None and not config.flags.desktop_hx_v1:
             if side != 'A':
                 raise ValueError('per-cell forchheimer_scale_field is supported only on side A')
             design['forchheimer_scale_A'] = scale_field
@@ -155,6 +155,11 @@ def _case(detached, config, case_id, context):
     if not uses_coupled_model_h:
         prepared['ltne_max_iter'] = 20000
     params.update(thermal_geometry=thermal, df_application=drag or None, prepared=prepared)
+    if config.flags.desktop_hx_v1:
+        from .desktop_hx import attach
+        if detached.hx_bootstrap:
+            params['hx_bootstrap'] = detached.hx_bootstrap
+        attach(config, design, params, detached.hx, grid, targets)
     refs = tuple([ModelRef(name, version,
         {'fluid': getattr(config, 'fluid_' + 'AB'[index]).type, 'sco2_nu': asdict(config.sco2_nu)}
         if index < 2 else {'topology': config.geometry.tpms} if index == 3 else {},
@@ -172,11 +177,29 @@ def _case(detached, config, case_id, context):
         validate_forchheimer_scale_field(case, shape)
     return case
 
-def _execute(config, action, *, targets=None, case_id=None, start_observations=None):
+def volume_porosity(epsilon, widths):
+    import numpy as np
+    return float(np.einsum('ijk,i,j,k->', epsilon, *widths)
+                 / np.prod([v.sum() for v in widths]))
+
+
+def screen_desktop_inlet(config, mass_a, mass_b):
+    """Use the full native preparation kernel without building the saved case."""
+    if not config.flags.desktop_hx_v1:
+        raise ValueError('expected desktop HX inlet')
+    return _execute(config, 'prepare_flow_case', targets=(mass_a, mass_b), screen=True)
+
+
+def _execute(config, action, *, targets=None, case_id=None, start_observations=None, screen=False):
     from tm1.run_control.run_environment import _resolve_chi_s
     cell_cap, cap_error = _max_cells_3d()
     source, input_errors = native_preparation.pack_volume_input(
         config, targets, partial(_inlet_speed, action, targets), cell_cap)
+    if config.flags.desktop_hx_v1:
+        from .desktop_hx import require_capability
+        from tm1.cpp_interface import extensions
+        config.validate_static_inputs()
+        require_capability(extensions.load('preparation').module)
     chi_error = None
     try:
         chi = _resolve_chi_s()
@@ -235,8 +258,13 @@ def _execute(config, action, *, targets=None, case_id=None, start_observations=N
     if action == 'resolve_inlet_flow':
         return shared.resolved_flow_config(config, output, targets)
     speeds, detached = output
+    if screen:
+        epsilon = volume_porosity(detached.total_porosity, detached.widths)
+        return dict(zip('AB', speeds, strict=True)), epsilon, {
+            side: float(detached.hx['eps_'+side].flat[0]) for side in 'AB'
+        } if not detached.continuous else {}
     resolved = shared.resolved_flow_config(config, speeds, targets)
-    return _case(detached, resolved, case_id, context)
+    return _case(detached, resolved, case_id, context, targets)
 
 def prepare_case(config: ComputeConfig, *, case_id: str):
     config = ComputeConfig.from_dict(asdict(config), _native_preparation=True)

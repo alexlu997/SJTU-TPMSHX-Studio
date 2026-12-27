@@ -239,6 +239,7 @@ struct ResultEvidence {
     Recorded<double> hydraulic_diameter;
     Recorded<tpmshx::EngineeringEvidence> engineering;
     std::vector<std::string> absent_records;
+    bool desktop_hx_v1=false,calibration_verified=false;
     std::vector<std::string> transfer_flags;
     std::vector<std::string> speed_extrapolation_flags;
     Recorded<std::string> model_certificate_error;
@@ -264,7 +265,7 @@ struct Qualification {
     std::string definition{"result_qualification_v1"}, source_result_id;
     Verdict execution, convergence, physical, applicability, metrics, model_scope, optimization;
     std::string design_status;
-    Truth design_eligible;
+    Truth design_eligible,exploratory_scorable;
     Report::Object design_details;
 };
 struct Evaluation {

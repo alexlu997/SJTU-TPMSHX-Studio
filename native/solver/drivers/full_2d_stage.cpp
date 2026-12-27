@@ -270,7 +270,13 @@ struct SavedPlaneRun::Impl {
             callbacks?&this->callbacks:nullptr,data,control);
         if(!cpu_threads)throw std::invalid_argument("CPU thread count must be positive");
         control.enthalpy.cpu_threads=cpu_threads;
-        storage.reserve(29);
+        for (size_t j=0;j<2;++j) {
+            const auto& c=*config;
+            data.sides[j].hx_porosity={c.hx_porosity[j].data,c.hx_porosity[j].size};
+            data.sides[j].hx_area={c.hx_area[j].data,c.hx_area[j].size};
+            data.sides[j].hx_diameter={c.hx_diameter[j].data,c.hx_diameter[j].size};
+        }
+        storage.reserve(35);
         const auto copy=[&](ArrayView<const double>& field) {
             if(field.size && !field.data)throw std::invalid_argument("null full 2D input array");
             if(field.size)storage.emplace_back(field.data,field.data+field.size);else storage.emplace_back();
@@ -281,7 +287,7 @@ struct SavedPlaneRun::Impl {
             &data.hydraulic_diameter,&data.cell_length,&data.nu_geometry_ratio})copy(*field);
         for(auto& side:data.sides)
             for(auto* field:{&side.row_permeability,&side.row_forchheimer,&side.permeability,&side.forchheimer,
-                &side.inlet_geometry,&side.outlet_geometry,&side.inlet_profile,&side.outlet_profile,&side.outlet_u_fraction})copy(*field);
+                &side.hx_porosity,&side.hx_area,&side.hx_diameter,&side.inlet_geometry,&side.outlet_geometry,&side.inlet_profile,&side.outlet_profile,&side.outlet_u_fraction})copy(*field);
     }
 };
 PlaneEnergyState energy_state(const Full2DThermalState& state) {

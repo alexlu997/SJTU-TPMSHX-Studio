@@ -156,6 +156,22 @@ def _validate_saved_parametric_policy(data: Mapping[str, Any], label: str) -> No
     space_doc = data.get('parametric_space')
     if not isinstance(space_doc, Mapping):
         raise ValueError(f'{label}: missing parametric_space')
+    snapshots = [row.get('config', {}) for row in data.get('conditions', ()) if isinstance(row, Mapping)]
+    if (space_doc.get('evaluation_policy') == 'desktop_hx_v1'
+            or any(cfg.get('flags', {}).get('desktop_hx_v1') for cfg in snapshots)):
+        from tm1.preprocess.desktop_hx import POLICY, drag_basis
+        study = space_doc.get('drag_basis', {})
+        if (not snapshots or space_doc.get('evaluation_policy') != POLICY or study.get('policy_id') != POLICY
+                or space_doc.get('df_mode') != 'experimental' or study.get('df_mode') != 'experimental'):
+            raise ValueError(f'{label}: missing desktop HX study basis')
+        for snapshot in snapshots:
+            config = ComputeConfig.from_dict(snapshot, prepared_grid=True)
+            if (not config.flags.desktop_hx_v1 or config.geometry.tpms != space_doc['topology']
+                    or config.geometry.delta_levelset != space_doc.get('delta_levelset')
+                    or snapshot.get('zones') != space_doc.get('fixed_template')
+                    or any(study.get('sides', {}).get(s, {}).get('drag_basis')
+                           != drag_basis(config.geometry.tpms, getattr(config, 'fluid_'+s).type, s) for s in 'AB')):
+                raise ValueError(f'{label}: inconsistent desktop HX study basis')
     if space_doc.get('allow_nu_re_extrapolation', False) is not False:
         raise ValueError(f'{label}: parametric_space.allow_nu_re_extrapolation is forbidden')
     req_doc = data.get('parametric_requirements')
@@ -548,6 +564,14 @@ def _recompute_condition_eligibility(
     cfg_snap: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     elig = cond_row.get('eligibility')
+    if (cfg_snap or {}).get('flags', {}).get('desktop_hx_v1') and cond_row.get('status') == 'completed':
+        from tm1.postprocess.verification_policy import validate_desktop_eligibility
+        try:
+            validate_desktop_eligibility(elig, cfg_snap)
+            if cond_row.get('drag_sources') != elig['drag_sources']:
+                raise ValueError('missing or conflicting executed side evidence')
+        except ValueError as exc:
+            raise FineCheckEvidenceError(f'{label}: {exc}') from exc
     if isinstance(elig, Mapping):
         return mutable_data(elig)
     qual = cond_row.get('qualification')

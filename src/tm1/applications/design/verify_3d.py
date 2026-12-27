@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import math
 from pathlib import Path
 from time import perf_counter
@@ -83,6 +83,9 @@ def _validate_df_mode_and_ports(df_mode: str, template: Mapping[str, Any], cases
     kind = template.get('kind')
     if kind not in ('full_open', 'shanghai_staggered', 'partial_template'):
         raise ValueError(f'unsupported port_template kind: {kind!r}')
+    from tm1.preprocess.quick_design import desktop_cases
+    if cases and desktop_cases(cases, df_mode):
+        return
     if df_mode == 'experimental' and kind == 'partial_template':
         if cases is None:
             raise ValueError('custom partial_template ports in experimental mode require operating cases '
@@ -127,6 +130,24 @@ def _design_lengths(design: Design) -> tuple[float, float, float]:
 
 def normalize_port_template(port_template: str | Mapping[str, Any] = 'full_open') -> dict[str, Any]:
     return normalize_template(port_template, _validate_unit_fraction, require_pairs=True)
+
+def fixed_port_template(snapshot):
+    """Keep both port spans proportional to the original envelope."""
+    fixed = ComputeConfig.from_dict(snapshot)
+    geo = fixed.geometry
+    template = {'kind': 'partial_template'}
+    for label, bc in (('side_A', fixed.bc_A), ('side_B', fixed.bc_B)):
+        first, second = _cross_spans(bc.dir, geo.L_dom_m, geo.H_dom_m, geo.Lz_m)
+        spec = template[label] = {'dir': bc.dir}
+        for end in ('in', 'out'):
+            for suffix, span in (('_', first), ('_z_', second)):
+                prefix = end + suffix
+                width = getattr(bc, prefix+'w')
+                if width and width > 0.:
+                    spec[prefix+'w_frac'] = width / span
+                    spec[prefix+'ctr_frac'] = getattr(bc, prefix+'ctr') / span
+    return normalize_port_template(template)
+
 
 def _build_port_bcs(arrangement: str, L_dom: float, H_dom: float, Lz: float,
                     template: Mapping[str, Any]) -> tuple[PartialBCConfig, PartialBCConfig]:
@@ -232,11 +253,38 @@ def select_top_k_candidates(designs: Sequence[Design], top_k: int = DEFAULT_TOP_
     feasible.sort(key=lambda d: (d.V, d.weight, cid(d), d.topo, d.l, d.t, d.arrangement, d.s, d.Lx, getattr(d, 'height', 0.0)))
     return feasible[:k]
 
+def check_screening_basis(design, cases):
+    from tm1.preprocess.quick_design import _desktop_sides
+    basis = getattr(design, 'drag_basis', None) or {}
+    if any(getattr(c, 'desktop_hx_v1', False) for c in cases):
+        if (basis.get('policy_id') != 'desktop_hx_v1' or basis.get('effective_df_mode') != 'experimental'
+                or basis.get('requested_df_mode') != 'experimental' or basis.get('stayed_smooth') is not False):
+            raise ValueError('missing desktop HX screening basis')
+        from tm1.preprocess.desktop_hx import _digest
+        if hasattr(design, 'fixed_template') or basis.get('evaluation') == 'full_3d':
+            if (not hasattr(design, 'fixed_template') or basis.get('evaluation') != 'full_3d'
+                    or basis.get('template_sha256') != _digest(design.fixed_template)):
+                raise ValueError('invalid full_3d template')
+        field = getattr(design, 'fixed_template', {}).get('zones', {}).get('enabled', False)
+        if not all(getattr(c, 'desktop_hx_v1', False) for c in cases):
+            raise ValueError('mixed desktop HX screening policies')
+        for case in cases:
+            sides = _desktop_sides(design.topo, (case.hot_fluid, case.cold_fluid), design.l, design.t, field=field)
+            if basis.get('conditions', {}).get(str(case.case)) != sides:
+                raise ValueError('inconsistent desktop HX screening basis')
+        if basis.get('sides') not in basis['conditions'].values():
+            raise ValueError('inconsistent desktop HX screening conditions')
+    elif basis.get('policy_id') == 'desktop_hx_v1':
+        raise ValueError('desktop HX screening requires desktop HX verification')
+
+
 def build_3d_config(
     design: Design, case: DesignCase, *, grid: tuple[int, int, int],
     port_template: str | Mapping[str, Any] = 'full_open',
     k_s: float = K_STEEL, df_mode: str = 'cfd_smooth',
 ) -> ComputeConfig:
+    if hasattr(design, 'fixed_template') and port_template == 'full_open':
+        port_template = design.drag_basis.get('port_template', port_template)
     template = normalize_port_template(port_template)
     _validate_df_mode_and_ports(df_mode, template, [case])
     if not (math.isfinite(case.T_in_h) and math.isfinite(case.T_in_c) and case.T_in_h > case.T_in_c):
@@ -246,13 +294,26 @@ def build_3d_config(
     L_dom, H_dom, Lz = _design_lengths(design)
     bc_a, bc_b = _build_port_bcs(design.arrangement, L_dom, H_dom, Lz, template)
     nx, ny, nz = _validate_grid_tuple(grid, 'grid') or (32, 16, 16)
-    return ComputeConfig(
+    config = ComputeConfig(
         fluid_A=FluidConfig(type=case.hot_fluid, u_mps=1.0, T_in_K=float(case.T_in_h), P_in_Pa=float(case.P_in_h)),
         fluid_B=FluidConfig(type=case.cold_fluid, u_mps=1.0, T_in_K=float(case.T_in_c), P_in_Pa=float(case.P_in_c)),
         geometry=GeometryConfig(tpms=design.topo, L_cell_mm=float(design.l), t_wall_mm=float(design.t),
                                 k_s_W_mK=float(k_s), L_dom_m=L_dom, H_dom_m=H_dom, Lz_m=Lz, delta_levelset=0.0),
         solver=SolverConfig(Nx=nx, Ny=ny, Nz=nz), bc_A=bc_a, bc_B=bc_b, extrap=ExtrapPolicy(allow=True),
         flags=FeatureFlags(variable_rho_cp=True), envelope_mode='raise', df_mode=df_mode)
+    if getattr(case, 'desktop_hx_v1', False):
+        from tm1.preprocess.desktop_hx import desktop_config
+        if hasattr(design, 'fixed_template'):
+            fixed = ComputeConfig.from_dict(design.fixed_template)
+            if (not fixed.flags.desktop_hx_v1 or not fixed.is_3d
+                    or (fixed.geometry.tpms, fixed.geometry.L_cell_mm, fixed.geometry.t_wall_mm)
+                    != (design.topo, design.l, design.t)):
+                raise ValueError('full_3d requires the original cell geometry and desktop HX model')
+            config = replace(config, flags=fixed.flags, zones=fixed.zones,
+                             geometry=replace(fixed.geometry, L_dom_m=L_dom, H_dom_m=H_dom, Lz_m=Lz),
+                             solver=replace(fixed.solver, Nx=nx, Ny=ny, Nz=nz))
+        return desktop_config(config)
+    return config
 
 def _extract_optional_metric(metrics: Mapping[str, Any], name: str) -> tuple[float | None, str | None]:
     if (item := metrics.get(name)) is None:
@@ -343,7 +404,13 @@ def _condition_record(
         'eligibility': eligibility, 'claims': claims,
         'experimental_validation': claims['experimental_validation'] if claims is not None else EXPERIMENTAL_VALIDATION_NOT_ESTABLISHED,
     }
+    if config.flags.desktop_hx_v1:
+        row.update(policy_id='desktop_hx_v1', delta_levelset=config.geometry.delta_levelset,
+                   evaluation='full_3d', zones=asdict(config.zones))
     if prepared is not None:
+        if config.flags.desktop_hx_v1:
+            from tm1.applications.optimization.parametric_objectives import prepared_porosity
+            row['mean_porosity'] = prepared_porosity(prepared)
         row['resolved_inlet_u_mps'] = {'A': float(prepared.parameters['u_A']), 'B': float(prepared.parameters['u_B'])}
         row['prescribed_mass_flow_kg_s'] = {'A': float(case.mdot_h), 'B': float(case.mdot_c)}
     if qualification is not None:
@@ -430,7 +497,7 @@ def evaluate_3d_condition(
             'formal_eligible': False, 'exploration_eligible': False, 'exceptions_used': [], 'transfer_flags': [],
             'transfer_sources': [], 'extrapolation_flags': [], 'unapproved_rejects': [f'{stage}_failed'],
             'low_re_heat_share': {'A': None, 'B': None},
-            'drag_sources': _fallback_drag_sources(field_result, prepared, eligibility, df_mode)}
+            'drag_sources': {} if config.flags.desktop_hx_v1 else _fallback_drag_sources(field_result, prepared, eligibility, df_mode)}
         return _condition_record(
             case, config, grid, df_mode, status='failed', stage=stage,
             failure_kind=_failure_kind_for(stage, exc), reason=f'{type(exc).__name__}: {exc}',
@@ -550,8 +617,12 @@ def verify_candidates_3d(
     meta_by_id: dict[int, dict[str, Any]] = {}
     for index, design in enumerate(shortlist_input):
         control.check_cancelled()
+        check_screening_basis(design, cases)
         lengths = _design_lengths(design)
-        D_h = float(tpms_geometry(design.topo, design.l, design.t, k_s)['D_h'])
+        from .sizing import design_geometry
+        D_h = float((design_geometry(cases, design.topo, design.l, design.t, k_s)
+                     if getattr(cases[0], 'desktop_hx_v1', False)
+                     else tpms_geometry(design.topo, design.l, design.t, k_s))['D_h'])
         grid_plan = select_verification_grids(
             *lengths, D_h, port_template_kind=template['kind'],
             coarse_grid=coarse_grid, coarse_max_cells=coarse_max_cells, require_fine=False)
@@ -567,12 +638,29 @@ def verify_candidates_3d(
             'fine_check_status': 'not_run', 'fine_flip_reasons': [], 'fine_conditions': [],
             'fine_summary': None, 'fine_vs_coarse': None, 'track': 'none',
         }
+        if hasattr(design, 'fixed_template'):
+            entry.update(evaluation='full_3d', fixed_template=design.fixed_template, approx=None)
+            if 'mean_porosity' in coarse_conditions[0]:
+                entry['weight_kg'] = float(design.V) * rho_s * (1.-coarse_conditions[0]['mean_porosity'])
         entries.append(entry)
         meta_by_id[id(entry)] = {'design': design, 'coarse_grid': grid_plan['coarse_grid'],
                                  'lengths': lengths, 'D_h': D_h}
 
-    _, study_drag_sources, drag_basis_consistent, study_drag_sigs = _collect_per_side_drag_sources(
-        [row for entry in entries for row in entry['coarse_conditions']])
+    rows = [row for entry in entries for row in entry['coarse_conditions']]
+    if getattr(cases[0], 'desktop_hx_v1', False):
+        from tm1.physical_models.nu_correlations import sco2_effective_nu_config
+        policy.update(policy_id='desktop_hx_v1', parameter_version=sco2_effective_nu_config().parameter_version)
+        groups = {}
+        for entry in entries:
+            for row in entry['coarse_conditions']:
+                if row['status'] == 'completed':
+                    groups.setdefault((entry['topology'], row['case']), []).append(row)
+        studies = [_collect_per_side_drag_sources(group) for group in groups.values()]
+        study_drag_sources = [source for _, sources, _, _ in studies for source in sources]
+        drag_basis_consistent = all(ok for _, _, ok, _ in studies)
+        study_drag_sigs = [s for _, _, _, sigs in studies for s in sigs]
+    else:
+        _, study_drag_sources, drag_basis_consistent, study_drag_sigs = _collect_per_side_drag_sources(rows)
     if not drag_basis_consistent:
         mismatch_note = 'mixed_drag_source_in_study:' + ' | '.join(study_drag_sigs)
         for entry in entries:
@@ -622,6 +710,12 @@ def verify_candidates_3d(
             flip_reasons = _check_fine_grid_flips(
                 entry['coarse_conditions'], fine_conditions, coarse_s, fine_summary, comparison,
                 fine_metric_tol=tol, fine_dp_metric_tol=dp_tol)
+            if getattr(cases[0], 'desktop_hx_v1', False):
+                for coarse_row, fine_row in zip(entry['coarse_conditions'],fine_conditions,strict=True):
+                    if not _collect_per_side_drag_sources([coarse_row,fine_row])[2]:
+                        flip_reasons.append('desktop_hx_v1_drag_basis_changed')
+                before, after = set(coarse_s['extrapolation_flags']), set(fine_summary['extrapolation_flags'])
+                entry['risk_change'] = dict(added=sorted(after-before),removed=sorted(before-after))
             entry.update(fine_conditions=fine_conditions, fine_summary=fine_summary,
                          fine_vs_coarse=comparison, fine_flip_reasons=flip_reasons)
             if flip_reasons:
@@ -670,6 +764,8 @@ def measure_three_grid_levels(
     k_s: float = K_STEEL, df_mode: str = 'cfd_smooth', allow_low_re_corners: bool = False,
     max_low_re_heat_share: float = DEFAULT_MAX_LOW_RE_HEAT_SHARE, control: RunControl | None = None,
 ) -> dict[str, Any]:
+    if hasattr(design, 'fixed_template') and port_template == 'full_open':
+        port_template = design.drag_basis.get('port_template', port_template)
     template = normalize_port_template(port_template)
     _validate_df_mode_and_ports(df_mode, template, [case])
     _validate_low_re_corner_policy(allow_low_re_corners, max_low_re_heat_share)

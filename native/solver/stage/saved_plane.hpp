@@ -64,6 +64,7 @@ struct PlaneDesignField {
 };
 
 struct PlaneExperiment {
+    bool desktop_hx_v1=false;
     uint32_t topology,geometry_mode,domain_count;
     uint32_t fluids[2],configured_flow[2];
     double domain_m[3],cell_length_mm,wall_thickness_mm,delta_levelset,velocity_m_s[2];

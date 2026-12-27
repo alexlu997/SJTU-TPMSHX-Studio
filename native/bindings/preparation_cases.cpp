@@ -110,6 +110,7 @@ prep::CaseInput2D unpack_case_input_2d(nb::handle obj) {
     if (const auto lz = opt_key(d, "physical_depth_m"); !lz.is_none())
         out.physical_depth_m = strict_number<double>(lz);
     out.geometry_mode = strict_number<std::uint32_t>(req_key(d, "geometry_mode"));
+    out.desktop_hx_v1 = opt_bool(d, "desktop_hx_v1");
     out.df_mode = strict_number<std::uint32_t>(req_key(d, "df_mode"));
     out.sco2_nu = unpack_sco2_nu(req_key(d, "sco2_nu"));
     return out;
@@ -256,6 +257,7 @@ prep::CaseInput3D unpack_case_input_3d(nb::handle obj) {
         };
     }
     out.geometry_mode = strict_number<std::uint32_t>(req_key(d, "geometry_mode"));
+    out.desktop_hx_v1 = opt_bool(d, "desktop_hx_v1");
     out.df_mode = strict_number<std::uint32_t>(req_key(d, "df_mode"));
     out.sco2_nu = unpack_sco2_nu(req_key(d, "sco2_nu"));
     return out;
@@ -565,6 +567,19 @@ public:
         out["y_edges"] = bytes_from_vec(g.y_edges);
         out["x_breaks"] = bytes_from_vec(g.x_breaks);
         out["y_breaks"] = bytes_from_vec(g.y_breaks);
+        if (p.input.desktop_hx_v1) {
+            nb::dict hx;
+            hx["sampled_L_mm"]=bytes_from_vec(p.hx.cell_mm);
+            hx["sampled_t_mm"]=bytes_from_vec(p.hx.wall_mm);
+            for (std::size_t i=0;i<2;++i) {
+                hx[i?"eps_B":"eps_A"]=bytes_from_vec(p.hx.porosity[i]);
+                hx[i?"A_0_B":"A_0_A"]=bytes_from_vec(p.hx.area[i]);
+                hx[i?"D_h_B":"D_h_A"]=bytes_from_vec(p.hx.diameter[i]);
+                if (!p.hx.scale[i].empty())
+                    hx[i?"forchheimer_scale_B":"forchheimer_scale_A"]=bytes_from_vec(p.hx.scale[i]);
+            }
+            out["desktop_hx_v1"]=hx;
+        }
         out["cell_length"] = bytes_from_vec(p.cell_length);
         out["wall_thickness"] = bytes_from_vec(p.wall_thickness);
         out["total_porosity"] = bytes_from_vec(p.total_porosity);
@@ -820,6 +835,21 @@ public:
         out["widths"] = nb::make_tuple(bytes_from_vec(p.widths[0]), bytes_from_vec(p.widths[1]), bytes_from_vec(p.widths[2]));
         out["edges"] = nb::make_tuple(bytes_from_vec(p.edges[0]), bytes_from_vec(p.edges[1]), bytes_from_vec(p.edges[2]));
         out["shape"] = nb::make_tuple(p.widths[0].size(), p.widths[1].size(), p.widths[2].size());
+        if (p.input.desktop_hx_v1) {
+            nb::dict hx;
+            hx["sampled_L_mm"]=bytes_from_vec(p.hx.cell_mm);
+            hx["sampled_t_mm"]=bytes_from_vec(p.hx.wall_mm);
+            for (std::size_t i=0;i<2;++i) {
+                hx[i?"eps_B":"eps_A"]=bytes_from_vec(p.hx.porosity[i]);
+                hx[i?"A_0_B":"A_0_A"]=bytes_from_vec(p.hx.area[i]);
+                hx[i?"D_h_B":"D_h_A"]=bytes_from_vec(p.hx.diameter[i]);
+                if (!p.hx.scale[i].empty())
+                    hx[i?"forchheimer_scale_B":"forchheimer_scale_A"]=bytes_from_vec(p.hx.scale[i]);
+            }
+            out["desktop_hx_v1"]=hx;
+            if (!p.hx_bootstrap[0].empty())
+                out["hx_bootstrap"]=nb::make_tuple(bytes_from_vec(p.hx_bootstrap[0]),bytes_from_vec(p.hx_bootstrap[1]));
+        }
         out["cell_length"] = bytes_from_vec(p.cell_length);
         out["wall_thickness"] = bytes_from_vec(p.wall_thickness);
         out["total_porosity"] = bytes_from_vec(p.total_porosity);
@@ -827,7 +857,7 @@ public:
         out["permeability"] = bytes_from_vec(p.permeability);
         out["forchheimer"] = bytes_from_vec(p.forchheimer);
         out["solid_conductivity"] = bytes_from_vec(p.solid_conductivity);
-        if (s.continuous) {
+        if (s.continuous && !p.input.desktop_hx_v1) {
             out["side_b_porosity"] = nb::none();
         } else {
             const auto& side_b = p.side_b_porosity.empty() ? p.side_porosity : p.side_b_porosity;

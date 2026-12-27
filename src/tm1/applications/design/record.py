@@ -97,6 +97,8 @@ def candidate_row(design):
         row[name] = value
     if getattr(design, 'drag_basis', None) is not None:
         row['drag_basis'] = design.drag_basis
+    if hasattr(design, 'fixed_template'):
+        row.update(evaluation='full_3d', fixed_template=design.fixed_template)
     return row
 
 def design(row):
@@ -113,14 +115,24 @@ def design(row):
     out = Design(**values)
     if 'drag_basis' in row:
         out.drag_basis = row['drag_basis']
+    if row.get('evaluation') == 'full_3d':
+        out.fixed_template = row['fixed_template']
     return out
 
 def case_row(case):
-    return {name: _float(getattr(case, key)) for key, name in _CASE.items()}
+    row = {name: _float(getattr(case, key)) for key, name in _CASE.items()}
+    if getattr(case, 'desktop_hx_v1', False):
+        from tm1.preprocess.desktop_hx import resources_sha256
+        row.update(desktop_hx_v1=True, resources_sha256=resources_sha256())
+    return row
 
 def design_case(row):
     from .cases import DesignCase
-    return DesignCase(**{key: _read_float(row[name]) if key not in ('hot_fluid', 'cold_fluid') else row[name]
+    if row.get('desktop_hx_v1'):
+        from tm1.preprocess.desktop_hx import resources_sha256
+        if row.get('resources_sha256') != resources_sha256():
+            raise ValueError('missing or different desktop HX resources')
+    return DesignCase(desktop_hx_v1=row.get('desktop_hx_v1', False), **{key: _read_float(row[name]) if key not in ('hot_fluid', 'cold_fluid') else row[name]
                          for key, name in _CASE.items()})
 
 def write(path, *, cases_file, cases, options, designs, termination_reason, elapsed_s, provenance,
@@ -131,6 +143,8 @@ def write(path, *, cases_file, cases, options, designs, termination_reason, elap
         termination_reason=termination_reason, partial=termination_reason != 'completed',
         elapsed_s=elapsed_s, provenance=provenance, physical_validation='not_established', screening=True,
         rows=[candidate_row(item) for item in designs])
+    if options.get('evaluation') == 'full_3d':
+        value.update(screening=False, evaluation='full_3d')
     if verification_3d is not None:
         value['verification_3d'] = verification_3d
     write_text(path, json.dumps(value, ensure_ascii=False, allow_nan=False) + '\n')
@@ -139,6 +153,32 @@ def read(path):
     value = read_json(path)
     if value.get('format') != FORMAT:
         raise ValueError(f'unsupported Quick Design record format: {value.get("format")!r}')
+    cases_raw = value.get('inputs', {}).get('cases', ())
+    if (any(row.get('desktop_hx_v1') or 'resources_sha256' in row for row in cases_raw) or
+            any((row.get('drag_basis') or {}).get('policy_id') == 'desktop_hx_v1' for row in value.get('rows', ()))):
+        from .verify_3d import check_screening_basis
+        from tm1.preprocess.desktop_hx import _verify_seal
+        from tm1.postprocess.verification_policy import validate_desktop_eligibility
+        if not cases_raw or not all(row.get('desktop_hx_v1') is True for row in cases_raw):
+            raise ValueError('missing desktop HX Quick Design policy')
+        cases = [design_case(row) for row in cases_raw]
+        for row in value['rows']:
+            check_screening_basis(design(row), cases)
+            for item in row['percase']:
+                status = item.get('run_status', {})
+                if status.get('converged'):
+                    evidence = status['calibration_evidence']
+                    _verify_seal(evidence)
+                    expected = row['drag_basis']['conditions'][str(item['case'])]
+                    if any(evidence['sides'][s]['drag_basis'] != expected[s]['drag_basis'] for s in 'AB'):
+                        raise ValueError('inconsistent Quick Design execution basis')
+        for candidate in (value.get('verification_3d') or {}).get('candidates', ()):
+            for stage in ('coarse_conditions','fine_conditions'):
+                for item in candidate[stage]:
+                    if item['status'] == 'completed':
+                        config = dict(geometry=dict(tpms=candidate['topology'],delta_levelset=item['delta_levelset']),
+                                      fluid_A=dict(type=item['hot_fluid']),fluid_B=dict(type=item['cold_fluid']))
+                        validate_desktop_eligibility(item['eligibility'],config)
     if 'verification_3d' in value:
         v = value['verification_3d']
         if not isinstance(v, dict) or v.get('format') != 'quick_design_verify_3d_v1':

@@ -65,7 +65,10 @@ void validate(const GridView& g,const Simple3DMaterialView& m,const Simple3DBoun
     extent(s.pressure,n,"pressure");extent(s.pressure_correction,n,"pressure_correction");extent(s.density,n,"density");
     extent(s.inlet_velocity,g.nx*g.nz,"inlet_velocity");
     extent(b.outlet_u_fraction,(g.nx+1)*g.nz,"outlet_u_fraction");extent(b.outlet_w_fraction,g.nx*(g.nz+1),"outlet_w_fraction");
-    positive(m.epsilon,"epsilon");fraction(m.epsilon,"epsilon");positive(m.viscosity,"viscosity");
+    positive(m.epsilon,"epsilon");// SIMPLE uses twice the physical pore fraction as the flux weight.
+    for (std::size_t i=0;i<m.epsilon.size;++i)
+        if (m.epsilon[i]>=2.) throw std::invalid_argument("invalid SIMPLE flux weight");
+    positive(m.viscosity,"viscosity");
     positive(m.effective_viscosity,"effective_viscosity");positive(m.permeability,"permeability");positive(m.forchheimer,"forchheimer",true);
     fraction(b.outlet_u_fraction,"outlet_u_fraction");fraction(b.outlet_w_fraction,"outlet_w_fraction");
     if (initial && !finite(s.inlet_velocity)) throw std::invalid_argument("nonfinite SIMPLE inlet velocity");

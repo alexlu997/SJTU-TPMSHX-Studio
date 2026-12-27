@@ -1,11 +1,75 @@
 #include "tpmshx/asym_geometry.hpp"
 #include "marching_cubes.hpp"
+#include <algorithm>
 #include <cmath>
+#include <string>
 #include <limits>
 #include <stdexcept>
 
 namespace tpmshx::geometry::asym {
 namespace {
+// Estimate dF/dphi and S from periodic cell centres. The coarea formula
+// weights the same level bins by the norm of the unit-cell gradient.
+struct LevelTable {
+    static constexpr std::size_t n=192,bins=512;
+    static constexpr double step=2./bins;
+    std::array<double,bins+1> cumulative{},surface{};
+    explicit LevelTable(Topology topology) {
+        const auto phi=phi_grid(topology,n);
+        std::array<double,bins> count{},gradient{};
+        for (std::size_t i=0;i<phi.size();++i) {
+            const auto j=static_cast<std::size_t>(std::abs(phi[i])/step);
+            double norm=0.;
+            for (const auto stride:{n*n,n,std::size_t{1}}) {
+                const auto a=(i/stride)%n;
+                const auto next=a+1==n?i-(n-1)*stride:i+stride;
+                const auto prev=a==0?i+(n-1)*stride:i-stride;
+                const auto difference=(phi[next]-phi[prev])*(.5*n);
+                norm+=difference*difference;
+            }
+            count.at(j)+=1.;
+            gradient.at(j)+=std::sqrt(norm);
+        }
+        // A centred triangular kernel removes lattice noise. Reflect at zero.
+        for (std::size_t i=0;i<=bins;++i) {
+            double weight=0.;
+            for (int k=-10;k<10;++k) {
+                const int j=static_cast<int>(i)+k;
+                const auto slot=static_cast<std::size_t>(j<0?-1-j:j);
+                if (slot>=bins) continue;
+                const auto w=10.-std::abs(k+.5);
+                surface[i]+=gradient[slot]*w;
+                weight+=w;
+            }
+            surface[i]/=weight*(2.*n*n*n)*step;
+            if (i) cumulative[i]=cumulative[i-1]+count[i-1]/(2.*n*n*n);
+        }
+    }
+    static double sample(const std::array<double,bins+1>& values,double level) {
+        const auto pos=std::abs(level)/step;
+        const auto i=static_cast<std::size_t>(pos);
+        return values[i]+(pos-static_cast<double>(i))*(values[i+1]-values[i]);
+    }
+    double fraction(double x) const {
+        return .5+std::copysign(sample(cumulative,x),x);
+    }
+    double inverse(double epsilon) const {
+        const auto target=(1.-epsilon)*.5;
+        const auto upper=std::lower_bound(cumulative.begin(),cumulative.end(),target);
+        if (upper==cumulative.begin() || upper==cumulative.end() || *upper<=upper[-1])
+            throw std::invalid_argument("noninvertible CO2 pore fraction");
+        return step*(static_cast<double>(upper-cumulative.begin()-1)+(target-upper[-1])/(*upper-upper[-1]));
+    }
+};
+const LevelTable& levels_for(Topology topology) {
+    if (topology==Topology::diamond) {
+        static const LevelTable diamond(Topology::diamond);
+        return diamond;
+    }
+    static const LevelTable gyroid(Topology::gyroid);
+    return gyroid;
+}
+
 std::size_t voxel_count(const Shape& shape) {
     if (!shape[0] || !shape[1] || !shape[2]) return 0;
     std::size_t count=1;
@@ -47,6 +111,32 @@ ArrayView<const std::uint8_t> view(const std::vector<std::uint8_t>& values) {
     return {values.data(),values.size()};
 }
 }  // namespace
+
+HxCell hx_cell(Topology topology,double length_mm,double wall_mm,double delta,bool co2,
+               double epsilon,double area,double diameter,std::size_t index) {
+    if (!(epsilon>0. && epsilon<1. && area>0. && diameter>0.))
+        throw std::invalid_argument("invalid HX material at cell "+std::to_string(index));
+    if (delta==0.) return {{.5*epsilon,.5*epsilon},{area,area},{diameter,diameter}};
+    const auto& table=levels_for(topology);
+    const double c=co2?table.inverse(epsilon):level_set_threshold(calibration(topology).level_set,wall_mm/length_mm);
+    // The two networks pinch off at the saddle levels of their implicit functions.
+    const double limit=topology==Topology::diamond?1.:std::sqrt(2.);
+    if (!(c>0. && c+std::abs(delta)<limit))
+        throw std::invalid_argument("disconnected desktop HX pore at physical cell "+std::to_string(index));
+    const auto a=table.fraction(delta-c),b=table.fraction(-delta-c);
+    const double reference=LevelTable::sample(table.surface,c);
+    HxCell result{};
+    for (std::size_t j=0;j<2;++j) {
+        const double r=(j?b:a)/(a+b);
+        const double g=LevelTable::sample(table.surface,j?delta+c:delta-c)/reference;
+        if (!(g>0. && std::isfinite(g) && r>0. && r<1.))
+            throw std::invalid_argument("invalid desktop HX split at physical cell "+std::to_string(index));
+        result.porosity[j]=epsilon*r;
+        result.area[j]=area*g;
+        result.diameter[j]=diameter*(2.*r)/g;
+    }
+    return result;
+}
 
 Porosity eps_sides(ArrayView<const double> phi, const Levels& levels) {
     check_view(phi);

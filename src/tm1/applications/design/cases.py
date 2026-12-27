@@ -26,7 +26,11 @@ class DesignCase:
     dPlim_h: float; dPlim_c: float   # 分数 (ΔP/P_in)
     dT: float | None = None    # 热侧温降 [K] (与 Q 二选一, 优先)
 
+    desktop_hx_v1: bool = False
+
     def __post_init__(self):
+        if type(self.desktop_hx_v1) is not bool:
+            raise ValueError('desktop_hx_v1 must be boolean')
         if type(self.case) is not int:
             raise ValueError('DesignCase.case must be an integer')
         for name in ('Q', 'dT', 'dPlim_h', 'dPlim_c'):

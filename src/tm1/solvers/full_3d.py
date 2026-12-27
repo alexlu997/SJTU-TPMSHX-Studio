@@ -36,6 +36,12 @@ def run_case(case, control, *, resume_state=None, checkpoint=None, checkpoint_du
         driver = full_3d_stage.StageDriver(control.native_library, table_directory=getattr(control, 'native_table_directory', None))
     except Exception:
         validate_saved_axes(case); raise
+    if case.parameters.get('desktop_hx_v1'):
+        from tm1.preprocess.desktop_hx import require_capability, bind_continuation
+        require_capability(driver.module)
+        resume_state, checkpoint = bind_continuation(case, resume_state, checkpoint)
+    elif resume_state is not None and 'desktop_hx_v1' in resume_state:
+        raise ValueError('incompatible desktop HX checkpoint')
     if (checked := driver.mesh_shape(case)) is None: validate_saved_axes(case)
     shape, cell_mm, wall_mm, nu = validate_saved_case(case, checked)
     output = full_3d_stage.run_stage(driver, case, shape, cell_mm, wall_mm, nu, control,
@@ -271,6 +277,9 @@ def capture_result(case, cfg, p, r, abi):
         model_roles=case.metadata['model_roles'],
         reporting_reference={k: diags[k] for k in ('Q', 'dP_A', 'dP_B', 'T_out_A', 'T_out_B')})
     metadata['execution_record'] = execution_record('cpp', backend_version, metadata, roles=case.metadata['model_roles'], **r['execution_facts'])
+    if case.parameters.get('desktop_hx_v1'):
+        from tm1.preprocess.desktop_hx import record_solution
+        record_solution(metadata)
     return FieldResult(
         result_id=str(uuid4()), case_id=case.case_id, backend_id='cpp', backend_version=backend_version,
         grid=case.grid, fields=fields, field_metadata=field_metadata, model_refs=case.model_refs,

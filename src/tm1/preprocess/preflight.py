@@ -32,6 +32,7 @@ class Preflight:
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     info: List[str] = field(default_factory=list)
+    calibration_evidence: dict | None = None
 
     def ok(self) -> bool:
         return not self.errors and not self.warnings
@@ -211,4 +212,11 @@ def preflight_config(config: ComputeConfig) -> Preflight:
             report.errors.append(warning.message)
         else:
             report.warnings.append(warning.message)
+    if config.flags.desktop_hx_v1 and not report.errors:
+        from tm1.data_types.portable_data import mutable_data
+        from tm1.preprocess.api import prepare_case
+
+        prepared = prepare_case(config, case_id='desktop-hx-preflight')
+        report.calibration_evidence = mutable_data(prepared.parameters['calibration_evidence'])
+        report.info.append('实验标定外推。实测组合未核实，局部换热适用范围待求解核验。')
     return report

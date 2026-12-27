@@ -3,6 +3,7 @@
 namespace tpmshx::bindings {
 
 void bind_preparation(nb::module_& module) {
+    module.attr("A1_INTERFACE_VERSION") = 1;
     module.attr("INTERFACE_VERSION") = 5;
     module.attr("BUILD_ID") = TPMSHX_BINDING_BUILD_ID;
     bind_preparation_flow(module);

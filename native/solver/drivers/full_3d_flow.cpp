@@ -131,7 +131,7 @@ Values open_intersections(const Values& fine, const Values& coarse, double lo, d
 
 void bootstrap(const Full3DSide& a, const Full3DFlowState& geometry, Full3DFlowState& fine,
                Simple3DSolver& solver, const Simple3DControl& parent, std::size_t iterations,
-               Full3DFlowState::BootstrapTrace& trace, std::size_t depth = 1) {
+               Full3DFlowState::BootstrapTrace& trace, std::size_t depth = 1, std::size_t offset = 0) {
     Full3DFlowState::Bootstrap info;
     const auto fg = grid(geometry);
     const auto fn = shape(fg);
@@ -163,13 +163,29 @@ void bootstrap(const Full3DSide& a, const Full3DFlowState& geometry, Full3DFlowS
             }
         }
         const auto cg = grid(c);
-        c.permeability = block_average(geometry.permeability, fn);
-        c.forchheimer = block_average(geometry.forchheimer, fn);
-        const double eps_mean = average(geometry.epsilon);
-        double variance = 0.;
-        for (double v : geometry.epsilon) variance += (v - eps_mean) * (v - eps_mean);
-        c.epsilon = std::sqrt(variance / static_cast<double>(geometry.epsilon.size())) > 1e-12
-            ? block_average(geometry.epsilon, fn) : Values(count, geometry.epsilon[0]);
+        if (a.hx_bootstrap.size) {
+            std::array<std::size_t,3> real{};
+            for (std::size_t d=0;d<3;++d) real[a.solver_axes[d]]=cn[d];
+            const GridView physical{real[0],real[1],real[2],{},{},{}};
+            const auto read_field=[&]() {
+                if (offset>a.hx_bootstrap.size || count>a.hx_bootstrap.size-offset)
+                    throw std::invalid_argument("incomplete desktop HX startup field");
+                const auto* data=a.hx_bootstrap.data+offset;
+                offset+=count;
+                return to_solver(physical,a,{data,count});
+            };
+            c.permeability=read_field();
+            c.forchheimer=read_field();
+            c.epsilon=read_field();
+        } else {
+            c.permeability = block_average(geometry.permeability, fn);
+            c.forchheimer = block_average(geometry.forchheimer, fn);
+            const double eps_mean = average(geometry.epsilon);
+            double variance = 0.;
+            for (double v : geometry.epsilon) variance += (v - eps_mean) * (v - eps_mean);
+            c.epsilon = std::sqrt(variance / static_cast<double>(geometry.epsilon.size())) > 1e-12
+                ? block_average(geometry.epsilon, fn) : Values(count, geometry.epsilon[0]);
+        }
         const double rho = average(fine.density), mu = fine.viscosity[0];
         c.density.assign(count, rho);
         c.temperature.assign(count, a.inlet_temperature);
@@ -242,7 +258,7 @@ void bootstrap(const Full3DSide& a, const Full3DFlowState& geometry, Full3DFlowS
         if (controls.ideal_gas && controls.massflux_inlet) coarse.capture_massflux_target(view(c.fixed_inlet_massflux));
         trace.levels[level_index].child_selected = count > bootstrap_auto_cell_threshold;
         if (count > bootstrap_auto_cell_threshold)
-            bootstrap(a, c, c, coarse, controls, bootstrap_recursive_iterations, trace, depth + 1);
+            bootstrap(a, c, c, coarse, controls, bootstrap_recursive_iterations, trace, depth + 1, offset);
         try {
             c.last = coarse.solve(material(c), ports(c), flow_view(c), controls);
         } catch (...) {
@@ -364,7 +380,8 @@ void FlowRun::initialize(std::size_t s) {
     }
     const auto sg = grid(state);
     const auto n = sg.nx * sg.ny * sg.nz;
-    state.epsilon = to_solver(g, a, geo.epsilon, &properties.pool);
+    state.epsilon = to_solver(g, a, a.hx_area.size?(s?geo.epsilon_b:geo.epsilon_a):geo.epsilon, &properties.pool);
+    if (a.hx_area.size) for (auto& v:state.epsilon) v*=2.;
     state.permeability = to_solver(g, a, geo.permeability, &properties.pool);
     state.forchheimer = to_solver(g, a, geo.forchheimer, &properties.pool);
     for (double& value : state.permeability) value *= a.permeability_scale;

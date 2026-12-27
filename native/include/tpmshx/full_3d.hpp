@@ -55,6 +55,7 @@ struct Full3DSide {
     std::array<double,4> heat_transfer_geometry{1.,1.,1.,1.};
     // Optional physical (x,y,z) per-cell inertial scale field; empty uses forchheimer_scale.
     ArrayView<const double> forchheimer_scale_field{};
+    ArrayView<const double> hx_area{},hx_diameter{},hx_bootstrap{};
 };
 
 enum class Full3DThermalMode { temperature, model_h, true_h };

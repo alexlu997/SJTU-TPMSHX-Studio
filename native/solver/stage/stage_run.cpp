@@ -214,8 +214,38 @@ struct Packed2D {
         set(9,{fields[4].data(),cells});
         set(28,{fields[5].data(),cells});
         auto& c=config;
+        const bool hx=saved.experiment.desktop_hx_v1;
         c.asymmetric=p.input.delta_levelset!=0.;
-        c.topology=p.input.topology;c.thermal_mode=eos?2:!c.asymmetric && p.input.geometry_mode!=2?1:0;
+        if (hx) {
+            if (p.input.df_mode!=1 || !p.sco2_nu.mode || p.input.geometry_mode>1)
+                throw std::invalid_argument("inconsistent desktop HX plane models");
+            auto field=[&](const std::string& key) {
+                for (size_t i=0;i<saved.additional_count;++i) {
+                    const auto& item=saved.additional_fields[i];
+                    if (text_view(item.name)!=key) continue;
+                    array(item.values,cells);
+                    return tpmshx_model_h_array_v1{item.values.data,cells};
+                }
+                throw std::invalid_argument("missing desktop HX plane field "+key);
+            };
+            const auto length=field("sampled_L_mm"),wall=field("sampled_t_mm");
+            for (size_t j=0;j<2;++j) {
+                const std::string label=j?"B":"A";
+                c.hx_porosity[j]=field("eps_"+label);
+                c.hx_area[j]=field("A_0_"+label);
+                c.hx_diameter[j]=field("D_h_"+label);
+                if (spatial) {
+                    const auto scale=field("forchheimer_scale_"+label);
+                    for (size_t k=0;k<cells;++k)
+                        if (scale.data[k]!=preparation::resolve_hx_v1(p.input.topology,p.sides[j].inlet.fluid,
+                                length.data[k],wall.data[k]))
+                            throw std::invalid_argument("invalid desktop HX plane inertial scale");
+                } else {
+                    for (size_t k=0;k<cells;++k) fields[j][k]*=2.*c.hx_porosity[j].data[k]/p.total_porosity.data[k];
+                }
+            }
+        }
+        c.topology=p.input.topology;c.thermal_mode=eos?2:(!c.asymmetric || hx) && p.input.geometry_mode!=2?1:0;
         c.spatial_geometry=spatial?1:0;
         c.reference_cell_length=reference*1e-3;
         c.reference_porosity=!spatial?p.total_porosity.data[0]:p.epsilon;c.split_a=p.split_a;c.sco2_nu_multiplier=1.;
@@ -314,6 +344,24 @@ void validate_saved_experiment(const PlaneExperiment& settings,
             || settings.fluids[1]!=prepared->sides[1].inlet.fluid))
         throw std::invalid_argument("saved experimental topology or fluids disagree with the prepared case");
     const auto geometry_mode=prepared?prepared->input.geometry_mode:settings.geometry_mode;
+    if (settings.desktop_hx_v1) {
+        if (geometry_mode>1 || geometry_mode!=settings.geometry_mode)
+            throw std::invalid_argument("invalid desktop HX plane layout");
+        for (std::size_t j=0;j<2;++j) {
+            const auto sf=preparation::resolve_hx_v1(settings.topology,settings.fluids[j],
+                settings.cell_length_mm,settings.wall_thickness_mm);
+            flag(settings.configured_flow[j]);
+            if (!prepared && settings.configured_flow[j]) continue;
+            if (!positive(prepared?prepared->sides[j].inlet.velocity_m_s:settings.velocity_m_s[j]))
+                throw std::invalid_argument("invalid desktop HX plane inlet speed");
+            if (prepared) {
+                const auto& drag=prepared->sides[j].drag_evidence;
+                if (drag.scale_permeability!=1. || drag.scale_forchheimer!=(geometry_mode?1.:sf))
+                    throw std::invalid_argument("invalid desktop HX plane drag");
+            }
+        }
+        return;
+    }
     const auto scope=preparation::df_experiment_scope(settings.topology,settings.fluids[0],settings.fluids[1],
         geometry_mode,settings.delta_levelset==0.,settings.cell_length_mm,settings.wall_thickness_mm,
         {settings.domain_m,settings.domain_count});

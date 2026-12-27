@@ -21,11 +21,12 @@ def total_inlet_mass_capacity(design, parameters, grid, side):
     depth = geometry['Lz_m']
     if depth is None or not isfinite(depth) or depth <= 0:
         raise ValueError('2D total mass flow requires a positive physical Lz_m')
-    if geometry['delta_levelset'] != 0:
+    if geometry['delta_levelset'] != 0 and not parameters.get('desktop_hx_v1'):
         raise ValueError('2D fixed-flow optimization currently requires delta_levelset=0')
     direction = parameters['cfg' + side]['dir']
     axis = direction // 2
-    eps_in = np.take(design['eps_arr'], -1 if direction % 2 else 0, axis=axis)
+    weight = 2.*design['eps_'+side] if parameters.get('desktop_hx_v1') else design['eps_arr']
+    eps_in = np.take(weight, -1 if direction % 2 else 0, axis=axis)
     widths = grid['dy' if axis == 0 else 'dx']
     openings = parameters['boundary_openings'][side]
     opening = openings['in_profile_frac']

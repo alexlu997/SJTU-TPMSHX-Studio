@@ -362,6 +362,10 @@ struct Reader {
             if (fault(v)) solved.value = Recorded<bool>(error(v));
             out.executed_sides.emplace(nb::cast<std::string>(key), ExecutionSide{optional<std::string>(pair[0]), std::move(solved)});
         }
+        if (row.contains("desktop_hx_v1")) {
+            out.desktop_hx_v1=nb::cast<bool>(row["desktop_hx_v1"],false);
+            out.calibration_verified=nb::cast<bool>(row["calibration_verified"],false);
+        }
         if (row.contains("transfer_flags"))
             out.transfer_flags = nb::cast<std::vector<std::string>>(row["transfer_flags"]);
         if (row.contains("speed_extrapolation_flags"))

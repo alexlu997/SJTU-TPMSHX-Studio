@@ -41,7 +41,7 @@ def _spatial_rows(config):
                 for row in model['zones']]
     return model, rows, sigmoid, zone_error
 
-def _case(result, copy_metadata, config, case_id, extrap_reasons=()):
+def _case(result, copy_metadata, config, case_id, extrap_reasons=(), targets=None):
     from tm1.data_types.case_data import CaseData
     from tm1.data_types.model_refs import ModelRef
     from tm1.physical_models.zone_units import _zone_data_si
@@ -149,6 +149,9 @@ def _case(result, copy_metadata, config, case_id, extrap_reasons=()):
         properties.update(zip((*shared.PROPERTIES, 'K_ss'), inlet.properties, strict=True))
         params['static_properties'][side] = properties
     params['static_properties']['geometry'] = uniform
+    if config.flags.desktop_hx_v1:
+        from .desktop_hx import attach
+        attach(config, design, params, result.hx, grid, targets)
     refs = []
 
     def add_model(index, name, version):
@@ -175,6 +178,11 @@ def _execute(config, operation, *, targets=None, case_id=None, start_observation
     for side in 'AB':
         validate_fluid_type(getattr(config, 'fluid_' + side).type, side)
     source, zone_error = native_preparation.pack_input(config, targets, partial(_inlet_speed, operation, targets), _spatial_rows)
+    if config.flags.desktop_hx_v1:
+        from .desktop_hx import require_capability
+        from tm1.cpp_interface import extensions
+        config.validate_static_inputs()
+        require_capability(extensions.load('preparation').module)
     chi_error = None
     try:
         chi = _resolve_chi_s()
@@ -204,7 +212,7 @@ def _execute(config, operation, *, targets=None, case_id=None, start_observation
         if operation == 'resolve_inlet_flow':
             return resolved
         resolved = ComputeConfig.from_dict(asdict(resolved), _native_preparation=True)
-        return _case(copy_case(), copy_metadata, resolved, case_id, observers.extrap_reasons)
+        return _case(copy_case(), copy_metadata, resolved, case_id, observers.extrap_reasons, targets)
 
     def load_table(topology, resolution, lengths, walls, image):
         from tm1.physical_models.sigmoid_field import load_default_table

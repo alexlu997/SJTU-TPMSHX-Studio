@@ -290,7 +290,11 @@ def _field_evidence_before_release(
         {**meta, **({'df_metadata': df_meta} if df_meta else {})}, qmap, claims, amap or {},
         max_low_re_heat_share_cap=low_re_eligibility_cap, allow_low_re_within_margin=include_low_re_margin,
     ))
-    if not elig.get('drag_sources'): elig['drag_sources'] = _collect_drag_sources(df_app, df_meta, df_mode)
+    if params.get('desktop_hx_v1'):
+        from .parametric_objectives import prepared_porosity
+        from types import SimpleNamespace
+        elig['mean_porosity'] = prepared_porosity(SimpleNamespace(design_fields=meta['design_fields'], grid=field.grid))
+    elif not elig.get('drag_sources'): elig['drag_sources'] = _collect_drag_sources(df_app, df_meta, df_mode)
     evidence = {
         'df_mode': str(df_mode) if df_mode is not None else None, 'df_application': df_app, 'df_metadata': df_meta,
         'drag_sources': elig['drag_sources'], 'claims': claims, 'eligibility': elig,
@@ -366,6 +370,14 @@ def _validate_condition_field(field, case, config):
     exp_th = 'true_h' if {'co2', 'sco2'}.intersection((config.fluid_A.type, config.fluid_B.type)) else 'model_h'
     if exp_th == 'true_h' and config.solver.enthalpy_algorithm != 'legacy_h_fou': exp_th = 'conservative_energy'
     _require(meta['thermal_mode'] == exp_th, 'returned thermal mode disagrees with the configured fluids')
+    if config.flags.desktop_hx_v1:
+        from tm1.preprocess.desktop_hx import verify_solution
+        verify_solution(meta)
+        for side in 'AB':
+            fluid = getattr(config, 'fluid_'+side).type
+            expected = 'eos_h_TP' if fluid in ('co2', 'sco2') else 'integral_cp_T'
+            _require(meta['execution_record']['sides'][side]['energy']['relation'] == expected,
+                     'returned desktop HX energy relation mismatch')
     res_mode = meta['parameters']['df_mode'] if dim == 3 else meta['parameters']['run_settings']['df_mode']
     _require(field.model_refs == case.model_refs and meta['dimension'] == dim and res_mode == config.df_mode and meta['design_mode'] == case.metadata['design_mode'], 'returned result changes prepared model or design mode')
     for name, vals in case.design_fields.items():

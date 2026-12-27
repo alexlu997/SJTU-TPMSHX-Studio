@@ -73,6 +73,7 @@ def pack_input(config, targets, inlet_speed, spatial_rows):
         'delta_levelset': _real(geom.delta_levelset, 'geometry.delta_levelset'),
         'sides': tuple(sides),
         'physical_depth_m': None if geom.Lz_m is None else _real(geom.Lz_m, 'geometry.Lz_m'),
+        **({'desktop_hx_v1': True} if config.flags.desktop_hx_v1 else {}),
         'geometry_mode': int(config.zones.enabled),
         'df_mode': int(config.df_mode == 'experimental'),
         'sco2_nu': host.pack_nu(config.sco2_nu),
@@ -190,6 +191,7 @@ def _copy_case(result):
                 for item in snap['regions']
             ]
             case.region_hydraulic_radii_m = _copy_bytes(snap['region_hydraulic_radii_m'], (len(snap['regions']),))
+    case.hx = {k: _copy_bytes(v, shape) for k, v in snap.get('desktop_hx_v1', {}).items()}
     return case
 
 

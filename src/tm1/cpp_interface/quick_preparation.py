@@ -83,12 +83,16 @@ def _native_result(state, observe):
         initial = (shape, tuple(arrays))
     handle = None
     df_mode = int(getattr(state, 'df_mode_code', 0))
+    hx = getattr(state.case, 'desktop_hx_v1', False)
+    if hx:
+        from tm1.preprocess.desktop_hx import require_capability
+        require_capability(module)
     try:
         if state.full:
             operation = 'tpmshx_prepare_quick_design_v3'
             status, message, reason, raw_handle = module.prepare_quick_design(
                 values, str(state.topo), str(state.arrangement), str(state.prop_model),
-                tuple(state.fluids), True, chi, bool(state.strict), initial, df_mode)
+                tuple(state.fluids), True, chi, bool(state.strict), initial, df_mode, *((True,) if hx else ()))
             if status:
                 _raise_quick_error(operation, status, message, reason, raw_handle, state)
             handle = raw_handle
@@ -100,7 +104,7 @@ def _native_result(state, observe):
             operation = 'tpmshx_quick_pressure_fractions_v3'
             status, message, reason, payload = module.quick_pressure_fractions(
                 values, str(state.topo), str(state.arrangement), str(state.prop_model),
-                tuple(state.fluids), True, chi, bool(state.strict), df_mode)
+                tuple(state.fluids), True, chi, bool(state.strict), df_mode, *((True,) if hx else ()))
             if status:
                 _raise_quick_error(operation, status, message, reason, payload, state)
             _fractions, ranges, floating_events, pressures = payload[:4]

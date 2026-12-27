@@ -282,6 +282,11 @@ Full3DInput prepared_input(const VolumeInput* in) {
     data.solve_b = in->solve_b != 0;
     data.a = side(in->sides[0]);
     data.b = side(in->sides[1]);
+    if (in->desktop_hx_v1) {
+        data.a.hx_bootstrap=input(in->hx_bootstrap[0]);data.b.hx_bootstrap=input(in->hx_bootstrap[1]);
+        data.a.hx_area=input(in->hx_area[0]);data.b.hx_area=input(in->hx_area[1]);
+        data.a.hx_diameter=input(in->hx_diameter[0]);data.b.hx_diameter=input(in->hx_diameter[1]);
+    }
     for (std::size_t s = 0; s < 3; ++s) data.sources[s] = input(in->sources[s]);
     return data;
 }
@@ -330,6 +335,7 @@ struct SavedVolumeRun::Impl {
         for (auto* field : {&g.grid.dx, &g.grid.dy, &g.grid.dz, &g.epsilon, &g.epsilon_a, &g.epsilon_b, &g.permeability,
             &g.forchheimer, &g.solid_conductivity, &g.cell_length,
             &data.a.inlet_opening, &data.a.outlet_opening, &data.b.inlet_opening, &data.b.outlet_opening,
+            &data.a.hx_area,&data.a.hx_diameter,&data.b.hx_area,&data.b.hx_diameter,
             &data.a.forchheimer_scale_field, &data.b.forchheimer_scale_field})
             copy(*field);
         const size_t uniform_cells = g.spatial ? 0 : g.cell_length.size;

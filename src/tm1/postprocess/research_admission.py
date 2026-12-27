@@ -403,6 +403,37 @@ def evaluate_research_acceptance(
 ):
     if type(include_low_re_margin) is not bool:
         raise ValueError('include_low_re_margin must be a boolean')
+    metadata = getattr(field, 'metadata', {}) or {}
+    if ((metadata.get('parameters') or {}).get('desktop_hx_v1') or 'exploratory_scorable' in qualification
+            or 'desktop_hx_v1' in (metadata.get('execution_record') or {})):
+        from tm1.preprocess.desktop_hx import verify_solution
+        from tm1.data_types.portable_data import mutable_data
+        verified = verify_solution(metadata)
+        record = metadata['calibration_evidence']
+        from tm1.postprocess.api import evaluate_applicability
+        application = evaluate_applicability(field)
+        outside = [dict(group=group, **mutable_data(row)) for group, rows in application['checks'].items()
+                   for row in rows if row['within_limit'] is not True]
+        has_sco2 = any(row['fluid']=='sco2' for row in record['sides'].values())
+        def permitted(name):
+            gate = qualification[name]
+            reasons = set(gate['reasons'])
+            allowed = {'applicability','calibration_transfer','speed_extrapolation'}
+            if has_sco2 and name == 'design':
+                allowed.add('model_scope')
+            return ('calibration_transfer' in reasons <= allowed
+                    and all(gate['requirements'].get(key) is True for key in
+                            ('execution','convergence','physical','metrics','full_solve'))
+                    and set(gate.get('transfer_flags', ())) == {s+':transfer_policy=desktop_hx_v1' for s in 'AB'}
+                    and set(gate.get('speed_extrapolation_flags', ())) <= {s+':df_velocity_extrapolated' for s in 'AB'})
+        passed = (verified and qualification.get('exploratory_scorable') is True
+                  and permitted('optimization') and permitted('design')
+                  and qualification['optimization']['passed'] is False
+                  and qualification['design']['eligible'] is False)
+        return dict(passed=passed, strict_passed=False, exploratory_scorable=passed,
+                    policy_id='desktop_hx_v1', evidence_sha256=record['overall']['evidence_sha256'],
+                    nu_re_extrapolated=any(r['quantity'] == 'Re' for r in outside),
+                    extrapolation_checks=outside)
     strict = qualification['optimization']['passed'] is True
     opt_reasons = list(qualification['optimization']['reasons'])
     transfer_flags, speed_flags = _collect_recorded_c1_flags(field, qualification)

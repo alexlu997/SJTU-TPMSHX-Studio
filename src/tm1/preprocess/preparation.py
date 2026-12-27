@@ -83,6 +83,10 @@ def model_metadata(evidence, config):
             'pressure_multiplier', 'scale_K', 'scale_F', 'nu_multiplier', 'nu_floor_multiplier')})
         details.update(sides=[side for index, side in enumerate('AB') if co2.sides[index]],
                        Re_range=list(co2.re_range), Pr_range=list(co2.pr_range))
+        if config.flags.desktop_hx_v1:
+            details.update(pressure_model='desktop_hx_v1', pressure_multiplier_applied=False,
+                           common_geometry='CO2 table with normalized local pore partition',
+                           correction_source='sco2-hx-hot-ok-dp')
         metadata['co2'] = details
     return metadata
 

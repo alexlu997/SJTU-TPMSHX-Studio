@@ -135,6 +135,7 @@ void bind_checks(nb::module_& module) {
 }
 
 void bind_result(nb::module_& module) {
+    module.attr("A1_INTERFACE_VERSION") = 1;
     module.attr("INTERFACE_VERSION") = 3;
     module.attr("BUILD_ID") = TPMSHX_BINDING_BUILD_ID;
     bind_checks(module);

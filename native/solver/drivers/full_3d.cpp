@@ -434,7 +434,9 @@ void validate_continuation(const Full3DInput& input, const Full3DControl& contro
         } else {
             for (auto& value : expected_cf) value *= a.forchheimer_scale;
         }
-        if (flow.epsilon != to_solver(g, a, geo.epsilon) || flow.permeability != expected_k || flow.forchheimer != expected_cf
+        auto expected_eps=to_solver(g,a,a.hx_area.size?(side?geo.epsilon_b:geo.epsilon_a):geo.epsilon);
+        if (a.hx_area.size) for (auto& v:expected_eps) v*=2.;
+        if (flow.epsilon != expected_eps || flow.permeability != expected_k || flow.forchheimer != expected_cf
             || flow.inlet_opening != Values(a.inlet_opening.data, a.inlet_opening.data + a.inlet_opening.size)
             || flow.outlet_opening != Values(a.outlet_opening.data, a.outlet_opening.data + a.outlet_opening.size))
             throw std::invalid_argument("full 3D continuation geometry differs from input");

@@ -299,7 +299,7 @@ Report effective_settings(const SavedVolume& saved, const VolumeResultView& resu
 }
 
 Report quick_models(const SavedQuickCase& input) {
-    constexpr const char* fluid_names[]{"air", "water", "sco2"};
+    constexpr const char* fluid_names[]{"air", "water", "sco2", "co2"};
     if (input.models.size() != 3)
         throw std::invalid_argument("quick-design model resources are incomplete");
     List refs;
@@ -345,6 +345,11 @@ Report effective_settings(const SavedQuickCase& input, const QuickRun& result, R
         thermal.emplace("iteration_unit", "coupled_field_step");
     } else {
         thermal.emplace("relaxation", c.alpha);
+    }
+    if (c.desktop_hx_v1) {
+        thermal.emplace("policy_id", "desktop_hx_v1");
+        thermal.emplace("sco2_multiplier", c.sco2_multiplier);
+        thermal.emplace("prandtl_state", "evaluation");
     }
     auto report=numerical("quick_design", std::move(models),
         {{"pressure_model", "inlet_state_analytic_df"}, {"arrangement", input.arrangement},

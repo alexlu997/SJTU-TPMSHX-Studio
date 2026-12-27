@@ -62,7 +62,10 @@ void validate(const GridView& g, const Simple2DMaterialView& m,
     positive(m.epsilon, "epsilon"); positive(m.viscosity, "viscosity");
     positive(m.effective_viscosity, "effective_viscosity"); positive(m.permeability, "permeability");
     positive(m.forchheimer, "forchheimer", true);
-    fraction(m.epsilon, "epsilon"); fraction(b.inlet_fraction, "inlet_fraction");
+    // SIMPLE uses twice the physical pore fraction as the flux weight.
+    for (std::size_t i=0;i<m.epsilon.size;++i)
+        if (m.epsilon[i]>=2.) throw std::invalid_argument("invalid SIMPLE flux weight");
+    fraction(b.inlet_fraction, "inlet_fraction");
     fraction(b.outlet_u_fraction, "outlet_u_fraction");
     if ((initial && !finite(s.inlet_velocity)) || !std::isfinite(b.reference_inlet_velocity)
         || !std::isfinite(b.taper_flux_scale) || b.taper_flux_scale <= 0.

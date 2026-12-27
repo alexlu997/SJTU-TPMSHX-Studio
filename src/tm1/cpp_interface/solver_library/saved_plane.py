@@ -55,6 +55,7 @@ def experiment(settings):
         domain += (geometry.Lz_m,)
     fluids = (settings['fluid_A'], settings['fluid_B'])
     return dict(topology=TOPOLOGIES.index(geometry.tpms),
+        **({'desktop_hx_v1': True} if settings['flags'].desktop_hx_v1 else {}),
         mode=(1 if zones.axis == 'continuous' else 2) if zones.enabled else 0,
         domain=tuple(map(number, domain)), cell=number(geometry.L_cell_mm), wall=number(geometry.t_wall_mm),
         delta=number(geometry.delta_levelset), fluids=tuple(_FLUIDS.index(f.type) for f in fluids),

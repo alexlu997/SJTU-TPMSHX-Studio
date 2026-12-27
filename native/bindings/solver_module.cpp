@@ -50,7 +50,7 @@ std::unique_ptr<QuickRun> run_quick(const Labels5& labels, const std::array<Widt
     const std::array<double, 6>& geometry, const std::array<std::array<double, 4>, 2>& sides,
     double tol, unsigned direction, std::size_t max_iterations, std::optional<std::size_t> chunk,
     double alpha, std::optional<double> qtol, const std::vector<Model>& models,
-    nb::callable cancel, nb::callable progress) {
+    nb::callable cancel, nb::callable progress, std::optional<double> hx_multiplier) {
     stages::SavedQuickCase input{};
     const auto text = [&](size_t i) { return std::string(labels[i].c_str(), labels[i].size()); };
     input.topology = text(0); input.arrangement = text(1); input.property_mode = text(2);
@@ -75,6 +75,8 @@ std::unique_ptr<QuickRun> run_quick(const Labels5& labels, const std::array<Widt
     Callbacks host{cancel, progress, {}};
     input.tolerance = tol; input.direction = direction; input.chunk = chunk; input.relative_tolerance = qtol;
     input.control = {max_iterations, 0, 0., alpha, !initial.empty(), Callbacks::cancelled, Callbacks::notify, &host};
+    input.control.desktop_hx_v1 = hx_multiplier.has_value();
+    input.control.sco2_multiplier = hx_multiplier.value_or(1.);
     auto run = std::make_unique<QuickRun>();
     {
         nb::gil_scoped_release release;
@@ -135,6 +137,7 @@ void bind_volume(nb::module_& module);
 void bind_solver(nb::module_& module) {
     bind_plane(module);
     bind_volume(module);
+    module.attr("A1_INTERFACE_VERSION") = 1;
     module.attr("INTERFACE_VERSION") = 3;
     module.attr("BUILD_ID") = TPMSHX_STATE_BUILD_ID;
     nb::class_<QuickRun>(module, "QuickRun")
@@ -161,7 +164,8 @@ void bind_solver(nb::module_& module) {
     module.def("run_quick", &run_quick, "labels"_a.noconvert(), "widths"_a.noconvert(), "fields"_a.noconvert(),
         "initial"_a.noconvert(), "geometry"_a.noconvert(), "sides"_a.noconvert(), "tol"_a.noconvert(),
         "direction"_a.noconvert(), "max_iterations"_a.noconvert(), "chunk"_a.none().noconvert(),
-        "alpha"_a.noconvert(), "qtol"_a.none().noconvert(), "models"_a.noconvert(), "cancel"_a, "progress"_a);
+        "alpha"_a.noconvert(), "qtol"_a.none().noconvert(), "models"_a.noconvert(), "cancel"_a, "progress"_a,
+        "hx_multiplier"_a.none().noconvert() = nb::none());
 }
 }  // namespace tpmshx::bindings
 

@@ -49,6 +49,7 @@ struct InletGeometry2D {
     PhysicalGrid2D grid;
     std::array<PreparedSide2D, 2> sides;
     std::optional<LocalGeometry2D> local;
+    HxFields hx;
 };
 
 std::string fixed(double value, int precision);
@@ -307,6 +308,7 @@ PreparationInletKey inlet_key(const Input& input,std::size_t side,bool nominal) 
     const auto& inlet=input.sides[side];
     PreparationInletKey key{geometry_key(input),inlet.fluid,inlet.velocity_m_s,inlet.temperature_K,
         inlet.pressure_Pa,{},co2_geometry(input)};
+    key.desktop_hx_v1=input.desktop_hx_v1;
     if (nominal) key.sco2_nu=input.sco2_nu;
     return key;
 }
@@ -318,20 +320,38 @@ void check_co2_chi(const Input& input,const PreparationOptions& options) {
 template<class Input>
 geometry::MaterialGeometry material_geometry(const Input&,const PreparationOptions&);
 template<class Input,class Inlet>
-void preflight(const Input& input,const PreparationOptions& options,const std::array<Inlet,2>& sides,Records& records) {
+void preflight(const Input& input,const PreparationOptions& options,const std::array<Inlet,2>& sides,Records& records,
+               const std::array<std::vector<double>,2>* open_diameters=nullptr) {
     for (std::size_t i=0;i<2;++i) {
         const auto& inlet=sides[i];const std::string side=i?"B":"A";
         check_co2_inlet(inlet,i);
         const double rho=property(0,inlet,"unbound","unbound",records);
         const double mu=property(1,inlet,"unbound","unbound",records);
-        const auto diameter=material_geometry(input,options).geometry.hydraulic_diameter;
-        const double re=inlet_re(rho,inlet.velocity_m_s,diameter,mu,records).values.front();
         const auto& bounds=re_range(inlet.fluid);
         const auto fluid=std::string(fluid_name(inlet.fluid));
-        records.range({"nu",fluid,topology_name(input.geometry.topology)},side,"inlet-preflight","scalar",
-                      fluid+" inlet Nu","Re","-",bounds,re);
         std::vector<std::string> reasons;
-        if (!(bounds[0]<=re && re<=bounds[1])) {
+        if (open_diameters) {
+            const auto& d=(*open_diameters)[i];
+            if (d.empty()) throw PreparationError(1,"Fluid "+side+": inlet face has no open cells",
+                1,static_cast<std::uint32_t>(i));
+            std::vector<double> values;
+            values.reserve(d.size());
+            std::array<std::uint32_t,property_event_count> events{};
+            for (const auto diameter:d)
+                values.push_back(reynolds_point(rho,inlet.velocity_m_s,diameter,mu,events));
+            records.floating(events);
+            records.range({"nu",fluid,topology_name(input.geometry.topology)},side,"inlet-preflight",
+                "inlet-open-cells",fluid+" inlet Nu","Re","-",bounds,values,{values.size()});
+            const auto [lo,hi]=std::minmax_element(values.begin(),values.end());
+            if (*lo<bounds[0] || *hi>bounds[1])
+                reasons.push_back("Fluid "+side+": inlet Re range ["+decimal(*lo)+", "+decimal(*hi)+
+                    "] outside "+fluid+" Nu window ["+decimal(bounds[0])+", "+decimal(bounds[1])+"].");
+        } else {
+            const auto diameter=material_geometry(input,options).geometry.hydraulic_diameter;
+            const double re=inlet_re(rho,inlet.velocity_m_s,diameter,mu,records).values.front();
+            records.range({"nu",fluid,topology_name(input.geometry.topology)},side,"inlet-preflight","scalar",
+                          fluid+" inlet Nu","Re","-",bounds,re);
+            if (!(bounds[0]<=re && re<=bounds[1]))
             reasons.push_back("Fluid "+side+": Re = "+fixed(re,0)+" outside "+fluid+" Nu window ["+
                 fixed(bounds[0],0)+", "+fixed(bounds[1],0)+"] (u="+
                 decimal(inlet.velocity_m_s)+" m/s, T="+decimal(inlet.temperature_K)+" K, P="+
@@ -417,7 +437,18 @@ DfPair drag_factors(const Input& input,const Inlet& inlet,std::size_t index,Reco
     evidence.campaign=df_data::cfd_campaign;evidence.scope=df_data::cfd_scope;
     DfPair factors{1.,1.};
     const bool co2=inlet.fluid==Fluid::co2,experimental=!co2 && input.df_mode==1;
-    if (co2) {
+    if (input.desktop_hx_v1) {
+        const auto& g=input.geometry;
+        const auto fluid=static_cast<std::uint32_t>(inlet.fluid);
+        factors.cF=resolve_hx_v1(static_cast<std::uint32_t>(g.topology),fluid,g.cell_length_mm,g.wall_thickness_mm);
+        evidence.fluid=fluid_name(inlet.fluid);
+        evidence.campaign=fluid==0 && static_cast<std::uint32_t>(g.topology)==1
+            ? df_data::hx_air_calibration[0][1] : fluid<=1?"water-air-hx-7-6":"sco2-hx-hot-ok-dp";
+        evidence.scope="HX-effective";
+        evidence.transfer_policy="desktop_hx_v1";
+        evidence.geometry_application=continuous?"local":"uniform";
+        evidence.scale_forchheimer=factors.cF;
+    } else if (co2) {
         factors=df_co2_factors();evidence.campaign=data::co2_application_version;
         evidence.scope="CO2-user-fixed";evidence.fluid="co2";
     } else if (experimental) {
@@ -482,6 +513,33 @@ DfPair drag_factors(const Input& input,const Inlet& inlet,std::size_t index,Reco
     return factors;
 }
 
+template<class Input>
+void prepare_hx_fields(const Input& input,const PreparationOptions& options,HxFields& fields,
+        const geometry::Geometry& uniform,const std::vector<double>& epsilon,
+        const std::vector<double>& area,const std::vector<double>& diameter) {
+    const auto& g=input.geometry;
+    if (!options.allow_extrapolation || input.df_mode!=1 || input.sco2_nu.mode!=1 || input.geometry_mode>1
+        || options.per_cell_hx_transfer || options.allow_nonuniform_cell_length || options.allow_coupled_lt_sensitivity)
+        throw std::invalid_argument("incompatible desktop_hx_v1 preparation options");
+    const auto cells=epsilon.size();
+    if (!input.continuous) {
+        fields.cell_mm.assign(cells,g.cell_length_mm);
+        fields.wall_mm.assign(cells,g.wall_thickness_mm);
+    }
+    for (std::size_t i=0;i<cells;++i) {
+        const auto length=fields.cell_mm[i],wall=fields.wall_mm[i];
+        const auto cell=geometry::asym::hx_cell(g.topology,length,wall,g.delta_levelset,co2_geometry(input),
+            epsilon[i],area.empty()?uniform.area_density:area[i],diameter.empty()?uniform.hydraulic_diameter:diameter[i],i);
+        for (std::size_t j=0;j<2;++j) {
+            fields.porosity[j].push_back(cell.porosity[j]);
+            fields.area[j].push_back(cell.area[j]);
+            fields.diameter[j].push_back(cell.diameter[j]);
+            if (input.continuous) fields.scale[j].push_back(resolve_hx_v1(static_cast<std::uint32_t>(g.topology),
+                static_cast<std::uint32_t>(input.sides[j].fluid),length,wall));
+        }
+    }
+}
+
 template<class Input> void model_evidence(const Input& input,PreparationEvidence& evidence,bool continuous=false) {
     for (std::size_t i=0;i<2;++i) {
         const auto co2=input.sides[i].fluid==Fluid::co2;
@@ -507,6 +565,13 @@ template<class Input> void model_evidence(const Input& input,PreparationEvidence
         evidence.co2_version=data::co2_model_version;evidence.co2_application_version=data::co2_application_version;
         evidence.co2_pressure_multiplier=df_data::co2_pressure_multiplier;evidence.co2_nu_multiplier=data::co2_nu_multiplier;
         evidence.co2_drag_factors=df_co2_factors();evidence.co2_re_range=data::co2_nu_re_range;evidence.co2_pr_range=data::co2_nu_pr_range;
+        if (input.desktop_hx_v1) {
+            evidence.co2_pressure_multiplier=1.;
+            evidence.co2_drag_factors={1.,resolve_hx_v1(static_cast<std::uint32_t>(input.geometry.topology),3,
+                input.geometry.cell_length_mm,input.geometry.wall_thickness_mm)};
+            evidence.notices.push_back("CO2 uses HEOS and its original Nu model. Only the sCO2 HX inertia factor transfers.");
+            return;
+        }
         evidence.notices.push_back("CO2: single-phase HEOS; segment-2 constant-property CFD Nu. "
             "Fixed K=K0/2.5, cF=2.5*cF0, Nu=1.28*Nu_base, including its floor, "
             "on CO2 sides only. These user factors do not establish experimental "
@@ -574,7 +639,7 @@ void prepare_ports(const PhysicalGrid2D& grid, PreparedSide2D& side);
 LocalGeometry2D local_geometry(const CaseInput2D& input, const PhysicalGrid2D& grid, const PreparationOptions& options, Records& records);
 void prepare_thermal_sides(PreparedCase2D& output, const CaseInput2D& input);
 PreparedCase2D prepare_case(const CaseInput2D& input, const PreparationOptions& options, const PreparationCallbacks& callbacks, CaseScope scope, const InletGeometry2D* inlet_geometry = nullptr);
-void prepare_capacities(const CaseInput2D& input, const PhysicalGrid2D& grid, const std::array<PreparedSide2D, 2>& sides, double uniform_epsilon, const std::vector<double>* spatial_epsilon, Records& records, InletFlow2D& flow);
+void prepare_capacities(const CaseInput2D& input, const PhysicalGrid2D& grid, const std::array<PreparedSide2D, 2>& sides, double uniform_epsilon, const std::vector<double>* spatial_epsilon, Records& records, InletFlow2D& flow, const HxFields* hx=nullptr);
 std::array<std::optional<double>, 2> flow_targets_2d(const InletFlowRequest2D& request, CaseInput2D& input);
 void resolve_speeds_2d(const std::array<std::optional<double>, 2>& targets, InletFlow2D& flow, bool spatial = false);
 

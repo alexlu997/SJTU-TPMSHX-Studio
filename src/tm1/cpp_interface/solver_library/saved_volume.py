@@ -157,6 +157,10 @@ def pack_input(case, shape, cell_mm, nu):
         ('eps_arr', 'eps_A', 'eps_B', 'K_m2', 'cF_per_m', 'K_ss', 'L_field_m'))}
     fields.update(area_density=_field(geom['A_0'], shape if spatial else None),
                   hydraulic_diameter=_field(geom['D_h'], shape if spatial else None))
+    hx = cfg.get('desktop_hx_v1')
+    if hx:
+        for name in ('sampled_L_mm','sampled_t_mm','A_0_A','A_0_B','D_h_A','D_h_B'):
+            fields[name] = _field(design[name],shape)
     asymmetric, solve_b = number(cfg.get('delta_levelset', 0.)) != 0., cfg.get('fluid_B_cfg') is not None
     validate_forchheimer_scale_field(case, shape)
     sides = []
@@ -167,7 +171,9 @@ def pack_input(case, shape, cell_mm, nu):
         corr = (cfg.get('df_application') or {}).get(lbl, {})
         rect = (0., 1., 0., 1.) if bc is None else (0., 0., 0., 0.)
         solver_axes = (0, 1, 2) if axis is None else tuple(count(axis[k + '_real_axis']) for k in ('cross1', 'stream', 'cross2'))
-        if corr.get('scale_F_mode') == 'field':
+        if hx and corr.get('scale_F_mode') == 'field':
+            sf_scalar, sf_field = number(corr['scale_F']), _field(design['forchheimer_scale_'+lbl], shape)
+        elif corr.get('scale_F_mode') == 'field':
             if lbl != 'A' or 'forchheimer_scale_A' not in design: raise ValueError('field scale_F_mode requires forchheimer_scale_A on side A')
             if corr.get('scale_F') is not None: raise ValueError('field scale_F_mode forbids scalar scale_F')
             sf_scalar, sf_field = 1.0, _field(design['forchheimer_scale_A'], shape)
@@ -187,7 +193,7 @@ def pack_input(case, shape, cell_mm, nu):
             inlet_opening=_opening_mask(np.empty(0) if openings is None else openings['inlet']),
             outlet_opening=_opening_mask(np.empty(0) if openings is None else openings['outlet']),
             scales=(number(corr.get('scale_K', 1.)), sf_scalar, number(cfg.get('disp_C_' + lbl, 0.))),
-            heat_transfer_geometry=tuple(map(number, thermal['side_geometry'][lbl])) if asymmetric else (1., 1., 1., 1.),
+            heat_transfer_geometry=tuple(map(number, thermal['side_geometry'][lbl])) if asymmetric and not hx else (1., 1., 1., 1.),
             forchheimer_scale_field=sf_field))
     return dict(shape=shape, widths=widths, fields=fields,
                 reference_head=(number(cell_mm * 1e-3), number(prepared['geometry']['D_h'])),
@@ -199,6 +205,13 @@ def _verify_packed_sides(case, sides, shape, *, fields=None):
     from tm1.model_configs.model_parameters import load_preparation_df_parameters
     if not isinstance(sides, (tuple, list)) or len(sides) != 2: raise ValueError('packed saved 3D data requires two sides')
     cfg, (side_a, side_b) = case.parameters, sides
+    if cfg.get('desktop_hx_v1'):
+        for side,row in zip('AB',sides,strict=True):
+            app = cfg['df_application'][side]
+            if (row['scales'][:2] != (1., app['scale_F']) or not np.array_equal(
+                    row['forchheimer_scale_field'],case.design_fields.get('forchheimer_scale_'+side))):
+                raise ValueError('packed desktop HX scale disagrees with case')
+        return
     field_mode = bool(cfg.get('per_cell_hx_transfer', False))
     study_active = bool(field_mode or cfg.get('graded_t_study') or cfg.get('graded_l_study') or cfg.get('graded_lt_sensitivity_study'))
     field_a, field_b = side_a.get('forchheimer_scale_field'), side_b.get('forchheimer_scale_field')
@@ -274,6 +287,8 @@ def finish_saved_case(case, data, cell_mm, wall_mm, nu):
         axes_records.append(rec)
     return dict(
         shape=data['shape'], widths=data['widths'],
+        **({'desktop_hx_v1': True} if cfg.get('desktop_hx_v1') else {}),
+        **({'hx_bootstrap': tuple(_field(v) for v in cfg['hx_bootstrap'])} if cfg.get('hx_bootstrap') else {}),
         fields={**data['fields'], 'wall_thickness_m': _field(case.design_fields['t_field_m'])},
         reference=(*data['reference_head'], number(cell_mm), number(wall_mm), number(cfg['eps'])),
         lengths=tuple(number(cfg[k]) for k in ('L', 'H', 'Lz')),

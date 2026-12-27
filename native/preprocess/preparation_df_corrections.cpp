@@ -66,6 +66,19 @@ template<class Nodes> bool inside_cfd_bounds(double value, const Nodes& nodes) {
 }
 }  // namespace
 
+double resolve_hx_v1(std::uint32_t topology,std::uint32_t fluid,double cell,double wall) {
+    if (topology>1 || fluid>3 || !(cell>=data::df_L_nodes.front() && cell<=data::df_L_nodes.back()
+                                && wall>=data::df_t_nodes.front() && wall<=data::df_t_nodes.back()))
+        throw std::invalid_argument("desktop_hx_v1 requires a supported fluid, topology and CFD geometry");
+    const auto hx=data::hx_sf[fluid==3?2:fluid][topology];
+    if (fluid!=0) return hx;
+    const auto specimen=[topology](double length,double thickness) {
+        return air_specimen_sf(topology,std::clamp(length,data::air_L_nodes.front(),data::air_L_nodes.back()),
+            std::clamp(thickness,data::air_t_nodes.front(),data::air_t_nodes.back()));
+    };
+    return hx*(specimen(cell,wall)/specimen(data::hx_geometry_mm[0],data::hx_geometry_mm[1]));
+}
+
 std::vector<double> gyroid_air_hx_sf_batch(ArrayView<const double> lengths_mm,
     ArrayView<const double> walls_mm) {
     if (lengths_mm.size != walls_mm.size)

@@ -59,6 +59,7 @@ struct CaseInput2D {
     std::optional<ContinuousControls2D> continuous;
     // Only the v10 interface enables the existing nonzero-offset scope.
     bool offset_scope=false;
+    bool desktop_hx_v1=false;
 };
 struct GridInput3D {
     std::array<double,3> lengths;
@@ -92,6 +93,7 @@ struct CaseInput3D {
     Sco2NuSelection sco2_nu;
     std::optional<ContinuousControls3D> continuous;
     std::vector<GridCell3D> grid_cells;
+    bool desktop_hx_v1=false;
 };
 struct PreparationOptions {
     std::optional<double> chi_override;
@@ -170,6 +172,7 @@ struct PreparationInletKey {
     double velocity_m_s,temperature_K,pressure_Pa;
     std::optional<Sco2NuSelection> sco2_nu;
     bool co2_geometry=false;
+    bool desktop_hx_v1=false;
 };
 struct PreparationCallbacks {
     // The event is borrowed until this call returns. The callback may throw.
@@ -216,7 +219,12 @@ InletQueryResult query_inlet_properties(const InletPropertyQuery&,
     const PreparationCallbacks& = {});
 PreparationInletCache query_cached_inlet(const PreparationInletKey&, const PreparationCallbacks& = {});
 PreparationRangeSample collect_range(ArrayView<const double> values, double lower, double upper);
+struct HxFields {
+    std::vector<double> cell_mm,wall_mm;
+    std::array<std::vector<double>,2> porosity,area,diameter,scale;
+};
 struct PreparedCase2D {
+    HxFields hx;
     CaseInput2D input;
     PreparationOptions options;
     PhysicalGrid2D grid;
@@ -285,6 +293,9 @@ struct PreparedSide3D {
     std::vector<double> forchheimer_scale_field;
 };
 struct PreparedCase3D {
+    HxFields hx;
+    // Pack physical K, applied cF and twice the pore fraction at each startup level.
+    std::array<std::vector<double>,2> hx_bootstrap;
     CaseInput3D input;
     PreparationOptions options;
     std::array<std::vector<double>,3> widths,edges;
