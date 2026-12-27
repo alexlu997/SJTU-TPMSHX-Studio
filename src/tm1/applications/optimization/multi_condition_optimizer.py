@@ -10,6 +10,7 @@ import numpy as np
 from scipy import __version__ as scipy_version
 from scipy.stats import qmc
 
+from tm1.applications.optimization import field_smoothness as gradients
 from tm1.applications.optimization.mass_design import (
     constraint_keys, mass_lower_bound, mass_observation, model_observation, validate_mass_requirements,
 )
@@ -46,7 +47,100 @@ def _pareto_mask_max(Y: np.ndarray, *, valid=None) -> np.ndarray:
         mask[idx[(np.all(v[:, None, :] >= v[None, :, :], axis=2) & np.any(v[:, None, :] > v[None, :, :], axis=2)).any(axis=0)]] = False
     return mask
 
-def _propose_bo(X, Y, lower, upper, ref_point, *, method, q_batch, seed, on_stage=None):
+def _domain(cfg):
+    g = cfg.geometry
+    return (g.L_dom_m, g.H_dom_m) + ((g.Lz_m,) if cfg.is_3d else ())
+
+
+def _first_design(cfg, spec, count):
+    if cfg.flags.desktop_hx_v1 and cfg.zones.enabled:
+        template = cfg.to_dict()['zones']['config']
+        first = template.pop('x_decision')
+        _require(cfg.zones.axis == 'continuous' and template == spec,
+                 'Use the original control layout and bounds for the template.')
+        return np.asarray(first, dtype=float)
+    return np.r_[np.full(count, cfg.geometry.L_cell_mm), np.full(count, cfg.geometry.t_wall_mm)]
+
+
+def _gradient_designs(frozen, cfg, lower, upper):
+    spec, limits, domain = frozen['field_spec'], frozen['smoothness'], _domain(cfg)
+    n = frozen['n_init']
+    if frozen['method'] == 'sobol':
+        n += frozen['n_iter'] * frozen['q_batch']
+    first = _first_design(cfg, spec, len(lower) // 2)
+    fixed = [first]
+    if frozen.get('initial_design_policy') == 'mass_bound_v1':
+        bound = mass_lower_bound(cfg, spec, frozen['mass_requirements']['solid_density_kg_m3'], len(lower) // 2)
+        _require(bound == frozen['mass_lower_bound'], 'saved mass bound differs')
+        if n > 1 and not np.allclose(first, bound['x_decision'], atol=1e-12, rtol=0):
+            fixed.append(bound['x_decision'])
+    checks = [gradients.validate_decision(x, spec, domain, limits) for x in fixed]
+    consumed = 0
+    if n > len(fixed):
+        engine = qmc.Sobol(d=len(lower), scramble=True, seed=frozen['seed'])
+        def blocks():
+            nonlocal consumed
+            size = (max(1, n - 1) - 1).bit_length()
+            for i in range(8):
+                rows = engine.random_base2(size + max(i - 1, 0))
+                def candidates(rows):
+                    nonlocal consumed
+                    for row in rows:
+                        consumed += 1
+                        yield lower + row * (upper - lower)
+                yield candidates(rows)
+        pairs = gradients.feasible_batch(blocks(), n - len(fixed), spec, domain, limits, fixed)
+        fixed.extend(x for x, _ in pairs)
+        checks.extend(c for _, c in pairs)
+    return np.asarray(fixed), dict(sobol_consumed=consumed, duplicate_atol=1e-12, seeded_checks=checks)
+
+
+def validate_continuous_search(frozen, record, original=None):
+    """Validate a frozen study before replay, selection, or grid refinement."""
+    original = frozen if original is None else original
+    if not any('smoothness' in doc or 'proposal_policy' in doc for doc in (original, frozen, record)):
+        return
+    cfg = _saved_conditions(frozen)[0][1]
+    domain = _domain(cfg)
+    gradients.validate_saved_search(original, frozen, record, domain)
+    _require('smoothness' in frozen, 'saved smoothness setting differs')
+    lo, hi = gradients.bounds(frozen['field_spec'])
+    seeded, metadata = _gradient_designs(frozen, cfg, lo, hi)
+    _require(record.get('gradient_sampling') == metadata, 'saved sampling evidence differs')
+    gradients.validate_saved_search(original, frozen, record, domain, seeded=seeded)
+    _check_saved_search(record, frozen, seeded, lo, hi)
+    seen = list(record['initial_designs'])
+    for batch in record['proposals']:
+        if frozen['method'] != 'sobol':
+            _require(type(batch.get('restart_block')) is int and batch['restart_block'] in range(1, 9),
+                     'saved restart block differs')
+            _require(batch.get('sobol_consumed') == batch['restart_block'] * 5 * frozen['q_batch'],
+                     'saved restart count differs')
+            checks = batch.get('smoothness_checks')
+            _require(isinstance(checks, list) and len(checks) == frozen['q_batch'], 'saved gradient checks differ')
+            for v, saved in zip(batch['x_decisions'], checks, strict=True):
+                actual = gradients.validate_decision(v, frozen['field_spec'], domain, frozen['smoothness'])
+                _require(isinstance(saved, dict) and actual.keys() == saved.keys(), 'saved gradient fields differ')
+                for f, row in actual.items():
+                    factor = saved[f].get('reduction_factor') if isinstance(saved[f], dict) else None
+                    _require(type(factor) in (int, float) and 0 < factor <= 1
+                             and saved[f] == dict(row, reduction_factor=factor), 'saved gradient certificate differs')
+        for v in batch['x_decisions']:
+            _require(not any(np.allclose(v, old, atol=1e-12, rtol=0) for old in seen), 'duplicate saved proposal')
+            seen.append(v)
+    for key, check in record.get('continuous_checks', {}).items():
+        _require(check['x_decision'] == record['history'][int(key)]['x_decision'], 'saved fine design differs')
+
+
+def check_gradient_budget(spec, q):
+    lo, hi = gradients.bounds(spec)
+    variables = int(np.count_nonzero(hi > lo)) * q
+    # SLSQP stores dense constraints and a dense workspace for each restart.
+    _require(5 * 8 * 32 * variables ** 2 <= 512 * 1024**2,
+             '梯度约束工作区超限，请减小 q 或控制点数。')
+
+
+def _propose_bo(X, Y, lower, upper, ref_point, *, method, q_batch, seed, on_stage=None, gradient=None):
     import torch
     from botorch.acquisition.multi_objective.logei import qLogNoisyExpectedHypervolumeImprovement
     from botorch.acquisition.multi_objective.parego import qLogNParEGO
@@ -74,6 +168,35 @@ def _propose_bo(X, Y, lower, upper, ref_point, *, method, q_batch, seed, on_stag
             acq = qLogNoisyExpectedImprovement(model, X_baseline=train_X, sampler=sampler, prune_baseline=True, objective=GenericMCObjective(lambda s, X=None: s[..., 0]), constraints=[lambda s, i=i: s[..., i] for i in range(1, Y.shape[1])])
         elif method == 'qlognehvi': acq = qLogNoisyExpectedHypervolumeImprovement(model, ref_point=ref_point.tolist(), X_baseline=train_X, sampler=sampler, prune_baseline=True)
         else: acq = qLogNParEGO(model, X_baseline=train_X, sampler=sampler, prune_baseline=True)
+        if gradient is not None:
+            spec, domain, limits, history, diagnostics = gradient
+            edges = gradients.control_edges(spec, domain, limits)
+            rows = gradients.botorch_rows(edges, lower, upper)
+            engine = qmc.Sobol(d=len(lower), scramble=True, seed=seed)
+            block = 5 * q_batch
+            raw = engine.random_base2((8 * block - 1).bit_length())
+            def score(z):
+                with torch.no_grad():
+                    return acq(torch.as_tensor(z, dtype=torch.float64)).cpu().numpy()
+            for i in range(8):
+                start = raw[i * block:(i + 1) * block]
+                repaired = np.array([gradients.make_feasible(lower + z * (upper - lower), spec, domain, limits)[0] for z in start])
+                normalized = (repaired[:, active] - lower[active]) / (upper - lower)[active]
+                initial = torch.as_tensor(normalized.reshape(5, q_batch, -1), dtype=torch.float64)
+                cands, _ = optimize_acqf(
+                    acq, bounds=bounds, q=q_batch, num_restarts=5, raw_samples=None,
+                    batch_initial_conditions=initial, inequality_constraints=rows or None,
+                    return_best_only=False, options={'batch_limit': 5, 'maxiter': 100})
+                _require(cands.shape == initial.shape, 'invalid BO restart shape')
+                try:
+                    winners, checks = gradients.select_restart(cands.detach().cpu().numpy(), spec, domain, limits, score, history=history)
+                except ValueError as exc:
+                    if str(exc) != 'proposal_exhausted':
+                        raise
+                    continue
+                diagnostics.update(restart_block=i + 1, sobol_consumed=(i + 1) * block, smoothness_checks=checks)
+                return winners
+            raise ValueError('proposal_exhausted')
         cands, _ = optimize_acqf(acq, bounds=bounds, q=q_batch, num_restarts=5, raw_samples=128, options={'batch_limit': 5, 'maxiter': 100})
     full = np.tile(lower, (q_batch, 1))
     full[:, active] += cands.detach().cpu().numpy() * (upper[active] - lower[active])
@@ -127,18 +250,21 @@ def _fixed_input(path):
     return frozen
 def _saved_conditions(frozen): return [(r['condition_id'], saved_condition_config(r), r['mass_flow_A_kg_s'], r['mass_flow_B_kg_s']) for r in frozen['conditions']]
 def _frozen_run_kwargs(frozen):
-    return dict(mass_requirements=frozen.get('mass_requirements'), allow_low_re_corners=frozen.get('allow_low_re_corners', False),
+    _require(('smoothness' in frozen) == ('proposal_policy' in frozen)
+             and frozen.get('proposal_policy', gradients.POLICY) == gradients.POLICY, 'saved smoothness setting differs')
+    return dict(**({'smoothness': gradients.normalize_smoothness(frozen['smoothness'])} if 'smoothness' in frozen else {}),
+                mass_requirements=frozen.get('mass_requirements'), allow_low_re_corners=frozen.get('allow_low_re_corners', False),
                 max_low_re_heat_share=frozen.get('max_low_re_heat_share', DEFAULT_MAX_LOW_RE_HEAT_SHARE),
                 allow_df_speed_admission=frozen.get('allow_df_speed_admission', False),
                 allow_calibration_transfer=frozen.get('allow_calibration_transfer', False), **{k: frozen[k] for k in _FIXED_SETTINGS})
 
 def run_multi_condition_optimization(
-    conditions, *, output_dir, method='qlognehvi', n_init=16, n_iter=8, q_batch=1, seed=0, field_spec=None,
+    conditions, *, output_dir, method='qlognehvi', n_init=16, n_iter=8, q_batch=1, seed=0, field_spec=None, smoothness=None,
     control=RunControl(), workers=None, on_update=None, pause_check=None, mass_requirements=None, on_output_created=None,
     allow_low_re_corners=False, max_low_re_heat_share=DEFAULT_MAX_LOW_RE_HEAT_SHARE, allow_df_speed_admission=False, allow_calibration_transfer=False,
 ) -> dict:
     return _run_multi_condition_optimization(conditions, output_dir=output_dir, method=method, n_init=n_init, n_iter=n_iter, q_batch=q_batch, seed=seed,
-        field_spec=field_spec, control=control, workers=workers, on_update=on_update, pause_check=pause_check, mass_requirements=mass_requirements,
+        field_spec=field_spec, smoothness=smoothness, control=control, workers=workers, on_update=on_update, pause_check=pause_check, mass_requirements=mass_requirements,
         on_output_created=on_output_created, allow_low_re_corners=allow_low_re_corners, max_low_re_heat_share=max_low_re_heat_share,
         allow_df_speed_admission=allow_df_speed_admission, allow_calibration_transfer=allow_calibration_transfer)
 
@@ -157,12 +283,15 @@ def repeat_multi_condition_optimization(input_file, *, output_dir, on_output_cre
     for d in (given.parent, source.parent):
         if (d / 'optimization.json').exists(): dest = _outside_saved_search(d, output_dir, 'the new search directory must be outside the saved search')
     frozen = _fixed_input(source)
+    report_path = source.with_name('optimization.json')
+    if report_path.is_file():
+        validate_continuous_search(frozen, json.loads(report_path.read_text(encoding='utf-8')))
     return _run_multi_condition_optimization(_saved_conditions(frozen), output_dir=dest, control=control, workers=workers, on_update=on_update,
         pause_check=pause_check, on_output_created=on_output_created, **_frozen_run_kwargs(frozen))
 
 def _run_multi_condition_optimization(
     conditions, *, output_dir, on_output_created, method='qlognehvi', n_init=16, n_iter=8, q_batch=1, seed=0,
-    field_spec=None, control=RunControl(), workers=None, on_update=None, pause_check=None, resume_from=None,
+    field_spec=None, smoothness=None, control=RunControl(), workers=None, on_update=None, pause_check=None, resume_from=None,
     mass_requirements=None, allow_low_re_corners=False, max_low_re_heat_share=DEFAULT_MAX_LOW_RE_HEAT_SHARE,
     allow_df_speed_admission=False, allow_calibration_transfer=False,
 ) -> dict:
@@ -184,14 +313,19 @@ def _run_multi_condition_optimization(
                  'multi_condition_optimizer does not permit per_cell_hx_transfer or graded_t_study, graded_l_study, or graded_lt_sensitivity_study')
         validate_inlet_temperatures(name, cfg.fluid_A.T_in_K, cfg.fluid_B.T_in_K)
         _require(bool(np.all(np.isfinite([fa, fb]))) and min(fa, fb) > 0, 'total mass flows must be finite and positive')
-    inputs = tuple((n, replace(c, zones=ZoneInputConfig(), fluid_A=replace(c.fluid_A, mass_flow_kg_s=a), fluid_B=replace(c.fluid_B, mass_flow_kg_s=b)), a, b) for n, c, a, b in inputs)
-    config, fkeys = inputs[0][1], ('geometry', 'solver', 'bc_A', 'bc_B', 'flags', 'df_mode', 'sco2_nu', 'extrap', 'envelope_mode')
+    inputs = tuple((n, replace(c, zones=c.zones if c.flags.desktop_hx_v1 else ZoneInputConfig(), fluid_A=replace(c.fluid_A, mass_flow_kg_s=a), fluid_B=replace(c.fluid_B, mass_flow_kg_s=b)), a, b) for n, c, a, b in inputs)
+    config, fkeys = inputs[0][1], ('geometry', 'zones', 'solver', 'bc_A', 'bc_B', 'flags', 'df_mode', 'sco2_nu', 'extrap', 'envelope_mode')
     dimension, first = (3 if config.is_3d else 2), asdict(config)
     for _, curr, _, _ in inputs[1:]:
         cd = asdict(curr)
         _require(not any(cd[k] != first[k] for k in fkeys) and not any(cd['fluid_' + s]['type'] != first['fluid_' + s]['type'] for s in 'AB'), 'all conditions must use the same geometry and evaluation settings')
 
     spec = dict(n_ctrl_x=3, n_ctrl_y=3, symmetric_y=False, spline_order=2, L_bounds=[4., 8.], t_bounds=[.3, .6], **({'n_ctrl_z': 3} if dimension == 3 else {}))
+    if config.flags.desktop_hx_v1:
+        if config.zones.enabled and field_spec is None:
+            field_spec = {k: v for k, v in config.to_dict()['zones']['config'].items() if k != 'x_decision'}
+        if field_spec is not None and 'n_ctrl_z' not in field_spec:
+            spec.pop('n_ctrl_z', None)
     if field_spec is not None:
         _require('x_decision' not in field_spec, 'field_spec describes the search space; omit x_decision')
         spec.update(deepcopy(field_spec))
@@ -200,7 +334,11 @@ def _run_multi_condition_optimization(
     lower, upper = decision_bounds(spec['n_ctrl_x'], spec['n_ctrl_y'], spec['symmetric_y'], spec['L_bounds'], spec['t_bounds'], n_ctrl_z=spec.get('n_ctrl_z'))
     _require(bool(np.any(upper > lower)), 'A search needs at least one variable field; use a single calculation for fixed L/t')
     count = len(lower) // 2
-    uniform_x = np.r_[np.full(count, config.geometry.L_cell_mm), np.full(count, config.geometry.t_wall_mm)]
+    uniform_x = _first_design(config, spec, count)
+    if smoothness is not None:
+        smoothness = gradients.normalize_smoothness(smoothness)
+        if method != 'sobol':
+            check_gradient_budget(spec, q_batch)
     seed_zones = ZoneInputConfig(enabled=True, axis='continuous', config={**spec, 'x_decision': uniform_x.tolist()})
     for _, curr, _, _ in inputs: replace(curr, zones=seed_zones).validate_static_inputs()
     versions = {'scipy': scipy_version, **(_bo_versions() if method != 'sobol' else {})}
@@ -222,9 +360,18 @@ def _run_multi_condition_optimization(
         **corner_policy, **({'mass_requirements': mass_requirements} if constrained else {}),
         **({'initial_design_policy': policy, 'mass_lower_bound': bound} if bound is not None else {}),
     )
+    if config.flags.desktop_hx_v1:
+        from tm1.preprocess.desktop_hx import resources_sha256
+        frozen.update(resources_sha256=resources_sha256(), reference_design='uniform',
+                      initial_design='template' if config.zones.enabled else 'uniform')
+    sampling = {}
+    if smoothness is not None:
+        frozen.update(smoothness=smoothness, proposal_policy=gradients.POLICY)
+        designs, sampling['gradient_sampling'] = _gradient_designs(frozen, config, lower, upper)
     if resume_from is not None:
         source_root, saved, saved_input = resume_from
         _require(saved_input == frozen, 'saved search input or software versions differ from this execution')
+        validate_continuous_search(frozen, saved)
         _check_saved_search(saved, frozen, designs, lower, upper)
         from tm1.file_io.file_snapshot import copy_saved_file
         def copy_archive_file(src, dst):
@@ -242,7 +389,7 @@ def _run_multi_condition_optimization(
         _write_json(root / 'optimization-input.json', frozen)
         history = []
         record = dict(
-            **deepcopy(frozen), workers=workers, design_budget=budget, baseline_batches=1, status='running', stage='baseline', reason=None, iteration=0,
+            **deepcopy(frozen), **sampling, workers=workers, design_budget=budget, baseline_batches=1, status='running', stage='baseline', reason=None, iteration=0,
             objective_directions={'core_mass_kg': 'minimize'} if constrained else {'heat_gain_percent': 'maximize', 'pressure_ratio': 'minimize'},
             model_objectives=['-core_mass_kg', *keys] if constrained else ['heat_gain_percent', '-pressure_ratio'],
             ref_point=None, baseline=dict(directory='baseline', status='not_run', reason=None), initial_designs=designs[:n_init].tolist(),
@@ -314,6 +461,8 @@ def _run_multi_condition_optimization(
 
     def evaluate_design(x, iteration):
         nonlocal batch_started, condition_states, cursor
+        if smoothness is not None:
+            gradients.validate_decision(x, spec, _domain(config), smoothness)
         previous = deepcopy(history[cursor]) if cursor < len(history) else None
         if previous is None:
             row = dict(index=cursor, iteration=iteration, phase='initial' if iteration == 0 else 'iteration', x_decision=np.asarray(x).tolist(),
@@ -359,13 +508,14 @@ def _run_multi_condition_optimization(
         if record['baseline']['status'] == 'failed': record.update(status='failed', reason='Uniform baseline batch failed'); return record
         if record['baseline']['status'] != 'completed': record['baseline']['status'] = 'running'
         publish(); batch_started = perf_counter()
-        try: baseline = evaluate_batch(inputs, 'baseline', 0)
+        reference_inputs = [(n, replace(c, zones=ZoneInputConfig()), a, b) for n, c, a, b in inputs]
+        try: baseline = evaluate_batch(reference_inputs, 'baseline', 0)
         finally: record['baseline']['elapsed_s'] = record['baseline'].get('elapsed_s', 0.) + perf_counter() - batch_started; batch_started = None
         record['baseline'].update(status=baseline['status'], reason=baseline.get('reason'))
         if baseline['status'] != 'completed':
             record['baseline']['failure_kind'] = _batch_failure_kind(baseline)
             record.update(status='failed', reason='Uniform baseline batch failed'); return record
-        inputs = tuple((n, ComputeConfig.from_dict(mutable_data(baseline['summaries'][n]['config_snapshot'])), a, b) for n, _, a, b in inputs)
+        inputs = tuple((n, replace(ComputeConfig.from_dict(mutable_data(baseline['summaries'][n]['config_snapshot'])), zones=config.zones), a, b) for n, _, a, b in inputs)
         for archived, (_, cfg, _, _) in zip(record['conditions'], inputs): archived['config'] = cfg.to_dict()
         record['stage'] = 'initial'
         for x in designs[:n_init]:
@@ -380,12 +530,22 @@ def _run_multi_condition_optimization(
         for it in range(1, n_iter + 1):
             check_stop(); record.update(stage='evaluation' if it <= len(record['proposals']) else 'proposal', iteration=it)
             condition_states, proposal_started = [], perf_counter(); publish()
+            diagnostics = {}
             if it <= len(record['proposals']): proposed = record['proposals'][it - 1]['x_decisions']
             elif method == 'sobol': proposed = designs[n_init + (it - 1) * q_batch:n_init + it * q_batch]
-            else: X, Y, _ = observations(); proposed = _propose_bo(X, Y, lower, upper, reference, method=method, q_batch=q_batch, seed=seed + it, on_stage=set_stage)
+            else:
+                X, Y, _ = observations()
+                options = {}
+                if smoothness is not None:
+                    options['gradient'] = (spec, _domain(config), smoothness, [r['x_decision'] for r in history], diagnostics)
+                proposed = _propose_bo(X, Y, lower, upper, reference, method=method, q_batch=q_batch,
+                                       seed=seed + it, on_stage=set_stage, **options)
             proposed = np.asarray(proposed, dtype=float)
             _require(_valid_proposals(proposed, q_batch, lower, upper), 'proposed decisions must be finite and inside the complete field bounds')
-            if it > len(record['proposals']): record['proposals'].append(dict(iteration=it, x_decisions=proposed.tolist(), elapsed_s=perf_counter() - proposal_started))
+            if smoothness is not None:
+                for x in proposed:
+                    gradients.validate_decision(x, spec, _domain(config), smoothness)
+            if it > len(record['proposals']): record['proposals'].append(dict(**diagnostics, iteration=it, x_decisions=proposed.tolist(), elapsed_s=perf_counter() - proposal_started))
             proposal_started, record['stage'] = None, 'evaluation'; publish()
             for x in proposed:
                 evaluate_design(x, it)

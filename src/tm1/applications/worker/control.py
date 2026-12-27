@@ -32,6 +32,8 @@ def hello(catalog, args, client, protocols, *, exchange=None, build_fingerprint=
     payload = dict(protocol=VERSION, package_version=__version__, operations=catalog.operations,
                    routes=catalog.routes, native_libraries=libraries,
                    field_exchange_session=exchange.session_token if exchange is not None else None)
+    if getattr(args, 'desktop_physics', None) == 'hx-v1':
+        payload.update(desktop_physics='hx-v1', phase_v2=True)
     if build_fingerprint is not None:
         payload['build_fingerprint'] = build_fingerprint
     return payload
@@ -100,8 +102,12 @@ def _queries(catalog, args, queries, events, exchange=None, mesh_cache=None, bui
             handler = catalog.handler(method)
             if method == 'protocol.hello':
                 result = handler(catalog, args, exchange=exchange, build_fingerprint=build_fingerprint, **params)
+            elif method.startswith('case.') or method == 'model.tpms_point':
+                result = handler(**params, hx=getattr(args, 'desktop_physics', None) == 'hx-v1')
             elif method == 'geometry.export_lattice_mesh':
-                result = export_lattice_mesh(exchange, mesh_cache, **params)
+                result = export_lattice_mesh(exchange, mesh_cache, hx=getattr(args, 'desktop_physics', None) == 'hx-v1', **params)
+            elif method == 'geometry.export_study_mesh':
+                result = handler(exchange, mesh_cache, **params)
             elif method == 'result.export_field_block':
                 if exchange is None:
                     raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
@@ -253,6 +259,7 @@ class Service:
                 args.desktop_workspace,
                 args.desktop_session,
                 self.build_fingerprint,
+                hx=getattr(args, 'desktop_physics', None) == 'hx-v1',
                 allow_rebuild=True,
                 lock_held=bool(getattr(args, 'desktop_lock_held', False)),
             )
@@ -264,6 +271,8 @@ class Service:
         self.writer = writer
         self.children = {}
         self.helper = None
+        self.helper_cancel = None
+        self.mesh_cancel = None
         self.closing = False
         self.final_status = 0
         self.next_recovery = 0.
@@ -300,6 +309,10 @@ class Service:
 
     def close(self):
         self.closing = True
+        if self.mesh_cancel is not None:
+            self.mesh_cancel.cancel()
+        if self.helper_cancel is not None:
+            self.helper_cancel.cancel()
         for child in self.children.values():
             child.close_input()
 
@@ -328,8 +341,11 @@ class Service:
         from .study_api import run_helper
 
         job.event('state', dict(state='running', started_utc=utc_now()))
+        if job.record['args'].get('phase_preview'):
+            from tm1.physical_models.tpms_phase import cancel_flag
+            self.helper_cancel = cancel_flag()
         future = self.studies.helpers.submit(run_helper, job.directory, desktop_job_digest(job.record),
-                                             self.build_fingerprint, self.host)
+                                             self.build_fingerprint, self.host, self.helper_cancel)
         self.helper = job.job_id
         future.add_done_callback(lambda f: self.incoming.put(('helper_done', (job.job_id, f))))
 
@@ -338,6 +354,7 @@ class Service:
 
         job = self.store.get(job_id)
         self.helper = None
+        self.helper_cancel = None
         try:
             future.result()
         except Exception as exc:
@@ -419,7 +436,7 @@ class Service:
                 if self.studies and job_id in self.studies.jobs:
                     host['study'] = True
                     host['resume_build'] = self.build_fingerprint
-                if job.record['route'] == 'run.resume':
+                if self.history.hx or job.record['route'] == 'run.resume':
                     host['resume_build'] = self.build_fingerprint
             child.send('child.start', dict(pause_requested=job.values['pause_requested'],
                                            cancel_requested=job.values['cancel_requested'], host=host))
@@ -504,7 +521,10 @@ class Service:
                 raise ProtocolError(-32000, 'job.state_conflict', 'The job cannot pause in this state', state=job.state)
         elif not job.values[action + '_requested']:
             self.notify(job.event('control', dict(action=action + '_requested')))
-            self.children[job_id].send('child.' + action, {})
+            if self.helper == job_id and action == 'cancel' and self.helper_cancel is not None:
+                self.helper_cancel.cancel()
+            else:
+                self.children[job_id].send('child.' + action, {})
         return job.snapshot()
 
 def check_worker_args(route, args):
@@ -544,7 +564,7 @@ def cancel(service, job_id):
 
 def serve(reader, writer, args):
     desktop_history = getattr(args, 'desktop_workspace', None) is not None
-    catalog = Catalog(desktop_history=desktop_history)
+    catalog = Catalog(desktop_history=desktop_history, desktop_hx=getattr(args, 'desktop_physics', None) == 'hx-v1')
     events, queries = Queue(), Queue()
     service = Service(args, catalog, events, writer)
     Thread(target=_read, args=(reader, catalog, events), name='client-reader', daemon=True).start()
@@ -634,6 +654,23 @@ def serve(reader, writer, args):
                         continue
                     queries.put((identifier, method, dict(job_snapshot=snapshot, expected_result_id=expected, group=group)))
                     continue
+                if method in ('geometry.export_study_mesh', 'geometry.export_lattice_mesh', 'result.export_surface_mesh') and getattr(args, 'desktop_physics', None) == 'hx-v1':
+                    from tm1.physical_models.tpms_phase import cancel_flag
+                    if service.mesh_cancel is not None:
+                        service.mesh_cancel.cancel()
+                    service.mesh_cancel = cancel_flag()
+                    if method == 'geometry.export_study_mesh':
+                        try:
+                            snapshot = service.studies.study_mesh(**params)
+                            params = dict(snapshot=snapshot, phase=params['phase'], detail=params['detail'])
+                        except Exception as error:
+                            service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
+                            continue
+                    params['cancel'] = service.mesh_cancel
+                elif method == 'geometry.export_study_mesh':
+                    error = ProtocolError(-32601, 'protocol.invalid_arguments', '研究晶格需要桌面相位能力。')
+                    service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
+                    continue
                 if method == 'result.export_surface_mesh':
                     try:
                         job_id = params['job_id']
@@ -649,7 +686,7 @@ def serve(reader, writer, args):
                     queries.put((identifier, method, forwarded))
                     continue
                 if not method.startswith(('job.', 'history.', 'study.')):
-                    queries.put(value)
+                    queries.put((identifier, method, params))
                     continue
                 try:
                     if service.studies:

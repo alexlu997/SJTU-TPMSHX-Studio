@@ -36,7 +36,7 @@ fn csv(runs: &[Value]) -> Reply<Vec<u8>> {
     } else {
         Value::Null
     };
-    let mut out=String::from("\u{feff}基准,编号,结果ID,维度,拓扑,实际网格,A工质,A入口K,A入口Pa,A速度m/s,A流控,A质量kg/s,B工质,B入口K,B入口Pa,B速度m/s,B流控,B质量kg/s,指标,原值,单位,状态,相对基准差值,差值单位,相对变化%,不可比原因,收敛,物理,适用范围,原始资格,仅Nu超限,桌面核查,差异因素\r\n");
+    let mut out=String::from("\u{feff}基准,编号,结果ID,维度,拓扑,实际网格,A工质,A入口K,A入口Pa,A速度m/s,A流控,A质量kg/s,B工质,B入口K,B入口Pa,B速度m/s,B流控,B质量kg/s,指标,原值,单位,状态,相对基准差值,差值单位,相对变化%,不可比原因,收敛,物理,适用范围,原始资格,仅Nu超限,桌面核查,差异因素,标定口径,资源SHA256,执行证据SHA256,A侧阻力源,A侧换热,B侧阻力源,B侧换热,标定原因\r\n");
     for (i, r) in runs.iter().enumerate() {
         let shape = r["actual_shape"]
             .as_array()
@@ -76,6 +76,8 @@ fn csv(runs: &[Value]) -> Reply<Vec<u8>> {
         } else {
             "未核实"
         };
+        let calibration = &r["calibration_evidence"];
+        let label = crate::harness::facts::physics_label(r);
         let push_row = |out: &mut String,
                         metric_name: &str,
                         val: &Value,
@@ -93,7 +95,11 @@ fn csv(runs: &[Value]) -> Reply<Vec<u8>> {
                 text(delta),
                 delta_unit,
                 text(rel_pct),
-                text(reason),
+                if diff["grouped_only"] == true {
+                    "标定口径不同，仅可分组对照".into()
+                } else {
+                    text(reason)
+                },
                 text(&r["converged"]),
                 text(&r["physics_ok"]),
                 text(&r["applicability_ok"]),
@@ -101,6 +107,14 @@ fn csv(runs: &[Value]) -> Reply<Vec<u8>> {
                 text(&r["nu_only_applicability"]),
                 gate.into(),
                 factors.clone(),
+                label.into(),
+                text(&calibration["resources_sha256"]),
+                text(&calibration["overall"]["evidence_sha256"]),
+                text(&calibration["sides"]["A"]["source_fluid"]),
+                text(&calibration["sides"]["A"]["thermal"]["mode"]),
+                text(&calibration["sides"]["B"]["source_fluid"]),
+                text(&calibration["sides"]["B"]["thermal"]["mode"]),
+                text(&calibration["overall"]["reasons"]),
             ];
             out.push_str(
                 &fields

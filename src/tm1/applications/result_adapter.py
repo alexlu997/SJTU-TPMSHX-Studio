@@ -90,6 +90,8 @@ def _assemble_compute_result(record, performance, fields):
     for key in ('timings_s', 'execution_record', 'recovery', 'runtime_resources', 'applicability_evidence'):
         if key in record.metadata:
             metadata[key] = mutable_data(record.metadata[key])
+    if 'calibration_evidence' in record.metadata:
+        metadata['calibration_evidence'] = mutable_data(record.metadata['calibration_evidence'])
     if 'inlet_inputs' in parameters:
         metadata['inlet_inputs'] = mutable_data(parameters['inlet_inputs'])
     delta_levelset = (

@@ -152,10 +152,27 @@
     }
   },
   "Sample": {
-    "counts": "Grid",
-    "sampling": "cell_centres|boundaries",
-    "extrusion_depth_mm": "P?"
+    "@route?": {
+      "phase_v2": {
+        "counts": "Grid",
+        "sampling": "=boundaries",
+        "extrusion_depth_mm?": "P?",
+        "implicit_counts?": "Grid",
+        "min_wall_mm?": "P"
+      },
+      "": {
+        "counts": "Grid",
+        "sampling": "cell_centres|boundaries",
+        "extrusion_depth_mm": "P?"
+      }
+    }
   },
+  "Smoothness": {
+    "kind": "=spline_gradient_v1",
+    "max_grad_L?": "P",
+    "max_grad_t?": "P"
+  },
+  "Envelope": "P[]",
   "Origin": {
     "kind": "=study",
     "label": "S",
@@ -169,6 +186,9 @@
       },
       "quick": {
         "cases": "QuickRow[]",
+        "desktop_hx_v1?": "B",
+        "parameter_version?": "S",
+        "resources_sha256?": "H",
         "arrangement": "Arrangement",
         "rho_s_kg_m3": "P",
         "k_s_W_mK": "P",
@@ -180,6 +200,13 @@
         "based_on_sha256": "H?",
         "refine": "B",
         "@mode": {
+          "full_3d": {
+            "evaluation": "=full_3d",
+            "template_config": "Case",
+            "envelopes_m": "Envelope[]",
+            "coarse_grid?": "Grid",
+            "fine_grid?": "Grid"
+          },
           "auto": {
             "nodes": "Nodes"
           },
@@ -202,6 +229,7 @@
         "conditions": "Cond[]?",
         "search": "Search",
         "field_spec": "FieldSpec",
+        "smoothness?": "Smoothness",
         "objective_mode": "pareto_q_dp|min_mass",
         "mass_requirements": "Mass?"
       },
@@ -228,7 +256,8 @@
       },
       "export": {
         "preview_token": "H",
-        "plan_sha256": "H"
+        "plan_sha256": "H",
+        "confirmed_warning_sha256?": "H"
       }
     }
   },
@@ -277,7 +306,8 @@
     "v": "Version",
     "request_id": "ID",
     "preview_token": "H",
-    "plan_sha256": "H"
+    "plan_sha256": "H",
+    "confirmed_warning_sha256?": "H"
   },
   "Reveal": {
     "v": "Version",

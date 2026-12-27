@@ -20,7 +20,7 @@ from tm1.applications.worker.surface_mesh import (
 )
 from tm1.file_io.result_io import ResultFieldReader, load_result_field, load_result_header
 from tm1.postprocess.lattice_mesh import (
-    GradedCellUnsupportedError,
+    MissingCellCentersError,
     MeshLimitError,
     extract_lattice_mesh_native,
     extract_lattice_mesh_vtk_reference,
@@ -146,10 +146,10 @@ def test_native_lattice_matches_vtk_golden_reference(topology: str, phase: str):
     assert int(native.indices.max()) < native.vertex_count
 
 
-def test_native_lattice_rejects_graded_l_and_caps():
+def test_native_lattice_requires_centers_and_checks_caps():
     graded_l = np.full((4, 3, 2), 7.0)
     graded_l[0, 0, 0] = 6.5
-    with pytest.raises(GradedCellUnsupportedError):
+    with pytest.raises(MissingCellCentersError):
         extract_lattice_mesh_native(
             topology='Gyroid', domain_m=(0.01, 0.01, 0.01),
             L_mm=graded_l, t_mm=0.5, phase='S', detail='low',
@@ -344,7 +344,7 @@ def test_surface_mesh_cache_hits_and_quota_enforcement(tmp_path):
         exchange.close()
 
 
-def test_result_surface_mesh_rejects_2d_and_graded_l(tmp_path):
+def test_result_surface_mesh_rejects_2d_and_supports_graded_l(tmp_path):
     exchange = FieldExchange(tmp_path / 'exchange')
     cache = GeometryCache()
     try:
@@ -373,7 +373,7 @@ def test_result_surface_mesh_rejects_2d_and_graded_l(tmp_path):
             )
         assert exc_2d.value.data['code'] == 'geometry.not_3d'
 
-        # Graded L_field_m on a saved 3D result -> geometry.graded_l_unsupported.
+        # Reconstruct a graded period from the saved cell centers.
         air3d = _load_case('air_3d.json')
         air3d['solver'] = {'Nx': 5, 'Ny': 4, 'Nz': 3}
         _, res3d, met3d = compute(ComputeConfig.from_dict(air3d), control=control)
@@ -407,12 +407,14 @@ def test_result_surface_mesh_rejects_2d_and_graded_l(tmp_path):
             return sel
 
         with patch.object(ResultFieldReader, 'load_design_field', _graded_l_loader):
-            with pytest.raises(ProtocolError) as exc_graded:
-                export_surface_mesh(
-                    exchange, cache, job_snapshot=snap3d,
-                    expected_result_id=str(res3d.result_id), phase='S', field='Ts', detail='low',
-                )
-            assert exc_graded.value.data['code'] == 'geometry.graded_l_unsupported'
+            graded = export_surface_mesh(
+                exchange, cache, job_snapshot=snap3d,
+                expected_result_id=str(res3d.result_id), phase='S', field='Ts', detail='low',
+            )
+            assert graded['source_mode'] == 'cell_reconstruction'
+            assert graded['wall_rule'] == 'normal_offset_v2'
+            assert len(graded['phase_plan_sha256']) == 64
+            exchange.release(graded['resource_id'])
 
         # M2: negative t_field_m on any source cell -> result.invalid (never masked by interpolation).
         def _neg_t_loader(path, field_name):

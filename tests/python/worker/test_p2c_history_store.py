@@ -55,6 +55,7 @@ def desktop_worker(
     *,
     env: dict | None = None,
     engine_commit: str | None = None,
+    hx: bool = False,
 ):
     store = workspace / 'v1' / 'runs' / session_id / 'jobs'
     ex_root = workspace / 'v1' / 'exchange'
@@ -65,12 +66,14 @@ def desktop_worker(
         '--desktop-workspace', str(workspace),
         '--desktop-session', session_id,
     ]
+    if hx:
+        args.extend(['--desktop-physics', 'hx-v1'])
     if engine_commit is not None:
         args.extend(['--desktop-engine-commit', engine_commit])
     if library := run_env.get('TPMSHX_NATIVE_SOLVER_EXTENSION'):
         args.extend(['--native-library', library])
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=run_env) as proc:
-        client = Client(proc, Catalog(desktop_history=True))
+        client = Client(proc, Catalog(desktop_history=True, desktop_hx=hx))
         try:
             yield client, ex_root
         finally:

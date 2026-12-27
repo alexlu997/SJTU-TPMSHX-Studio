@@ -21,7 +21,7 @@ const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_TRANSCRIPT_BYTES: usize = 48 * 1024;
 const MAX_ITEM_BYTES: usize = 4 * 1024;
 
-const SUMMARY_INSTRUCTIONS: &str = "你是换热器算例报告的上下文整理助手。请用简洁中文将待归档对话整理为固定五段结构：\n\
+const SUMMARY_INSTRUCTIONS: &str = "你是换热器算例报告的上下文整理助手。保留工况别名、历史口径、逐侧外推和未核实标记，禁止混排或推断实测内。请用简洁中文将待归档对话整理为固定五段结构：\n\
 ## 工程目标\n\
 ## 已确认结论与关键对比\n\
 ## 已排除或失败路径\n\

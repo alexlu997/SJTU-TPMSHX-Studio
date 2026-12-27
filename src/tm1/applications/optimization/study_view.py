@@ -176,6 +176,8 @@ def add_evidence(
     choice=True,
     load=True,
     export=True,
+    evidence=None,
+    exploration=None,
 ):
     d["metrics"].append(
         dict(
@@ -190,6 +192,13 @@ def add_evidence(
             reasons_zh=[] if choice else ["未完成核查或无有效结果。"],
         )
     )
+    if evidence is not None:
+        from tm1.preprocess.desktop_hx import _verify_seal
+        _verify_seal(evidence)
+        summary = dict(condition_id=cid, grid=grid, variant=variant,
+                       calibration_evidence=evidence["overall"], exploration_eligible=exploration)
+        d["row"].setdefault("calibration", []).append(summary)
+        d["metrics"][-1].update(calibration_evidence=evidence, exploration_eligible=exploration)
     if choice:
         d["choices"].append(
             dict(
@@ -233,14 +242,22 @@ def quick_view(folder, original, task):
     view = empty_view(original)
     cases = {str(c["case"]): c for c in original["cases"]}
     checked = report.get("verification_3d")
-    selected = task["key"]["index"] if checked else None
+    candidates = {}
     if checked:
-        (candidate,) = checked["candidates"]
-        if candidate["config_id"] != cid(designs[selected]):
-            reject("evidence_invalid")
+        if original.get("evaluation") == "full_3d":
+            by_id = {cid(d): i for i, d in enumerate(designs)}
+            candidates = {by_id[c["config_id"]]: c for c in checked["candidates"]}
+            if len(candidates) != len(designs):
+                reject("evidence_invalid")
+        else:
+            (candidate,) = checked["candidates"]
+            selected = task["key"]["index"]
+            if candidate["config_id"] != cid(designs[selected]):
+                reject("evidence_invalid")
+            candidates[selected] = candidate
         view.update(
             track=checked["recommendation_track"],
-            coverage="complete" if len(valid) == 1 else "partial",
+            coverage="complete" if set(valid) <= candidates.keys() else "partial",
             verified_scope="checked_subset_only",
         )
     view.update(
@@ -256,7 +273,7 @@ def quick_view(folder, original, task):
         usable=len(valid),
         feasible=len(valid),
         failed=len(rows) - len(valid),
-        checked=int(bool(checked)),
+        checked=len(candidates),
     )
     ranks = {}
     for name, attr in [
@@ -286,15 +303,18 @@ def quick_view(folder, original, task):
             t_wall_mm=d.t,
         )
         flags = mark(feasible=d.feasible)
-        chosen = selected == i
+        chosen = i in candidates
+        if original.get("desktop_hx_v1"):
+            flags.update(formal_eligible=False, exploration_eligible=i in valid)
         if chosen:
+            candidate = candidates[i]
             track = candidate["track"]
             check = {
                 "formal": "passed_formal",
                 "exploration": "passed_exploration",
             }.get(track, "flipped" if candidate["fine_flip_reasons"] else "not_run")
             flags.update(
-                recommended=bool(checked["recommended"]),
+                recommended=(checked["recommended"] or {}).get("config_id") == candidate["config_id"],
                 formal_eligible=track == "formal",
                 exploration_eligible=track == "exploration",
                 check=check,
@@ -327,6 +347,8 @@ def quick_view(folder, original, task):
                     cases[name],
                     d.feasible,
                     choice=i in valid and not checked,
+                    evidence=(c.get("run_status") or {}).get("calibration_evidence"),
+                    exploration=i in valid if original.get("desktop_hx_v1") else None,
                 )
         if chosen:
             dto["flip_reasons_zh"] = (
@@ -346,7 +368,9 @@ def quick_view(folder, original, task):
                         c["eligibility"].get("design_eligible"),
                         c["case_id"],
                         c["result_id"],
-                        c["status"] == "completed" and bool(c.get("artifacts")),
+                        c["status"] == "completed" and bool(c.get("artifacts")) and d.feasible,
+                        evidence=c["eligibility"].get("calibration_evidence"),
+                        exploration=c["eligibility"].get("exploration_eligible"),
                     )
         view["details"].append(dto)
     return view
@@ -474,6 +498,8 @@ def optimization_view(folder, original, state):
     if original["kind"] == "continuous":
         from copy import deepcopy
 
+        from .multi_condition_optimizer import validate_continuous_search
+        validate_continuous_search(frozen, report, original)
         for key in ("conditions",):
             a, b = deepcopy(report[key]), deepcopy(frozen[key])
             for rows in (a, b):
@@ -507,6 +533,13 @@ def optimization_view(folder, original, state):
         axes=ax,
         recommendation_revision=report.get("recommendation_revision"),
     )
+    certificates = []
+    if "smoothness" in report:
+        view.update(smoothness=report["smoothness"], proposal_policy=report["proposal_policy"])
+        certificates = list(report["gradient_sampling"]["seeded_checks"])
+        if report["method"] != "sobol":
+            for batch in report["proposals"]:
+                certificates.extend(batch["smoothness_checks"])
     param = original["kind"] == "parametric"
     audit, rec = audited_parametric_data(report, folder) if param else ({}, {})
     if param:
@@ -590,6 +623,8 @@ def optimization_view(folder, original, state):
             ok and not fc and (param or (report["dimension"] == 3 and i in front)),
             params,
         )
+        if certificates:
+            dto["smoothness_checks"] = certificates[i]
         if rnd:
             dto.update(
                 rounding_applied=rnd.get("applied"),
@@ -680,6 +715,8 @@ def optimization_view(folder, original, state):
                     artifact[2],
                     artifact[3],
                     choice=ok and (param or i in front),
+                    evidence=(r.get("eligibility") or {}).get("calibration_evidence"),
+                    exploration=(r.get("eligibility") or {}).get("exploration_eligible"),
                     export=(
                         i in front
                         or i in verified
@@ -688,6 +725,15 @@ def optimization_view(folder, original, state):
                     )
                     and (param or cand.get("feasible") is not False),
                 )
+        if row.get("calibration"):
+            if not param:
+                eligible = all(c["exploration_eligible"] is True for c in row["calibration"] if c["grid"] == "coarse")
+                flags.update(formal_eligible=False, exploration_eligible=eligible)
+                marks["raw"].update(formal_eligible=False, exploration_eligible=eligible)
+            view["points"][-1]["calibration"] = [
+                dict(condition_id=c["condition_id"], grid=c["grid"], variant=c["variant"],
+                     evidence_sha256=c["calibration_evidence"]["evidence_sha256"], exploration_eligible=c["exploration_eligible"])
+                for c in row["calibration"]]
         view["details"].append(dto)
     for name, indices, layer in [
         ("front_order", front, "raw"),

@@ -52,6 +52,129 @@ impl Reference {
         Ok(facts)
     }
 }
+pub const LEGACY: &str = "历史原口径 · cfd_smooth";
+pub const HX: &str = "desktop_hx_v1";
+
+pub fn policy(run: &Value) -> &'static str {
+    if run.get("calibration_evidence").is_some() {
+        HX
+    } else {
+        "cfd_smooth"
+    }
+}
+
+pub fn same_policy(a: &Value, b: &Value) -> bool {
+    policy(a) == policy(b)
+        && ["resources_sha256", "formula_version"]
+            .iter()
+            .all(|&k| a["calibration_evidence"][k] == b["calibration_evidence"][k])
+}
+
+pub fn physics_label(run: &Value) -> &'static str {
+    let Some(e) = run.get("calibration_evidence") else {
+        return LEGACY;
+    };
+    match e["overall"]["status"].as_str() {
+        Some("measured") if measured(e) => "实验标定 · 实测内",
+        Some("extrapolated") => "实验标定 · 外推",
+        _ => "实验标定 · 实测组合未核实",
+    }
+}
+
+pub fn legacy_co2_note(run: &Value) -> Option<&'static str> {
+    (run.get("calibration_evidence").is_none()
+        && ["A", "B"]
+            .iter()
+            .any(|s| run["inlets"][*s]["type"] == "co2"))
+    .then_some("含普通 CO₂。历史光滑口径可能含固定修正，请在历史详情核对原档倍率。")
+}
+
+fn measured(e: &Value) -> bool {
+    e["overall"]["status"] == "measured"
+        && e["overall"]["reasons"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        && ["A", "B"].iter().all(|&s| {
+            let row = &e["sides"][s];
+            row["measured_match"] == true
+                && row["campaign_record_id"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty())
+                && row["reasons"].as_array().is_some_and(Vec::is_empty)
+        })
+}
+
+pub fn calibration_ok(e: &Value, stage: &str) -> bool {
+    if e["version"] != "CalibrationEvidence/v1"
+        || e["stage"] != stage
+        || e["policy_id"] != HX
+        || !e["resources_sha256"]
+            .as_str()
+            .is_some_and(crate::study::hash)
+        || !e["config_sha256"].as_str().is_some_and(crate::study::hash)
+        || !e["overall"]["evidence_sha256"]
+            .as_str()
+            .is_some_and(crate::study::hash)
+        || !e["sides"].as_object().is_some_and(|m| m.len() == 2)
+        || !(measured(e)
+            || matches!(
+                e["overall"]["status"].as_str(),
+                Some("extrapolated" | "unverified")
+            ))
+    {
+        return false;
+    }
+    let Some(reasons) = e["overall"]["reasons"].as_array() else {
+        return false;
+    };
+    let mut count = 0;
+    for side in ["A", "B"] {
+        let s = &e["sides"][side];
+        let Some(local) = s["reasons"].as_array() else {
+            return false;
+        };
+        if s["drag"]["mode"] != "experimental"
+            || s["drag"]["pressure_multiplier_applied"] != false
+            || !s["drag"]["sK"].is_number()
+            || !matches!(s["drag"]["sF_mode"].as_str(), Some("field" | "scalar"))
+            || !s["resolved_u_mps"].is_number()
+            || !s["measured_match"].is_boolean()
+            || !s["source_fluid"].is_string()
+            || !s["thermal"]["mode"].is_string()
+            || (s["fluid"] == "sco2"
+                && (s["thermal"]["mode"] != "experimental" || !s["thermal"]["alpha"].is_number()))
+            || local.iter().any(|r| {
+                r["side"] != side
+                    || !r["code"].is_string()
+                    || !r["target"].is_string()
+                    || !reasons.contains(r)
+            })
+        {
+            return false;
+        }
+        count += local.len();
+    }
+    count == reasons.len()
+}
+
+// Keep machine-local identifiers and raw warnings out of model messages.
+fn projected_calibration(e: &Value) -> Value {
+    let mut out = json!({"policy_id":e["policy_id"], "status":e["overall"]["status"],"sides":{}});
+    for side in ["A", "B"] {
+        let s = &e["sides"][side];
+        let reasons: Vec<_> = s["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| json!({"target":r["target"],"code":r["code"]}))
+            .collect();
+        out["sides"][side] = json!({"measured_match":s["measured_match"],"source_fluid":s["source_fluid"],
+            "drag_mode":s["drag"]["mode"],"campaign":s["drag"]["campaign"],"thermal_mode":s["thermal"]["mode"],
+            "base_model":s["thermal"]["base_model"],"reasons":reasons});
+    }
+    out
+}
+
 // Do not send local identities, labels or raw warnings to an external model.
 pub fn projection(row: &Value) -> Value {
     let mut out = row.clone();
@@ -81,9 +204,32 @@ pub fn projection(row: &Value) -> Value {
             }
         }
     }
+    if row["format"] == "RunFacts/v1" {
+        out["physics_label"] = json!(physics_label(row));
+        if let Some(note) = legacy_co2_note(row) {
+            out["physics_note"] = json!(note);
+        }
+        if let Some(e) = row.get("calibration_evidence") {
+            out["calibration"] = projected_calibration(e);
+        }
+    }
     out
 }
 pub fn check(r: &Value) -> Reply<()> {
+    if let Some(e) = r.get("calibration_evidence") {
+        if !calibration_ok(e, "solved")
+            || e["dimension"] != r["dimension"]
+            || r["nu_only_applicability"] != false
+            || ["A", "B"].iter().any(|&s| {
+                let side = &e["sides"][s];
+                side["fluid"] != r["inlets"][s]["type"]
+                    || side["topology"] != r["topology"]
+                    || side["resolved_u_mps"] != r["inlets"][s]["u_mps"]
+            })
+        {
+            return Err(INVALID.into());
+        }
+    }
     let dim = r["dimension"].as_u64().ok_or(INVALID)?;
     if !matches!(dim, 2 | 3)
         || r["format"] != "RunFacts/v1"

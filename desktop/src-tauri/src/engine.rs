@@ -235,6 +235,11 @@ fn diagnostic(data: &Value, running: bool) -> String {
 #[derive(Deserialize)]
 #[serde(tag = "source", rename_all = "lowercase", deny_unknown_fields)]
 pub enum MeshRequest {
+    Study {
+        study_token: String,
+        pick: Value,
+        config_sha256: String,
+    },
     Config {
         config: Value,
     },
@@ -428,6 +433,10 @@ fn public_row(row: &mut Value) -> Reply<()> {
                 | "eligibility"
                 | "nu_only_applicability"
                 | "inlet_summary"
+                | "physics_label"
+                | "legacy_co2"
+                | "calibration_summary"
+                | "read_only"
                 | "state"
                 | "hidden"
                 | "row_version"
@@ -495,6 +504,24 @@ fn read_metrics(folder: &Pinned) -> Reply<Value> {
     serde_json::from_slice(&bytes).map_err(|_| "指标文件无效（metrics.json）".into())
 }
 
+// JSON.stringify emits integral floats as integers. Preserve every key and value.
+fn same_case(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) if x.is_f64() || y.is_f64() => {
+            x.as_f64() == y.as_f64()
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_case(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|o| same_case(v, o)))
+        }
+        _ => a == b,
+    }
+}
+
 // The registry key is the job ID. Only the current Worker can populate it.
 struct CompletedRun {
     inlets_k: [f64; 2],
@@ -502,6 +529,7 @@ struct CompletedRun {
     converged: bool,
     result_id: Option<String>,
     archived: bool,
+    legacy: bool,
     order: u64,
 }
 
@@ -563,10 +591,16 @@ impl Worker {
         pinned.reclaim();
         let replay = bench::import(&session)?;
         let mut cmd = python(&temp)?;
-        cmd.args(["main.py", "worker", "--desktop-workspace"])
-            .arg(&paths().root)
-            .arg("--desktop-session")
-            .arg(&sid);
+        cmd.args([
+            "main.py",
+            "worker",
+            "--desktop-physics",
+            "hx-v1",
+            "--desktop-workspace",
+        ])
+        .arg(&paths().root)
+        .arg("--desktop-session")
+        .arg(&sid);
         #[cfg(feature = "portable")]
         let commit = match fs::read_to_string(home().join("engine-commit.txt")) {
             Ok(value) => value,
@@ -606,6 +640,11 @@ impl Worker {
             .as_array()
             .ok_or("计算服务缺少操作清单")?;
         if hello["protocol"] != PROTOCOL
+            || hello["desktop_physics"] != "hx-v1"
+            || hello["phase_v2"] != true
+            || !hello["build_fingerprint"]["resources_sha256"]
+                .as_str()
+                .is_some_and(crate::study::hash)
             || operations.contains(&json!("job.submit"))
             || [
                 "history.submit",
@@ -621,6 +660,7 @@ impl Worker {
                 "history.resume_check",
                 "history.rebuild",
                 "case.preview_grid",
+                "geometry.export_study_mesh",
                 "geometry.export_lattice_mesh",
                 "result.export_surface_mesh",
                 "result.export_field_block",
@@ -649,7 +689,7 @@ impl Worker {
                     .ok_or("缺少交换会话")?,
             )?,
         ));
-        service.hello = json!({"protocol":PROTOCOL,"package_version":hello["package_version"],"native_libraries":hello["native_libraries"]});
+        service.hello = json!({"protocol":PROTOCOL,"desktop_physics":"hx-v1","phase_v2":true,"resources_sha256":hello["build_fingerprint"]["resources_sha256"],"package_version":hello["package_version"],"native_libraries":hello["native_libraries"]});
         let start = Instant::now();
         for mut template in templates() {
             template["config"] = service.normalize(template["config"].take(), true).await?;
@@ -935,7 +975,9 @@ impl Worker {
                 "block.io" => "交换文件读写失败",
                 "block.busy" => "交换空间不足，请稍后重试",
                 "geometry.not_3d" => "二维算例没有三维晶格",
-                "geometry.graded_l_unsupported" => "梯度胞元尺寸的晶格相规则尚未确定",
+                "geometry.unsupported_zone" => "仅支持连续控制场",
+                "mesh.cancelled" => "晶格预览已取消",
+                "study.stale_source" | "study.evidence_invalid" => "研究构型已失效，请重新载入",
                 "geometry.invalid" => "请核查拓扑、胞元和壁厚，壁厚须小于半个胞元",
                 "mesh.too_large" => return Err(mesh_limit_message(&error["data"]["details"])),
                 _ => "计算服务未能完成请求",
@@ -981,7 +1023,13 @@ impl Worker {
             "case.normalize_config"
         };
         let doc = self.rpc(op, json!({"config":config})).await?;
-        if doc["format"] != "tm1.compute-config/1" || !doc["config"].is_object() {
+        if doc["format"] != "tm1.compute-config/1"
+            || !doc["config"].is_object()
+            || doc["config"]["flags"]["desktop_hx_v1"] != true
+            || doc["config"]["df_mode"] != "experimental"
+            || doc["config"]["extrap"]["allow"] != true
+            || doc["resources_sha256"] != self.hello["resources_sha256"]
+        {
             return Err("算例协议不匹配".into());
         }
         Ok(doc)
@@ -1042,8 +1090,15 @@ impl Worker {
         } else {
             self.validated = None;
         }
-        let (snapshot, flows) = self.preview_parts(input, auto_grid, true).await?;
-        Ok(self.store_preview(snapshot, flows, revision, trial))
+        let mut doc = self.config_document(input, false).await?;
+        let (snapshot, flows) = self
+            .preview_parts(doc["config"].take(), auto_grid, true)
+            .await?;
+        let mut display = self.store_preview(snapshot, flows, revision, trial);
+        for key in ["changes", "migration", "source_sha256"] {
+            display[key] = doc[key].take();
+        }
+        Ok(display)
     }
     fn store_preview(
         &mut self,
@@ -1072,7 +1127,8 @@ impl Worker {
         auto_grid: bool,
         display_flows: bool,
     ) -> Reply<(Value, Option<Value>)> {
-        let config = self.normalize(input, auto_grid).await?;
+        let mut document = self.config_document(input, auto_grid).await?;
+        let config = document["config"].take();
         let grid = self
             .rpc("case.preview_grid", json!({"config":config}))
             .await?;
@@ -1140,13 +1196,40 @@ impl Worker {
             .rpc("case.preflight", json!({"config":resolved}))
             .await?;
         check_errors(&report, "预检失败，请核查网格与入口条件")?;
+        let e = &report["calibration_evidence"];
+        if e["version"] != "CalibrationEvidence/v1"
+            || e["stage"] != "prepared"
+            || e["policy_id"] != "desktop_hx_v1"
+            || e["resources_sha256"] != self.hello["resources_sha256"]
+            || !e["overall"]["evidence_sha256"]
+                .as_str()
+                .is_some_and(crate::study::hash)
+            || !["A", "B"].iter().all(|&s| {
+                let side = &e["sides"][s];
+                side["drag"]["mode"] == "experimental"
+                    && side["thermal"].is_object()
+                    && side["reasons"].is_array()
+                    && side["resolved_u_mps"] == resolved[format!("fluid_{s}")]["u_mps"]
+            })
+        {
+            return Err("缺少完整实验标定预检证据".into());
+        }
         Ok((
             json!({"grid":grid,"config":config,"resolved":resolved,"report":report}),
             flows,
         ))
     }
     pub async fn checked(&mut self, revision: u32, config: Value) -> Reply<Value> {
-        let snapshot = self.preview(config, false).await?;
+        if config["flags"]["desktop_hx_v1"] != true
+            || config["df_mode"] != "experimental"
+            || config["extrap"]["allow"] != true
+        {
+            return Err("执行前须重新确认实验标定配置".into());
+        }
+        let snapshot = self.preview(config.clone(), false).await?;
+        if !same_case(&snapshot["config"], &config) {
+            return Err("执行配置与预检规范快照不一致".into());
+        }
         if !self
             .validated
             .as_ref()
@@ -1173,7 +1256,7 @@ impl Worker {
         let mut snapshot = self.checked(revision, config).await?;
         self.discard_all().await?;
         self.report = snapshot["report"].take();
-        self.submit(json!({"kind":"full", "config":snapshot["config"], "resolved":snapshot["resolved"], "source":source,
+        self.submit(json!({"kind":"full", "revision":revision, "config":snapshot["config"], "resolved":snapshot["resolved"], "source":source,
              "grid_summary":{"actual_shape":snapshot["grid"]["actual_shape"]},"preflight_warnings":self.report["warnings"]}), None).await
     }
     async fn submit(&mut self, args: Value, archived: Option<[f64; 2]>) -> Reply<Value> {
@@ -1216,7 +1299,8 @@ impl Worker {
         };
         snap["grid"] = json!({"actual_shape":snap["grid"]["actual_shape"],"cell_count":snap["grid"]["cell_count"]});
         snap["flows"] = flows;
-        snap["report"] = json!({"warnings":snap["report"]["warnings"]});
+        snap["report"] = json!({"warnings":snap["report"]["warnings"],
+            "calibration_evidence":snap["report"]["calibration_evidence"], "mesh_risk":snap["report"]["mesh_risk"]});
         Ok(snap)
     }
     pub fn job_id(&self) -> Option<&str> {
@@ -1373,6 +1457,14 @@ impl Worker {
         };
         let out = self.session.join(format!("run-{key}"));
         if !resume {
+            let revision = args
+                .as_object_mut()
+                .ok_or("提交参数无效")?
+                .remove("revision")
+                .unwrap_or(json!(0));
+            let e = &self.report["calibration_evidence"];
+            args["physics"] = json!({"revision":revision, "resources_sha256":e["resources_sha256"],
+                "evidence_sha256":e["overall"]["evidence_sha256"]});
             let policy = match frozen {
                 Some(value) => value,
                 None => self.freeze_compute().await?,
@@ -1467,6 +1559,7 @@ impl Worker {
                         converged: self.job["summary"]["converged"] == true,
                         result_id: None,
                         archived: false,
+                        legacy: false,
                         order: self.seq,
                     },
                 );
@@ -1475,7 +1568,12 @@ impl Worker {
         self.wire_status(consume_ready)
     }
     fn wire_status(&mut self, consume_ready: bool) -> Value {
-        let mut status = json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"].is_object().then(||diagnostic(&self.job["error"],true)),"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"]});
+        let calibration = if self.job["state"] == "completed" {
+            &self.job["calibration_evidence"]
+        } else {
+            &self.report["calibration_evidence"]
+        };
+        let mut status = json!({"id":self.job["job_id"],"state":self.job["state"],"progress":self.job["latest"]["progress"]["data"]["percent"],"error":self.job["error"].is_object().then(||diagnostic(&self.job["error"],true)),"resumeFailed":self.job["resume_failed"]==true, "warnings":self.report["warnings"],"calibration_evidence":calibration});
         if let Some(mut runtime) = job_runtime(&self.job) {
             runtime["worker_updated_ms"] = json!(self.job_updated.elapsed().as_millis() as u64);
             if consume_ready && self.job["state"] == "completed" {
@@ -1638,6 +1736,9 @@ impl Worker {
         let saved = self
             .rpc("history.parameters", history_key(&id, version)?)
             .await?;
+        if saved["read_only"] != false || saved["config"]["flags"]["desktop_hx_v1"] != true {
+            return Err("历史原口径仅可回放，请复制为新草稿".into());
+        }
         let pair = inlets(&saved["resolved"])?;
         if saved["job_id"] != id || pair != inlets(&saved["config"])? {
             return Err("暂停记录与入口条件不匹配".into());
@@ -1654,13 +1755,28 @@ impl Worker {
         let saved = self
             .rpc("history.parameters", history_key(&id, version)?)
             .await?;
-        // Do not set validated or trial. The editor still owns both snapshots.
+        if saved["job_id"] != id
+            || !saved["config_sha256"]
+                .as_str()
+                .is_some_and(crate::study::hash)
+        {
+            return Err("历史参数身份无效".into());
+        }
+        Ok(saved)
+    }
+    pub async fn history_copy(&mut self, id: String, version: u64) -> Reply<Value> {
+        let saved = self.history_parameters(id.clone(), version).await?;
+        let doc = self.config_document(saved["config"].clone(), false).await?;
+        // The editor owns both preview snapshots.
         let candidate = self.preview(saved["config"].clone(), false).await?;
         let shape = &saved["grid_summary"]["actual_shape"];
         Ok(
             json!({"job_id":id,"number":saved["number"],"config":candidate["config"],
+                  "migration":doc["migration"],"changes":doc["changes"],"physics_label":saved["physics_label"],
+                  "source":{"kind":"history","number":saved["number"],"job_id":id,"config_sha256":saved["config_sha256"],"label":saved["label"]},
                   "gridChanged":!shape.is_null() && *shape != candidate["grid"]["actual_shape"],
-                  "flowChanged":saved["resolved"] != candidate["resolved"]}),
+                  "flowChanged":(["fluid_A","fluid_B"].iter().any(|&side|
+                    saved["resolved"][side]["u_mps"]!=candidate["resolved"][side]["u_mps"]))}),
         )
     }
     pub async fn history_open(&mut self, id: String, version: u64) -> Reply<Value> {
@@ -1702,9 +1818,7 @@ impl Worker {
             .as_str()
             .filter(|s| !s.is_empty() && !s.contains(['/', '\\', ':']))
             .ok_or("结果标识无效")?;
-        let grid = self
-            .rpc("case.preview_grid", json!({"config":saved["config"]}))
-            .await?;
+        let grid = &saved["grid"];
         check_errors(&grid, "归档网格不兼容")?;
         if grid["actual_shape"] != saved["item"]["actual_shape"]
             || !grid["axes"].is_object()
@@ -1741,12 +1855,13 @@ impl Worker {
                 converged: saved["item"]["converged"] == true,
                 result_id: Some(result.into()),
                 archived: true,
+                legacy: saved["item"]["read_only"] == true,
                 order: self.seq,
             },
         );
         Ok(
             json!({"item":saved["item"],"job_id":id,"result_id":result,"inlets_k":temps,
-            "config":saved["config"],"resolved":saved["resolved"],"grid":grid,"warnings":warnings}),
+            "config":saved["config"],"resolved":saved["resolved"],"grid":grid,"warnings":warnings,"calibration_evidence":saved["calibration_evidence"]}),
         )
     }
     pub async fn history_set_hidden(
@@ -1861,6 +1976,22 @@ impl Worker {
             return Err("无效的晶格选项".into());
         }
         let (method, params) = match request {
+            MeshRequest::Study {
+                study_token,
+                pick,
+                config_sha256,
+            } => {
+                if !crate::study::hash(&study_token)
+                    || !crate::study::hash(&config_sha256)
+                    || crate::study::validate(&pick, "Pick").is_err()
+                {
+                    return Err("研究构型身份无效".into());
+                }
+                (
+                    "geometry.export_study_mesh",
+                    json!({"study_token":study_token, "pick":pick, "config_sha256":config_sha256, "phase":phase, "detail":detail}),
+                )
+            }
             MeshRequest::Config { config } => {
                 let config = self.normalize(config, false).await?;
                 if config["solver"]["Nz"] == 1 {
@@ -1927,6 +2058,7 @@ impl Worker {
         }
         let run = self.completed_run(job)?;
         let converged = run.converged;
+        let legacy = run.legacy;
         let inlets_k = run.inlets_k;
         let start = Instant::now();
         let pins = checked_output(&run.output_dir)?;
@@ -1999,7 +2131,7 @@ impl Worker {
         self.handles.live_field = Some((id, layout));
         Ok(
             json!({"descriptor":desc,"inletsK":inlets_k,"metrics":metrics,"engineeringMetrics":engineering_metrics,"status":design["status"],"requirements":design["requirements"],"converged":converged,
-                  "nuOnlyApplicability":nu_only_applicability(&report["qualification"],converged)}),
+                  "nuOnlyApplicability":legacy && nu_only_applicability(&report["qualification"],converged)}),
         )
     }
     #[cfg(test)]

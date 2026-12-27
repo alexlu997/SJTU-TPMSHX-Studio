@@ -39,7 +39,8 @@ impl Lease {
             cancellable: matches!(
                 req["task"]["kind"].as_str(),
                 Some("quick" | "quick_verify" | "parametric" | "continuous" | "resume" | "fine")
-            ),
+            ) || (req["task"]["kind"] == "preview"
+                && req["task"]["sample"]["route"] == "phase_v2"),
             serial: NEXT.fetch_add(1, Ordering::Relaxed),
             deadline: Default::default(),
         })
@@ -177,7 +178,17 @@ fn valid(value: &Value, ty: &str) -> bool {
                 };
                 for (key, sub) in fields {
                     if let Some(tag) = key.strip_prefix('@') {
-                        let Some(case) = value[tag].as_str().and_then(|s| sub.get(s)) else {
+                        let optional = tag.ends_with('?');
+                        let tag = tag.trim_end_matches('?');
+                        if optional && value.get(tag).is_none() {
+                            rules.push(&sub[""]);
+                            continue;
+                        }
+                        let Some(case) = value[tag]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .and_then(|s| sub.get(s))
+                        else {
                             return false;
                         };
                         rules.push(case);
@@ -266,7 +277,10 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
         if x.max(y).max(z) > 32 || 2 * x * independent * z > 1024 {
             return Err("capacity");
         }
-        if n("spline_order") > 3
+        if task
+            .get("smoothness")
+            .is_some_and(|s| s.get("max_grad_L").is_none() && s.get("max_grad_t").is_none())
+            || n("spline_order") > 3
             || (task["objective_mode"] == "min_mass") == task["mass_requirements"].is_null()
         {
             return Err("invalid");
@@ -284,7 +298,11 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
     }
     if kind == "preview" {
         let c = task["sample"]["counts"].as_array().ok_or("invalid")?;
-        if count_product(c, 1)? > 1_000_000 {
+        let phase = task["sample"]["route"] == "phase_v2";
+        if let Some(implicit) = task["sample"]["implicit_counts"].as_array() {
+            count_product(implicit, 2)?;
+        }
+        if count_product(c, if phase { 2 } else { 1 })? > 1_000_000 {
             return Err("point_limit");
         }
         if task["sample"]["sampling"] == "boundaries" && c.iter().take(2).any(|x| x == 1) {
@@ -292,6 +310,16 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
         }
     }
     if kind == "quick" {
+        if task["mode"] == "full_3d"
+            && (task["refine"] != false
+                || task["desktop_hx_v1"] != true
+                || !task["envelopes_m"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .all(|v| v.as_array().is_some_and(|a| a.len() == 3))
+                }))
+        {
+            return Err("invalid");
+        }
         if task["mode"] == "fixed" && task["refine"] == true {
             return Err("invalid");
         }
@@ -864,7 +892,7 @@ mod tests {
         .await
         .unwrap();
         let acknowledgement = json!({"v":1,"job":job,"plan_sha256":plan["plan_sha256"],
-            "outcome":"published","provenance_sha256":staged["staged"]["files"][6]["sha256"]});
+            "outcome":"published","provenance_sha256":staged["staged"]["files"].as_array().unwrap().last().unwrap()["sha256"]});
         let requests = crate::workspace::paths().v1.join("studies/_requests");
         let ledger = requests.join(format!("{}.json", lease.request));
         let original = fs::metadata(&ledger).unwrap().permissions();
@@ -945,7 +973,125 @@ mod tests {
             .unwrap()
             .path();
         assert_eq!(fs::read_dir(target).unwrap().count(), 7);
+        // A new worker must finish its archive audit before it can reuse this pick.
+        if !transient {
+            let detail = json!({"v":1,"op":"detail","key":pick["key"]});
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let v = rpc(&mut worker, "study.detail", &detail).await.unwrap();
+                    if v["ok"] == true {
+                        assert_eq!(v["data"]["choices"][0]["pick"], *pick);
+                        break;
+                    }
+                    assert_eq!(v["error"]["code"], "not_ready", "{v}");
+                    assert_eq!(v["error"]["retryable"], true);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
         *s.worker.lock().await = Some(worker);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a configured Python interpreter and published native libraries"]
+    async fn study_real_worker_phase_publication() {
+        let s = Session::default();
+        let mut worker = Worker::start(&s.watch).await.unwrap();
+        let g = worker.generation;
+        ntop_save::recover(&s, &mut worker).await.unwrap();
+        s.active_generation.store(g, Ordering::Release);
+        *s.worker.lock().await = Some(worker);
+        let mut req: Value = serde_json::from_str(include_str!(
+            "../../../tests/python/worker/fixtures/study_v1/continuous_hx_request.json"
+        ))
+        .unwrap();
+        let base = req["request"]["task"]["base"].clone();
+        s.current(g)
+            .await
+            .unwrap()
+            .preview_revision(base["config"].clone(), false, 1, false)
+            .await
+            .unwrap();
+        let snap = run(&s, g, req["request"]["task"].take(), None).await;
+        let pick = {
+            let mut w = s.current(g).await.unwrap();
+            let view=rpc(&mut w,"study.open",&json!({"v":1,"op":"open","study_id":snap["study_id"],"revision":snap["revision"],"limit":2,"attempt_id":null,"cursor":null})).await.unwrap();
+            let key = &view["data"]["rows"]["items"][0]["key"];
+            let detail = rpc(
+                &mut w,
+                "study.detail",
+                &json!({"v":1,"op":"detail","key":key}),
+            )
+            .await
+            .unwrap();
+            detail["data"]["choices"][0]["pick"].clone()
+        };
+        let load = run(&s, g, json!({"kind":"load","base":base,"pick":pick}), None).await;
+        let locked = &load["result"]["value"];
+        let mut w = s.current(g).await.unwrap();
+        let params = json!({"source":"study","pick":pick,"config_sha256":locked["source"]["config_sha256"],"study_token":locked["study_token"]});
+        let desc = w
+            .describe_mesh(
+                serde_json::from_value(params.clone()).unwrap(),
+                "S".into(),
+                "low".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(desc["delta"], 0.01);
+        assert_eq!(desc["study_result_id"], locked["result_id"]);
+        assert!(desc["arrays"].get("scalars").is_none());
+        let data = w
+            .consume_mesh(desc["resource_id"].as_str().unwrap(), false)
+            .await
+            .unwrap();
+        assert_eq!(desc["byte_length"], data.len());
+        let check = json!({"phase":"S","detail":"low","pick":pick,"study_token":locked["study_token"],"config_sha256":locked["source"]["config_sha256"]});
+        for (key, value) in [
+            ("source", json!("config")),
+            ("phase_plan_sha256", Value::Null),
+            ("config_sha256", json!("9".repeat(64))),
+            ("field", json!("Ta")),
+            ("wall_rule", json!("old")),
+            ("byte_length", json!(42)),
+        ] {
+            let mut damaged = desc.clone();
+            damaged[key] = value;
+            assert!(crate::mesh::MeshLayout::check(&damaged, &check).is_err());
+        }
+        drop(w);
+        let parent = std::env::temp_dir().join(crate::workspace::uuid().unwrap());
+        std::fs::create_dir(&parent).unwrap();
+        for implicit in [false, true] {
+            let mut sample = json!({"route":"phase_v2","counts":[2,2,2],"sampling":"boundaries"});
+            if implicit {
+                sample["implicit_counts"] = json!([97, 97, 97]);
+            }
+            let plan = run(
+                &s,
+                g,
+                json!({"kind":"preview","source":{"kind":"candidate","pick":pick},"sample":sample}),
+                None,
+            )
+            .await;
+            let p = &plan["result"]["value"];
+            assert_eq!(p["export_allowed"], true);
+            assert_eq!(p["phase_plan_sha256"], desc["phase_plan_sha256"]);
+            let receipt=run(&s,g,json!({"kind":"export","plan_sha256":p["plan_sha256"],"preview_token":p["preview_token"],"confirmed_warning_sha256":p["warning_sha256"]}),Some(ntop_save::destination(parent.clone()).unwrap())).await;
+            let m = &receipt["result"]["value"];
+            let files = m["files"].as_array().unwrap();
+            assert_eq!(files.len(), if implicit { 15 } else { 14 });
+            assert_eq!(files.last().unwrap()["sha256"], m["provenance_sha256"]);
+            assert_eq!(m["warning_sha256"], p["warning_sha256"]);
+            assert_eq!(m["warnings_zh"], p["warnings_zh"]);
+            assert!(parent
+                .join(m["folder_label"].as_str().unwrap())
+                .join("ntop_mapping.json")
+                .is_file());
+        }
+        s.stop(Duration::from_secs(6)).await;
     }
 
     #[tokio::test]
@@ -961,6 +1107,16 @@ mod tests {
             "../../../tests/python/worker/fixtures/study_v1/quick_request.json"
         ))
         .unwrap();
+        let caps = rpc(
+            &mut *s.current(g).await.unwrap(),
+            "study.caps",
+            &json!({"v":1,"op":"caps"}),
+        )
+        .await
+        .unwrap();
+        for k in ["desktop_hx_v1", "parameter_version", "resources_sha256"] {
+            q["request"]["task"][k] = caps["data"]["defaults"][k].clone();
+        }
         let record = run(&s, g, q["request"]["task"].take(), None).await;
         let pick = {
             let mut w = s.current(g).await.unwrap();

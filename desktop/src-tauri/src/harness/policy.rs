@@ -13,7 +13,15 @@ pub const DENIED: &str = "审批已失效，请重新核对参数";
 pub const MAX_ROUNDS: usize = 6;
 pub fn automatic(p: &Proposal) -> bool {
     let snap = &p.snapshot;
+    let calibration = &snap["report"]["calibration_evidence"];
     snap.get("parent").is_none()
+        && snap["migration"].is_null()
+        && snap["report"]["migration"].is_null()
+        && snap["config"]["flags"]["desktop_hx_v1"] == true
+        && snap["config"]["df_mode"] == "experimental"
+        && snap["config"]["extrap"]["allow"] == true
+        && super::facts::calibration_ok(calibration, "prepared")
+        && calibration["overall"]["status"] == "measured"
         && snap["grid"]["cell_count"]
             .as_u64()
             .is_some_and(|n| (1..=50000).contains(&n))

@@ -10,7 +10,7 @@ import traceback
 
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.run_control.cancellation import CancelledError
-from .case_config import decode_desktop_config
+from .case_config import decode_archived
 from .history_store import (
     _pin_members,
     _resolve_root_final_path,
@@ -28,6 +28,9 @@ from .study_security import (
     relative,
 )
 from .study_store import META, bo_enabled, checked_view, software
+
+
+TOKEN_TTL = timedelta(minutes=10)
 
 
 def caps(service):
@@ -81,6 +84,17 @@ def caps(service):
         field_3d=dict(field, n_ctrl_z=3),
         search=dict(method="qlognehvi", n_init=8, n_iter=4, q_batch=1, seed=42),
     )
+    limits = dict(LIMITS)
+    if service.history.hx:
+        from tm1.postprocess.lattice_qc import MAX_VOXELS, MAX_BYTES
+        from tm1.physical_models.nu_correlations import sco2_effective_nu_config
+        from tm1.preprocess.desktop_hx import resources_sha256
+        limits.update(max_phase_points=LIMITS["max_export_points"], max_implicit_points=LIMITS["max_export_points"],
+                      max_package_bytes=MAX_BYTES, max_qc_voxels=MAX_VOXELS, token_ttl_s=int(TOKEN_TTL.total_seconds()))
+        defaults.update(quick_fluids=["air", "water", "sco2", "co2"], desktop_hx_v1=True,
+                        parameter_version=sco2_effective_nu_config().parameter_version, resources_sha256=resources_sha256())
+        features.update(desktop_hx_v1=available(), phase_v2=available(), study_mesh=available(),
+                        spline_gradient_v1=available(), full_3d=available(), phase_qc=available(), implicit=available())
     owner = "recovering" if store.recovering else "run" if service.children else "idle"
     if store.active:
         owner = (
@@ -93,7 +107,7 @@ def caps(service):
         owner=owner,
         active=store.active,
         features=features,
-        limits=LIMITS,
+        limits=limits,
         defaults=defaults,
     )
 
@@ -164,7 +178,7 @@ def optimize(task, source, out, context):
             ),
             context,
         )
-    cfg = decode_desktop_config(task["base"]["config"])[0]
+    cfg = decode_archived(task["base"]["config"])[0]
     cfg = replace(cfg, geometry=replace(cfg.geometry, tpms=task["topology"]))
     if kind == "parametric":
         args = opt.parametric_study_arguments(
@@ -180,6 +194,7 @@ def optimize(task, source, out, context):
             task["conditions"],
             task["field_spec"],
             mass_requirements=task["mass_requirements"],
+            smoothness=task.get("smoothness"),
             **task["search"],
         )
     return opt.study(dict(args, **opts), context)
@@ -189,7 +204,29 @@ def resolve_design(folder, original, pick, current=None):
     if original["kind"] == "quick":
         from tm1.applications.design.desktop_design import resolve
 
-        cfg, artifact = resolve(folder, original, pick)
+        if original.get("desktop_hx_v1") and pick["grid"] != "screening":
+            from tm1.applications.design import record, verify_3d
+            from tm1.file_io.case_io import load_case as load_quick
+            from tm1.data_types.portable_data import mutable_data as thaw
+            data = record.read(folder / record.FILE_NAME)
+            i = pick["key"]["index"]
+            raw = data["rows"][i]
+            if digest(raw) != pick["key"]["row_sha256"] or data["partial"]:
+                reject("stale_source")
+            identity = verify_3d.cid(record.design(raw))
+            candidate = next(c for c in data["verification_3d"]["candidates"] if c["config_id"] == identity)
+            grid = pick["grid"]
+            condition = next(r for r in candidate[grid + "_conditions"] if str(r["case"]) == pick["condition_id"])
+            prefix = (f'cand_{candidate["screening_rank"] - 1:02d}' if grid == "coarse"
+                      else f'rank_{candidate["rank_3d"]:02d}')
+            directory = folder / "fields" / (prefix + "_" + identity) / grid / f'case_{condition["case"]}'
+            saved = load_quick(directory / "case.yaml")
+            if saved.case_id != condition["case_id"]:
+                reject("stale_source")
+            cfg = thaw(saved.config_snapshot)
+            artifact = (directory, directory, saved.case_id, condition["result_id"])
+        else:
+            cfg, artifact = resolve(folder, original, pick)
         return cfg, artifact, None
 
     from tm1.applications.optimization import optimization_job as opt
@@ -238,7 +275,9 @@ def resolve_design(folder, original, pick, current=None):
         )
 
         continuous_export_input(report, i, [1] * report["dimension"])
-        basis = decode_desktop_config(current)[0].to_dict()
+        from tm1.applications.optimization.multi_condition_optimizer import validate_continuous_search
+        validate_continuous_search(read(folder / "optimization-input.json"), report, original)
+        basis = decode_archived(current)[0].to_dict()
         basis["geometry"]["tpms"] = original["topology"]
         cfg = opt.load_design(folder, i, basis)["config"]
         if grid == "fine":
@@ -277,7 +316,7 @@ def resolve_design(folder, original, pick, current=None):
     return cfg, artifact, folder / relative(rel) / "batch.json"
 
 
-def helper(root, folder, a, source, stack):
+def helper(root, folder, a, source, stack, cancel=None):
     task = a["task"]
     kind = task["kind"]
     if kind == "seed":
@@ -316,35 +355,47 @@ def helper(root, folder, a, source, stack):
         try:
             if (
                 cfg["zones"]["enabled"]
-                or decode_desktop_config(cfg)[0].to_dict() != cfg
+                or task["base"]["config"]["flags"].get("desktop_hx_v1") != cfg["flags"].get("desktop_hx_v1")
+                or decode_archived(cfg)[0].to_dict() != cfg
             ):
                 raise ValueError
-        except ValueError:
-            summary.update(mode="locked", study_token=secrets.token_hex(32))
+        except (ValueError, ProtocolError):
+            summary.update(mode="locked", study_token=secrets.token_hex(32),
+                           expires_utc=(datetime.now(timezone.utc) + TOKEN_TTL).isoformat().replace("+00:00", "Z"),
+                           result_id=artifact[3] if artifact else None, geometry_only=True)
             publish(
-                folder / "locked.json", dict(config=cfg, token=summary["study_token"])
+                folder / "locked.json", dict(config=cfg, token=summary["study_token"], source=origin, result_id=summary["result_id"])
             )
         else:
             summary.update(mode="editable", config=cfg)
         return summary
     # The Windows archive pins stay open through planning and publication.
     verified = archive["result_sha256"] if archive and os.name == "nt" else None
-    plan = nt.plan(cfg, effective, a, source, artifact, batch, verified_result_sha256=verified)
+    plan = nt.plan(cfg, effective, a, source, artifact, batch, verified_result_sha256=verified, cancel=cancel)
+    if cancel is not None and cancel.cancelled():
+        raise CancelledError()
     if kind == "preview":
-        expires = datetime.now(timezone.utc) + timedelta(minutes=10)
+        expires = datetime.now(timezone.utc) + TOKEN_TTL
         return dict(
             plan.preview,
-            preview_token=secrets.token_hex(32),
+            preview_token=secrets.token_hex(32) if plan.preview.get("export_allowed", True) else None,
             expires_utc=expires.isoformat().replace("+00:00", "Z"),
         )
-    if plan.preview["plan_sha256"] != task["plan_sha256"]:
+    if (plan.preview["plan_sha256"] != task["plan_sha256"] or not plan.preview.get("export_allowed", True)
+            or plan.preview.get("warning_sha256") != task.get("confirmed_warning_sha256")
+            or datetime.now(timezone.utc) >= datetime.fromisoformat(a["preview_expires_utc"])):
         reject("stale_source")
     from tm1.applications.optimization.export_ntop_csv import export_ntop
 
-    return export_ntop(dict(desktop_plan=plan, output_dir=folder / "out"), None)
+    receipt = export_ntop(dict(desktop_plan=plan, output_dir=folder / "out",
+                               confirmed_warning_sha256=task.get("confirmed_warning_sha256")), None)
+    if plan.phase is not None:
+        receipt.update(format=plan.mapping["format"], include_implicit=plan.implicit_grid is not None,
+                       warnings_zh=plan.preview["warnings_zh"], warning_sha256=plan.preview["warning_sha256"])
+    return receipt
 
 
-def run_helper(directory, expected, build, host):
+def run_helper(directory, expected, build, host, cancel=None):
     """Run one accepted projection. Only the service thread may settle it."""
     from types import SimpleNamespace
     from tm1.file_io.output_lock import hold_lock
@@ -356,7 +407,9 @@ def run_helper(directory, expected, build, host):
         if job["route"] != "study.helper" or job["args"]["study_id"] is not None:
             reject("evidence_invalid")
         require_capacity(job["cpu_limit"])
-        outcome = execute(job, SimpleNamespace(job_directory=directory), build)
+        outcome = execute(job, SimpleNamespace(job_directory=directory, phase_cancel=cancel), build)
+        if cancel is not None and cancel.cancelled():
+            outcome = dict(state="cancelled", outputs={}, summary={}, error=None)
         publish(directory / "terminal.json", outcome)
 
 
@@ -369,6 +422,9 @@ def execute(job, context, build):
     except CancelledError:
         return dict(state="cancelled", outputs={}, summary={}, error=None)
     except Exception as exc:
+        cancel = getattr(context, "phase_cancel", None)
+        if cancel is not None and cancel.cancelled():
+            return dict(state="cancelled", outputs={}, summary={}, error=None)
         traceback.print_exc()
         code = "study.invalid"
         if isinstance(exc, OSError) and exc.errno == 28:
@@ -415,7 +471,7 @@ def _execute(job, context, build, stack):
         source = parent / "out"
         files = stack.enter_context(pinned_tree(root, source, evidence["files"]))
     if not persistent:
-        value = helper(root, folder, a, source, stack)
+        value = helper(root, folder, a, source, stack, getattr(context, "phase_cancel", None))
         path = folder / "projection.json"
         publish(path, value)
         return dict(
@@ -430,6 +486,9 @@ def _execute(job, context, build, stack):
     if original["kind"] == "quick":
         from tm1.applications.design.desktop_design import run
 
+        if task.get("mode") == "full_3d":
+            task = dict(task)
+            task["verify_3d"] = {k: task.pop(k) for k in ("coarse_grid", "fine_grid") if k in task}
         outcome = run(task, original, source, out, context)
     else:
         if original["search"]["method"] != "sobol":

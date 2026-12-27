@@ -226,6 +226,8 @@ class StudyStore:
         self.jobs = {}
         self.cursors = {}
         self.previews = {}
+        self.locked = None
+        self.hx = history.hx
         self.seeds = set()
         self.origins = set()
         self.results = ProjectionCache()
@@ -238,6 +240,7 @@ class StudyStore:
         self.reconcile()
 
     def close(self):
+        self.locked = None
         self.helpers.shutdown(wait=True)
         self.pool.shutdown(wait=True)
 
@@ -436,7 +439,7 @@ class StudyStore:
             if key not in self.audits:
                 self._schedule_audit(key)
 
-    def integrity(self, m, aid):
+    def integrity(self, m, aid, *, item=None):
         sid = m["study_id"]
         audit = self.audits.get((sid, aid))
         if isinstance(audit, Future):
@@ -486,6 +489,10 @@ class StudyStore:
                 )
             ):
                 return "invalid"
+            if self.hx and item is not None:
+                current = self._desktop_task(a["original"])
+                item.update(read_only=not current,
+                            physics_label="实验标定 · desktop_hx_v1" if current else "历史原口径 · cfd_smooth")
         except Exception:
             return "invalid"
         return "valid"
@@ -493,7 +500,7 @@ class StudyStore:
     def item(self, m, aid=None):
         item = self.tiny(m)
         target = aid or m["head_attempt_id"] or m["last_attempt_id"]
-        item["integrity"] = self.integrity(m, target)
+        item["integrity"] = self.integrity(m, target, item=item)
         if item["integrity"] == "invalid":
             item["diagnostic_zh"] = "尝试记录、请求账本或原件核验失败，已隔离。"
         return item
@@ -637,6 +644,11 @@ class StudyStore:
             for detail in view["details"]:
                 detail["choices"] = []
                 detail["verify"] = dict(enabled=False, reason_zh="未完成记录仅供查看。")
+        if self.hx:
+            view.update(read_only=item["read_only"], physics_label=item["physics_label"])
+            if item["read_only"]:
+                for detail in view["details"]:
+                    detail["verify"] = dict(enabled=False, reason_zh="历史原口径仅供查看。")
         view.update(
             item=item,
             ref=ref,
@@ -645,6 +657,7 @@ class StudyStore:
             attempt_state=state,
             can_resume=state == "paused"
             and m["head"] == ref
+            and self.hx == self._desktop_task(a["original"])
             and self.software == a["software"]
             and available_threads() >= a["cpu_limit"],
             partial=state != "completed",
@@ -670,7 +683,10 @@ class StudyStore:
             key["ref"]["revision"],
             key["ref"]["evidence_sha256"],
         )
-        return self._detail(view, key)
+        d = self._detail(view, key)
+        if self.hx:
+            d.update(read_only=view["read_only"], physics_label=view["physics_label"])
+        return d
 
     @staticmethod
     def _detail(view, key):
@@ -681,16 +697,60 @@ class StudyStore:
             reject("stale_source")
         return d
 
+    @staticmethod
+    def _desktop_task(task):
+        if task["kind"] == "quick":
+            return task.get("desktop_hx_v1") is True
+        return task.get("base", {}).get("config", {}).get("flags", {}).get("desktop_hx_v1") is True
+
+    def study_mesh(self, study_token, pick, config_sha256, **_):
+        """Resolve only the latest locked load in this Worker session."""
+        from .study_api import resolve_design
+        from tm1.applications.optimization import ntop_mapping as nt
+
+        self.service.ensure_idle()
+        self.expire_previews()
+        if not self.hx or not self.locked:
+            reject("stale_source")
+        token, expires, folder, origin, result_id = self.locked
+        if (study_token != token or pick != origin["pick"] or config_sha256 != origin["config_sha256"]
+                or datetime.now(timezone.utc) >= expires):
+            reject("stale_source")
+        key = pick["key"]
+        ref = key["ref"]
+        view, accepted = self.view(ref["study_id"], ref["attempt_id"], ref["revision"], ref["evidence_sha256"])
+        if not any(c["pick"] == pick and c["load"]["enabled"] for c in self._detail(view, key)["choices"]):
+            reject("stale_source")
+        parent = self.base / ref["study_id"] / "attempts" / ref["attempt_id"]
+        commit, a, evidence, _ = checked_view(self.root, self.final, parent, ref["evidence_sha256"])
+        if a != accepted or commit["state"] != "completed":
+            reject("stale_source")
+        with ExitStack() as pins:
+            _pin_members(pins, self.root, self.final, folder, ("locked.json",))
+            doc = read(folder / "locked.json")
+            source = parent / "out"
+            pins.enter_context(pinned_tree(self.root, source, evidence["files"]))
+            cfg, artifact, _ = resolve_design(source, a["original"], pick)
+            if (digest(cfg) != config_sha256 or (artifact[3] if artifact else None) != result_id
+                    or doc != dict(config=cfg, token=token, source=origin, result_id=result_id)):
+                reject("stale_source")
+            if artifact:
+                nt.verify_result(cfg, nt.field(cfg), artifact)
+            return dict(config=cfg, pick=pick, config_sha256=config_sha256, study_result_id=result_id)
+
     def expire_previews(self):
         # The service thread also calls this on the next idle deadline.
-        if not self.previews:
-            return None
         current = datetime.now(timezone.utc)
-        for token, (expires, _, _) in list(self.previews.items()):
+        if self.locked and self.locked[1] <= current:
+            self.locked = None
+        for token, (expires, *_) in list(self.previews.items()):
             if expires <= current:
                 del self.previews[token]
-        if self.previews:
-            return (min(p[0] for p in self.previews.values()) - current).total_seconds()
+        deadlines = [p[0] for p in self.previews.values()]
+        if self.locked:
+            deadlines.append(self.locked[1])
+        if deadlines:
+            return (min(deadlines) - current).total_seconds()
 
     def _result(self, r):
         if (r.get("result") or r["session_id"] != self.sid or r["state"] != "completed"
@@ -722,6 +782,16 @@ class StudyStore:
         task = q["task"]
         kind = task["kind"]
         persistent = kind in ROUTES and kind != "export"
+        if kind in ("quick", "seed", "continuous", "parametric", "load") and self.hx != self._desktop_task(task):
+            reject("invalid", "task.desktop_hx_v1")
+        if kind == "quick":
+            from tm1.applications.design.desktop_design import _conditions
+            _conditions(task)
+            if not self.hx and any(k in task for k in ("desktop_hx_v1", "resources_sha256", "parameter_version")):
+                reject("invalid", "task.desktop_hx_v1")
+        phase_preview = kind == "preview" and task["sample"].get("route") == "phase_v2"
+        if phase_preview and not self.hx:
+            reject("unsupported", "task.sample.route")
         if task.get("based_on_sha256") and task["based_on_sha256"] not in self.seeds:
             reject("stale_source", "task.based_on_sha256")
         self.expire_previews()
@@ -730,6 +800,8 @@ class StudyStore:
             preview = self.previews.get(task["preview_token"])
             if not preview or preview[1] != task["plan_sha256"]:
                 reject("stale_source")
+            if task.get("confirmed_warning_sha256") != preview[3]:
+                reject("invalid", "task.confirmed_warning_sha256")
             effective = preview[2]
         source = effective.get("source", {})
         pick = effective.get("pick") or source.get("pick")
@@ -748,7 +820,7 @@ class StudyStore:
                 reject("not_ready")
             original = parent["original"]
             if persistent:
-                if parent["software"] != self.software:
+                if parent["software"] != self.software or self.hx != self._desktop_task(original):
                     reject("build_changed")
                 if kind != "quick_verify" and view["item"]["head"] != ref:
                     reject("stale_source")
@@ -831,6 +903,7 @@ class StudyStore:
             parent=ref,
             archive=archive,
             preview=effective if kind == "export" else None,
+            **(dict(preview_expires_utc=preview[0].isoformat()) if kind == "export" else {}),
             software=self.software,
             compute_meta=meta,
             capacity=available_threads(),
@@ -863,6 +936,8 @@ class StudyStore:
             )
             if m["head"]:
                 m["head"]["revision"] = revision
+        if kind == "load" or persistent:
+            self.locked = None
         self.save(r, exclusive=True)
         self.active = job
         self.jobs[job["job_id"]] = rid
@@ -876,6 +951,7 @@ class StudyStore:
                 del self.previews[task["preview_token"]]
             args = dict(
                 desktop_study=True,
+                **(dict(phase_preview=True) if phase_preview else {}),
                 accepted_sha256=_sha256_file_raw(folder / "accepted.json"),
                 request_id=rid,
                 study_id=sid,
@@ -975,16 +1051,31 @@ class StudyStore:
             if digest(value) != data["summary"]["projection"]:
                 reject("evidence_invalid")
             if r["kind"] == "export":
+                from tm1.applications.optimization.ntop_mapping import NAMES, V2_NAMES, V2_IMPLICIT_NAMES
+                names = NAMES
+                if value.get("format") == "tm1.ntop-reverse-mapping/2":
+                    names = V2_IMPLICIT_NAMES if value["include_implicit"] else V2_NAMES
+                accepted = self.get(folder / "accepted.json")
+                if (tuple(f["name"] for f in value["files"]) != names
+                        or (accepted["preview"]["sample"].get("route") == "phase_v2") != (names != NAMES)
+                        or value.get("warning_sha256") != accepted["task"].get("confirmed_warning_sha256")
+                        or any(type(f["bytes"]) is not int or f["bytes"] <= 0 for f in value["files"])
+                        or sum(f["bytes"] for f in value["files"]) > 512 << 20
+                        or value["plan_sha256"] != accepted["task"]["plan_sha256"]):
+                    reject("evidence_invalid")
                 r.update(state="publishing", settled=False, staged=value)
             else:
                 self.results.put(rid, dict(type=r["kind"], value=value))
-                if r["kind"] == "preview":
+                if r["kind"] == "preview" and value.get("export_allowed", True):
                     self.previews[value["preview_token"]] = (
                         utc(value["expires_utc"]), value["plan_sha256"],
-                        self.get(folder / "accepted.json")["task"],
+                        self.get(folder / "accepted.json")["task"], value.get("warning_sha256"),
                     )
                 elif r["kind"] == "seed":
                     self.seeds.add(value["base_sha256"])
+                elif r["kind"] == "load" and value["mode"] == "locked":
+                    self.locked = (value["study_token"], utc(value["expires_utc"]), folder,
+                                   value["source"], value["result_id"])
                 elif r["kind"] == "load" and value["mode"] == "editable":
                     self.origins.add(digest(value["source"]))
         self.save(r)

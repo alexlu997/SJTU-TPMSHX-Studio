@@ -5,7 +5,7 @@ from tm1.data_types.compute_config import ZoneInputConfig
 from tm1.file_io.file_snapshot import copy_tree, copy_saved_file
 from tm1.file_io.text_file import read_json, write_json
 from .multi_condition import evaluate_compact_condition_batch
-from .multi_condition_optimizer import _saved_conditions
+from .multi_condition_optimizer import _saved_conditions, validate_continuous_search
 from .mass_design import mass_observation
 
 
@@ -24,6 +24,7 @@ def recompute(source, out, args, context):
         raise ValueError("Select a completed 3D Pareto design and a new fine grid.")
     row = record["history"][i]
     frozen = read_json(source / "optimization-input.json")
+    validate_continuous_search(frozen, record)
     inputs = _saved_conditions(frozen)
     coarse = inputs[0][1].solver
     if any(
@@ -57,7 +58,8 @@ def recompute(source, out, args, context):
     baseline = None
     if not mass:
         ref = evaluate_compact_condition_batch(
-            base, output_dir=root / "baseline", **kwargs
+            [(cid, replace(cfg, zones=ZoneInputConfig()), a, b) for cid, cfg, a, b in base],
+            output_dir=root / "baseline", **kwargs
         )
         if ref["status"] != "completed":
             raise ValueError("Fine baseline failed.")

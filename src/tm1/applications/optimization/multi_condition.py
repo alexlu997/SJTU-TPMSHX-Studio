@@ -291,9 +291,10 @@ def _field_evidence_before_release(
         max_low_re_heat_share_cap=low_re_eligibility_cap, allow_low_re_within_margin=include_low_re_margin,
     ))
     if params.get('desktop_hx_v1'):
-        from .parametric_objectives import prepared_porosity
-        from types import SimpleNamespace
-        elig['mean_porosity'] = prepared_porosity(SimpleNamespace(design_fields=meta['design_fields'], grid=field.grid))
+        if 'dz' in field.grid:
+            from .parametric_objectives import prepared_porosity
+            from types import SimpleNamespace
+            elig['mean_porosity'] = prepared_porosity(SimpleNamespace(design_fields=meta['design_fields'], grid=field.grid))
     elif not elig.get('drag_sources'): elig['drag_sources'] = _collect_drag_sources(df_app, df_meta, df_mode)
     evidence = {
         'df_mode': str(df_mode) if df_mode is not None else None, 'df_application': df_app, 'df_metadata': df_meta,

@@ -250,3 +250,28 @@ reply, = FrameDecoder().feed(frame)
 assert 'error' in reply and 'result' not in reply
 assert expected in reply['error']['message'], reply
 ''', json.dumps(absent), str(valid_solver), expected], check=True)
+
+
+@pytest.mark.parametrize('fluid', ['air', 'water', 'sco2', 'co2'])
+@pytest.mark.parametrize('topology', ['Gyroid', 'Diamond'])
+def test_hx_point_replaces_both_drag_terms(fluid, topology):
+    from tm1.cpp_interface import _native_df
+    from .test_desktop_hx_matrix import cfg
+
+    raw = cfg(a=fluid, layout='', top=topology).to_dict()
+    inlet = raw['fluid_A']
+    params = dict(POINT, topology=topology, fluid=fluid, co2_geometry=fluid == 'co2',
+                  u_mps=inlet['u_mps'], T_in_K=inlet['T_in_K'], P_in_Pa=inlet['P_in_Pa'],
+                  sco2_nu=raw['sco2_nu'], df_mode='experimental')
+    point = query.tpms_point(**params, hx=True)
+    k, f = _native_df.fixed(topology, 7., .6)
+    sf = _native_df.resolve_hx_v1(topology, fluid, 7., .6)
+    assert point['K_df_m2'] == k and point['cF_df_1_m'] == f * sf
+    assert point['dP_per_L_Pa_m'] == _native_df.pressure_gradient(
+        point['rho_kg_m3'], point['mu_Pa_s'], inlet['u_mps'], k, f * sf)
+    e = point['calibration_evidence']
+    assert e['sF'] == sf and e['sK'] == 1 and not e['pressure_multiplier_applied']
+    assert e['thermal']['alpha_applied'] == (fluid == 'sco2')
+    assert not e['measured_match'] and ('fluid_transfer' in e['reason_codes']) == (fluid == 'co2')
+    with pytest.raises(ProtocolError):
+        query.tpms_point(**dict(params, df_mode='cfd_smooth'), hx=True)

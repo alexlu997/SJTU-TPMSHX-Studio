@@ -1754,7 +1754,12 @@ pub async fn report_facts(
     reference: Reference,
 ) -> Reply<Value> {
     let mut w = session.current(generation).await?;
-    reference.read(&mut w).await
+    let mut run = reference.read(&mut w).await?;
+    run["physics_label"] = json!(facts::physics_label(&run));
+    if let Some(note) = facts::legacy_co2_note(&run) {
+        run["physics_note"] = json!(note);
+    }
+    Ok(run)
 }
 
 #[tauri::command]

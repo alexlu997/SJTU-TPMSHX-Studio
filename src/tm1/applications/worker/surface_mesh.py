@@ -17,7 +17,6 @@ from tm1.file_io.metrics_io import load_metrics
 from tm1.physical_models._native_gateway import TOPOLOGIES
 from tm1.postprocess.lattice_mesh import (
     DETAIL_SAMPLES_PER_CELL,
-    GradedCellUnsupportedError,
     LatticeMesh,
     MAX_SAMPLE_POINTS,
     MAX_TRIANGLES,
@@ -137,7 +136,10 @@ def _build_descriptor(
             'offset_bytes': pos_bytes + nrm_bytes + idx_bytes, 'byte_length': 4 * v,
         }
     return {
-        'format': FORMAT,
+        'format': 'tm1.surface-mesh/1' if source == 'study' else FORMAT,
+        **(dict(phase_plan_sha256=mesh.phase_plan_sha256, wall_rule=mesh.wall_rule,
+                source_mode=mesh.source_mode, warnings_zh=list(mesh.warnings_zh))
+           if mesh.phase_plan_sha256 else {}),
         'resource_id': resource_id,
         'source': source,
         'job_id': job_id,
@@ -175,17 +177,32 @@ def _extract_cached(
     phase: str,
     detail: str,
     centers_m: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    phase_plan=None, cancel=None, use_phase=False,
 ) -> LatticeMesh:
     cell_arr = np.asarray(L_mm, dtype=np.float64)
     if cell_arr.size == 0 or not np.isfinite(cell_arr).all() or float(cell_arr.min()) <= 0.0:
         raise ProtocolError(-32000, 'geometry.invalid', 'L_mm must contain finite positive values.')
-    cell_scalar = float(cell_arr.flat[0])
-    if cell_arr.ndim and np.any(cell_arr != cell_scalar):
-        raise ProtocolError(-32000, 'geometry.graded_l_unsupported',
-                            'The lattice phase rule for graded L is undefined.')
-
+    if cancel is not None and cancel.cancelled():
+        raise ProtocolError(-32000, 'mesh.cancelled', '晶格预览已取消。')
     try:
-        sample_shape = compute_sample_shape(domain_m, cell_scalar * 1e-3, detail)
+        if phase_plan is None and (use_phase or np.ptp(cell_arr) or np.ptp(t_mm)):
+            from tm1.physical_models.tpms_phase import from_cell_fields, solve_phase
+            box = tuple(v * 1000. for v in domain_m)
+            if np.ptp(cell_arr) or np.ptp(t_mm):
+                if centers_m is None:
+                    raise ValueError('Variable fields require physical cell centers.')
+                phase_plan = from_cell_fields(box, tuple(a * 1000. for a in centers_m),
+                                              L_mm, t_mm, topology=topology, delta=delta)
+            else:
+                phase_plan = solve_phase(box, float(cell_arr.flat[0]), float(np.asarray(t_mm).flat[0]),
+                                         topology=topology, delta=delta)
+        if phase_plan is not None and not phase_plan.constant_k:
+            period = min(phase_plan.ell_min, phase_plan.L_min)
+            sample_shape = tuple(max(2, math.ceil(v * 1000 * DETAIL_SAMPLES_PER_CELL[detail] / period) + 1)
+                                 for v in domain_m)
+        else:
+            period = phase_plan.L_min if phase_plan else float(cell_arr.min())
+            sample_shape = compute_sample_shape(domain_m, period * 1e-3, detail)
     except MeshLimitError as exc:
         raise ProtocolError(-32000, 'mesh.too_large', str(exc), **exc.details) from exc
     except ValueError as exc:
@@ -200,11 +217,13 @@ def _extract_cached(
 
     geometry = (
         topology,
-        cell_scalar,
+        _array_digest(L_mm),
+        phase_plan.phase_plan_sha256 if phase_plan else None,
+        'normal_offset_v2' if phase_plan else 'tm1_threshold_v1',
         domain_m,
         _array_digest(t_mm),
         _array_digest(delta),
-        tuple(_array_digest(c) for c in centers_m) if centers_m is not None and (np.ndim(t_mm) > 0 or np.ndim(delta) > 0) else (),
+        tuple(_array_digest(c) for c in centers_m) if centers_m is not None else (),
         phase,
     )
     cache_key = (geometry, sample_shape)
@@ -217,7 +236,10 @@ def _extract_cached(
         mesh = extract_lattice_mesh_native(
             topology=topology,
             domain_m=domain_m,
-            L_mm=cell_scalar,
+            L_mm=L_mm,
+            phase_plan=phase_plan,
+            wall_rule='normal_offset_v2' if phase_plan else None,
+            cancel=cancel,
             t_mm=t_mm,
             delta=delta,
             phase=phase,
@@ -228,13 +250,17 @@ def _extract_cached(
             max_vertices=MAX_VERTICES,
             max_triangles=MAX_TRIANGLES,
         )
-    except GradedCellUnsupportedError as exc:
-        raise ProtocolError(-32000, 'geometry.graded_l_unsupported', str(exc)) from exc
+    except RuntimeError as exc:
+        if cancel is not None and cancel.cancelled():
+            raise ProtocolError(-32000, 'mesh.cancelled', '晶格预览已取消。') from exc
+        raise
     except MeshLimitError as exc:
         raise ProtocolError(-32000, 'mesh.too_large', str(exc), **exc.details) from exc
     except ValueError as exc:
         raise ProtocolError(-32000, 'geometry.invalid', str(exc)) from exc
 
+    if cancel is not None and cancel.cancelled():
+        raise ProtocolError(-32000, 'mesh.cancelled', '晶格预览已取消。')
     if mesh.vertex_count > 0:
         if (not np.isfinite(mesh.positions).all()
                 or not np.isfinite(mesh.normals).all()
@@ -275,7 +301,8 @@ def _publish_mesh_bytes(
     return resource_id, total_bytes
 
 
-def export_lattice_mesh(exchange, cache: GeometryCache | None, *, config: Any, phase: Any, detail: Any = 'medium') -> dict[str, Any]:
+def export_lattice_mesh(exchange, cache: GeometryCache | None, *, config: Any, phase: Any, detail: Any = 'medium', hx=False,
+                        study=None, cancel=None) -> dict[str, Any]:
     """Export a setup-preview 3D TPMS lattice mesh from a case configuration."""
     if exchange is None or not exchange.enabled:
         raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
@@ -284,7 +311,15 @@ def export_lattice_mesh(exchange, cache: GeometryCache | None, *, config: Any, p
         raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.config: expected object', path='params.config')
 
     try:
-        cfg = ComputeConfig(**_decode_canonical_settings(ComputeConfig, config, prepared_grid=False))
+        if study is not None:
+            cfg = ComputeConfig.from_dict(config, prepared_grid=True)
+        elif hx:
+            from .case_config import require_executable
+            cfg = require_executable(config)[0]
+        else:
+            cfg = ComputeConfig(**_decode_canonical_settings(ComputeConfig, config, prepared_grid=False))
+            if cfg.flags.desktop_hx_v1:
+                raise ValueError('Worker requires --desktop-physics hx-v1.')
     except (TypeError, ValueError, KeyError, AttributeError) as exc:
         raise ProtocolError(-32000, 'geometry.invalid', str(exc), field='config') from exc
 
@@ -313,13 +348,22 @@ def export_lattice_mesh(exchange, cache: GeometryCache | None, *, config: Any, p
     if 2.0 * t_mm >= L_mm:
         raise ProtocolError(-32000, 'geometry.invalid', 'Wall thickness must satisfy 2*t < L.')
 
-    if cfg.zones.enabled:
-        raise ProtocolError(-32000, 'geometry.graded_l_unsupported',
-                            'Setup lattice preview supports uniform cell geometry; solve the case for graded fields.')
+    plan = None
+    if cfg.zones.enabled and (cfg.zones.axis != 'continuous' or not (hx or study)):
+        raise ProtocolError(-32000, 'geometry.unsupported_zone', '仅支持已验证的连续控制场。')
+    if cfg.zones.enabled or study is not None or hx:
+        from tm1.applications.optimization.ntop_mapping import field
+        from tm1.physical_models.tpms_phase import from_control_field
+        try:
+            fc = field(config)
+            plan = from_control_field(fc, depth_mm=domain_m[2] * 1000 if fc.ctrl_z is None else None, delta=delta)
+        except (ValueError, OverflowError) as exc:
+            raise ProtocolError(-32000, 'geometry.invalid', str(exc)) from exc
 
     mesh = _extract_cached(
         cache,
         topology=geom.tpms,
+        phase_plan=plan, cancel=cancel,
         domain_m=domain_m,
         L_mm=L_mm,
         t_mm=t_mm,
@@ -327,19 +371,31 @@ def export_lattice_mesh(exchange, cache: GeometryCache | None, *, config: Any, p
         phase=phase_str,
         detail=detail_str,
     )
+    if cancel is not None and cancel.cancelled():
+        raise ProtocolError(-32000, 'mesh.cancelled', '晶格预览已取消。')
     resource_id, byte_length = _publish_mesh_bytes(exchange, mesh, scalars=None)
     if cache is not None:
         cache.activate(mesh)
-    return _build_descriptor(
+    desc = _build_descriptor(
         mesh=mesh,
         resource_id=resource_id,
-        source='config',
+        source='study' if study else 'config',
         topology=geom.tpms,
         phase=phase_str,
         delta=delta,
         detail=detail_str,
         byte_length=byte_length,
     )
+    if study:
+        from .study_security import digest
+        desc.update(pick=study['pick'], pick_sha256=digest(study['pick']), config_sha256=study['config_sha256'],
+                    study_result_id=study['study_result_id'], geometry_only=True)
+    return desc
+
+
+def export_study_mesh(exchange, cache, *, snapshot, phase, detail, cancel=None):
+    return export_lattice_mesh(exchange, cache, config=snapshot['config'], study=snapshot,
+                               phase=phase, detail=detail, cancel=cancel)
 
 
 def export_surface_mesh(
@@ -351,6 +407,7 @@ def export_surface_mesh(
     phase: Any,
     field: Any,
     detail: Any = 'medium',
+    cancel=None,
 ) -> dict[str, Any]:
     """Export a 3D TPMS surface mesh colored by a saved temperature field from a completed job."""
     if exchange is None or not exchange.enabled:
@@ -485,7 +542,7 @@ def export_surface_mesh(
         delta=delta,
         phase=phase_str,
         detail=detail_str,
-        centers_m=centers_m,
+        centers_m=centers_m, cancel=cancel, use_phase=bool(params.get('desktop_hx_v1')),
     )
 
     if mesh.vertex_count > 0:
@@ -496,6 +553,8 @@ def export_surface_mesh(
     else:
         scalars_f32 = None
 
+    if cancel is not None and cancel.cancelled():
+        raise ProtocolError(-32000, 'mesh.cancelled', '晶格预览已取消。')
     resource_id, byte_length = _publish_mesh_bytes(
         exchange, mesh, scalars=scalars_f32, job_id=job_id, result_id=result_id,
     )

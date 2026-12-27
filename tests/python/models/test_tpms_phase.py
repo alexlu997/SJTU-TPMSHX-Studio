@@ -170,8 +170,16 @@ def test_p04_cell_reconstruction_and_depth():
     fc = from_decision_vector([6.0, 8.0, 0.4, 0.4], "Gyroid", 1.0, 0.04, 0.02, 2, 1)
     with pytest.raises(ValueError):
         from_control_field(fc)
+    from tm1.physical_models.tpms_phase import check_refinement, compare_plans
+    positive, negative = (from_control_field(fc, depth_mm=7.0, delta=d) for d in (0.1, -0.1))
+    assert positive.delta == 0.1 and negative.delta == -0.1
+    assert positive.phase_plan_sha256 != negative.phase_plan_sha256
+    assert check_refinement(positive, fc)["direction"] == "finer"
     with pytest.raises(ValueError):
-        from_control_field(fc, depth_mm=7.0, delta=0.1)
+        compare_plans(positive, negative)
+    for bad in (True, None, "0", np.nan, np.inf, [0.1], np.array(0.1)):
+        with pytest.raises(ValueError):
+            from_control_field(fc, depth_mm=7.0, delta=bad)
     p = from_control_field(fc, depth_mm=7.0)
     assert not np.allclose(p.P[:, :, -1, 2], math.tau * 7 / p.L[:, :, -1])
 

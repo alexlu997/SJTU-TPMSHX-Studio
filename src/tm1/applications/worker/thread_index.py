@@ -39,6 +39,38 @@ _UNSAFE_TOKENS = ('sk-', 'bearer ', 'basic ', 'api_key', 'api-key', 'apikey', 'a
                   '/tmp/', '/mnt/', '/var/', '/etc/', '/proc/', '/v1/runs/')
 
 
+def _check_calibration(record, stage):
+    if (not isinstance(record, dict) or record.get('policy_id') != 'desktop_hx_v1'
+            or record.get('version') != 'CalibrationEvidence/v1' or record.get('stage') != stage
+            or not _is_hex64(record.get('resources_sha256')) or not _is_hex64(record.get('config_sha256'))
+            or not isinstance(record.get('overall'), dict)
+            or not _is_hex64(record['overall'].get('evidence_sha256'))
+            or not isinstance(record.get('sides'), dict) or set(record['sides']) != {'A', 'B'}):
+        raise ValueError
+    overall = record['overall']
+    if overall.get('status') not in ('extrapolated', 'unverified', 'measured') or not isinstance(overall.get('reasons'), list):
+        raise ValueError
+    count = 0
+    for side, s in record['sides'].items():
+        if (not isinstance(s, dict) or not isinstance(s.get('drag'), dict)
+                or s['drag'].get('mode') != 'experimental' or s['drag'].get('pressure_multiplier_applied') is not False
+                or type(s['drag'].get('sK')) not in (float, int) or s['drag'].get('sF_mode') not in ('field', 'scalar')
+                or type(s.get('resolved_u_mps')) not in (float, int) or type(s.get('measured_match')) is not bool
+                or not isinstance(s.get('source_fluid'), str) or not isinstance(s.get('thermal'), dict)
+                or not isinstance(s['thermal'].get('mode'), str)
+                or s.get('fluid') == 'sco2' and (s['thermal']['mode'] != 'experimental' or type(s['thermal'].get('alpha')) not in (float, int))
+                or not isinstance(s.get('reasons'), list)
+                or any(not isinstance(r, dict) or r.get('side') != side or r not in overall['reasons']
+                       or not isinstance(r.get('code'), str) or not isinstance(r.get('target'), str) for r in s['reasons'])):
+            raise ValueError
+        if overall['status'] == 'measured' and (s['reasons'] or not s['measured_match']
+                or not isinstance(s.get('campaign_record_id'), str) or not s['campaign_record_id']):
+            raise ValueError
+        count += len(s['reasons'])
+    if count != len(overall['reasons']):
+        raise ValueError
+
+
 def _is_hex64(value):
     return type(value) is str and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
 
@@ -122,7 +154,13 @@ def _check_sweep(payload, proposed_sweeps, approved_sweeps, used_reqs, sweep_poi
         point_hashes = []
         cell_sum = 0
         for expected_idx, pt in enumerate(points):
-            if not isinstance(pt, dict) or frozenset(pt) != _SWEEP_POINT_KEYS:
+            if not isinstance(pt, dict):
+                raise ValueError
+            keys = _SWEEP_POINT_KEYS
+            if 'calibration_evidence' in points[0]:
+                keys = keys | {'calibration_evidence'}
+                _check_calibration(pt.get('calibration_evidence'), 'prepared')
+            if frozenset(pt) != keys:
                 raise ValueError
             ph = pt['proposal_hash']
             label = pt['label']
@@ -279,6 +317,9 @@ def _scan(file, ident):
             if not isinstance(payload, dict):
                 raise ValueError
             if kind == 'evidence':
+                for source in payload.get('runs', ()):
+                    if isinstance(source, dict) and 'calibration_evidence' in source:
+                        _check_calibration(source['calibration_evidence'], 'solved')
                 if payload.get('origin') == 'binding':
                     runs = payload.get('runs')
                     if not isinstance(runs, list) or len(runs) != 1 or not isinstance(runs[0], dict):

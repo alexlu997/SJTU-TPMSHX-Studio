@@ -21,7 +21,7 @@ from typing import Any
 from uuid import uuid4
 
 from tm1.applications.protocol.framing import MAX_FRAME, ProtocolError, decode_json, encode
-from tm1.applications.worker.case_config import decode_desktop_config
+from tm1.applications.worker.case_config import decode_archived, decode_desktop_config, require_executable
 from tm1.applications.worker.compute_settings import (
     MAX_THREADS, POLICY_VERSION, available_threads, freeze_compute, valid_meta,
 )
@@ -342,6 +342,51 @@ def _read_visibility_file(root: Path, vis_path: Path, expected_root_id: str) -> 
     return (vdoc['hidden'], vdoc['row_version'])
 
 
+def solved_evidence(header, resolved, physics, result_id):
+    """Bind the result header to the executed configuration and preflight."""
+    from tm1.data_types.portable_data import mutable_data
+    from tm1.preprocess.desktop_hx import _digest as config_digest, _verify_seal
+    try:
+        record = mutable_data(header.metadata['calibration_evidence'])
+        _verify_seal(record)
+        if (record['stage'] != 'solved' or header.result_id != result_id
+                or record['resources_sha256'] != physics['resources_sha256']
+                or record['config_sha256'] != config_digest(resolved)
+                or record['overall']['evidence_sha256'] != header.metadata['execution_record']['desktop_hx_v1']
+                or header.metadata['parameters']['calibration_evidence']['overall']['evidence_sha256'] != physics['evidence_sha256']):
+            raise ValueError('execution identity')
+        return record
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise ProtocolError(-32000, 'result.invalid', '封存实验标定证据与执行配置不一致。') from exc
+
+
+def _legacy_co2(header, config):
+    """Read fixed factors from the original model and side records only."""
+    sides = [s for s in "AB" if config["fluid_" + s]["type"] == "co2"]
+    if not sides:
+        return None
+    note = dict(sides=sides, verified=False)
+    model = header.metadata.get("model_metadata", {}).get("co2")
+    applied = header.metadata.get("parameters", {}).get("df_application", {})
+    keys = ("scale_K", "scale_F", "pressure_multiplier", "nu_multiplier", "nu_floor_multiplier")
+    if (not isinstance(model, Mapping) or list(model.get("sides", ())) != sides
+            or not isinstance(model.get("application_version"), str)
+            or not all(type(model.get(k)) in (float, int) and math.isfinite(model[k]) and model[k] > 0 for k in keys)):
+        return note
+    for s in sides:
+        row = applied.get(s, {})
+        if (row.get("scope") != "CO2-user-fixed" or row.get("campaign") != model["application_version"]
+                or any(row.get(k) != model[k] for k in ("scale_K", "scale_F"))):
+            return note
+    return dict(note, verified=True, application_version=model["application_version"],
+                **{k: model[k] for k in keys})
+
+
+def physics_label(config):
+    return ('实验标定 · desktop_hx_v1' if config['flags'].get('desktop_hx_v1')
+            else '历史原口径 · cfd_smooth')
+
+
 def _full_request_digest(
     canon_cfg: dict[str, Any],
     canon_res: dict[str, Any],
@@ -350,6 +395,7 @@ def _full_request_digest(
     cpu_limit: int,
     checkpoint_interval_s: int,
     compute_meta: dict | None,
+    physics=None,
 ) -> str:
     payload = {
         'kind': 'full',
@@ -359,6 +405,8 @@ def _full_request_digest(
         'cpu_limit': int(cpu_limit),
         'checkpoint_interval_s': int(checkpoint_interval_s),
     }
+    if physics is not None:
+        payload['physics'] = physics
     if compute_meta is not None:
         payload['compute_meta'] = compute_meta
     return _digest(payload)
@@ -655,6 +703,9 @@ def collect_build_fingerprint(args: Any) -> dict[str, Any]:
         'solver_build_id': solver_build_id,
         'libraries': libraries,
     }
+    if getattr(args, 'desktop_physics', None) == 'hx-v1':
+        from tm1.preprocess.desktop_hx import resources_sha256
+        payload.update(desktop_physics='hx-v1', resources_sha256=resources_sha256())
     payload['digest'] = hashlib.sha256(compact(payload).encode('utf-8')).hexdigest()
     return payload
 
@@ -664,6 +715,9 @@ def compare_build_fingerprints(saved: dict[str, Any] | None, current: dict[str, 
     if not isinstance(saved, dict) or saved.get('format') != FINGERPRINT_FORMAT:
         return ['fingerprint.missing']
     mismatches: list[str] = []
+    for key in ('desktop_physics', 'resources_sha256'):
+        if saved.get(key) != current.get(key):
+            mismatches.append(key)
     if not all(isinstance(commit, str) and re.fullmatch(r'[a-f0-9]{40}', commit)
                for commit in (saved.get('engine_commit'), current.get('engine_commit'))):
         mismatches.append('engine_commit.unverified')
@@ -742,10 +796,20 @@ def _sanitize_source(raw: Any) -> tuple[dict[str, Any], str]:
         if not name or name != clean_label or ':' in name or '/' in name or '\\' in name:
             raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.label: file basename only', path='params.source.label')
         ref = name
+        if 'file_sha256' in raw:
+            sha = raw['file_sha256']
+            if not isinstance(sha, str) or not _HEX64_RE.fullmatch(sha):
+                raise ProtocolError(-32602, 'protocol.invalid_arguments', '文件来源摘要无效。')
+            out['file_sha256'] = sha
     else:
         parent_num = raw.get('number')
         if type(parent_num) is not int or parent_num < 1:
             raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.source.number: positive integer required', path='params.source.number')
+        if 'job_id' in raw or 'config_sha256' in raw:
+            out['job_id'] = _require_uuid(raw.get('job_id'), 'params.source.job_id')
+            if not isinstance(raw.get('config_sha256'), str) or not _HEX64_RE.fullmatch(raw['config_sha256']):
+                raise ProtocolError(-32602, 'protocol.invalid_arguments', '历史来源摘要无效。')
+            out['config_sha256'] = raw['config_sha256']
         out['number'] = parent_num
         ref = f'#{parent_num}'
     return out, ref
@@ -842,7 +906,9 @@ class HistoryStore:
         *,
         lock_held: bool = False,
         allow_rebuild: bool = False,
+        hx: bool = False,
     ):
+        self.hx = hx
         self.root = Path(workspace_root).resolve()
         self.session_id = _require_session_id(session_id, 'desktop_session')
         self.build_fingerprint = build_fingerprint
@@ -1191,7 +1257,16 @@ class HistoryStore:
                         'error_code': err.get('code') if err else None,
                         'error_message': err.get('message') if err else None,
                     }
+                    if state == 'completed' and rec.get('physics') is not None:
+                        from tm1.file_io.result_io import load_result_header
+                        path = self.run_output_dir(session_id, request_id) / 'results.h5'
+                        header = load_result_header(path, include_model_parameters=False)
+                        rec['terminal_summary']['nu_only_applicability'] = False
+                        rec['terminal_summary']['calibration_evidence'] = solved_evidence(
+                            header, rec['resolved'], rec['physics'], info['result_id'])
                     publish(hpath, rec)
+                    if state == 'completed' and rec.get('physics') is not None:
+                        outcome['calibration_evidence'] = rec['terminal_summary']['calibration_evidence']
                     sealed = bool(info['result_sha256'] and info.get('metrics_sha256'))
             except Exception:
                 pass
@@ -1263,8 +1338,10 @@ class HistoryStore:
             if event['type'] == 'warning' and event['data'].get('message')
         ][:256]
         job.mark_ready(self._settle_from_files(dict(row), snap))
+        if 'calibration_evidence' in snap:
+            job.values['calibration_evidence'] = snap['calibration_evidence']
 
-    def _listed_evidence(self, row, attempt):
+    def _listed_evidence(self, row, attempt, policy):
         """Read one pinned submission. Only Nu candidates need the sealed metrics."""
         jid = row['current_job_id']
         if not attempt or attempt['job_id'] != jid:
@@ -1277,7 +1354,18 @@ class HistoryStore:
                 _pin_members(pins, self.root, self._root_final_path, folder, ('history.json',))
                 rec = _read_bounded_json(self.root, folder / 'history.json')
                 cfg, res, _, _ = self._verify_record_binding(self._db(), row, attempt, rec, jid=jid)
+                if self.hx:
+                    policy.update(physics_label=physics_label(cfg), read_only=not cfg['flags'].get('desktop_hx_v1', False))
+                    if not policy['read_only'] and attempt['state'] == 'completed':
+                        from tm1.preprocess.desktop_hx import _verify_seal
+                        evidence = rec['terminal_summary']['calibration_evidence']
+                        _verify_seal(evidence)
+                        if evidence['stage'] != 'solved' or evidence['resources_sha256'] != rec['physics']['resources_sha256']:
+                            raise ValueError('invalid evidence')
+                        policy['calibration_summary'] = evidence['overall']
                 inlets = inlet_summary(cfg, res)
+                if cfg['flags'].get('desktop_hx_v1'):
+                    return inlets, False
                 if not (row['state'] == attempt['state'] == 'completed' and attempt['result_sha256']
                         and row['converged'] == 1 and row['physical_status'] == 'passed'
                         and row['applicability_status'] == 'failed' and row['design_status'] == 'rejected'):
@@ -1298,16 +1386,20 @@ class HistoryStore:
             return inlets, False
 
     def _entry_summary(self, row: sqlite3.Row, *, qualification=None, attempt=None, inlets=None) -> dict[str, Any]:
+        policy = {}
         if qualification is None:
             if attempt is None:
                 attempt = self._db().execute('SELECT * FROM attempts WHERE job_id=?', (row['current_job_id'],)).fetchone()
-            inlets, nu = self._listed_evidence(row, attempt)
+            inlets, nu = self._listed_evidence(row, attempt, policy)
+            if self.hx and inlets is None:
+                policy = dict(physics_label='口径未核实', read_only=True)
         else:
             nu = is_nu_only_applicability(qualification, row['converged'] == 1)
         shape = json.loads(row['actual_shape_json']) if row['actual_shape_json'] else None
         saved_fp = json.loads(row['build_fingerprint_json'])
         mismatches = compare_build_fingerprints(saved_fp, self.build_fingerprint)
         return {
+            **policy,
             'number': int(row['number']),
             'root_job_id': row['root_job_id'],
             'job_id': row['current_job_id'],
@@ -1352,6 +1444,7 @@ class HistoryStore:
         source: Any = None,
         grid_summary: Any = None,
         preflight_warnings: Any = None,
+        physics: Any = None,
         parent_job_id: str | None = None,
         parent_row_version: int | None = None,
         cpu_limit: int | None = None,
@@ -1364,13 +1457,41 @@ class HistoryStore:
 
         conn = self._db()
         if kind == 'full':
-            cfg_obj, dim, _ = decode_desktop_config(config)
-            res_obj, res_dim, _ = decode_desktop_config(resolved if resolved is not None else config)
+            decode = require_executable if self.hx else decode_desktop_config
+            cfg_obj, dim, _ = decode(config)
+            res_obj, res_dim, _ = decode(resolved if resolved is not None else config)
             if res_dim != dim:
                 raise ProtocolError(-32000, 'input.invalid', 'Resolved config dimension disagrees with original config.', field='resolved')
             canon_cfg = cfg_obj.to_dict()
             canon_res = res_obj.to_dict()
             clean_source, source_ref = _sanitize_source(source)
+            if self.hx:
+                from tm1.preprocess.api import resolve_inlet_flow_config
+                from .query import preflight, preview_grid
+                from tm1.preprocess.desktop_hx import resources_sha256
+                if resolved is None or resolve_inlet_flow_config(cfg_obj).to_dict() != canon_res:
+                    raise ProtocolError(-32000, 'input.invalid', '入口解析与预检不一致。', field='resolved')
+                grid = preview_grid(canon_cfg, hx=True)
+                flight = preflight(canon_res, hx=True)
+                if (grid['errors'] or flight['errors'] or not flight['calibration_evidence']
+                        or not isinstance(grid_summary, dict) or grid_summary.get('actual_shape') != grid['actual_shape']):
+                    raise ProtocolError(-32000, 'input.invalid', '请重新核对网格及预检。', field='grid_summary')
+                if (not isinstance(physics, dict) or type(physics.get('revision')) is not int or physics['revision'] < 0
+                        or physics != dict(revision=physics['revision'], resources_sha256=resources_sha256(),
+                                           evidence_sha256=flight['calibration_evidence']['overall']['evidence_sha256'])):
+                    raise ProtocolError(-32000, 'input.invalid', '预检版本或实验标定证据已变更。', field='physics')
+                if clean_source['kind'] == 'history':
+                    if 'job_id' not in clean_source:
+                        raise ProtocolError(-32000, 'history.invalid', '请从历史重新复制带来源摘要的草稿。')
+                    origin = conn.execute('SELECT * FROM attempts WHERE job_id=?', (clean_source['job_id'],)).fetchone()
+                    if not origin or origin['number'] != clean_source['number']:
+                        raise ProtocolError(-32000, 'history.invalid', '历史来源不一致。')
+                    entry = conn.execute('SELECT row_version FROM entries WHERE number=?', (origin['number'],)).fetchone()
+                    saved = self.parameters(job_id=origin['job_id'], row_version=entry['row_version'])
+                    if _digest(saved['config']) != clean_source['config_sha256']:
+                        raise ProtocolError(-32000, 'history.invalid', '历史来源摘要不一致。')
+            elif physics is not None:
+                raise ProtocolError(-32000, 'input.invalid', '此 Worker 未启用桌面实验标定。', field='physics')
             if clean_source['kind'] == 'study':
                 clean_source['label'] = '研究构型' if _digest(canon_cfg) == clean_source['config_sha256'] else '基于研究修改'
             warnings_list = []
@@ -1402,7 +1523,7 @@ class HistoryStore:
                     elif (type(cpu_limit) is not int or cpu_limit != frozen['cpu_limit']
                             or compute_meta != frozen['compute_meta']):
                         raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit resources differ.')
-                if existing['request_digest'] != _full_request_digest(canon_cfg, canon_res, clean_source, **frozen):
+                if existing['request_digest'] != _full_request_digest(canon_cfg, canon_res, clean_source, physics=physics, **frozen):
                     raise ProtocolError(-32000, 'job.idempotency_conflict', 'The submit request_id has different arguments.')
                 return self._existing_submit_reply(service, existing)
 
@@ -1413,7 +1534,7 @@ class HistoryStore:
             cpu_limit, compute_meta = freeze_compute(service, canon_res, cpu_limit, compute_meta)
             interval = DESKTOP_CHECKPOINT_INTERVAL_S
             frozen = dict(cpu_limit=cpu_limit, checkpoint_interval_s=interval, compute_meta=compute_meta)
-            req_digest = _full_request_digest(canon_cfg, canon_res, clean_source, **frozen)
+            req_digest = _full_request_digest(canon_cfg, canon_res, clean_source, physics=physics, **frozen)
 
             # Reserve job UUID and entry number before creating job files or spawning.
             job_id = str(uuid4())
@@ -1454,6 +1575,7 @@ class HistoryStore:
 
             out_dir = self.run_output_dir(self.session_id, req_id)
             run_args = {
+                **({'physics': physics} if self.hx else {}),
                 'config': canon_res,
                 'output_dir': str(out_dir),
                 'checkpoint_interval_s': interval,
@@ -1475,6 +1597,7 @@ class HistoryStore:
                 'created_utc': now,
                 'source': clean_source,
                 'label': clean_source['label'],
+                **({'physics': physics} if self.hx else {}),
                 'config': canon_cfg,
                 'resolved': canon_res,
                 'inlets_k': [canon_res['fluid_A']['T_in_K'], canon_res['fluid_B']['T_in_K']],
@@ -1581,6 +1704,7 @@ class HistoryStore:
                 'created_utc': now,
                 'source': parent_rec['source'],
                 'label': parent_rec['label'],
+                **({'physics': parent_rec['physics']} if self.hx else {}),
                 'config': parent_rec['config'],
                 'resolved': parent_rec['resolved'],
                 'inlets_k': parent_rec['inlets_k'],
@@ -1779,6 +1903,7 @@ class HistoryStore:
         root_id = attempt['root_job_id']
         number = attempt['number']
         inherited = _inherited(rec)
+        physics = rec.get('physics')
         while True:
             jid = attempt['job_id']
             folder = self.job_dir(attempt['session_id'], jid)
@@ -1795,6 +1920,7 @@ class HistoryStore:
             if (any(k not in rec or type(rec[k]) is not type(attempt[k]) or rec[k] != attempt[k] for k in keys)
                     or attempt['number'] != number or attempt['root_job_id'] != root_id
                     or any(frozen[k] != attempt[k] for k in ('cpu_limit', 'checkpoint_interval_s'))
+                    or rec.get('physics') != physics or (physics is not None) != bool(config['flags'].get('desktop_hx_v1'))
                     or _inherited(rec) != inherited or rec['idempotency_key'] != 'run-' + rec['request_id']
                     or rec.get('config') != config or rec.get('resolved') != resolved or rec.get('source') != source):
                 raise ProtocolError(-32000, 'history.invalid', 'Saved submission disagrees with its chain.', job_id=jid)
@@ -1803,7 +1929,9 @@ class HistoryStore:
                         checkpoint_interval_s=frozen['checkpoint_interval_s'])
             parent = None
             if rec['route'] == 'run.full' and jid == root_id and rec['attempt_no'] == 1 and rec['parent_job_id'] is None:
-                digest = _full_request_digest(config, resolved, source, **frozen)
+                digest = _full_request_digest(config, resolved, source, physics=physics, **frozen)
+                if physics is not None:
+                    args['physics'] = physics
                 args['config'] = resolved
             elif rec['route'] == 'run.resume' and jid != root_id:
                 parent = conn.execute('SELECT * FROM attempts WHERE job_id = ?', (rec['parent_job_id'],)).fetchone()
@@ -1864,8 +1992,8 @@ class HistoryStore:
 
         try:
             clean_source, source_ref = _sanitize_source(rec['source'])
-            cfg_obj, cfg_dim, _ = decode_desktop_config(rec['config'])
-            res_obj, res_dim, _ = decode_desktop_config(rec['resolved'])
+            cfg_obj, cfg_dim, _ = decode_archived(rec['config'])
+            res_obj, res_dim, _ = decode_archived(rec['resolved'])
         except (ProtocolError, TypeError, ValueError, KeyError) as exc:
             raise ProtocolError(-32000, 'history.invalid', f'Saved history config or source is invalid: {exc}', job_id=jid) from exc
 
@@ -1915,6 +2043,9 @@ class HistoryStore:
             'resolved': canon_res,
             'grid_summary': grid_summary,
         }
+        if self.hx:
+            response.update(physics_label=physics_label(canon_cfg), read_only=not canon_cfg['flags'].get('desktop_hx_v1', False),
+                            config_sha256=_digest(canon_cfg))
         try:
             encoded = encode({'jsonrpc': '2.0', 'id': '0' * 256, 'result': response})
         except (ProtocolError, TypeError, ValueError) as exc:
@@ -2039,6 +2170,24 @@ class HistoryStore:
             'warnings': summary.get('warnings', []),
             'source': clean_source,
         }
+        if self.hx:
+            from .query import preview_grid
+            from tm1.file_io.result_io import load_result_header
+            response['grid'] = preview_grid(canon_cfg)
+            item = response['item']
+            item.update(physics_label=physics_label(canon_cfg), read_only=not canon_cfg['flags'].get('desktop_hx_v1', False))
+            header = load_result_header(res_path, include_model_parameters=False)
+            if not item['read_only']:
+                evidence = solved_evidence(header, canon_res, rec['physics'], result_id)
+                if evidence != summary.get('calibration_evidence'):
+                    raise ProtocolError(-32000, 'result.invalid', '封存实验标定证据不匹配。')
+                item['calibration_summary'] = evidence['overall']
+                item['nu_only_applicability'] = False
+                response['calibration_evidence'] = evidence
+            elif header.metadata.get('calibration_evidence') or header.metadata['df_metadata']['mode'] != 'cfd_smooth':
+                raise ProtocolError(-32000, 'result.invalid', '历史口径与执行记录不匹配。')
+            elif co2 := _legacy_co2(header, canon_cfg):
+                item['legacy_co2'] = co2
         # Verify the full JSON-RPC reply encodes cleanly (finite numbers, <= MAX_FRAME) BEFORE authorizing.
         try:
             encoded = encode({'jsonrpc': '2.0', 'id': '0' * 256, 'result': response})
@@ -2124,6 +2273,8 @@ class HistoryStore:
             folder = self.job_dir(sid, jid)
             _pin_members(pins, self.root, self._root_final_path, folder, ('history.json', 'terminal.json', 'events.jsonl'))
             rec = _read_bounded_json(self.root, folder / 'history.json')
+            if self.hx != bool(rec['config']['flags'].get('desktop_hx_v1')):
+                return deny('desktop_physics', reason='历史原口径仅可回放，请复制为新草稿。')
             for saved in (json.loads(attempt['build_fingerprint_json']), json.loads(entry['build_fingerprint_json']),
                           rec.get('build_fingerprint')):
                 mismatches = compare_build_fingerprints(saved, self.build_fingerprint)

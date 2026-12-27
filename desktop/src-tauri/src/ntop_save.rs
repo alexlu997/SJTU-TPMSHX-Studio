@@ -39,6 +39,40 @@ const NAMES: [&str; 7] = [
     "ntop_mapping.json",
     "provenance.json",
 ];
+const V2_NAMES: [&str; 14] = [
+    "Lfield.csv",
+    "tfield.csv",
+    "geometry.csv",
+    "controls.csv",
+    "ports.csv",
+    "phase_x.csv",
+    "phase_y.csv",
+    "phase_z.csv",
+    "grad_phase_x.csv",
+    "grad_phase_y.csv",
+    "grad_phase_z.csv",
+    "ntop_formula_zh.md",
+    "ntop_mapping.json",
+    "provenance.json",
+];
+const V2_IMPLICIT_NAMES: [&str; 15] = [
+    "Lfield.csv",
+    "tfield.csv",
+    "geometry.csv",
+    "controls.csv",
+    "ports.csv",
+    "phase_x.csv",
+    "phase_y.csv",
+    "phase_z.csv",
+    "grad_phase_x.csv",
+    "grad_phase_y.csv",
+    "grad_phase_z.csv",
+    "ntop_formula_zh.md",
+    "tpms_implicit.csv",
+    "ntop_mapping.json",
+    "provenance.json",
+];
+const V2_FORMAT: &str = "tm1.ntop-reverse-mapping/2";
 const DENIED: &str = "path_denied";
 const UNKNOWN: &str = "publish_unknown";
 const IO: &str = "io";
@@ -74,6 +108,8 @@ struct Intent {
     staging: String,
     plan_sha256: String,
     files: Vec<Member>,
+    #[serde(default)]
+    metadata: PackageMeta,
 }
 
 fn identity(dir: &Pinned) -> Reply<[u32; 3]> {
@@ -165,13 +201,57 @@ fn valid_label(s: &str) -> bool {
         && &s[24..26] == "Z-"
         && study::id(&s[26..])
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PackageMeta {
+    format: Option<String>,
+    include_implicit: Option<bool>,
+    #[serde(default)]
+    warnings_zh: Vec<String>,
+    warning_sha256: Option<String>,
+}
+
+impl PackageMeta {
+    fn from_staged(staged: &Value) -> Reply<Self> {
+        serde_json::from_value(json!({
+            "format":staged["format"], "include_implicit":staged["include_implicit"],
+            "warnings_zh":staged.get("warnings_zh").cloned().unwrap_or_else(|| json!([])),
+            "warning_sha256":staged["warning_sha256"]
+        }))
+        .map_err(|_| IO.into())
+    }
+
+    fn names(&self, plan: &str) -> Reply<&'static [&'static str]> {
+        let names: &[&str] = match (self.format.as_deref(), self.include_implicit) {
+            (None, None) if self == &Self::default() => &NAMES,
+            (Some(V2_FORMAT), Some(false)) => &V2_NAMES,
+            (Some(V2_FORMAT), Some(true)) => &V2_IMPLICIT_NAMES,
+            _ => return Err(IO.into()),
+        };
+        let warning = (!self.warnings_zh.is_empty()).then(|| {
+            hex(&Sha256::digest(
+                serde_json::to_vec(&json!([plan, self.warnings_zh])).unwrap(),
+            ))
+        });
+        if warning != self.warning_sha256 || !study::hash(plan) {
+            return Err(IO.into());
+        }
+        Ok(names)
+    }
+}
 fn members(staged: &Value) -> Reply<Vec<Member>> {
     let files: Vec<Member> = serde_json::from_value(staged["files"].clone()).map_err(|_| IO)?;
-    let mut total = 0;
-    if !staged["plan_sha256"].as_str().is_some_and(study::hash) || files.len() != NAMES.len() {
+    let meta = PackageMeta::from_staged(staged)?;
+    check_members(&files, &meta, staged["plan_sha256"].as_str().ok_or(IO)?)?;
+    Ok(files)
+}
+fn check_members(files: &[Member], meta: &PackageMeta, plan: &str) -> Reply<()> {
+    let names = meta.names(plan)?;
+    if files.len() != names.len() {
         return Err(IO.into());
     }
-    for (name, m) in NAMES.iter().zip(&files) {
+    let mut total = 0;
+    for (name, m) in names.iter().zip(files) {
         if m.name != *name
             || m.bytes == 0
             || !study::hash(&m.sha256)
@@ -181,19 +261,19 @@ fn members(staged: &Value) -> Reply<Vec<Member>> {
         }
         total += m.bytes;
     }
-    Ok(files)
+    Ok(())
 }
-fn exact(dir: &Path) -> Reply<()> {
+fn exact(dir: &Path, files: &[Member]) -> Reply<()> {
     let mut entries = fs::read_dir(dir).map_err(|_| IO)?;
     let mut count = 0;
     for entry in entries.by_ref() {
         let name = entry.map_err(|_| IO)?.file_name();
-        if !NAMES.contains(&name.to_str().ok_or(IO)?) {
+        if !files.iter().any(|m| name.to_str() == Some(m.name.as_str())) {
             return Err(IO.into());
         }
         count += 1;
     }
-    if count != 7 {
+    if count != files.len() {
         return Err(IO.into());
     }
     Ok(())
@@ -246,14 +326,14 @@ fn transfer(file: &mut File, m: &Member, mut dest: Option<File>) -> Reply<()> {
 }
 fn check_files(pin: &Pinned, files: &[Member]) -> Reply<()> {
     let path = pin.absolute_name()?;
-    exact(&path)?;
+    exact(&path, files)?;
     let mut handles = vec![];
     for m in files {
         let mut f = pin.open_leaf(&m.name)?;
         transfer(&mut f, m, None)?;
         handles.push(f);
     }
-    exact(&path)
+    exact(&path, files)
 }
 fn write_record(journal: &Path, name: &str, record: &Intent) -> Reply<()> {
     let mut file = create(&journal.join(name))?;
@@ -271,7 +351,7 @@ fn read_record(journal: &Pinned, name: &str, job: &Value) -> Reply<Intent> {
     {
         return Err(UNKNOWN.into());
     }
-    members(&json!({"files":r.files,"plan_sha256":r.plan_sha256}))?;
+    check_members(&r.files, &r.metadata, &r.plan_sha256)?;
     Ok(r)
 }
 impl Intent {
@@ -292,7 +372,7 @@ impl Intent {
     }
     fn receipt(&self, reveal: Option<&str>) -> Value {
         json!({"request_id":self.job["request_id"],"folder_label":self.folder_label,"plan_sha256":self.plan_sha256,
-            "provenance_sha256":self.files[6].sha256,"files":self.files,"reveal_token":reveal,"warnings_zh":[]})
+            "provenance_sha256":self.files.last().unwrap().sha256,"files":self.files,"reveal_token":reveal,"warnings_zh":self.metadata.warnings_zh,"warning_sha256":self.metadata.warning_sha256,"format":self.metadata.format,"include_implicit":self.metadata.include_implicit})
     }
 }
 
@@ -313,7 +393,28 @@ fn commit(
     let parent_pin = pins.last().unwrap();
     let src = workspace::pin_chain(source)?;
     let out = src.last().ok_or(IO)?;
-    exact(source)?;
+    exact(source, &files)?;
+    let absolute: Vec<_> = parent_pin
+        .absolute_name()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut free = 0;
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            absolute.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(IO.into());
+    }
+    if free < files.iter().map(|m| m.bytes).sum::<u64>() {
+        return Err("disk_full".into());
+    }
     let mut inputs = Vec::new();
     for m in &files {
         inputs.push(out.open_leaf(&m.name)?)
@@ -334,6 +435,7 @@ fn commit(
         staging,
         plan_sha256: staged["plan_sha256"].as_str().unwrap().into(),
         files,
+        metadata: PackageMeta::from_staged(staged)?,
     };
     if intent.parent_id[0] != intent.folder_id[0] {
         return Err(DENIED.into());
@@ -343,7 +445,7 @@ fn commit(
         transfer(f, m, Some(create(&path.join(&m.name))?))?;
     }
     check_files(&dir, &intent.files)?;
-    exact(source)?;
+    exact(source, &intent.files)?;
     let dest = parent.join(&intent.folder_label);
     save::publish(dir.file(), &dest, false).map_err(|_| {
         if dest.symlink_metadata().is_ok() {
@@ -375,7 +477,10 @@ fn journal(job: &Value, init: bool) -> Reply<(PathBuf, Vec<Pinned>)> {
 }
 fn reconcile(journal: &Pinned, job: &Value, staged: &Value, protected: &[&Path]) -> Reply<Intent> {
     let intent = read_record(journal, "intent.json", job)?;
-    if staged["plan_sha256"] != intent.plan_sha256 || intent.files != members(staged)? {
+    if staged["plan_sha256"] != intent.plan_sha256
+        || intent.files != members(staged)?
+        || intent.metadata != PackageMeta::from_staged(staged)?
+    {
         return Err(UNKNOWN.into());
     }
     let _pins = intent.verified(protected)?;
@@ -392,7 +497,7 @@ fn reconcile(journal: &Pinned, job: &Value, staged: &Value, protected: &[&Path])
 fn ack(snap: &Value, outcome: &str) -> Value {
     let s = &snap["staged"];
     json!({"v":1,"job":snap["job"],"plan_sha256":s["plan_sha256"],"outcome":outcome,
-        "provenance_sha256":if outcome=="published"{s["files"][6]["sha256"].clone()}else{Value::Null}})
+        "provenance_sha256":if outcome=="published"{s["files"].as_array().and_then(|a| a.last()).filter(|m| m["name"] == "provenance.json").map_or(Value::Null, |m| m["sha256"].clone())}else{Value::Null}})
 }
 fn confirmed(reply: &Value, confirmation: &Value) -> bool {
     let data = &reply["data"];
@@ -681,8 +786,11 @@ pub async fn ntop_save(
             fail("request_conflict")
         });
     }
-    let req = json!({"v":1,"op":"submit","request_id":rid,"task":{"kind":"export",
+    let mut req = json!({"v":1,"op":"submit","request_id":rid,"task":{"kind":"export",
         "preview_token":request["preview_token"],"plan_sha256":request["plan_sha256"]}});
+    if let Some(warning) = request.get("confirmed_warning_sha256") {
+        req["task"]["confirmed_warning_sha256"] = warning.clone();
+    }
     {
         let mut w = session.current(generation).await?;
         let prior = study::rpc(
@@ -822,6 +930,11 @@ mod tests {
 
     #[test]
     fn directory_commit_recovery_and_no_replace() {
+        for names in [&NAMES[..], &V2_NAMES[..], &V2_IMPLICIT_NAMES[..]] {
+            exercise_commit(names);
+        }
+    }
+    fn exercise_commit(names: &[&str]) {
         let base = Pinned::new(std::env::temp_dir())
             .unwrap()
             .absolute_name()
@@ -836,12 +949,27 @@ mod tests {
         for p in [&src, &external, &log, &crash, &second] {
             fs::create_dir(p).unwrap()
         }
-        let files:Vec<_>=NAMES.iter().map(|name|{
+        let files:Vec<_>=names.iter().map(|name|{
             fs::write(src.join(name),name.as_bytes()).unwrap();
             json!({"name":name,"bytes":name.len(),"sha256":hex(&Sha256::digest(name.as_bytes()))})
         }).collect();
-        let snap = json!({"job":{"job_id":workspace::uuid().unwrap(),"request_id":workspace::uuid().unwrap()},
+        let mut snap = json!({"job":{"job_id":workspace::uuid().unwrap(),"request_id":workspace::uuid().unwrap()},
             "staged":{"files":files,"plan_sha256":token().unwrap()}});
+        if names.len() != NAMES.len() {
+            let s = &mut snap["staged"];
+            s["format"] = json!(V2_FORMAT);
+            s["include_implicit"] = json!(names == V2_IMPLICIT_NAMES);
+            s["warnings_zh"] = json!(["请检查偏差"]);
+            s["warning_sha256"] = json!(hex(&Sha256::digest(
+                serde_json::to_vec(&json!([s["plan_sha256"], s["warnings_zh"]])).unwrap()
+            )));
+            let mut changed = s.clone();
+            changed["warnings_zh"] = json!([]);
+            assert!(members(&changed).is_err());
+        }
+        let mut swapped = snap["staged"].clone();
+        swapped["files"].as_array_mut().unwrap().swap(1, 2);
+        assert!(members(&swapped).is_err());
         let name = label().unwrap();
         assert!(valid_label(&name));
         assert!(verify_parent(&external, &[&root]).is_err());
@@ -855,6 +983,10 @@ mod tests {
         let j = Pinned::new(crash).unwrap();
         let recovered = reconcile(&j, &snap["job"], &snap["staged"], &[]).unwrap();
         assert_eq!(recovered, published);
+        assert_eq!(
+            ack(&snap, "published")["provenance_sha256"],
+            recovered.receipt(None)["provenance_sha256"]
+        );
         assert_eq!(
             read_record(&j, "receipt.json", &snap["job"]).unwrap(),
             published

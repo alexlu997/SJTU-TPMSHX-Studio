@@ -1029,3 +1029,143 @@ def test_study_security_relative_windows_reserved_fallback(monkeypatch):
         with pytest.raises(ProtocolError) as err:
             study_security.relative(bad)
         assert err.value.data["code"] == "study.path_denied"
+
+@pytest.mark.parametrize("method,q", [("qlognehvi", 1), ("qlognehvi", 2), ("qlognei", 1)])
+def test_gradient_bo_restart(method, q, tmp_path):
+    from tests.python.optimization.test_desktop_hx_continuous import exercise_search
+    pytest.importorskip("botorch")
+    import torch
+    torch.set_num_threads(1)
+    report = exercise_search(tmp_path, method, q)
+    assert len(report["proposals"][0]["smoothness_checks"]) == q
+
+def hx_base():
+    from .test_desktop_hx_matrix import cfg
+
+    c = cfg(layout="", delta=0.01).to_dict()
+    c["geometry"].update(L_dom_m=0.007, H_dom_m=0.007, Lz_m=0.007, L_cell_mm=7.0, t_wall_mm=0.6)
+    for side in "AB":
+        bc = c["bc_" + side]
+        for prefix in ("in", "out", "in_z", "out_z"):
+            bc[prefix + "_ctr"] = 0.0035
+            bc[prefix + "_w"] = 0.007
+    return dict(config=c, revision=1)
+
+
+def test_hx_quick(tmp_path):
+    with desktop_worker(tmp_path, f"{uuid4()}-1", hx=True) as (client, _):
+        caps = call(client, "caps")
+        assert caps["defaults"]["quick_fluids"] == ["air", "water", "sco2", "co2"]
+        assert caps["limits"]["token_ttl_s"] == 600 and caps["limits"]["max_qc_voxels"] == 64_000_000
+        for k in ("desktop_hx_v1", "phase_v2", "study_mesh", "spline_gradient_v1", "phase_qc", "implicit"):
+            assert caps["features"][k]["enabled"]
+        task = quick()
+        assert rejected(client, "submit", task=task, request_id=str(uuid4())) == "invalid"
+        task.update({k: caps["defaults"][k] for k in ("desktop_hx_v1", "parameter_version", "resources_sha256")})
+        assert task == json.loads((FIXTURES / "quick_hx_request.json").read_text("utf-8"))["request"]["task"]
+        opened = view(client, wait(client, submit(client, task)))
+        row = opened["rows"]["items"][0]
+        assert row["calibration"]
+        assert not opened["item"]["read_only"] and "desktop_hx_v1" in opened["physics_label"]
+        assert "stayed_smooth" not in json.dumps(opened)
+        detail = call(client, "detail", key=row["key"])
+        assert "calibration_evidence" in json.dumps(detail)
+
+
+def test_hx_locked_phase_publication(tmp_path):
+    from tm1.applications.optimization.ntop_mapping import V2_NAMES, V2_IMPLICIT_NAMES
+
+    with desktop_worker(tmp_path, f"{uuid4()}-1", hx=True) as (client, _):
+        task = optimization("continuous")
+        task["base"] = hx_base()
+        task["search"]["n_init"] = 1
+        task["smoothness"] = dict(kind="spline_gradient_v1", max_grad_L=0.05, max_grad_t=0.02)
+        assert task == json.loads((FIXTURES / "continuous_hx_request.json").read_text("utf-8"))["request"]["task"]
+        opened = view(client, wait(client, submit(client, task)))
+        key = opened["rows"]["items"][0]["key"]
+        detail = call(client, "detail", key=key)
+        assert "calibration_evidence" in json.dumps(detail)
+        assert opened["smoothness"] == task["smoothness"] and opened["proposal_policy"] == "gradient_feasible_v1"
+        assert detail["physics_label"] == opened["physics_label"] and detail["smoothness_checks"]["L"]["feasible"]
+        pick = detail["choices"][0]["pick"]
+        load = dict(kind="load", pick=pick, base=task["base"])
+        locked = wait(client, submit(client, load))["result"]["value"]
+        assert locked["geometry_only"] and locked["mode"] == "locked"
+        params = dict(study_token=locked["study_token"], pick=pick,
+                      config_sha256=locked["source"]["config_sha256"], phase="S", detail="low")
+        method = "geometry.export_study_mesh"
+        for bad in (dict(study_token="0" * 64), dict(config_sha256="0" * 64)):
+            assert "error" in client.response(client.send(method, dict(params, **bad)))
+        mesh = client.call(method, params)
+        assert mesh["format"] == "tm1.surface-mesh/1" and mesh["source"] == "study"
+        assert mesh["delta"] == 0.01 and mesh["wall_rule"] == "normal_offset_v2"
+        assert "scalars" not in mesh["arrays"] and mesh["geometry_only"]
+        assert client.call("result.release_block", dict(resource_id=mesh["resource_id"]))["released"]
+        sample = dict(route="phase_v2", counts=[2] * 3, sampling="boundaries")
+        src = dict(kind="candidate", pick=pick)
+        preview = dict(kind="preview", source=src, sample=sample)
+        pending = submit(client, preview)
+        assert "cancel" in pending["actions"]
+        wait(client, call(client, "control", job=pending["job"], action="cancel"), "cancelled")
+        blocked = wait(client, submit(client, dict(preview, sample=dict(sample, min_wall_mm=1.0))))["result"]["value"]
+        assert not blocked["export_allowed"] and blocked["preview_token"] is None
+        for implicit, names in ((False, V2_NAMES), (True, V2_IMPLICIT_NAMES)):
+            if implicit:
+                sample.update(implicit_counts=[97] * 3)
+            p = wait(client, submit(client, preview))["result"]["value"]
+            assert p["export_allowed"] and p["qc"]["export_allowed"], p
+            assert p["phase_plan_sha256"] == mesh["phase_plan_sha256"]
+            export = dict(kind="export", preview_token=p["preview_token"], plan_sha256=p["plan_sha256"])
+            assert p["warnings_zh"] and p["warning_sha256"]
+            for bad in (export, dict(export, confirmed_warning_sha256="0"*64)):
+                assert rejected(client, "submit", request_id=str(uuid4()), task=bad) == "invalid"
+            export["confirmed_warning_sha256"] = p["warning_sha256"]
+            snap = wait(client, submit(client, export), "publishing")
+            files = snap["staged"]["files"]
+            assert [f["name"] for f in files] == list(names)
+            assert snap["staged"]["include_implicit"] is implicit
+            mapping = next(f for f in tmp_path.rglob("ntop_mapping.json") if ("tpms_implicit.csv" in {q.name for q in f.parent.iterdir()}) == implicit)
+            doc = json.loads(mapping.read_text("utf-8"))
+            assert doc["wall"]["delta"] == mesh["delta"] and doc["qc"] == p["qc"]
+            assert doc["phase"]["phase_plan_sha256"] == mesh["phase_plan_sha256"]
+            card = (mapping.parent / "ntop_formula_zh.md").read_text("utf-8")
+            assert "0.01" in card
+            ack = dict(v=1, job=snap["job"], outcome="published", plan_sha256=p["plan_sha256"],
+                       provenance_sha256=files[-1]["sha256"])
+            assert client.call("study.publish_ack", dict(request=ack))["settled"]
+        wait(client, submit(client, load))
+        assert "error" in client.response(client.send(method, params))
+
+def test_hx_full_quick_and_parametric(tmp_path):
+    from tm1.applications.design import record
+    from .test_desktop_hx_design import quick_case
+    from .test_desktop_hx_matrix import cfg
+
+    with desktop_worker(tmp_path, f"{uuid4()}-1", hx=True) as (client, _):
+        task = json.loads((FIXTURES / "quick_hx_request.json").read_text("utf-8"))["request"]["task"]
+        template = cfg(3, "co2", "sco2", layout="XYZ").to_dict()
+        case = record.case_row(quick_case())
+        task.update(mode="full_3d", evaluation="full_3d", template_config=template, envelopes_m=[[0.06, 0.03, 0.03]],
+                    coarse_grid=[8, 6, 4], fine_grid=[12, 9, 6], k_s_W_mK=16., rho_s_kg_m3=7900.,
+                    cases=[{k: case[k] for k in task["cases"][0]}])
+        del task["nodes"]
+        opened = view(client, wait(client, submit(client, task)))
+        assert opened["track"] == "exploration"
+        key = opened["rows"]["items"][0]["key"]
+        detail = call(client, "detail", key=key)
+        assert {m["grid"] for m in detail["metrics"] if "calibration_evidence" in m} == {"coarse", "fine"}
+        for choice in detail["choices"]:
+            pick = choice["pick"]
+            loaded = wait(client, submit(client, dict(kind="load", pick=pick, base=dict(config=template, revision=2))))
+            assert loaded["result"]["value"]["mode"] == "locked"
+        assert len(detail["choices"]) == 2
+        study = optimization("parametric")
+        study["base"]["config"] = cfg(layout="", delta=0.01).to_dict()
+        study["search"]["n_init"] = 2
+        opened = view(client, wait(client, submit(client, study)))
+        row = opened["rows"]["items"][0]
+        assert row["calibration"]
+        detail = call(client, "detail", key=row["key"])
+        pick = detail["choices"][0]["pick"]
+        loaded = wait(client, submit(client, dict(kind="load", pick=pick, base=study["base"])))
+        assert loaded["result"]["value"]["config"]["geometry"]["delta_levelset"] == 0.01

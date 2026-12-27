@@ -315,15 +315,13 @@ async fn import_case(
     let Some(path) = save::choose(&window, false, save::SaveKind::CaseJson).await? else {
         return Ok(Value::Null);
     };
-    let config = case_file::read(&path)?;
-    let snapshot = session
-        .current(generation)
-        .await?
-        .preview(config, false)
-        .await?;
-    Ok(
-        json!({"label":path.file_name().ok_or("文件名无效")?.to_string_lossy(),"config":snapshot["config"]}),
-    )
+    let (config, file_sha256) = case_file::read(&path)?;
+    let mut worker = session.current(generation).await?;
+    let mut doc = worker.config_document(config, false).await?;
+    worker.preview(doc["config"].clone(), false).await?;
+    doc["label"] = json!(path.file_name().ok_or("文件名无效")?.to_string_lossy());
+    doc["file_sha256"] = json!(file_sha256);
+    Ok(doc)
 }
 #[tauri::command]
 async fn export_case(
@@ -518,6 +516,19 @@ async fn history_parameters(
         .await
 }
 #[tauri::command]
+async fn history_copy(
+    generation: u32,
+    session: State<'_, Session>,
+    job_id: String,
+    row_version: u64,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .history_copy(job_id, row_version)
+        .await
+}
+#[tauri::command]
 async fn history_set_hidden(
     generation: u32,
     session: State<'_, Session>,
@@ -659,6 +670,7 @@ fn main() {
             history_batch,
             history_open,
             history_parameters,
+            history_copy,
             history_resume_check,
             history_resume,
             history_set_hidden,
@@ -1192,10 +1204,7 @@ mod tests {
         assert_eq!(&batch[id], row);
         let validated = service.validated.clone();
         let trial = service.trial.clone();
-        let candidate = service
-            .history_parameters(id.clone(), version)
-            .await
-            .unwrap();
+        let candidate = service.history_copy(id.clone(), version).await.unwrap();
         assert_eq!(candidate["gridChanged"], false);
         assert_eq!(candidate["flowChanged"], false);
         let opened = service.history_open(id.clone(), version).await.unwrap();

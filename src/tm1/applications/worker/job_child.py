@@ -95,9 +95,20 @@ def verified_job(directory, expected, build, host):
     if desktop_job_digest(job) != expected:
         raise ValueError('The accepted job changed.')
     if build is not None:
-        actual = collect_build_fingerprint(SimpleNamespace(**host, desktop_engine_commit=build['engine_commit']))
+        actual = collect_build_fingerprint(SimpleNamespace(**host, desktop_engine_commit=build['engine_commit'],
+                                                            desktop_physics=build.get('desktop_physics')))
         if actual != build:
             raise ValueError('The active native build changed.')
+        if build.get('desktop_physics') == 'hx-v1' and job['route'] == 'run.full':
+            from .case_config import require_executable
+            from .query import preflight
+            config = job['args']['config']
+            require_executable(config)
+            evidence = preflight(config, hx=True)['calibration_evidence']
+            physics = job['args']['physics']
+            if (physics['resources_sha256'] != build['resources_sha256']
+                    or physics['evidence_sha256'] != evidence['overall']['evidence_sha256']):
+                raise ValueError('The accepted physics changed.')
     return job
 
 def run(reader, writer, directory):

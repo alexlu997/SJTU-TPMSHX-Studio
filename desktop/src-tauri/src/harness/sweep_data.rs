@@ -49,6 +49,7 @@ struct Slot {
     request: String,
     hash: String,
     planned_x: Value,
+    calibration: Option<Value>,
     approval: Option<u64>,
     binding: Option<(u64, Value)>,
     set: Option<Value>,
@@ -97,7 +98,14 @@ impl Index {
                     }
                     let plan = plans.get(&id).ok_or(CONFLICT)?;
                     let points = plan["points"].as_array().ok_or(CONFLICT)?;
-                    let hashes: Vec<_> = points.iter().map(|p| &p["proposal_hash"]).collect();
+                    let hashes = if points
+                        .first()
+                        .is_some_and(|p| p.get("calibration_evidence").is_some())
+                    {
+                        json!(points)
+                    } else {
+                        Value::Array(points.iter().map(|p| p["proposal_hash"].clone()).collect())
+                    };
                     let actual = proposal::digest(
                         &json!({"format":"Sweep/v1","sweep_id":id,"base_kind":plan["base_kind"],"auto_grid":plan["auto_grid"],"parameter":plan["parameter"],"points":hashes}),
                     )?;
@@ -132,9 +140,9 @@ impl Index {
                         {
                             return Err(CONFLICT.into());
                         }
-                        let hash = hashes
+                        let hash = points
                             .get(idx)
-                            .and_then(|v| v.as_str())
+                            .and_then(|v| v["proposal_hash"].as_str())
                             .ok_or(CONFLICT)?
                             .to_owned();
                         let label = points
@@ -147,6 +155,7 @@ impl Index {
                             request,
                             hash,
                             planned_x,
+                            calibration: points[idx].get("calibration_evidence").cloned(),
                             approval: None,
                             binding: None,
                             set: None,
@@ -405,6 +414,28 @@ fn receipt(key: &Key, batch: &Batch, slot: &Slot, hit: &Value) -> Reply<State> {
     }
     if let Some(set) = &slot.set {
         let run = &set["runs"][0];
+        let solved = run.get("calibration_evidence");
+        if solved.is_some() != slot.calibration.is_some()
+            || slot.calibration.as_ref().zip(solved).is_some_and(|(p, s)| {
+                [
+                    "policy_id",
+                    "config_sha256",
+                    "control_sha256",
+                    "resources_sha256",
+                    "formula_version",
+                    "grid_sha256",
+                ]
+                .iter()
+                .any(|&k| p[k] != s[k])
+                    || ["A", "B"].iter().any(|&side| {
+                        ["fluid", "resolved_u_mps", "source_fluid", "drag"]
+                            .iter()
+                            .any(|&key| p["sides"][side][key] != s["sides"][side][key])
+                    })
+            })
+        {
+            return Err(CONFLICT.into());
+        }
         if hit["state"] != "completed"
             || ["row_version", "root_job_id", "attempt_no"]
                 .iter()
@@ -599,6 +630,9 @@ fn assemble(generation: u32, key: &Key, batch: &Batch, states: Vec<State>) -> Re
                     "source":{"seq":set["seq"],"fact_set_id":set["id"],"column":0},
                     "x":x_value(&batch.parameter,r)?,"metrics":metrics,"engineering_metrics":engineering_metrics,"qualification":qualification,"changed_factors":factors
                 });
+                if let Some(e) = r.get("calibration_evidence") {
+                    point["sample"]["calibration_evidence"] = e.clone();
+                }
                 verified.push(Verified {
                     index,
                     set: set.clone(),
@@ -615,7 +649,15 @@ fn assemble(generation: u32, key: &Key, batch: &Batch, states: Vec<State>) -> Re
     let mut view = json!({"format":"SweepView/v1","key":key,"parameter":batch.parameter,"mode":batch.mode,"axis_kind":kind,"points":points});
     view["view_digest"] = json!(proposal::digest(&view)?);
     view["generation"] = json!(generation);
-    view["plots"] = sweep_chart::plots(&view)?;
+    if verified
+        .windows(2)
+        .any(|a| !super::facts::same_policy(&a[0].set["runs"][0], &a[1].set["runs"][0]))
+    {
+        view["plots"] = json!([]);
+        view["grouped_only"] = json!(true);
+    } else {
+        view["plots"] = sweep_chart::plots(&view)?;
+    }
     Ok(Projected { view, verified })
 }
 
@@ -711,7 +753,8 @@ impl Projected {
             for (i, r) in raw.iter().enumerate() {
                 diff["columns"][i]["display_passed"] = json!(sweep_chart::eligible(r))
             }
-            diff["design_eligible"] = json!(raw.iter().all(sweep_chart::eligible));
+            diff["design_eligible"] =
+                json!(diff["grouped_only"] != true && raw.iter().all(sweep_chart::eligible));
             diff["runs"] = json!(runs);
             diff
         };
@@ -737,6 +780,7 @@ mod tests {
             request: "request".into(),
             hash: phash.clone(),
             planned_x: planned_x_value("a_velocity", "10 m/s").unwrap(),
+            calibration: None,
             approval: Some(3),
             binding: Some((4, json!({"number":2,"job_id":"job"}))),
             set: None,
@@ -797,6 +841,7 @@ mod tests {
             request: "request".into(),
             hash: phash,
             planned_x: planned_x_value("a_velocity", "10 m/s").unwrap(),
+            calibration: None,
             approval: Some(3),
             binding: Some((4, json!({"number":2,"job_id":"job"}))),
             set: Some(json!({"runs":[{

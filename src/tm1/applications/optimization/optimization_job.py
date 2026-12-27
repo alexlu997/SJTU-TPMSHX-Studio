@@ -78,7 +78,7 @@ def condition_inputs(cfg, rows):
     return [('current', cfg, *flows)]
 
 
-def study_arguments(config, rows, field_spec, method, n_init, n_iter, q_batch, seed, mass_requirements, **corner_policy):
+def study_arguments(config, rows, field_spec, method, n_init, n_iter, q_batch, seed, mass_requirements, smoothness=None, **corner_policy):
     from .multi_condition import low_re_corner_settings, validate_inlet_temperatures
     if rows is None:
         config.validate()
@@ -93,7 +93,9 @@ def study_arguments(config, rows, field_spec, method, n_init, n_iter, q_batch, s
             raise ValueError('芯体减重请选择 qLogNEI 或 Sobol；导入的性能要求始终有效')
     elif method == 'qlognei':
         raise ValueError('请先导入含 mass_requirements 的工况 JSON，给出密度和每个工况的性能限值')
-    return dict(config=config.to_dict(), conditions=rows, field_spec=deepcopy(field_spec), method=method,
+    from .field_smoothness import normalize_smoothness
+    return dict(**({'smoothness': normalize_smoothness(smoothness)} if smoothness is not None else {}),
+                config=config.to_dict(), conditions=rows, field_spec=deepcopy(field_spec), method=method,
                 **low_re_corner_settings(**corner_policy), n_init=n_init, n_iter=n_iter, q_batch=q_batch, seed=seed,
                 mass_requirements=mass_requirements)
 
@@ -103,7 +105,7 @@ def parametric_study_arguments(config, rows, parametric_space, parametric_requir
     from .multi_condition import validate_inlet_temperatures
     from .parametric_objectives import validate_parametric_requirements
     from .parametric_space import PARAMETRIC_SPACE_FORMAT
-    if config.zones.enabled:
+    if config.zones.enabled and not config.flags.desktop_hx_v1:
         raise ValueError('parametric_v1 requires uniform cell geometry (zones disabled)')
     if rows is None:
         config.validate()
@@ -237,7 +239,7 @@ def _form_config(settings):
 
 def _study(config, conditions, *, control, **settings):
     fmt = settings.pop('format', None)
-    has_c = 'field_spec' in settings or 'mass_requirements' in settings
+    has_c = 'smoothness' in settings or 'field_spec' in settings or 'mass_requirements' in settings
     has_p = 'parametric_space' in settings or 'parametric_requirements' in settings
     if has_c and has_p:
         raise ValueError('optimization.study formats are mutually exclusive')
@@ -247,7 +249,7 @@ def _study(config, conditions, *, control, **settings):
         from .parametric_optimizer import run_parametric_optimization
         space_spec, req = dict(settings.pop('parametric_space')), settings.pop('parametric_requirements')
         cfg_obj = _form_config(config)
-        if cfg_obj.zones.enabled:
+        if cfg_obj.zones.enabled and not cfg_obj.flags.desktop_hx_v1:
             raise ValueError('parametric_v1 requires uniform cell geometry (zones disabled)')
         extra = set(space_spec) - {'variables', 'bounds', 'port_template', 'arrangement', 'min_cells_per_axis', 'min_port_width_m', 'initial_candidates'}
         if extra:
@@ -524,10 +526,14 @@ def load_design(study_dir, design_index, current_config, *, condition_id=None, g
         return _load_parametric_design(directory, report, design_index, current_config, condition_id=condition_id, grid=grid)
     if grid is not None or condition_id is not None:
         raise ValueError('condition_id and grid selectors apply only to optimization_parametric_v1')
+    from .multi_condition_optimizer import validate_continuous_search
+    fixed = directory / 'optimization-input.json'
+    if fixed.is_file() or 'smoothness' in report:
+        validate_continuous_search(read_json(fixed), report)
     current, row = _form_config(current_config), report['conditions'][0]
     source = ComputeConfig.from_dict(row['config'])
     geom = replace(current.geometry, Lz_m=source.geometry.Lz_m) if not source.is_3d and not current.is_3d else current.geometry
-    if source.geometry != geom or any(getattr(source, k) != getattr(current, k) for k in ('solver', 'bc_A', 'bc_B', 'flags', 'df_mode', 'sco2_nu', 'extrap', 'envelope_mode')):
+    if (source.flags.desktop_hx_v1 and source.zones != current.zones) or source.geometry != geom or any(getattr(source, k) != getattr(current, k) for k in ('solver', 'bc_A', 'bc_B', 'flags', 'df_mode', 'sco2_nu', 'extrap', 'envelope_mode')):
         raise ValueError('当前算例与优化来源不同，请先恢复原几何、端口和求解设置')
     if (source.fluid_A.type, source.fluid_B.type) != (current.fluid_A.type, current.fluid_B.type):
         raise ValueError('当前流体类型与优化来源不同')

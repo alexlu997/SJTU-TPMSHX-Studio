@@ -7,7 +7,7 @@ import re
 from tm1.applications.protocol.framing import ProtocolError
 from .history_store import (
     _digest, _pin_members, inlet_summary, _read_bounded_json, _require_pos_int, _require_uuid,
-    open_verified_archive_outputs,
+    open_verified_archive_outputs, solved_evidence,
 )
 
 
@@ -139,7 +139,14 @@ def report_facts(service, *, job_id, row_version, expected_result_id=None, expec
                 header = load_result_header(result, include_model_parameters=False)
                 perf = load_metrics(metrics)
                 item = store._entry_summary(entry, qualification=perf.qualification, inlets=inlet_summary(config, resolved))
-                return _facts(item, config, resolved, attempt, header, perf, terminal['metrics_sha256'])
+                facts = _facts(item, config, resolved, attempt, header, perf, terminal['metrics_sha256'])
+                if config['flags'].get('desktop_hx_v1'):
+                    record = solved_evidence(header, resolved, rec['physics'], attempt['result_id'])
+                    _require(record == terminal.get('calibration_evidence'))
+                    facts.update(calibration_evidence=record, nu_only_applicability=False)
+                else:
+                    _require('calibration_evidence' not in header.metadata and header.metadata['df_metadata']['mode'] == 'cfd_smooth')
+                return facts
     except ProtocolError:
         raise
     except (ValueError, KeyError, TypeError, OSError, AttributeError, OverflowError) as exc:

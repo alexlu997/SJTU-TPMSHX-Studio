@@ -74,10 +74,13 @@ def validate(value, spec, path):
             reject(field=path)
         fields = spec.copy()
         while tag := next((k for k in fields if k.startswith("@")), None):
-            key = tag[1:]
+            key = tag[1:].removesuffix("?")
+            if tag.endswith("?") and key not in value:
+                fields.update(fields.pop(tag)[""])
+                continue
             pick = value.get(key)
             choices = fields.pop(tag)
-            if not isinstance(pick, str) or pick not in choices:
+            if not isinstance(pick, str) or not pick or pick not in choices:
                 reject(field=path + "." + key)
             fields.update(choices[pick])
             fields[key] = "=" + pick
@@ -112,11 +115,19 @@ def validate(value, spec, path):
             validate(v, {"Grid": "N", "Range": "F"}.get(spec, spec[:-2]), f"{path}.{i}")
         return
     if spec == "Case":
-        from .case_config import decode_desktop_config
+        from .case_config import decode_desktop_config, require_executable
 
         try:
-            decode_desktop_config(value)
-        except (ValueError, TypeError, KeyError, OverflowError):
+            if isinstance(value, dict) and (value.get("flags") or {}).get("desktop_hx_v1"):
+                require_executable(value)
+                zones = value.get("zones", {})
+                if zones.get("enabled"):
+                    f = zones["config"]
+                    if len(f["x_decision"]) > LIMITS["decision_dim"] or max(f.get("n_ctrl_" + k, 1) for k in "xyz") > LIMITS["control_axis"]:
+                        reject("capacity", path)
+            else:
+                decode_desktop_config(value)
+        except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
             reject(field=path)
         return
     if spec in ("N", "I", "Version"):
@@ -235,6 +246,9 @@ def _task(t):
             reject("capacity", "task." + key)
     if kind == "preview":
         sample = t["sample"]
+        if sample.get("route") == "phase_v2":
+            from tm1.applications.optimization.ntop_mapping import _validate_sample
+            _validate_sample(sample)
         if math.prod(sample["counts"]) > LIMITS["max_export_points"]:
             reject("point_limit", "task.sample.counts")
         if sample["sampling"] == "boundaries" and min(sample["counts"][:2]) < 2:
@@ -250,6 +264,13 @@ def _task(t):
         ):
             reject(field="task.arrangement")
     if kind == "quick":
+        if t["mode"] == "full_3d":
+            template = t["template_config"]
+            shapes = t["envelopes_m"]
+            if (t.get("desktop_hx_v1") is not True or t["refine"] or template["solver"]["Nz"] < 2
+                    or not template["flags"].get("desktop_hx_v1") or any(len(d) != 3 for d in shapes)
+                    or len({tuple(d) for d in shapes}) != len(shapes)):
+                reject(field="task.envelopes_m")
         rows = t["cases"]
         if len(rows) > 4 or len({r["case"] for r in rows}) != len(rows):
             reject(field="task.cases")
@@ -298,7 +319,8 @@ def _task(t):
         dims = [f["n_ctrl_x"], f["n_ctrl_y"], f.get("n_ctrl_z", 1)]
         if (
             (mode == "min_mass") != (req is not None)
-            or volume != ("n_ctrl_z" in f)
+            or ("n_ctrl_z" in f and not volume)
+            or (not cfg.get("flags", {}).get("desktop_hx_v1") and volume != ("n_ctrl_z" in f))
             or f["spline_order"] > 3
         ):
             reject(field="task.field_spec")
@@ -306,12 +328,22 @@ def _task(t):
             dims[1] = (dims[1] + 1) // 2
         if f["n_ctrl_y"] > 32 or max(dims) > 32 or 2 * math.prod(dims) > 1024:
             reject("capacity", "task.field_spec")
+        if "smoothness" in t:
+            from tm1.applications.optimization.field_smoothness import normalize_smoothness
+            normalize_smoothness(t["smoothness"])
+            if s["method"] != "sobol":
+                from tm1.applications.optimization.multi_condition_optimizer import check_gradient_budget
+                try:
+                    check_gradient_budget(f, s["q_batch"])
+                except ValueError:
+                    reject("capacity", "task.field_spec")
     else:
         space = t["parametric_space"]
         variables = space["variables"]
         if (
             not volume
-            or cfg["geometry"].get("delta_levelset", 0) != 0
+            or (not cfg.get("flags", {}).get("desktop_hx_v1") and cfg["geometry"].get("delta_levelset", 0) != 0)
+            or (cfg.get("zones", {}).get("enabled") and set(variables) & {"L_cell_mm", "t_wall_mm"})
             or not 2 <= len(variables) <= 8
             or len(set(variables)) != len(variables)
             or len(variables) != len(space["bounds"])

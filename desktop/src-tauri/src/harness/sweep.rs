@@ -99,6 +99,8 @@ pub struct SweepPointView {
     pub cell_count: u64,
     pub warning_count: usize,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_evidence: Option<Value>,
 }
 
 /// Full point snapshot retained in memory for verified submission after explicit approval.
@@ -589,13 +591,20 @@ pub async fn history_base(w: &mut Worker, r: &Reference) -> Reply<Value> {
     if params["job_id"] != r.job_id
         || params["number"] != r.number
         || !params["config"].is_object()
-        || params["gridChanged"] != false
-        || params["flowChanged"] != false
+        || params["config_sha256"] != facts["config_sha256"]
         || !history_matches(&facts, &params["config"])
     {
         return Err("历史参数、网格或流控已变化，请核对后重新扫描".into());
     }
-    Ok(params["config"].clone())
+    let mut copy = w.history_copy(r.job_id.clone(), r.row_version).await?;
+    if copy["source"]["config_sha256"] != facts["config_sha256"]
+        || copy["gridChanged"] != false
+        || copy["flowChanged"] != false
+    {
+        return Err("历史网格或流控已变化，请核对后重新扫描".into());
+    }
+    copy["source"]["result_sha256"] = facts["result_sha256"].clone();
+    Ok(copy)
 }
 
 /// Parse, validate against user text, preview every point, and build a SweepProposal.
@@ -620,6 +629,7 @@ pub async fn propose(
     }
 
     // 1) Resolve base config & grid mode (preset -> auto_grid=true; history run -> preserve grid).
+    let mut archive = Value::Null;
     let (mut base_config, base_label, base_preset, base_run, auto_grid) =
         match input.base_kind.as_str() {
             "preset" => {
@@ -647,13 +657,14 @@ pub async fn propose(
                     .find(|r| r.number == num)
                     .ok_or(facts::INVALID)?
                     .clone();
-                (
-                    history_base(w, &r).await?,
-                    format!("历史算例 #{num}"),
-                    None,
-                    Some(r),
-                    false,
-                )
+                let mut copy = history_base(w, &r).await?;
+                archive = copy["source"].take();
+                let label = if copy["migration"].is_string() {
+                    format!("#{num} · 复制 cfd_smooth 改用实验标定外推")
+                } else {
+                    format!("历史算例 #{num}")
+                };
+                (copy["config"].take(), label, None, Some(r), false)
             }
             _ => return Err(BAD.into()),
         };
@@ -736,6 +747,10 @@ pub async fn propose(
         if label.is_empty() || label.len() > 64 || !context::safe(&label) {
             return Err(BAD.into());
         }
+        let calibration = &snapshot["report"]["calibration_evidence"];
+        if !facts::calibration_ok(calibration, "prepared") {
+            return Err(at("标定证据缺失或已变化".into()));
+        }
         let proposal_hash = proposal::digest(&json!({
             "kind": "sweep_point",
             "index": idx,
@@ -743,6 +758,7 @@ pub async fn propose(
             "snapshot": snapshot,
             "sources": srcs,
             "spans": evidence,
+            "archive": archive,
         }))?;
         points.push(SweepPointPlan {
             view: SweepPointView {
@@ -752,6 +768,7 @@ pub async fn propose(
                 actual_shape,
                 cell_count,
                 warning_count: warnings.len(),
+                calibration_evidence: Some(calibration.clone()),
                 warnings,
             },
             snapshot,
@@ -759,14 +776,14 @@ pub async fn propose(
     }
 
     let sweep_id = uuid()?;
-    let point_hashes: Vec<_> = points.iter().map(|p| &p.view.proposal_hash).collect();
+    let views: Vec<_> = points.iter().map(|p| &p.view).collect();
     let sweep_hash = proposal::digest(&json!({
         "format": "Sweep/v1",
         "sweep_id": sweep_id,
         "base_kind": input.base_kind,
         "auto_grid": auto_grid,
         "parameter": input.parameter,
-        "points": point_hashes,
+        "points": views,
     }))?;
 
     Ok(SweepProposal {
@@ -964,7 +981,13 @@ pub fn validate_event(row: &Summary, value: &Value) -> Reply<()> {
             let mut cell_sum = 0u64;
             for (expected_idx, pt) in points.iter().enumerate() {
                 let po = pt.as_object().ok_or(JOURNAL_BAD)?;
-                if po.len() != 7 {
+                if po.len() != 7 + usize::from(po.contains_key("calibration_evidence"))
+                    || points[0].get("calibration_evidence").is_some()
+                        != po.contains_key("calibration_evidence")
+                    || po
+                        .get("calibration_evidence")
+                        .is_some_and(|e| !facts::calibration_ok(e, "prepared"))
+                {
                     return Err(JOURNAL_BAD.into());
                 }
                 let idx = pt["index"].as_u64().ok_or(JOURNAL_BAD)? as usize;

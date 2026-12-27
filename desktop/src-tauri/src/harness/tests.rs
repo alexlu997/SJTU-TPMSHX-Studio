@@ -611,7 +611,19 @@ pub(crate) async fn real_report(worker: Worker) {
     assert_eq!(facts["inlets"]["A"]["u_mps"], 22.);
     assert_eq!(facts["metrics"]["Q"]["unit"], "W/m");
     assert_eq!(facts["actual_shape"], json!([132, 31]));
-    println!("Shanghai report facts {}", facts);
+    assert_eq!(facts["calibration_evidence"]["stage"], "solved");
+    assert_eq!(state["calibration_evidence"], facts["calibration_evidence"]);
+    assert_eq!(
+        facts["calibration_evidence"]["overall"]["status"],
+        "extrapolated"
+    );
+    assert_eq!(facts["nu_only_applicability"], false);
+    assert_eq!(
+        crate::harness::sweep::history_base(&mut w, &r)
+            .await
+            .unwrap()["source"]["config_sha256"],
+        facts["config_sha256"]
+    );
     let index = w.thread_list().await.unwrap();
     assert_eq!(w.thread_hash(&row.id, None).await.unwrap(), row.hash);
     assert_eq!(
@@ -784,6 +796,16 @@ pub(crate) async fn real_report(worker: Worker) {
     submission::faults(&mut w, &root, &snapshot).await;
 }
 
+fn indexed_preflight() -> Value {
+    let side = json!({"measured_match":true,"campaign_record_id":"synthetic-indexed",
+        "resolved_u_mps":1.0,"drag":{"mode":"experimental","pressure_multiplier_applied":false,"sK":1.0,"sF_mode":"scalar"},
+        "source_fluid":"air","thermal":{"mode":"correlation"},"reasons":[]});
+    json!({"version":"CalibrationEvidence/v1","policy_id":"desktop_hx_v1","stage":"prepared",
+        "resources_sha256":"a".repeat(64),"config_sha256":"b".repeat(64),
+        "overall":{"status":"measured","reasons":[],"evidence_sha256":"c".repeat(64)},
+        "sides":{"A":side,"B":side}})
+}
+
 #[test]
 fn gate_competition_and_limits() {
     use crate::harness::proposal::Proposal;
@@ -793,14 +815,55 @@ fn gate_competition_and_limits() {
     let mut p = Proposal {
         preset: "air-2d".into(),
         sources: Default::default(),
-        snapshot: json!({"config":{"fluid_A":{"type":"air"},"fluid_B":{"type":"water"}},"grid":{"cell_count":4000},"report":{"warnings":[]}}),
+        snapshot: json!({"config":{"fluid_A":{"type":"air"},"fluid_B":{"type":"water"},"flags":{"desktop_hx_v1":true},"extrap":{"allow":true},"df_mode":"experimental"},"grid":{"cell_count":4000},"report":{"warnings":[],"calibration_evidence":indexed_preflight()}}),
         proposal_hash: "a".repeat(64),
     };
     assert!(policy::automatic(&p));
+    for (path, value) in [
+        ("/report/calibration_evidence", Value::Null),
+        (
+            "/report/calibration_evidence/overall/status",
+            json!("extrapolated"),
+        ),
+        (
+            "/report/calibration_evidence/sides/B/measured_match",
+            json!(false),
+        ),
+        (
+            "/report/calibration_evidence/sides/A/campaign_record_id",
+            Value::Null,
+        ),
+        ("/config/flags/desktop_hx_v1", json!(false)),
+    ] {
+        let mut unsafe_card = p.clone();
+        *unsafe_card.snapshot.pointer_mut(path).unwrap() = value;
+        assert!(!policy::automatic(&unsafe_card));
+    }
+    for field in [
+        "df_mode",
+        "extrap",
+        "extrap.allow",
+        "sco2_nu",
+        "sco2_nu.alpha_G",
+        "desktop_hx_v1",
+        "flags.desktop_hx_v1",
+    ] {
+        assert!(crate::harness::proposal::apply(
+            &mut p.snapshot["config"],
+            &mut Default::default(),
+            &[crate::harness::proposal::Change {
+                field: field.into(),
+                quote: "1 mm".into()
+            }],
+            "你改的"
+        )
+        .is_err());
+    }
     for change in [
         json!({"grid":{"cell_count":50001}}),
         json!({"config":{"fluid_B":{"type":"co2"}}}),
         json!({"parent":{}}),
+        json!({"migration":"复制旧算例"}),
         json!({"report":{"warnings":[{}]}}),
     ] {
         let mut unsafe_card = p.clone();
@@ -1971,9 +2034,9 @@ fn memory_lifecycle_guards_and_auto_solve_policy() {
         preset: "shanghai-2d".into(),
         sources: Default::default(),
         snapshot: json!({
-            "config": {"fluid_A": {"type": "air"}, "fluid_B": {"type": "water"}},
+            "config": crate::engine::fixture("shanghai-2d"),
             "grid": {"cell_count": 4000},
-            "report": {"warnings": []}
+            "report": {"warnings": [],"calibration_evidence":indexed_preflight()}
         }),
         proposal_hash: "d".repeat(64),
     };
@@ -2085,9 +2148,9 @@ fn sweep_linspace_gate_journal_lease_and_guards() {
             json!({"origin": "你说的", "quote": "25 m/s"}),
         )]),
         snapshot: json!({
-            "config": {"fluid_A": {"type": "air"}, "fluid_B": {"type": "water"}},
+            "config": crate::engine::fixture("shanghai-2d"),
             "grid": {"cell_count": 4000},
-            "report": {"warnings": []}
+            "report": {"warnings": [],"calibration_evidence":indexed_preflight()}
         }),
         proposal_hash: "e".repeat(64),
     };
@@ -2213,6 +2276,7 @@ fn sweep_linspace_gate_journal_lease_and_guards() {
         points: vec![
             SweepPointPlan {
                 view: SweepPointView {
+                    calibration_evidence: None,
                     index: 0,
                     label: "15 m/s".into(),
                     proposal_hash: p0_hash,
@@ -2225,6 +2289,7 @@ fn sweep_linspace_gate_journal_lease_and_guards() {
             },
             SweepPointPlan {
                 view: SweepPointView {
+                    calibration_evidence: None,
                     index: 1,
                     label: "20 m/s".into(),
                     proposal_hash: p1_hash,
@@ -2237,6 +2302,7 @@ fn sweep_linspace_gate_journal_lease_and_guards() {
             },
             SweepPointPlan {
                 view: SweepPointView {
+                    calibration_evidence: None,
                     index: 2,
                     label: "25 m/s".into(),
                     proposal_hash: p2_hash,
@@ -2589,7 +2655,7 @@ fn p1_01_02_named_preset_auto_only() {
     let mut p = crate::harness::proposal::Proposal {
         preset: "air-2d".into(),
         sources: Default::default(),
-        snapshot: json!({"grid":{"cell_count":3388},"config":crate::engine::fixture("air-2d"),"report":{"warnings":[]}}),
+        snapshot: json!({"grid":{"cell_count":3388},"config":crate::engine::fixture("air-2d"),"report":{"warnings":[],"calibration_evidence":indexed_preflight()}}),
         proposal_hash: String::new(),
     };
     let t = "用空气二维预设直接计算";
@@ -2943,7 +3009,34 @@ async fn ws3_archive() {
     let air = json!({"preset":"air-2d","changes":[]});
     turn.net = Arc::new(Fake::new(vec![tool("propose_case", &air.to_string())]));
     let answer = turn.run(&mut row, &mut gate, &msg).await.unwrap();
-    let key = answer["request_id"].as_str().unwrap();
+    assert_eq!(
+        answer["proposal"]["snapshot"]["report"]["calibration_evidence"]["overall"]["status"],
+        "extrapolated"
+    );
+    assert_eq!(count().await, before);
+    assert!(gate
+        .consume(
+            &row,
+            generation,
+            answer["proposal"]["proposal_hash"].as_str().unwrap(),
+            answer["token"].as_str().unwrap(),
+            true
+        )
+        .is_err());
+    let explicit = gate
+        .consume(
+            &row,
+            generation,
+            answer["proposal"]["proposal_hash"].as_str().unwrap(),
+            answer["token"].as_str().unwrap(),
+            false,
+        )
+        .unwrap();
+    let request = explicit.request.clone();
+    submission::submit(&session, generation, &root, &mut row, explicit, None)
+        .await
+        .unwrap();
+    let key = request.as_str();
     assert_eq!(
         row.events
             .iter()
@@ -2958,7 +3051,10 @@ async fn ws3_archive() {
             .count(),
         1
     );
-    assert_eq!(traces.lock().unwrap().last().unwrap()["phase"], "ok");
+    assert_eq!(
+        traces.lock().unwrap().last().unwrap()["phase"],
+        "awaiting_approval"
+    );
     let mut w = session.current(generation).await.unwrap();
     assert_eq!(crate::tests::terminal(&mut w).await["state"], "completed");
     let hit = w.report_lookup(key).await.unwrap();
@@ -2970,10 +3066,14 @@ async fn ws3_archive() {
         expected_sha256: None,
     };
     let air_run = r.read(&mut w).await.unwrap();
-    assert_eq!(air_run["eligibility"], "eligible");
+    assert_eq!(
+        air_run["calibration_evidence"]["overall"]["status"],
+        "extrapolated"
+    );
+    assert_eq!(air_run["eligibility"], "rejected");
     assert_eq!(
         format!("{:.2}", air_run["metrics"]["Q"]["value"].as_f64().unwrap()),
-        "31145.09"
+        "31145.10"
     );
     drop(w);
     assert_eq!(count().await, before + 1);
@@ -3039,7 +3139,7 @@ async fn ws3_archive() {
         ))
     }
     println!(
-        "WS3 air Q=31145.09 W/m eligible, exactly one binding. Checking {} more proposals.",
+        "WS3 air Q=31145.10 W/m extrapolated, exactly one explicit binding. Checking {} more proposals.",
         cases.len()
     );
     for (i, (question, params, valid)) in cases.into_iter().enumerate() {
@@ -3172,6 +3272,9 @@ async fn ws3_archive() {
         .await
         .unwrap();
     assert_eq!(count().await, before + 1);
+    for point in offered["sweep"]["points"].as_array().unwrap() {
+        assert_eq!(point["calibration_evidence"]["stage"], "prepared");
+    }
     let id = offered["sweep"]["sweep_id"].as_str().unwrap();
     let hash = offered["sweep"]["sweep_hash"].as_str().unwrap();
     let approved = sweeps
@@ -3436,6 +3539,15 @@ async fn ws3_archive() {
         .unwrap();
         result.ready().unwrap();
         let text = String::from_utf8(result.bytes).unwrap();
+        for term in [
+            "实验标定",
+            "外推",
+            "实测组合未核实",
+            "measurement_unverified",
+            "阻力源",
+        ] {
+            assert!(text.replace("\\_", "_").contains(term), "{term}");
+        }
         assert_eq!(
             text.contains("data:image/png;base64,"),
             format == "html" || embed
@@ -3879,7 +3991,7 @@ fn gate_p0_1_fluid_side_subject_and_explicit_fluid_change() {
     let p_good = Proposal {
         preset: "shanghai-2d".into(),
         sources,
-        snapshot: json!({"grid":{"cell_count":4092},"config":ok_cfg,"report":{"warnings":[]}}),
+        snapshot: json!({"grid":{"cell_count":4092},"config":ok_cfg,"report":{"warnings":[],"calibration_evidence":indexed_preflight()}}),
         proposal_hash: "a".repeat(64),
     };
     assert!(policy::automatic_with_memory(&p_good, text, false));
@@ -4234,6 +4346,7 @@ fn gate_p1_3_cross_thread_provenance_and_p2_2_expired_discard() {
         points: vec![
             sweep::SweepPointPlan {
                 view: sweep::SweepPointView {
+                    calibration_evidence: None,
                     index: 0,
                     label: "12 m/s".into(),
                     proposal_hash: p0_hash.clone(),
@@ -4246,6 +4359,7 @@ fn gate_p1_3_cross_thread_provenance_and_p2_2_expired_discard() {
             },
             sweep::SweepPointPlan {
                 view: sweep::SweepPointView {
+                    calibration_evidence: None,
                     index: 1,
                     label: "13 m/s".into(),
                     proposal_hash: p1_hash.clone(),
@@ -4400,4 +4514,54 @@ fn legacy_v01_multi_run_journal_and_h30_anchor_protection() {
     let scrubbed = memory::scrub_echo("结果 [[fact:r2c1:Nu_A]] 与 [[fact:r2c1:LMTD]]", Some(&snap));
     assert!(scrubbed.contains("[[fact:r2c1:Nu_A]]"));
     assert!(scrubbed.contains("[[fact:r2c1:LMTD]]"));
+}
+
+#[test]
+fn calibration_groups_and_legacy_fact_identity() {
+    let root = paths().v1.join("calibration-and-legacy");
+    let mut row = journal::create(&root).unwrap();
+    let legacy = sample_run(1, 12.0, 3.0, true);
+    let set = document::record(&root, &mut row, vec![legacy.clone()], "get_run_result").unwrap();
+    let mut co2 = legacy.clone();
+    co2["inlets"]["B"]["type"] = json!("co2");
+    assert!(crate::harness::facts::projection(&co2)["physics_note"].is_string());
+    assert!(co2.get("physics_note").is_none());
+    let mut historical = legacy.clone();
+    historical.as_object_mut().unwrap().remove("label");
+    historical.as_object_mut().unwrap().remove("diagnostics");
+    assert_eq!(set["runs"][0], historical);
+    let sealed = json!({"format":"FactSet/v1","thread_id":row.id,"seq":row.seq,"origin":"get_run_result","runs":[historical],"comparison":null});
+    assert_eq!(
+        set["id"],
+        crate::harness::proposal::digest(&sealed).unwrap()
+    );
+    assert!(crate::harness::facts::projection(&legacy)["physics_label"]
+        .as_str()
+        .unwrap()
+        .contains("cfd_smooth"));
+    assert_eq!(
+        document::lookup(&row, set["seq"].as_u64().unwrap()).unwrap(),
+        set
+    );
+    let mut hx = sample_run(2, 14.0, 3.0, false);
+    let mut evidence = indexed_preflight();
+    evidence["dimension"] = json!(2);
+    evidence["stage"] = json!("solved");
+    for side in ["A", "B"] {
+        evidence["sides"][side]["fluid"] = hx["inlets"][side]["type"].clone();
+        evidence["sides"][side]["resolved_u_mps"] = hx["inlets"][side]["u_mps"].clone();
+        evidence["sides"][side]["topology"] = hx["topology"].clone();
+    }
+    hx["calibration_evidence"] = evidence;
+    let pair = document::record(&root, &mut row, vec![legacy, hx], "local").unwrap();
+    let d = &pair["comparison"];
+    assert_eq!(d["grouped_only"], true);
+    assert_eq!(d["design_eligible"], false);
+    assert_eq!(d["rows"], json!([]));
+    assert_eq!(d["groups"].as_array().unwrap().len(), 2);
+    assert!(d.get("pec").is_none());
+    let mut tampered = pair.clone();
+    tampered["runs"][1]["calibration_evidence"]["resources_sha256"] = json!("f".repeat(64));
+    assert!(document::validate(&row.id, row.seq, &tampered).is_err());
+    document::validate(&row.id, row.seq, &pair).unwrap();
 }

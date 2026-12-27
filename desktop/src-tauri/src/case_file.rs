@@ -84,7 +84,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Reply<Value> {
     Ok(doc)
 }
 
-pub fn read(path: &Path) -> Reply<Value> {
+pub fn read(path: &Path) -> Reply<(Value, String)> {
+    use sha2::{Digest, Sha256};
     check_path(path, SaveKind::CaseJson)?;
     let file = OpenOptions::new()
         .read(true)
@@ -107,7 +108,12 @@ pub fn read(path: &Path) -> Reply<Value> {
     file.take((LIMIT + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| "读取算例失败")?;
-    decode(&bytes)
+    let config = decode(&bytes)?;
+    let digest = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((config, digest))
 }
 
 pub fn write(path: &Path, config: &Value) -> Reply<()> {
@@ -164,7 +170,7 @@ mod tests {
         let path = root.join("流体 A.json");
         let doc = json!({"配置":1.2345678901234567});
         write(&path, &doc).unwrap();
-        assert_eq!(read(&path).unwrap(), doc);
+        assert_eq!(read(&path).unwrap().0, doc);
         let raw = fs::read(&path).unwrap();
         assert_eq!(raw[0], b'{');
         assert_eq!(write(&path, &json!({})).unwrap_err(), CONFLICT);
@@ -180,7 +186,7 @@ mod tests {
         let mut perm = path.metadata().unwrap().permissions();
         perm.set_readonly(true);
         fs::set_permissions(&path, perm).unwrap();
-        assert_eq!(read(&path).unwrap(), doc);
+        assert_eq!(read(&path).unwrap().0, doc);
         let dir = root.join("folder.json");
         fs::create_dir(&dir).unwrap();
         assert!(read(&dir).is_err());

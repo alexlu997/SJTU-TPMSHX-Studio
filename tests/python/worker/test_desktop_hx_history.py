@@ -1,0 +1,135 @@
+"""Check desktop execution, archive replay and policy separation across sessions."""
+
+from copy import deepcopy
+from hashlib import sha256
+import json
+from uuid import uuid4
+
+import pytest
+
+from .client import HELLO, ROOT
+from .test_p2c_history_store import desktop_worker
+from .test_desktop_hx_matrix import cfg
+from tm1.applications.protocol.framing import ProtocolError
+from tm1.applications.worker.case_config import decode_archived, normalize_draft, require_executable
+
+
+def templates():
+    return json.loads((ROOT / "tests/python/worker/fixtures/templates_ff8fecfe.json").read_text("utf-8"))
+
+
+def test_four_templates_and_controls():
+    new = json.loads((ROOT / "desktop/fixtures/templates.json").read_text("utf-8"))
+    for old, current in zip(templates(), new, strict=True):
+        archived = decode_archived(old["config"])[0].to_dict()
+        assert archived == old["config"]
+        draft = normalize_draft(archived)
+        assert draft["config"] == current["config"] and draft["migration"]
+        assert {k for k in archived if archived[k] != current["config"][k]} <= {
+            "flags", "extrap", "df_mode", "sco2_nu"}
+        with pytest.raises(ProtocolError):
+            require_executable(archived)
+    config = cfg(a="co2", f="sco2", layout="XYZ").to_dict()
+    assert require_executable(config)[0].to_dict() == config
+    for section, key, value in (("flags", "desktop_hx_v1", False), ("sco2_nu", "alpha_G", 1.),
+                                ("zones", "extra", 1), ("extrap", "allow", False)):
+        bad = deepcopy(config)
+        bad[section][key] = value
+        for decode in (normalize_draft, require_executable, decode_archived):
+            with pytest.raises(ProtocolError):
+                decode(bad)
+
+
+def test_legacy_replay_and_hx_submission(tmp_path):
+    sid = f"{uuid4()}-1"
+    with desktop_worker(tmp_path, sid) as (client, _):
+        hello = client.call("protocol.hello", HELLO)
+        assert "desktop_physics" not in hello
+        config = templates()[0]["config"]
+        args = dict(kind="full", config=config, resolved=config, request_id=str(uuid4()),
+                    source=dict(kind="file", label="old.json"))
+        job = client.call("history.submit", args)["job"]
+        assert client.wait_state(job["job_id"], {"completed", "failed"})["state"] == "completed"
+        row, = client.call("history.list", {"visibility":"visible"})["items"]
+        key = dict(job_id=row["job_id"], row_version=row["row_version"])
+        facts = client.call("history.report_facts", key)
+        client.call("sys.shutdown", {})
+    def hashes():
+        return {p: sha256(p.read_bytes()).hexdigest() for p in (tmp_path / "v1/runs" / sid).rglob("*")
+                if p.is_file() and p.name in ("history.json", "results.h5", "metrics.json", "job.json")}
+    before = hashes()
+    assert len(before) == 4
+    with desktop_worker(tmp_path, f"{uuid4()}-2", hx=True) as (client, _):
+        hello = client.call("protocol.hello", HELLO)
+        assert hello["desktop_physics"] == "hx-v1" and hello["phase_v2"]
+        assert client.call("history.report_facts", key) == facts
+        saved = client.call("history.parameters", key)
+        assert saved["config"] == config and saved["read_only"]
+        source = dict(kind="history", label="历史副本", number=saved["number"],
+                      job_id=saved["job_id"], config_sha256=saved["config_sha256"])
+        assert client.call("history.open", key)["item"]["physics_label"] == "历史原口径 · cfd_smooth"
+        assert "error" in client.response(client.send("history.submit", args))
+        doc = client.call("case.normalize_config", dict(config=config))
+        new = doc["config"]
+        new["geometry"]["Lz_m"] = .05
+        new["fluid_A"]["mass_flow_kg_s"] = .01
+        flows = client.call("case.resolve_inlet_flow", dict(config=new))
+        resolved = deepcopy(new)
+        resolved["fluid_A"]["u_mps"] = flows["u_A_mps"]
+        flight = client.call("case.preflight", dict(config=resolved))
+        evidence = flight["calibration_evidence"]
+        assert evidence["stage"] == "prepared"
+        grid = client.call("case.preview_grid", dict(config=new))
+        args.update(config=new, resolved=resolved, source=source, request_id=str(uuid4()),
+                    grid_summary=dict(actual_shape=grid["actual_shape"]),
+                    physics=dict(revision=4, resources_sha256=doc["resources_sha256"],
+                                 evidence_sha256=evidence["overall"]["evidence_sha256"]))
+        for change in (dict(source=dict(source, config_sha256="1"*64)),
+                       dict(source=dict(kind="history", label="旧档", number=saved["number"])), dict(resolved=new), dict(physics=dict(args["physics"], revision=False)),
+                       dict(physics=dict(args["physics"], evidence_sha256="0"*64))):
+            assert "error" in client.response(client.send("history.submit", args | change))
+        jid = client.call("history.submit", args)["job"]["job_id"]
+        job = client.wait_state(jid, {"completed", "failed"})
+        assert job["state"] == "completed", job
+        row = client.call("history.list", {"visibility":"visible"})["items"][0]
+        key = dict(job_id=jid, row_version=row["row_version"])
+        result = client.call("history.report_facts", key)
+        sealed = result["calibration_evidence"]
+        assert client.call("job.status", dict(job_id=jid))["calibration_evidence"] == sealed
+        assert sealed["stage"] == "solved" and sealed["overall"] == row["calibration_summary"]
+        assert client.call("history.open", key)["calibration_evidence"] == sealed
+        client.call("sys.shutdown", {})
+    assert before == hashes()
+
+
+def test_legacy_co2_displays_original_fixed_corrections(tmp_path):
+    from tm1.file_io.result_io import load_result_header
+
+    config = templates()[1]["config"]
+    base = cfg(a="co2", f="co2", layout="", delta=0).to_dict()
+    for k in ("geometry", "fluid_A", "fluid_B", "bc_A", "bc_B", "solver"):
+        config[k] = base[k]
+    with desktop_worker(tmp_path, f"{uuid4()}-1") as (client, _):
+        client.call("protocol.hello", HELLO)
+        args = dict(kind="full", config=config, resolved=config, request_id=str(uuid4()),
+                    source=dict(kind="file", label="co2.json"))
+        job = client.call("history.submit", args)["job"]
+        assert client.wait_state(job["job_id"], {"completed", "failed"})["state"] == "completed"
+        row, = client.call("history.list", {"visibility": "visible"})["items"]
+        key = dict(job_id=row["job_id"], row_version=row["row_version"])
+        facts = client.call("history.report_facts", key)
+        client.call("sys.shutdown", {})
+    result = next(tmp_path.rglob("results.h5"))
+    original = sha256(result.read_bytes()).digest()
+    metadata = load_result_header(result, include_model_parameters=False).metadata
+    with desktop_worker(tmp_path, f"{uuid4()}-2", hx=True) as (client, _):
+        client.call("protocol.hello", HELLO)
+        assert client.call("history.report_facts", key) == facts
+        item = client.call("history.open", key)["item"]
+        note = item["legacy_co2"]
+        assert note["verified"] and note["sides"] == ["A", "B"] and item["read_only"]
+        for k in ("scale_K", "scale_F", "pressure_multiplier", "nu_multiplier", "nu_floor_multiplier"):
+            assert note[k] == metadata["model_metadata"]["co2"][k]
+        assert note["scale_K"] == metadata["parameters"]["df_application"]["A"]["scale_K"] != 1
+        client.call("sys.shutdown", {})
+    assert sha256(result.read_bytes()).digest() == original

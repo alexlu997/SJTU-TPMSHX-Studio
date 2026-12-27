@@ -144,7 +144,7 @@ def _reject_removed_grid(mapping: dict[str, Any], prefix: str) -> None:
         raise _invalid(field, str(exc)) from exc
 
 
-def _parse_geometry(raw: dict[str, Any]) -> GeometryConfig:
+def _parse_geometry(raw: dict[str, Any], *, hx: bool) -> GeometryConfig:
     _check_unknown_keys(raw, _GEOMETRY_KEYS, 'geometry')
     for key in _GEOMETRY_REQUIRED:
         if key not in raw:
@@ -161,11 +161,11 @@ def _parse_geometry(raw: dict[str, Any]) -> GeometryConfig:
     lz = None if lz_raw is None else _check_real(lz_raw, 'geometry.Lz_m', positive=True)
     delta_raw = raw.get('delta_levelset', 0.0)
     delta = _check_real(delta_raw, 'geometry.delta_levelset')
-    if delta != 0.0:
+    if delta != 0.0 and not hx:
         raise _invalid('geometry.delta_levelset', 'Desktop uniform scope requires geometry.delta_levelset == 0.')
     return GeometryConfig(
         tpms=tpms, L_cell_mm=l_cell, t_wall_mm=t_wall, k_s_W_mK=k_s,
-        L_dom_m=l_dom, H_dom_m=h_dom, Lz_m=lz, delta_levelset=0.0,
+        L_dom_m=l_dom, H_dom_m=h_dom, Lz_m=lz, delta_levelset=delta if hx else 0.0,
     )
 
 
@@ -355,9 +355,17 @@ def _parse_bc(raw: dict[str, Any], side: str, is_3d: bool) -> PartialBCConfig:
     )
 
 
-def _parse_zones(raw: dict[str, Any]) -> ZoneInputConfig:
+def _parse_zones(raw: dict[str, Any], *, hx: bool) -> ZoneInputConfig:
     _check_unknown_keys(raw, _ZONE_KEYS, 'zones')
     if 'enabled' in raw and _check_bool(raw['enabled'], 'zones.enabled'):
+        if hx:
+            if raw.get('axis') != 'continuous':
+                raise _invalid('zones.axis', '仅支持连续控制场。')
+            _parse_zones({**raw, 'enabled': False, 'axis': _DEFAULT_ZONE.axis, 'config': None}, hx=False)
+            try:
+                return ZoneInputConfig(**raw).validate()
+            except ValueError as exc:
+                raise _invalid('zones.config', str(exc)) from exc
         raise _invalid('zones.enabled', 'Desktop uniform scope does not support enabled zones.')
     if 'axis' in raw and _check_str(raw['axis'], 'zones.axis') != _DEFAULT_ZONE.axis:
         raise _invalid('zones.axis', 'Disabled zones cannot carry non-default axis payload.')
@@ -390,7 +398,8 @@ def _parse_flags(raw: dict[str, Any]) -> FeatureFlags:
     for key in ('per_cell_hx_transfer', 'graded_t_study', 'graded_l_study', 'graded_lt_sensitivity_study'):
         if key in raw and _check_bool(raw[key], f'flags.{key}'):
             raise _invalid(f'flags.{key}', f'Research flag flags.{key} is not supported in desktop scope.')
-    return FeatureFlags(variable_rho_cp=var_rho, temp_unit=temp_unit)
+    hx = _check_bool(raw.get('desktop_hx_v1', False), 'flags.desktop_hx_v1')
+    return FeatureFlags(variable_rho_cp=var_rho, temp_unit=temp_unit, desktop_hx_v1=hx)
 
 
 def _parse_sco2_nu(raw: dict[str, Any]) -> Sco2NuConfig:
@@ -442,8 +451,7 @@ def _translate_validation_error(exc: ValueError) -> ProtocolError:
     return ProtocolError(-32000, 'input.invalid', str(exc), field=field, **details)
 
 
-def decode_desktop_config(data: Any) -> tuple[ComputeConfig, int, str]:
-    """Strictly decode and validate one uniform symmetric desktop ComputeConfig document."""
+def _decode(data: Any, *, hx: bool, draft: bool = False) -> tuple[ComputeConfig, int, str]:
     if not isinstance(data, dict):
         raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.config: expected object', path='params.config')
     if 'domain' in data:
@@ -455,7 +463,7 @@ def decode_desktop_config(data: Any) -> tuple[ComputeConfig, int, str]:
             raise _invalid(section, f'Missing required section: {section}.')
         _check_mapping(data[section], section)
 
-    geom = _parse_geometry(data['geometry'])
+    geom = _parse_geometry(data['geometry'], hx=hx)
     solver = _parse_solver(data['solver'], geom)
     is_3d = solver.Nz >= 2
     fluid_a = _parse_fluid(data['fluid_A'], 'A', geom)
@@ -464,12 +472,26 @@ def decode_desktop_config(data: Any) -> tuple[ComputeConfig, int, str]:
     bc_a = _parse_bc(data['bc_A'], 'A', is_3d)
     bc_b = _parse_bc(data['bc_B'], 'B', is_3d)
 
-    zones = _parse_zones(_check_mapping(data['zones'], 'zones')) if 'zones' in data else ZoneInputConfig()
+    zones = _parse_zones(_check_mapping(data['zones'], 'zones'), hx=hx) if 'zones' in data else ZoneInputConfig()
     extrap = _parse_extrap(_check_mapping(data['extrap'], 'extrap')) if 'extrap' in data else ExtrapPolicy()
     flags = _parse_flags(_check_mapping(data['flags'], 'flags')) if 'flags' in data else FeatureFlags()
     envelope_mode = _check_str(data['envelope_mode'], 'envelope_mode', _ENVELOPE_MODES) if 'envelope_mode' in data else 'raise'
-    df_mode = _check_str(data['df_mode'], 'df_mode', ('cfd_smooth',)) if 'df_mode' in data else 'cfd_smooth'
-    sco2_nu = _parse_sco2_nu(_check_mapping(data['sco2_nu'], 'sco2_nu')) if 'sco2_nu' in data else Sco2NuConfig()
+    if not hx and 'desktop_hx_v1' in data.get('flags', {}):
+        raise _invalid('flags.desktop_hx_v1', '此 Worker 未启用桌面实验标定。')
+    if hx and (flags.desktop_hx_v1 or data.get('df_mode') == 'experimental'):
+        from dataclasses import asdict
+        from tm1.physical_models.nu_correlations import sco2_effective_nu_config
+        sco2_nu = sco2_effective_nu_config()
+        if data.get('sco2_nu') != asdict(sco2_nu):
+            raise _invalid('sco2_nu', '实验换热参数必须匹配完整发布资源。')
+        df_mode = _check_str(data.get('df_mode'), 'df_mode', ('experimental',))
+        if not flags.desktop_hx_v1 or not extrap.allow:
+            raise _invalid('flags.desktop_hx_v1', '实验标定策略与外推设置不匹配。')
+    else:
+        df_mode = _check_str(data.get('df_mode', 'cfd_smooth'), 'df_mode', ('cfd_smooth',))
+        sco2_nu = _parse_sco2_nu(_check_mapping(data.get('sco2_nu', {}), 'sco2_nu'))
+        if hx and not draft:
+            raise _invalid('df_mode', '历史原口径 · cfd_smooth 仅可回放，请先复制为实验标定草稿。')
 
     cfg = ComputeConfig(
         fluid_A=fluid_a, fluid_B=fluid_b, geometry=geom, solver=solver,
@@ -477,13 +499,51 @@ def decode_desktop_config(data: Any) -> tuple[ComputeConfig, int, str]:
         envelope_mode=envelope_mode, df_mode=df_mode, sco2_nu=sco2_nu,
     )
     try:
-        cfg.validate()
+        if draft:
+            from tm1.preprocess.desktop_hx import desktop_config
+            cfg = desktop_config(cfg)
+        else:
+            cfg.validate()
     except ValueError as exc:
         raise _translate_validation_error(exc) from exc
 
     dimension = 3 if cfg.is_3d else 2
     geometry_model = 'co2' if 'co2' in (cfg.fluid_A.type, cfg.fluid_B.type) else 'tpms'
     return cfg, dimension, geometry_model
+
+
+def decode_desktop_config(data: Any) -> tuple[ComputeConfig, int, str]:
+    """Read the original desktop protocol."""
+    return _decode(data, hx=False)
+
+
+def decode_archived(data: Any) -> tuple[ComputeConfig, int, str]:
+    """Decode a sealed snapshot. Do not fill omitted keys in history."""
+    hx = isinstance(data, dict) and isinstance(data.get('flags'), dict) and data['flags'].get('desktop_hx_v1') is True
+    result = _decode(data, hx=hx)
+    if result[0].to_dict() != data:
+        raise _invalid('config', '归档缺少规范字段或包含冲突设置。')
+    return result
+
+
+def require_executable(data: Any) -> tuple[ComputeConfig, int, str]:
+    result = _decode(data, hx=True)
+    if result[0].to_dict() != data:
+        raise _invalid('config', '请重新预检完整实验标定快照。')
+    return result
+
+
+def normalize_draft(config: Any) -> dict[str, Any]:
+    from tm1.preprocess.desktop_hx import _digest, resources_sha256
+    cfg, dimension, geometry_model = _decode(config, hx=True, draft=True)
+    data = cfg.to_dict()
+    changes = [
+        dict(field=k, before=config.get(k), after=data[k])
+        for k in ('flags', 'df_mode', 'extrap', 'sco2_nu') if data[k] != config.get(k)
+    ]
+    return dict(format=FORMAT, config=data, dimension=dimension, geometry_model=geometry_model,
+                changes=changes, source_sha256=_digest(config), resources_sha256=resources_sha256(),
+                migration='复制后改用实验标定外推' if not config.get('flags', {}).get('desktop_hx_v1') else None)
 
 
 def normalize_config(config: Any) -> dict[str, Any]:
@@ -497,11 +557,12 @@ def normalize_config(config: Any) -> dict[str, Any]:
     }
 
 
-def suggest_grid_from_config(config: Any) -> dict[str, Any]:
+def suggest_grid_from_config(config: Any, *, hx=False) -> dict[str, Any]:
     """Validate one desktop ComputeConfig and return a copy with recommended solver grid counts."""
     from tm1.applications.worker.query import geometry as calc_geometry, suggest_grid as calc_suggest_grid
 
-    cfg, dimension, geometry_model = decode_desktop_config(config)
+    draft = normalize_draft(config) if hx else {}
+    cfg, dimension, geometry_model = require_executable(draft['config']) if hx else decode_desktop_config(config)
     geom_info = calc_geometry(
         cfg.geometry.tpms, cfg.geometry.L_cell_mm, cfg.geometry.t_wall_mm,
         cfg.geometry.k_s_W_mK, geometry_model,
@@ -529,6 +590,7 @@ def suggest_grid_from_config(config: Any) -> dict[str, Any]:
 
     return {
         'format': FORMAT,
+        **draft,
         'config': updated.to_dict(),
         'dimension': dimension,
         'geometry_model': geometry_model,

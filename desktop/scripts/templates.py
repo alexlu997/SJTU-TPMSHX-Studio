@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from tm1.applications.worker.case_config import normalize_config
+from tm1.applications.worker.case_config import normalize_draft
 from tm1.physical_models.grid import SHANGHAI_GRID_2D, SHANGHAI_GRID_3D
 
 DESKTOP = Path(__file__).resolve().parents[1]
@@ -26,7 +26,7 @@ def templates():
                         for end in ("in", "out"):
                             doc[key][end + "_z_ctr"] = depth / 2
                             doc[key][end + "_z_w"] = depth
-            config = normalize_config(doc)["config"]
+            config = normalize_draft(doc)["config"]
             result.append(dict(id=f"{name}-{dim}d", label=f"{label} {dim}D", config=config))
     return result
 

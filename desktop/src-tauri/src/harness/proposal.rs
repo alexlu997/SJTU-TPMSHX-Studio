@@ -167,6 +167,14 @@ pub fn assign(
 }
 impl Proposal {
     fn seal(preset: String, snapshot: Value, sources: BTreeMap<String, Value>) -> Reply<Self> {
+        if snapshot.get("parent").is_none()
+            && !super::facts::calibration_ok(
+                &snapshot["report"]["calibration_evidence"],
+                "prepared",
+            )
+        {
+            return Err("标定证据缺失或已变化，请重新预检".into());
+        }
         let proposal_hash =
             digest(&json!({"preset":preset,"snapshot":snapshot,"sources":sources}))?;
         Ok(Self {

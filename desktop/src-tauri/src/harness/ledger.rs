@@ -123,6 +123,30 @@ fn geom_summary(raw_run: &Value) -> String {
     }
 }
 
+fn physics(run: &Value) -> String {
+    let Some(label) = run["physics_label"].as_str() else {
+        return "口径未核实".into();
+    };
+    let mut text = label.to_owned();
+    if let Some(c) = run.get("calibration") {
+        for side in ["A", "B"] {
+            let s = &c["sides"][side];
+            let reasons = s["reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["code"].as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            text.push_str(&format!(
+                " {side}侧 阻力源 {} 换热 {} {}",
+                s["source_fluid"], s["thermal_mode"], reasons
+            ));
+        }
+    }
+    text
+}
+
 fn run_line(seq: u64, col: usize, raw_run: &Value) -> String {
     // Strip all local identities, labels, and raw warnings before building text.
     let run = facts::projection(raw_run);
@@ -142,7 +166,7 @@ fn run_line(seq: u64, col: usize, raw_run: &Value) -> String {
         metric_pair(&run, "dP_A"),
         metric_pair(&run, "dP_B"),
         metric_pair(&run, "energy_imbalance_rel"),
-        gate_label(&run),
+        format!("{} · {}",gate_label(&run), physics(&run)),
     )
 }
 
@@ -155,6 +179,10 @@ pub fn evidence_block(seq: u64, set: &Value) -> Reply<String> {
         lines.push(run_line(seq, col, run));
     }
     if let Some(diff) = set["comparison"].as_object() {
+        if set["comparison"]["grouped_only"] == true {
+            lines.push("标定口径或资源不同，仅可分组列示，禁止计算跨组差值或排名。".into());
+            return Ok(lines.join("\n"));
+        }
         let base = diff.get("baseline").and_then(Value::as_u64).unwrap_or(0);
         let mut diffs = Vec::new();
         if let Some(cols) = diff.get("columns").and_then(Value::as_array) {
@@ -266,7 +294,7 @@ pub fn ledger_table(row: &Summary, evidence_seqs: &[u64]) -> Reply<String> {
             metric_pair(&run, "dP_A"),
             metric_pair(&run, "dP_B"),
             metric_pair(&run, "energy_imbalance_rel"),
-            gate_label(&run),
+            format!("{} · {}",gate_label(&run), physics(&run)),
         ));
     }
     Ok(lines.join("\n"))
@@ -284,7 +312,10 @@ pub fn ledger_index(row: &Summary) -> Reply<String> {
             let dim = run["dimension"].as_u64().unwrap_or(0);
             let topo = topology_label(&run);
             let gate = gate_short(&run);
-            format!("#{num}({alias},{dim}D {topo},{gate})")
+            format!(
+                "#{num}({alias},{dim}D {topo},{gate},{})",
+                run["physics_label"].as_str().unwrap_or("口径未核实")
+            )
         })
         .collect();
     Ok(items.join(", "))

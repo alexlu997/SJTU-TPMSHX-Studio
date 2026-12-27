@@ -282,6 +282,74 @@ const NAMES: [&str; 6] = [
     "B 压降",
     "能量不平衡率",
 ];
+fn calibration_blocks(r: &Value, blocks: &mut Vec<Block>) -> Reply<()> {
+    let Some(e) = r.get("calibration_evidence") else {
+        blocks.push(Text(format!(
+            "{}。沿用原归档的阻力与换热设置，未核实实验组合。",
+            super::facts::LEGACY
+        )));
+        if let Some(note) = super::facts::legacy_co2_note(r) {
+            blocks.push(Text(note.into()));
+        }
+        return Ok(());
+    };
+    if !super::facts::calibration_ok(e, "solved") {
+        return Err(INVALID.into());
+    }
+    blocks.push(Text(format!(
+        "{} · desktop_hx_v1 · 执行证据 SHA-256 {}",
+        super::facts::physics_label(r),
+        e["overall"]["evidence_sha256"].as_str().ok_or(INVALID)?
+    )));
+    blocks.push(Foot(format!(
+        "公式 {} · 资源 SHA-256 {}",
+        e["formula_version"],
+        e["resources_sha256"].as_str().ok_or(INVALID)?
+    )));
+    for side in ["A", "B"] {
+        let s = &e["sides"][side];
+        let d = &s["drag"];
+        let t = &s["thermal"];
+        let verified = if s["measured_match"] == true {
+            format!("实测内 · {}", s["campaign_record_id"])
+        } else {
+            "实测组合未核实，按外推处理".into()
+        };
+        blocks.push(Text(format!(
+            "{side} 侧 {} · {verified} · 入口速度 {} m/s · 阻力源 {} · 试验 {} · sK {} · sF {} {}",
+            s["fluid"].as_str().ok_or(INVALID)?,
+            s["resolved_u_mps"],
+            s["source_fluid"].as_str().ok_or(INVALID)?,
+            d["campaign"],
+            d["sK"],
+            d["sF_mode"],
+            d["sF_or_range"]
+        )));
+        let alpha = if t["alpha_applied"] == true {
+            format!("α {} · {}", t["alpha"], t["parameter_version"])
+        } else {
+            "未使用 α 倍率".into()
+        };
+        blocks.push(Text(format!(
+            "{side} 侧换热 {} · {} · {} · {}",
+            t["base_model"], t["mode"], alpha, t["floor_rule"]
+        )));
+        for reason in s["reasons"].as_array().ok_or(INVALID)? {
+            blocks.push(Foot(format!(
+                "{side} 侧 {} · {} · 观测 {} {} · 参考 {} · 数量 {} · 采样位置 {}",
+                reason["target"].as_str().ok_or(INVALID)?,
+                reason["code"].as_str().ok_or(INVALID)?,
+                reason["observed"],
+                reason["unit"].as_str().ok_or(INVALID)?,
+                reason["reference"],
+                reason["count"],
+                reason["sample_index"]
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn run_blocks(r: &Value, blocks: &mut Vec<Block>) -> Reply<()> {
     let n = &r["number"];
     let nu = r["nu_only_applicability"] == true;
@@ -298,6 +366,7 @@ fn run_blocks(r: &Value, blocks: &mut Vec<Block>) -> Reply<()> {
         r["topology"].as_str().ok_or(INVALID)?,
         verdict
     )));
+    calibration_blocks(r, blocks)?;
     let g = &r["geometry"];
     let mut sizes = vec![num(&g["L_dom_m"])?, num(&g["H_dom_m"])?];
     if r["dimension"] == 3 {
@@ -496,6 +565,29 @@ fn run_blocks(r: &Value, blocks: &mut Vec<Block>) -> Reply<()> {
 fn differences(set: &Value, blocks: &mut Vec<Block>) -> Reply<()> {
     let d = &set["comparison"];
     if d.is_null() {
+        return Ok(());
+    }
+    if d["grouped_only"] == true {
+        blocks.push(Heading("按标定口径分组".into()));
+        blocks.push(Text(
+            "各组使用不同的标定口径或资源，不计算跨组差值、PEC 或排名。".into(),
+        ));
+        for group in d["groups"].as_array().ok_or(INVALID)? {
+            let numbers = group["columns"]
+                .as_array()
+                .ok_or(INVALID)?
+                .iter()
+                .map(|i| {
+                    let n = i.as_u64().ok_or(INVALID)? as usize;
+                    Ok(format!("#{}", set["runs"][n]["number"]))
+                })
+                .collect::<Reply<Vec<_>>>()?;
+            blocks.push(Text(format!(
+                "{} · {}",
+                group["policy_id"],
+                numbers.join("、")
+            )));
+        }
         return Ok(());
     }
     blocks.push(Heading(format!("派生对比 · 基准 #{}", d["baseline"])));

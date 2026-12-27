@@ -87,21 +87,22 @@
         "pareto_y_trans_outlet": 0.2
       },
       "extrap": {
-        "allow": false
+        "allow": true
       },
       "flags": {
         "variable_rho_cp": true,
-        "temp_unit": "K"
+        "temp_unit": "K",
+        "desktop_hx_v1": true
       },
       "envelope_mode": "raise",
-      "df_mode": "cfd_smooth",
+      "df_mode": "experimental",
       "sco2_nu": {
-        "mode": "cfd_smooth",
-        "alpha_D": null,
-        "alpha_G": null,
-        "parameter_version": "",
-        "source": "",
-        "applicability": ""
+        "mode": "experimental",
+        "alpha_D": 4.1064,
+        "alpha_G": 2.4824,
+        "parameter_version": "sco2-effective-nu-20260920-v1",
+        "source": "Gyroid: single effective amplitude fitted to hot-side Q of 30 experiments using the full homogenized model; 8 retrospective holdouts. Diamond: same relative change transferred without fitting Diamond. Calibration solver: 99a1d2d89a9faccb421838d0d8812bf173e076a3. See docs/model-resources.md.",
+        "applicability": "Total C_eff applied once to the current CFD Nu base, before its existing floor; no extra beta or output-Q correction. Uniform D/G 7 mm cell, 0.6 mm wall, 182x42x42 mm core, existing partial cold ports, variable-property sCO2; calibrated on the 104x24x12 grid with the strict convergence settings in docs/model-resources.md. Grid dependence and cold-side bias remain. Diamond has only three transfer checks and remains underpredicted. Other geometries, grids, flow arrangements and mixed-fluid pairs are unvalidated transfers. This parameter file does not set solver tolerances or establish local-Nu accuracy."
       }
     }
   },
@@ -197,17 +198,18 @@
       },
       "flags": {
         "variable_rho_cp": true,
-        "temp_unit": "K"
+        "temp_unit": "K",
+        "desktop_hx_v1": true
       },
       "envelope_mode": "raise",
-      "df_mode": "cfd_smooth",
+      "df_mode": "experimental",
       "sco2_nu": {
-        "mode": "cfd_smooth",
-        "alpha_D": null,
-        "alpha_G": null,
-        "parameter_version": "",
-        "source": "",
-        "applicability": ""
+        "mode": "experimental",
+        "alpha_D": 4.1064,
+        "alpha_G": 2.4824,
+        "parameter_version": "sco2-effective-nu-20260920-v1",
+        "source": "Gyroid: single effective amplitude fitted to hot-side Q of 30 experiments using the full homogenized model; 8 retrospective holdouts. Diamond: same relative change transferred without fitting Diamond. Calibration solver: 99a1d2d89a9faccb421838d0d8812bf173e076a3. See docs/model-resources.md.",
+        "applicability": "Total C_eff applied once to the current CFD Nu base, before its existing floor; no extra beta or output-Q correction. Uniform D/G 7 mm cell, 0.6 mm wall, 182x42x42 mm core, existing partial cold ports, variable-property sCO2; calibrated on the 104x24x12 grid with the strict convergence settings in docs/model-resources.md. Grid dependence and cold-side bias remain. Diamond has only three transfer checks and remains underpredicted. Other geometries, grids, flow arrangements and mixed-fluid pairs are unvalidated transfers. This parameter file does not set solver tolerances or establish local-Nu accuracy."
       }
     }
   },
@@ -299,21 +301,22 @@
         "pareto_y_trans_outlet": 0.2
       },
       "extrap": {
-        "allow": false
+        "allow": true
       },
       "flags": {
         "variable_rho_cp": true,
-        "temp_unit": "K"
+        "temp_unit": "K",
+        "desktop_hx_v1": true
       },
       "envelope_mode": "raise",
-      "df_mode": "cfd_smooth",
+      "df_mode": "experimental",
       "sco2_nu": {
-        "mode": "cfd_smooth",
-        "alpha_D": null,
-        "alpha_G": null,
-        "parameter_version": "",
-        "source": "",
-        "applicability": ""
+        "mode": "experimental",
+        "alpha_D": 4.1064,
+        "alpha_G": 2.4824,
+        "parameter_version": "sco2-effective-nu-20260920-v1",
+        "source": "Gyroid: single effective amplitude fitted to hot-side Q of 30 experiments using the full homogenized model; 8 retrospective holdouts. Diamond: same relative change transferred without fitting Diamond. Calibration solver: 99a1d2d89a9faccb421838d0d8812bf173e076a3. See docs/model-resources.md.",
+        "applicability": "Total C_eff applied once to the current CFD Nu base, before its existing floor; no extra beta or output-Q correction. Uniform D/G 7 mm cell, 0.6 mm wall, 182x42x42 mm core, existing partial cold ports, variable-property sCO2; calibrated on the 104x24x12 grid with the strict convergence settings in docs/model-resources.md. Grid dependence and cold-side bias remain. Diamond has only three transfer checks and remains underpredicted. Other geometries, grids, flow arrangements and mixed-fluid pairs are unvalidated transfers. This parameter file does not set solver tolerances or establish local-Nu accuracy."
       }
     }
   },
@@ -405,21 +408,22 @@
         "pareto_y_trans_outlet": 0.2
       },
       "extrap": {
-        "allow": false
+        "allow": true
       },
       "flags": {
         "variable_rho_cp": true,
-        "temp_unit": "K"
+        "temp_unit": "K",
+        "desktop_hx_v1": true
       },
       "envelope_mode": "raise",
-      "df_mode": "cfd_smooth",
+      "df_mode": "experimental",
       "sco2_nu": {
-        "mode": "cfd_smooth",
-        "alpha_D": null,
-        "alpha_G": null,
-        "parameter_version": "",
-        "source": "",
-        "applicability": ""
+        "mode": "experimental",
+        "alpha_D": 4.1064,
+        "alpha_G": 2.4824,
+        "parameter_version": "sco2-effective-nu-20260920-v1",
+        "source": "Gyroid: single effective amplitude fitted to hot-side Q of 30 experiments using the full homogenized model; 8 retrospective holdouts. Diamond: same relative change transferred without fitting Diamond. Calibration solver: 99a1d2d89a9faccb421838d0d8812bf173e076a3. See docs/model-resources.md.",
+        "applicability": "Total C_eff applied once to the current CFD Nu base, before its existing floor; no extra beta or output-Q correction. Uniform D/G 7 mm cell, 0.6 mm wall, 182x42x42 mm core, existing partial cold ports, variable-property sCO2; calibrated on the 104x24x12 grid with the strict convergence settings in docs/model-resources.md. Grid dependence and cold-side bias remain. Diamond has only three transfer checks and remains underpredicted. Other geometries, grids, flow arrangements and mixed-fluid pairs are unvalidated transfers. This parameter file does not set solver tolerances or establish local-Nu accuracy."
       }
     }
   }

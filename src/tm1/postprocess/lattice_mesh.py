@@ -34,10 +34,6 @@ class MissingCellCentersError(ValueError):
     """A cell archive needs physical sampling coordinates."""
 
 
-# The version-0 Worker imports this name until the Study bridge changes.
-GradedCellUnsupportedError = MissingCellCentersError
-
-
 @dataclass(frozen=True)
 class LatticeMesh:
     positions: np.ndarray       # float32 (V, 3), meters

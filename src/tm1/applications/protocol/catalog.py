@@ -30,6 +30,9 @@ _OPERATIONS = {
 _STRICT_ALLOWED = {
     'case.normalize_config': {'config'},
     'case.preview_grid': {'config'},
+    'case.preflight': {'config'},
+    'case.resolve_inlet_flow': {'config', 'include_mass_flows'},
+    'model.tpms_point': set(_OPERATIONS['model.tpms_point'][1]),
     'case.suggest_grid_from_config': {'config'},
     'geometry.export_lattice_mesh': {'config', 'phase', 'detail'},
     'result.export_field_block': {'job_id', 'expected_result_id'},
@@ -69,7 +72,7 @@ _DESKTOP_STRICT_ALLOWED = {
     'history.set_hidden': {'job_id', 'hidden', 'row_version'},
     'history.submit': {
         'request_id', 'kind', 'config', 'resolved', 'source', 'cpu_limit', 'compute_meta',
-        'grid_summary', 'preflight_warnings', 'parent_job_id', 'parent_row_version',
+        'grid_summary', 'physics', 'preflight_warnings', 'parent_job_id', 'parent_row_version',
     },
 }
 
@@ -106,9 +109,14 @@ def _check_finite(value, path):
             _check_finite(v, f'{path}.{i}')
 
 class Catalog:
-    def __init__(self, *, desktop_history: bool = False):
+    def __init__(self, *, desktop_history: bool = False, desktop_hx: bool = False):
         ops = dict(_OPERATIONS)
         strict = dict(_STRICT_ALLOWED)
+        if desktop_history and desktop_hx:
+            mesh = 'geometry.export_study_mesh'
+            keys = ('study_token', 'pick', 'config_sha256', 'phase', 'detail')
+            ops[mesh] = ('tm1.applications.worker.surface_mesh.export_study_mesh', keys)
+            strict[mesh] = set(keys)
         if desktop_history:
             ops.pop('job.submit', None)
             ops.pop('optimization.load_design')
@@ -135,6 +143,10 @@ class Catalog:
             for key in self._required.get(name, ()):
                 if key not in value:
                     raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}.{key}: required', path=f'{part}.{key}')
+            if name == 'geometry.export_study_mesh':
+                from tm1.applications.worker.study_protocol import validate
+                for key, spec in zip(self._required[name], ('H', 'Pick', 'H', 'A|B|S', 'low|medium|high')):
+                    validate(value[key], spec, 'params.' + key)
             if name.startswith('study.'):
                 from tm1.applications.worker.study_protocol import validate_request
                 validate_request(name, value['request'])

@@ -403,8 +403,9 @@ def solve_phase(
 def from_control_field(field, counts=None, *, depth_mm=None, delta=0.0, **options):
     from tm1.physical_models.continuous_field import bernstein_pieces
 
-    if delta != 0.0:
-        raise ValueError("continuous fields require zero delta")
+    from numbers import Real
+    if isinstance(delta, bool) or not isinstance(delta, Real) or not math.isfinite(delta):
+        raise ValueError("continuous fields require a finite scalar delta")
     if (field.Lz_domain is None) == (depth_mm is None):
         raise ValueError("supply exactly one depth")
     D = (
@@ -439,6 +440,7 @@ def from_control_field(field, counts=None, *, depth_mm=None, delta=0.0, **option
         wall,
         topology=field.tpms_type,
         source="control_field",
+        delta=delta,
         _dependence=varying,
         _integral=integral,
         _lower_bounds=lower,
@@ -503,7 +505,7 @@ def from_cell_fields(domain_mm, centers_mm, L_mm, t_mm, *, counts=None, **option
 
 def compare_plans(plan, reference, *, cancel=None):
     """Compare anchored fields at all nodes of the finer grid, including its midpoints."""
-    if plan.domain_mm != reference.domain_mm or plan.topology != reference.topology:
+    if plan.domain_mm != reference.domain_mm or plan.topology != reference.topology or plan.delta != reference.delta:
         raise ValueError("different phase domains")
     worst = np.zeros(3)
     for _, points in point_blocks(reference.axes, 16384):
@@ -536,6 +538,7 @@ def check_refinement(plan, field, *, cancel=None):
         depth_mm=plan.domain_mm[2] if field.ctrl_z is None else None,
         workers=plan.workers,
         iterations=plan.iterations,
+        delta=plan.delta,
     )
     error = (
         compare_plans(other, plan, cancel=cancel) if reverse else compare_plans(plan, other, cancel=cancel)

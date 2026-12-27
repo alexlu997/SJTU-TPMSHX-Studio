@@ -11,6 +11,7 @@ pub struct MeshLayout {
     vertices: usize,
     triangles: usize,
     result: bool,
+    domain: [f64; 3],
 }
 
 fn count(v: &Value, max: usize) -> Reply<usize> {
@@ -23,9 +24,24 @@ fn count(v: &Value, max: usize) -> Reply<usize> {
 impl MeshLayout {
     // The caller builds params from validated inputs, never from the descriptor.
     pub fn check(v: &Value, params: &Value) -> Reply<Self> {
-        let result = params.get("job_id").is_some();
-        if v["format"] != "tm1.surface-mesh/0"
-            || v["source"] != if result { "result" } else { "config" }
+        let (source, result) = match (
+            params.get("config"),
+            params.get("job_id"),
+            params.get("study_token"),
+        ) {
+            (Some(_), None, None) => ("config", false),
+            (None, Some(_), None) => ("result", true),
+            (None, None, Some(t)) if t.as_str().is_some_and(crate::study::hash) => ("study", false),
+            _ => return Err(INVALID.into()),
+        };
+        let study = source == "study";
+        if v["format"]
+            != if study {
+                "tm1.surface-mesh/1"
+            } else {
+                "tm1.surface-mesh/0"
+            }
+            || v["source"] != source
             || v["order"] != "C"
             || v["length_unit"] != "m"
             || v["winding"] != "ccw-outward"
@@ -39,6 +55,44 @@ impl MeshLayout {
         {
             return Err(INVALID.into());
         }
+        if study {
+            use sha2::{Digest, Sha256};
+            let mut pick = params["pick"].clone();
+            pick.sort_all_objects();
+            let canonical = serde_json::to_vec(&pick).map_err(|_| INVALID)?;
+            let pick_hash: String = Sha256::digest(&canonical)
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect();
+            if crate::study::validate(&params["pick"], "Pick").is_err()
+                || v["pick"] != params["pick"]
+                || v["pick_sha256"] != pick_hash
+                || !params["config_sha256"]
+                    .as_str()
+                    .is_some_and(crate::study::hash)
+                || v["config_sha256"] != params["config_sha256"]
+                || v["geometry_only"] != true
+                || !v
+                    .get("study_result_id")
+                    .is_some_and(|id| id.is_null() || id.as_str().is_some_and(crate::study::id))
+                || v["source_mode"] != "control_field"
+                || v["wall_rule"] != "normal_offset_v2"
+                || !v["phase_plan_sha256"]
+                    .as_str()
+                    .is_some_and(crate::study::hash)
+                || !v["unit"].is_null()
+                || !v["schema_version"].is_null()
+                || !v["backend_version"].is_null()
+                || v["phase_rule"]
+                    != match v["phase"].as_str() {
+                        Some("A") => "normal_offset_v2 d < -T/2",
+                        Some("B") => "normal_offset_v2 d > T/2",
+                        _ => "normal_offset_v2 |d| ≤ T/2",
+                    }
+            {
+                return Err(INVALID.into());
+            }
+        }
         if result {
             if v["job_id"] != params["job_id"]
                 || v["result_id"] != params["expected_result_id"]
@@ -50,7 +104,7 @@ impl MeshLayout {
             {
                 return Err(INVALID.into());
             }
-        } else if v["topology"] != params["config"]["geometry"]["tpms"]
+        } else if (!study && v["topology"] != params["config"]["geometry"]["tpms"])
             || !v["field"].is_null()
             || !v["job_id"].is_null()
             || !v["result_id"].is_null()
@@ -113,6 +167,7 @@ impl MeshLayout {
             triangles,
             bytes,
             result,
+            domain,
         })
     }
     pub fn validate(&self, raw: &[u8]) -> Reply<()> {
@@ -123,7 +178,11 @@ impl MeshLayout {
         if !words
             .by_ref()
             .take(3 * self.vertices)
-            .all(|b| f32::from_le_bytes(b).is_finite())
+            .enumerate()
+            .all(|(i, b)| {
+                let v = f32::from_le_bytes(b) as f64;
+                v >= 0. && v <= self.domain[i % 3] * (1. + f32::EPSILON as f64)
+            })
         {
             return Err(INVALID.into());
         }

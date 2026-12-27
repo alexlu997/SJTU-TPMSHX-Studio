@@ -55,7 +55,14 @@ def main(argv):
     parser.add_argument('--desktop-workspace', type=Path)
     parser.add_argument('--desktop-session')
     parser.add_argument('--desktop-engine-commit')
+    parser.add_argument('--desktop-physics', choices=['hx-v1'])
     args = parser.parse_args(argv)
+    if args.desktop_physics:
+        if args.desktop_workspace is None or args.job_child is not None:
+            parser.error('--desktop-physics requires a desktop host')
+        from tm1.cpp_interface import extensions
+        extensions.require_desktop_hx_capability(solver_path=args.native_library)
+        extensions.require_phase_capability()
     if args.job_child is not None:
         if args.desktop_workspace is not None or args.desktop_session is not None or args.desktop_engine_commit is not None:
             parser.error('--desktop-workspace, --desktop-session, and --desktop-engine-commit require --job-store')

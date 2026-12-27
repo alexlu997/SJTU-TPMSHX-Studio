@@ -40,6 +40,8 @@ def failed(state, code, message, **details):
     return dict(state=state, outputs={}, summary={}, error=dict(code=code, message=message, details=details))
 
 def supported_actions(route, args):
+    if route == 'study.helper' and args.get('phase_preview'):
+        return ['cancel']
     if route in ('optimization.export_ntop', 'study.helper'):
         return []
     actions = ['cancel']

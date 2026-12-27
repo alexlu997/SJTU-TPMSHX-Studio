@@ -44,6 +44,9 @@ pub fn pec(base: &Value, run: &Value, side: &str, is_base: bool) -> Value {
     let f_key = if side == "B" { "f_D_B" } else { "f_D_A" };
     let unavailable =
         |reason: &str| json!({"value":null,"unit":"1","status":"unavailable","reason":reason});
+    if !super::facts::same_policy(base, run) {
+        return unavailable("标定口径不同");
+    }
     let bm_nu = &base["metrics"][nu_key];
     let bm_f = &base["metrics"][f_key];
     let rm_nu = &run["metrics"][nu_key];
@@ -122,6 +125,9 @@ fn cell(a: &Value, b: &Value, k: &str, base: bool) -> Value {
 }
 pub(super) fn factors(a: &Value, b: &Value) -> Vec<&'static str> {
     let mut changed = Vec::new();
+    if !super::facts::same_policy(a, b) {
+        changed.push("标定口径或资源");
+    }
     for (key, label) in [
         ("dimension", "维度"),
         ("topology", "拓扑"),
@@ -178,6 +184,31 @@ pub fn compare(runs: &[Value]) -> Reply<Value> {
         return Err("请选择 2–4 个不同的已完成运行".into());
     }
     let a = &runs[0];
+    if runs.iter().any(|r| !super::facts::same_policy(a, r)) {
+        let mut groups: Vec<Value> = Vec::new();
+        let mut columns = Vec::new();
+        for (i, run) in runs.iter().enumerate() {
+            let group = groups.iter().position(|g| {
+                let first=g["columns"][0].as_u64().unwrap() as usize;
+                super::facts::same_policy(&runs[first],run)
+            }).unwrap_or_else(|| {
+                groups.push(json!({"policy_id":super::facts::policy(run),
+                    "resources_sha256":run["calibration_evidence"]["resources_sha256"],
+                    "formula_version":run["calibration_evidence"]["formula_version"],"columns":[]}));
+                groups.len()-1
+            });
+            groups[group]["columns"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(i));
+            columns.push(json!({"number":run["number"],"group":group,"physics_label":super::facts::physics_label(run),
+                "display_passed":eligible(run),"changed_factors":factors(a,run)}));
+        }
+        return Ok(
+            json!({"format":"Comparison/v1","formula_version":1,"baseline":null,
+            "grouped_only":true,"groups":groups,"columns":columns,"rows":[],"design_eligible":false}),
+        );
+    }
     let rows: Vec<_> = METRICS
         .iter()
         .map(|&k| {
