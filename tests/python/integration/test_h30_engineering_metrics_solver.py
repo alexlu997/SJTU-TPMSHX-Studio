@@ -27,6 +27,14 @@ def _base_3d_sco2_water() -> dict:
 
 
 def _assert_h30_identities(perf, result, expected_ua_unit: str):
+    assert result.run_status['converged'] is True
+    assert perf.qualification['design']['requirements']['physical'] is True
+    for mass_key in ('mass_imbalance_rel_A', 'mass_imbalance_rel_B'):
+        m = perf.metrics[mass_key]
+        assert m.status == 'available' and math.isfinite(m.value) and 0.0 <= m.value <= 1e-5
+    e_imb = perf.metrics['energy_imbalance_rel']
+    assert e_imb.status == 'available' and math.isfinite(e_imb.value) and 0.0 <= e_imb.value <= 1e-3
+
     ev = result.metadata['engineering_evidence']
     assert ev['version'] == 'engineering_h30_v1'
     assert ev['dimension'] == result.metadata['dimension']

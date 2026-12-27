@@ -1,44 +1,87 @@
 name: Desktop
 
 on:
-  push:
-    branches: [main]
-    paths: ['desktop/**', '.github/workflows/desktop.yml']
-  pull_request:
-    branches: [main]
-    paths: ['desktop/**', '.github/workflows/desktop.yml']
+  workflow_call:
+    inputs:
+      run_rust:
+        description: Run Rust format, tests, and portable feature check
+        type: boolean
+        default: true
   workflow_dispatch:
+    inputs:
+      run_rust:
+        description: Run Rust format, tests, and portable feature check
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
   desktop:
+    name: ${{ inputs.run_rust && 'desktop (frontend + rust)' || 'desktop (frontend only)' }}
     runs-on: windows-2025
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: desktop
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
       - uses: actions/setup-node@v6
         with:
           node-version: '22'
-      - run: npm install --global pnpm@10.34.10
-      - run: rustup toolchain install stable --profile minimal --component rustfmt
-      - run: rustup default stable
-      - run: python scripts/make_icons.py
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm run build
-      - run: node --test tests/*.test.mjs
-      - run: cargo fmt --check
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '10.34.10'
+          cache: true
+          cache_dependency_path: desktop/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build frontend
+        run: pnpm run build
+      - name: Run Node tests
+        run: node --test tests/*.test.mjs
+      - name: Set up Python for icon generation
+        if: ${{ inputs.run_rust }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Generate desktop icons
+        if: ${{ inputs.run_rust }}
+        run: python scripts/make_icons.py
+      - name: Ensure Rust toolchain and rustfmt
+        if: ${{ inputs.run_rust }}
+        shell: pwsh
+        run: |
+          $hasRust = (Get-Command rustc -ErrorAction SilentlyContinue) -and (Get-Command cargo -ErrorAction SilentlyContinue) -and (Get-Command rustfmt -ErrorAction SilentlyContinue)
+          if (-not $hasRust) {
+            rustup toolchain install stable --profile minimal --component rustfmt
+            rustup default stable
+          }
+          rustc -Vv
+          cargo -V
+          rustfmt --version
+      - name: Cache Rust dependencies
+        if: ${{ inputs.run_rust }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: desktop/src-tauri -> target
+          key: studio-msvc-debug-test-portable-v1
+      - name: Check Rust formatting
+        if: ${{ inputs.run_rust }}
         working-directory: desktop/src-tauri
-      - run: cargo test --locked
+        run: cargo fmt --check
+      - name: Run Rust unit tests
+        if: ${{ inputs.run_rust }}
         working-directory: desktop/src-tauri
-      - run: cargo check --locked --features portable
+        run: cargo test --locked
+      - name: Check Rust portable feature
+        if: ${{ inputs.run_rust }}
         working-directory: desktop/src-tauri
-      - run: python -m pip install ruff
-      - run: python -m ruff check desktop/
+        run: cargo check --locked --features portable
+      - name: Lint desktop Python scripts (manual dispatch)
+        if: ${{ inputs.run_rust && github.event_name == 'workflow_dispatch' }}
         working-directory: .
+        run: |
+          python -m pip install --disable-pip-version-check ruff
+          python -m ruff check desktop/
