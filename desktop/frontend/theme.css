@@ -28,7 +28,7 @@ button {
   border-radius: var(--radius-control);
   cursor: pointer;
   white-space: nowrap;
-  transition: color .14s ease, background-color .14s ease, border-color .14s ease, box-shadow .16s ease, transform .1s ease;
+  transition: color .14s ease, background-color .14s ease, border-color .14s ease, box-shadow .16s ease;
 }
 button:hover:not(:disabled) {
   color: var(--text-primary);
@@ -36,7 +36,6 @@ button:hover:not(:disabled) {
 }
 button:active:not(:disabled) {
   background: var(--bg-active);
-  transform: scale(0.985);
 }
 button[aria-pressed=true], button[aria-pressed=true]:hover {
   background: var(--surface-input);
@@ -181,7 +180,6 @@ button.primary:hover:not(:disabled) {
 }
 button.primary:active:not(:disabled) {
   background: #0d0f13;
-  transform: scale(0.985);
 }
 svg.lucide {
   width: 16px;
@@ -1079,9 +1077,6 @@ details p {
 @media (prefers-reduced-motion: reduce) {
   button, select, select::picker-icon, select option, .number, .counts input {
     transition: none;
-  }
-  button:active:not(:disabled) {
-    transform: none;
   }
 }
 
