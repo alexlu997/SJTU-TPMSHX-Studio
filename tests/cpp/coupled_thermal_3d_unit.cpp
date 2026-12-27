@@ -1012,12 +1012,12 @@ void test_enthalpy_run_step1_dual_anchor_and_factor_validation() {
     // Part 2 (P5S-R2b): validate all 6 arrays of fine and coarse factor anchors before indexing
     // for both prepared and outer_transport conductivity sources on both sides A and B.
     for (const auto src : {tpmshx::ConductivitySource::prepared, tpmshx::ConductivitySource::outer_transport}) {
-        const auto [sa_ext, sb_ext] = make_sides(src, src);
+        const auto ext_sides = make_sides(src, src);
         tpmshx::EnthalpyControl ctrl = tpmshx::full_enthalpy_control(30);
         ctrl.cpu_threads = 4;
         std::vector<double> ha(n), hb(n), ta(n, 380.0), tb(n, 300.0), ts(n, 1050.0);
         tpmshx::EnthalpyStateView st{mview(ha), mview(hb), mview(ta), mview(tb), mview(ts), false, false, true};
-        tpmshx::EnthalpyRun run(grid, sa_ext, sb_ext, cview(ks), st, ctrl);
+        tpmshx::EnthalpyRun run(grid, ext_sides.first, ext_sides.second, cview(ks), st, ctrl);
         run.advance();
         const auto saved = run.snapshot();
         if (!saved.factor || !saved.coarse_factor) {
@@ -1028,7 +1028,7 @@ void test_enthalpy_run_step1_dual_anchor_and_factor_validation() {
             tpmshx::EnthalpyStateView st2{mview(ha2), mview(hb2), mview(ta2), mview(tb2), mview(ts2), false, false, true};
             bool rejected = false;
             try {
-                tpmshx::EnthalpyRun restored(grid, sa_ext, sb_ext, cview(ks), st2, ctrl, broken);
+                tpmshx::EnthalpyRun restored(grid, ext_sides.first, ext_sides.second, cview(ks), st2, ctrl, broken);
             } catch (const std::invalid_argument&) {
                 rejected = true;
             }

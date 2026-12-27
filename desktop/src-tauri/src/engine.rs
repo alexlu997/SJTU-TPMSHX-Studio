@@ -75,14 +75,18 @@ fn libraries() -> PathBuf {
 }
 fn python(temp: &Path) -> Reply<Command> {
     #[cfg(not(feature = "portable"))]
-    let mut cmd = if let Some(path) = std::env::var_os("TM1_PYTHON") {
-        Command::new(path)
+    let program = if let Some(path) = std::env::var_os("TM1_PYTHON") {
+        path
     } else {
         let path = fs::read_to_string(root().join(".venv-path")).map_err(io_error)?;
-        Command::new(path.lines().next().ok_or("未配置计算环境")?.trim())
+        std::ffi::OsString::from(path.lines().next().ok_or("未配置计算环境")?.trim())
     };
     #[cfg(feature = "portable")]
-    let mut cmd = Command::new(root().join("python/python.exe"));
+    let program = root().join("python/python.exe").into_os_string();
+    python_command(program.as_os_str(), temp)
+}
+fn python_command(program: &std::ffi::OsStr, temp: &Path) -> Reply<Command> {
+    let mut cmd = Command::new(program);
     // The job child inherits this environment. Pass no host credentials or proxy settings.
     cmd.env_clear();
     for name in [
@@ -2060,7 +2064,8 @@ mod tests {
     use super::*;
     #[test]
     fn only_the_host_worker_starts_with_single_thread_limits() {
-        let command = python(&std::env::temp_dir()).unwrap();
+        let command =
+            python_command(std::ffi::OsStr::new("python.exe"), &std::env::temp_dir()).unwrap();
         let env: HashMap<_, _> = command.as_std().get_envs().collect();
         for key in ["OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"] {
             assert_eq!(

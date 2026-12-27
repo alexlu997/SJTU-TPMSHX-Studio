@@ -822,7 +822,11 @@ mod tests {
 
     #[test]
     fn directory_commit_recovery_and_no_replace() {
-        let root = std::env::temp_dir().join(workspace::uuid().unwrap());
+        let base = Pinned::new(std::env::temp_dir())
+            .unwrap()
+            .absolute_name()
+            .unwrap();
+        let root = base.join(workspace::uuid().unwrap());
         fs::create_dir(&root).unwrap();
         let src = root.join("source");
         let external = root.join("外部");
