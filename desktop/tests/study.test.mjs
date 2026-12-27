@@ -409,6 +409,51 @@ test('useStudy merges detail on current reading without reverting pages, blocks 
     assert.equal(apiRef.reading.loadingRows,undefined)
     assert.match(apiRef.state.error,/新版读取失败/)
 
+    // 6b. P7-FE-03/06 P2: detail error preserved across continuation page, detail evidence_invalid isolates view, and failed attempt switch clears prior partial view.
+    p2Gate=deferred()
+    handler=async(_m,{request:r})=>{
+      if(r.op==='caps')return ok({...fx.caps,owner:capsOwner})
+      if(r.op==='open'&&!r.cursor)return ok(pageView(ref4444,rows4444.slice(0,50),cursor,60))
+      if(r.op==='open'&&r.cursor)return p2Gate.promise
+      if(r.op==='detail')return err('io','详情读取失败')
+      return ok(null)
+    }
+    await React.act(async()=>{openP=apiRef.open(fx.view.item,ref4444.attempt_id)})
+    assert.equal(apiRef.reading.loadingRows,true)
+    await React.act(async()=>{await apiRef.select(rows4444[2].key)})
+    assert.match(apiRef.state.error,/详情读取失败/)
+    await React.act(async()=>{p2Gate.resolve(ok(pageView(ref4444,rows4444.slice(50,60),null,60)));await openP})
+    assert.equal(apiRef.reading.view.rows.items.length,60)
+    assert.match(apiRef.state.error,/详情读取失败/,'continuation page must preserve detail error')
+
+    // detail returning evidence_invalid isolates the view immediately.
+    handler=async(_m,{request:r})=>{
+      if(r.op==='caps')return ok({...fx.caps,owner:capsOwner})
+      if(r.op==='detail')return err('evidence_invalid','候选证据损坏')
+      return ok(null)
+    }
+    await React.act(async()=>{await apiRef.select(rows4444[2].key)})
+    assert.equal(apiRef.reading.view,undefined,'detail evidence_invalid must isolate view')
+    assert.match(apiRef.state.error,/候选证据损坏/)
+
+    // Switching from partial 50/60 attempt 4444 to attempt 5555 whose first page fails with not_ready clears 4444 partial rows.
+    p2Gate=deferred()
+    handler=async(_m,{request:r})=>{
+      if(r.op==='caps')return ok({...fx.caps,owner:capsOwner})
+      if(r.op==='open'&&r.attempt_id===ref4444.attempt_id&&!r.cursor)return ok(pageView(ref4444,rows4444.slice(0,50),cursor,60))
+      if(r.op==='open'&&r.attempt_id===ref4444.attempt_id&&r.cursor)return p2Gate.promise
+      if(r.op==='open'&&r.attempt_id===ref5555.attempt_id)return err('not_ready','尝试未就绪')
+      return ok(null)
+    }
+    await React.act(async()=>{openP=apiRef.open(fx.view.item,ref4444.attempt_id)})
+    assert.equal(apiRef.reading.loadingRows,true)
+    await React.act(async()=>{await apiRef.open(fx.view.item,ref5555.attempt_id)})
+    assert.equal(apiRef.reading.view,undefined,'failed attempt switch must clear prior partial view')
+    assert.equal(apiRef.reading.loadingRows,undefined)
+    assert.match(apiRef.state.error,/尝试未就绪/)
+    p2Gate.resolve(ok(pageView(ref4444,rows4444.slice(50,60),null,60)))
+    await openP
+
     // 7. P7-FE-05: hidden study with owner='run' refreshes caps on externalBusy true->false so blocked unlocks.
     capsOwner='run'
     let capsCalls=0

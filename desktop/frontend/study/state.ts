@@ -15,6 +15,7 @@ type Model={
 }
 type Event = {type:'reset';generation:number}|{type:'patch';generation:number;value:Partial<Model>}|
   {type:'frame';generation:number;job:JobKey;value:Snap}|
+  {type:'start_open';generation:number;tab:Tab}|
   {type:'view';generation:number;tab:Tab;openSeq:number;view:View;loadingRows:boolean;continuation:boolean}|
   {type:'clear_view';generation:number;tab:Tab;openSeq?:number;error?:string}|
   {type:'select';generation:number;tab:Tab;openSeq?:number;ref?:Ref;key?:Key;layer?:Layer}|
@@ -27,11 +28,15 @@ export function reducer(state:Model,e:Event):Model{
   if(e.type==='reset')return {...initial,tab:state.tab,generation:e.generation}
   if(e.generation!==state.generation)return state
   if(e.type==='patch')return {...state,...e.value}
+  if(e.type==='start_open'){
+    const prev=state[e.tab]
+    return {...state,opening:true,...(prev.loadingRows?{[e.tab]:{}}:{})}
+  }
   if(e.type==='view'){
     const prev=state[e.tab]
     if(e.continuation){
       if(prev.openSeq!==e.openSeq||!prev.view||!sameRef(prev.view.projection_ref,e.view.projection_ref))return state
-      return {...state,tab:e.tab,[e.tab]:{...prev,view:e.view,loadingRows:e.loadingRows},opening:false,error:'',live:false,recovered:undefined}
+      return {...state,tab:e.tab,[e.tab]:{...prev,view:e.view,loadingRows:e.loadingRows},opening:false,live:false,recovered:undefined}
     }
     return {...state,tab:e.tab,[e.tab]:{view:e.view,openSeq:e.openSeq,loadingRows:e.loadingRows},opening:false,error:'',live:false,recovered:undefined}
   }
@@ -153,7 +158,7 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     const live=()=>alive()&&openId.current===query
     const tab=tabFor(item)
     let showedPartial=false
-    patch({opening:true})
+    dispatch({type:'start_open',generation:gen,tab})
     try{
       const view=await readView(gen,item,attempt,live,(partialView,loadingMore)=>{
         if(!live())return
@@ -227,8 +232,14 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
       if(alive()&&query===ticket.current&&sameKey(key,detail.row.key))
         dispatch({type:'detail',generation:gen,tab,openSeq:openScope,key,detail})
     }catch(e){
-      if(alive()&&query===ticket.current)
-        dispatch({type:'detail_error',generation:gen,tab,openSeq:openScope,key,error:message(e)})
+      if(alive()&&query===ticket.current){
+        if((e instanceof StudyError&&e.issue.code==='evidence_invalid')||String(e).includes('证据损坏')){
+          openId.current++
+          dispatch({type:'clear_view',generation:gen,tab,openSeq:openScope,error:message(e)})
+        }else{
+          dispatch({type:'detail_error',generation:gen,tab,openSeq:openScope,key,error:message(e)})
+        }
+      }
     }
   }
   function accept(f:Flight,next:Snap){

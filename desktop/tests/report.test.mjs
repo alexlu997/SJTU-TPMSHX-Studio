@@ -238,6 +238,21 @@ test('useReport blocks stale send after choice failure and preserves drafts and 
     assert.equal(sends.length,0,'cross-provider failure must not send with old provider')
     assert.match(flowRef.error,/切换服务失败/)
 
+    // P7-FE-01 Case 3b: deleting an unrelated provider, refreshing report, or switching thread must NOT unlock a failed choice or hide choiceError.
+    await React.act(async()=>{flowRef.update({...persisted,services:persisted.services.filter(p=>p.service.provider_id!=='custom-c')},false)})
+    await React.act(async()=>{await flowRef.send('hello',[],false)})
+    assert.equal(sends.length,0,'unrelated settings update must not clear failed choice lock')
+    assert.match(flowRef.error,/切换服务失败/)
+    await React.act(async()=>{await flowRef.act('open',threadA)})
+    assert.match(flowRef.error,/切换服务失败/,'refreshing report must keep choiceError visible')
+    await React.act(async()=>{await flowRef.send('hello',[],false)})
+    assert.equal(sends.length,0,'refresh must not unlock failed choice')
+    await React.act(async()=>{await flowRef.act('open',threadB)})
+    assert.match(flowRef.error,/切换服务失败/,'switching report must keep choiceError visible')
+    await React.act(async()=>{await flowRef.send('hello',[],false)})
+    assert.equal(sends.length,0,'thread switch must not unlock failed choice')
+    await React.act(async()=>{await flowRef.act('open',threadA)})
+
     // P7-FE-01 Case 4: consecutive successful saves then send uses final Max; confirmChoice clears failure.
     saveHandler=async service=>{
       persisted={...persisted,active:service.provider_id,services:persisted.services.map(p=>p.service.provider_id===service.provider_id?{...p,service}:p)}

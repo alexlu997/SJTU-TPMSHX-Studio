@@ -11,7 +11,7 @@ export type SettingsTab='models'|'memory'|'compute'
 type Props={
   shape?:number[]
   data?:Data
-  update:(p:Data)=>void
+  update:(p:Data,confirm?:boolean)=>void
   initialTab?:SettingsTab
   memory?:MemoryView
   appBusy?:boolean
@@ -199,7 +199,8 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
     clear()
     try{
       const next=await pending
-      update(next)
+      const confirms=remove==='key'?s.provider_id===next.active:remove?remove===data.active:s.provider_id===next.active
+      update(next,confirms)
       if(!remove){ask(undefined);proceed();return}
       choose(next.services.find(p=>p.service.provider_id===next.active)!.service)
     }catch(e){ask(undefined);fail(String(e))}finally{wait(false);confirm('')}
@@ -217,7 +218,7 @@ function ModelsPanel({ref,data,update,close}:Panel&{data:Data;update:Props['upda
         const pending=settings({kind:'save',service:s,delete_key:false},secret.current?.value||undefined)
         clear()
         const next=await pending
-        update(next)
+        update(next,id===next.active)
         persisted=true
         const savedService=next.services.find(p=>p.service.provider_id===id)!.service
         activeModels=savedService.models

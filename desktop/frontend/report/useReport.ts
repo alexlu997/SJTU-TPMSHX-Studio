@@ -32,9 +32,13 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   const chooseInFlight=useRef<Promise<boolean>|null>(null)
   const flushingChoice=useRef(false)
   const effortHandleRef=useRef<{flush:()=>Promise<boolean>|undefined;pending:()=>boolean}|undefined>(undefined)
-  function update(next?:Settings){
+  const [choiceError,setChoiceError]=useState('')
+  function update(next?:Settings,confirm=false){
     confirmedSettings.current=next
-    choiceState.current={seq:++chooseSeq.current,status:'ok'}
+    if(confirm||!next){
+      choiceState.current={seq:++chooseSeq.current,status:'ok'}
+      setChoiceError('')
+    }
     activeProviderRef.current=next?.active
     serviceRef.current=next?.services.find(p=>p.service.provider_id===next.active)?.service
     setData(next)
@@ -42,7 +46,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   function confirmChoice(){
     if(choiceState.current.status==='failed'){
       choiceState.current={seq:chooseSeq.current,status:'ok'}
-      fail('')
+      setChoiceError('')
     }
   }
   function registerEffortFlush(handle?:{flush:()=>Promise<boolean>|undefined;pending:()=>boolean}){
@@ -300,7 +304,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   useEffect(()=>{
     let live=true
     if(generation){
-      void settings().then(v=>{if(live)update(v)}).catch(e=>{if(live)fail(String(e))})
+      void settings().then(v=>{if(live)update(v,true)}).catch(e=>{if(live)fail(String(e))})
       void invoke<MemoryView>('report_memory_read').then(v=>{
         if(!live)return
         setMemory(v)
@@ -309,8 +313,8 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       void act('list')
     }
     return ()=>{
-      live=false;update(undefined)
-      chooseSeq.current++;choiceState.current={seq:chooseSeq.current,status:'ok'};chooseInFlight.current=null;effortHandleRef.current=undefined;flushingChoice.current=false
+      live=false;update(undefined,true)
+      chooseSeq.current++;choiceState.current={seq:chooseSeq.current,status:'ok'};chooseInFlight.current=null;effortHandleRef.current=undefined;flushingChoice.current=false;setChoiceError('')
       ++count.current;active.current=false;pendingSweepRefresh.current=undefined;sweepRefreshing.current=false;docIdRef.current=undefined;targetDocIdRef.current=undefined;sweepSeqRef.current=undefined
       if(request.current)void invoke('report_abort',{requestId:request.current})
       revision.current='';setTrace(undefined);request.current='';cache(new Map());cacheSweep(new Map());setSweepRuntime(undefined);setSweepTick(0);lock(false);show(undefined);open(undefined);setContextStats(undefined);setMemory(undefined);setMemoryWarning('')
@@ -425,7 +429,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   }
   function choose(service:Service):Promise<boolean>{
     if((active.current&&!flushingChoice.current)||!generation)return Promise.resolve(false)
-    fail('')
+    setChoiceError('')
     const seq=++chooseSeq.current,gen=generation
     choiceState.current={seq,status:'pending'}
     serviceRef.current=service
@@ -439,6 +443,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
         confirmedSettings.current=next
         if(seq===chooseSeq.current){
           choiceState.current={seq,status:'ok'}
+          setChoiceError('')
           activeProviderRef.current=next.active
           serviceRef.current=next.services.find(p=>p.service.provider_id===next.active)?.service
           setData(next)
@@ -462,7 +467,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
             serviceRef.current=rollback.services.find(p=>p.service.provider_id===rollback.active)?.service
             setData(rollback)
           }
-          fail(String(e))
+          setChoiceError(String(e))
         }
         return false
       }finally{
@@ -538,6 +543,6 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     finally{finish(n)}
   }
   const [toggleTrace]=useState(()=>()=>setTrace(prev=>prev&&{...prev,open:!prev.open}))
-  return {trace,toggleTrace,analyze,dismissSweep,draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,sweepCard,sweepRuntime,sweepBusy,sweepTick,stream,compacting,busy,error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,approveSweep,stopSweep,edit,stop,choose,confirmChoice,registerEffortFlush}
+  return {trace,toggleTrace,analyze,dismissSweep,draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,sweepCard,sweepRuntime,sweepBusy,sweepTick,stream,compacting,busy,error:choiceError||error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,approveSweep,stopSweep,edit,stop,choose,confirmChoice,registerEffortFlush}
 }
 export type Flow=ReturnType<typeof useReport>
