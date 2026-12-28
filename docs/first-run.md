@@ -1,6 +1,6 @@
 # Run TM1 from source
 
-Full computation and the GUI support macOS arm64 (Python 3.13) and Windows x64 (Python 3.12 or 3.13, Visual Studio 2026 / toolset `v145`). Linux x86_64 supports independent result evaluation (`_tm1_result`).
+Full computation targets Windows x64 (Python 3.13 primary; Python 3.12 verified in release CI, Visual Studio 2026 / toolset `v145`); the Tauri desktop studio (`desktop/` / `TM1.exe`) runs on Windows x64. Linux x86_64 supports independent result evaluation (`_tm1_result`), and macOS arm64 remains available as an opt-in manual CI target.
 
 ## 1. Create the Python environment
 
@@ -17,7 +17,8 @@ For Bayesian optimization, install the platform BO lock (`engineering/requiremen
 ## 2. Build and publish native libraries
 
 ```bash
-python engineering/scripts/build_native_dependencies.py build --publish
+python engineering/scripts/build_native_dependencies.py fetch
+python engineering/scripts/build_native_dependencies.py publish --component all
 python engineering/scripts/build_native_dependencies.py verify-published
 ```
 
@@ -30,7 +31,7 @@ In a linked worktree without local builds, point to the primary checkout's libra
 ## 3. CLI and Python stage API
 
 ```bash
-python main.py                                    # Launch GUI
+python main.py                                    # Show CLI / worker usage (launch TM1.exe for desktop studio)
 python main.py summary examples/cases/air_2d.json --dry-run
 python main.py run examples/cases/air_2d.json -o .cache/air_2d
 python main.py design examples/cases/design_case.json -o .cache/design

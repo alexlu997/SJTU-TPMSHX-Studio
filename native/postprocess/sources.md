@@ -53,7 +53,7 @@ The source distributions also retain the CMake project, export lists, headers an
 
 ## Python interface and ownership
 
-The nanobind extension exports `PyInit__tm1_result` and reports `INTERFACE_VERSION = 3`.
+The nanobind extension exports `PyInit__tm1_result` and reports `INTERFACE_VERSION = 3` (`A1_INTERFACE_VERSION = 1`).
 `src/tm1/cpp_interface/extensions.py` loads it on the first result calculation. The loader records the path,
 SHA-256 and a matching build record when present. Byte-identical copies share the loaded module.
 Use a new process to select a different build.
@@ -93,4 +93,4 @@ Frozen applications use their `native/` directory.
 Rebuild and restart the process after a C++ change.
 
 Local builds, platform CI, original numerical comparisons, desktop operation and experimental validation are separate evidence.
-See [implementation and retirement scope](https://github.com/alexlu997/SJTU-TPMSHX-TM1/blob/main/docs/cpp-migration.md#cpp-core-scope).
+See [capabilities and open work](../../docs/capabilities.md).

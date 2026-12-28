@@ -2,15 +2,16 @@
 
 Use this kit for local verification only. Do not redistribute it or use its results for design decisions. It requires WebView2 and a writable local user workspace. Use WebGL 2 for 3D views. The solver works offline.
 
-## Reports and calculation
+## Reports, workbench, and study
 
-Start in 报告. Select 工作台 for local calculation. The workbench uses no model tokens.
+Start in `报告`. Switch to `工作台` for single-case simulation or `研究` for Quick Design, Bayesian optimization, and nTop reverse modeling. Workbench and Study runs use no model tokens.
 
-- Select 连接模型. Choose OpenAI, DeepSeek or a trusted HTTPS service. Enter the key in the password field. The host saves it with Windows DPAPI for this account and endpoint. Use a separate key for each custom address. Deletion moves ciphertext to the Recycle Bin and does not revoke the key at the provider.
-- Save the service before you select 获取可用模型. Only this action and sending a message start provider requests. The provider can receive your text, report context and selected facts. Keep keys out of messages. AI text is unverified.
-- Check the proposed inputs before you select 开始计算. 自动求解 applies only to small air or water cases with no preflight warnings. 停止生成 ends a model request. Use 停止计算 to cancel the solver.
-- Reports use plain UTF-8 event logs under `v1/threads/<uuid>/thread.jsonl`. Each event links to the previous SHA-256 digest. This detects damage. It does not authenticate edits by a local user. `v1/threads.sqlite3` indexes the logs separately from run history. Hide a report to keep it in the list of hidden reports. Clear it to move its folder to the Windows Recycle Bin. Neither action changes solver results.
-- Use the offline commands below. Run `"$PY" -B -m pytest ../tests/python/worker/test_thread_index.py` from desktop. After staging, run `"$PY" -B tests/report_flow.py` with the same kit tag and output directory. Use fake credentials in an isolated lab only.
+- Desktop runs use the `desktop_hx_v1` experimental resistance policy and attach `CalibrationEvidence/v1` provenance. Without an approved campaign index, runs disclose extrapolation honestly instead of claiming measured calibration. Legacy `cfd_smooth` archives remain read-only on reload.
+- In `报告`, select `连接模型` to configure OpenAI, DeepSeek, or a trusted HTTPS endpoint (keys are encrypted per account/endpoint with Windows DPAPI; deletion moves ciphertext to the Windows Recycle Bin and does not revoke the key at the provider). Compare completed runs with H30 engineering metrics (`h_A`, `h_v`, `Nu`, `Re`, `f_D`, `f_F`, `LMTD`, `UA`, `U`, `NTU`, `effectiveness`), baseline-relative `PEC`, and verified parameter sweeps.
+- Open unified settings (`Ctrl+,`) to configure model providers, report preferences, and compute resources (up to 64 CPU threads; resumed runs inherit their original thread setting).
+- Check proposed inputs before clicking `开始计算`. `自动求解` applies only to small air or water cases with no preflight warnings. `停止生成` ends a model request; `停止计算` cancels the solver.
+- Reports store plain UTF-8 hash-chained logs under `v1/threads/<uuid>/thread.jsonl` indexed by `v1/threads.sqlite3`. Hiding or clearing a report (to the Windows Recycle Bin) never modifies solver results.
+- Run offline checks from `desktop/`: `"$PY" -B -m pytest ../tests/python/worker/test_thread_index.py` and `"$PY" -B tests/report_flow.py` after staging. Use fake credentials in an isolated lab only.
 
 ## Offline report export
 
@@ -20,24 +21,23 @@ Select 导出报告 in the active report. No model key is necessary. Select the 
 - Markdown includes text and tables. Select 嵌入 PNG to include images. Some readers block these images.
 - Use a new local file name outside the application and workspace folders. The limit is 4 MiB for plain Markdown and 32 MiB for HTML or Markdown with images.
 
-## Workbench
+## Workbench and Study
 
-- The viewer displays temperature, pressure and speed. Select the A, B or solid domain in 3D. Use probes, cuts and optional velocity arrows.
-- The editor changes a uniform single case. Import and export SI JSON. Imported grid counts stay fixed until you request a new grid. The native models include sCO₂ and CO₂.
-- Run history keeps submitted runs on this PC. You can reopen results, hide or restore rows, and load parameters into a separate draft.
+- **Workbench (`工作台`)**: edits uniform single cases, imports/exports SI JSON, runs 2D/3D simulations for air, water, sCO₂, and CO₂, and visualizes temperature, pressure, and speed in 2D slices or 3D exterior / `normal_offset_v2` lattice / clipped views with probes and optional velocity arrows. Run history persists locally, supports read-only reload, hide/restore, pause/resume, and copy-to-draft.
+- **Study (`研究`)**: supports Quick Design screening and `full_3d` verification, Parametric BO and Continuous graded-field BO (`spline_gradient_v1` smoothness constraint, offline CPU BoTorch or explicit Sobol), layered Pareto plots, locked 3D study lattice previews (`geometry.export_study_mesh`), and atomic nTop reverse-modeling package exports (7-file v1 and 14/15-file Route 2 `phase_v2` with chunked QC v2 and explicit `warning_sha256` confirmation).
 
-## Migration boundary
+## Architecture layout
 
-Phase 1 imports 42 UTF-8 files from the 44-file Phase 0 source list. It excludes the reference packer `pack.py` and the one-time Rust downloader `bootstrap.py`. It does not import dependencies, generated icons, builds, installers, sandboxes, reports or runs. The Qt application and the engine stay in the repository outside `desktop/`.
+Legacy PySide6/Qt GUI code is retired; `desktop/` is the sole desktop studio.
 
-- `frontend/` contains the React and Three.js views. `src-tauri/` contains the Windows host. The host embeds `fixtures/shanghai.json` and reads the Air cases from the engine.
-- `scripts/` sets up the local environment and creates icons. `packaging/` stages the engine and builds the NSIS installer.
-- `tests/` contains the engine, installed-runtime and WebView checks. `geometry.test.mjs` replaces `test_geometry.mjs`.
+- `frontend/` contains the React, Three.js/WebGL2, report, workbench, and study views. `src-tauri/` contains the Windows Rust host and AI harness. The host embeds `fixtures/templates.json` (four Air/Shanghai 2D and 3D presets).
+- `scripts/` sets up the local environment, generates icons, and refreshes embedded templates (`scripts/templates.py`). `packaging/` stages the base or CPU-BO engine (`TM1_BO_SITE_PACKAGES`) and builds portable/NSIS kits.
+- `tests/` contains the Node unit suite (`tests/*.test.mjs`), simulated-IPC Chrome layout check (`tests/fixtures/study_v1/browser.mjs`), Python engine/study tests (`test_engine.py`, `study_flow.py`), and portable/installed WebView2 verifiers (`verify_kit.py`, etc.).
 - [Third-party notices](THIRD_PARTY_NOTICES.md) distinguish build tools from runtime components and system prerequisites.
 
 ## Build and test
 
-Use Git Bash in `desktop/`. Install Node 22, pnpm 10.34.10, Python 3.13, stable Rust with rustfmt, MSVC and the Windows SDK. For offline use, set `TM1_DESKTOP_TOOLS_DIR` to an existing absolute Windows path before you source `scripts/env.sh`. Its default is `desktop/tools`. The script uses `rust/bin`, `node_modules/.bin`, `cargo` and `pnpm-store` there. Set `CARGO_HOME` separately to use another Cargo cache. Do not copy a toolchain into the source tree.
+Use Git Bash or PowerShell in `desktop/`. Install Node 22, pnpm 10.34.10, Python 3.13, stable Rust with rustfmt, MSVC, and the Windows SDK. For offline use, set `TM1_DESKTOP_TOOLS_DIR` to an existing absolute Windows path before you source `scripts/env.sh`. Its default is `desktop/tools`. The script uses `rust/bin`, `node_modules/.bin`, `cargo`, and `pnpm-store` there. Set `CARGO_HOME` separately to use another Cargo cache. Do not copy a toolchain into the source tree.
 
 Development mode uses the parent checkout (`TM1_ROOT`). The shell script finds the primary checkout through Git. It reads line 1 of `.venv-path` there and selects `native/lib/windows-x64` there. Set `TM1_PYTHON` and `TM1_NATIVE_DIR` to override those paths. Use absolute Windows paths. Install the project test dependencies in that environment. Without the script, the development host looks for `.venv-path` and published libraries in `TM1_ROOT`.
 
@@ -47,23 +47,24 @@ source scripts/env.sh
 "$PY" scripts/make_icons.py
 pnpm install --offline --frozen-lockfile
 pnpm run build
-node --test tests/geometry.test.mjs
+node --experimental-strip-types --test tests/*.test.mjs
+node tests/fixtures/study_v1/browser.mjs
 (
   cd src-tauri
   cargo fmt --check
   cargo test --locked --offline
   cargo check --locked --offline --features portable
-  cargo test --locked --offline real_engine -- --ignored
+  cargo test --locked --offline real_engine -- --ignored --test-threads=1
   cargo build --locked --offline --release --features portable
 )
-(cd .. && "$PY" -m ruff check . && "$PY" -m pytest -q desktop/tests/test_engine.py)
+(cd .. && "$PY" -m ruff check . && "$PY" -m pytest -q desktop/tests/test_engine.py desktop/tests/study_flow.py)
 ```
 
-Omit `--offline` for an empty dependency cache. The Desktop CI job builds the frontend, runs the Node and Rust unit tests, checks the portable feature and runs Ruff. It does not need a Python engine environment, published libraries or packaging tools. The ignored `real_engine` test and the Python integration tests need all four published libraries. The debug host requires a marked test lab. Use the portable checks below for a full launch.
+Omit `--offline` for an empty dependency cache. The Desktop CI job builds the frontend, runs all Node unit tests (`tests/*.test.mjs`), checks Rust formatting, runs Rust unit tests, and checks the `portable` feature. It does not need a Python engine environment, published libraries, or packaging tools. The ignored Rust integration tests (`--ignored`) and Python engine/study tests require all four published native libraries. Use the portable checks below for a full WebView2 launch.
 
 ## Build and verify a local kit
 
-Build the portable release first. It uses only the adjacent `engine/` directory for its Worker, interpreter and libraries. Supply the Windows x64 CPython 3.13.12 embedded archive as `python.zip` in the tools directory. The script verifies its SHA-256. The host environment supplies NumPy, h5py, PyYAML and their distribution metadata. The script finds the x64 CRT in Visual Studio and NSIS in `tools/nsis/`, on PATH or in Program Files. Set `TM1_VC_CRT_DIR` to the directory that contains the runtime DLLs and `TM1_MAKENSIS` to the compiler executable to override discovery.
+Build the portable release first (`cargo build --release --features portable`). It uses only the adjacent `engine/` directory for its Worker, interpreter, and libraries. Supply the Windows x64 CPython 3.13.12 embedded archive as `python.zip` in the tools directory. The script verifies its SHA-256. The host environment supplies NumPy, SciPy, h5py, PyYAML, and their distribution metadata; set `TM1_BO_SITE_PACKAGES` to stage a CPU-BO kit with locked PyTorch/BoTorch wheels. The script finds the x64 CRT in Visual Studio and NSIS in `tools/nsis/`, on PATH, or in Program Files. Set `TM1_VC_CRT_DIR` to the directory that contains the runtime DLLs and `TM1_MAKENSIS` to the compiler executable to override discovery.
 
 ```sh
 export TM1_SOURCE_REVISION=$(git -C "$TM1_ROOT" rev-parse HEAD)
@@ -72,7 +73,7 @@ export TM1_DESKTOP_TAG=local-1
 "$PY" tests/verify_kit.py
 ```
 
-The packer requires `TM1_SOURCE_REVISION` to match the full commit ID of HEAD. It checks the tracked Worker sources against that commit. `engine-commit.txt` records this checkout, not the native builds. `native-hashes.json` records the verified native commits, interfaces and SHA-256 values. Each published manifest must match its component, platform, digest and pinned commit and have no source changes. Geometry uses `af2d01ac` (interface 5). Preparation (5), solver (3) and result (3) use `33d72a0e`. The embedded interpreter loads all four modules and checks the geometry surface entry point.
+The packer requires `TM1_SOURCE_REVISION` to match the full commit ID of HEAD. It checks the tracked Worker sources against that commit. `engine-commit.txt` records this checkout, not the native builds. `native-hashes.json` records the verified native commits, interfaces, and SHA-256 values. Each published manifest must match its component, platform, digest, and pinned commit (`BASE_NATIVE` in `packaging/stage.py`, currently `db7d30ee`: geometry interface 5 / `PHASE_INTERFACE_VERSION = 2`, preparation interface 5, solver interface 3, result interface 3, each with `A1_INTERFACE_VERSION = 1`) and have no source changes. The embedded interpreter loads all four modules and verifies the geometry and calibration interfaces.
 
 The output directory is `TM1_DESKTOP_OUT/TM1_DESKTOP_TAG` (default `desktop/tmp/kits/local`). Choose a new tag or output root for each build. Keep the same settings for verification. The packer refuses to overwrite a prior build. It creates `stage/` and `TM1-Next-<tag>-x64.exe`. The verifier installs into `sandbox/` under a name with spaces and Chinese characters. It compares every installed file with the stage before launch, restricts PATH to System32, runs a hidden WebView2 self-check and probes the embedded interpreter. Read `reports/verification.md`, `reports/inventory.json` and `reports/embedded.json` under the output directory.
 

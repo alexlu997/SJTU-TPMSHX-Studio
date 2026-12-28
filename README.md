@@ -1,6 +1,6 @@
 # SJTU-TPMSHX-Studio
 
-SJTU-TPMSHX-Studio combines the TM1 C++/Python TPMS heat exchanger solver with the Tauri desktop workbench and deterministic AI report harness (`desktop/`). C++ performs the numerical calculations; Python provides the worker, CLI, and application APIs; Rust and React provide the desktop studio.
+SJTU-TPMSHX-Studio combines the TM1 C++/Python TPMS heat exchanger solver with the Tauri desktop workbench, study/optimization suite, and deterministic AI report harness (`desktop/`). C++ performs the numerical calculations (including experimental resistance calibration `desktop_hx_v1`, H30 engineering metrics, and Route 2 3D graded `L`/`t` Poisson phase & lattice QC); Python provides the worker, CLI, Bayesian optimization, and nTop reverse-modeling APIs; Rust and React provide the Windows x64 desktop studio.
 
 ## Computation layout
 

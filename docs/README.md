@@ -4,7 +4,7 @@
 - [Desktop studio & harness](../desktop/README.md) — Tauri + React workbench, 2D/3D visualization, AI reports, optimization, and nTop export.
 - [Architecture](architecture.md) — three public stages, four native images, and Python/C++ layer boundaries.
 - [API contracts](api-contracts.md) — stable stateless JSON API (`tm1.api`), JSON Schemas, units, and MCP/agent integration.
-- Desktop/Worker binary and geometry contracts — [01 Grid preview](desktop-contracts/01-grid-preview.md), [02 Field block](desktop-contracts/02-field-block.md), and [03 Surface mesh](desktop-contracts/03-surface-mesh.md).
+- Desktop/Worker binary and geometry contracts — [01 Grid preview](desktop-contracts/01-grid-preview.md), [02 Field block](desktop-contracts/02-field-block.md), [03 Surface mesh](desktop-contracts/03-surface-mesh.md), and [04 Field group](desktop-contracts/04-field-group.md).
 - [Native stages](native-stages.md) — nanobind extension interfaces and ABI rules.
 - [Unified solver](unified-solver.md) — steady single-phase SIMPLE, model-h, temperature, and T-SOU formulation.
 - [Numerical contracts](numerical-contracts.md) — grids, applicability bounds, qualification, multi-fidelity design, and physical invariants.

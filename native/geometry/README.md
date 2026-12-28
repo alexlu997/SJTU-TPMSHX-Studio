@@ -58,10 +58,10 @@ A changed geometry extension keeps its previous image and metadata under `previo
 Geometry-only publication does not replace solver or run-state files.
 The runtime loader override is `TPMSHX_GEOMETRY_EXTENSION`. Each process loads one geometry build.
 The C++ geometry interfaces need only this geometry target.
-Python `tpms_geometry.compute_geometry` and the GUI prewarm use the scalar cache in the preparation library.
+Python `tpms_geometry.compute_geometry` and case preparation use the scalar cache in the preparation library.
 Publish preparation for those calls, or set `TPMSHX_PREPARATION_EXTENSION` to its build output.
-Desktop packaging uses a separate prebuilt input, `TPMSHX_NATIVE_GEOMETRY_EXTENSION`.
-It places geometry beside the solver and preparation libraries and the result extension in the bundle's `native/` directory.
+Desktop packaging verifies the four published libraries under `native/lib/windows-x64`
+and copies them into the staged `engine/native/lib/windows-x64/` directory.
 Rebuild each affected image after changing C/C++ source or compiled model data. Then restart the process.
 
 ## Grid and design-field rules
@@ -106,11 +106,11 @@ Each query selects each table's arithmetic path from its current dtype, byte ord
 Returned arrays do not borrow native temporary storage.
 
 See [field sources and local changes](fields-sources.md) for algorithms, fusion rules and license duties.
-The separate [preparation core](https://github.com/alexlu997/SJTU-TPMSHX-TM1/blob/main/docs/cpp-migration.md#native-preparation-core) calculates properties, DF and preparation values.
-It uses preparation interface 3 and its own error mapping.
-The independent [result core](https://github.com/alexlu997/SJTU-TPMSHX-TM1/blob/main/docs/cpp-migration.md#native-result-core) calculates metrics, balances, zone statistics and numerical checks.
-It uses result interface 3 and does not link geometry.
-See [scope and delivery records](https://github.com/alexlu997/SJTU-TPMSHX-TM1/blob/main/docs/cpp-migration.md#cpp-core-scope).
+The separate [preparation core](../preprocess/sources.md) calculates properties, DF and preparation values.
+It uses preparation interface 5 (`A1_INTERFACE_VERSION = 1`) and its own error mapping.
+The independent [result core](../postprocess/sources.md) calculates metrics, balances, zone statistics and numerical checks.
+It uses result interface 3 (`A1_INTERFACE_VERSION = 1`) and does not link geometry.
+See [native stage interfaces](../../docs/native-stages.md) and [capabilities](../../docs/capabilities.md).
 Desktop operation and experimental validation remain separate checks.
 
 ## Upstream sources
