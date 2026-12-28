@@ -242,9 +242,17 @@ def test_file_submit_is_cancelled_at_first_route_boundary(tmp_path):
 def test_killed_worker_and_child_recover_through_the_lock(tmp_path):
     with _probed(tmp_path, 'progress') as (store, original, job, directory):
         wait_file(directory / 'progress-sent')
+        # Kill the real child interpreter as well as the Windows venv launcher stub before cleanup touches gates.
+        child_pid = int((directory / 'progress-sent').read_text(encoding='utf-8'))
         original.process.kill()
         original.process.wait(timeout=60)
-        os.kill(job['child_pid'], signal.SIGTERM)
+        pids = list(dict.fromkeys((child_pid, job['child_pid'])))
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL if os.name != 'nt' else signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        _wait_exited(pids, 30, lambda: f'killed child processes still running: {[p for p in pids if _running(p)]}')
     with worker(store) as replacement:
         state = replacement.wait_state(job['job_id'], TERMINAL)
         assert state['state'] == 'failed' and state['error']['code'] == 'worker.child_crashed'

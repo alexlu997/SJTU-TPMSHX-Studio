@@ -67,7 +67,9 @@ def child(mode, directory):
                    checkpoint_interval_s=args.get('checkpoint_interval_s')))
         if mode == 'progress':
             context.emit('progress', {'percent': 20})
-            (directory / 'progress-sent').touch()
+            marker = directory / 'progress-sent.tmp'
+            marker.write_text(str(os.getpid()), encoding='utf-8')
+            marker.replace(directory / 'progress-sent')
             wait_file(directory / 'continue-progress')
             context.emit('iteration', {'label': 'after parent exit'})
         deadline = monotonic() + 60
