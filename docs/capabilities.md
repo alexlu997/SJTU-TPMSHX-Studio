@@ -33,7 +33,7 @@ A local kernel integration does not complete a full extension node or change its
 | Field loading, visualization, and reports | HDF5 loading, real per-field 2D/3D WebGL2 & VTK loading, offline metrics, AI report harness, and HTML/Markdown export. | Extended external format adapters need backend-specific acceptance. |
 | YAML/HDF5/VTK/JSON | Formal implementations, layered IO, independent-process checks, and minimal-environment consumer verification are complete. | Skips and test scopes stay recorded. External format extensions need backend-specific acceptance. |
 | Internal SI / schema_version | New persistent contracts use SI and schema versions. Previous leaf kernels have explicit mm adapters. | Full internal SI migration stays incomplete. X30 must migrate and verify each item. |
-| pybind11, or C API where needed | Full 2D, full 3D, and Quick Design use nanobind extensions: `_tm1_geometry` interface 5 (`PHASE_INTERFACE_VERSION = 2`), `_tm1_preparation` interface 5 (`A1_INTERFACE_VERSION = 1`), `_tm1_solver` interface 3 (`A1_INTERFACE_VERSION = 1`), and `_tm1_result` interface 3 (`A1_INTERFACE_VERSION = 1`). | Libraries, headers, and adapters must match. No pybind11 or unlisted capability is claimed. |
+| pybind11, or C API where needed | Full 2D, full 3D, and Quick Design use the four nanobind extensions (`_tm1_geometry`, `_tm1_preparation`, `_tm1_solver`, `_tm1_result`); see [native stage interfaces](native-stages.md) for active ABI and capability versions. | Libraries, headers, and adapters must match. No pybind11 or unlisted capability is claimed. |
 | Optimization changes only public design/homogenized fields | Supported Case design fields are inputs. Private matrices are not modified. | Broader tensors or arbitrary 3D fields need actual model support first. |
 | First-stage gradient/adjoint reservation only | Unimplemented states are explicit. No invented gradients. | The original stage limit stays. Adjoint support is not claimed. |
 | Extensible DOE/GA/PSO/NSGA-II/Bayesian/gradient/surrogate methods | Existing optimization applications use public APIs. | Unimplemented algorithms stay unsupported. Extensibility is a scope statement. |
@@ -41,7 +41,7 @@ A local kernel integration does not complete a full extension node or change its
 
 H30 core engineering metrics shipped in v0.2.0 (`_tm1_result` and report comparisons); undefined quantities return explicit status reasons without invented values. X10/X11, X20/X21/X22, X30, and Z10 track remaining extension work. Completion of M-A architecture does not show full V0.1 acceptance.
 
-## Desktop v0.3.0
+## Desktop
 
 | Area | Supported scope | Limit |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ H30 core engineering metrics shipped in v0.2.0 (`_tm1_result` and report compari
 | Quick Design and optimization | Quick screening, selected verification, full 3D templates, parametric search and continuous spline gradient limits. | Verification needs one drag basis per screening study. If CPU BO is unavailable, select Sobol explicitly. An exploration recommendation does not establish formal eligibility. |
 | Geometry and nTop | [Locked 3D geometry](desktop-contracts/03-surface-mesh.md), a 14-file phase package and an optional sampled implicit field. | The locked mesh has no thermal field. Geometry screening cannot establish full coverage, manifold sealing or manufacturing acceptance. |
 
-See the [desktop protocol](api-contracts.md#desktop-v030) and [verification procedure](verification.md#desktop-v030).
+See the [desktop protocol](api-contracts.md#desktop) and [verification procedure](verification.md#desktop).
 
 ## Open nodes
 

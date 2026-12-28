@@ -1,21 +1,120 @@
-"""Unit tests for fast CI path classification and JUnit zero-skip verification."""
+"""Unit tests for fast CI path classification, JUnit verification, and repository hygiene checks."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
-from engineering.scripts.ci_classify import check_test_hygiene, classify_paths, verify_junit
+from engineering.scripts.ci_classify import (
+    check_abi_parity,
+    check_manifest_paths,
+    check_markdown_links,
+    check_repo_hygiene,
+    check_test_hygiene,
+    check_version_parity,
+    classify_paths,
+    verify_junit,
+)
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
+
+
+def _make_version_repo(root: Path, *, py_ver: str = '0.3.0', desktop_ver: str = '0.3.0') -> None:
+    _write(root / 'src/tm1/_version.py', f'__version__ = "{py_ver}"\n')
+    _write(
+        root / 'pyproject.toml',
+        '[project]\nname = "tm1"\ndynamic = ["version"]\n\n'
+        '[tool.setuptools.dynamic]\nversion = { attr = "tm1._version.__version__" }\n',
+    )
+    _write(root / 'desktop/package.json', json.dumps({'name': 'tm1-next', 'version': desktop_ver}))
+    _write(
+        root / 'desktop/src-tauri/tauri.conf.json',
+        json.dumps({'productName': 'TM1 Next', 'version': desktop_ver}),
+    )
+    _write(
+        root / 'desktop/src-tauri/Cargo.toml',
+        f'[package]\nname = "tm1-next"\nversion = "{desktop_ver}"\n',
+    )
+    _write(
+        root / 'desktop/src-tauri/Cargo.lock',
+        'version = 4\n\n'
+        '[[package]]\nname = "third-party"\nversion = "0.3.0"\nsource = "registry+https://example.invalid"\n\n'
+        f'[[package]]\nname = "tm1-next"\nversion = "{desktop_ver}"\n',
+    )
+
+
+def _make_abi_repo(root: Path) -> None:
+    _write(
+        root / 'src/tm1/cpp_interface/extensions.py',
+        "_VERSIONS = {'result': 3, 'geometry': 5, 'preparation': 5, 'solver': 3}\n"
+        'A1_INTERFACE_VERSION = 1\n'
+        'PHASE_INTERFACE_VERSION = 2\n',
+    )
+    cpp_specs = {
+        'geometry': 'module.attr("PHASE_INTERFACE_VERSION") = 2;\nmodule.attr("INTERFACE_VERSION") = 5;\n',
+        'preparation': 'module.attr("A1_INTERFACE_VERSION") = 1;\nmodule.attr("INTERFACE_VERSION") = 5;\n',
+        'solver': 'module.attr("A1_INTERFACE_VERSION") = 1;\nmodule.attr("INTERFACE_VERSION") = 3;\n',
+        'result': 'module.attr("A1_INTERFACE_VERSION") = 1;\nmodule.attr("INTERFACE_VERSION") = 3;\n',
+    }
+    for stage, attrs in cpp_specs.items():
+        _write(
+            root / f'native/bindings/{stage}_module.cpp',
+            f'// module.attr("INTERFACE_VERSION") = 99;\n'
+            f'/* module.attr("A1_INTERFACE_VERSION") = 99; */\n'
+            f'void bind_{stage}(nb::module_& module) {{\n{attrs}}}\n'
+            f'NB_MODULE(_tm1_{stage}, module) {{}}\n',
+        )
+    stub_specs = {
+        'geometry': 'INTERFACE_VERSION: int = 5\nPHASE_INTERFACE_VERSION: int = 2\n',
+        'preparation': 'INTERFACE_VERSION: int = 5\nA1_INTERFACE_VERSION: int = 1\n',
+        'solver': 'INTERFACE_VERSION: int = 3\nA1_INTERFACE_VERSION: int = 1\n',
+        'result': 'INTERFACE_VERSION: int = 3\nA1_INTERFACE_VERSION: int = 1\n',
+    }
+    for stage, body in stub_specs.items():
+        _write(root / f'src/tm1/cpp_interface/_tm1_{stage}.pyi', body)
+    _write(
+        root / 'docs/native-stages.md',
+        '# Native stages\n\n```toml\n'
+        '_tm1_geometry = { INTERFACE_VERSION = 5, PHASE_INTERFACE_VERSION = 2 }\n'
+        '_tm1_preparation = { INTERFACE_VERSION = 5, A1_INTERFACE_VERSION = 1 }\n'
+        '_tm1_solver = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }\n'
+        '_tm1_result = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }\n'
+        '```\n',
+    )
 
 
 def test_docs_only_triggers_no_heavy_lanes():
-    flags = classify_paths(['README.md', 'docs/verification.md', 'AGENTS.md', 'desktop/README.md'])
+    flags = classify_paths([
+        'README.md',
+        'docs/verification.md',
+        'docs/native-stages.md',
+        'native/preprocess/sources.md',
+        'AGENTS.md',
+        'desktop/README.md',
+    ])
     assert flags == {
         'backend': False,
         'worker_extra': False,
         'frontend': False,
         'rust': False,
         'linux_postprocess': False,
+    }
+
+
+def test_docs_plus_native_binding_routes_backend_and_linux_only():
+    flags = classify_paths(['docs/native-stages.md', 'native/bindings/geometry_module.cpp'])
+    assert flags == {
+        'backend': True,
+        'worker_extra': False,
+        'frontend': False,
+        'rust': False,
+        'linux_postprocess': True,
     }
 
 
@@ -96,9 +195,14 @@ def test_verify_junit_enforces_min_tests_and_zero_skips(tmp_path):
         verify_junit(too_few, min_tests=1200)
 
 
-def test_check_test_hygiene_passes_on_repository_tests():
-    repo_tests = Path(__file__).resolve().parents[1]
-    assert check_test_hygiene(repo_tests) == []
+def test_check_repo_hygiene_passes_on_repository():
+    repo_root = Path(__file__).resolve().parents[3]
+    assert check_repo_hygiene(repo_root) == []
+    ver_line = (repo_root / 'src/tm1/_version.py').read_text(encoding='utf-8').strip()
+    ver = ver_line.split('=', 1)[1].strip().strip('"\'')
+    assert check_version_parity(repo_root, release_tag=f'v{ver}') == []
+    tag_issues = check_version_parity(repo_root, release_tag=f'v{ver}.99')
+    assert len(tag_issues) == 1 and 'release tag' in tag_issues[0]
 
 
 def test_check_test_hygiene_catches_unmarked_bo_and_postprocess_leak(tmp_path):
@@ -125,3 +229,204 @@ def test_check_test_hygiene_catches_unmarked_bo_and_postprocess_leak(tmp_path):
     assert any('test_bad_pp.py:2' in msg and 'tpms_phase' in msg for msg in issues)
     assert any('test_bad_bo.py:2' in msg and 'test_unmarked' in msg for msg in issues)
     assert not any('test_marked' in msg for msg in issues)
+
+
+def test_version_parity_rejects_desktop_001_lock_anomalies_and_tag_mismatch(tmp_path):
+    _make_version_repo(tmp_path, py_ver='0.3.0', desktop_ver='0.3.0')
+    assert check_version_parity(tmp_path, release_tag='v0.3.0') == []
+
+    # Old desktop 0.0.1 across all four desktop files is caught even when a third-party crate is 0.3.0.
+    _make_version_repo(tmp_path, py_ver='0.3.0', desktop_ver='0.0.1')
+    issues = check_version_parity(tmp_path, release_tag='v0.2.0')
+    assert any('desktop/package.json' in msg and '0.0.1' in msg for msg in issues)
+    assert any('desktop/src-tauri/tauri.conf.json' in msg and '0.0.1' in msg for msg in issues)
+    assert any('desktop/src-tauri/Cargo.toml' in msg and '0.0.1' in msg for msg in issues)
+    assert any('desktop/src-tauri/Cargo.lock' in msg and '0.0.1' in msg for msg in issues)
+    assert any('release tag' in msg and 'v0.2.0' in msg for msg in issues)
+
+    # Missing or duplicate local package entry in Cargo.lock fails explicitly.
+    _make_version_repo(tmp_path)
+    _write(
+        tmp_path / 'desktop/src-tauri/Cargo.lock',
+        'version = 4\n\n[[package]]\nname = "tm1-next"\nversion = "0.3.0"\nsource = "registry+https://example.invalid"\n',
+    )
+    assert any('expected 1 local package entry' in msg for msg in check_version_parity(tmp_path))
+
+    _write(
+        tmp_path / 'desktop/src-tauri/Cargo.lock',
+        'version = 4\n\n'
+        '[[package]]\nname = "tm1-next"\nversion = "0.3.0"\n\n'
+        '[[package]]\nname = "tm1-next"\nversion = "0.3.0"\n',
+    )
+    assert any('found 2' in msg for msg in check_version_parity(tmp_path))
+
+    # Static pyproject.toml version fails.
+    _make_version_repo(tmp_path)
+    _write(tmp_path / 'pyproject.toml', '[project]\nname = "tm1"\nversion = "0.3.0"\n')
+    pyproject_issues = check_version_parity(tmp_path)
+    assert any('static project.version' in msg for msg in pyproject_issues)
+    assert any('project.dynamic' in msg for msg in pyproject_issues)
+
+
+def test_abi_parity_allows_prose_reformatting_and_catches_all_drift_modes(tmp_path):
+    _make_abi_repo(tmp_path)
+    assert check_abi_parity(tmp_path) == []
+
+    # Reordering prose, headings, and TOML keys passes cleanly.
+    _write(
+        tmp_path / 'docs/native-stages.md',
+        '# Renamed heading\n\nSome prose mentioning 3/3/2/3 historically.\n\n```toml\n'
+        '_tm1_result = { A1_INTERFACE_VERSION = 1, INTERFACE_VERSION = 3 }\n'
+        '_tm1_solver = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }\n'
+        '_tm1_preparation = { A1_INTERFACE_VERSION = 1, INTERFACE_VERSION = 5 }\n'
+        '_tm1_geometry = { PHASE_INTERFACE_VERSION = 2, INTERFACE_VERSION = 5 }\n'
+        '```\n',
+    )
+    assert check_abi_parity(tmp_path) == []
+
+    # Old ABI 3/3/2/3 in TOML fails.
+    _write(
+        tmp_path / 'docs/native-stages.md',
+        '```toml\n'
+        '_tm1_geometry = { INTERFACE_VERSION = 3, PHASE_INTERFACE_VERSION = 2 }\n'
+        '_tm1_preparation = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }\n'
+        '_tm1_solver = { INTERFACE_VERSION = 2, A1_INTERFACE_VERSION = 1 }\n'
+        '_tm1_result = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }\n'
+        '```\n',
+    )
+    doc_issues = check_abi_parity(tmp_path)
+    assert any('_tm1_geometry' in msg for msg in doc_issues)
+    assert any('_tm1_preparation' in msg for msg in doc_issues)
+    assert any('_tm1_solver' in msg for msg in doc_issues)
+
+    # Duplicate or missing TOML block fails.
+    _write(tmp_path / 'docs/native-stages.md', '# No TOML block\n')
+    assert any('expected exactly one' in msg for msg in check_abi_parity(tmp_path))
+    _write(tmp_path / 'docs/native-stages.md', '```toml\na = 1\n```\n```toml\nb = 2\n```\n')
+    assert any('found 2' in msg for msg in check_abi_parity(tmp_path))
+
+    # Drifted stub alone fails.
+    _make_abi_repo(tmp_path)
+    _write(
+        tmp_path / 'src/tm1/cpp_interface/_tm1_result.pyi',
+        'INTERFACE_VERSION: int = 3\nA1_INTERFACE_VERSION: int = 9\n',
+    )
+    assert any('_tm1_result.pyi' in msg for msg in check_abi_parity(tmp_path))
+
+    # Wrong capability attr or NB_MODULE mismatch in C++ fails.
+    _make_abi_repo(tmp_path)
+    _write(
+        tmp_path / 'native/bindings/geometry_module.cpp',
+        'void bind_geometry(nb::module_& module) {\n'
+        '  module.attr("A1_INTERFACE_VERSION") = 1;\n'
+        '  module.attr("INTERFACE_VERSION") = 5;\n'
+        '}\nNB_MODULE(_tm1_wrong, module) {}\n',
+    )
+    cpp_issues = check_abi_parity(tmp_path)
+    assert any('NB_MODULE(_tm1_geometry' in msg for msg in cpp_issues)
+    assert any('geometry_module.cpp' in msg and 'ABI attributes' in msg for msg in cpp_issues)
+
+
+def test_markdown_links_validates_tracked_paths_and_ignores_code_and_external(tmp_path):
+    _write(tmp_path / 'README.md', '# Root\n')
+    _write(tmp_path / 'docs/guide with space.md', '# Guide\n')
+    _write(tmp_path / 'docs/img.png', 'png')
+    _write(tmp_path / 'examples/case.json', '{}')
+    _write(tmp_path / '.cache/local.md', 'untracked')
+    _write(
+        tmp_path / 'docs/ok.md',
+        '# OK\n\n'
+        '[root](../README.md#top)\n'
+        '[abs](/README.md)\n'
+        '[dir](../examples/)\n'
+        '[here](.)\n'
+        '[encoded](guide%20with%20space.md)\n'
+        '[ref][r1]\n'
+        '![pic](img.png)\n'
+        '[ext](https://example.invalid/x#L45)\n'
+        '[proto](//example.invalid/a)\n'
+        '[frag](#local)\n'
+        'Inline `[fake](missing_inline.md)` and <lab> tag.\n\n'
+        '| Col |\n| --- |\n| [tbl](../README.md) |\n\n'
+        '```markdown\n[fenced](missing_fenced.md)\n```\n\n'
+        '[r1]: ../README.md\n',
+    )
+    tracked = {'README.md', 'docs/guide with space.md', 'docs/img.png', 'docs/ok.md', 'examples/case.json'}
+    assert check_markdown_links(tmp_path, tracked_files=tracked) == []
+
+    _write(
+        tmp_path / 'docs/bad.md',
+        '[missing](../gone.md)\n'
+        '[escape](../../outside.txt)\n'
+        '[case](../readme.md)\n'
+        '[untracked](../.cache/local.md)\n'
+        '![badimg](missing.png)\n'
+        '[file_as_dir](../README.md/)\n'
+        '[backslash](..\\README.md)\n',
+    )
+    bad_issues = check_markdown_links(tmp_path, tracked_files=tracked | {'docs/bad.md'})
+    assert any('gone.md' in msg for msg in bad_issues)
+    assert any('escapes repository root' in msg for msg in bad_issues)
+    assert any('readme.md' in msg for msg in bad_issues)
+    assert any('.cache/local.md' in msg for msg in bad_issues)
+    assert any('missing.png' in msg for msg in bad_issues)
+    assert any('README.md/' in msg for msg in bad_issues)
+    assert any('POSIX slashes' in msg for msg in bad_issues)
+
+
+def test_manifest_paths_checks_daily_list_and_notices(tmp_path):
+    _write(
+        tmp_path / 'tests/python/ci_daily.txt',
+        '# comment\n'
+        'tests/python/core\n'
+        'tests/python/worker/test_jobs.py::test_ok\n',
+    )
+    _write(
+        tmp_path / 'engineering/native_build/notice-files.tsv',
+        'native/geometry/README.md\tgeometry/README.md\n'
+        'engineering/native_build/licenses/numpy.txt\tlicenses/numpy.txt\n',
+    )
+    tracked = {
+        'tests/python/core/test_a.py',
+        'tests/python/worker/test_jobs.py',
+        'native/geometry/README.md',
+        'engineering/native_build/licenses/numpy.txt',
+    }
+    assert check_manifest_paths(tmp_path, tracked_files=tracked) == []
+
+    _write(
+        tmp_path / 'tests/python/ci_daily.txt',
+        'tests/python/core::test_bad_dir_selector\n'
+        'tests/python/missing_dir\n',
+    )
+    _write(
+        tmp_path / 'engineering/native_build/notice-files.tsv',
+        'native/missing.md\ta/README.md\n'
+        'native/geometry/README.md\ta/README.md\n'
+        'malformed_single_col\n',
+    )
+    issues = check_manifest_paths(tmp_path, tracked_files=tracked)
+    assert any('tests/python/core' in msg and 'not a tracked file' in msg for msg in issues)
+    assert any('missing_dir' in msg for msg in issues)
+    assert any('native/missing.md' in msg for msg in issues)
+    assert any('duplicate notice destination' in msg for msg in issues)
+    assert any('two non-empty tab-separated columns' in msg for msg in issues)
+
+
+def test_check_junit_runs_without_markdown_it(tmp_path):
+    xml = tmp_path / 'ok.xml'
+    xml.write_text('<testsuite tests="5" failures="0" errors="0" skipped="0"/>', encoding='utf-8')
+    script = (
+        'import sys\n'
+        'class _Block:\n'
+        '    def find_spec(self, fullname, path, target=None):\n'
+        '        if fullname.split(".")[0] == "markdown_it":\n'
+        '            raise ModuleNotFoundError("blocked")\n'
+        '        return None\n'
+        'sys.meta_path.insert(0, _Block())\n'
+        'from engineering.scripts.ci_classify import main\n'
+        f'raise SystemExit(main(["check-junit", {str(xml)!r}, "--min-tests", "5"]))\n'
+    )
+    proc = subprocess.run([sys.executable, '-X', 'utf8', '-B', '-c', script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert 'JUnit OK: 5 passed' in proc.stdout

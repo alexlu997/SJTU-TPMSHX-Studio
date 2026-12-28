@@ -53,7 +53,7 @@ The source distributions also retain the CMake project, export lists, headers an
 
 ## Python interface and ownership
 
-The nanobind extension exports `PyInit__tm1_result` and reports `INTERFACE_VERSION = 3` (`A1_INTERFACE_VERSION = 1`).
+The nanobind extension exports `PyInit__tm1_result` and reports the active ABI versions defined in [native stage interfaces](../../docs/native-stages.md).
 `src/tm1/cpp_interface/extensions.py` loads it on the first result calculation. The loader records the path,
 SHA-256 and a matching build record when present. Byte-identical copies share the loaded module.
 Use a new process to select a different build.

@@ -106,11 +106,9 @@ Each query selects each table's arithmetic path from its current dtype, byte ord
 Returned arrays do not borrow native temporary storage.
 
 See [field sources and local changes](fields-sources.md) for algorithms, fusion rules and license duties.
-The separate [preparation core](../preprocess/sources.md) calculates properties, DF and preparation values.
-It uses preparation interface 5 (`A1_INTERFACE_VERSION = 1`) and its own error mapping.
-The independent [result core](../postprocess/sources.md) calculates metrics, balances, zone statistics and numerical checks.
-It uses result interface 3 (`A1_INTERFACE_VERSION = 1`) and does not link geometry.
-See [native stage interfaces](../../docs/native-stages.md) and [capabilities](../../docs/capabilities.md).
+The separate [preparation core](../preprocess/sources.md) calculates properties, DF and preparation values using its own error mapping.
+The independent [result core](../postprocess/sources.md) calculates metrics, balances, zone statistics and numerical checks and does not link geometry.
+See [native stage interfaces](../../docs/native-stages.md) for active ABI and capability versions and [capabilities](../../docs/capabilities.md).
 Desktop operation and experimental validation remain separate checks.
 
 ## Upstream sources
@@ -206,7 +204,8 @@ These options preserve the intended arithmetic; they do not prove cross-platform
 
 ## Phase interface 2
 
-The module retains `INTERFACE_VERSION = 5`. Check `PHASE_INTERFACE_VERSION = 2`
+Check the active geometry interface and `PHASE_INTERFACE_VERSION` capability in
+[native stage interfaces](../../docs/native-stages.md) (via `require_phase_capability`)
 before a phase request. Rebuild the extension and restart the process after an
 upgrade. A stage that pins the published image must pin the new build separately.
 

@@ -30,8 +30,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    name: preflight hygiene and tag check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Run lint, generated header, and release hygiene checks
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check -c engineering/requirements/base.txt ruff markdown-it-py
+          python -m ruff check .
+          python -m engineering.scripts.generate_diagnostic_codes --check
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            python engineering/scripts/ci_classify.py check-hygiene --release-tag "$GITHUB_REF_NAME"
+          else
+            python engineering/scripts/ci_classify.py check-hygiene
+          fi
+
   linux-postprocess:
     name: full linux postprocess
+    needs: preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -58,6 +80,7 @@ jobs:
 
   windows-full:
     name: full windows (py3.13)
+    needs: preflight
     runs-on: windows-2025
     timeout-minutes: 75
     env:
@@ -212,6 +235,7 @@ jobs:
 
   macos-opt-in:
     name: optional macos (arm64, py3.13)
+    needs: preflight
     if: inputs.include_macos
     runs-on: macos-15
     timeout-minutes: 60
@@ -249,6 +273,7 @@ jobs:
 
   desktop-full:
     name: full desktop
+    needs: preflight
     uses: ./.github/workflows/desktop.yml
     with:
       run_rust: true

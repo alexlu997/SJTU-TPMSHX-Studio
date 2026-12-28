@@ -1,6 +1,6 @@
 # Native solver guide (`native/solver/`)
 
-C++ steady single-phase solver compiled into `_tm1_solver` (interface version 3, `A1_INTERFACE_VERSION = 1`), organized into six directories:
+C++ steady single-phase solver compiled into `_tm1_solver` (active ABI versions in [native stage interfaces](../../docs/native-stages.md)), organized into six directories:
 
 - **`drivers/`** — top-level 2D/3D orchestrators (`full_2d.cpp`, `full_3d.cpp`, `full_3d_{properties,flow,warm_start,thermal}.cpp`, `full_{2d,3d}_stage.cpp`).
 - **`flow/`** — SIMPLE momentum/pressure solvers (`simple_{2d,3d}.cpp`, `simple_pressure.cpp`, `structured_pressure_gmg.hpp`, `mac_face_projection.cpp`, `pressure_candidate.cpp`, `refinement_2d.cpp`).

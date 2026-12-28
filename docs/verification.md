@@ -26,7 +26,7 @@ python -m pip check
 
 In a linked worktree without local native builds, export `TPMSHX_GEOMETRY_EXTENSION`, `TPMSHX_PREPARATION_EXTENSION`, `TPMSHX_RESULT_EXTENSION`, and `TPMSHX_NATIVE_SOLVER_EXTENSION` pointing to the primary checkout's `native/lib/<host>/` directory.
 
-## Desktop v0.3.0
+## Desktop
 
 From the repository root, use the interpreter in `.venv-path` and the matching published
 solver, preparation, result and geometry libraries. Install the locked desktop dependencies.
@@ -60,9 +60,9 @@ the actual host. Record visible desktop and performance evidence separately.
 
 ## CI workflows
 
-- `.github/workflows/ci.yml`: fast push/PR gate (skips docs-only edits completely). Runs `ruff`, generated header check, `ci_classify.py check-hygiene` (BO marker and minimal-postprocess import guard), and path classification on Ubuntu, then dispatches only affected lanes in parallel:
+- `.github/workflows/ci.yml`: fast push/PR gate on `main` (runs `lint & route` on all commits, including docs-only edits). `lint & route` installs constrained `ruff` and `markdown-it-py` from `engineering/requirements/base.txt`, runs `ruff`, generated header check, `ci_classify.py check-hygiene` (BO marker and minimal-postprocess import guard, five-place version parity, native ABI parity across loader/bindings/stubs/`docs/native-stages.md`, tracked Markdown link validation, and `ci_daily.txt`/`notice-files.tsv` path checks), and path classification on Ubuntu, then dispatches only affected lanes in parallel (docs-only commits skip all heavy lanes). PR runs cancel superseded runs on the same PR; `main` pushes use independent concurrency groups so a docs push never cancels an in-progress code check:
   - `backend (windows, py3.13)`: single merged Windows job that restores/builds/verifies native libraries, saves verified native caches before pytest (so test failures never discard native builds), and runs `@tests/python/ci_daily.txt` with `-m "not bo"` and zero skips (plus 3 key worker restart tests when `worker/` changes).
   - `minimal-postprocess (ubuntu)`: builds Linux `_tm1_result` and runs `tests/python/postprocess` with zero skips.
   - `desktop`: reusable `.github/workflows/desktop.yml` — runs frontend build + Node tests only for UI-only edits, and adds cached Rust fmt/test/portable checks when Rust/protocol/fixture inputs change.
 - `.github/workflows/desktop.yml`: reusable workflow called by `ci.yml` and `native.yml`, also manually runnable via `workflow_dispatch`.
-- `.github/workflows/native.yml` (*Release & Full CI*): triggered automatically on `v*` release tags and manually via `workflow_dispatch`. Runs cold/cached Windows native build (saving verified caches before pytest), full base Python suite (`-m "not slow and not heavy and not bo"`), Python 3.12 compatibility check, Linux postprocess build, full Desktop check, and optional BoTorch (`-m bo`) / macOS arm64 jobs. Confirm `main` `ci.yml` is green before pushing a `v*` tag.
+- `.github/workflows/native.yml` (*Release & Full CI*): triggered automatically on `v*` release tags and manually via `workflow_dispatch`. Runs a fast Ubuntu `preflight` job first (`ruff`, generated header check, `ci_classify.py check-hygiene`, plus `--release-tag` matching against `src/tm1/_version.py` on `v*` tags) before dispatching cold/cached Windows native build (saving verified caches before pytest), full base Python suite (`-m "not slow and not heavy and not bo"`), Python 3.12 compatibility check, Linux postprocess build, full Desktop check, and optional BoTorch (`-m bo`) / macOS arm64 jobs. Confirm `main` `ci.yml` is green and all version manifests match before pushing a `v*` tag.

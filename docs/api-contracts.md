@@ -5,7 +5,7 @@ inverse modeling pipelines, surrogate data generation, MCP servers, and AI
 agents. Every response includes `api_version` (`"1.0"`) and serializes with
 `allow_nan=False` (non-finite floats normalize to `null`).
 
-## Desktop v0.3.0
+## Desktop
 
 The host starts the Worker with `--desktop-physics hx-v1`. Check `connect.hello` for
 `desktop_physics="hx-v1"`, `phase_v2=true` and `resources_sha256`. Keep the complete

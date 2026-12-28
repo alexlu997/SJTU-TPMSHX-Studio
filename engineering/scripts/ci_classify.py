@@ -1,13 +1,19 @@
-"""Classify changed repository paths for fast CI routing and verify JUnit XML reports."""
+"""Classify changed repository paths for fast CI routing and verify repository hygiene."""
 from __future__ import annotations
 
 import argparse
 import ast
+import json
 from pathlib import Path
+import posixpath
+import re
 import subprocess
 import sys
+import tomllib
+from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 _BO_PACKAGES = frozenset({'botorch', 'gpytorch', 'torch'})
 _MINIMAL_POSTPROCESS_FORBIDDEN_ROOTS = frozenset({
     'CoolProp',
@@ -102,6 +108,13 @@ _NON_DOC_KNOWN_EXACT = frozenset({
     '.worktreeinclude',
 })
 
+_ABI_STAGES = ('geometry', 'preparation', 'solver', 'result')
+_CPP_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/')
+_NB_MODULE_RE = re.compile(r'\bNB_MODULE\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,')
+_CPP_INTERFACE_ATTR_RE = re.compile(
+    r'\b[A-Za-z_][A-Za-z0-9_]*\s*\.\s*attr\s*\(\s*"([^"]*INTERFACE_VERSION)"\s*\)\s*=\s*([^;]+);'
+)
+
 
 def _is_doc(path: str) -> bool:
     return path.startswith('docs/') or path in _DOC_EXACT or path.endswith('.md')
@@ -190,6 +203,41 @@ def changed_paths_from_git(base: str, head: str) -> list[str] | None:
         return None
     raw = diff.stdout.decode('utf-8', errors='strict')
     return [entry for entry in raw.split('\0') if entry]
+
+
+def tracked_repo_files(repo_root: Path) -> set[str]:
+    """Return case-sensitive repo-relative POSIX paths tracked by Git."""
+    proc = subprocess.run(
+        ['git', '-C', str(repo_root), 'ls-files', '-z'],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode('utf-8', errors='replace').strip()
+        raise RuntimeError(f'git ls-files failed for {repo_root}: {stderr}')
+    raw = proc.stdout.decode('utf-8', errors='strict')
+    return {entry.replace('\\', '/') for entry in raw.split('\0') if entry}
+
+
+def _tracked_dirs(tracked_files: set[str]) -> set[str]:
+    dirs = {''}
+    for rel in tracked_files:
+        cur = posixpath.dirname(rel)
+        while cur and cur not in dirs:
+            dirs.add(cur)
+            cur = posixpath.dirname(cur)
+    return dirs
+
+
+def _markdown_parser():
+    try:
+        from markdown_it import MarkdownIt
+    except ImportError as exc:
+        raise RuntimeError(
+            'markdown-it-py is required for check-hygiene; install via '
+            'pip install -c engineering/requirements/base.txt markdown-it-py'
+        ) from exc
+    return MarkdownIt('commonmark', {'html': False}).enable('table')
 
 
 def verify_junit(xml_path: Path, *, min_tests: int = 1, allow_skipped: int = 0) -> tuple[int, int, int, int]:
@@ -283,6 +331,468 @@ def check_test_hygiene(tests_root: Path) -> list[str]:
     return violations
 
 
+def _top_level_bindings(tree: ast.Module) -> list[tuple[str, ast.expr | None, int]]:
+    bindings: list[tuple[str, ast.expr | None, int]] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bindings.append((target.id, node.value, node.lineno))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            bindings.append((node.target.id, node.value, node.lineno))
+    return bindings
+
+
+def _int_constant(node: ast.expr | None) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    return None
+
+
+def _read_python_version(version_path: Path) -> tuple[str | None, list[str]]:
+    if not version_path.is_file():
+        return None, [f'{version_path.as_posix()}: missing version module']
+    tree = ast.parse(version_path.read_text(encoding='utf-8'), filename=str(version_path))
+    matches = [
+        (value, lineno)
+        for name, value, lineno in _top_level_bindings(tree)
+        if name == '__version__'
+    ]
+    if len(matches) != 1:
+        return None, [f'src/tm1/_version.py: expected exactly one __version__ binding, found {len(matches)}']
+    value, lineno = matches[0]
+    if not (isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value.strip()):
+        return None, [f'src/tm1/_version.py:{lineno}: __version__ must be a non-empty string literal']
+    return value.value, []
+
+
+def check_version_parity(repo_root: Path, *, release_tag: str = '') -> list[str]:
+    """Verify product version parity across Python, desktop manifests, Cargo.lock, and optional tag."""
+    violations: list[str] = []
+    py_ver, err = _read_python_version(repo_root / 'src/tm1/_version.py')
+    violations.extend(err)
+    if py_ver is None:
+        return violations
+
+    pyproject_path = repo_root / 'pyproject.toml'
+    if not pyproject_path.is_file():
+        violations.append('pyproject.toml: missing file')
+    else:
+        pyproject = tomllib.loads(pyproject_path.read_text(encoding='utf-8'))
+        project = pyproject.get('project', {})
+        dynamic = project.get('dynamic', [])
+        if 'version' in project:
+            violations.append(f'pyproject.toml: static project.version {project["version"]!r} duplicates src/tm1/_version.py')
+        if not isinstance(dynamic, list) or 'version' not in dynamic:
+            violations.append('pyproject.toml: project.dynamic must include "version"')
+        attr = pyproject.get('tool', {}).get('setuptools', {}).get('dynamic', {}).get('version', {}).get('attr')
+        if attr != 'tm1._version.__version__':
+            violations.append(
+                f'pyproject.toml: tool.setuptools.dynamic.version.attr is {attr!r}, expected "tm1._version.__version__"'
+            )
+
+    for rel in ('desktop/package.json', 'desktop/src-tauri/tauri.conf.json'):
+        path = repo_root / rel
+        if not path.is_file():
+            violations.append(f'{rel}: missing file')
+            continue
+        data = json.loads(path.read_text(encoding='utf-8'))
+        actual = data.get('version') if isinstance(data, dict) else None
+        if not isinstance(actual, str) or actual != py_ver:
+            violations.append(f'{rel}: version is {actual!r}, expected {py_ver!r} (from src/tm1/_version.py)')
+
+    cargo_toml_path = repo_root / 'desktop/src-tauri/Cargo.toml'
+    cargo_name: str | None = None
+    if not cargo_toml_path.is_file():
+        violations.append('desktop/src-tauri/Cargo.toml: missing file')
+    else:
+        cargo_data = tomllib.loads(cargo_toml_path.read_text(encoding='utf-8'))
+        pkg = cargo_data.get('package', {})
+        cargo_name = pkg.get('name') if isinstance(pkg, dict) else None
+        actual = pkg.get('version') if isinstance(pkg, dict) else None
+        if not isinstance(cargo_name, str) or not cargo_name.strip():
+            violations.append('desktop/src-tauri/Cargo.toml: missing package.name')
+            cargo_name = None
+        if not isinstance(actual, str) or actual != py_ver:
+            violations.append(
+                f'desktop/src-tauri/Cargo.toml: version is {actual!r}, expected {py_ver!r} (from src/tm1/_version.py)'
+            )
+
+    cargo_lock_path = repo_root / 'desktop/src-tauri/Cargo.lock'
+    if not cargo_lock_path.is_file():
+        violations.append('desktop/src-tauri/Cargo.lock: missing file')
+    elif cargo_name is not None:
+        lock_data = tomllib.loads(cargo_lock_path.read_text(encoding='utf-8'))
+        packages = lock_data.get('package', [])
+        local_pkgs = [
+            entry
+            for entry in packages
+            if isinstance(entry, dict) and entry.get('name') == cargo_name and 'source' not in entry
+        ]
+        if len(local_pkgs) != 1:
+            violations.append(
+                f'desktop/src-tauri/Cargo.lock: expected 1 local package entry for {cargo_name!r} without source, '
+                f'found {len(local_pkgs)}'
+            )
+        else:
+            actual = local_pkgs[0].get('version')
+            if not isinstance(actual, str) or actual != py_ver:
+                violations.append(
+                    f'desktop/src-tauri/Cargo.lock: local package {cargo_name!r} version is {actual!r}, '
+                    f'expected {py_ver!r} (from src/tm1/_version.py)'
+                )
+
+    if release_tag:
+        expected_tag = f'v{py_ver}'
+        if release_tag != expected_tag:
+            violations.append(
+                f'release tag {release_tag!r} does not match expected {expected_tag!r} from src/tm1/_version.py'
+            )
+
+    return violations
+
+
+def _read_expected_abis(extensions_path: Path) -> tuple[dict[str, dict[str, int]] | None, list[str]]:
+    if not extensions_path.is_file():
+        return None, ['src/tm1/cpp_interface/extensions.py: missing file']
+    tree = ast.parse(extensions_path.read_text(encoding='utf-8'), filename=str(extensions_path))
+    found: dict[str, list[tuple[ast.expr | None, int]]] = {}
+    for name, value, lineno in _top_level_bindings(tree):
+        if name in ('_VERSIONS', 'A1_INTERFACE_VERSION', 'PHASE_INTERFACE_VERSION'):
+            found.setdefault(name, []).append((value, lineno))
+
+    violations: list[str] = []
+    for key in ('_VERSIONS', 'A1_INTERFACE_VERSION', 'PHASE_INTERFACE_VERSION'):
+        entries = found.get(key, [])
+        if len(entries) != 1:
+            violations.append(f'src/tm1/cpp_interface/extensions.py: expected one {key} binding, found {len(entries)}')
+    if violations:
+        return None, violations
+
+    versions_node, versions_line = found['_VERSIONS'][0]
+    a1_ver = _int_constant(found['A1_INTERFACE_VERSION'][0][0])
+    phase_ver = _int_constant(found['PHASE_INTERFACE_VERSION'][0][0])
+    if a1_ver is None:
+        violations.append('src/tm1/cpp_interface/extensions.py: A1_INTERFACE_VERSION must be an integer literal')
+    if phase_ver is None:
+        violations.append('src/tm1/cpp_interface/extensions.py: PHASE_INTERFACE_VERSION must be an integer literal')
+    if not isinstance(versions_node, ast.Dict):
+        violations.append(f'src/tm1/cpp_interface/extensions.py:{versions_line}: _VERSIONS must be a dict literal')
+        return None, violations
+
+    stage_versions: dict[str, int] = {}
+    for k_node, v_node in zip(versions_node.keys, versions_node.values, strict=True):
+        if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)):
+            violations.append(f'src/tm1/cpp_interface/extensions.py:{versions_line}: _VERSIONS keys must be strings')
+            continue
+        v_int = _int_constant(v_node)
+        if v_int is None:
+            violations.append(
+                f'src/tm1/cpp_interface/extensions.py:{versions_line}: _VERSIONS[{k_node.value!r}] must be an integer'
+            )
+            continue
+        if k_node.value in stage_versions:
+            violations.append(
+                f'src/tm1/cpp_interface/extensions.py:{versions_line}: duplicate _VERSIONS key {k_node.value!r}'
+            )
+            continue
+        stage_versions[k_node.value] = v_int
+
+    if set(stage_versions) != set(_ABI_STAGES):
+        violations.append(
+            f'src/tm1/cpp_interface/extensions.py:{versions_line}: _VERSIONS keys {sorted(stage_versions)} '
+            f'do not match expected {sorted(_ABI_STAGES)}'
+        )
+    if violations or a1_ver is None or phase_ver is None:
+        return None, violations
+
+    return {
+        '_tm1_geometry': {'INTERFACE_VERSION': stage_versions['geometry'], 'PHASE_INTERFACE_VERSION': phase_ver},
+        '_tm1_preparation': {'INTERFACE_VERSION': stage_versions['preparation'], 'A1_INTERFACE_VERSION': a1_ver},
+        '_tm1_solver': {'INTERFACE_VERSION': stage_versions['solver'], 'A1_INTERFACE_VERSION': a1_ver},
+        '_tm1_result': {'INTERFACE_VERSION': stage_versions['result'], 'A1_INTERFACE_VERSION': a1_ver},
+    }, []
+
+
+def _strip_cpp_comments(source: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith(('"', "'")):
+            return token
+        if token.startswith('//'):
+            return ''
+        return '\n' * token.count('\n')
+
+    return _CPP_TOKEN_RE.sub(_replace, source)
+
+
+def _check_cpp_binding_abi(
+    repo_root: Path,
+    stage: str,
+    expected_attrs: dict[str, int],
+) -> list[str]:
+    rel = f'native/bindings/{stage}_module.cpp'
+    path = repo_root / rel
+    if not path.is_file():
+        return [f'{rel}: missing binding source']
+    stripped = _strip_cpp_comments(path.read_text(encoding='utf-8'))
+    violations: list[str] = []
+
+    module_name = f'_tm1_{stage}'
+    nb_modules = _NB_MODULE_RE.findall(stripped)
+    if nb_modules != [module_name]:
+        violations.append(f'{rel}: expected NB_MODULE({module_name}, ...), found {nb_modules!r}')
+
+    actual: dict[str, int] = {}
+    for match in _CPP_INTERFACE_ATTR_RE.finditer(stripped):
+        attr_name = match.group(1)
+        rhs = match.group(2).strip()
+        lineno = stripped.count('\n', 0, match.start()) + 1
+        if not re.fullmatch(r'\d+', rhs):
+            violations.append(f'{rel}:{lineno}: {attr_name} assignment {rhs!r} must be a decimal integer literal')
+            continue
+        if attr_name in actual:
+            violations.append(f'{rel}:{lineno}: duplicate {attr_name} binding')
+            continue
+        actual[attr_name] = int(rhs)
+
+    if actual != expected_attrs:
+        violations.append(f'{rel}: ABI attributes {actual!r} do not match expected {expected_attrs!r}')
+    return violations
+
+
+def _check_stub_abi(repo_root: Path, stage: str, expected_attrs: dict[str, int]) -> list[str]:
+    rel = f'src/tm1/cpp_interface/_tm1_{stage}.pyi'
+    path = repo_root / rel
+    if not path.is_file():
+        return [f'{rel}: missing stub file']
+    tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+    violations: list[str] = []
+    actual: dict[str, int] = {}
+    for name, value, lineno in _top_level_bindings(tree):
+        if name == 'INTERFACE_VERSION' or name.endswith('_INTERFACE_VERSION'):
+            parsed = _int_constant(value)
+            if parsed is None:
+                violations.append(f'{rel}:{lineno}: {name} must be an integer literal')
+                continue
+            if name in actual:
+                violations.append(f'{rel}:{lineno}: duplicate {name} declaration')
+                continue
+            actual[name] = parsed
+    if actual != expected_attrs:
+        violations.append(f'{rel}: ABI declarations {actual!r} do not match expected {expected_attrs!r}')
+    return violations
+
+
+def _check_native_stages_doc_abi(repo_root: Path, expected: dict[str, dict[str, int]]) -> list[str]:
+    rel = 'docs/native-stages.md'
+    path = repo_root / rel
+    if not path.is_file():
+        return [f'{rel}: missing file']
+    md = _markdown_parser()
+    tokens = md.parse(path.read_text(encoding='utf-8'))
+    toml_blocks = [
+        tok
+        for tok in tokens
+        if tok.type == 'fence' and (tok.info.strip().split() or [''])[0].lower() == 'toml'
+    ]
+    if len(toml_blocks) != 1:
+        return [f'{rel}: expected exactly one ```toml ABI block, found {len(toml_blocks)}']
+    block = toml_blocks[0]
+    line = (block.map[0] + 1) if block.map else 1
+    try:
+        parsed = tomllib.loads(block.content)
+    except tomllib.TOMLDecodeError as exc:
+        return [f'{rel}:{line}: invalid TOML ABI block: {exc}']
+
+    violations: list[str] = []
+    if set(parsed.keys()) != set(expected.keys()):
+        violations.append(
+            f'{rel}:{line}: TOML ABI modules {sorted(parsed.keys())} do not match expected {sorted(expected.keys())}'
+        )
+    for mod_name, exp_attrs in expected.items():
+        if mod_name not in parsed:
+            continue
+        raw_entry = parsed[mod_name]
+        if not isinstance(raw_entry, dict) or any(
+            not isinstance(v, int) or isinstance(v, bool) for v in raw_entry.values()
+        ):
+            violations.append(f'{rel}:{line}: {mod_name} must map interface names to integers')
+            continue
+        if raw_entry != exp_attrs:
+            violations.append(f'{rel}:{line}: {mod_name} has {raw_entry!r}, expected {exp_attrs!r}')
+    return violations
+
+
+def check_abi_parity(repo_root: Path) -> list[str]:
+    """Verify native ABI and capability versions across loader, bindings, stubs, and docs/native-stages.md."""
+    expected, violations = _read_expected_abis(repo_root / 'src/tm1/cpp_interface/extensions.py')
+    if expected is None:
+        return violations
+    for stage in _ABI_STAGES:
+        exp_attrs = expected[f'_tm1_{stage}']
+        violations.extend(_check_cpp_binding_abi(repo_root, stage, exp_attrs))
+        violations.extend(_check_stub_abi(repo_root, stage, exp_attrs))
+    violations.extend(_check_native_stages_doc_abi(repo_root, expected))
+    return violations
+
+
+def _iter_markdown_tokens(tokens: list, parent_line: int = 1):
+    for tok in tokens:
+        line = (tok.map[0] + 1) if tok.map else parent_line
+        yield tok, line
+        if tok.children:
+            yield from _iter_markdown_tokens(tok.children, line)
+
+
+def _normalize_repo_path(base_dir: str, rel_target: str) -> tuple[str | None, bool]:
+    expects_dir = rel_target.endswith('/') or rel_target in ('.', './') or rel_target.endswith('/.')
+    if rel_target.startswith('/'):
+        stack: list[str] = []
+        raw_parts = rel_target.lstrip('/').split('/')
+    else:
+        stack = [part for part in base_dir.split('/') if part]
+        raw_parts = rel_target.split('/')
+    for part in raw_parts:
+        if not part or part == '.':
+            continue
+        if part == '..':
+            if not stack:
+                return None, expects_dir
+            stack.pop()
+            continue
+        stack.append(part)
+    return '/'.join(stack), expects_dir
+
+
+def check_markdown_links(repo_root: Path, tracked_files: set[str] | None = None) -> list[str]:
+    """Verify that all relative links and images in tracked Markdown files resolve to tracked repo paths."""
+    tracked = tracked_files if tracked_files is not None else tracked_repo_files(repo_root)
+    dirs = _tracked_dirs(tracked)
+    md = _markdown_parser()
+    violations: list[str] = []
+
+    for rel_md in sorted(path for path in tracked if path.endswith('.md')):
+        md_path = repo_root / rel_md
+        if not md_path.is_file():
+            violations.append(f'{rel_md}: tracked Markdown file is missing on disk')
+            continue
+        base_dir = posixpath.dirname(rel_md)
+        tokens = md.parse(md_path.read_text(encoding='utf-8'))
+        for tok, line in _iter_markdown_tokens(tokens):
+            if tok.type == 'link_open':
+                raw_target = tok.attrGet('href') or ''
+            elif tok.type == 'image':
+                raw_target = tok.attrGet('src') or ''
+            else:
+                continue
+            target = raw_target.strip()
+            if not target or target.startswith('#') or target.startswith('//'):
+                continue
+            parts = urlsplit(target)
+            if parts.scheme:
+                continue
+            decoded = unquote(parts.path)
+            if not decoded:
+                continue
+            if '\\' in decoded:
+                violations.append(f'{rel_md}:{line}: relative link {target!r} must use POSIX slashes')
+                continue
+            norm, expects_dir = _normalize_repo_path(base_dir, decoded)
+            if norm is None:
+                violations.append(f'{rel_md}:{line}: link {target!r} escapes repository root')
+                continue
+            if expects_dir:
+                if norm not in dirs:
+                    violations.append(
+                        f'{rel_md}:{line}: directory link {target!r} (resolved {norm or "."!r}) is not a tracked directory'
+                    )
+            elif norm not in tracked and norm not in dirs:
+                violations.append(
+                    f'{rel_md}:{line}: broken relative link {target!r} (resolved {norm!r})'
+                )
+    return violations
+
+
+def check_manifest_paths(repo_root: Path, tracked_files: set[str] | None = None) -> list[str]:
+    """Verify tracked paths listed in tests/python/ci_daily.txt and engineering/native_build/notice-files.tsv."""
+    tracked = tracked_files if tracked_files is not None else tracked_repo_files(repo_root)
+    dirs = _tracked_dirs(tracked)
+    violations: list[str] = []
+
+    daily_rel = 'tests/python/ci_daily.txt'
+    daily_path = repo_root / daily_rel
+    if not daily_path.is_file():
+        violations.append(f'{daily_rel}: missing file')
+    else:
+        for lineno, raw in enumerate(daily_path.read_text(encoding='utf-8').splitlines(), start=1):
+            entry = raw.strip()
+            if not entry or entry.startswith('#'):
+                continue
+            if '\\' in entry:
+                violations.append(f'{daily_rel}:{lineno}: entry {entry!r} must use POSIX slashes')
+                continue
+            has_selector = '::' in entry
+            path_part = entry.split('::', 1)[0].rstrip('/')
+            if has_selector:
+                if path_part not in tracked:
+                    violations.append(f'{daily_rel}:{lineno}: test file {path_part!r} is not a tracked file')
+            elif path_part not in tracked and path_part not in dirs:
+                violations.append(f'{daily_rel}:{lineno}: test path {path_part!r} is not tracked')
+
+    notices_rel = 'engineering/native_build/notice-files.tsv'
+    notices_path = repo_root / notices_rel
+    if not notices_path.is_file():
+        violations.append(f'{notices_rel}: missing file')
+    else:
+        seen_dests: dict[str, int] = {}
+        for lineno, raw in enumerate(notices_path.read_text(encoding='utf-8').splitlines(), start=1):
+            if not raw.strip():
+                continue
+            cols = raw.split('\t')
+            if len(cols) != 2 or not cols[0].strip() or not cols[1].strip():
+                violations.append(f'{notices_rel}:{lineno}: expected two non-empty tab-separated columns')
+                continue
+            src_rel, dst_rel = cols[0].strip(), cols[1].strip()
+            if '\\' in src_rel or '\\' in dst_rel:
+                violations.append(f'{notices_rel}:{lineno}: paths must use POSIX slashes')
+                continue
+            if src_rel not in tracked:
+                violations.append(f'{notices_rel}:{lineno}: notice source {src_rel!r} is not a tracked file')
+            dst_norm, _ = _normalize_repo_path('', dst_rel)
+            if dst_rel.startswith('/') or dst_norm is None or not dst_norm:
+                violations.append(f'{notices_rel}:{lineno}: invalid notice destination {dst_rel!r}')
+                continue
+            if dst_norm in seen_dests:
+                violations.append(
+                    f'{notices_rel}:{lineno}: duplicate notice destination {dst_norm!r} '
+                    f'(first seen on line {seen_dests[dst_norm]})'
+                )
+            else:
+                seen_dests[dst_norm] = lineno
+
+    return violations
+
+
+def check_repo_hygiene(
+    repo_root: Path,
+    *,
+    tests_root: Path | None = None,
+    release_tag: str = '',
+    tracked_files: set[str] | None = None,
+) -> list[str]:
+    """Run all fast static repository hygiene checks."""
+    effective_tests = tests_root if tests_root is not None else repo_root / 'tests/python'
+    tracked = tracked_files if tracked_files is not None else tracked_repo_files(repo_root)
+    violations: list[str] = []
+    violations.extend(check_test_hygiene(effective_tests))
+    violations.extend(check_version_parity(repo_root, release_tag=release_tag))
+    violations.extend(check_abi_parity(repo_root))
+    violations.extend(check_markdown_links(repo_root, tracked_files=tracked))
+    violations.extend(check_manifest_paths(repo_root, tracked_files=tracked))
+    return violations
+
+
 def run_isolated_postprocess(tests_dir: Path) -> int:
     """Run minimal-postprocess tests while blocking non-minimal dependencies via sys.meta_path."""
     blocked = sorted(_MINIMAL_POSTPROCESS_FORBIDDEN_ROOTS)
@@ -316,8 +826,13 @@ def main(argv: list[str] | None = None) -> int:
     p_xml.add_argument('--min-tests', type=int, default=1)
     p_xml.add_argument('--allow-skipped', type=int, default=0)
 
-    p_hyg = sub.add_parser('check-hygiene', help='Verify BO test markers and minimal-postprocess imports')
-    p_hyg.add_argument('--tests-root', type=Path, default=Path('tests/python'))
+    p_hyg = sub.add_parser(
+        'check-hygiene',
+        help='Verify CI test isolation, version parity, native ABIs, Markdown links, and manifests',
+    )
+    p_hyg.add_argument('--tests-root', type=Path, default=None)
+    p_hyg.add_argument('--repo-root', type=Path, default=_REPO_ROOT)
+    p_hyg.add_argument('--release-tag', default='', help='Optional v* tag name to match against src/tm1/_version.py')
 
     p_pp = sub.add_parser('check-postprocess', help='Run tests/python/postprocess with non-minimal packages blocked')
     p_pp.add_argument('--tests-dir', type=Path, default=Path('tests/python/postprocess'))
@@ -334,10 +849,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == 'check-hygiene':
-        violations = check_test_hygiene(args.tests_root)
+        repo_root = args.repo_root.resolve()
+        tests_root = args.tests_root.resolve() if args.tests_root is not None else repo_root / 'tests/python'
+        violations = check_repo_hygiene(repo_root, tests_root=tests_root, release_tag=args.release_tag)
         if violations:
-            raise SystemExit('CI test hygiene violations:\n' + '\n'.join(violations))
-        print(f'CI test hygiene OK: {args.tests_root}')
+            raise SystemExit('Repository hygiene violations:\n' + '\n'.join(violations))
+        print(f'Repository hygiene OK: {repo_root}')
         return 0
 
     if args.cmd == 'check-postprocess':
