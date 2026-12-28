@@ -126,7 +126,7 @@ jobs:
         run: |
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
-          & $env:CI_PYTHON -m pytest -n 2 --dist loadscope --timeout=180 -m "not slow and not heavy" -k "not test_real_constrained_acquisition_selects_a_complete_design and not test_real_bo_restart" -q -rs --durations=25 --junitxml=full_base.xml tests/python
+          & $env:CI_PYTHON -m pytest -n 2 --dist loadscope --timeout=180 -m "not slow and not heavy" -k "not test_real_constrained_acquisition_selects_a_complete_design and not test_real_bo_restart and not test_gradient_bo_restart" -q -rs --durations=25 --junitxml=full_base.xml tests/python
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $env:CI_PYTHON engineering/scripts/ci_classify.py check-junit full_base.xml --min-tests 1600 --allow-skipped 0
 
@@ -198,9 +198,9 @@ jobs:
           & $py -m pip check
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
-          & $py -m pytest -q -rs --junitxml=bo.xml tests/python/design/test_mass_design.py::test_real_constrained_acquisition_selects_a_complete_design tests/python/worker/test_study.py::test_real_bo_restart
+          & $py -m pytest -q -rs --junitxml=bo.xml tests/python/design/test_mass_design.py::test_real_constrained_acquisition_selects_a_complete_design tests/python/worker/test_study.py::test_real_bo_restart tests/python/worker/test_study.py::test_gradient_bo_restart
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $py engineering/scripts/ci_classify.py check-junit bo.xml --min-tests 4 --allow-skipped 0
+          & $py engineering/scripts/ci_classify.py check-junit bo.xml --min-tests 7 --allow-skipped 0
 
   macos-opt-in:
     name: optional macos (arm64, py3.13)

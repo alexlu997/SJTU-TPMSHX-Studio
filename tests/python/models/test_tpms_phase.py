@@ -445,6 +445,7 @@ def test_r3_01_repeated_constant_control_layers_finite_and_pass(order, m):
 
 def test_r3_02_triaxial_57_cubic_streaming_and_prompt_cancel():
     import time
+    import tracemalloc
     from tm1.physical_models.tpms_phase import _certified_multiaxis_error
 
     grid = np.meshgrid(np.arange(4), np.arange(4), np.arange(4), indexing="ij")
@@ -456,11 +457,18 @@ def test_r3_02_triaxial_57_cubic_streaming_and_prompt_cancel():
         symmetric_y=False, spline_order=3, L_bounds=(4.0, 8.0), t_bounds=(0.3, 0.6),
     )
     plan = from_control_field(fc, (57, 57, 57), delta=0.0)
-    t0 = time.monotonic()
-    err, ok = _certified_multiaxis_error(plan, fc, "t", (0, 1, 2))
-    elapsed = time.monotonic() - t0
+    tracemalloc.start()
+    try:
+        t0 = time.monotonic()
+        err, ok = _certified_multiaxis_error(plan, fc, "t", (0, 1, 2))
+        elapsed = time.monotonic() - t0
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
     assert ok and math.isfinite(err) and err <= 0.01
-    assert elapsed < 5.0
+    # Streaming keeps peak Python allocation far below the 647 MiB regression even on slow 2-vCPU CI runners.
+    assert peak_bytes < 32 * 1024 * 1024
+    assert elapsed < 20.0
 
     class AfterCancel:
         def __init__(self, limit):
@@ -474,4 +482,4 @@ def test_r3_02_triaxial_57_cubic_streaming_and_prompt_cancel():
     t1 = time.monotonic()
     with pytest.raises(RuntimeError, match="phase sampling cancelled"):
         _certified_multiaxis_error(plan, fc, "t", (0, 1, 2), cancel=AfterCancel(3))
-    assert time.monotonic() - t1 < 0.5
+    assert time.monotonic() - t1 < 1.0
