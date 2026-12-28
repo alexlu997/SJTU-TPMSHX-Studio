@@ -12,6 +12,7 @@ import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,7 @@ import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 import uuid
 import zipfile
 
@@ -672,6 +673,22 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 # Client helpers (used by CLI and reusable from Python workflows)
 # ---------------------------------------------------------------------------
 
+_TAILSCALE_NET = ipaddress.ip_network('100.64.0.0/10')
+
+
+def _should_bypass_proxy(url: str) -> bool:
+    host = (urlsplit(url).hostname or '').lower()
+    if not host or host == 'localhost' or host.endswith(('.ts.net', '.local')):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_private or addr.is_link_local:
+        return True
+    return isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_NET
+
+
 def _http_request(
     url: str,
     *,
@@ -685,8 +702,10 @@ def _http_request(
     if token:
         req_headers['Authorization'] = f'Bearer {token}'
     req = Request(url, data=data, headers=req_headers, method=method)
+    opener = build_opener(ProxyHandler({})) if _should_bypass_proxy(url) else None
     try:
-        with urlopen(req, timeout=timeout_s) as resp:
+        ctx = opener.open(req, timeout=timeout_s) if opener is not None else urlopen(req, timeout=timeout_s)
+        with ctx as resp:
             return resp.status, resp.read()
     except HTTPError as err:
         return err.code, err.read()

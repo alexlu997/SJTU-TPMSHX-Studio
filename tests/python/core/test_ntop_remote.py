@@ -16,6 +16,7 @@ from engineering.scripts.ntop_remote import (
     BridgeRuntime,
     _BridgeHTTPServer,
     _http_request,
+    _should_bypass_proxy,
     submit_remote_build,
 )
 
@@ -247,3 +248,14 @@ def test_bridge_rejects_zip_slip_handles_failure_and_cancels_running_job(bridge_
         _, raw = _http_request(f'{url}/v1/jobs/{job_id}', token=token)
         final = json.loads(raw)
     assert final['state'] == 'cancelled'
+
+
+def test_tailscale_and_private_urls_bypass_system_proxy():
+    for url in (
+        'http://100.91.218.124:8765/health',
+        'http://server.tail41d2db.ts.net:8765/health',
+        'http://127.0.0.1:8765/health',
+        'http://192.168.1.50:8765/health',
+    ):
+        assert _should_bypass_proxy(url) is True
+    assert _should_bypass_proxy('https://example.com/health') is False
