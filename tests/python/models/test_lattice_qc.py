@@ -325,3 +325,58 @@ def test_s3_03_far_field_saturated_seeds_are_rejected(delta):
     assert verdict["wall"]["missing"] == 0
     assert verdict["wall"]["state"] != "fail"
     assert verdict["export_allowed"]
+
+
+def test_offline_voxel_cap_explicit_opt_in_and_default_guard():
+    # 120 x 56 x 48 mm with t=0.45 mm -> step=0.15 mm -> 800 x 374 x 320 = 95,744,000 voxels (>64M, <=512M).
+    plan = solve_phase((120.0, 56.0, 48.0), 6.0, 0.45, topology="Gyroid", workers=2)
+    default_grid = qc.sampling_plan(plan)
+    assert default_grid["required_voxels"] == 95_744_000
+    assert default_grid["coverage"] == "screening"
+    assert default_grid["voxels"] <= qc.MAX_EXTRA
+
+    with pytest.raises(ValueError, match="invalid QC capacity"):
+        qc.sampling_plan(plan, voxel_limit=100_000_000)
+    with pytest.raises(ValueError, match="invalid QC capacity"):
+        qc.sampling_plan(plan, voxel_limit=qc.OFFLINE_MAX_VOXELS + 1, offline=True)
+    with pytest.raises(ValueError, match="invalid QC capacity"):
+        qc.sampling_plan(plan, offline="yes")  # type: ignore[arg-type]
+
+    offline_grid = qc.sampling_plan(plan, offline=True)
+    assert offline_grid["coverage"] == "full_voxel"
+    assert offline_grid["voxels"] == 95_744_000
+    assert offline_grid["counts"] == [800, 374, 320]
+
+    # Native Connectivity enforces 64M by default and allows streaming push/finish above 64M up to 512M.
+    from tm1.physical_models._native_gateway import _native_geometry
+
+    conn_cls = _native_geometry.phase_module().Connectivity
+    with pytest.raises((ValueError, MemoryError, OverflowError, RuntimeError)):
+        conn_cls((401, 400, 400), (0, 1, 2), 1024 * 1024)
+    offline_conn = conn_cls((401, 400, 400), (0, 1, 2), qc.FRONT_BYTES, qc.OFFLINE_MAX_VOXELS)
+    plane_zero = np.zeros((400, 400), dtype=np.uint8)
+    empty_area = np.empty(0, dtype=np.float64)
+    for _ in range(400):
+        offline_conn.push(plane_zero, empty_area)
+    plane_last = plane_zero.copy()
+    plane_last[-1, -1] = 1
+    offline_conn.push(plane_last, empty_area)
+    stats_64m = qc._unpack(offline_conn, (401, 400, 400), (401.0, 400.0, 400.0))
+    assert stats_64m["6"]["A"]["voxels"] == 64_159_999
+    assert stats_64m["6"]["B"]["main"]["first"] == 64_159_999
+    assert stats_64m["6"]["void"]["voxels"] == 64_160_000
+    assert stats_64m["6"]["void"]["mixed_roots"] == 1
+    with pytest.raises(ValueError):
+        conn_cls((2, 2, 2), (0, 1, 2), 1024 * 1024, qc.OFFLINE_MAX_VOXELS + 1)
+
+    # Conservative 32-example cap: 1x1x67 alternating A/B has 33 A boundary fragments (>31 stored).
+    alt = (np.arange(67, dtype=np.uint8) % 2).reshape(1, 1, 67)
+    alt_stats = qc.connectivity(alt)
+    assert alt_stats["6"]["A"]["count"] == 34
+    assert len(alt_stats["6"]["A"]["fragments"]) == 31
+    assert qc._refine_fragments(plan, alt_stats, (1, 1, 67), qc.MAX_EXTRA, None, float("inf")) == (0, False)
+
+    # Explicit offline voxel_limit < required still falls back to screening; negative timeout rejected.
+    assert qc.sampling_plan(plan, voxel_limit=80_000_000, offline=True)["coverage"] == "screening"
+    with pytest.raises(ValueError, match="invalid QC timeout"):
+        qc.quality_check(plan, seconds=-1.0)

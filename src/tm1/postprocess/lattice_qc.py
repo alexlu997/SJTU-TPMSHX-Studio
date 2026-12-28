@@ -13,12 +13,25 @@ from tm1.physical_models._native_gateway import _native_geometry
 from tm1.physical_models.tpms_phase import TAU, point_blocks, grid_axes
 
 MAX_VOXELS = 64_000_000
+OFFLINE_MAX_VOXELS = 512_000_000
+OFFLINE_MAX_SECONDS = 1800.0
 MAX_EXTRA = 8_000_000
+OFFLINE_MAX_EXTRA = 64_000_000
 MAX_RAYS = 250_000
 MAX_BYTES = 512 << 20
 FRONT_BYTES = 64 << 20
 _PHASES = ("A", "B", "S", "void")
 _LOCK = threading.Lock()
+
+
+def _resolve_voxel_limit(voxel_limit, offline):
+    if type(offline) is not bool:
+        raise ValueError("invalid QC capacity")
+    cap = OFFLINE_MAX_VOXELS if offline else MAX_VOXELS
+    limit = cap if voxel_limit is None else voxel_limit
+    if type(limit) is not int or not 0 < limit <= cap:
+        raise ValueError("invalid QC capacity")
+    return limit
 
 
 def counts_for_step(domain, step):
@@ -36,9 +49,8 @@ def counts_for_step(domain, step):
     return tuple(counts)
 
 
-def sampling_plan(plan, *, voxel_limit=MAX_VOXELS):
-    if type(voxel_limit) is not int or not 0 < voxel_limit <= MAX_VOXELS:
-        raise ValueError("invalid QC capacity")
+def sampling_plan(plan, *, voxel_limit=None, offline=False):
+    voxel_limit = _resolve_voxel_limit(voxel_limit, offline)
     step = min(plan.t_min / 3, plan.L_min / 12, plan.ell_min / 12)
     shape = counts_for_step(plan.domain_mm, step)
     total = math.prod(shape)
@@ -63,10 +75,19 @@ def sampling_plan(plan, *, voxel_limit=MAX_VOXELS):
     )
 
 
-def _scan(shape, order, frontier):
-    if not 0 < frontier <= FRONT_BYTES:
+def _scan(shape, order, frontier, voxel_limit=MAX_VOXELS):
+    if not 0 < frontier <= FRONT_BYTES or type(voxel_limit) is not int or not 0 < voxel_limit <= OFFLINE_MAX_VOXELS:
         raise ValueError("qc_capacity")
-    return _native_geometry.phase_module().Connectivity(shape, order, frontier)
+    mod = _native_geometry.phase_module()
+    if voxel_limit <= MAX_VOXELS:
+        return mod.Connectivity(shape, order, frontier)
+    try:
+        return mod.Connectivity(shape, order, frontier, voxel_limit)
+    except TypeError as exc:
+        raise RuntimeError(
+            "Loaded _tm1_geometry extension does not support offline 4-arg Connectivity; "
+            "rebuild and publish the geometry component before running offline QC"
+        ) from exc
 
 
 def _unpack(scan, shape, domain):
@@ -131,13 +152,16 @@ def connectivity(
     frontier_bytes=FRONT_BYTES,
     port_area=None,
     cancel=None,
+    voxel_limit=None,
+    offline=False,
 ):
     """Check independent A/B seeds in a supplied volume, with S encoded as 2."""
+    limit = _resolve_voxel_limit(voxel_limit, offline)
     m = np.asarray(mask)
     if (
         m.ndim != 3
         or not m.size
-        or m.size > MAX_VOXELS
+        or m.size > limit
         or m.dtype.kind not in "iu"
         or m.min() < 0
         or m.max() > 2
@@ -145,7 +169,7 @@ def connectivity(
     ):
         raise ValueError("invalid QC mask")
     order = _order(m.shape, scan_axis)
-    scan = _scan(m.shape, order, frontier_bytes)
+    scan = _scan(m.shape, order, frontier_bytes, limit)
     if port_area is not None and np.shape(port_area) != (*m.shape, 4):
         raise ValueError("expected four port channels")
     a = m.transpose(order)
@@ -188,9 +212,10 @@ def _states(stats, standalone=False):
 
 def inspect_mask(solid, q, **options):
     """Expose mask injection for independent reconstructions and perforation tests."""
+    limit = _resolve_voxel_limit(options.get("voxel_limit"), options.get("offline", False))
     if (
         np.shape(solid) != np.shape(q)
-        or np.size(q) > MAX_VOXELS
+        or np.size(q) > limit
         or not np.isfinite(q).all()
         or np.asarray(solid).dtype != bool
     ):
@@ -297,11 +322,14 @@ def voxel_scan(
     deadline=math.inf,
     frontier_bytes=FRONT_BYTES,
     shift=None,
+    voxel_limit=None,
+    offline=False,
 ):
-    if len(shape) != 3 or min(shape) < 1 or math.prod(map(int, shape)) > MAX_VOXELS or len(ports) > 4:
+    limit = _resolve_voxel_limit(voxel_limit, offline)
+    if len(shape) != 3 or min(shape) < 1 or math.prod(map(int, shape)) > limit or len(ports) > 4:
         raise ValueError("qc_capacity")
     order = _order(shape, scan_axis)
-    scan = _scan(shape, order, frontier_bytes)
+    scan = _scan(shape, order, frontier_bytes, limit)
     plane = math.prod(shape[i] for i in order[1:])
     width = min(block_width, 2**20 // plane)
     if width < 1:
@@ -350,7 +378,7 @@ def voxel_scan(
     return stats, results
 
 
-def _refine_fragments(plan, components, shape, remaining, cancel, deadline):
+def _refine_fragments(plan, components, shape, remaining, cancel, deadline, *, tile_limit=1 << 20):
     """Track each clipped component on global half- and quarter-step grids.
 
     A two-voxel halo separates actual box faces from the artificial tile faces.
@@ -370,7 +398,7 @@ def _refine_fragments(plan, components, shape, remaining, cancel, deadline):
             for scale in (2, 4):
                 dims = tuple(map(int, (end - start) * scale))
                 size = math.prod(dims)
-                if used + size > remaining or size > 2**20:
+                if used + size > remaining or size > tile_limit:
                     return used, False
                 used += size
                 axes = [(a + (np.arange(n) + 0.5) / scale) * step for a, n, step in zip(start, dims, h)]
@@ -1129,14 +1157,20 @@ def quality_check(
     scan_axis=None,
     min_wall_mm=None,
     standalone=False,
-    voxel_limit=MAX_VOXELS,
+    voxel_limit=None,
     byte_limit=MAX_BYTES,
     cancel=None,
-    seconds=60.0,
+    seconds=None,
     refinement=None,
     calibrated=True,
+    offline=False,
 ):
-    sample = sampling_plan(plan, voxel_limit=voxel_limit)
+    resolved_voxel_limit = _resolve_voxel_limit(voxel_limit, offline)
+    max_seconds = OFFLINE_MAX_SECONDS if offline else 60.0
+    resolved_seconds = max_seconds if seconds is None else seconds
+    if type(resolved_seconds) not in (int, float) or not math.isfinite(resolved_seconds) or resolved_seconds < 0:
+        raise ValueError("invalid QC timeout")
+    sample = sampling_plan(plan, voxel_limit=resolved_voxel_limit, offline=offline)
     result = dict(
         version=2,
         scope="core_before_shell",
@@ -1163,7 +1197,7 @@ def quality_check(
         result["unresolved"].append("qc_capacity")
         result["coverage"] = "unresolved"
         return result
-    deadline = time.monotonic() + min(60.0, seconds)
+    deadline = time.monotonic() + min(max_seconds, resolved_seconds)
     try:
         _check(cancel, deadline)
         failures, warnings, doubts = result["failures"], result["warnings"], result["unresolved"]
@@ -1201,13 +1235,17 @@ def quality_check(
             scan_axis=scan_axis,
             cancel=cancel,
             deadline=deadline,
+            voxel_limit=resolved_voxel_limit,
+            offline=offline,
         )
         bad, cut, uncertain = _states(stats, standalone)
         refined = 0
+        extra_budget = OFFLINE_MAX_EXTRA if offline else MAX_EXTRA
+        tile_limit = (16 << 20) if offline else (1 << 20)
         if sample["coverage"] == "full_voxel":
             while (
                 uncertain
-                and refined + 8 * math.prod(shape) <= MAX_EXTRA
+                and refined + 8 * math.prod(shape) <= extra_budget
                 and shape[0] < 4 * sample["counts"][0]
             ):
                 shape = [2 * n for n in shape]
@@ -1220,11 +1258,13 @@ def quality_check(
                     scan_axis=scan_axis,
                     cancel=cancel,
                     deadline=deadline,
+                    voxel_limit=resolved_voxel_limit,
+                    offline=offline,
                 )
                 bad, cut, uncertain = _states(stats, standalone)
             if cut and not (bad or uncertain):
                 added, confirmed = _refine_fragments(
-                    plan, stats, shape, MAX_EXTRA - refined, cancel, deadline
+                    plan, stats, shape, extra_budget - refined, cancel, deadline, tile_limit=tile_limit
                 )
                 refined += added
                 if not confirmed:

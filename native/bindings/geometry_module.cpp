@@ -618,7 +618,9 @@ void bind_phase(nb::module_& module) {
     }, "code"_a, "shape"_a, "box"_a, "maps"_a.noconvert(), "parameters"_a, "k"_a,
        "samples"_a, "phase"_a, "limits"_a, "stop"_a);
     nb::class_<g::Connectivity>(module,"Connectivity")
-        .def(nb::init<g::Shape,g::Shape,std::size_t>())
+        .def(nb::init<g::Shape,g::Shape,std::size_t,std::size_t>(),
+             "shape"_a, "order"_a, "byte_limit"_a,
+             "voxel_limit"_a = g::Connectivity::DEFAULT_MAX_VOXELS)
         .def("push",[](g::Connectivity& scan, const Masks& masks, const Input& area) {
             const ArrayView<const std::uint8_t> data{masks.data(),masks.size()};
             const auto openings = view(field_input(area));

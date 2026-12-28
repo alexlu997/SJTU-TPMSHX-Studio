@@ -210,13 +210,16 @@ struct Connectivity::State {
     bool done{};
 };
 
-Connectivity::Connectivity(Shape shape, Shape order, std::size_t limit) : state_(std::make_unique<State>()) {
+Connectivity::Connectivity(Shape shape, Shape order, std::size_t limit, std::size_t voxel_limit)
+    : state_(std::make_unique<State>()) {
     auto sorted = order;
     std::sort(sorted.begin(), sorted.end());
-    if (sorted != Shape{0,1,2} || limit > 64u*1024*1024) throw std::invalid_argument("invalid QC scan");
+    if (sorted != Shape{0,1,2} || limit > 64u*1024*1024 ||
+        !voxel_limit || voxel_limit > OFFLINE_MAX_VOXELS)
+        throw std::invalid_argument("invalid QC scan");
     std::size_t count = 1;
     for (auto n : shape) {
-        if (!n || n > 64'000'000/count) throw std::length_error("qc_capacity: voxel count");
+        if (!n || n > voxel_limit/count) throw std::length_error("qc_capacity: voxel count");
         count *= n;
     }
     state_->shape = shape;

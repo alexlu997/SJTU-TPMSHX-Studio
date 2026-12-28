@@ -697,6 +697,31 @@ void check_phase_wall() {
     for (const auto& row : scan.finish()) if (row[1]==3 && row[2]==-1) {
         check(row[6]==(row[0]==6 ? 0. : 1.),"diagonal void leak test failed");
     }
+    // Default voxel cap remains 64M; explicit offline cap allows up to 512M and rejects 0 or >512M.
+    rejects<std::length_error>([&] {
+        g::Connectivity({400, 400, 401}, {0, 1, 2}, 1024 * 1024);
+    }, "default 64M voxel cap accepted 64.16M voxels");
+    {
+        g::Connectivity offline_ok({401, 400, 400}, {0, 1, 2}, 64u * 1024 * 1024, g::Connectivity::OFFLINE_MAX_VOXELS);
+        std::vector<std::uint8_t> zeros(400u * 400u, 0u);
+        for (std::size_t s = 0; s < 400; ++s) offline_ok.push({zeros.data(), zeros.size()}, {nullptr, 0});
+        zeros.back() = 1u;
+        offline_ok.push({zeros.data(), zeros.size()}, {nullptr, 0});
+        bool checked_b = false;
+        for (const auto& row : offline_ok.finish()) {
+            if (row[0] == 6. && row[1] == 1. && row[2] == 1.) {
+                check(row[3] == 1. && row[4] == 64'159'999., "offline >64M push/finish last-voxel index mismatch");
+                checked_b = true;
+            }
+        }
+        check(checked_b, "offline >64M push/finish missing B main row");
+    }
+    rejects<std::invalid_argument>([&] {
+        g::Connectivity({2, 2, 2}, {0, 1, 2}, 1024 * 1024, 0);
+    }, "zero voxel limit accepted");
+    rejects<std::invalid_argument>([&] {
+        g::Connectivity({2, 2, 2}, {0, 1, 2}, 1024 * 1024, g::Connectivity::OFFLINE_MAX_VOXELS + 1);
+    }, "voxel limit above 512M accepted");
 }
 
 int main() {

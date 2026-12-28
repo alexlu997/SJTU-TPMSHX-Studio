@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -17,7 +19,10 @@ from engineering.scripts.ntop_remote import (
     _BridgeHTTPServer,
     _http_request,
     _should_bypass_proxy,
+    compute_port_boxes_mm,
+    prepare_remote_job,
     submit_remote_build,
+    verify_sealed_v2_bundle,
 )
 
 _MOCK_NTOPCL = """
@@ -50,6 +55,13 @@ print('Loaded license successfully')
 mode = in_doc.get('mock_mode', 'ok')
 if mode == 'sleep':
     time.sleep(30)
+    raise SystemExit(0)
+if mode == 'sleep_short':
+    time.sleep(0.4)
+    out_path.write_text(json.dumps({'template_content': nb_path.read_text(encoding='utf-8')}), encoding='utf-8')
+    raise SystemExit(0)
+if mode == 'empty_outputs':
+    out_path.write_text(json.dumps({'outputs': []}), encoding='utf-8')
     raise SystemExit(0)
 if mode == 'fail':
     print('Simulated nTopCL failure', file=sys.stderr)
@@ -122,9 +134,10 @@ def test_ntop_remote_uses_only_stdlib_imports():
     assert non_stdlib == set(), f'ntop_remote.py must stay stdlib-only, found: {sorted(non_stdlib)}'
 
 
-def test_bridge_auth_templates_and_schema(bridge_fixture):
+def test_bridge_auth_templates_schema_and_same_mtime_rehash(bridge_fixture):
     url = bridge_fixture['url']
     token = bridge_fixture['token']
+    tpl_path = bridge_fixture['tpl_dir'] / 'tpms_implicit.ntop'
 
     status, body = _http_request(f'{url}/health')
     assert status == 200
@@ -140,25 +153,36 @@ def test_bridge_auth_templates_and_schema(bridge_fixture):
 
     status, body = _http_request(f'{url}/v1/templates', token=token)
     assert status == 200
-    names = [row['name'] for row in json.loads(body)['templates']]
-    assert names == ['tpms_implicit.ntop', '路线2模板.ntop']
+    tpl_rows = json.loads(body)['templates']
+    assert [row['name'] for row in tpl_rows] == ['tpms_implicit.ntop', '路线2模板.ntop']
+    orig_sha = hashlib.sha256(b'original-template').hexdigest()
+    assert tpl_rows[0]['sha256'] == orig_sha
 
-    status, _ = _http_request(f'{url}/v1/templates/..%2Fevil.ntop/schema', token=token)
-    assert status == 404
-
+    # A09: Same-size + preserved-mtime overwrite must be detected immediately (no stale mtime hash cache).
+    st_before = tpl_path.stat()
+    tpl_path.write_bytes(b'MUTATED!-template')
+    os.utime(tpl_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    mutated_sha = hashlib.sha256(b'MUTATED!-template').hexdigest()
+    assert mutated_sha != orig_sha
+    status, body = _http_request(f'{url}/v1/templates', token=token)
+    assert json.loads(body)['templates'][0]['sha256'] == mutated_sha
     status, body = _http_request(f'{url}/v1/templates/tpms_implicit.ntop/schema', token=token)
     assert status == 200
     schema = json.loads(body)
     assert schema['exit_code'] == 0
+    assert schema['template_sha256'] == mutated_sha
     assert schema['input_template']['inputs'][0]['name'] == 'implicit_csv'
-    assert schema['output_template']['outputs'][0]['name'] == 'volume_mm3'
+
+    status, _ = _http_request(f'{url}/v1/templates/..%2Fevil.ntop/schema', token=token)
+    assert status == 404
 
 
-def test_submit_remote_build_roundtrip_and_template_immutability(bridge_fixture, tmp_path: Path):
+def test_submit_remote_build_roundtrip_template_binding_and_immutability(bridge_fixture, tmp_path: Path):
     bundle = tmp_path / 'sample_bundle'
     bundle.mkdir()
     (bundle / 'tpms_implicit.csv').write_text('0,0,0,-0.2\n1,0,0,0.3\n', encoding='utf-8')
     out_dir = tmp_path / 'downloaded'
+    expected_sha = hashlib.sha256(b'original-template').hexdigest()
 
     inputs_payload = {
         'inputs': [
@@ -176,22 +200,112 @@ def test_submit_remote_build_roundtrip_and_template_immutability(bridge_fixture,
         save_notebook=True,
         poll_interval_s=0.05,
         timeout_s=20,
+        expected_template_sha256=expected_sha,
+        required_outputs=['core.stl'],
+        require_output_json=True,
     )
     assert job['state'] == 'completed'
     assert job['exit_code'] == 0
+    assert job['template_sha256'] == expected_sha
     assert job['output_json']['outputs'][0]['value'] == 1234.5
-    assert (out_dir / 'core.stl').read_text(encoding='utf-8').startswith('solid core')
+    out_names = {row['name']: row for row in job['output_files']}
+    assert {'core.stl', 'ntopcl.log', 'output.json', 'tpms_implicit.ntop'} <= set(out_names)
+    assert out_names['core.stl']['sha256'] == hashlib.sha256((out_dir / 'core.stl').read_bytes()).hexdigest()
     assert (out_dir / 'tpms_implicit.ntop').read_text(encoding='utf-8') == 'rebuilt-notebook-data'
-    assert (out_dir / 'ntopcl.log').is_file()
-    # Original whitelisted template must never be overwritten by -s.
     assert (bridge_fixture['tpl_dir'] / 'tpms_implicit.ntop').read_text(encoding='utf-8') == 'original-template'
+
+    # A09: Mismatched expected_template_sha256 must be rejected at submit time.
+    with pytest.raises(RuntimeError, match='HTTP 400|does not match expected'):
+        submit_remote_build(
+            bridge_fixture['url'],
+            token=bridge_fixture['token'],
+            template='tpms_implicit.ntop',
+            inputs_payload=inputs_payload,
+            bundle_dir=bundle,
+            expected_template_sha256='0' * 64,
+            poll_interval_s=0.05,
+            timeout_s=20,
+        )
+
+    # A09: Missing required output on completed job must fail verification.
+    with pytest.raises(RuntimeError, match='missing non-empty required output'):
+        submit_remote_build(
+            bridge_fixture['url'],
+            token=bridge_fixture['token'],
+            template='tpms_implicit.ntop',
+            inputs_payload={'mock_mode': 'empty_outputs', 'inputs': []},
+            expected_template_sha256=expected_sha,
+            required_outputs=['FinalBody.stl'],
+            poll_interval_s=0.05,
+            timeout_s=20,
+        )
+
+    # A09: Replacing template on disk AFTER submission does not alter the queued snapshot executed by nTopCL.
+    st, raw = _http_request(
+        f'{bridge_fixture["url"]}/v1/jobs',
+        method='POST',
+        token=bridge_fixture['token'],
+        headers={'Content-Type': 'application/json'},
+        data=json.dumps({
+            'template': 'tpms_implicit.ntop',
+            'expected_template_sha256': expected_sha,
+            'inputs': {'mock_mode': 'sleep_short', 'inputs': []},
+        }).encode('utf-8'),
+    )
+    assert st == 202
+    job_id = json.loads(raw)['job_id']
+    (bridge_fixture['tpl_dir'] / 'tpms_implicit.ntop').write_text('replaced-while-running', encoding='utf-8')
+    deadline = time.monotonic() + 10.0
+    final = json.loads(raw)
+    while final['state'] in ('queued', 'running') and time.monotonic() < deadline:
+        time.sleep(0.05)
+        _, body = _http_request(f'{bridge_fixture["url"]}/v1/jobs/{job_id}', token=bridge_fixture['token'])
+        final = json.loads(body)
+    assert final['state'] == 'completed'
+    assert final['template_sha256'] == expected_sha
+    assert final['output_json']['template_content'] == 'original-template'
+
+
+def test_submit_without_download_skips_zip_and_serves_artifact_on_demand(bridge_fixture, tmp_path: Path):
+    bundle = tmp_path / 'sample_bundle'
+    bundle.mkdir()
+    (bundle / 'tpms_implicit.csv').write_text('0,0,0,-0.2\n1,0,0,0.3\n', encoding='utf-8')
+    inputs_payload = {
+        'inputs': [
+            {'name': 'implicit_csv', 'type': 'file_path', 'value': '{{INPUT_DIR}}/tpms_implicit.csv'},
+            {'name': 'stl_out', 'type': 'file_path', 'value': '{{OUTPUT_DIR}}/core.stl'},
+        ]
+    }
+    job = submit_remote_build(
+        bridge_fixture['url'],
+        token=bridge_fixture['token'],
+        template='tpms_implicit.ntop',
+        inputs_payload=inputs_payload,
+        bundle_dir=bundle,
+        output_dir=None,
+        poll_interval_s=0.05,
+        timeout_s=20,
+    )
+    assert job['state'] == 'completed'
+    assert job['artifact_bytes'] == 0
+    assert job['artifact_ready'] is True
+    job_dir = bridge_fixture['work_dir'] / f'job-{job["job_id"]}'
+    assert not (job_dir / 'artifact.zip').exists()
+    assert 'core.stl' in {row['name'] for row in job['output_files']}
+
+    st, zip_bytes = _http_request(
+        f'{bridge_fixture["url"]}/v1/jobs/{job["job_id"]}/artifact',
+        token=bridge_fixture['token'],
+    )
+    assert st == 200
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), 'r') as zf:
+        assert 'core.stl' in zf.namelist()
 
 
 def test_bridge_rejects_zip_slip_handles_failure_and_cancels_running_job(bridge_fixture, tmp_path: Path):
     url = bridge_fixture['url']
     token = bridge_fixture['token']
 
-    # Zip Slip payload must be rejected with HTTP 400.
     bad_buf = io.BytesIO()
     with zipfile.ZipFile(bad_buf, 'w') as zf:
         zf.writestr('../../escape.txt', 'bad')
@@ -205,7 +319,6 @@ def test_bridge_rejects_zip_slip_handles_failure_and_cancels_running_job(bridge_
     )
     assert status == 400
 
-    # Non-zero nTopCL exit returns failed state with captured log.
     fail_out = tmp_path / 'fail_out'
     failed = submit_remote_build(
         url,
@@ -221,7 +334,6 @@ def test_bridge_rejects_zip_slip_handles_failure_and_cancels_running_job(bridge_
     assert 'Simulated nTopCL failure' in failed['log_tail']
     assert (fail_out / 'ntopcl.log').is_file()
 
-    # Running job can be cancelled via POST /v1/jobs/<id>/cancel.
     status, body = _http_request(
         f'{url}/v1/jobs',
         method='POST',
@@ -259,3 +371,1112 @@ def test_tailscale_and_private_urls_bypass_system_proxy():
     ):
         assert _should_bypass_proxy(url) is True
     assert _should_bypass_proxy('https://example.com/health') is False
+
+
+def _make_ports_crossflow(domain_mm: list[float]) -> list[dict]:
+    dx, dy, dz = domain_mm
+    return [
+        {
+            'side': 'A', 'role': 'inlet', 'face': 'x_min', 'flow': [1, 0, 0],
+            'center_mm': [0.0, 0.5 * dy, 0.5 * dz],
+            'ranges_mm': [[0.0, 0.0], [0.0, dy], [0.0, dz]], 'full_face': True,
+        },
+        {
+            'side': 'A', 'role': 'outlet', 'face': 'x_max', 'flow': [1, 0, 0],
+            'center_mm': [dx, 0.5 * dy, 0.5 * dz],
+            'ranges_mm': [[dx, dx], [0.0, dy], [0.0, dz]], 'full_face': True,
+        },
+        {
+            'side': 'B', 'role': 'inlet', 'face': 'y_min', 'flow': [0, 1, 0],
+            'center_mm': [0.5 * dx, 0.0, 0.5 * dz],
+            'ranges_mm': [[0.0, dx], [0.0, 0.0], [0.0, dz]], 'full_face': True,
+        },
+        {
+            'side': 'B', 'role': 'outlet', 'face': 'y_max', 'flow': [0, 1, 0],
+            'center_mm': [0.5 * dx, dy, 0.5 * dz],
+            'ranges_mm': [[0.0, dx], [dy, dy], [0.0, dz]], 'full_face': True,
+        },
+    ]
+
+
+def _grid_csv_bytes(dom: list[float], counts: list[int], cols: int, val_fn) -> bytes:
+    nx, ny, nz = counts
+    hx, hy, hz = dom[0] / (nx - 1), dom[1] / (ny - 1), dom[2] / (nz - 1)
+    lines = []
+    for iz in range(nz):
+        for iy in range(ny):
+            for ix in range(nx):
+                x, y, z = ix * hx, iy * hy, iz * hz
+                extra = val_fn(x, y, z)
+                vals = [x, y, z, *extra]
+                assert len(vals) == cols
+                lines.append(','.join(f'{v:.17g}' for v in vals))
+    return ('\n'.join(lines) + '\n').encode('ascii')
+
+
+def _seal_bundle_docs(dest: Path, base_names: list[str], mapping_base: dict, prov_base: dict) -> Path:
+    records = [
+        {
+            'name': name,
+            'bytes': (dest / name).stat().st_size,
+            'sha256': hashlib.sha256((dest / name).read_bytes()).hexdigest(),
+        }
+        for name in base_names
+    ]
+    m_base = dict(mapping_base)
+    if 'content_sha256' in m_base and m_base['content_sha256'] == '__AUTO__':
+        m_base['content_sha256'] = hashlib.sha256(
+            json.dumps(records, ensure_ascii=False, allow_nan=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
+        ).hexdigest()
+    p_base = dict(prov_base)
+    if m_base.get('plan_sha256') == '__AUTO__':
+        m_clean = {k: v for k, v in m_base.items() if k != 'plan_sha256'}
+        p_clean = {k: v for k, v in p_base.items() if k != 'plan_sha256'}
+        plan_sha = hashlib.sha256(
+            json.dumps([m_clean, p_clean], ensure_ascii=False, allow_nan=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
+        ).hexdigest()
+        m_base['plan_sha256'] = plan_sha
+        p_base['plan_sha256'] = plan_sha
+    mapping = {**m_base, 'files': records}
+    mapping_bytes = (json.dumps(mapping, indent=2) + '\n').encode('utf-8')
+    (dest / 'ntop_mapping.json').write_bytes(mapping_bytes)
+    map_rec = {'name': 'ntop_mapping.json', 'bytes': len(mapping_bytes), 'sha256': hashlib.sha256(mapping_bytes).hexdigest()}
+    prov = {
+        **p_base,
+        'created_utc': '2026-12-28T00:00:00.000000Z',
+        'files': [*records, map_rec],
+    }
+    (dest / 'provenance.json').write_bytes((json.dumps(prov, indent=2) + '\n').encode('utf-8'))
+    return dest
+
+
+def _write_sealed_bundle(
+    dest: Path,
+    *,
+    topology: str = 'Gyroid',
+    domain_mm: list[float] | None = None,
+    ports: list[dict] | None = None,
+    with_implicit: bool = False,
+    implicit_eligible: bool = True,
+    implicit_requested_override: bool | None = None,
+    implicit_qc_state: str = 'pass',
+    coverage: str = 'full_voxel',
+    qc_state: str = 'pass',
+    qc_failures: list[str] | None = None,
+    qc_unresolved: list[str] | None = None,
+    export_allowed: bool = True,
+    mutate_mapping=None,
+    mutate_prov=None,
+    mutate_file=None,
+) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    dom = domain_mm or [48.0, 24.0, 24.0]
+    counts = [2, 2, 2]
+    port_rows = ports if ports is not None else _make_ports_crossflow(dom)
+    base_names = [
+        'Lfield.csv', 'tfield.csv', 'geometry.csv', 'controls.csv', 'ports.csv',
+        'phase_x.csv', 'phase_y.csv', 'phase_z.csv',
+        'grad_phase_x.csv', 'grad_phase_y.csv', 'grad_phase_z.csv',
+        'ntop_formula_zh.md',
+    ]
+    if with_implicit:
+        base_names.append('tpms_implicit.csv')
+
+    (dest / 'Lfield.csv').write_bytes(_grid_csv_bytes(dom, counts, 4, lambda x, y, z: [7.0]))
+    (dest / 'tfield.csv').write_bytes(_grid_csv_bytes(dom, counts, 4, lambda x, y, z: [0.45]))
+    (dest / 'geometry.csv').write_bytes(b'x_mm,y_mm,z_mm,L_mm,t_mm\n0,0,0,7,0.45\n')
+    (dest / 'controls.csv').write_bytes(b'x_mm,y_mm,z_mm,L_mm,t_mm\n0,0,0,7,0.45\n')
+    (dest / 'phase_x.csv').write_bytes(_grid_csv_bytes(dom, counts, 4, lambda x, y, z: [0.9 * x]))
+    (dest / 'phase_y.csv').write_bytes(_grid_csv_bytes(dom, counts, 4, lambda x, y, z: [0.9 * y]))
+    (dest / 'phase_z.csv').write_bytes(_grid_csv_bytes(dom, counts, 4, lambda x, y, z: [0.9 * z]))
+    (dest / 'grad_phase_x.csv').write_bytes(_grid_csv_bytes(dom, counts, 6, lambda x, y, z: [0.9, 0.0, 0.0]))
+    (dest / 'grad_phase_y.csv').write_bytes(_grid_csv_bytes(dom, counts, 6, lambda x, y, z: [0.0, 0.9, 0.0]))
+    (dest / 'grad_phase_z.csv').write_bytes(_grid_csv_bytes(dom, counts, 6, lambda x, y, z: [0.0, 0.0, 0.9]))
+    (dest / 'ntop_formula_zh.md').write_bytes(b'# formula\n')
+    if with_implicit:
+        (dest / 'tpms_implicit.csv').write_bytes(_grid_csv_bytes(dom, counts, 4, lambda x, y, z: [-0.2]))
+
+    p_lines = [
+        'side,role,face,flow_x,flow_y,flow_z,center_x_mm,center_y_mm,center_z_mm,'
+        'x_min_mm,x_max_mm,y_min_mm,y_max_mm,z_min_mm,z_max_mm,full_face'
+    ]
+    for p in port_rows:
+        vals = [
+            *p['flow'], *p['center_mm'],
+            *(x for pair in p['ranges_mm'] for x in pair),
+            int(p['full_face']),
+        ]
+        p_lines.append(','.join([p['side'], p['role'], p['face'], *(f'{x:.17g}' for x in vals)]))
+    (dest / 'ports.csv').write_bytes(('\n'.join(p_lines) + '\n').encode('utf-8'))
+
+    if mutate_file is not None:
+        mutate_file(dest)
+
+    ordered = [*base_names, 'ntop_mapping.json', 'provenance.json']
+    units = {
+        'Lfield.csv': 'mm', 'tfield.csv': 'mm', 'geometry.csv': 'mm', 'controls.csv': 'mm', 'ports.csv': 'mm',
+        'phase_x.csv': 'rad', 'phase_y.csv': 'rad', 'phase_z.csv': 'rad',
+        'grad_phase_x.csv': 'rad/mm', 'grad_phase_y.csv': 'rad/mm', 'grad_phase_z.csv': 'rad/mm',
+    }
+    if with_implicit:
+        units['tpms_implicit.csv'] = 'mm'
+
+    phase_sha = 'a' * 64
+    req_counts = [412, 206, 206]
+    samp_counts = req_counts if coverage == 'full_voxel' else [64, 32, 32]
+    total_samp = samp_counts[0] * samp_counts[1] * samp_counts[2]
+    va = total_samp // 3
+    vb = total_samp // 3
+    vs = total_samp - va - vb
+
+    axis_idx = {'x': 0, 'y': 1, 'z': 2}
+    qc_port_rows = []
+    pa_a = [0.0, 0.0, 0.0, 0.0]
+    pa_b = [0.0, 0.0, 0.0, 0.0]
+    pa_s = [0.0, 0.0, 0.0, 0.0]
+    for pi, p in enumerate(port_rows):
+        ax = axis_idx[p['face'][0]]
+        tang = [d for d in range(3) if d != ax]
+        win_a = (p['ranges_mm'][tang[0]][1] - p['ranges_mm'][tang[0]][0]) * (p['ranges_mm'][tang[1]][1] - p['ranges_mm'][tang[1]][0])
+        own_a = 0.4 * win_a
+        opp_a = 0.4 * win_a
+        sol_a = win_a - own_a - opp_a
+        qc_port_rows.append({
+            'side': p['side'],
+            'role': p['role'],
+            'face': p['face'],
+            'own_mm2': own_a,
+            'connected_mm2': own_a,
+            'opposite_mm2': opp_a,
+            'solid_mm2': sol_a,
+        })
+        if p['side'] == 'A':
+            pa_a[pi], pa_b[pi], pa_s[pi] = own_a, opp_a, sol_a
+        else:
+            pa_b[pi], pa_a[pi], pa_s[pi] = own_a, opp_a, sol_a
+
+    def _comp_block(v_a: int, v_b: int, v_s: int) -> dict:
+        return {
+            'A': {'count': 1, 'voxels': v_a, 'internal': 0, 'mixed_roots': 0, 'main': {'voxels': v_a, 'touches_box': True, 'seed_mask': 1, 'port_area_mm2': list(pa_a), 'port_mask': 15}, 'fragments': []},
+            'B': {'count': 1, 'voxels': v_b, 'internal': 0, 'mixed_roots': 0, 'main': {'voxels': v_b, 'touches_box': True, 'seed_mask': 2, 'port_area_mm2': list(pa_b), 'port_mask': 15}, 'fragments': []},
+            'S': {'count': 1, 'voxels': v_s, 'internal': 0, 'mixed_roots': 0, 'main': {'voxels': v_s, 'touches_box': True, 'seed_mask': 4, 'port_area_mm2': list(pa_s), 'port_mask': 15}, 'fragments': []},
+            'void': {'count': 2, 'voxels': v_a + v_b, 'internal': 0, 'mixed_roots': 0, 'main': {'voxels': v_a, 'touches_box': True, 'seed_mask': 1, 'port_area_mm2': [0.0, 0.0, 0.0, 0.0], 'port_mask': 0}, 'fragments': [{'voxels': v_b, 'touches_box': True, 'seed_mask': 2}]},
+        }
+
+    mapping_base = {
+        'format': 'tm1.ntop-reverse-mapping/2',
+        'coordinate_units': 'mm',
+        'domain_mm': dom,
+        'counts': counts,
+        'ports': port_rows,
+        'fields': {'L': {'min_mm': 7.0, 'max_mm': 7.0}, 't': {'min_mm': 0.45, 'max_mm': 0.45}},
+        'field_units_by_file': units,
+        'tpms': {'topology': topology, 'delta_levelset': 0.0},
+        'phase': {'phase_plan_sha256': phase_sha, 'jacobian_rows': ['x', 'y', 'z'], 'phase_units': 'rad', 'gradient_units': 'rad/mm'},
+        'wall': {'delta': 0.0, 'epsG': 1e-8, 'Gmax': 3.2, 'R_mm': 0.9},
+        'qc': {
+            'export_allowed': export_allowed,
+            'coverage': coverage,
+            'state': qc_state,
+            'core': qc_state,
+            'boundary': 'pass',
+            'failures': list(qc_failures or []),
+            'unresolved': list(qc_unresolved or []),
+            'refinement_voxels': 0,
+            'checked_counts': list(samp_counts),
+            'wall': {'state': 'pass', 'certified': True, 'unresolved_count': 0},
+            'sampling': {
+                'coverage': coverage,
+                'counts': list(samp_counts),
+                'voxels': total_samp,
+                'required_counts': list(req_counts),
+                'required_voxels': req_counts[0] * req_counts[1] * req_counts[2],
+                'resolution_mm': [dom[d] / samp_counts[d] for d in range(3)],
+            },
+            'components': {
+                '6': _comp_block(va, vb, vs),
+                '26': _comp_block(va, vb, vs),
+            },
+            'ports': qc_port_rows,
+        },
+        'implicit': {
+            'requested': with_implicit if implicit_requested_override is None else implicit_requested_override,
+            'eligible': with_implicit and implicit_eligible,
+            'requested_counts': counts if with_implicit else None,
+            'qc': {'state': implicit_qc_state if with_implicit else 'not_checked'},
+        },
+        'formula': {
+            'topology': topology,
+            'domain_mm': dom,
+            'delta': 0.0,
+            'epsG': 1e-8,
+            'Gmax': 3.2,
+            'R': 0.9,
+            't_min': 0.45,
+            'probes': [{'xyz_mm': [1.0, 2.0, 3.0], 'P': [0.0, 0.0, 0.0], 'J': [[1, 0, 0], [0, 1, 0], [0, 0, 1]], 'T': 0.45, 'F': -0.2}],
+        },
+        'ordered_names': ordered,
+        'content_sha256': '__AUTO__',
+        'plan_sha256': '__AUTO__',
+    }
+    prov_base = {
+        'format': 'tm1.ntop-provenance/2',
+        'mapping': 'ntop_mapping.json',
+        'phase_plan_sha256': phase_sha,
+        'plan_sha256': '__AUTO__',
+    }
+    if mutate_mapping is not None:
+        mutate_mapping(mapping_base)
+    if mutate_prov is not None:
+        mutate_prov(prov_base)
+    return _seal_bundle_docs(dest, base_names, mapping_base, prov_base)
+
+
+def test_verify_sealed_v2_bundle_accepts_valid_and_rejects_a06_a07_counterexamples(tmp_path: Path):
+    b14 = _write_sealed_bundle(tmp_path / 'b14')
+    verified = verify_sealed_v2_bundle(b14)
+    assert len(verified['ordered_names']) == 14
+    verify_sealed_v2_bundle(b14, expected_provenance_sha256=verified['provenance_sha256'])
+
+    b15 = _write_sealed_bundle(tmp_path / 'b15', with_implicit=True)
+    assert len(verify_sealed_v2_bundle(b15)['ordered_names']) == 15
+
+    with pytest.raises(ValueError, match='provenance.json sha256'):
+        verify_sealed_v2_bundle(b14, expected_provenance_sha256='0' * 64)
+
+    # Tampered member file fails sha256.
+    (b14 / 'phase_x.csv').write_bytes(b'corrupted\n')
+    with pytest.raises(ValueError, match='size mismatch|sha256 mismatch'):
+        verify_sealed_v2_bundle(b14)
+
+    # Extra unsealed file fails.
+    b_extra = _write_sealed_bundle(tmp_path / 'b_extra')
+    (b_extra / 'stray.txt').write_text('x', encoding='utf-8')
+    with pytest.raises(ValueError, match='do not match sealed ordered_names'):
+        verify_sealed_v2_bundle(b_extra)
+
+    # A06: Missing digests even with matching file manifest must fail!
+    def _drop_digests(m):
+        m.pop('content_sha256', None)
+        m.pop('plan_sha256', None)
+        m['phase'].pop('phase_plan_sha256', None)
+
+    def _drop_prov_digests(p):
+        p.pop('plan_sha256', None)
+        p.pop('phase_plan_sha256', None)
+
+    b_nodig = _write_sealed_bundle(tmp_path / 'b_nodig', mutate_mapping=_drop_digests, mutate_prov=_drop_prov_digests)
+    with pytest.raises(ValueError, match='Missing or malformed'):
+        verify_sealed_v2_bundle(b_nodig)
+
+    # A06: Contradictory QC (export_allowed=True with unresolved/failures) must fail!
+    b_qc_bad = _write_sealed_bundle(
+        tmp_path / 'b_qc_bad', qc_state='unresolved', qc_failures=['wall_thickness'], qc_unresolved=['boundary_fragment_extent'],
+    )
+    with pytest.raises(ValueError, match='inconsistent with export_allowed|lists failures'):
+        verify_sealed_v2_bundle(b_qc_bad)
+
+    # A06: 14-file bundle with implicit.requested=True must fail!
+    b14_imp_req = _write_sealed_bundle(tmp_path / 'b14_imp_req', implicit_requested_override=True)
+    with pytest.raises(ValueError, match='implicit.requested'):
+        verify_sealed_v2_bundle(b14_imp_req)
+
+    # A06: 15-file bundle with implicit.eligible=False or implicit.qc.state != pass must fail!
+    b15_bad = _write_sealed_bundle(tmp_path / 'b15_bad', with_implicit=True, implicit_eligible=False)
+    with pytest.raises(ValueError, match='implicit.eligible=true'):
+        verify_sealed_v2_bundle(b15_bad)
+    b15_qc_fail = _write_sealed_bundle(tmp_path / 'b15_qc_fail', with_implicit=True, implicit_qc_state='fail')
+    with pytest.raises(ValueError, match='implicit.qc.state'):
+        verify_sealed_v2_bundle(b15_qc_fail)
+
+    # A07: NaN or full_face=2 in ports.csv with valid hashes must fail!
+    def _corrupt_ports_nan(d: Path):
+        text = (d / 'ports.csv').read_text(encoding='utf-8').replace('A,inlet,x_min,1,0,0,0,', 'A,inlet,x_min,1,0,0,nan,')
+        (d / 'ports.csv').write_text(text, encoding='utf-8')
+
+    b_pnan = _write_sealed_bundle(tmp_path / 'b_pnan', mutate_file=_corrupt_ports_nan)
+    with pytest.raises(ValueError, match='non-finite'):
+        verify_sealed_v2_bundle(b_pnan)
+
+    def _corrupt_ports_ff2(d: Path):
+        lines = (d / 'ports.csv').read_text(encoding='utf-8').splitlines()
+        lines[1] = lines[1][:-1] + '2'
+        (d / 'ports.csv').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    b_pff2 = _write_sealed_bundle(tmp_path / 'b_pff2', mutate_file=_corrupt_ports_ff2)
+    with pytest.raises(ValueError, match='full_face must be 0/1'):
+        verify_sealed_v2_bundle(b_pff2)
+
+    # A07: NaN in phase_x.csv with recomputed hashes must fail!
+    def _corrupt_phase_nan(d: Path):
+        lines = (d / 'phase_x.csv').read_text(encoding='utf-8').splitlines()
+        lines[0] = '0,0,0,nan'
+        (d / 'phase_x.csv').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    b_phnan = _write_sealed_bundle(tmp_path / 'b_phnan', mutate_file=_corrupt_phase_nan)
+    with pytest.raises(ValueError, match='non-finite'):
+        verify_sealed_v2_bundle(b_phnan)
+
+    # A07: Wrong field_units_by_file and negative/zero wall parameters must fail!
+    b_unit = _write_sealed_bundle(
+        tmp_path / 'b_unit', mutate_mapping=lambda m: m['field_units_by_file'].__setitem__('grad_phase_x.csv', 'rad/m')
+    )
+    with pytest.raises(ValueError, match='field_units_by_file'):
+        verify_sealed_v2_bundle(b_unit)
+
+    b_neg_r = _write_sealed_bundle(tmp_path / 'b_neg_r', mutate_mapping=lambda m: m['wall'].__setitem__('R_mm', -1.0))
+    with pytest.raises(ValueError, match='strictly positive'):
+        verify_sealed_v2_bundle(b_neg_r)
+
+
+def test_compute_port_boxes_mm_valid_a07_nan_and_a10_same_side_overlap():
+    dom = [48.0, 24.0, 24.0]
+    boxes = compute_port_boxes_mm(_make_ports_crossflow(dom), dom, t_shell_mm=1.5, eta_mm=0.1)
+    assert boxes['Ai_lo'] == pytest.approx([-1.6, 0.0, 0.0])
+    assert boxes['Ao_hi'] == pytest.approx([49.6, 24.0, 24.0])
+
+    split_ports = [
+        {'side': 'A', 'role': 'inlet', 'face': 'x_min', 'flow': [1, 0, 0], 'center_mm': [0, 6, 12], 'ranges_mm': [[0, 0], [1, 11], [1, 23]], 'full_face': False},
+        {'side': 'A', 'role': 'outlet', 'face': 'x_max', 'flow': [1, 0, 0], 'center_mm': [48, 6, 12], 'ranges_mm': [[48, 48], [1, 11], [1, 23]], 'full_face': False},
+        {'side': 'B', 'role': 'inlet', 'face': 'x_max', 'flow': [-1, 0, 0], 'center_mm': [48, 18, 12], 'ranges_mm': [[48, 48], [13, 23], [1, 23]], 'full_face': False},
+        {'side': 'B', 'role': 'outlet', 'face': 'x_min', 'flow': [-1, 0, 0], 'center_mm': [0, 18, 12], 'ranges_mm': [[0, 0], [13, 23], [1, 23]], 'full_face': False},
+    ]
+    split_boxes = compute_port_boxes_mm(split_ports, dom, t_shell_mm=1.5, eta_mm=0.1)
+    assert split_boxes['Bo_lo'][1] == 13.0 and split_boxes['Ai_hi'][1] == 11.0
+
+    # A10: Same-side overlapping ports (A_inlet and A_outlet both on x_min) must be rejected!
+    same_side_overlap = [dict(p) for p in split_ports]
+    same_side_overlap[1] = {'side': 'A', 'role': 'outlet', 'face': 'x_min', 'flow': [-1, 0, 0], 'ranges_mm': [[0, 0], [1, 11], [1, 23]]}
+    with pytest.raises(ValueError, match='overlap or touch'):
+        compute_port_boxes_mm(same_side_overlap, dom, t_shell_mm=1.5, eta_mm=0.1)
+
+    # A07: NaN normal coordinates must be rejected!
+    nan_norm = [dict(p) for p in split_ports]
+    nan_norm[0] = dict(nan_norm[0], ranges_mm=[[float('nan'), float('nan')], [1, 11], [1, 23]])
+    with pytest.raises(ValueError, match='non-finite'):
+        compute_port_boxes_mm(nan_norm, dom, t_shell_mm=1.5, eta_mm=0.1)
+
+
+def _shell_schema_doc(template_name: str = 'tpms_shelled_gyroid.ntop', tpl_sha: str = 'c' * 64) -> dict:
+    return {
+        'exit_code': 0,
+        'template': template_name,
+        'template_sha256': tpl_sha,
+        'input_template': {
+            'title': template_name.removesuffix('.ntop'),
+            'description': 'Step 3 shelled',
+            'inputs': [
+                {'name': 'phase_x_csv', 'type': 'file_path', 'value': ''},
+                {'name': 'phase_y_csv', 'type': 'file_path', 'value': ''},
+                {'name': 'phase_z_csv', 'type': 'file_path', 'value': ''},
+                {'name': 'grad_phase_x_csv', 'type': 'file_path', 'value': ''},
+                {'name': 'grad_phase_y_csv', 'type': 'file_path', 'value': ''},
+                {'name': 'grad_phase_z_csv', 'type': 'file_path', 'value': ''},
+                {'name': 'tfield_csv', 'type': 'file_path', 'value': ''},
+                {'name': 'Lx_mm', 'type': 'real', 'units': 'm', 'value': 0.0},
+                {'name': 'Ly_mm', 'type': 'real', 'units': 'mm', 'value': 0.0},
+                {'name': 'Lz_mm', 'type': 'real', 'units': 'mm', 'value': 0.0},
+                {'name': 'delta_levelset', 'type': 'real', 'value': 0.0},
+                {'name': 'epsG', 'type': 'real', 'value': 0.0},
+                {'name': 'Gmax', 'type': 'real', 'value': 0.0},
+                {'name': 'R_mm', 'type': 'real', 'units': 'mm', 'value': 0.0},
+                {'name': 't_shell_mm', 'type': 'real', 'units': 'mm', 'value': 0.0},
+                {'name': 'Ai_lo', 'type': 'point', 'units': 'm', 'value': [0, 0, 0]},
+                {'name': 'Ai_hi', 'type': 'point', 'units': 'mm', 'value': [0, 0, 0]},
+                {'name': 'Ao_lo', 'type': 'point', 'units': 'mm', 'value': [0, 0, 0]},
+                {'name': 'Ao_hi', 'type': 'point', 'units': 'mm', 'value': [0, 0, 0]},
+                {'name': 'Bi_lo', 'type': 'point', 'units': 'mm', 'value': [0, 0, 0]},
+                {'name': 'Bi_hi', 'type': 'point', 'units': 'mm', 'value': [0, 0, 0]},
+                {'name': 'Bo_lo', 'type': 'point', 'units': 'mm', 'value': [0, 0, 0]},
+                {'name': 'Bo_hi', 'type': 'point', 'units': 'mm', 'value': [0, 0, 0]},
+                {'name': 'mesh_tol_mm', 'type': 'real', 'units': 'mm', 'value': 0.0},
+                {'name': 'output_stl', 'type': 'file_path', 'value': ''},
+                {'name': 'probe_in_csv', 'type': 'file_path', 'value': ''},
+                {'name': 'probe_out_csv', 'type': 'file_path', 'value': ''},
+            ],
+        },
+    }
+
+
+def test_prepare_remote_job_strict_a06_a08_a09_contracts(tmp_path: Path):
+    bundle = _write_sealed_bundle(tmp_path / 'gyroid_48', topology='Gyroid')
+    schema_doc = _shell_schema_doc()
+    schema_path = tmp_path / 'shell_schema.json'
+    schema_path.write_text(json.dumps(schema_doc), encoding='utf-8')
+
+    run_dir = tmp_path / 'run_shell'
+    receipt = prepare_remote_job(
+        bundle_dir=bundle,
+        stage='shell',
+        run_dir=run_dir,
+        mesh_tol_mm=0.05,
+        t_shell_mm=1.5,
+        schema_file=schema_path,
+    )
+    assert receipt['template'] == 'tpms_shelled_gyroid.ntop'
+    assert receipt['template_sha256'] == 'c' * 64
+    assert receipt['required_outputs'] == ['FinalBody.stl', 'probe_values.csv']
+    assert len(receipt['upload_manifest']) == 15  # 14 bundle files + job_probes.csv
+    assert (run_dir / 'upload' / 'job_probes.csv').read_text(encoding='utf-8').splitlines() == ['1,2,3']
+
+    in_doc = json.loads((run_dir / 'inputs.json').read_text(encoding='utf-8'))
+    by_name = {item['name']: item['value'] for item in in_doc['inputs']}
+    assert by_name['Lx_mm'] == pytest.approx(0.048)
+    assert by_name['Ai_lo'] == pytest.approx([-0.0016, 0.0, 0.0])
+
+    # A09: Modifying staged upload file after prepare must fail upload_manifest verification!
+    (run_dir / 'upload' / 'job_probes.csv').write_text('9,9,9\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='changed since prepare'):
+        submit_remote_build(
+            'http://127.0.0.1:1', token='tok123456', template=receipt['template'],
+            inputs_payload=in_doc, bundle_dir=Path(receipt['upload_dir']),
+            upload_manifest=receipt['upload_manifest'],
+        )
+
+    # A08: Dropping probe_in_csv/probe_out_csv from shell schema (25 inputs instead of 27) must fail!
+    no_probe = _shell_schema_doc()
+    no_probe['input_template']['inputs'] = [x for x in no_probe['input_template']['inputs'] if x['name'] not in ('probe_in_csv', 'probe_out_csv')]
+    p_np = tmp_path / 'no_probe.json'
+    p_np.write_text(json.dumps(no_probe), encoding='utf-8')
+    with pytest.raises(ValueError, match='missing required inputs'):
+        prepare_remote_job(bundle_dir=bundle, stage='shell', run_dir=tmp_path / 'r_np', schema_file=p_np)
+
+    # A08: Extra implicit_csv in shell schema (28 inputs) must fail!
+    extra_imp = _shell_schema_doc()
+    extra_imp['input_template']['inputs'].append({'name': 'implicit_csv', 'type': 'file_path', 'value': ''})
+    p_ex = tmp_path / 'extra_imp.json'
+    p_ex.write_text(json.dumps(extra_imp), encoding='utf-8')
+    with pytest.raises(ValueError, match='unexpected input'):
+        prepare_remote_job(bundle_dir=bundle, stage='shell', run_dir=tmp_path / 'r_ex', schema_file=p_ex)
+
+    # A08: Wrong units (empty Lx_mm units, Gmax units='mm') or wrong type (Ai_lo type='real') must fail!
+    for mut_name, mut_fn in (
+        ('empty_lx_units', lambda s: next(x for x in s['input_template']['inputs'] if x['name'] == 'Lx_mm').__setitem__('units', '')),
+        ('ai_real_type', lambda s: next(x for x in s['input_template']['inputs'] if x['name'] == 'Ai_lo').__setitem__('type', 'real')),
+        ('gmax_mm_units', lambda s: next(x for x in s['input_template']['inputs'] if x['name'] == 'Gmax').__setitem__('units', 'mm')),
+        ('wrong_tpl_name', lambda s: s.__setitem__('template', 'tpms_shelled_diamond.ntop')),
+        ('missing_tpl_sha', lambda s: s.__setitem__('template_sha256', '')),
+    ):
+        bad_s = _shell_schema_doc()
+        mut_fn(bad_s)
+        sp = tmp_path / f'{mut_name}.json'
+        sp.write_text(json.dumps(bad_s), encoding='utf-8')
+        with pytest.raises(ValueError):
+            prepare_remote_job(bundle_dir=bundle, stage='shell', run_dir=tmp_path / f'r_{mut_name}', schema_file=sp)
+
+    # A06: allow_screening permits ONLY stage=phase with coverage=screening (rejects unresolved & shell!).
+    b_screen = _write_sealed_bundle(tmp_path / 'screen_only', coverage='screening')
+    phase_schema = _shell_schema_doc('tpms_phase_gyroid.ntop', 'd' * 64)
+    phase_schema['input_template']['inputs'] = [
+        x for x in phase_schema['input_template']['inputs']
+        if x['name'] not in {'t_shell_mm', 'Ai_lo', 'Ai_hi', 'Ao_lo', 'Ao_hi', 'Bi_lo', 'Bi_hi', 'Bo_lo', 'Bo_hi'}
+    ]
+    p_ph = tmp_path / 'phase_schema.json'
+    p_ph.write_text(json.dumps(phase_schema), encoding='utf-8')
+
+    with pytest.raises(ValueError, match='full_voxel QC is required'):
+        prepare_remote_job(bundle_dir=b_screen, stage='shell', run_dir=tmp_path / 's1', schema_file=schema_path, allow_screening=True)
+    with pytest.raises(ValueError, match='full_voxel QC is required'):
+        prepare_remote_job(bundle_dir=b_screen, stage='phase', run_dir=tmp_path / 's2', schema_file=p_ph)
+    ok_prev = prepare_remote_job(
+        bundle_dir=b_screen, stage='phase', run_dir=tmp_path / 's3', schema_file=p_ph,
+        expected_template_sha256='d' * 64, allow_screening=True,
+    )
+    assert ok_prev['stage'] == 'phase'
+    assert ok_prev['required_outputs'] == ['CoreBody.stl', 'probe_values.csv']
+
+    b_unres = _write_sealed_bundle(tmp_path / 'unres_cov', coverage='unresolved')
+    with pytest.raises(ValueError, match='coverage'):
+        prepare_remote_job(bundle_dir=b_unres, stage='phase', run_dir=tmp_path / 's4', schema_file=p_ph, allow_screening=True)
+
+
+def test_r2_03_04_05_06_qc_evidence_physical_fields_upload_toctou_and_receipt_binding(tmp_path: Path, monkeypatch):
+    from engineering.scripts import ntop_remote as mod
+
+    # R2-03: Top-level full_voxel masking screening sampling or insufficient checked_counts must fail!
+    def _mask_screening(m):
+        m['qc']['sampling']['coverage'] = 'screening'
+        m['qc']['sampling']['counts'] = [2, 2, 2]
+        m['qc']['sampling']['voxels'] = 8
+        m['qc']['checked_counts'] = [2, 2, 2]
+
+    b_fake_full = _write_sealed_bundle(tmp_path / 'r2_03_fake_full', mutate_mapping=_mask_screening)
+    with pytest.raises(ValueError, match='qc.sampling.coverage|checked_counts'):
+        verify_sealed_v2_bundle(b_fake_full)
+
+    # R4-04: Over-budget 2x refinement on 48mm (8*17.48M = 139.87M > 64M offline extra budget) MUST FAIL!
+    def _overbudget_refined_full(m):
+        m['qc']['checked_counts'] = [824, 412, 412]
+        m['qc']['refinement_voxels'] = 824 * 412 * 412
+        for adj in ('6', '26'):
+            for ph in ('A', 'B', 'S', 'void'):
+                m['qc']['components'][adj][ph]['voxels'] *= 8
+
+    b_over_ref = _write_sealed_bundle(tmp_path / 'r2_03_ref_full', mutate_mapping=_overbudget_refined_full)
+    with pytest.raises(ValueError, match='64,000,000'):
+        verify_sealed_v2_bundle(b_over_ref)
+
+    # R2-04: Negative t, L <= 2t, NaN in Lfield.csv, mismatched wall.R_mm vs formula.R, missing units/jacobian_rows.
+    def _neg_t(d: Path):
+        lines = (d / 'tfield.csv').read_text(encoding='utf-8').splitlines()
+        lines[0] = '0,0,0,-0.4'
+        (d / 'tfield.csv').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    with pytest.raises(ValueError, match='L > 2\\*t > 0'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r2_04_neg_t', mutate_file=_neg_t))
+
+    def _l_le_2t(d: Path):
+        lines = (d / 'Lfield.csv').read_text(encoding='utf-8').splitlines()
+        lines[0] = '0,0,0,0.8'
+        (d / 'Lfield.csv').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    with pytest.raises(ValueError, match='L > 2\\*t > 0'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r2_04_l_le_2t', mutate_file=_l_le_2t))
+
+    def _nan_l(d: Path):
+        lines = (d / 'Lfield.csv').read_text(encoding='utf-8').splitlines()
+        lines[1] = lines[1].rsplit(',', 1)[0] + ',nan'
+        (d / 'Lfield.csv').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    with pytest.raises(ValueError, match='non-finite'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r2_04_nan_l', mutate_file=_nan_l))
+
+    def _bad_r_mismatch(m):
+        m['wall']['R_mm'] = 0.01
+
+    with pytest.raises(ValueError, match='wall.R_mm'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r2_04_r_mismatch', mutate_mapping=_bad_r_mismatch))
+
+    def _drop_units_and_jac(m):
+        m.pop('field_units_by_file', None)
+        m['phase'].pop('jacobian_rows', None)
+
+    with pytest.raises(ValueError, match='field_units_by_file|jacobian_rows'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r2_04_no_units', mutate_mapping=_drop_units_and_jac))
+
+    # R2-05: Mutating staged phase_x.csv during shutil.copy2 MUST be caught inside prepare_remote_job!
+    clean_b = _write_sealed_bundle(tmp_path / 'r2_05_clean')
+    schema_path = tmp_path / 'r2_05_schema.json'
+    schema_path.write_text(json.dumps(_shell_schema_doc()), encoding='utf-8')
+
+    real_copy2 = mod.shutil.copy2
+
+    def _tamper_copy2(src, dst, *args, **kwargs):
+        out = real_copy2(src, dst, *args, **kwargs)
+        if Path(src).name == 'phase_x.csv':
+            lines = Path(dst).read_text(encoding='utf-8').splitlines()
+            lines[0] = '0,0,0,0.4'
+            Path(dst).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        return out
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mod.shutil, 'copy2', _tamper_copy2)
+        with pytest.raises(ValueError, match="Staged upload file 'phase_x.csv' diverged"):
+            prepare_remote_job(bundle_dir=clean_b, stage='shell', run_dir=tmp_path / 'r2_05_run', schema_file=schema_path)
+
+    # R2-05 & R2-06: Receipt tampering (empty template_sha256, dropped required_outputs, mutated upload, mismatched poll job_id, empty outputs).
+    good_run = tmp_path / 'r2_06_good_run'
+    receipt = prepare_remote_job(bundle_dir=clean_b, stage='shell', run_dir=good_run, schema_file=schema_path)
+    receipt_path = good_run / 'build_receipt.json'
+    http_calls: list[str] = []
+
+    def _fail_if_called(url, *args, **kwargs):
+        http_calls.append(url)
+        raise AssertionError(f'HTTP must not be called on invalid receipt/upload: {url}')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, '_http_request', _fail_if_called)
+        # Missing required_outputs in receipt must be rejected before any HTTP call!
+        bad_r1 = dict(receipt)
+        bad_r1.pop('required_outputs')
+        p_r1 = tmp_path / 'r1.json'
+        p_r1.write_text(json.dumps(bad_r1), encoding='utf-8')
+        with pytest.raises(SystemExit, match='required_outputs'):
+            mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456', '--receipt', str(p_r1)])
+
+        # Empty template_sha256 in receipt must be rejected before any HTTP call!
+        bad_r2 = dict(receipt, template_sha256='')
+        p_r2 = tmp_path / 'r2.json'
+        p_r2.write_text(json.dumps(bad_r2), encoding='utf-8')
+        with pytest.raises(SystemExit, match='template_sha256'):
+            mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456', '--receipt', str(p_r2)])
+
+        # Mutating an upload file before submit must be rejected with ZERO HTTP requests!
+        orig_px = (good_run / 'upload' / 'phase_x.csv').read_bytes()
+        (good_run / 'upload' / 'phase_x.csv').write_bytes(orig_px + b' ')
+        try:
+            with pytest.raises(ValueError, match='changed since prepare'):
+                mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456', '--receipt', str(receipt_path)])
+        finally:
+            (good_run / 'upload' / 'phase_x.csv').write_bytes(orig_px)
+    assert http_calls == []
+
+    # R2-06: Poll response swapping job_id from 'orig' to 'unit-local' MUST fail!
+    call_seq = {'n': 0}
+
+    def _mock_swap_job_id(url, *args, **kwargs):
+        call_seq['n'] += 1
+        if call_seq['n'] == 1:
+            return 202, json.dumps({
+                'job_id': 'orig',
+                'state': 'queued',
+                'template': receipt['template'],
+                'template_sha256': receipt['template_sha256'],
+            }).encode('utf-8')
+        return 200, json.dumps({
+            'job_id': 'unit-local',
+            'state': 'completed',
+            'exit_code': 0,
+            'template': receipt['template'],
+            'template_sha256': receipt['template_sha256'],
+            'output_json': {'outputs': [{'name': 'FinalVolume', 'value': 100.0}]},
+            'output_files': [
+                {'name': 'FinalBody.stl', 'bytes': 84, 'sha256': '1' * 64},
+                {'name': 'probe_values.csv', 'bytes': 64, 'sha256': '2' * 64},
+            ],
+        }).encode('utf-8')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, '_http_request', _mock_swap_job_id)
+        mp.setattr(mod.time, 'sleep', lambda _s: None)
+        with pytest.raises(RuntimeError, match='job_id'):
+            mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456', '--receipt', str(receipt_path)])
+
+    # P2 #4 / R2-06: output_json={'outputs': []} with require_output_json=True MUST fail!
+    def _mock_empty_outputs(url, *args, **kwargs):
+        return 200, json.dumps({
+            'job_id': 'orig',
+            'state': 'completed',
+            'exit_code': 0,
+            'template': receipt['template'],
+            'template_sha256': receipt['template_sha256'],
+            'output_json': {'outputs': []},
+            'output_files': [
+                {'name': 'FinalBody.stl', 'bytes': 84, 'sha256': '1' * 64},
+                {'name': 'probe_values.csv', 'bytes': 64, 'sha256': '2' * 64},
+            ],
+        }).encode('utf-8')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, '_http_request', _mock_empty_outputs)
+        mp.setattr(mod.time, 'sleep', lambda _s: None)
+        with pytest.raises(RuntimeError, match='non-empty outputs'):
+            mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456', '--receipt', str(receipt_path)])
+
+
+def test_r3_04_05_06_quadratic_tmin_qc_contradictions_lt_rows_and_receipt_crosscheck(tmp_path: Path, monkeypatch):
+    import numpy as np
+    from engineering.scripts import ntop_remote as mod
+    from tm1.applications.optimization import ntop_mapping as nt
+    from tm1.physical_models.continuous_field import ContinuousFieldConfig
+
+    # R3-04: Valid production quadratic B-spline varied-wall bundles where Bernstein t_min < CSV min(t) MUST PASS!
+    for case_tag, t_row, n_axis in (('quad17', [0.59, 0.55, 0.59], 17), ('quad25', [0.565, 0.56, 0.565], 25)):
+        dom_m = 0.007
+        ctrl_xy = np.linspace(0.0, dom_m, 3)
+        l_ctrl = np.full((3, 3), 7.0, dtype=np.float64)
+        t_ctrl = np.repeat(np.array(t_row, dtype=np.float64)[:, None], 3, axis=1)
+        fc = ContinuousFieldConfig(
+            ctrl_x=ctrl_xy, ctrl_y=ctrl_xy, L_ctrl=l_ctrl, t_ctrl=t_ctrl,
+            tpms_type='Gyroid', k_s=20.0, L_domain=dom_m, H_domain=dom_m,
+            spline_order=2,
+        )
+        cfg = {
+            'geometry': {'L_dom_m': dom_m, 'H_dom_m': dom_m, 'Lz_m': dom_m},
+            'solver': {'Nx': 4, 'Ny': 4, 'Nz': 4},
+            'boundary': {'flow_arrangement': 'crossflow'},
+            'tpms': {'type': 'Gyroid', 'L_mm': 7.0, 't_mm': 0.55},
+        }
+        from tm1.physical_models.tpms_phase import from_control_field
+        from tm1.postprocess.lattice_qc import quality_check
+        from tm1.applications.optimization.ntop_formula import parameters as formula_params
+
+        phase = from_control_field(fc, counts=(n_axis, n_axis, n_axis), depth_mm=7.0, workers=2)
+        assert phase.t_min < float(phase.t.min()), 'Expected Bernstein lower bound strictly below nodal min(t)'
+        ports = _make_ports_crossflow([7.0, 7.0, 7.0])
+        qc = quality_check(phase, ports=ports)
+        assert qc['export_allowed'] is True
+        bdir = tmp_path / f'r3_04_{case_tag}'
+        bdir.mkdir()
+        # Write exact production-style bundle matching phase.t_min < fields.t.min_mm
+        counts = list(phase.L.shape)
+        zz, yy, xx = np.meshgrid(phase.axes[2], phase.axes[1], phase.axes[0], indexing='ij')
+        pts = np.column_stack((xx.ravel(), yy.ravel(), zz.ravel()))
+        l_flat = phase.L.transpose(2, 1, 0).ravel()
+        t_flat = phase.t.transpose(2, 1, 0).ravel()
+        for fname, col in (
+            ('Lfield.csv', l_flat),
+            ('tfield.csv', t_flat),
+            ('phase_x.csv', phase.P[..., 0].transpose(2, 1, 0).ravel()),
+            ('phase_y.csv', phase.P[..., 1].transpose(2, 1, 0).ravel()),
+            ('phase_z.csv', phase.P[..., 2].transpose(2, 1, 0).ravel()),
+        ):
+            np.savetxt(bdir / fname, np.column_stack((pts, col)), delimiter=',', fmt='%.17g')
+        for axis_i, fname in enumerate(('grad_phase_x.csv', 'grad_phase_y.csv', 'grad_phase_z.csv')):
+            g_arr = phase.J[..., axis_i, :].transpose(2, 1, 0, 3).reshape(-1, 3)
+            np.savetxt(bdir / fname, np.column_stack((pts, g_arr)), delimiter=',', fmt='%.17g')
+        (bdir / 'geometry.csv').write_bytes(b'x_mm,y_mm,z_mm,L_mm,t_mm\n0,0,0,7,0.55\n')
+        (bdir / 'controls.csv').write_bytes(b'x_mm,y_mm,z_mm,L_mm,t_mm\n0,0,0,7,0.55\n')
+        (bdir / 'ntop_formula_zh.md').write_bytes(b'# formula\n')
+        p_lines = [nt.PORTS]
+        for p in ports:
+            vals = [*p['flow'], *p['center_mm'], *(x for pair in p['ranges_mm'] for x in pair), int(p['full_face'])]
+            p_lines.append(','.join([p['side'], p['role'], p['face'], *(f'{x:.17g}' for x in vals)]))
+        (bdir / 'ports.csv').write_bytes(('\n'.join(p_lines) + '\n').encode('utf-8'))
+        base_names = [
+            'Lfield.csv', 'tfield.csv', 'geometry.csv', 'controls.csv', 'ports.csv',
+            'phase_x.csv', 'phase_y.csv', 'phase_z.csv',
+            'grad_phase_x.csv', 'grad_phase_y.csv', 'grad_phase_z.csv', 'ntop_formula_zh.md',
+        ]
+        units = {
+            'Lfield.csv': 'mm', 'tfield.csv': 'mm', 'geometry.csv': 'mm', 'controls.csv': 'mm', 'ports.csv': 'mm',
+            'phase_x.csv': 'rad', 'phase_y.csv': 'rad', 'phase_z.csv': 'rad',
+            'grad_phase_x.csv': 'rad/mm', 'grad_phase_y.csv': 'rad/mm', 'grad_phase_z.csv': 'rad/mm',
+        }
+        implicit_doc = {'requested': False, 'eligible': False, 'requested_counts': None, 'qc': {'state': 'not_checked'}}
+        f_doc = formula_params(phase, qc, implicit_doc)
+        mapping_base = {
+            'format': 'tm1.ntop-reverse-mapping/2',
+            'coordinate_units': 'mm',
+            'domain_mm': [7.0, 7.0, 7.0],
+            'counts': counts,
+            'ports': ports,
+            'fields': {
+                'L': {'min_mm': float(phase.L.min()), 'max_mm': float(phase.L.max())},
+                't': {'min_mm': float(phase.t.min()), 'max_mm': float(phase.t.max())},
+            },
+            'field_units_by_file': units,
+            'tpms': {'topology': 'Gyroid', 'delta_levelset': 0.0},
+            'phase': {'phase_plan_sha256': phase.phase_plan_sha256, 'jacobian_rows': ['x', 'y', 'z'], 'phase_units': 'rad', 'gradient_units': 'rad/mm'},
+            'wall': {
+                'delta': 0.0, 'epsG': phase.eps_g, 'Gmax': phase.g_max, 'R_mm': phase.radius,
+                'residual_limit_mm': 1e-4 * phase.t_min, 'tangent_limit_mm': 1e-3 * phase.t_min,
+            },
+            'qc': qc,
+            'implicit': implicit_doc,
+            'formula': f_doc,
+            'ordered_names': [*base_names, 'ntop_mapping.json', 'provenance.json'],
+            'content_sha256': '__AUTO__',
+            'plan_sha256': '__AUTO__',
+        }
+        prov_base = {
+            'format': 'tm1.ntop-provenance/2',
+            'mapping': 'ntop_mapping.json',
+            'phase_plan_sha256': phase.phase_plan_sha256,
+            'plan_sha256': '__AUTO__',
+        }
+        _seal_bundle_docs(bdir, base_names, mapping_base, prov_base)
+        ver = verify_sealed_v2_bundle(bdir)
+        assert ver['mapping']['formula']['t_min'] == pytest.approx(phase.t_min)
+        _ = cfg
+
+    # R3-04 negatives: formula.t_min <= 0 or formula.t_min > CSV min(t) MUST FAIL!
+    with pytest.raises(ValueError, match='formula.t_min'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r3_04_neg', mutate_mapping=lambda m: m['formula'].__setitem__('t_min', 0.0)))
+    with pytest.raises(ValueError, match='formula.t_min'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r3_04_hi', mutate_mapping=lambda m: m['formula'].__setitem__('t_min', 0.50)))
+
+    # R3-05: Fake equal [2,2,2] counts, >512M / non-uniform checked_counts, and core/wall fail contradiction MUST ALL FAIL!
+    def _r3_05_tiny(m):
+        m['qc']['sampling']['required_counts'] = [2, 2, 2]
+        m['qc']['sampling']['counts'] = [2, 2, 2]
+        m['qc']['sampling']['required_voxels'] = 8
+        m['qc']['sampling']['voxels'] = 8
+        m['qc']['sampling']['resolution_mm'] = [24.0, 12.0, 12.0]
+        m['qc']['checked_counts'] = [2, 2, 2]
+        for adj in ('6', '26'):
+            m['qc']['components'][adj]['A']['voxels'] = 3
+            m['qc']['components'][adj]['A']['main']['voxels'] = 3
+            m['qc']['components'][adj]['B']['voxels'] = 3
+            m['qc']['components'][adj]['B']['main']['voxels'] = 3
+            m['qc']['components'][adj]['S']['voxels'] = 2
+            m['qc']['components'][adj]['S']['main']['voxels'] = 2
+            m['qc']['components'][adj]['void']['voxels'] = 6
+            m['qc']['components'][adj]['void']['main']['voxels'] = 3
+            m['qc']['components'][adj]['void']['fragments'][0]['voxels'] = 3
+
+    with pytest.raises(ValueError, match='physical resolution lower bound'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r3_05_tiny', mutate_mapping=_r3_05_tiny))
+
+    def _r3_05_huge(m):
+        m['qc']['checked_counts'] = [26368, 206, 206]
+
+    with pytest.raises(ValueError, match='exceeds offline 512,000,000|scale ratios'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r3_05_huge', mutate_mapping=_r3_05_huge))
+
+    def _r3_05_wall_fail(m):
+        m['qc']['core'] = 'fail'
+        m['qc']['wall'] = {'state': 'fail', 'certified': False, 'unresolved_count': 1}
+
+    with pytest.raises(ValueError, match='missing or failing core'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r3_05_wall', mutate_mapping=_r3_05_wall_fail))
+
+    def _r3_05_comp_mismatch(m):
+        m['qc']['components']['6']['A']['voxels'] = 10
+
+    with pytest.raises(ValueError, match='A\\+B\\+S'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r3_05_comp', mutate_mapping=_r3_05_comp_mismatch))
+
+    # R3-06: Extra row in Lfield.csv (with NaN or valid) and 3e-6 mm coordinate drift MUST FAIL in verify_sealed_v2_bundle!
+    def _r3_06_extra_l(d: Path):
+        (d / 'Lfield.csv').write_bytes((d / 'Lfield.csv').read_bytes() + b'48,24,24,nan\n')
+
+    with pytest.raises(ValueError, match='unequal row counts'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r3_06_extra_l', mutate_file=_r3_06_extra_l))
+
+    def _r3_06_extra_t(d: Path):
+        (d / 'tfield.csv').write_bytes((d / 'tfield.csv').read_bytes() + b'48,24,24,0.45\n')
+
+    with pytest.raises(ValueError, match='unequal row counts'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r3_06_extra_t', mutate_file=_r3_06_extra_t))
+
+    def _r3_06_coord_drift(d: Path):
+        lines = (d / 'Lfield.csv').read_text(encoding='utf-8').splitlines()
+        parts = lines[1].split(',')
+        parts[0] = f'{float(parts[0]) + 3e-6:.17g}'
+        lines[1] = ','.join(parts)
+        (d / 'Lfield.csv').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    with pytest.raises(ValueError, match='does not match x-fastest grid|coordinate mismatch'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r3_06_drift', mutate_file=_r3_06_coord_drift))
+
+    # P2 #4: Malformed output_json shapes (null outputs, missing outputs, empty item dict) MUST FAIL!
+    good_b = _write_sealed_bundle(tmp_path / 'p2_good_b')
+    schema_p = tmp_path / 'p2_schema.json'
+    schema_p.write_text(json.dumps(_shell_schema_doc()), encoding='utf-8')
+    run_good = tmp_path / 'p2_run_good'
+    rec_good = prepare_remote_job(bundle_dir=good_b, stage='shell', run_dir=run_good, schema_file=schema_p)
+    for bad_out in ({'outputs': None}, {'other': 1}, {'outputs': [{}]}, {'outputs': [{'name': 'V', 'value': []}]}):
+        def _mock_bad(url, *args, _bo=bad_out, **kwargs):
+            return 200, json.dumps({
+                'job_id': 'orig', 'state': 'completed', 'exit_code': 0,
+                'template': rec_good['template'], 'template_sha256': rec_good['template_sha256'],
+                'output_json': _bo,
+                'output_files': [
+                    {'name': 'FinalBody.stl', 'bytes': 84, 'sha256': '1' * 64},
+                    {'name': 'probe_values.csv', 'bytes': 64, 'sha256': '2' * 64},
+                ],
+            }).encode('utf-8')
+        with monkeypatch.context() as mp:
+            mp.setattr(mod, '_http_request', _mock_bad)
+            mp.setattr(mod.time, 'sleep', lambda _s: None)
+            with pytest.raises(RuntimeError):
+                mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456', '--receipt', str(run_good / 'build_receipt.json')])
+
+    # Boundary Note #2: Swapping inputs_json + inputs_sha256 from a split-window run into a crossflow receipt MUST FAIL with 0 HTTP calls!
+    split_ports = [
+        {'side': 'A', 'role': 'inlet', 'face': 'x_min', 'flow': [1, 0, 0], 'center_mm': [0, 6, 12], 'ranges_mm': [[0, 0], [1, 11], [1, 23]], 'full_face': False},
+        {'side': 'A', 'role': 'outlet', 'face': 'x_max', 'flow': [1, 0, 0], 'center_mm': [48, 6, 12], 'ranges_mm': [[48, 48], [1, 11], [1, 23]], 'full_face': False},
+        {'side': 'B', 'role': 'inlet', 'face': 'x_max', 'flow': [-1, 0, 0], 'center_mm': [48, 18, 12], 'ranges_mm': [[48, 48], [13, 23], [1, 23]], 'full_face': False},
+        {'side': 'B', 'role': 'outlet', 'face': 'x_min', 'flow': [-1, 0, 0], 'center_mm': [0, 18, 12], 'ranges_mm': [[0, 0], [13, 23], [1, 23]], 'full_face': False},
+    ]
+    b_split = _write_sealed_bundle(tmp_path / 'bn2_split', ports=split_ports)
+    run_split = tmp_path / 'bn2_run_split'
+    rec_split = prepare_remote_job(bundle_dir=b_split, stage='shell', run_dir=run_split, schema_file=schema_p)
+    swapped = dict(rec_good, inputs_json=rec_split['inputs_json'], inputs_sha256=rec_split['inputs_sha256'])
+    p_swap = tmp_path / 'bn2_swapped.json'
+    p_swap.write_text(json.dumps(swapped), encoding='utf-8')
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, '_http_request', lambda *a, **k: (_ for _ in ()).throw(AssertionError('HTTP must not be called')))
+        with pytest.raises(SystemExit, match='port box'):
+            mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456', '--receipt', str(p_swap)])
+
+
+def test_r4_03_04_05_qc_components_refinement_budget_cross_map_drift_and_same_size_swap(tmp_path: Path, monkeypatch):
+    from engineering.scripts import ntop_remote as mod
+
+    # R4-03: Cross-flow mixed_roots (6-adj, 26-adj, both), blocked port, internal island, 6/26 count mismatch,
+    # missing S / missing core / missing wall / integer 0 certified MUST ALL FAIL!
+    for tag, mut_fn in (
+        ('mixed6', lambda m: m['qc']['components']['6']['void'].__setitem__('mixed_roots', 1)),
+        ('mixed26', lambda m: m['qc']['components']['26']['void'].__setitem__('mixed_roots', 1)),
+        ('blocked_p0', lambda m: m['qc']['ports'][0].__setitem__('connected_mm2', 0.0)),
+        ('island_a', lambda m: m['qc']['components']['6']['A'].__setitem__('internal', 1)),
+        ('diag_b', lambda m: m['qc']['components']['26']['B'].__setitem__('count', 2)),
+        ('drop_s', lambda m: m['qc']['components']['6'].pop('S')),
+        ('drop_core', lambda m: m['qc'].pop('core')),
+        ('drop_wall', lambda m: m['qc'].pop('wall')),
+        ('drop_res', lambda m: m['qc']['sampling'].pop('resolution_mm')),
+        ('int_cert', lambda m: m['qc']['wall'].__setitem__('certified', 0)),
+    ):
+        with pytest.raises(ValueError):
+            verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / f'r4_03_{tag}', mutate_mapping=mut_fn))
+
+    # R4-04: Small 7mm domain (47^3 = 103,823) valid 2x (8*N) & valid 4x (72*N) PASS,
+    # while 4x missing the intermediate 2x cost (64*N < 72*N) or missing refinement_voxels FAILS!
+    dom7 = [7.0, 7.0, 7.0]
+
+    def _set_7mm_qc(m, scale: int, ref_vox: int | None):
+        base = [47, 47, 47]
+        chk = [scale * n for n in base]
+        tot = chk[0] * chk[1] * chk[2]
+        va = tot // 3
+        vb = tot // 3
+        vs = tot - va - vb
+        m['qc']['sampling'].update({
+            'required_counts': base, 'required_voxels': base[0] ** 3,
+            'counts': base, 'voxels': base[0] ** 3,
+            'resolution_mm': [7.0 / n for n in base],
+        })
+        m['qc']['checked_counts'] = chk
+        if ref_vox is None:
+            m['qc'].pop('refinement_voxels', None)
+        else:
+            m['qc']['refinement_voxels'] = ref_vox
+        for adj in ('6', '26'):
+            m['qc']['components'][adj]['A']['voxels'] = va
+            m['qc']['components'][adj]['A']['main']['voxels'] = va
+            m['qc']['components'][adj]['B']['voxels'] = vb
+            m['qc']['components'][adj]['B']['main']['voxels'] = vb
+            m['qc']['components'][adj]['S']['voxels'] = vs
+            m['qc']['components'][adj]['S']['main']['voxels'] = vs
+            m['qc']['components'][adj]['void']['voxels'] = va + vb
+            m['qc']['components'][adj]['void']['main']['voxels'] = va
+            m['qc']['components'][adj]['void']['fragments'][0]['voxels'] = vb
+
+    n7 = 47 ** 3
+    verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r4_04_2x_ok', domain_mm=dom7, mutate_mapping=lambda m: _set_7mm_qc(m, 2, 8 * n7)))
+    verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r4_04_4x_ok', domain_mm=dom7, mutate_mapping=lambda m: _set_7mm_qc(m, 4, 72 * n7)))
+    with pytest.raises(ValueError, match='cumulative 4x minimum'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r4_04_4x_short', domain_mm=dom7, mutate_mapping=lambda m: _set_7mm_qc(m, 4, 64 * n7)))
+    with pytest.raises(ValueError, match='refinement_voxels'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r4_04_no_ref', domain_mm=dom7, mutate_mapping=lambda m: _set_7mm_qc(m, 2, None)))
+
+    # R4-05: Opposite +/-7.5e-8 mm offsets on phase_x vs Lfield (or phase_y) MUST FAIL at verify_sealed_v2_bundle!
+    def _r4_05_opp_l(d: Path):
+        for fname, delta in (('phase_x.csv', +7.5e-8), ('Lfield.csv', -7.5e-8)):
+            lines = (d / fname).read_text(encoding='utf-8').splitlines()
+            parts = lines[1].split(',')
+            parts[0] = f'{float(parts[0]) + delta:.17g}'
+            lines[1] = ','.join(parts)
+            (d / fname).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    with pytest.raises(ValueError, match='coordinate mismatch against phase_x.csv'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r4_05_opp_l', mutate_file=_r4_05_opp_l))
+
+    def _r4_05_opp_py(d: Path):
+        for fname, delta in (('phase_x.csv', +7.5e-8), ('phase_y.csv', -7.5e-8)):
+            lines = (d / fname).read_text(encoding='utf-8').splitlines()
+            parts = lines[1].split(',')
+            parts[0] = f'{float(parts[0]) + delta:.17g}'
+            lines[1] = ','.join(parts)
+            (d / fname).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    with pytest.raises(ValueError, match='coordinate mismatch against phase_x.csv'):
+        verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / 'r4_05_opp_py', mutate_file=_r4_05_opp_py))
+
+    # P2 #4: Swapping same-size Diamond inputs.json (different Gmax) into Gyroid receipt, or "NaN" scalar, MUST FAIL!
+    b_g = _write_sealed_bundle(tmp_path / 'p2_g', topology='Gyroid')
+    b_d = _write_sealed_bundle(
+        tmp_path / 'p2_d', topology='Diamond',
+        mutate_mapping=lambda m: (m['wall'].__setitem__('Gmax', 2.27), m['formula'].__setitem__('Gmax', 2.27)),
+    )
+    sg = tmp_path / 'sg.json'
+    sd = tmp_path / 'sd.json'
+    sg.write_text(json.dumps(_shell_schema_doc('tpms_shelled_gyroid.ntop', 'c' * 64)), encoding='utf-8')
+    sd.write_text(json.dumps(_shell_schema_doc('tpms_shelled_diamond.ntop', 'd' * 64)), encoding='utf-8')
+    rg = prepare_remote_job(bundle_dir=b_g, stage='shell', run_dir=tmp_path / 'rg', schema_file=sg)
+    rd = prepare_remote_job(bundle_dir=b_d, stage='shell', run_dir=tmp_path / 'rd', schema_file=sd)
+    swap_gmax = dict(rg, inputs_json=rd['inputs_json'], inputs_sha256=rd['inputs_sha256'])
+    p_sg = tmp_path / 'swap_gmax.json'
+    p_sg.write_text(json.dumps(swap_gmax), encoding='utf-8')
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, '_http_request', lambda *a, **k: (_ for _ in ()).throw(AssertionError('HTTP must not be called')))
+        with pytest.raises(SystemExit, match='Gmax'):
+            mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456', '--receipt', str(p_sg)])
+
+    # P2 #3: Reject {}, "", "  ", false, [""], [0, 0], 0, "NaN", [[]] in output_json values!
+    for bad_val in ({}, '', '   ', False, [''], [0.0, 0.0], 0.0, 'NaN', [[]]):
+        def _mock_bv(url, *args, _v=bad_val, **kwargs):
+            return 200, json.dumps({
+                'job_id': 'orig', 'state': 'completed', 'exit_code': 0,
+                'template': rg['template'], 'template_sha256': rg['template_sha256'],
+                'output_json': {'outputs': [{'name': 'Vol', 'value': _v}]},
+                'output_files': [
+                    {'name': 'FinalBody.stl', 'bytes': 84, 'sha256': '1' * 64},
+                    {'name': 'probe_values.csv', 'bytes': 64, 'sha256': '2' * 64},
+                ],
+            }).encode('utf-8')
+        with monkeypatch.context() as mp:
+            mp.setattr(mod, '_http_request', _mock_bv)
+            mp.setattr(mod.time, 'sleep', lambda _s: None)
+            with pytest.raises(RuntimeError):
+                mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456', '--receipt', str(tmp_path / 'rg' / 'build_receipt.json')])
+
+    # R5-02 & R5-03: Swapped crossflow QC into split-window, port mismatch, main port_area=0 / port_mask=14,
+    # void.main.seed_mask=3, void.count=1, touches_box=0 / None, 26-adj internal=1 / voxel shift MUST ALL FAIL!
+    for tag, mut_fn in (
+        ('r5_02_face', lambda m: m['qc']['ports'][2].__setitem__('face', 'x_max')),
+        ('r5_02_dup_ai', lambda m: m['qc']['ports'].__setitem__(1, dict(m['qc']['ports'][0]))),
+        ('r5_02_area_over', lambda m: m['qc']['ports'][0].__setitem__('own_mm2', 2000.0)),
+        ('r5_02_main_pa0', lambda m: (
+            m['qc']['components']['6']['A']['main']['port_area_mm2'].__setitem__(0, 0.0),
+            m['qc']['components']['6']['A']['main'].__setitem__('port_mask', 14),
+        )),
+        ('r5_02_main26_pa0', lambda m: (
+            m['qc']['components']['26']['A']['main']['port_area_mm2'].__setitem__(0, 0.0),
+            m['qc']['components']['26']['A']['main'].__setitem__('port_mask', 14),
+        )),
+        ('r5_03_void_int1', lambda m: m['qc']['components']['6']['void'].__setitem__('internal', 1)),
+        ('r6_p2_mr_6A', lambda m: m['qc']['components']['6']['A'].__setitem__('mixed_roots', 1)),
+        ('r6_p2_mr_6B', lambda m: m['qc']['components']['6']['B'].__setitem__('mixed_roots', 1)),
+        ('r6_p2_mr_6S', lambda m: m['qc']['components']['6']['S'].__setitem__('mixed_roots', 1)),
+        ('r6_p2_mr_26A', lambda m: m['qc']['components']['26']['A'].__setitem__('mixed_roots', 1)),
+        ('r6_p2_mr_26B', lambda m: m['qc']['components']['26']['B'].__setitem__('mixed_roots', 1)),
+        ('r6_p2_mr_26S', lambda m: m['qc']['components']['26']['S'].__setitem__('mixed_roots', 1)),
+        ('r5_03_seed3_6', lambda m: m['qc']['components']['6']['void']['main'].__setitem__('seed_mask', 3)),
+        ('r5_03_seed3_26', lambda m: m['qc']['components']['26']['void']['main'].__setitem__('seed_mask', 3)),
+        ('r5_03_vcnt1', lambda m: m['qc']['components']['6']['void'].__setitem__('count', 1)),
+        ('r5_03_tb_int0', lambda m: m['qc']['components']['6']['A']['main'].__setitem__('touches_box', 0)),
+        ('r5_03_main_none', lambda m: m['qc']['components']['6']['A'].__setitem__('main', None)),
+        ('r5_03_int26', lambda m: m['qc']['components']['26']['A'].__setitem__('internal', 1)),
+        ('r5_03_vox26_shift', lambda m: (
+            m['qc']['components']['26']['A'].__setitem__('voxels', m['qc']['components']['26']['A']['voxels'] - 1),
+            m['qc']['components']['26']['A']['main'].__setitem__('voxels', m['qc']['components']['26']['A']['main']['voxels'] - 1),
+            m['qc']['components']['26']['B'].__setitem__('voxels', m['qc']['components']['26']['B']['voxels'] + 1),
+            m['qc']['components']['26']['B']['main'].__setitem__('voxels', m['qc']['components']['26']['B']['main']['voxels'] + 1),
+        )),
+    ):
+        with pytest.raises(ValueError):
+            verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / tag, mutate_mapping=mut_fn))
+
+    # P2 #6: Non-ASCII / underscore float literals (0.0_0, fullwidth digits) & non-ASCII flow literals rejected!
+    for bad_lit_tag, bad_lit in (('underscore', '0.0_0'), ('fullwidth', '０.０')):
+        def _mut_lit(d: Path, _lit=bad_lit):
+            lines = (d / 'phase_y.csv').read_text(encoding='utf-8').splitlines()
+            parts = lines[0].split(',')
+            parts[0] = _lit
+            lines[0] = ','.join(parts)
+            (d / 'phase_y.csv').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        with pytest.raises(ValueError, match='non-ASCII or malformed'):
+            verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / f'p2_6_{bad_lit_tag}', mutate_file=_mut_lit))
+
+    for bad_flow_tag, bad_flow in (('flow_fw', '１'), ('flow_under', '0_1'), ('flow_ws', ' 1 ')):
+        def _mut_flow(d: Path, _fl=bad_flow):
+            lines = (d / 'ports.csv').read_text(encoding='utf-8').splitlines()
+            parts = lines[1].split(',')
+            parts[3] = _fl
+            lines[1] = ','.join(parts)
+            (d / 'ports.csv').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        with pytest.raises(ValueError, match='invalid ASCII flow literal'):
+            verify_sealed_v2_bundle(_write_sealed_bundle(tmp_path / f'r6_p2_{bad_flow_tag}', mutate_file=_mut_flow))
+
+    # P2 #4: Duplicate input name, wrong file binding, or negative mesh_tol_mm in receipt inputs.json MUST FAIL!
+    orig_in = json.loads(Path(rg['inputs_json']).read_text(encoding='utf-8'))
+    for bad_in_tag, mut_in in (
+        ('dup_gmax', lambda doc: doc['inputs'].insert(0, {'name': 'Gmax', 'type': 'real', 'value': 99.0})),
+        ('wrong_file', lambda doc: next(x for x in doc['inputs'] if x['name'] == 'phase_x_csv').__setitem__('value', '{{INPUT_DIR}}/phase_z.csv')),
+        ('neg_mtol', lambda doc: next(x for x in doc['inputs'] if x['name'] == 'mesh_tol_mm').__setitem__('value', -1.0)),
+    ):
+        d_copy = json.loads(json.dumps(orig_in))
+        mut_in(d_copy)
+        in_p = tmp_path / f'{bad_in_tag}_in.json'
+        in_bytes = json.dumps(d_copy).encode('utf-8')
+        in_p.write_bytes(in_bytes)
+        r_copy = dict(rg, inputs_json=str(in_p), inputs_sha256=hashlib.sha256(in_bytes).hexdigest())
+        r_p = tmp_path / f'{bad_in_tag}_rec.json'
+        r_p.write_text(json.dumps(r_copy), encoding='utf-8')
+        with monkeypatch.context() as mp:
+            mp.setattr(mod, '_http_request', lambda *a, **k: (_ for _ in ()).throw(AssertionError('HTTP must not be called')))
+            with pytest.raises(SystemExit):
+                mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456', '--receipt', str(r_p)])
