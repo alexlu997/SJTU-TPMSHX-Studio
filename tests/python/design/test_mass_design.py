@@ -187,6 +187,7 @@ def test_no_feasible_result_is_explicit(tmp_path, monkeypatch):
     result = _run_opt(tmp_path, 'none', method='sobol', n_init=2, n_iter=0, mass_requirements=requirements())
     assert (result['status'], result['n_usable'], result['n_feasible'], result['pareto_indices']) == ('completed', 2, 0, [])
 
+@pytest.mark.bo
 @pytest.mark.parametrize('fixed_cell', [False, True])
 def test_real_constrained_acquisition_selects_a_complete_design(tmp_path, monkeypatch, fixed_cell):
     pytest.importorskip('botorch', reason='requires the locked BO environment')

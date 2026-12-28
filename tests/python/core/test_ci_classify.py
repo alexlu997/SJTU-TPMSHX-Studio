@@ -1,9 +1,11 @@
 """Unit tests for fast CI path classification and JUnit zero-skip verification."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
-from engineering.scripts.ci_classify import classify_paths, verify_junit
+from engineering.scripts.ci_classify import check_test_hygiene, classify_paths, verify_junit
 
 
 def test_docs_only_triggers_no_heavy_lanes():
@@ -92,3 +94,34 @@ def test_verify_junit_enforces_min_tests_and_zero_skips(tmp_path):
     too_few.write_text('<testsuite tests="10" failures="0" errors="0" skipped="0"/>', encoding='utf-8')
     with pytest.raises(SystemExit):
         verify_junit(too_few, min_tests=1200)
+
+
+def test_check_test_hygiene_passes_on_repository_tests():
+    repo_tests = Path(__file__).resolve().parents[1]
+    assert check_test_hygiene(repo_tests) == []
+
+
+def test_check_test_hygiene_catches_unmarked_bo_and_postprocess_leak(tmp_path):
+    (tmp_path / 'postprocess').mkdir()
+    (tmp_path / 'worker').mkdir()
+    (tmp_path / 'postprocess' / 'test_bad_pp.py').write_text(
+        'from scipy import ndimage\n'
+        'from tm1.physical_models.tpms_phase import solve_phase\n'
+        'def test_x():\n'
+        '    assert ndimage is not None and solve_phase is not None\n',
+        encoding='utf-8',
+    )
+    (tmp_path / 'worker' / 'test_bad_bo.py').write_text(
+        'import pytest\n'
+        'def test_unmarked():\n'
+        '    pytest.importorskip("botorch")\n'
+        '@pytest.mark.bo\n'
+        'def test_marked():\n'
+        '    pytest.importorskip("botorch")\n',
+        encoding='utf-8',
+    )
+    issues = check_test_hygiene(tmp_path)
+    assert any('test_bad_pp.py:1' in msg and 'scipy' in msg for msg in issues)
+    assert any('test_bad_pp.py:2' in msg and 'tpms_phase' in msg for msg in issues)
+    assert any('test_bad_bo.py:2' in msg and 'test_unmarked' in msg for msg in issues)
+    assert not any('test_marked' in msg for msg in issues)

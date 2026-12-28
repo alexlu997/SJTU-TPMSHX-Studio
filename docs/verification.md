@@ -3,19 +3,21 @@
 Run checks from the repository root with the interpreter on line 1 of `.venv-path`, setting worktree-local caches:
 
 ```bash
-# Lint & generated header check
+# Lint, generated header check, and CI test isolation checks
 python -m ruff check .
 python -m engineering.scripts.generate_diagnostic_codes --check
+python engineering/scripts/ci_classify.py check-hygiene
+python engineering/scripts/ci_classify.py check-postprocess
 
 # Daily fast core Python suite (zero skips when solver extension is bound)
 MPLCONFIGDIR=.cache/mpl XDG_CACHE_HOME=.cache/xdg \
   TPMSHX_NATIVE_SOLVER_EXTENSION=native/lib/windows-x64/_tm1_solver.pyd \
   TPMSHX_REQUIRE_NATIVE_DEPS_TESTS=1 \
-  python -m pytest -n 2 --dist loadscope --timeout=180 @tests/python/ci_daily.txt
+  python -m pytest -n 2 --dist loadscope --timeout=180 -m "not bo" @tests/python/ci_daily.txt
 
-# Full non-slow Python suite
+# Full non-slow base Python suite (BO-only tests run separately with -m bo)
 MPLCONFIGDIR=.cache/mpl XDG_CACHE_HOME=.cache/xdg \
-  python -m pytest -m "not slow and not heavy" tests/python
+  python -m pytest -m "not slow and not heavy and not bo" tests/python
 
 # Environment lock verification
 PYTHONPATH=src python -m tm1.dev_tools.check_locked_environment engineering/requirements/base.txt
@@ -58,9 +60,9 @@ the actual host. Record visible desktop and performance evidence separately.
 
 ## CI workflows
 
-- `.github/workflows/ci.yml`: fast push/PR gate (skips docs-only edits completely). Runs `ruff`, generated header check, and path classification on Ubuntu, then dispatches only affected lanes in parallel:
-  - `backend (windows, py3.13)`: single merged Windows job verifying cached/built native libraries and running `@tests/python/ci_daily.txt` with zero skips (plus 3 key worker restart tests when `worker/` changes).
-  - `minimal-postprocess (ubuntu)`: builds Linux `_tm1_result` and runs `tests/python/postprocess`.
+- `.github/workflows/ci.yml`: fast push/PR gate (skips docs-only edits completely). Runs `ruff`, generated header check, `ci_classify.py check-hygiene` (BO marker and minimal-postprocess import guard), and path classification on Ubuntu, then dispatches only affected lanes in parallel:
+  - `backend (windows, py3.13)`: single merged Windows job that restores/builds/verifies native libraries, saves verified native caches before pytest (so test failures never discard native builds), and runs `@tests/python/ci_daily.txt` with `-m "not bo"` and zero skips (plus 3 key worker restart tests when `worker/` changes).
+  - `minimal-postprocess (ubuntu)`: builds Linux `_tm1_result` and runs `tests/python/postprocess` with zero skips.
   - `desktop`: reusable `.github/workflows/desktop.yml` — runs frontend build + Node tests only for UI-only edits, and adds cached Rust fmt/test/portable checks when Rust/protocol/fixture inputs change.
 - `.github/workflows/desktop.yml`: reusable workflow called by `ci.yml` and `native.yml`, also manually runnable via `workflow_dispatch`.
-- `.github/workflows/native.yml` (*Release & Full CI*): triggered automatically on `v*` release tags and manually via `workflow_dispatch`. Runs cold/cached Windows native build, full base Python suite, Python 3.12 compatibility check, Linux postprocess build, full Desktop check, and optional BoTorch / macOS arm64 jobs.
+- `.github/workflows/native.yml` (*Release & Full CI*): triggered automatically on `v*` release tags and manually via `workflow_dispatch`. Runs cold/cached Windows native build (saving verified caches before pytest), full base Python suite (`-m "not slow and not heavy and not bo"`), Python 3.12 compatibility check, Linux postprocess build, full Desktop check, and optional BoTorch (`-m bo`) / macOS arm64 jobs. Confirm `main` `ci.yml` is green before pushing a `v*` tag.

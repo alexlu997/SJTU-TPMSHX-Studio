@@ -304,6 +304,7 @@ def test_real_sobol(tmp_path, kind):
                 assert package(client, choice["pick"])["stamp"]["result_id"]
 
 
+@pytest.mark.bo
 @pytest.mark.parametrize(
     ("method", "mode"), [("qlognehvi", "pareto_q_dp"), ("qlognei", "min_mass")]
 )
@@ -1030,6 +1031,7 @@ def test_study_security_relative_windows_reserved_fallback(monkeypatch):
             study_security.relative(bad)
         assert err.value.data["code"] == "study.path_denied"
 
+@pytest.mark.bo
 @pytest.mark.parametrize("method,q", [("qlognehvi", 1), ("qlognehvi", 2), ("qlognei", 1)])
 def test_gradient_bo_restart(method, q, tmp_path):
     from tests.python.optimization.test_desktop_hx_continuous import exercise_search

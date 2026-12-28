@@ -2,10 +2,30 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from pathlib import Path
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+
+_BO_PACKAGES = frozenset({'botorch', 'gpytorch', 'torch'})
+_MINIMAL_POSTPROCESS_FORBIDDEN_ROOTS = frozenset({
+    'CoolProp',
+    'botorch',
+    'gpytorch',
+    'matplotlib',
+    'pandas',
+    'pyvista',
+    'scipy',
+    'torch',
+    'vtk',
+})
+_MINIMAL_POSTPROCESS_FORBIDDEN_MODULES = frozenset({
+    'tm1.cpp_interface._native_geometry',
+    'tm1.physical_models.tpms_phase',
+    'tm1.postprocess.lattice_mesh',
+    'tm1.postprocess.lattice_qc',
+})
 
 _DOC_EXACT = frozenset({
     'README.md',
@@ -194,6 +214,94 @@ def verify_junit(xml_path: Path, *, min_tests: int = 1, allow_skipped: int = 0) 
     return tests, failures, errors, skipped
 
 
+def _has_bo_marker(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for deco in node.decorator_list:
+        target = deco.func if isinstance(deco, ast.Call) else deco
+        if (
+            isinstance(target, ast.Attribute)
+            and target.attr == 'bo'
+            and isinstance(target.value, ast.Attribute)
+            and target.value.attr == 'mark'
+        ):
+            return True
+    return False
+
+
+def _uses_optional_bo(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Import):
+            if any(alias.name.split('.')[0] in _BO_PACKAGES for alias in child.names):
+                return True
+        elif isinstance(child, ast.ImportFrom) and child.module:
+            if child.module.split('.')[0] in _BO_PACKAGES:
+                return True
+        elif isinstance(child, ast.Call):
+            fn = child.func
+            if (
+                isinstance(fn, ast.Attribute)
+                and fn.attr == 'importorskip'
+                and child.args
+                and isinstance(child.args[0], ast.Constant)
+                and isinstance(child.args[0].value, str)
+                and child.args[0].value.split('.')[0] in _BO_PACKAGES
+            ):
+                return True
+    return False
+
+
+def check_test_hygiene(tests_root: Path) -> list[str]:
+    """Check CI test isolation rules: BO tests carry @pytest.mark.bo and postprocess stays minimal."""
+    violations: list[str] = []
+    for path in sorted(tests_root.rglob('*.py')):
+        rel = path.relative_to(tests_root).as_posix()
+        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+        if rel.startswith('postprocess/'):
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    names = [node.module]
+                else:
+                    continue
+                for mod in names:
+                    root = mod.split('.')[0]
+                    if (
+                        root in _MINIMAL_POSTPROCESS_FORBIDDEN_ROOTS
+                        or mod in _MINIMAL_POSTPROCESS_FORBIDDEN_MODULES
+                        or any(mod.startswith(f'{m}.') for m in _MINIMAL_POSTPROCESS_FORBIDDEN_MODULES)
+                    ):
+                        violations.append(
+                            f'{rel}:{node.lineno}: forbidden non-minimal import {mod!r} in tests/python/postprocess'
+                        )
+        if path.name.startswith('test_'):
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith('test_'):
+                    if _uses_optional_bo(node) and not _has_bo_marker(node):
+                        violations.append(
+                            f'{rel}:{node.lineno}: {node.name} uses optional BoTorch/PyTorch without @pytest.mark.bo'
+                        )
+    return violations
+
+
+def run_isolated_postprocess(tests_dir: Path) -> int:
+    """Run minimal-postprocess tests while blocking non-minimal dependencies via sys.meta_path."""
+    blocked = sorted(_MINIMAL_POSTPROCESS_FORBIDDEN_ROOTS)
+    script = (
+        'import sys, pytest\n'
+        f'BLOCKED = {blocked!r}\n'
+        'class _MinimalBlocker:\n'
+        '    def find_spec(self, fullname, path, target=None):\n'
+        '        root = fullname.split(".")[0]\n'
+        '        if root in BLOCKED or fullname.endswith("_tm1_geometry"):\n'
+        '            raise ModuleNotFoundError(f"Blocked in minimal postprocess check: {fullname}")\n'
+        '        return None\n'
+        'sys.meta_path.insert(0, _MinimalBlocker())\n'
+        f'raise SystemExit(pytest.main(["-q", {str(tests_dir)!r}]))\n'
+    )
+    proc = subprocess.run([sys.executable, '-X', 'utf8', '-B', '-c', script], check=False)
+    return proc.returncode
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -208,6 +316,12 @@ def main(argv: list[str] | None = None) -> int:
     p_xml.add_argument('--min-tests', type=int, default=1)
     p_xml.add_argument('--allow-skipped', type=int, default=0)
 
+    p_hyg = sub.add_parser('check-hygiene', help='Verify BO test markers and minimal-postprocess imports')
+    p_hyg.add_argument('--tests-root', type=Path, default=Path('tests/python'))
+
+    p_pp = sub.add_parser('check-postprocess', help='Run tests/python/postprocess with non-minimal packages blocked')
+    p_pp.add_argument('--tests-dir', type=Path, default=Path('tests/python/postprocess'))
+
     args = parser.parse_args(argv)
     if args.cmd == 'classify':
         paths = changed_paths_from_git(args.base, args.head)
@@ -218,6 +332,16 @@ def main(argv: list[str] | None = None) -> int:
                 stream.write('\n'.join(lines) + '\n')
         print('\n'.join(lines))
         return 0
+
+    if args.cmd == 'check-hygiene':
+        violations = check_test_hygiene(args.tests_root)
+        if violations:
+            raise SystemExit('CI test hygiene violations:\n' + '\n'.join(violations))
+        print(f'CI test hygiene OK: {args.tests_root}')
+        return 0
+
+    if args.cmd == 'check-postprocess':
+        return run_isolated_postprocess(args.tests_dir)
 
     tests, failures, errors, skipped = verify_junit(
         args.xml_path,

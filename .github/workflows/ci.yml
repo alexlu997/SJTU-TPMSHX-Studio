@@ -41,11 +41,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      - name: Lint and check generated headers
+      - name: Lint, headers, and CI test hygiene
         run: |
           python -m pip install --disable-pip-version-check ruff
           python -m ruff check .
           python -m engineering.scripts.generate_diagnostic_codes --check
+          python engineering/scripts/ci_classify.py check-hygiene
       - name: Classify changed paths
         id: classify
         shell: bash
@@ -88,7 +89,7 @@ jobs:
           cache-dependency-path: engineering/requirements/base.txt
       - name: Restore published native extensions cache
         id: native-lib-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: native/lib/windows-x64
           key: native-lib-v2-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**') }}
@@ -99,8 +100,9 @@ jobs:
         run: |
           echo "key=$(python engineering/scripts/build_coolprop.py cache-key --host windows-x64)" >> "$GITHUB_OUTPUT"
       - name: Restore CoolProp and locked native dependencies cache
+        id: native-deps-cache
         if: steps.native-lib-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             .cache/native-deps/downloads
@@ -125,6 +127,24 @@ jobs:
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py fetch
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py publish --component all
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py verify-published
+      - name: Save CoolProp and locked native dependencies cache
+        if: steps.native-lib-cache.outputs.cache-hit != 'true' && steps.native-deps-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .cache/native-deps/downloads
+            .cache/native-deps/src
+            .cache/native-deps/tools
+            .cache/native-deps/build/coolprop-windows-x64
+          key: native-deps-v1-windows-x64-${{ steps.coolprop-key.outputs.key }}-${{ hashFiles('engineering/native_build/dependencies-lock.toml') }}
+      - name: Save verified native extensions cache
+        if: steps.native-lib-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: native/lib/windows-x64
+          key: native-lib-v2-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**') }}
       - name: Verify cached native extensions
         if: steps.native-lib-cache.outputs.cache-hit == 'true'
         shell: bash
@@ -135,7 +155,7 @@ jobs:
         run: |
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
-          $argsList = @('-m', 'pytest', '-n', '2', '--dist', 'loadscope', '--timeout=180', '-q', '-rs', '--durations=15', '--junitxml=daily.xml', '@tests/python/ci_daily.txt')
+          $argsList = @('-m', 'pytest', '-n', '2', '--dist', 'loadscope', '--timeout=180', '-m', 'not bo', '-q', '-rs', '--durations=15', '--junitxml=daily.xml', '@tests/python/ci_daily.txt')
           if ($env:WORKER_EXTRA -eq 'true') {
             $argsList += @(
               'tests/python/worker/test_study.py::test_old_attempt_audit_does_not_lock_valid_head',
@@ -184,7 +204,9 @@ jobs:
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py fetch-nanobind --component result
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py publish --component result --python-lock engineering/requirements/postprocess.txt
       - name: Run postprocess tests
-        run: '"$CI_PYTHON" -m pytest -q tests/python/postprocess'
+        run: |
+          "$CI_PYTHON" -m pytest -q --junitxml=postprocess.xml tests/python/postprocess
+          "$CI_PYTHON" engineering/scripts/ci_classify.py check-junit postprocess.xml --min-tests 200 --allow-skipped 0
 
   desktop:
     name: desktop
