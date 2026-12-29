@@ -95,7 +95,8 @@ def sigmoid_field(x: Annotated[NDArray[numpy.float64], dict(order='C', device='c
 
 def clip(x: Annotated[NDArray[numpy.float64], dict(order='C', device='cpu', writable=False)], lower: float, upper: float, out: Annotated[NDArray[numpy.float64], dict(order='C', device='cpu')]) -> tuple: ...
 
-PHASE_INTERFACE_VERSION: int = 2
+PHASE_INTERFACE_VERSION: int = 3
+def lattice_cover(code: int, shape: Sequence[int], box: Sequence[float], maps: Sequence[NDArray[numpy.float64]], parameters: Sequence[float], k: int, bounds: Sequence[float], limits: Sequence[int], probes: Sequence[Sequence[float]], stop: PhaseCancel) -> tuple: ...
 
 class PhaseCancel:
     def __init__(self, cancelled: bool) -> None: ...

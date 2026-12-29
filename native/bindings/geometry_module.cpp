@@ -23,6 +23,7 @@
 #include "tpmshx/lattice_surface.hpp"
 #include "tpmshx/phase_wall.hpp"
 #include "tpmshx/lattice_qc.hpp"
+#include "tpmshx/lattice_cover.hpp"
 #include "tpmshx/zones.hpp"
 #include "../geometry/field_continuous.hpp"
 #include "../geometry/field_sigmoid.hpp"
@@ -583,7 +584,7 @@ g::PhaseGridView phase_view(std::uint32_t code, const g::Shape& shape, const g::
 }
 
 void bind_phase(nb::module_& module) {
-    module.attr("PHASE_INTERFACE_VERSION") = 2;
+    module.attr("PHASE_INTERFACE_VERSION") = 3;
     nb::class_<StopFlag>(module,"PhaseCancel")
         .def(nb::init<bool>())
         .def("cancel",[](StopFlag& flag) { flag.store(true); })
@@ -601,6 +602,15 @@ void bind_phase(nb::module_& module) {
         });
     }, "code"_a, "shape"_a, "box"_a, "maps"_a.noconvert(), "parameters"_a, "k"_a,
        "xyz"_a.noconvert(), "out"_a.noconvert(), "columns"_a, "threads"_a, "stop"_a);
+    module.def("lattice_cover",[](std::uint32_t code, const g::Shape& shape, const g::Point& box,
+            const Maps& maps, const Parameters& params, int k, const g::CoverBounds& bounds,
+            const std::array<std::size_t,4>& limits, const std::vector<g::CoverProbe>& probes,
+            const StopFlag& stop) {
+        const auto grid = phase_view(code,shape,box,maps,params,k);
+        const g::CoverOptions options{bounds,limits[0],limits[1],limits[2],limits[3]};
+        return call<Family::geometry>([&] { return g::lattice_cover(grid,options,probes,&stop); });
+    }, "code"_a, "shape"_a, "box"_a, "maps"_a, "parameters"_a, "k"_a,
+       "bounds"_a, "limits"_a, "probes"_a, "stop"_a);
     module.def("phase_surface",[](std::uint32_t code, const g::Shape& shape, const g::Point& box,
             const Maps& maps, const Parameters& params, int k, const g::Shape& samples,
             std::uint32_t phase, const std::array<std::size_t,6>& limits, const StopFlag& stop) {

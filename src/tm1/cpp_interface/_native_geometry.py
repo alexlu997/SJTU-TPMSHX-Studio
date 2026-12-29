@@ -232,8 +232,8 @@ def wall_from_sides(epsilon_total, area_a, area_b):
 
 def phase_module():
     mod = _module()
-    if getattr(mod, 'PHASE_INTERFACE_VERSION', None) != 2:
-        raise RuntimeError('This geometry build lacks phase interface 2.')
+    if getattr(mod, 'PHASE_INTERFACE_VERSION', None) != 3:
+        raise RuntimeError('This geometry build lacks phase interface 3.')
     return mod
 
 
@@ -255,6 +255,17 @@ def phase_sample(plan, xyz, columns, threads, cancel):
     if status:
         raise (ValueError if status == 1 else RuntimeError)(message)
     return out
+
+
+def lattice_cover(plan, bounds, limits, probes, cancel):
+    mod = phase_module()
+    status, message, rows = mod.lattice_cover(*phase_args(plan), bounds, limits, probes,
+                                               cancel or mod.PhaseCancel(False))
+    if status:
+        if cancel is not None and cancel.cancelled():
+            raise RuntimeError(message)
+        raise {4: OverflowError, 3: MemoryError}.get(status, ValueError)(message)
+    return rows
 
 
 def phase_surface(plan, samples, phase, limits, cancel):

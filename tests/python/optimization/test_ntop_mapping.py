@@ -165,6 +165,28 @@ def _write_checked(obj, dest):
     )
 
 
+def test_full_box_evidence_seal_and_stream_cancel(tmp_path):
+    from tm1.physical_models.tpms_phase import cancel_flag
+
+    args = _phase_source(tmp_path)
+    first = nt.plan(*args)
+    second = nt.plan(*args, workers=2)
+    assert first.preview["plan_sha256"] == second.preview["plan_sha256"]
+    assert first.preview["warning_sha256"] == second.preview["warning_sha256"]
+    assert first.mapping["qc"]["continuous_topology"]["certified"]
+    assert any("裁切" in w for w in first.preview["warnings_zh"])
+    stop = cancel_flag()
+    stop.cancel()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        nt.write_package(first, tmp_path / "cancel", confirmed_warning_sha256=first.preview["warning_sha256"],
+                         cancel=stop)
+    assert not (tmp_path / "cancel").exists()
+    first.mapping["qc"]["continuous_topology"]["leaf_counts"]["D_A"] += 1
+    with pytest.raises(ProtocolError):
+        _write_checked(first, tmp_path / "stale")
+    assert not (tmp_path / "stale").exists()
+
+
 class _Reader:
     """Parse the assignments on the card. Never import the production interpolator."""
 
