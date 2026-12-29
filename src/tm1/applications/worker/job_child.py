@@ -212,8 +212,9 @@ def run(reader, writer, directory):
                 if control.native_cpu_threads() != job['cpu_limit']:
                     raise ValueError('Native thread limit differs.')
             except (ProtocolError, ValueError):
-                publish(directory / 'terminal.json',
-                        failed('failed', 'history.cpu_unavailable', '当前可用线程不足，无法兑现原任务线程设置。'))
+                outcome = failed('failed', 'history.cpu_unavailable', '当前可用线程不足，无法兑现原任务线程设置。')
+                outcome['summary']['not_handed_off'] = True
+                publish(directory / 'terminal.json', outcome)
                 channel.terminal()
                 return 0
             context.runtime = lambda data: channel.emit('runtime', data)

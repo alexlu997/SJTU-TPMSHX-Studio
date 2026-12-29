@@ -398,6 +398,7 @@ class Service:
                 group.close()
             code = error.data['code'] if isinstance(error, ProtocolError) else 'worker.child_start_failed'
             outcome = failed('failed', code, str(error))
+            outcome['summary']['not_handed_off'] = True
             job.event('state', dict(outcome, ended_utc=utc_now(), exit_code=None))
             self._record_settled(job)
             return

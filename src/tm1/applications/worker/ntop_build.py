@@ -1,6 +1,7 @@
 """Bind a private nTop run to a desktop request. Keep credentials off disk."""
 
 from contextlib import ExitStack
+import copy
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -720,48 +721,71 @@ def track(store, r):
         store.ntop_pending.discard(origin)
 
 
-def withdraw(store, r):
+def withdraw_record(store, r, *, save=None):
     """Restore the last attempt only if this reservation still owns the pointer."""
     rid = r["job"]["request_id"]
     original = r["original_request_id"]
     origin = store.request(original)
-    if origin.get("recovery_id") != rid:
-        return
+    if not origin or origin.get("recovery_id") != rid:
+        return None
     prior_id = r["previous_request_id"]
     validate(prior_id, "ID", "previous_request_id")
     prior = origin if prior_id == original else store.request(prior_id)
-    if (not prior or prior["original_request_id"] != original or not prior["settled"]
-            or prior["kind"] != "ntop_build" or prior["profile_id"] != origin["profile_id"]):
+    if (
+        not prior
+        or prior["original_request_id"] != original
+        or not prior["settled"]
+        or prior["kind"] != "ntop_build"
+        or prior["profile_id"] != origin["profile_id"]
+        or prior.get("resolution")
+        or (prior.get("ack") or {}).get("outcome") in ("published", "unknown")
+    ):
         reject("evidence_invalid")
+    updated_origin = copy.deepcopy(origin)
     if prior_id == original:
-        origin.pop("recovery_id")
+        updated_origin.pop("recovery_id")
     else:
-        origin["recovery_id"] = prior_id
-    store.save(origin)
-    track(store, prior)
+        updated_origin["recovery_id"] = prior_id
+    (save or store.save)(updated_origin)
+    return prior
 
 
-def interrupt(store, r):
+def withdraw(store, r, *, save=None):
+    prior = withdraw_record(store, r, save=save)
+    if prior is not None:
+        track(store, prior)
+    return prior
+
+
+def prepare_interrupt(store, r):
+    updated = copy.deepcopy(r)
     code = "not_ready"
-    if r["kind"] == "ntop_build" and r["mode"] == "remote":
-        intent = _remote_intent(store, r)
+    if updated["kind"] == "ntop_build" and updated["mode"] == "remote":
+        intent = _remote_intent(store, updated)
         if intent:
             code = (
                 "download_pending"
                 if intent.get("output_files")
                 else "cancel_unknown"
-                if r["cancel_requested"] or r.get("recovery_action") == "cancel"
+                if updated["cancel_requested"] or updated.get("recovery_action") == "cancel"
                 else "remote_unreachable"
-                if intent["job_id"] or r.get("remote_job_id")
+                if intent["job_id"] or updated.get("remote_job_id")
                 else "submit_unknown"
             )
-    r.update(
+    updated.update(
         state="interrupted",
         settled=True,
         error=problem(code),
-        seq=r["seq"] + 1,
+        seq=updated["seq"] + 1,
         actions=[],
     )
+    return updated
+
+
+def interrupt(store, r):
+    updated = prepare_interrupt(store, r)
+    r.clear()
+    r.update(updated)
     if r["kind"] == "ntop_build":
         track(store, r)
 
@@ -782,54 +806,60 @@ def verified_result(store, r, data):
     return audit_staged(store, r, a, value, data["summary"]["export_sha256"])
 
 
-def finish(store, r, data, recovered, verified=None):
-    rid = r["job"]["request_id"]
-    release_binding(store, rid)
+def prepare_finish(store, r, data, recovered, verified=None):
+    """Validate and prepare the next notebook record without mutating disk or indexes."""
+    updated = copy.deepcopy(r)
+    rid = updated["job"]["request_id"]
     state = data["state"]
-    code = (data.get("error") or {}).get("code", "").removeprefix("study.")
-    if code == "worker.child_start_failed" and "previous_request_id" in r:
-        withdraw(store, r)
+    raw_code = (data.get("error") or {}).get("code", "")
+    code = (
+        "capacity"
+        if raw_code in ("history.cpu_unavailable", "history.capacity")
+        else raw_code.removeprefix("study.")
+    )
+    not_handed_off = (data.get("summary") or {}).get("not_handed_off") is True
+    should_withdraw = "previous_request_id" in updated and (
+        not_handed_off or code == "worker.child_start_failed"
+    )
     if state == "interrupted" or code.startswith("worker."):
-        interrupt(store, r)
-        return
-    r.update(state=state, settled=True, actions=[], seq=r["seq"] + 1)
-    if r["cancel_requested"] and state == "completed":
-        if r["kind"] == "ntop_build" and r["mode"] == "remote":
+        return prepare_interrupt(store, updated), should_withdraw
+    updated.update(state=state, settled=True, actions=[], seq=updated["seq"] + 1)
+    if updated["cancel_requested"] and state == "completed":
+        if updated["kind"] == "ntop_build" and updated["mode"] == "remote":
             state, code = "failed", "save_cancelled"
         else:
             state = "cancelled"
-        r["state"] = state
-    if state == "cancelled" and r["kind"] == "ntop_build" and r["mode"] == "remote":
-        intent = _remote_intent(store, r)
+        updated["state"] = state
+    if state == "cancelled" and updated["kind"] == "ntop_build" and updated["mode"] == "remote":
+        intent = _remote_intent(store, updated)
         if intent and intent.get("output_files"):
             state, code = "failed", "save_cancelled"
-            r["state"] = state
-        elif r["original_request_id"] != rid and (
+            updated["state"] = state
+        elif updated["original_request_id"] != rid and (
             not intent or intent["state"] != "cancelled"
         ):
             # Stopping a lookup does not prove that the original job stopped.
             state, code = "failed", "cancel_unknown"
-            r["state"] = state
+            updated["state"] = state
     if state == "failed":
         remote_id = (data.get("summary") or {}).get("remote_job_id")
-        if remote_id and code in ("disk_full", "io") and r["mode"] == "remote":
+        if remote_id and code in ("disk_full", "io") and updated["mode"] == "remote":
             bridge._job_path(remote_id)
-            r["remote_job_id"] = remote_id
-        r["error"] = problem(
+            updated["remote_job_id"] = remote_id
+        updated["error"] = problem(
             code if code in ERRORS or code == "evidence_invalid" else "internal"
         )
         details = audit_details(code, (data.get("error") or {}).get("details"))
         if details:
-            r["error"]["details"] = details
+            updated["error"]["details"] = details
     elif state == "completed":
-        if r["kind"] == "ntop_check":
-            if recovered or r["session_id"] != store.sid:
-                interrupt(store, r)
-                return
-            r["result"] = verified_result(store, r, data)
+        if updated["kind"] == "ntop_check":
+            if recovered or updated["session_id"] != store.sid:
+                return prepare_interrupt(store, updated), should_withdraw
+            updated["result"] = verified_result(store, updated, data)
         else:
-            staged = verified.result() if verified else verified_result(store, r, data)
-            r.update(
+            staged = verified.result() if verified else verified_result(store, updated, data)
+            updated.update(
                 state="publishing",
                 settled=False,
                 staged=staged,
@@ -837,6 +867,16 @@ def finish(store, r, data, recovered, verified=None):
             )
     elif state != "cancelled":
         reject("evidence_invalid")
+    return updated, should_withdraw
+
+
+def finish(store, r, data, recovered, verified=None):
+    updated, should_withdraw = prepare_finish(store, r, data, recovered, verified)
+    if should_withdraw:
+        withdraw(store, updated)
+    r.clear()
+    r.update(updated)
+    release_binding(store, r["job"]["request_id"])
     if r["kind"] == "ntop_build":
         track(store, r)
 

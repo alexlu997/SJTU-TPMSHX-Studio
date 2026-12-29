@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
+import copy
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
@@ -270,18 +271,64 @@ class StudyStore:
         with ExitStack() as pins:
             _pin_members(pins, self.root, self.final, path.parent, ())
             temp = path.with_name(f".{path.name}-{uuid4()}.tmp")
-            with temp.open("xb") as stream:
-                stream.write((compact(data) + "\n").encode())
-                stream.flush()
-                os.fsync(stream.fileno())
-            if exclusive:
-                if os.name == "nt":
-                    os.rename(temp, path)
+            try:
+                with temp.open("xb") as stream:
+                    stream.write((compact(data) + "\n").encode())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if exclusive:
+                    if os.name == "nt":
+                        os.rename(temp, path)
+                    else:
+                        os.link(temp, path)
+                        temp.unlink()
                 else:
-                    os.link(temp, path)
-                    temp.unlink()
-            else:
-                os.replace(temp, path)
+                    os.replace(temp, path)
+            except BaseException:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
+    def _save_retry(self, r):
+        try:
+            self.save(r)
+        except OSError:
+            self.save(r)
+
+    def _not_handed_off_snapshot(self, jobdir):
+        events = jobdir / "events.jsonl"
+        if not (jobdir / "job.json").exists() or not events.exists():
+            return None
+        state = None
+        child_pid = None
+        summary = {}
+        error = None
+        with ExitStack() as pins:
+            _pin_members(pins, self.root, self.final, jobdir, ("job.json", "events.jsonl"))
+            with events.open("rb") as stream:
+                for line in stream:
+                    if not line.endswith(b"\n"):
+                        break
+                    ev = json.loads(line)
+                    data = ev.get("data") or {}
+                    if ev.get("type") == "state":
+                        state = data.get("state", state)
+                        if "summary" in data:
+                            summary = data["summary"]
+                        if "error" in data:
+                            error = data["error"]
+                    elif ev.get("type") == "control" and data.get("action") == "spawned":
+                        child_pid = data.get("child_pid")
+        if (
+            state == "failed"
+            and child_pid is None
+            and isinstance(summary, dict)
+            and summary.get("not_handed_off") is True
+        ):
+            return dict(state="failed", outputs={}, summary=summary, error=error)
+        return None
 
     def request(self, rid):
         if rid in self.invalid_requests:
@@ -534,10 +581,8 @@ class StudyStore:
                     continue
                 folder = self.folder(r)
                 if r["kind"] == "ntop_build" and not (folder / "accepted.json").exists():
-                    if "previous_request_id" in r:
-                        notebooks.withdraw(self, r)
-                    notebooks.interrupt(self, r)
-                    self.save(r)
+                    updated = notebooks.prepare_interrupt(self, r)
+                    self._persist_notebook(r, updated, "previous_request_id" in r)
                     continue
                 if not (folder / "accepted.json").exists() or (
                     r["study_id"]
@@ -556,15 +601,18 @@ class StudyStore:
                     _ensure_local_subtree(self.root, jobdir)
                     with hold_lock(jobdir / "child.lock"):
                         terminal = jobdir / "terminal.json"
-                        data = (
-                            self.get(terminal)
-                            if terminal.exists()
-                            else dict(state="interrupted")
-                        )
+                        if terminal.exists():
+                            data = self.get(terminal)
+                        elif r["kind"] == "ntop_build":
+                            data = self._not_handed_off_snapshot(jobdir) or dict(state="interrupted")
+                        else:
+                            data = dict(state="interrupted")
                 else:
-                    if "previous_request_id" in r:
-                        notebooks.withdraw(self, r)
-                    data = dict(state="interrupted")
+                    data = (
+                        dict(state="interrupted", summary=dict(not_handed_off=True))
+                        if r["kind"] == "ntop_build"
+                        else dict(state="interrupted")
+                    )
                 self.finish(r, data, recovered=True)
             except LockBusy:
                 self.pending.append(path.stem)
@@ -1033,10 +1081,15 @@ class StudyStore:
                 try:
                     if ntop:
                         notebooks.release_binding(self, rid)
-                    if recovery:
-                        notebooks.withdraw(self, r)
-                    r.update(state="interrupted", settled=True, error=problem("io"))
-                    self.save(r)
+                    existing = self.service.store.jobs.get(job["job_id"])
+                    if ntop and existing is not None and existing.state in TERMINAL:
+                        # A terminal pre-handoff record is already durable in job events; leave r for reconcile.
+                        pass
+                    else:
+                        if recovery:
+                            notebooks.withdraw(self, r)
+                        r.update(state="interrupted", settled=True, error=problem("io"))
+                        self.save(r)
                 finally:
                     self.active = None
             raise
@@ -1067,9 +1120,12 @@ class StudyStore:
             progress=progress(snap),
         )
         if r["kind"] == "ntop_build" and snap["state"] == "completed" and not r["cancel_requested"]:
-            r.update(state="settling", actions=[], progress=dict(phase="auditing"), seq=r["seq"] + 1)
-            self.save(r)
-            future = self.helpers.submit(notebooks.verified_result, self, r, snap)
+            settling = copy.deepcopy(r)
+            settling.update(state="settling", actions=[], progress=dict(phase="auditing"), seq=r["seq"] + 1)
+            self._save_retry(settling)
+            r.clear()
+            r.update(settling)
+            future = self.helpers.submit(notebooks.verified_result, self, copy.deepcopy(r), snap)
             future.add_done_callback(lambda f: self.service.incoming.put(("ntop_audited", (r["job"], snap, f))))
             return
         self._finish_checked(r, snap)
@@ -1080,15 +1136,55 @@ class StudyStore:
         if self.active == job and r["state"] == "settling" and not r["settled"]:
             self._finish_checked(r, snap, future)
 
+    def _persist_notebook(self, r, updated, should_withdraw):
+        # Persist validated state before syncing in-memory indexes or lease.
+        try:
+            if should_withdraw:
+                prior = notebooks.withdraw_record(self, updated, save=self._save_retry)
+                if prior is not None:
+                    notebooks.track(self, prior)
+            self._save_retry(updated)
+        except BaseException:
+            if updated["kind"] == "ntop_check" and isinstance(updated.get("result"), dict):
+                check_id = (updated["result"].get("value") or {}).get("check_id")
+                if check_id:
+                    self.checks.pop(check_id, None)
+            raise
+        r.clear()
+        r.update(updated)
+        notebooks.release_binding(self, r["job"]["request_id"])
+        if r["kind"] == "ntop_build":
+            notebooks.track(self, r)
+        if not r["settled"]:
+            self.active = r["job"]
+        elif self.active == r["job"]:
+            self.active = None
+
     def _finish_checked(self, r, snap, verified=None):
+        if r["kind"] in notebooks.KINDS:
+            try:
+                updated, should_withdraw = notebooks.prepare_finish(self, r, snap, False, verified)
+            except Exception as error:
+                if r["kind"] == "ntop_build" and isinstance(error, notebooks.build.BuildError):
+                    updated, should_withdraw = notebooks.prepare_finish(
+                        self, r, notebooks.failure(error, None), False
+                    )
+                else:
+                    updated = copy.deepcopy(r)
+                    updated.update(
+                        state="failed",
+                        settled=True,
+                        actions=[],
+                        error=problem("evidence_invalid"),
+                        seq=updated["seq"] + 1,
+                    )
+                    should_withdraw = False
+            self._persist_notebook(r, updated, should_withdraw)
+            return
         try:
             self.finish(r, snap, verified=verified)
-        except Exception as error:
-            if r["kind"] not in notebooks.KINDS:
-                traceback.print_exc()
-            if r["kind"] == "ntop_build" and isinstance(error, notebooks.build.BuildError):
-                self.finish(r, notebooks.failure(error, None))
-                return
+        except Exception:
+            traceback.print_exc()
             r.update(
                 state="failed",
                 settled=True,
@@ -1105,9 +1201,8 @@ class StudyStore:
         if state not in TERMINAL:
             state = "interrupted"
         if r["kind"] in notebooks.KINDS:
-            notebooks.finish(self, r, data, recovered, verified)
-            self.save(r)
-            self.active = None if r["settled"] else r["job"]
+            updated, should_withdraw = notebooks.prepare_finish(self, r, data, recovered, verified)
+            self._persist_notebook(r, updated, should_withdraw)
             return
         error = (data.get("error") or {}).get("code", "")
         if state in ("failed", "interrupted"):
