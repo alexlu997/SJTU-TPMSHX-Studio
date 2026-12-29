@@ -1480,3 +1480,230 @@ def test_r4_03_04_05_qc_components_refinement_budget_cross_map_drift_and_same_si
             mp.setattr(mod, '_http_request', lambda *a, **k: (_ for _ in ()).throw(AssertionError('HTTP must not be called')))
             with pytest.raises(SystemExit):
                 mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456', '--receipt', str(r_p)])
+
+
+def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tmp_path: Path, monkeypatch):
+    from engineering.scripts import ntop_remote as mod
+
+    # 1) Native nTop 6.6.2 top-level list output.json (3-volume phase & 5-volume shell) passes validation and extracts volumes!
+    native_phase_out = [
+        {
+            'name': 'Volumes_mm3',
+            'type': 'list<real>',
+            'components': [],
+            'value': {
+                'dim': {},
+                'value': [
+                    {'isFinite': True, 'units': {}, 'val': 4691.506463175965},
+                    {'isFinite': True, 'units': {}, 'val': 11488.791224612378},
+                    {'isFinite': True, 'units': {}, 'val': 11465.965115268422},
+                ],
+                'version': [1, 0, 0],
+            },
+        }
+    ]
+    native_shell_out = [
+        {
+            'name': 'Volumes_mm3',
+            'type': 'list<real>',
+            'components': [],
+            'value': {
+                'dim': {},
+                'value': [
+                    {'isFinite': True, 'units': {}, 'val': 4691.506},
+                    {'isFinite': True, 'units': {}, 'val': 12133.538},
+                    {'isFinite': True, 'units': {}, 'val': 12124.709},
+                    {'isFinite': True, 'units': {}, 'val': 12926.934},
+                    {'isFinite': True, 'units': {}, 'val': 37178.999},
+                ],
+                'version': [1, 0, 0],
+            },
+        }
+    ]
+
+    entries_p = mod._extract_output_entries(native_phase_out)
+    mod._validate_output_json_value(entries_p[0]['value'], 'outputs[0]')
+    vols_p = mod._extract_ntop_volumes_mm3(entries_p)
+    assert vols_p is not None and len(vols_p) == 3 and abs(sum(vols_p) - 27646.2628) < 1e-3
+
+    # Corrupt native nTop 6.6.2 payloads (isFinite=False, all-zero wrapped list, empty list, invalid units) MUST FAIL!
+    for bad_out in (
+        [],
+        [{'name': 'Volumes_mm3', 'value': {'dim': {}, 'version': [1, 0, 0], 'value': [{'isFinite': False, 'units': {}, 'val': 10.0}]}}],
+        [{'name': 'Volumes_mm3', 'value': {'dim': {}, 'version': [1, 0, 0], 'value': [{'isFinite': True, 'units': {}, 'val': 0.0}]}}],
+        [{'name': 'Volumes_mm3', 'value': {'dim': {}, 'version': [1, 0, 0], 'value': [{'isFinite': True, 'units': 'mm3', 'val': 10.0}]}}],
+    ):
+        with pytest.raises(RuntimeError):
+            ents = mod._extract_output_entries(bad_out)
+            for idx, item in enumerate(ents):
+                mod._validate_output_json_value(item['value'], f'outputs[{idx}]')
+
+    # 2) phase_ntop (16 inputs) & shell_ntop (25 inputs): prepare -> receipt-bound submit with save_notebook=True!
+    bdir = _write_sealed_bundle(tmp_path / 'bundle_ntop_only')
+    tpl_sha = 'c' * 64
+    for stage_name, tpl_name, exp_inputs in (
+        ('phase_ntop', 'tpms_phase_gyroid_ntop.ntop', 16),
+        ('shell_ntop', 'tpms_shelled_gyroid_ntop.ntop', 25),
+    ):
+        schema_inputs = []
+        for nm in sorted(mod._EXACT_INPUTS_BY_STAGE[stage_name]):
+            if nm in mod._FILE_PATH_KEYS:
+                schema_inputs.append({'name': nm, 'type': 'file_path', 'value': ''})
+            elif nm in mod._LENGTH_SCALAR_KEYS:
+                schema_inputs.append({'name': nm, 'type': 'real', 'units': 'mm', 'value': 1.0})
+            elif nm in mod._POINT_KEYS:
+                schema_inputs.append({'name': nm, 'type': 'point', 'units': 'mm', 'value': [0.0, 0.0, 0.0]})
+            else:
+                schema_inputs.append({'name': nm, 'type': 'real', 'value': 0.0})
+        schema_p = tmp_path / f'{stage_name}_schema.json'
+        schema_p.write_text(json.dumps({
+            'exit_code': 0,
+            'template': tpl_name,
+            'template_sha256': tpl_sha,
+            'input_template': {'title': stage_name, 'inputs': schema_inputs},
+        }), encoding='utf-8')
+        rec = prepare_remote_job(
+            bundle_dir=bdir,
+            stage=stage_name,
+            run_dir=tmp_path / f'run_{stage_name}',
+            schema_file=schema_p,
+        )
+        assert rec['save_notebook'] is True
+        assert rec['mesh_tol_mm'] is None
+        assert rec['required_outputs'] == ['probe_values.csv', tpl_name]
+        in_doc = json.loads(Path(rec['inputs_json']).read_text(encoding='utf-8'))
+        assert len(in_doc['inputs']) == exp_inputs
+        assert all(x['name'] not in ('output_stl', 'mesh_tol_mm') for x in in_doc['inputs'])
+
+        seen_headers: dict[str, str] = {}
+        out_payload = native_shell_out if stage_name == 'shell_ntop' else native_phase_out
+
+        def _fake_http(url, *, method='GET', token='', data=None, headers=None, timeout_s=30, _tpl=tpl_name, _out=out_payload):
+            if method == 'POST' and url.endswith('/v1/jobs'):
+                seen_headers.update(headers or {})
+                return 202, json.dumps({'job_id': 'job1', 'state': 'queued'}).encode('utf-8')
+            return 200, json.dumps({
+                'job_id': 'job1',
+                'state': 'completed',
+                'template': _tpl,
+                'template_sha256': tpl_sha,
+                'output_json': _out,
+                'output_files': [
+                    {'name': 'probe_values.csv', 'bytes': 3407, 'sha256': 'd' * 64},
+                    {'name': _tpl, 'bytes': 8870725, 'sha256': 'e' * 64},
+                ],
+                'artifact_ready': False,
+            }).encode('utf-8')
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mod, '_http_request', _fake_http)
+            mp.setattr(mod.time, 'sleep', lambda _s: None)
+            rc = mod.main([
+                'submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456',
+                '--receipt', str(tmp_path / f'run_{stage_name}' / 'build_receipt.json'),
+            ])
+            assert rc == 0
+            assert seen_headers.get('X-TM1-Save-Notebook') == 'true'
+
+    # 3) Single-file download endpoint GET /v1/jobs/<id>/files/<filename> + fetch-file CLI + traversal rejection!
+    tpl_dir = tmp_path / 'srv_tpl'
+    work_dir = tmp_path / 'srv_work'
+    tpl_dir.mkdir()
+    (tpl_dir / 'tpms_phase_gyroid_ntop.ntop').write_bytes(b'NTOP-HEADER')
+
+    fake_ntop = tmp_path / 'fake_ntopcl_singlefile.py'
+    fake_ntop.write_text(
+        'import json, sys\n'
+        'from pathlib import Path\n'
+        'args = sys.argv[1:]\n'
+        'if "-V" in args:\n'
+        '    print("nTop 6.6.2"); sys.exit(0)\n'
+        'out_j = Path(args[args.index("-o") + 1])\n'
+        'out_j.parent.mkdir(parents=True, exist_ok=True)\n'
+        'out_j.write_text(json.dumps([{"name":"Volumes_mm3","type":"list<real>","value":{"dim":{},"version":[1,0,0],"value":[{"isFinite":True,"units":{},"val":100.0}]}}]), encoding="utf-8")\n'
+        '(out_j.parent / "probe_values.csv").write_text("1,2,3\\n", encoding="utf-8")\n',
+        encoding='utf-8',
+    )
+    rt = BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        templates_dir=tpl_dir,
+        work_dir=work_dir,
+        token='secret_tok_9876543210',
+        extra_ntop_args=[str(fake_ntop)],
+    )
+    srv = _BridgeHTTPServer(('127.0.0.1', 0), rt)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        res = submit_remote_build(
+            f'http://127.0.0.1:{port}',
+            token='secret_tok_9876543210',
+            template='tpms_phase_gyroid_ntop.ntop',
+            inputs_payload={'inputs': []},
+            save_notebook=True,
+            poll_interval_s=0.05,
+            required_outputs=['probe_values.csv', 'tpms_phase_gyroid_ntop.ntop'],
+            require_output_json=True,
+        )
+        assert res['state'] == 'completed'
+        assert res['volumes_mm3'] == [100.0]
+        dst = tmp_path / 'dl_probe.csv'
+        rc_f = mod.main([
+            'fetch-file', '--server', f'http://127.0.0.1:{port}', '--token', 'secret_tok_9876543210',
+            '--job-id', res['job_id'], '--file', 'probe_values.csv', '--out', str(dst),
+        ])
+        assert rc_f == 0
+        assert dst.read_text(encoding='utf-8') == '1,2,3\n'
+        with pytest.raises(ValueError, match='Invalid remote output filename'):
+            mod.fetch_remote_output_file(
+                f'http://127.0.0.1:{port}', token='secret_tok_9876543210',
+                job_id=res['job_id'], filename='../input.json', dest_path=tmp_path / 'bad.txt',
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        rt.close()
+
+    # 4) Verify shell eta_mm consistency between prepare and submit when mesh_tol_mm = 0.025 (eta_mm = 0.05)!
+    sh_schema_inputs = []
+    for nm in sorted(mod._EXACT_INPUTS_BY_STAGE['shell']):
+        if nm in mod._FILE_PATH_KEYS:
+            sh_schema_inputs.append({'name': nm, 'type': 'file_path', 'value': ''})
+        elif nm in mod._LENGTH_SCALAR_KEYS:
+            sh_schema_inputs.append({'name': nm, 'type': 'real', 'units': 'mm', 'value': 1.0})
+        elif nm in mod._POINT_KEYS:
+            sh_schema_inputs.append({'name': nm, 'type': 'point', 'units': 'mm', 'value': [0.0, 0.0, 0.0]})
+        else:
+            sh_schema_inputs.append({'name': nm, 'type': 'real', 'value': 0.0})
+    sh_schema_p = tmp_path / 'shell_025_schema.json'
+    sh_schema_p.write_text(json.dumps({
+        'exit_code': 0,
+        'template': 'tpms_shelled_gyroid.ntop',
+        'template_sha256': tpl_sha,
+        'input_template': {'title': 'shell', 'inputs': sh_schema_inputs},
+    }), encoding='utf-8')
+    rec_025 = prepare_remote_job(
+        bundle_dir=bdir, stage='shell', run_dir=tmp_path / 'run_shell_025',
+        mesh_tol_mm=0.025, t_shell_mm=1.5, schema_file=sh_schema_p,
+    )
+    assert rec_025['eta_mm'] == 0.05
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, '_http_request', lambda url, method='GET', **k: (
+            (202, json.dumps({'job_id': 'j25', 'state': 'queued'}).encode('utf-8'))
+            if method == 'POST'
+            else (200, json.dumps({
+                'job_id': 'j25', 'state': 'completed', 'template': 'tpms_shelled_gyroid.ntop',
+                'template_sha256': tpl_sha, 'output_json': native_shell_out,
+                'output_files': [
+                    {'name': 'FinalBody.stl', 'bytes': 1234, 'sha256': 'a' * 64},
+                    {'name': 'probe_values.csv', 'bytes': 3407, 'sha256': 'b' * 64},
+                ],
+                'artifact_ready': False,
+            }).encode('utf-8'))
+        ))
+        mp.setattr(mod.time, 'sleep', lambda _s: None)
+        assert mod.main([
+            'submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456',
+            '--receipt', str(tmp_path / 'run_shell_025' / 'build_receipt.json'),
+        ]) == 0

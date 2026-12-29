@@ -679,6 +679,31 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, rec.public_view())
             return
 
+        if len(segments) == 5 and segments[:2] == ['v1', 'jobs'] and segments[3] == 'files':
+            rec = self.server.runtime.get_job(segments[2])
+            if rec is None or rec.state in ('queued', 'running'):
+                self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Job outputs not available'})
+                return
+            filename = segments[4]
+            if not filename or '/' in filename or '\\' in filename or filename in ('.', '..'):
+                self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Invalid output filename'})
+                return
+            outputs_root = (rec.job_dir / 'outputs').resolve()
+            candidate = (outputs_root / filename).resolve()
+            if candidate.parent != outputs_root or not candidate.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {'error': f'Output file not found: {filename}'})
+                return
+            size = candidate.stat().st_size
+            self.send_response(HTTPStatus.OK)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(size))
+            self.send_header('Content-Disposition', f'attachment; filename="{candidate.name}"')
+            self.end_headers()
+            with candidate.open('rb') as stream:
+                while chunk := stream.read(1 << 20):
+                    self.wfile.write(chunk)
+            return
+
         if len(segments) == 4 and segments[:2] == ['v1', 'jobs'] and segments[3] == 'artifact':
             rec = self.server.runtime.get_job(segments[2])
             if rec is None or rec.state in ('queued', 'running'):
@@ -862,14 +887,103 @@ def _pack_bundle_with_inputs(
     return buf.getvalue()
 
 
-def _required_outputs_for_stage(stage: str) -> list[str]:
+def _required_outputs_for_stage(stage: str, template_name: str = '') -> list[str]:
     if stage == 'implicit':
         return ['CoreBody.stl']
     if stage == 'phase':
         return ['CoreBody.stl', 'probe_values.csv']
     if stage == 'shell':
         return ['FinalBody.stl', 'probe_values.csv']
+    if stage in ('phase_ntop', 'shell_ntop'):
+        out = ['probe_values.csv']
+        if template_name:
+            out.append(template_name)
+        return out
     raise ValueError(f'Unsupported stage for required outputs: {stage!r}')
+
+
+def _compute_shell_eta_mm(stage: str, mesh_tol_mm: float | None) -> float:
+    if stage == 'shell_ntop':
+        return 0.1
+    if mesh_tol_mm is None:
+        raise ValueError('shell stage requires positive mesh_tol_mm')
+    return max(0.05, 2.0 * float(mesh_tol_mm))
+
+
+def _extract_output_entries(out_json: Any) -> list[Any]:
+    """Support both classic {'outputs': [...]} and native nTop 6.6.2 top-level [...] output.json."""
+    if isinstance(out_json, list):
+        if not out_json:
+            raise RuntimeError('Remote job output.json must contain a non-empty outputs list')
+        return out_json
+    if isinstance(out_json, dict):
+        outputs = out_json.get('outputs')
+        if not isinstance(outputs, list) or len(outputs) == 0:
+            raise RuntimeError('Remote job output.json must contain a non-empty outputs list')
+        return outputs
+    raise RuntimeError('Remote job completed without a parsed output.json object or list')
+
+
+def _is_ntop_scalar_obj(val: Any) -> bool:
+    return isinstance(val, dict) and 'val' in val and 'isFinite' in val
+
+
+def _is_ntop_list_obj(val: Any) -> bool:
+    return isinstance(val, dict) and 'value' in val and isinstance(val['value'], list) and 'version' in val
+
+
+def _unwrap_ntop_number(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        fval = float(val)
+        return fval if math.isfinite(fval) else None
+    if _is_ntop_scalar_obj(val) and val.get('isFinite') is True:
+        raw = val.get('val')
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            fval = float(raw)
+            return fval if math.isfinite(fval) else None
+    return None
+
+
+def _extract_ntop_volumes_mm3(entries: list[Any]) -> list[float] | None:
+    """Extract numeric Volumes_mm3 list from native nTop 6.6.2 or plain output.json entries."""
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        if item.get('name') != 'Volumes_mm3':
+            continue
+        raw_val = item.get('value')
+        seq = raw_val.get('value') if _is_ntop_list_obj(raw_val) else raw_val
+        if isinstance(seq, list) and seq:
+            nums = [_unwrap_ntop_number(el) for el in seq]
+            if all(v is not None for v in nums):
+                return [float(v) for v in nums if v is not None]
+    return None
+
+
+def fetch_remote_output_file(
+    server_url: str,
+    *,
+    token: str,
+    job_id: str,
+    filename: str,
+    dest_path: Path,
+    timeout_s: int = 120,
+) -> Path:
+    """Download one named file from a completed remote job without zipping large artifacts."""
+    if not filename or '/' in filename or '\\' in filename or filename in ('.', '..'):
+        raise ValueError(f'Invalid remote output filename: {filename!r}')
+    base = server_url.rstrip('/')
+    st, data = _http_request(
+        f'{base}/v1/jobs/{quote(job_id, safe="")}/files/{quote(filename, safe="")}',
+        token=token,
+        timeout_s=timeout_s,
+    )
+    if st != HTTPStatus.OK:
+        raise RuntimeError(f'Remote file download failed for {filename!r} (HTTP {st})')
+    dest = dest_path.resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    return dest
 
 
 def submit_remote_build(
@@ -944,16 +1058,21 @@ def submit_remote_build(
                     f'Remote job executed template sha256 {got_sha!r}, expected {expected_template_sha256.lower()!r}'
                 )
         if require_output_json:
-            out_json = job.get('output_json')
-            if not isinstance(out_json, dict):
-                raise RuntimeError('Remote job completed without a parsed output.json object')
-            outputs = out_json.get('outputs')
-            if not isinstance(outputs, list) or len(outputs) == 0:
-                raise RuntimeError('Remote job output.json must contain a non-empty outputs list')
+            outputs = _extract_output_entries(job.get('output_json'))
             for idx, item in enumerate(outputs):
                 if not isinstance(item, dict) or not item or 'value' not in item:
                     raise RuntimeError(f'Remote job output.json outputs[{idx}] is empty or missing value')
                 _validate_output_json_value(item.get('value'), f'outputs[{idx}]', allow_zero_scalar=False)
+            vols = _extract_ntop_volumes_mm3(outputs)
+            if vols is not None:
+                if any(v <= 0.0 for v in vols):
+                    raise RuntimeError(f'Remote job Volumes_mm3 contains non-positive value: {vols!r}')
+                job['volumes_mm3'] = vols
+                if len(vols) == 5:
+                    closure = abs((vols[1] + vols[2] + vols[3]) - vols[4]) / max(vols[4], 1e-12)
+                    job['volume_closure_rel_err'] = closure
+                elif len(vols) == 3:
+                    job['volume_sum_mm3'] = vols[0] + vols[1] + vols[2]
         if required_outputs:
             by_name = {str(item.get('name')): item for item in (job.get('output_files') or []) if isinstance(item, dict)}
             for req_name in required_outputs:
@@ -984,6 +1103,18 @@ def _validate_output_json_value(val: Any, label: str, *, allow_zero_scalar: bool
         if not sval or sval.lower() in ('nan', '+nan', '-nan', 'inf', '+inf', '-inf', 'infinity', '+infinity', '-infinity'):
             raise RuntimeError(f'Remote job output.json {label} has blank or non-finite string value {val!r}')
         return
+    if _is_ntop_scalar_obj(val):
+        if val.get('isFinite') is not True:
+            raise RuntimeError(f'Remote job output.json {label} scalar wrapper has isFinite={val.get("isFinite")!r}')
+        if 'units' in val and not isinstance(val['units'], dict):
+            raise RuntimeError(f'Remote job output.json {label} scalar wrapper has invalid units')
+        _validate_output_json_value(val.get('val'), f'{label}.val', allow_zero_scalar=allow_zero_scalar)
+        return
+    if _is_ntop_list_obj(val):
+        if 'dim' in val and not isinstance(val['dim'], dict):
+            raise RuntimeError(f'Remote job output.json {label} list wrapper has invalid dim')
+        _validate_output_json_value(val.get('value'), f'{label}.value', allow_zero_scalar=allow_zero_scalar)
+        return
     if isinstance(val, dict):
         if not val:
             raise RuntimeError(f'Remote job output.json {label} has empty object value')
@@ -1001,6 +1132,10 @@ def _validate_output_json_value(val: Any, label: str, *, allow_zero_scalar: bool
                 if not math.isfinite(fsub):
                     raise RuntimeError(f'Remote job output.json {label}[{sub_i}] contains non-finite entry')
                 if fsub != 0.0:
+                    has_nonzero_num = True
+            elif _is_ntop_scalar_obj(sub_v):
+                _validate_output_json_value(sub_v, f'{label}[{sub_i}]', allow_zero_scalar=True)
+                if float(sub_v['val']) != 0.0:
                     has_nonzero_num = True
             else:
                 all_numeric = False
@@ -1920,6 +2055,10 @@ _STAGE_TEMPLATE_MAP: dict[tuple[str, str], str] = {
     ('phase', 'Diamond'): 'tpms_phase_diamond.ntop',
     ('shell', 'Gyroid'): 'tpms_shelled_gyroid.ntop',
     ('shell', 'Diamond'): 'tpms_shelled_diamond.ntop',
+    ('phase_ntop', 'Gyroid'): 'tpms_phase_gyroid_ntop.ntop',
+    ('phase_ntop', 'Diamond'): 'tpms_phase_diamond_ntop.ntop',
+    ('shell_ntop', 'Gyroid'): 'tpms_shelled_gyroid_ntop.ntop',
+    ('shell_ntop', 'Diamond'): 'tpms_shelled_diamond_ntop.ntop',
 }
 
 
@@ -1932,7 +2071,7 @@ def _resolve_stage_template(stage: str, topology: str, custom_template: str) -> 
         return expected_default
     if not _is_safe_filename(custom_template, suffix='.ntop'):
         raise ValueError(f'Invalid template name: {custom_template!r}')
-    if stage in ('phase', 'shell'):
+    if stage in ('phase', 'shell', 'phase_ntop', 'shell_ntop'):
         other_topo = 'diamond' if topology == 'Gyroid' else 'gyroid'
         low = custom_template.lower()
         if other_topo in low or topology.lower() not in low:
@@ -1962,11 +2101,27 @@ _EXACT_INPUTS_BY_STAGE: dict[str, frozenset[str]] = {
         'delta_levelset', 'epsG', 'Gmax', 'R_mm', 'mesh_tol_mm', 'output_stl',
         'probe_in_csv', 'probe_out_csv',
     }),
+    'phase_ntop': frozenset({
+        'phase_x_csv', 'phase_y_csv', 'phase_z_csv',
+        'grad_phase_x_csv', 'grad_phase_y_csv', 'grad_phase_z_csv',
+        'tfield_csv', 'Lx_mm', 'Ly_mm', 'Lz_mm',
+        'delta_levelset', 'epsG', 'Gmax', 'R_mm',
+        'probe_in_csv', 'probe_out_csv',
+    }),
     'shell': frozenset({
         'phase_x_csv', 'phase_y_csv', 'phase_z_csv',
         'grad_phase_x_csv', 'grad_phase_y_csv', 'grad_phase_z_csv',
         'tfield_csv', 'Lx_mm', 'Ly_mm', 'Lz_mm',
         'delta_levelset', 'epsG', 'Gmax', 'R_mm', 'mesh_tol_mm', 'output_stl',
+        'probe_in_csv', 'probe_out_csv',
+        't_shell_mm',
+        'Ai_lo', 'Ai_hi', 'Ao_lo', 'Ao_hi', 'Bi_lo', 'Bi_hi', 'Bo_lo', 'Bo_hi',
+    }),
+    'shell_ntop': frozenset({
+        'phase_x_csv', 'phase_y_csv', 'phase_z_csv',
+        'grad_phase_x_csv', 'grad_phase_y_csv', 'grad_phase_z_csv',
+        'tfield_csv', 'Lx_mm', 'Ly_mm', 'Lz_mm',
+        'delta_levelset', 'epsG', 'Gmax', 'R_mm',
         'probe_in_csv', 'probe_out_csv',
         't_shell_mm',
         'Ai_lo', 'Ai_hi', 'Ao_lo', 'Ao_hi', 'Bi_lo', 'Bi_hi', 'Bo_lo', 'Bo_hi',
@@ -1999,19 +2154,20 @@ def prepare_remote_job(
     allow_screening: bool = False,
 ) -> dict[str, Any]:
     """Verify a sealed Route 2 bundle, bind it to the workstation schema, and stage inputs in run_dir."""
-    if stage not in ('implicit', 'phase', 'shell'):
-        raise ValueError(f'stage must be implicit, phase, or shell, got {stage!r}')
-    if not (math.isfinite(mesh_tol_mm) and mesh_tol_mm > 0):
+    if stage not in ('implicit', 'phase', 'shell', 'phase_ntop', 'shell_ntop'):
+        raise ValueError(f'stage must be implicit, phase, shell, phase_ntop, or shell_ntop, got {stage!r}')
+    is_ntop_only = stage.endswith('_ntop')
+    if not is_ntop_only and not (math.isfinite(mesh_tol_mm) and mesh_tol_mm > 0):
         raise ValueError(f'mesh_tol_mm must be positive finite, got {mesh_tol_mm!r}')
 
     verified = verify_sealed_v2_bundle(bundle_dir, expected_provenance_sha256=expected_provenance_sha256)
     mapping = verified['mapping']
     qc_coverage = (mapping.get('qc') or {}).get('coverage')
     if qc_coverage != 'full_voxel':
-        if not (allow_screening and stage == 'phase' and qc_coverage == 'screening'):
+        if not (allow_screening and stage in ('phase', 'phase_ntop') and qc_coverage == 'screening'):
             raise ValueError(
                 f'Bundle QC coverage is {qc_coverage!r}; full_voxel QC is required for stage={stage!r} '
-                '(pass --allow-screening only for stage=phase with coverage=screening)'
+                '(pass --allow-screening only for stage=phase/phase_ntop with coverage=screening)'
             )
     domain_mm = [float(v) for v in mapping['domain_mm']]
     topology = str(mapping['tpms']['topology'])
@@ -2083,11 +2239,11 @@ def prepare_remote_job(
 
     eta_mm: float | None = None
     port_boxes: dict[str, list[float]] = {}
-    if stage == 'shell':
-        eta_mm = max(0.05, 2.0 * float(mesh_tol_mm))
+    if stage in ('shell', 'shell_ntop'):
+        eta_mm = _compute_shell_eta_mm(stage, None if is_ntop_only else mesh_tol_mm)
         if eta_mm >= 0.5 * t_shell_mm:
             raise ValueError(
-                f'mesh_tol_mm={mesh_tol_mm} yields eta_mm={eta_mm} >= t_shell_mm/2 ({0.5 * t_shell_mm}); '
+                f'eta_mm={eta_mm} >= t_shell_mm/2 ({0.5 * t_shell_mm}); '
                 'reduce mesh_tol_mm or increase t_shell_mm'
             )
         port_boxes = compute_port_boxes_mm(mapping['ports'], domain_mm, t_shell_mm=t_shell_mm, eta_mm=eta_mm)
@@ -2209,7 +2365,7 @@ def prepare_remote_job(
     inputs_bytes = (json.dumps(inputs_doc, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
     inputs_path = run_root / 'inputs.json'
     inputs_path.write_bytes(inputs_bytes)
-    required_outputs = _required_outputs_for_stage(stage)
+    required_outputs = _required_outputs_for_stage(stage, resolved_template)
 
     receipt = {
         'protocol': PROTOCOL_VERSION,
@@ -2218,14 +2374,15 @@ def prepare_remote_job(
         'topology': topology,
         'template': resolved_template,
         'template_sha256': actual_tpl_sha,
+        'save_notebook': is_ntop_only,
         'bundle_dir': str(verified['bundle_dir']),
         'mapping_sha256': verified['mapping_sha256'],
         'provenance_sha256': verified['provenance_sha256'],
         'phase_plan_sha256': mapping['phase']['phase_plan_sha256'],
         'phase_plan_sha256_note': 'Verified consistent between ntop_mapping.json and provenance.json',
         'domain_mm': domain_mm,
-        'mesh_tol_mm': float(mesh_tol_mm),
-        't_shell_mm': float(t_shell_mm) if stage == 'shell' else None,
+        'mesh_tol_mm': None if is_ntop_only else float(mesh_tol_mm),
+        't_shell_mm': float(t_shell_mm) if stage in ('shell', 'shell_ntop') else None,
         'eta_mm': eta_mm,
         'port_boxes_mm': port_boxes,
         'probe_count': len(probes),
@@ -2277,7 +2434,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_prep = sub.add_parser('prepare', help='Verify a sealed Route 2 bundle and generate inputs.json + upload staging')
     p_prep.add_argument('--bundle-dir', type=Path, required=True)
-    p_prep.add_argument('--stage', choices=('implicit', 'phase', 'shell'), required=True)
+    p_prep.add_argument('--stage', choices=('implicit', 'phase', 'shell', 'phase_ntop', 'shell_ntop'), required=True)
     p_prep.add_argument('--run-dir', type=Path, required=True)
     p_prep.add_argument('--mesh-tol-mm', type=float, default=0.05)
     p_prep.add_argument('--shell-mm', type=float, default=1.5)
@@ -2300,6 +2457,14 @@ def main(argv: list[str] | None = None) -> int:
     p_sub.add_argument('--save-notebook', action='store_true', help='Ask nTopCL to save and return the rebuilt .ntop file')
     p_sub.add_argument('--timeout-s', type=int, default=DEFAULT_TIMEOUT_S)
     p_sub.add_argument('--token', default='')
+
+    p_fetch = sub.add_parser('fetch-file', help='Download one named output file from a completed remote job')
+    p_fetch.add_argument('--server', required=True)
+    p_fetch.add_argument('--job-id', required=True)
+    p_fetch.add_argument('--file', required=True, help='Output filename, e.g. probe_values.csv or tpms_shelled_gyroid_ntop.ntop')
+    p_fetch.add_argument('--out', type=Path, required=True, help='Local destination file path')
+    p_fetch.add_argument('--timeout-s', type=int, default=120)
+    p_fetch.add_argument('--token', default='')
 
     p_can = sub.add_parser('cancel', help='Cancel a queued or running remote job')
     p_can.add_argument('--server', required=True)
@@ -2382,6 +2547,13 @@ def main(argv: list[str] | None = None) -> int:
         print(body.decode('utf-8', errors='replace'))
         return 0 if status == HTTPStatus.OK else 1
 
+    if args.cmd == 'fetch-file':
+        saved = fetch_remote_output_file(
+            base, token=token, job_id=args.job_id, filename=args.file, dest_path=args.out, timeout_s=args.timeout_s
+        )
+        print(json.dumps({'saved': str(saved), 'bytes': saved.stat().st_size, 'sha256': _sha256_file(saved)}, indent=2))
+        return 0
+
     if args.cmd == 'cancel':
         status, body = _http_request(
             f'{base}/v1/jobs/{quote(args.job_id, safe="")}/cancel',
@@ -2392,13 +2564,16 @@ def main(argv: list[str] | None = None) -> int:
         print(body.decode('utf-8', errors='replace'))
         return 0 if status == HTTPStatus.OK else 1
 
+    save_notebook_flag = bool(args.save_notebook)
     if args.receipt is not None:
         rec_doc = json.loads(args.receipt.read_text(encoding='utf-8'))
         if not isinstance(rec_doc, dict) or rec_doc.get('protocol') != PROTOCOL_VERSION:
             raise SystemExit(f'Invalid or unsupported receipt protocol in {args.receipt}')
         stage_name = str(rec_doc.get('stage') or '')
-        if stage_name not in ('implicit', 'phase', 'shell'):
+        if stage_name not in ('implicit', 'phase', 'shell', 'phase_ntop', 'shell_ntop'):
             raise SystemExit(f'Invalid stage in receipt {args.receipt}: {stage_name!r}')
+        is_ntop_stage = stage_name.endswith('_ntop')
+        save_notebook_flag = bool(save_notebook_flag or rec_doc.get('save_notebook') or is_ntop_stage)
         template_name = str(rec_doc.get('template') or '')
         expected_tpl_sha = str(rec_doc.get('template_sha256') or '').lower()
         if not template_name or not _is_sha256_hex(expected_tpl_sha):
@@ -2416,7 +2591,7 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(upload_manifest, list) or not upload_manifest or not rec_doc.get('upload_dir'):
             raise SystemExit(f'Receipt {args.receipt} missing valid upload_dir or upload_manifest')
         bundle_dir = Path(rec_doc['upload_dir'])
-        stage_required = _required_outputs_for_stage(stage_name)
+        stage_required = _required_outputs_for_stage(stage_name, template_name)
         declared_required = rec_doc.get('required_outputs')
         if not isinstance(declared_required, list) or not set(stage_required).issubset(set(declared_required)):
             raise SystemExit(
@@ -2459,11 +2634,14 @@ def main(argv: list[str] | None = None) -> int:
             in_by_name[nm] = item
         if set(in_by_name) != _EXACT_INPUTS_BY_STAGE[stage_name]:
             raise SystemExit(f'Receipt {args.receipt} inputs.json input set does not match stage {stage_name!r}')
-        # Verify canonical file-path bindings and strictly positive mesh_tol_mm.
-        expected_file_vals = (
-            {'implicit_csv': '{{INPUT_DIR}}/tpms_implicit.csv', 'output_stl': '{{OUTPUT_DIR}}/CoreBody.stl'}
-            if stage_name == 'implicit'
-            else {
+        # Verify canonical file-path bindings and strictly positive mesh_tol_mm (when STL stage).
+        if stage_name == 'implicit':
+            expected_file_vals = {
+                'implicit_csv': '{{INPUT_DIR}}/tpms_implicit.csv',
+                'output_stl': '{{OUTPUT_DIR}}/CoreBody.stl',
+            }
+        else:
+            expected_file_vals = {
                 'phase_x_csv': '{{INPUT_DIR}}/phase_x.csv',
                 'phase_y_csv': '{{INPUT_DIR}}/phase_y.csv',
                 'phase_z_csv': '{{INPUT_DIR}}/phase_z.csv',
@@ -2473,20 +2651,22 @@ def main(argv: list[str] | None = None) -> int:
                 'tfield_csv': '{{INPUT_DIR}}/tfield.csv',
                 'probe_in_csv': '{{INPUT_DIR}}/job_probes.csv',
                 'probe_out_csv': '{{OUTPUT_DIR}}/probe_values.csv',
-                'output_stl': '{{OUTPUT_DIR}}/FinalBody.stl' if stage_name == 'shell' else '{{OUTPUT_DIR}}/CoreBody.stl',
             }
-        )
+            if not is_ntop_stage:
+                expected_file_vals['output_stl'] = '{{OUTPUT_DIR}}/FinalBody.stl' if stage_name == 'shell' else '{{OUTPUT_DIR}}/CoreBody.stl'
         for fk, fexp in expected_file_vals.items():
             if in_by_name[fk].get('value') != fexp:
                 raise SystemExit(
                     f'Receipt {args.receipt} inputs.json file binding {fk}={in_by_name[fk].get("value")!r} != {fexp!r}'
                 )
-        mesh_tol_entry = in_by_name['mesh_tol_mm']
-        mt_val_raw = _parse_finite_float(mesh_tol_entry.get('value'), 'inputs.mesh_tol_mm')
-        mt_scale = _convert_length_mm(1.0, mesh_tol_entry.get('units'), 'mesh_tol_mm')
-        mesh_tol_val = mt_val_raw / mt_scale
-        if mesh_tol_val <= 0.0:
-            raise SystemExit(f'Receipt {args.receipt} inputs.json mesh_tol_mm must be > 0, got {mesh_tol_val}')
+        mesh_tol_val: float | None = None
+        if not is_ntop_stage:
+            mesh_tol_entry = in_by_name['mesh_tol_mm']
+            mt_val_raw = _parse_finite_float(mesh_tol_entry.get('value'), 'inputs.mesh_tol_mm')
+            mt_scale = _convert_length_mm(1.0, mesh_tol_entry.get('units'), 'mesh_tol_mm')
+            mesh_tol_val = mt_val_raw / mt_scale
+            if mesh_tol_val <= 0.0:
+                raise SystemExit(f'Receipt {args.receipt} inputs.json mesh_tol_mm must be > 0, got {mesh_tol_val}')
         dom_mm = [_parse_finite_float(v, f'domain_mm[{i}]') for i, v in enumerate(staged_map['domain_mm'])]
         for axis_i, key_name in enumerate(('Lx_mm', 'Ly_mm', 'Lz_mm')):
             entry = in_by_name[key_name]
@@ -2494,7 +2674,7 @@ def main(argv: list[str] | None = None) -> int:
             exp_val = _convert_length_mm(dom_mm[axis_i], entry.get('units'), key_name)
             if abs(got_val - exp_val) > 1e-6 * max(1.0, abs(exp_val)):
                 raise SystemExit(f'Receipt {args.receipt} inputs.json {key_name} disagrees with staged ntop_mapping.json')
-        if stage_name in ('phase', 'shell'):
+        if stage_name in ('phase', 'shell', 'phase_ntop', 'shell_ntop'):
             staged_wall = staged_map.get('wall') or {}
             staged_tpms = staged_map.get('tpms') or {}
             for key_name, expected_raw in (
@@ -2513,14 +2693,14 @@ def main(argv: list[str] | None = None) -> int:
             exp_r = _convert_length_mm(_parse_finite_float(staged_wall.get('R_mm'), 'wall.R_mm'), r_entry.get('units'), 'R_mm')
             if abs(got_r - exp_r) > 1e-6 * max(1.0, abs(exp_r)):
                 raise SystemExit(f'Receipt {args.receipt} inputs.json R_mm disagrees with staged ntop_mapping.json')
-        if stage_name == 'shell':
+        if stage_name in ('shell', 'shell_ntop'):
             ts_entry = in_by_name['t_shell_mm']
             ts_val_raw = _parse_finite_float(ts_entry.get('value'), 'inputs.t_shell_mm')
             ts_scale = _convert_length_mm(1.0, ts_entry.get('units'), 't_shell_mm')
             t_shell_mm_val = ts_val_raw / ts_scale
             if t_shell_mm_val <= 0.0:
                 raise SystemExit(f'Receipt {args.receipt} shell inputs.json t_shell_mm must be > 0')
-            eta_val = max(0.1, 2.0 * mesh_tol_val)
+            eta_val = _compute_shell_eta_mm(stage_name, mesh_tol_val)
             if eta_val >= 0.5 * t_shell_mm_val:
                 raise SystemExit(f'Receipt {args.receipt} shell inputs.json eta_mm >= t_shell_mm/2')
             exp_boxes = compute_port_boxes_mm(
@@ -2559,7 +2739,7 @@ def main(argv: list[str] | None = None) -> int:
         inputs_payload=inputs_payload,
         bundle_dir=bundle_dir,
         output_dir=args.out_dir,
-        save_notebook=args.save_notebook,
+        save_notebook=save_notebook_flag,
         timeout_s=args.timeout_s,
         expected_template_sha256=expected_tpl_sha,
         upload_manifest=upload_manifest,
