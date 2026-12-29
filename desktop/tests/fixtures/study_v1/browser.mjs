@@ -6,12 +6,12 @@ import {fileURLToPath} from 'node:url'
 import {setTimeout as delay} from 'node:timers/promises'
 import {resolve,extname} from 'node:path'
 import assert from 'node:assert/strict'
-import {fixtures} from './mock.mjs'
+import {fixtures,notebookIpc} from './mock.mjs'
 
 const desktop=fileURLToPath(new URL('../../../',import.meta.url))
-const evidence=resolve(desktop,'tmp/v03-views')
+const evidence=resolve(desktop,'../.cache/p2b/views')
 await mkdir(evidence,{recursive:true})
-const profile=await mkdtemp(resolve(desktop,'tmp/v03-chrome-'))
+const profile=await mkdtemp(resolve(desktop,'../.cache/p2b/chrome-'))
 console.log('profile',profile)
 const web=createServer(async(req,res)=>{
   const path=req.url==='/'?'index.html':req.url.slice(1)
@@ -61,7 +61,7 @@ try{
     return result.value
   }
   await send('Page.enable');await send('Runtime.enable')
-  await send('Page.addScriptToEvaluateOnNewDocument',{source:'('+install.toString()+')('+JSON.stringify(fixtures())+')'})
+  await send('Page.addScriptToEvaluateOnNewDocument',{source:'('+install.toString()+')('+JSON.stringify(fixtures())+','+notebookIpc.toString()+')'})
   const until=async expression=>{
     for(let i=0;i<80;i++){
       if(await evaluate('Boolean('+expression+')'))return
@@ -85,9 +85,11 @@ try{
     checks.push({name,...dimensions})
     if(check)assert.deepEqual(dimensions.problems,[])
   }
-  for(const [width,height] of [[940,610],[1300,760]]){
+  for(const [width,height] of process.argv.includes('--notebook-only')?[]:[[940,610],[1300,760]]){
+    const entry=width===940?'导出 nTop 逆向包':'导出与 nTop 建模'
     await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false})
-    await send('Page.navigate',{url})
+    await send('Page.navigate',{url:'about:blank'})
+    await send('Page.navigate',{url:url+(width===940?'#legacy':'')})
     await delay(400)
     await until("typeof button==='function' && button('选型与优化') && window.calls.some(c=>c.name==='study')")
     await shot(width+'-report')
@@ -111,7 +113,7 @@ try{
     await until("!visible('[data-point=\"4\"]')")
     await evaluate("visible('[data-point]').dispatchEvent(new MouseEvent('click',{bubbles:true}));true")
     await until("visible('.st-detail select')")
-    assert.equal(await evaluate("!!button('导出 nTop 逆向包')"),false)
+    assert.equal(await evaluate("!!visible('.st-detail [data-export-ntop]')"),false)
     await evaluate("visible('[aria-label=关闭候选详情]').click();true")
     await click('原始粗网格')
     await evaluate("visible('[data-point]')?.focus();true")
@@ -119,13 +121,14 @@ try{
     await until("document.activeElement.dataset.point==='2'")
     await shot(width+'-hover')
     await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter'})
-    await until("button('导出 nTop 逆向包')")
+    await until("visible('.st-detail [data-export-ntop]')")
     await shot(width+'-candidate')
-    await click('导出 nTop 逆向包')
+    await click(entry)
     await until("button('选择文件夹并保存')")
     assert.equal(await evaluate("button('选择文件夹并保存').disabled"),true)
     await click('检查几何并预览')
     await until("visible('[data-testid=confirm-warnings]')")
+    assert.equal(await evaluate("!!visible('[data-testid=ntop-build-mode]')"),width!==940)
     const confirm=()=>evaluate("visible('[data-testid=confirm-warnings]').click();true")
     await until("button('选择文件夹并保存')")
     assert.equal(await evaluate("button('选择文件夹并保存').disabled"),true)
@@ -166,7 +169,7 @@ try{
       [fixtures().phase.warning_sha256,fixtures().phase.warning_sha256])
     await shot(width+'-receipt')
     await click('打开所在文件夹');await click('完成')
-    assert.equal(await evaluate("document.activeElement.innerText"),'导出 nTop 逆向包')
+    assert.equal(await evaluate("document.activeElement.innerText"),entry)
     await evaluate('window.holdLoad=true')
     await click('载入到工作台')
     await until('window.releaseLoad')
@@ -318,6 +321,253 @@ try{
     await until("calls.some(c=>c.args?.request?.task?.kind==='resume')")
     assert.deepEqual(await evaluate("calls.find(c=>c.args?.request?.task?.kind==='resume').args.request.task.ref"),fixtures().view.ref)
   }
+  const launch=async hash=>{
+    await send('Emulation.setDeviceMetricsOverride',{width:940,height:660,deviceScaleFactor:1,mobile:false})
+    await send('Page.navigate',{url:'about:blank'})
+    await send('Page.navigate',{url:url+hash})
+    await delay(350)
+    await until("typeof button==='function'&&button('选型与优化')&&calls.some(c=>c.name==='study')")
+  }
+  const route='生成并保存 .ntop（含逆向包）',generate='选择文件夹并生成'
+  const modal="visible('.st-export')"
+  const begin=async(implicit=false)=>{
+    await click('导出与 nTop 建模')
+    if(implicit){
+      await until("visible('[name=include_implicit]')")
+      await evaluate("visible('[name=include_implicit]').click()")
+      await until("document.querySelectorAll('.st-sampling input').length>=8")
+      await evaluate("for(const e of Array.from(document.querySelectorAll('.st-sampling input')).slice(-3))inputValue(e,'97')")
+    }
+    await click('检查几何并预览')
+    await until("visible('[data-testid=confirm-warnings]')")
+    await evaluate("visible('[data-testid=confirm-warnings]').click()")
+    await click(route)
+    await until("!button('检查环境').disabled")
+  }
+  const remote=async()=>{
+    await click('远程工位')
+    if(await evaluate("button('输入访问令牌').disabled"))await click('设置工位地址')
+    await click('输入访问令牌')
+  }
+  const inspect=async()=>{
+    await click('核对状态')
+    await until("visible('.ntop-recovery').innerText.includes('记录状态')")
+  }
+  const check=async()=>{
+    await click('检查环境')
+    await until("visible('[data-testid=ntop-checked]')")
+  }
+  const transfer=async()=>{
+    await until("visible('[data-testid=confirm-transfer]')")
+    await evaluate("visible('[data-testid=confirm-transfer]').click()")
+    await until("!button('选择文件夹并生成').disabled")
+  }
+  const callsOf=name=>evaluate("calls.filter(c=>c.name==='"+name+"').map(c=>c.args.request)")
+  const delivered=async()=>{
+    await until("visible('[data-testid=ntop-receipt]')")
+    return evaluate("visible('[data-testid=ntop-receipt]').innerText")
+  }
+  await launch('#base')
+  await click('选型与优化')
+  await until("visible('[data-point]')")
+  await evaluate("visible('[data-point]').dispatchEvent(new MouseEvent('click',{bubbles:true}));true")
+  await begin(true)
+  assert.equal(await evaluate("!!button('仅保存逆向包（15 件）')"),true)
+  assert.equal(await evaluate("visible('[name=t_shell_mm]').value"),'1.5')
+  assert.equal(await evaluate("button('本机 nTop').ariaPressed"),'true')
+  assert.equal(await evaluate("visible('[data-testid=ntop-build]').contains(document.activeElement)"),true)
+  await send('Input.dispatchKeyEvent',{type:'rawKeyDown',key:'Tab',code:'Tab',windowsVirtualKeyCode:9})
+  await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Tab',code:'Tab',windowsVirtualKeyCode:9})
+  assert.equal(await evaluate("document.activeElement.innerText"),'本机 nTop')
+  for(const v of ['0.2','Infinity','-4']){
+    await evaluate("inputValue(visible('[name=t_shell_mm]'),'"+v+"')")
+    await until("button('检查环境').disabled")
+  }
+  await evaluate("inputValue(visible('[name=t_shell_mm]'),'1.5');window.checkFailure='engine_untrusted'")
+  await click('检查环境')
+  await until("visible('.ntop-build').innerText.includes('engine_untrusted')")
+  assert.ok((await callsOf('ntop_configure')).every(r=>r.mode==='local'))
+  await click('选择 ntopcl.exe')
+  await click('选择模板目录')
+  await evaluate("window.checkFailure='build_changed'")
+  await click('检查环境')
+  await until("!button('检查环境').disabled&&visible('.ntop-build').innerText.includes('build_changed')")
+  assert.equal(await evaluate("button('选择文件夹并生成').disabled"),true)
+  await check()
+  assert.equal((await callsOf('ntop_build')).length,0)
+  await evaluate("window.cancelConfig=true")
+  await click('选择模板目录')
+  assert.ok(await evaluate("!!visible('[data-testid=ntop-checked]')"))
+  await evaluate("visible('[data-testid=ntop-build]').scrollIntoView()")
+  await shot('build-local-options')
+  await send('Emulation.setPageScaleFactor',{pageScaleFactor:1.5})
+  await until("Math.abs(visualViewport.scale-1.5)<.01")
+  await send('Input.dispatchKeyEvent',{type:'rawKeyDown',key:'Tab',code:'Tab',windowsVirtualKeyCode:9})
+  await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Tab',code:'Tab',windowsVirtualKeyCode:9})
+  assert.equal(await evaluate("document.activeElement.innerText"),'重置')
+  await send('Emulation.setPageScaleFactor',{pageScaleFactor:1})
+  await until("visualViewport.scale===1")
+  await evaluate("inputValue(visible('[name=t_shell_mm]'),'2.1')")
+  await until("!visible('[data-testid=ntop-checked]')&&button('选择文件夹并生成').disabled")
+  await check()
+  await click('重置')
+  await until("!visible('[data-testid=ntop-checked]')")
+  await evaluate('window.checkTTL=650')
+  await check()
+  await until("visible('.ntop-build').innerText.includes('检查已过期')&&button('选择文件夹并生成').disabled")
+  await evaluate('window.checkTTL=undefined')
+  await check()
+  await click('裸芯体')
+  assert.equal(await evaluate("!visible('[name=t_shell_mm]')&&button('选择文件夹并生成').disabled"),true)
+  await check()
+  await evaluate('window.cancelFolder=true')
+  await click(generate)
+  await until("visible('.ntop-build').innerText.includes('已取消选择')")
+  await evaluate("const buttonBuild=button('选择文件夹并生成');buttonBuild.click();buttonBuild.click();true")
+  await until("visible('.st-export .st-actions').innerText.includes('正在核对保存结果')")
+  assert.equal(await evaluate("!!button('取消建模')"),false)
+  const bare=await delivered()
+  for(const term of ['裸芯体','15 件逆向包','CoreFluidA','CoreFluidB','16 / 16','已提供','未提供','0.125%'])assert.ok(bare.includes(term),term)
+  assert.ok(!bare.includes('Outer'))
+  const local=await callsOf('ntop_build')
+  assert.equal(local.length,2)
+  assert.deepEqual(local[1].target,{stage:'phase_ntop'})
+  assert.notEqual(local[0].request_id,local[1].request_id)
+  assert.equal(local[0].check_id,local[1].check_id)
+  assert.equal('confirmed_transfer_sha256' in local[1],false)
+  assert.equal(await evaluate("previews.length"),1)
+  await shot('build-local-16')
+  await click('打开所在文件夹')
+  assert.deepEqual((await callsOf('ntop_reveal')).at(-1),{v:1,reveal_token:'8'.repeat(64)})
+  await click('完成',modal)
+  assert.equal(await evaluate("document.activeElement.innerText"),'导出与 nTop 建模')
+  await begin()
+  await remote()
+  await check()
+  assert.equal(await evaluate("button('选择文件夹并生成').disabled"),true)
+  await transfer()
+  await click('清除凭据')
+  await until("button('检查环境').disabled&&!visible('[data-testid=confirm-transfer]')")
+  await click('设置工位地址')
+  await click('输入访问令牌')
+  await check()
+  await transfer()
+  await click('本机 nTop')
+  await click('远程工位')
+  await check()
+  assert.equal(await evaluate("visible('[data-testid=confirm-transfer]').checked"),false)
+  await transfer()
+  await send('Emulation.setDeviceMetricsOverride',{width:680,height:520,deviceScaleFactor:1.5,mobile:false})
+  await evaluate("button('选择文件夹并生成').scrollIntoView({block:'center'})")
+  await shot('build-remote-150')
+  await evaluate('window.dropResponse=true;window.failReveal=true')
+  await click(generate)
+  const shell=await delivered()
+  for(const term of ['远程工位','加壳与四口','Core','Final','FluidA','FluidB','Outer','15 / 15','0.125%'])assert.ok(shell.includes(term),term)
+  assert.equal((await callsOf('ntop_build')).length,3)
+  assert.equal((await callsOf('ntop_build')).at(-1).confirmed_transfer_sha256,fixtures().check.transfer_sha256)
+  assert.equal((await callsOf('ntop_build')).at(-1).confirmed_warning_sha256,fixtures().phase.warning_sha256)
+  assert.equal(await evaluate("calls.filter(c=>c.args?.request?.op==='lookup').at(-1).args.request.request_id===calls.filter(c=>c.name==='ntop_build').at(-1).args.request.request_id"),true)
+  await shot('build-shell-15')
+  await click('打开所在文件夹')
+  await until("visible('.ntop-recovery')?.innerText.includes('delivery_unverified')")
+  await inspect()
+  await evaluate('window.wrongTree=true')
+  await click('复核本地交付')
+  await until("visible('.ntop-recovery [role=alert]')?.innerText.includes('delivery_unverified')")
+  assert.equal(await evaluate("!!button('打开所在文件夹')"),false)
+  await inspect()
+  await click('复核本地交付')
+  await delivered()
+  assert.equal((await callsOf('ntop_build')).length,3)
+  await click('完成',modal)
+  await send('Emulation.setDeviceMetricsOverride',{width:940,height:660,deviceScaleFactor:1,mobile:false})
+  await begin()
+  await check()
+  await evaluate("inputValue(visible('[name=min_wall_mm]'),'0.32')")
+  await until("!visible('[data-testid=ntop-build-mode]')&&!visible('[data-testid=geometry-quality]')")
+  await evaluate('window.previewTTL=600')
+  await click('检查几何并预览')
+  await until("visible('.st-export').innerText.includes('预览已过期')")
+  await evaluate('window.previewTTL=undefined')
+  await click('关闭',modal)
+  await begin()
+  await evaluate('window.holdCheck=true')
+  await click('检查环境')
+  await click('取消检查',modal)
+  await until("visible('.ntop-build').innerText.includes('已取消')")
+  await evaluate('window.holdCheck=false;window.holdBuild=true')
+  await check()
+  await click(generate)
+  await until("visible('.st-export .st-actions').innerText.includes('正在建模')")
+  assert.equal(await evaluate("!!button('暂停',visible('.st-export'))"),false)
+  await click('取消建模',modal)
+  await until("visible('.st-export').innerText.includes('已取消')")
+  await click('关闭',modal)
+  await evaluate('window.holdBuild=false;window.buildFailure="probe_failed"')
+  await begin();await check();await click(generate)
+  await until("visible('.st-export').innerText.includes('探针审计未通过')")
+  assert.equal(await evaluate("!!button('打开所在文件夹')"),false)
+  await click('关闭',modal)
+  for(const code of ['submit_unknown','cancel_unknown','save_cancelled','download_pending','publish_unknown','delivery_unverified']){
+    await begin()
+    if(!['publish_unknown','delivery_unverified'].includes(code))await remote()
+    await check()
+    if(await evaluate("!!visible('[data-testid=confirm-transfer]')"))await transfer()
+    await evaluate("window.buildFailure='"+code+"'")
+    await click(generate)
+    await until("visible('.ntop-recovery')?.innerText.includes('"+code+"')")
+    assert.equal(await evaluate("!!button('打开所在文件夹')||!!button('选择文件夹并生成')"),false)
+    const builds=await callsOf('ntop_build')
+    await inspect()
+    if(['delivery_unverified','publish_unknown'].includes(code)){
+      assert.equal(await evaluate("!!button('继续下载保存')"),false)
+      if(code==='publish_unknown'){
+        await evaluate('window.wrongPlan=true')
+        await click('复核本地交付')
+        await until("visible('.ntop-recovery')?.innerText.includes('delivery_unverified')")
+        assert.equal(await evaluate("!!button('打开所在文件夹')"),false)
+        await inspect()
+      }
+      await click('复核本地交付')
+    }else if(code==='cancel_unknown'){
+      await click('撤销工位作业')
+      await until("visible('.st-export').innerText.includes('已确认作业取消')")
+    }else{
+      if(code==='download_pending'){
+        await evaluate("window.cancelFolder=true")
+        await click('继续下载保存')
+        await until("visible('.st-export').innerText.includes('未下载')")
+        await shot('build-recovery')
+      }
+      await click('继续下载保存')
+    }
+    const last=(await callsOf('ntop_recover')).at(-1)
+    assert.equal(last.request_id,builds.at(-1).request_id)
+    assert.deepEqual(Object.keys(last).sort(),['action','request_id','v'])
+    if(code!=='cancel_unknown'){
+      await delivered()
+      await click('打开所在文件夹')
+      assert.deepEqual((await callsOf('ntop_reveal')).at(-1),{v:1,reveal_token:'9'.repeat(64)})
+      await click('完成',modal)
+    }else await click('关闭',modal)
+    assert.equal((await callsOf('ntop_build')).length,builds.length)
+  }
+  assert.ok((await callsOf('ntop_configure')).every(r=>Object.keys(r).every(k=>['action','mode','v','profile_id'].includes(k))))
+  assert.equal(await evaluate("sessionStorage.length"),0)
+  await launch('#cold')
+  await until("visible('[data-testid=ntop-pending]')")
+  await evaluate("visible('[data-testid=ntop-pending]').click()")
+  await inspect()
+  assert.equal(await evaluate("button('继续下载保存').disabled"),true)
+  await click('设置工位地址')
+  await click('输入访问令牌')
+  await click('继续下载保存')
+  await delivered()
+  assert.equal((await callsOf('ntop_build')).length,0)
+  assert.equal(await evaluate("calls.filter(c=>c.name==='ntop_recover').every(c=>c.args.generation===5&&c.args.request.request_id===coldID)"),true)
+  assert.equal(await evaluate("calls.filter(c=>c.args?.request?.op==='status').at(-1).args.request.job.request_id!==coldID"),true)
+  await click('完成',modal)
   assert.deepEqual(errors,[])
   console.log('PASS',checks.length)
 }finally{
@@ -328,13 +578,17 @@ try{
   ws?.close();web.close()
 }
 
-function install(m){
+function install(m,notebookIpc){
   const w=window
   const calls=w.calls=[],previews=w.previews=[]
   w.__TM1_WORKSPACE__='study-browser'
   const ok=data=>({v:1,ok:true,data})
   let saved=0,active=null
   const statuses=new Map()
+  const notebook=notebookIpc(m,w,ok,statuses)
+  if(location.hash==='#legacy')delete m.caps.ntop_build_v1
+  if(location.hash==='#base')m.caps.features.bo={enabled:false,reason_zh:'未安装贝叶斯优化组件。'}
+  if(location.hash==='#cold')w.coldID=w.coldNotebook('download_pending')
   let studyView=m.view
   w.startActive=()=>{
     active={request_id:crypto.randomUUID(),job_id:crypto.randomUUID()}
@@ -350,7 +604,7 @@ function install(m){
   w.__TAURI_INTERNALS__={transformCallback:()=>1,invoke:async(name,args)=>{
     calls.push({name,args})
     const request=args?.request
-    if(name==='connect')return {generation:4,workspace_id:w.__TM1_WORKSPACE__,workspace_mode:'test',cases:m.templates,hello:{...m.hello,package_version:'test',native_libraries:[]}}
+    if(name==='connect')return {generation:location.hash==='#cold'?5:4,workspace_id:w.__TM1_WORKSPACE__,workspace_mode:'test',cases:m.templates,hello:{...m.hello,package_version:'test',native_libraries:[]}}
     if(name==='history_list')return {index_revision:1,next_cursor:null,items:args.visibility==='hidden'?[]:
       [{...row,number:2,job_id:m.job.job_id,root_job_id:m.job.job_id,label:'较新结果'},row],total:args.visibility==='hidden'?0:2}
     if(name==='history_open')return {item:row,calibration_evidence:m.solved,job_id:row.job_id,result_id:row.result_id,grid,config:m.templates[0].config,resolved:m.templates[0].config,warnings:[]}
@@ -375,7 +629,10 @@ function install(m){
       new Uint32Array(block,72).set([0,1,2])
       return block
     }
-    if(name==='ntop_reveal')return ok({shown:true})
+    if(name==='ntop_reveal'){
+      if(w.failReveal){w.failReveal=false;return {v:1,ok:false,error:{code:'delivery_unverified'}}}
+      return ok({shown:true})
+    }
     if(name==='ntop_save'){
       if(!saved++)return ok(null)
       if(w.unknownSave)return {v:1,ok:false,error:{code:'publish_unknown',message_zh:'发布结果未知'}}
@@ -387,9 +644,11 @@ function install(m){
       statuses.set(job.job_id,{...frame,state:'completed',seq:2,settled:true,result:{type:'export',value:{...receipt,request_id:job.request_id}}})
       return ok(frame)
     }
+    const reply=notebook(name,request)
+    if(reply)return reply
     if(name!=='study')return null
     const {op,key,task}=request
-    if(op==='caps')return ok({...m.caps,active,owner:active?'study':'idle'})
+    if(op==='caps')return ok(structuredClone({...m.caps,active,owner:active?'study':'idle'}))
     if(op==='list')return ok({items:[{...m.item,study_id:crypto.randomUUID(),integrity:'invalid',label_zh:'损坏记录'},m.item],next_cursor:null})
     if(op==='open')return ok(studyView)
     if(op==='detail'){
@@ -414,7 +673,14 @@ function install(m){
     if(op==='status')return ok(statuses.get(request.job.job_id))
     if(op==='submit'){
       const job={request_id:request.request_id,job_id:crypto.randomUUID()}
-      const done=value=>ok({...m.snap,actions:[],kind:task.kind,job,state:'completed',settled:true,result:{type:task.kind,value}})
+      const done=value=>{
+        if(task.kind==='preview'){
+          if(m.caps.ntop_build_v1)value.qc=m.qc
+          if(w.previewTTL)value.expires_utc=new Date(Date.now()+w.previewTTL).toISOString()
+          w.lastPlan=value
+        }
+        return ok({...m.snap,actions:[],kind:task.kind,job,state:'completed',settled:true,result:{type:task.kind,value}})
+      }
       if(task.kind==='resume'||task.kind==='quick_verify'||w.nextQuick&&task.kind==='quick'){
         if(task.kind==='resume')studyView=m.view
         if(task.kind==='quick')studyView={...m.view,item:{...m.item,mode:null,family:'quick',label_zh:'工况一 · 长工况名与构型结果'.repeat(7)},
@@ -443,7 +709,8 @@ function install(m){
           ...(sample.implicit_counts?{implicit:m.phase.implicit,ordered_names:m.phase.ordered_names}:{})})
         return done({...m.preview,plan_sha256:m.phase.plan_sha256,sample,dimension:3,source_dimension:3,control_dimension:3,
           warning_sha256:m.phase.warning_sha256,warnings_zh:m.phase.warnings_zh,
-          ...(sample.implicit_counts?{...m.blocked,implicit:{...m.phase.implicit,eligible:false}}:{}),depth_source:'archive',point_count:sample.counts.reduce((a,b)=>a*b),
+          ...(sample.implicit_counts?sample.implicit_counts.every(v=>v===97)?{implicit:m.phase.implicit,ordered_names:m.phase.ordered_names}:
+            {...m.blocked,implicit:{...m.phase.implicit,eligible:false}}:{}),depth_source:'archive',point_count:sample.counts.reduce((a,b)=>a*b),
           ranges_mm:[[2.5,97.5],[2,38],[3.75,26.25]],stamp:{...m.preview.stamp,source}})
       }
       active=job

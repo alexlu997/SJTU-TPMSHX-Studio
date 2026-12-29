@@ -5,12 +5,15 @@ export type Code = 'invalid'|'unsupported'|'missing_dependency'|'busy'|'closing'
   'stale_revision'|'stale_source'|'request_conflict'|'action_unsupported'|'not_found'|'not_ready'|
   'build_changed'|'capacity'|'evidence_invalid'|'point_limit'|'depth_required'|'path_denied'|
   'destination_exists'|'disk_full'|'io'|'publish_unknown'|'internal'
+  |'engine_untrusted'|'engine_unavailable'|'template_missing'|'template_mismatch'|'schema_mismatch'
+  |'credential_required'|'untrusted_transport'|'remote_unreachable'|'submit_unknown'|'cancel_unknown'
+  |'cancelled'|'save_cancelled'|'download_pending'|'build_timeout'|'output_invalid'|'volume_failed'|'probe_failed'|'delivery_unverified'
 export type Err = {code:Code; message_zh:string; field:string|null; retryable:boolean; current_revision:number|null}
 export type Reply<T> = {v:1;ok:true;data:T}|{v:1;ok:false;error:Err}
 export type Family = 'quick'|'parametric'|'continuous'
 export type Mode = 'pareto_q_dp'|'min_mass'|'min_volume'
 export type Action = 'pause'|'cancel'
-export type Kind = Task['kind']|'export'
+export type Kind = Task['kind']|'export'|'ntop_check'|'ntop_build'
 export type Owner = 'idle'|'run'|'run_paused'|'sweep'|'study'|'publishing'|'closing'|'recovering'
 export type State = 'submitted'|'running'|'stopping'|'settling'|'publishing'|'completed'|'paused'|'cancelled'|'failed'|'interrupted'|'lost'
 export type Ref = {study_id:string;attempt_id:string;revision:number;evidence_sha256:string}
@@ -29,6 +32,7 @@ export type Page<T> = {items:T[];next_cursor:string|null}
 export type Availability = {enabled:boolean;reason_zh:string|null}
 export type Caps = {
   contract:'tm1.desktop-study/1';owner:Owner;active:JobKey|null
+  ntop_build_v1?:NtopCaps
   features:Record<'quick'|'quick_verify'|'parametric'|'continuous'|'bo'|'sobol'|'fine'|'continuous_fine'|'ntop'|'phase_v2'|'phase_qc'|'study_mesh'|'implicit'|'desktop_hx_v1'|'spline_gradient_v1'|'full_3d',Availability>
   limits:Record<'max_export_points'|'quick_combinations'|'design_budget'|'conditions'|'control_axis'|'decision_dim'|'max_phase_points'|'max_package_bytes'|'max_implicit_points'|'max_qc_voxels'|'token_ttl_s',number>
   defaults:Defaults|null
@@ -114,6 +118,7 @@ export type Check = 'pending_fine_check'|'passed_formal'|'passed_exploration'|'f
   'fine_missing_or_corrupt'|'not_run'|'recomputed'
 export type Live = {index:number;xy:XY|null;feasible:boolean|null;front:boolean}
 export type Progress = {
+  phase?:never
   stage_zh:string;percent:number|null;n_evaluated:number|null;design_budget:number|null;n_usable:number|null
   n_failed:number|null;n_pareto:number|null;elapsed_s:number|null;eta_s:number|null;report_rev:number|null
   last_sample_age_ms:number|null;conditions_total:number
@@ -122,10 +127,12 @@ export type Progress = {
 export type Snap = {
   job:JobKey;kind:Kind;study_id:string|null;attempt_id:string|null;revision:number|null;state:State;settled:boolean
   seq:number;last_seq:number;actions:Action[];pause_requested:boolean;cancel_requested:boolean;cpu_limit:number|null
-  effective_threads:number|null;progress:Progress|null;warnings_zh:string[];error:Err|null;result:Result|null
+  effective_threads:number|null;progress:Progress|{phase:NtopPhase;stage_zh?:never;percent?:never}|null
+  original_request_id?:string;warnings_zh:string[];error:Err|null;result:Result|null
 }
 export type Result = {type:'record';item:Tiny}|{type:'seed';value:Seed}|{type:'load';value:Load}
   | {type:'preview';value:Preview}|{type:'export';value:Receipt}
+  | {type:'ntop_check';value:NtopCheckResult}|{type:'ntop_build';value:NtopBuildReceipt}
 export type Seed = HX & {
   base_revision:number;base_sha256:string;topology:Topology;hot_fluid:Fluid;cold_fluid:Fluid
   T_in_hot_K:number;P_in_hot_Pa:number;mdot_hot_kg_s:number|null
@@ -187,11 +194,29 @@ export type Stamp = {
   case_id:string|null;result_id:string|null;integrity:'result_verified'|'screening_verified'
   converged:boolean|null;check:Check|null;track:Track|null;warnings_zh:string[]
 }
+type Material='A'|'B'|'S'
+type Tube={
+  method:'global_h2'|'local_h2';min_margin_lower_mm:number;global_reach_lower_mm:number;nonpositive_count:number
+}
+type ContinuousTopology={
+  scope:'full_box_continuous_v1';certified:boolean;boxes_evaluated:number;volume_boxes?:number;max_depth:number
+  leaf_counts:Record<string,number>;represented_leaves?:number;components_continuous:Partial<Record<Material,number>>
+  unresolved_boxes:number;reason:string|null;code?:string;failures?:string[]
+  regions?:{phase:Material;face_mask:number;face:Port['face']|null;face_radius_lower_mm:number}[]
+  openings?:{side:string;root:number;xyz_mm:Vec;radius_lower_mm:number}[]
+}
+type FragmentAudit={
+  halo_schedule:number[];failures:string[];reason?:string
+  records:{phase:Material;first:number;outcome:'rejoined_main'|'clipped'|'split_clipped'|'unresolved'
+    reason:string;roots?:number[];attempts:{halo:number;scale:number;physical_mask:number;escape_mask:number}[]
+    face_witness?:{root:number;face:Port['face'];radius_lower_mm:number}[]}[]
+}
 export type Quality={
   state:string;core:string;coverage:string;boundary:string;manifold_seal:string;port_scope:string;export_allowed:boolean
   warnings:string[];failures:string[];unresolved:string[];checked_counts?:Grid
   wall?:{state:string;min_normal_mm?:number;min_clearance_mm?:number;min_required_mm?:number;certified?:boolean
-    reach_lower_mm?:number;worst_xyz_mm?:Vec;min_normal_xyz_mm?:Vec;clearance_lower_mm?:number;reason_zh?:string}
+    reach_lower_mm?:number;worst_xyz_mm?:Vec;min_normal_xyz_mm?:Vec;clearance_lower_mm?:number|null;reason_zh?:string;tube?:Tube}
+  fragment_audit?:FragmentAudit;continuous_topology?:ContinuousTopology
   distortion?:{checks?:Record<string,{state:string;observed:unknown;limit:unknown;reason_zh:string;worst_xyz_mm:Vec}>}
   components?:Record<string,Record<string,{count:number;internal:number;boundary_fragments:number;mixed_roots:number}>>
   ports?:{side:string;role:string;face:string;connected_mm2:number;opposite_mm2:number;own_mm2:number}[]
@@ -220,4 +245,36 @@ export type Request = {op:'caps'}|{op:'list';limit:number;cursor:string|null}
   | {op:'detail';key:Key}|{op:'submit';request_id:string;task:Task}
   | {op:'lookup';request_id:string}|{op:'status';job:JobKey}|{op:'control';job:JobKey;action:Action}
 export type Save = {confirmed_warning_sha256?:string;preview_token:string;plan_sha256:string;request_id:string}
+export type NtopMode='local'|'remote'
+export type NtopTarget={stage:'phase_ntop'}|{stage:'shell_ntop';t_shell_mm:number}
+export type NtopCaps={
+  modes:NtopMode[];stages:NtopTarget['stage'][];policy_sha256:string;check_ttl_s:number
+  limits:Record<'bundle_bytes'|'model_bytes'|'evidence_bytes'|'total_bytes'|'output_json_bytes'|'upload_bytes'|'timeout_s',number>
+  pending:boolean;pending_request_ids:string[]
+}
+export type NtopPhase='checking'|'revalidating'|'packing'|'uploading'|'queued'|'modeling'|'downloading'|'auditing'|'publishing'|'reconciling'
+export type NtopProfile={mode:NtopMode;profile_id:string;label:string;configured:boolean;credential_present:boolean;revision:number}
+export type NtopConfigure={mode:NtopMode;action:'inspect'|'forget'|'choose_exe'|'choose_templates'|'set_endpoint'|'credential';profile_id?:string}
+export type NtopCheck={
+  request_id:string;preview_token:string;plan_sha256:string;profile_id:string;mode:NtopMode;target:NtopTarget
+}
+export type NtopBuild=NtopCheck & {check_id:string;execution_sha256:string;confirmed_warning_sha256?:string;confirmed_transfer_sha256?:string}
+export type NtopRecover={request_id:string;action:'inspect'|'fetch'|'cancel'|'reconcile'}
+export type NtopRecoverView={
+  request_id:string;profile_id:string;job:JobKey;mode:NtopMode;pending:boolean;state:State;code:Code|null
+}
+export type NtopCheckResult={
+  check_id:string;expires_utc:string;mode:NtopMode;stage:NtopTarget['stage'];target:NtopTarget;topology:Topology
+  engine_version:string;template:string;template_sha256:string;schema_sha256:string;execution_sha256:string
+  policy_sha256:string;template_verified:true;schema_verified:true;transfer_sha256?:string;plan_K:number;template_K:number
+}
+export type NtopBuildReceipt=NtopTarget & {
+  format:'tm1.ntop-build/1';request_id:string;mode:NtopMode;topology:Topology;engine_version:string;template_sha256:string
+  plan_sha256:string;execution_sha256:string;tree_sha256:string;receipt_sha256:string;provenance_sha256:string
+  bundle_count:14|15;model_bytes:number;folder_label:string;reveal_token:string|null;warnings_zh:string[]
+  volumes_mm3:number[];closure_rel:number
+  probes:{count:number;passed:true;diagnostics:boolean;foot_points:boolean
+    max_xyz_mm:number;max_phase_rad:number;max_grad_rel:number;max_surface_frac:number
+    max_error_rows:Record<'xyz'|'gradient'|'phase'|'surface',number>}
+}
 export type Responses = {caps:Caps;list:Page<Tiny>;open:View;detail:Detail;submit:Snap;lookup:Snap|null;status:Snap;control:Snap}

@@ -1,4 +1,5 @@
 import type {Check, Choice, Dot, Grid, Key, Kind, Mode, Pick, Preview, Receipt, Ref, Row, Sample, Search, Source, State, Track, View, XY} from './types'
+import type {NtopBuildReceipt, NtopCaps, NtopCheck, NtopCheckResult, NtopPhase, NtopTarget, Snap} from './types'
 
 export const phases:Record<State,string> = {
   submitted:'已受理',running:'执行中',stopping:'正在停止',settling:'正在收尾',publishing:'正在发布',
@@ -6,8 +7,22 @@ export const phases:Record<State,string> = {
 }
 export const tasks:Record<Kind,string> = {
   seed:'读取基准',quick:'快速选型',quick_verify:'选型复核',parametric:'参数化优化',continuous:'连续场优化',
-  fine:'三维复核',resume:'继续优化',load:'载入构型',preview:'预览逆向包',export:'生成逆向包'
+  fine:'三维复核',resume:'继续优化',load:'载入构型',preview:'预览逆向包',export:'生成逆向包',
+  ntop_check:'检查 nTop 环境',ntop_build:'nTop 建模'
 }
+export const ntopPhases:Record<NtopPhase,string>={
+  checking:'正在检查环境',revalidating:'正在复核来源与环境',packing:'正在封装输入',uploading:'正在上传到工位',
+  queued:'工位排队中',modeling:'正在建模',downloading:'正在下载结果',auditing:'正在核验体积与探针',
+  publishing:'正在核对保存结果',reconciling:'正在复核本地交付'
+}
+export function ntopProgress(s:Snap){
+  if(s.settled)return phases[s.state]
+  if(s.state==='publishing')return ntopPhases.publishing
+  if(s.cancel_requested||s.state==='stopping')return '正在取消，等待执行端确认'
+  return s.progress?.phase?ntopPhases[s.progress.phase]:phases[s.state]
+}
+export const canCancel=(s:Snap)=>!s.settled&&!s.cancel_requested&&s.actions.includes('cancel')&&
+  (s.state==='submitted'||s.state==='running')&&s.progress?.phase!=='publishing'
 export const goals:Record<Mode,string> = {pareto_q_dp:'换热与压降',min_mass:'最小质量',min_volume:'最小体积'}
 export const methods:Record<Search['method'],string> = {sobol:'Sobol 采样',qlognehvi:'qLogNEHVI',qlognei:'qLogNEI'}
 export const checks:Record<Check,string> = {
@@ -94,7 +109,7 @@ export function sampleCount(counts:Grid,sampling:'cell_centres'|'boundaries',dim
   })
   return total
 }
-const sha=(h:unknown):h is string=>typeof h==='string'&&/^[a-f0-9]{64}$/.test(h)
+export const sha=(h:unknown):h is string=>typeof h==='string'&&/^[a-f0-9]{64}$/.test(h)
 export const packageNames=['Lfield.csv','tfield.csv','geometry.csv','controls.csv','ports.csv','ntop_mapping.json','provenance.json']
 export function phaseFiles(implicit:boolean){
   return [...packageNames.slice(0,5),'phase_x.csv','phase_y.csv','phase_z.csv','grad_phase_x.csv','grad_phase_y.csv',
@@ -122,6 +137,81 @@ export function canPublish(p:Preview):p is Preview&{preview_token:string}{
     p.implicit.requested===!!p.sample.implicit_counts&&(!p.implicit.requested||p.implicit.eligible===true)&&
     equal(p.ordered_names,phaseFiles(p.implicit.requested))&&
     (p.warnings_zh.length>0?sha(p.warning_sha256):p.warning_sha256===null)
+}
+export function canBuild(p:Preview):p is Preview&{preview_token:string}{
+  const source=p.stamp.source
+  return p.sample.route==='phase_v2'&&!(source.kind==='candidate'&&source.pick.grid==='screening')&&
+    canPublish(p)&&p.qc.coverage==='full_voxel'&&p.qc.wall?.certified===true&&
+    (!Object.hasOwn(p.qc,'continuous_topology')||p.qc.continuous_topology?.certified===true)
+}
+export const supportsBuild=(caps?:NtopCaps)=>!!caps&&caps.modes.some(m=>m==='local'||m==='remote')&&
+  caps.stages.some(s=>s==='shell_ntop'||s==='phase_ntop')
+export const isId=(s:unknown):s is string=>typeof s==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(s)
+function closed(o:object,fields:string){
+  const keys=fields.split(' ')
+  return !!o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).length===keys.length&&keys.every(k=>Object.hasOwn(o,k))
+}
+export function validTarget(t:NtopTarget){
+  return t?.stage==='phase_ntop'?closed(t,'stage'):t?.stage==='shell_ntop'&&closed(t,'stage t_shell_mm')&&
+    Number.isFinite(t.t_shell_mm)&&t.t_shell_mm>0.2
+}
+function sameTarget(t:NtopTarget,other:NtopTarget){
+  return t.stage===other.stage&&(t.stage==='phase_ntop'||other.stage==='shell_ntop'&&other.t_shell_mm===t.t_shell_mm)
+}
+const version=(s:string)=>typeof s==='string'&&/^\d+\.\d+\.\d+$/.test(s)
+export function validCheckResult(c:NtopCheckResult,request:NtopCheck,p:Preview,caps:NtopCaps){
+  if(!closed(c,'check_id mode target stage topology template engine_version plan_K template_K template_sha256 '+
+    'template_verified schema_verified schema_sha256 execution_sha256 policy_sha256 expires_utc'+
+    (request.mode==='remote'?' transfer_sha256':'')))return false
+  const until=Date.parse(c.expires_utc),now=Date.now()
+  return canBuild(p)&&p.plan_sha256===request.plan_sha256&&p.preview_token===request.preview_token&&
+    isId(c.check_id)&&c.mode===request.mode&&caps.modes.includes(c.mode)&&validTarget(c.target)&&sameTarget(c.target,request.target)&&
+    c.stage===c.target.stage&&caps.stages.includes(c.stage)&&c.topology===p.topology&&['Gyroid','Diamond'].includes(c.topology)&&
+    version(c.engine_version)&&typeof c.template==='string'&&/^[\w-]+\.ntop$/.test(c.template)&&
+    c.template_verified===true&&c.schema_verified===true&&[4,8,12].includes(c.plan_K)&&c.template_K===4&&
+    [c.execution_sha256,c.template_sha256,c.schema_sha256,c.policy_sha256].every(sha)&&c.policy_sha256===caps.policy_sha256&&
+    (c.mode==='local'||c.mode==='remote'&&sha(c.transfer_sha256))&&typeof c.expires_utc==='string'&&
+    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$/.test(c.expires_utc)&&
+    until>now&&until<=Math.min(Date.parse(p.expires_utc),now+1000*Math.min(300,caps.check_ttl_s))
+}
+const bounded=(n:number,max:number)=>Number.isFinite(n)&&n>=0&&n<=max
+function validProbes(p:NtopBuildReceipt['probes']){
+  return closed(p,'count passed diagnostics foot_points max_xyz_mm max_phase_rad max_grad_rel max_surface_frac max_error_rows')&&
+    p.passed===true&&Number.isSafeInteger(p.count)&&p.count>0&&typeof p.diagnostics==='boolean'&&typeof p.foot_points==='boolean'&&
+    bounded(p.max_xyz_mm,0.0001)&&Number.isFinite(p.max_phase_rad)&&p.max_phase_rad>=0&&p.max_phase_rad<0.01&&
+    bounded(p.max_grad_rel,0.01)&&bounded(p.max_surface_frac,0.02)&&closed(p.max_error_rows,'xyz gradient phase surface')&&
+    Object.values(p.max_error_rows).every(i=>Number.isSafeInteger(i)&&i>=0&&i<p.count)
+}
+// Retain the expected public evidence without either input ticket.
+export function buildEvidence(check:NtopCheckResult,preview:Preview){
+  const {target,mode,execution_sha256,template_sha256,engine_version,topology}=check
+  return {target,mode,execution_sha256,template_sha256,engine_version,topology,
+    plan_sha256:preview.plan_sha256,bundle_count:preview.ordered_names.length,warnings_zh:preview.warnings_zh}
+}
+export type BuildEvidence=ReturnType<typeof buildEvidence>&{
+  delivery?:{receipt_sha256:string;tree_sha256:string;provenance_sha256:string}
+}
+// A cold recovery has no live preview. Rust rechecks the journal and the complete directory.
+export function validBuildReceipt(r:NtopBuildReceipt,id:string,plan?:string,expected?:BuildEvidence){
+  const shell=r?.stage==='shell_ntop'
+  if(!closed(r,'format request_id mode stage topology engine_version template_sha256 plan_sha256 execution_sha256 tree_sha256 '+
+    'receipt_sha256 provenance_sha256 bundle_count model_bytes folder_label reveal_token warnings_zh volumes_mm3 closure_rel probes'+
+    (shell?' t_shell_mm':'')))return false
+  if(expected&&(!sameTarget(expected.target,r)||r.mode!==expected.mode||r.execution_sha256!==expected.execution_sha256||
+    r.template_sha256!==expected.template_sha256||r.engine_version!==expected.engine_version||r.topology!==expected.topology||
+    r.plan_sha256!==expected.plan_sha256||r.bundle_count!==expected.bundle_count||!equal(r.warnings_zh,expected.warnings_zh)))return false
+  const prior=expected?.delivery
+  if(prior&&(prior.receipt_sha256!==r.receipt_sha256||prior.tree_sha256!==r.tree_sha256||prior.provenance_sha256!==r.provenance_sha256))return false
+  return r.format==='tm1.ntop-build/1'&&isId(id)&&r.request_id===id&&(plan===undefined||r.plan_sha256===plan)&&
+    [r.plan_sha256,r.execution_sha256,r.template_sha256,r.tree_sha256,r.receipt_sha256,r.provenance_sha256].every(sha)&&
+    (r.reveal_token===null||sha(r.reveal_token))&&typeof r.folder_label==='string'&&r.folder_label.startsWith('nTop-建模结果-')&&
+    isId(r.folder_label.slice('nTop-建模结果-'.length))&&(r.mode==='local'||r.mode==='remote')&&version(r.engine_version)&&
+    (r.topology==='Gyroid'||r.topology==='Diamond')&&(r.bundle_count===14||r.bundle_count===15)&&
+    Number.isSafeInteger(r.model_bytes)&&r.model_bytes>0&&r.model_bytes<=67108864&&Array.isArray(r.warnings_zh)&&
+    r.warnings_zh.every(w=>typeof w==='string')&&Array.isArray(r.volumes_mm3)&&r.volumes_mm3.length===(shell?5:3)&&
+    r.volumes_mm3.every(v=>Number.isFinite(v)&&v>0)&&(r.stage==='phase_ntop'||r.stage==='shell_ntop'&&
+      Number.isFinite(r.t_shell_mm)&&r.t_shell_mm>0.2&&r.volumes_mm3[1]>=r.volumes_mm3[0])&&
+    bounded(r.closure_rel,0.005)&&validProbes(r.probes)
 }
 export async function warningDigest(planSha:string,warnings:string[]):Promise<string|null>{
   if(!warnings.length)return null

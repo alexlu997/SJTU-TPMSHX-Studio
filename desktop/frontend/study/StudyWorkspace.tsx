@@ -8,7 +8,7 @@ import type {AppMode, Job} from '../data'
 import {message} from './api'
 import {type Study, type Tab} from './state'
 import {canResume, canUse, checks, choiceForLayer, choiceLabel, columns, format, frontOrder, goals, gridInput, labels, layers, methods, pct,
-  phases, projectDots, quickValue, rankRows, sameKey, samePick, sameRef, tasks, tracks, type Layer, type Sort} from './projection'
+  canCancel, ntopProgress, phases, projectDots, quickValue, rankRows, sameKey, samePick, sameRef, supportsBuild, tasks, tracks, type Layer, type Sort} from './projection'
 import {Modal, StudyHistory} from './StudyHistory'
 import {QuickDesign, templateNames, type SeedDraft} from './QuickDesign'
 import {Optimization} from './Optimization'
@@ -34,19 +34,22 @@ function progressText(p:Progress){
 export function StudyBar({study,back}:{study:Study;back?:()=>void}){
   const {snap:s,pending,control,caps,live}=study.state
   const kind=pending??s?.kind
-  const p=s?.progress
-  const stage=s?.cancel_requested&&!s.settled?'正在停止':s?.pause_requested&&!s.settled?'正在暂停':s&&!s.settled&&s.state==='running'&&p?p.stage_zh:
+  const notebook=kind==='ntop_check'||kind==='ntop_build'
+  const p=!notebook&&s?.progress&&'conditions_visible' in s.progress?s.progress:null
+  const stage=notebook&&s?ntopProgress(s):s?.cancel_requested&&!s.settled?'正在停止':s?.pause_requested&&!s.settled?'正在暂停':s&&!s.settled&&s.state==='running'&&p?p.stage_zh:
     s?phases[s.state]:pending?'正在提交':caps?owners[caps.owner]:'正在读取能力…'
   const label=[kind&&tasks[kind],stage].filter(Boolean).join(' · ')
   return <div className={'st-bar'+(back?' st-global':'')}>
     <strong role="status" title={label}>{label}</strong>
     {study.busy&&<progress aria-label="任务进度" max="100" value={p?.percent??undefined}/>}
     <span title={p?progressText(p):undefined}>{p?progressText(p):!study.busy&&caps?.owner==='idle'?'本地研究 · 结果与普通运行分开保存':''}</span>
-    {s&&!s.settled&&s.actions.includes('pause')&&<button disabled={!!control||s.pause_requested||s.cancel_requested}
+    {!!study.pendingBuilds.length&&<button data-testid="ntop-pending" disabled={study.busy}
+      onClick={()=>study.patch({recoveryId:study.pendingBuilds[0]})}>核对建模结果（{study.pendingBuilds.length}）</button>}
+    {!notebook&&s&&!s.settled&&s.actions.includes('pause')&&<button disabled={!!control||s.pause_requested||s.cancel_requested}
       onClick={()=>void study.control('pause')}><Pause/>暂停</button>}
-    {s&&!s.settled&&s.actions.includes('cancel')&&<button className="stop-action" disabled={!!control||s.cancel_requested}
-      onClick={()=>void study.control('cancel')}><Square/>停止</button>}
-    {back||(!live&&(study.busy||s?.result?.type==='record'))?<button onClick={back??study.returnToTask}>返回任务<ArrowRight/></button>:null}
+    {s&&(notebook?canCancel(s):!s.settled&&s.actions.includes('cancel'))&&<button className="stop-action" disabled={!!control||s.cancel_requested}
+      onClick={()=>void study.control('cancel')}><Square/>{notebook?kind==='ntop_check'?'取消检查':'取消建模':'停止'}</button>}
+    {back&&study.busy||(!live&&!notebook&&(study.busy||s?.result?.type==='record'))?<button onClick={back??study.returnToTask}>返回任务<ArrowRight/></button>:null}
   </div>
 }
 
@@ -145,7 +148,7 @@ function OptimizationResults({view,study,loadingRows}:{view:View;study:Study;loa
 function StudyResult({study,tab}:{study:Study;tab:Tab}){
   const {snap,live,opening}=study.state
   const reading=study.state[tab],v=reading.view,loadingRows=!!reading.loadingRows
-  const p=snap?.progress
+  const p=snap?.progress&&'conditions_visible' in snap.progress?snap.progress:null
   if(live&&study.busy)return <div className="st-pane st-scroll st-padded" role="status">
     <h2>{p?.stage_zh??'正在准备任务…'}</h2>
     {p&&<><p>{progressText(p)}</p>
@@ -287,7 +290,8 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
         try{await load(pick,d)}catch(e){fail(message(e))}finally{wait(false)}
       }}>{quick?'载入工作台做 3D 复核':'载入到工作台'}</button>
       {!choice.load.enabled&&<small>{choice.load.reason_zh}</small>}
-      <button disabled={!ready||!choice.export.enabled||!features.ntop.enabled||!features.phase_v2.enabled||!features.phase_qc.enabled} onClick={exportPoint}>导出 nTop 逆向包</button>
+      <button data-export-ntop disabled={!ready||!choice.export.enabled||!features.ntop.enabled||!features.phase_v2.enabled||!features.phase_qc.enabled} onClick={exportPoint}>
+        {supportsBuild(study.state.caps?.ntop_build_v1)&&pick.grid!=='screening'?'导出与 nTop 建模':'导出 nTop 逆向包'}</button>
       {(!features.ntop.enabled||!choice.export.enabled)&&<small>{features.ntop.reason_zh||choice.export.reason_zh}</small>}
       </>}
     </div>}
@@ -309,8 +313,8 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
   </>
 }
 
-export function LockedDesign({load,detail,change,exit,ntop,reason,generation,mesh}:{
-  generation:number;mesh:boolean;load:Load&{mode:'locked'};detail:Detail;change:Change;exit:()=>void;ntop:Export;reason?:string
+export function LockedDesign({load,detail,change,exit,ntop,reason,generation,mesh,build}:{
+  generation:number;mesh:boolean;build:boolean;load:Load&{mode:'locked'};detail:Detail;change:Change;exit:()=>void;ntop:Export;reason?:string
 }){
   const {pick,label}=load.source
   const availability=detail.choices.find(c=>samePick(c.pick,pick))?.export
@@ -326,7 +330,7 @@ export function LockedDesign({load,detail,change,exit,ntop,reason,generation,mes
       <button className="primary" disabled={!!reason||!availability?.enabled} onClick={()=>ntop({
         source:{kind:'candidate',pick},label:label+' · 版本 '+pick.key.ref.revision,qualification:qualification(detail,pick),
         dimension:load.shape[2]===1?2:3,shape:load.shape
-      })}>导出 nTop 逆向包</button>
+      })}>{build&&pick.grid!=='screening'?'导出与 nTop 建模':'导出 nTop 逆向包'}</button>
       <p>{reason??availability?.reason_zh}</p>
       {mesh&&load.shape[2]>1&&<StudyLattice key={generation+load.study_token} load={load} generation={generation}
         reload={()=>{exit();change('study')}}/>}

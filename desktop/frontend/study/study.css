@@ -259,3 +259,42 @@
 .st-modal .st-sampling .st-checkbox {grid-column:1/-1;display:flex;flex-direction:row;align-items:center}
 .st-modal .st-checkbox input {width:auto}
 .st-modal .st-actions {flex-wrap:wrap}
+
+.ntop-choice,.ntop-buttons {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.ntop-choice {padding:3px;background:var(--surface-muted);border-radius:var(--radius-control);width:fit-content;max-width:100%}
+.ntop-choice button,.ntop-buttons button {height:auto;min-height:30px;white-space:normal;text-align:left}
+.ntop-choice button {color:var(--text-secondary);border:1px solid transparent;font-weight:500}
+.ntop-choice button[aria-pressed=true] {background:var(--surface-input);color:var(--ink-primary);border-color:var(--border-control);font-weight:600}
+.ntop-route {margin:14px 0 8px;scroll-margin-block:12px}
+.ntop-buttons button:not(.primary) {background:var(--surface-input);border:1px solid var(--border-control);font-weight:500}
+.ntop-buttons button:not(.primary):enabled:hover {background:var(--bg-rail)}
+.ntop-buttons,.st-modal .ntop-buttons {margin-block:8px}
+.ntop-options {display:grid;grid-template-columns:1.15fr 1fr;gap:16px}
+.ntop-options>div {min-width:0}
+.ntop-options h3 {margin-bottom:4px}
+.st-modal label.ntop-shell {display:flex;align-items:center;gap:8px;margin-block:10px}
+.st-modal label.ntop-shell input {width:100px}
+.ntop-check,.ntop-build {border-top:1px solid var(--border-divider);margin-top:12px;padding-top:4px;scroll-margin-block:12px}
+.ntop-build:focus,.ntop-route:focus,.ntop-receipt h3:focus {outline:none}
+.ntop-build code,.ntop-receipt :is(code,dd),.ntop-recovery code,.st-quality pre {font-family:var(--font-mono)}
+.ntop-receipt dd small {font-weight:400}
+.ntop-receipt details {overflow-wrap:anywhere}
+.st-modal .ntop-recovery label select {width:100%;min-width:0}
+.st-export .st-checkbox input {flex:none}
+.st-export .st-scroll {overscroll-behavior:contain}
+.st-export .st-line {flex-wrap:wrap}
+.st-export .st-actions span {flex:1 1 150px}
+@media (width < 700px) {
+  .ntop-options {grid-template-columns:minmax(0,1fr);gap:0}
+  .st-export {max-width:calc(100vw - 16px);max-height:calc(100dvh - 16px)}
+  .st-export>.st-scroll,.st-export .st-actions {padding:8px 12px}
+  .st-export .st-actions span {flex-basis:100%;max-height:46px}
+  .st-export .st-actions button {padding-inline:8px}
+  .st-nav {gap:3px}
+  .st-nav button {padding:0 6px}
+}
+@media (width < 480px) {
+  .ntop-route {display:grid;width:auto}
+  .st-summary dl {grid-template-columns:minmax(0,1fr)}
+  .st-export .st-actions {gap:4px}
+}

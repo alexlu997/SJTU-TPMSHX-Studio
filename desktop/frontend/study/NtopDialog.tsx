@@ -1,11 +1,12 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {CircleCheck, CircleX, FolderOpen} from 'lucide-react'
 import {GeometryQuality} from './GeometryQuality'
-import {message, reveal, StudyError} from './api'
-import {checks, choiceLabel, format, integer, canPublish, samePreview, numberInput, phases, sampleCount, tracks, warningDigest} from './projection'
+import {BuildProgress, BuildReceipt, NtopBuild} from './NtopBuild'
+import {message, ntopMessage, recoverable, reveal, StudyError} from './api'
+import {canBuild, checks, choiceLabel, format, integer, canPublish, samePreview, numberInput, phases, sampleCount, supportsBuild, tracks, warningDigest} from './projection'
 import {Modal} from './StudyHistory'
 import type {Study} from './state'
-import type {Grid, Port, Preview, Receipt, Sample, Source} from './types'
+import type {Grid, NtopBuildReceipt, Port, Preview, Receipt, Sample, Source} from './types'
 
 export type ExportTarget={
   source:Source;label:string;qualification:string;dimension:2|3;shape?:number[]|null;needsDepth?:boolean
@@ -86,24 +87,32 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
   const [extra,include]=useState(false),[implicit,resize]=useState(['','',''])
   const [needDepth,requireDepth]=useState(!!target.needsDepth),[depth,extrude]=useState(''),[wall,setWall]=useState('')
   const [plan,ready]=useState<Preview>(),[receipt,saved]=useState<Receipt>()
+  const [modeling,model]=useState(false)
+  const [built,delivered]=useState<{receipt:NtopBuildReceipt;template:string}>()
   const [confirmed,confirm]=useState<string>()
   const [error,fail]=useState(''),[status,notify]=useState('')
-  const [busy,working]=useState<'preview'|'save'>(),[unknown,block]=useState(false)
+  const [busy,working]=useState<'preview'|'save'|'check'|'build'|'config'>(),[unknown,block]=useState(false)
   const ticket=useRef(0),active=useRef(false)
   const {caps,snap,generation}=study.state
   const saving=busy==='save',checking=busy==='preview'
+  const building=busy==='check'||busy==='build'
+  const done=!!receipt||!!built
+  const notebook=caps?.ntop_build_v1
+  const supports=supportsBuild(notebook)&&!(source.kind==='candidate'&&source.pick.grid==='screening')
+  const modeSwitch=useRef<HTMLDivElement>(null)
   const enabled=caps?.features.phase_v2.enabled&&caps.features.phase_qc.enabled
   const max=caps?.limits.max_phase_points
   function invalidate(){
     ticket.current++
-    ready(undefined);confirm(undefined);fail('');notify('')
+    ready(undefined);model(false);confirm(undefined);fail('');notify('')
   }
   useLayoutEffect(()=>()=>{ticket.current++},[])
   useEffect(()=>{
-    if(!plan?.preview_token||saving)return
+    if(!plan?.preview_token||busy)return
     const timer=setTimeout(()=>{invalidate();fail('预览已过期，请重新预览。')},Math.max(0,Date.parse(plan.expires_utc)-Date.now()))
     return ()=>clearTimeout(timer)
-  },[plan,saving])
+  },[plan,busy])
+  useLayoutEffect(()=>{if(plan)modeSwitch.current?.focus()},[plan])
   async function preview(){
     if(active.current||!enabled||!max||study.blocked||unknown)return
     invalidate()
@@ -146,7 +155,13 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
     void study.control('cancel')
   }
   const allowed=!!plan&&canPublish(plan)&&(!plan.warning_sha256||confirmed===plan.warning_sha256)&&
-    !!enabled&&!busy&&!study.blocked&&!unknown
+    !!enabled&&!busy&&!study.blocked&&!unknown&&!modeling
+  function rejectBuild(e:unknown){
+    invalidate()
+    if(e instanceof StudyError&&e.requestId&&recoverable(e.issue.code)){
+      close();study.patch({recoveryId:e.requestId})
+    }else fail(ntopMessage(e))
+  }
   async function publish(){
     if(!allowed||!plan||active.current)return
     const current=ticket.current
@@ -170,11 +185,13 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
   }
   const progress=saving&&snap?.kind==='export'&&!snap.settled?
     snap.state==='publishing'?'正在发布，完成前请勿关闭':'正在生成，完成前请勿关闭 · '+(snap.progress?.stage_zh||phases[snap.state]):status
-  return <Modal label="导出 nTop 逆向包" variant="export" close={close} frozen={!!busy}>
+  return <Modal label={supports?'导出与 nTop 建模':'导出 nTop 逆向包'} variant="export" close={close} frozen={!!busy}>
     <div className="st-scroll">
       <p><b>{target.label}</b> · {dimension}D{source.kind==='candidate'&&' · '+choiceLabel(source.pick)}</p>
       <p className="st-warn">{target.qualification}</p>
-      {receipt?<SavedPackage receipt={receipt} generation={generation}/>:<>
+      {built?<BuildReceipt study={study} {...built} recheck={e=>{
+        close();study.recheckDelivery(built.receipt,e)
+      }}/>:receipt?<SavedPackage receipt={receipt} generation={generation}/>:<>
         <fieldset className="st-sampling" disabled={!!busy||unknown}>
           <legend>相位公式包（14 件）· 含边界采样</legend>
           {axes(counts,change,'相位 ')}
@@ -187,28 +204,36 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
         <small>相位图上限 {max?.toLocaleString('zh-CN')} 点。隐式图另计，最多 {caps?.limits.max_implicit_points.toLocaleString('zh-CN')} 点。
           {dimension===2&&'二维场沿 +z 拉伸，热工性能仍为二维结果。'}</small>
         {!enabled&&<p role="alert">当前计算服务不支持相位建模与芯体质检。</p>}
-        {plan&&<><Summary p={plan}/>
+        {plan&&<>
+          {supports&&(canBuild(plan)||modeling)?<div className="ntop-choice ntop-route" ref={modeSwitch} tabIndex={-1} role="group" aria-label="交付内容">
+            <button aria-pressed={!modeling} disabled={!!busy} onClick={()=>model(false)}>仅保存逆向包（{plan.ordered_names.length} 件）</button>
+            <button data-testid="ntop-build-mode" aria-pressed={modeling} disabled={!!busy} onClick={()=>model(true)}>生成并保存 .ntop（含逆向包）</button>
+          </div>:notebook&&canPublish(plan)&&<p className="st-warn">当前来源或几何证据不满足建模条件，仅可保存逆向包。</p>}
+          {modeling?<details><summary>查看采样与几何质检 · {plan.topology} · {plan.ordered_names.length} 件</summary><Summary p={plan}/></details>:<Summary p={plan}/>}
           {!!plan.warnings_zh.length&&<section className="st-warn" aria-label="全部几何警告">
             <h3>全部几何警告（{plan.warnings_zh.length}）</h3>
             <ol>{plan.warnings_zh.map((w,j)=><li key={j}>{w}</li>)}</ol>
             {plan.warning_sha256&&<label className="st-checkbox"><input type="checkbox" data-testid="confirm-warnings"
-              disabled={saving||!canPublish(plan)} checked={confirmed===plan.warning_sha256}
+              disabled={!!busy||!canPublish(plan)} checked={confirmed===plan.warning_sha256}
               onChange={e=>{
                 confirm(e.target.checked?plan.warning_sha256!:undefined)
                 notify(e.target.checked?'已确认当前方案的全部警告。':'请阅读全部警告。')
               }}/>我已阅读上述全部几何警告并确认导出</label>}
           </section>}
+          {modeling&&notebook&&supports&&<NtopBuild key={notebook.policy_sha256} study={study} plan={plan} caps={notebook} confirmed={confirmed} busy={!!busy}
+            lock={working} rejected={rejectBuild} done={(receipt,template)=>{invalidate();delivered({receipt,template});notify('已核验并交付')}}/>}
         </>}
       </>}
-      <h3>nTop 操作者核对清单</h3>
-      <ol>{checklist.map((s,i)=><li key={i}>{s}</li>)}</ol>
+      {!built&&<details open={!modeling}><summary>nTop 操作者核对清单</summary>
+        <ol>{checklist.map((s,i)=><li key={i}>{s}</li>)}</ol></details>}
     </div>
     <div className="st-actions">
-      {error?<span role="alert">{error}</span>:<span role="status">{progress}</span>}
-      {!receipt&&!checking&&<button data-testid="ntop-preview" disabled={!!busy||study.blocked||!enabled||unknown} onClick={preview}>检查几何并预览</button>}
+      {building&&snap&&!snap.settled?<BuildProgress study={study} checking={busy==='check'}/>:
+        error?<span role="alert">{error}</span>:<span role="status">{busy==='build'?'请选择本机保存位置…':busy==='check'?'正在检查环境…':progress}</span>}
+      {!done&&!checking&&<button data-testid="ntop-preview" disabled={!!busy||study.blocked||!enabled||unknown} onClick={preview}>检查几何并预览</button>}
       {checking&&<button data-testid="cancel-preview" disabled={!cancellable} onClick={cancel}>取消预览</button>}
-      <button disabled={!!busy} onClick={close}>{receipt?'完成':'关闭'}</button>
-      {!receipt&&<button className="primary" data-testid="ntop-save" disabled={!allowed} onClick={publish}>选择文件夹并保存</button>}
+      <button disabled={!!busy} onClick={close}>{done?'完成':'关闭'}</button>
+      {!done&&!modeling&&<button className="primary" data-testid="ntop-save" disabled={!allowed} onClick={publish}>选择文件夹并保存</button>}
     </div>
   </Modal>
 }

@@ -31,6 +31,19 @@ def digest(obj):
 def check_phase(folder, mapping, proof, preview, names):
     assert mapping["ordered_names"] == list(names) and mapping["sampling"] == "boundaries"
     assert mapping["geometry_dimension"] == 3 and mapping["qc"]["export_allowed"]
+    qc = mapping["qc"]
+    if "continuous_topology" in qc:
+        graph = qc["continuous_topology"]
+        assert graph["scope"] == "full_box_continuous_v1" and graph["certified"] is True
+        assert graph["unresolved_boxes"] == 0 and sum(graph["leaf_counts"].values()) > 0
+        assert set(graph["components_continuous"]) == set("ABS")
+        assert all(r["face_mask"] and r["face_radius_lower_mm"] > 0 for r in graph["regions"])
+        assert qc["wall"]["certified"] is True
+        assert qc["wall"]["tube"]["method"] in ("local_h2", "global_h2")
+        assert qc["wall"]["tube"]["min_margin_lower_mm"] > 0
+        for rec in qc["fragment_audit"]["records"]:
+            assert rec["outcome"] in ("rejoined_main", "clipped", "split_clipped")
+            assert rec["cover_digest"] == graph["cover_digest"] and rec["attempts"]
     assert mapping["wall"]["wall_rule"] == "normal_offset_v2"
     assert mapping["phase"]["phase_plan_sha256"] == proof["phase_plan_sha256"]
     assert mapping["warnings_zh"] == proof["warnings_zh"]
