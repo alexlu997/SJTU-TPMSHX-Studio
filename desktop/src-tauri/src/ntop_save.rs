@@ -514,11 +514,18 @@ fn confirmed(reply: &Value, confirmation: &Value) -> bool {
             }
 }
 
+const DEFERRED_IO: &str = "__TM1_DEFERRED_IO__";
+
 // Only the acknowledgement is repeatable. Never retry the file transaction.
 async fn confirm(w: &mut Worker, confirmation: &Value) -> Reply<()> {
+    confirm_mode(w, confirmation, false).await
+}
+
+async fn confirm_mode(w: &mut Worker, confirmation: &Value, defer_io: bool) -> Reply<()> {
     let query = json!({"v":1,"op":"status","job":confirmation["job"]});
     let exchange = async {
-        for delay in [0, 150, 400, 900] {
+        let delays: &[u64] = if defer_io { &[0] } else { &[0, 150, 400, 900] };
+        for &delay in delays {
             if delay > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
@@ -526,9 +533,15 @@ async fn confirm(w: &mut Worker, confirmation: &Value) -> Reply<()> {
             if confirmed(&reply, confirmation) {
                 return Ok(());
             }
+            if defer_io && reply["ok"] == false && reply["error"]["code"] == "io" && w.alive() {
+                return Err(DEFERRED_IO.into());
+            }
             let status = study::rpc(w, "study.status", &query).await?;
             if confirmed(&status, confirmation) {
                 return Ok(());
+            }
+            if defer_io && status["ok"] == false && status["error"]["code"] == "io" && w.alive() {
+                return Err(DEFERRED_IO.into());
             }
             if status["ok"] == true
                 && (status["data"]["job"] != confirmation["job"]
@@ -604,7 +617,13 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
             {
                 return Err(engine_error());
             }
-            confirm(w, &p.confirmation).await?;
+            if let Err(err) = confirm_mode(w, &p.confirmation, true).await {
+                if err == DEFERRED_IO {
+                    session.exports.recover_lock().deferred_recovery = true;
+                    return Ok(());
+                }
+                return Err(err);
+            }
         }
         let mut exports = session.exports.recover_lock();
         exports.pending = None;
@@ -634,7 +653,20 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
         crate::ntop_build::recover_publication(session, w, snap).await
     } else {
         let success = verified_target(snap.clone()).await;
-        confirm(w, &ack(snap, if success { "published" } else { "unknown" })).await
+        match confirm_mode(
+            w,
+            &ack(snap, if success { "published" } else { "unknown" }),
+            true,
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if err == DEFERRED_IO => {
+                session.exports.recover_lock().deferred_recovery = true;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     };
     if res.is_err() {
         session.exports.recover_lock().deferred_recovery = true;

@@ -56,6 +56,12 @@ pub struct Publications {
     failures: HashMap<String, String>,
 }
 
+#[cfg(test)]
+pub(crate) fn test_set_pending_aborted(s: &Session, owner: study::Lease, snap: Value) {
+    let ack = confirmation(&snap, "aborted");
+    s.builds.recover_lock().pending = Some((owner, snap, ack));
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bundle {
@@ -514,39 +520,50 @@ async fn status(w: &mut Worker, job: &Value) -> Reply<Value> {
     rpc(w, "study.status", &json!({"v":1,"op":"status","job":job})).await
 }
 const DEFERRED_IO: &str = "__TM1_DEFERRED_IO__";
+const RETRY_LOST_REPLY: &str = "__TM1_RETRY_LOST_REPLY__";
 
-async fn confirm(w: &mut Worker, snap: &Value, ack: &Value) -> Reply<()> {
-    confirm_mode(w, snap, ack, false).await
+async fn confirm_once(w: &mut Worker, snap: &Value, ack: &Value) -> Reply<()> {
+    study::validate(ack, "BuildAck")?;
+    let current = status(w, &snap["job"]).await?;
+    if confirmed(&current, ack) {
+        return Ok(());
+    }
+    if current["ok"] == false && current["error"]["code"] == "io" && w.alive() {
+        return Err(DEFERRED_IO.into());
+    }
+    let data = &current["data"];
+    if current["ok"] != true
+        || data["kind"] != "ntop_build"
+        || data["job"] != snap["job"]
+        || data["state"] != "publishing"
+        || data["staged"] != snap["staged"]
+        || data["settled"] != false
+    {
+        return Err(OFFLINE.into());
+    }
+    let reply = rpc(w, "study.ntop_publish_ack", ack).await?;
+    #[cfg(test)]
+    fault_at("lost_ack")?;
+    if confirmed(&reply, ack) {
+        return Ok(());
+    }
+    if reply["ok"] == false && reply["error"]["code"] == "io" && w.alive() {
+        return Err(DEFERRED_IO.into());
+    }
+    Err(RETRY_LOST_REPLY.into())
 }
 
 async fn confirm_mode(w: &mut Worker, snap: &Value, ack: &Value, defer_io: bool) -> Reply<()> {
-    study::validate(ack, "BuildAck")?;
     for _ in 0..2 {
-        let current = status(w, &snap["job"]).await?;
-        if confirmed(&current, ack) {
-            return Ok(());
-        }
-        if defer_io && current["ok"] == false && current["error"]["code"] == "io" {
-            return Err(DEFERRED_IO.into());
-        }
-        let data = &current["data"];
-        if current["ok"] != true
-            || data["kind"] != "ntop_build"
-            || data["job"] != snap["job"]
-            || data["state"] != "publishing"
-            || data["staged"] != snap["staged"]
-            || data["settled"] != false
-        {
-            return Err(OFFLINE.into());
-        }
-        let reply = rpc(w, "study.ntop_publish_ack", ack).await?;
-        #[cfg(test)]
-        fault_at("lost_ack")?;
-        if confirmed(&reply, ack) {
-            return Ok(());
-        }
-        if defer_io && reply["ok"] == false && reply["error"]["code"] == "io" {
-            return Err(DEFERRED_IO.into());
+        match confirm_once(w, snap, ack).await {
+            Ok(()) => return Ok(()),
+            Err(err) if err == DEFERRED_IO => {
+                if defer_io {
+                    return Err(DEFERRED_IO.into());
+                }
+            }
+            Err(err) if err == RETRY_LOST_REPLY => {}
+            Err(err) => return Err(err),
         }
     }
     Err(OFFLINE.into())
@@ -680,19 +697,72 @@ pub async fn recover_publication(s: &Session, w: &mut Worker, snap: &Value) -> R
     if !w.supports_ntop() {
         return Err(OFFLINE.into());
     }
+    let pending = s.builds.recover_lock().pending.clone();
     let task = snap.clone();
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        if reconcile(&task, true).is_ok() {
-            "published"
-        } else if matches!(staging(&task, true), Ok(Some(_))) {
-            "aborted"
-        } else {
-            "unknown"
+    let ack = if let Some((owner, p_snap, p_ack)) = pending {
+        if s.sweep.recover_lock().study.as_ref() != Some(&owner)
+            || p_snap["job"] != snap["job"]
+            || p_snap["staged"] != snap["staged"]
+            || p_snap["original_request_id"] != snap["original_request_id"]
+        {
+            return Err(OFFLINE.into());
         }
-    })
-    .await
-    .map_err(|_| OFFLINE)?;
-    let ack = confirmation(snap, outcome);
+        let outcome = p_ack["outcome"].as_str().unwrap_or("");
+        if p_ack != confirmation(snap, outcome) {
+            return Err(OFFLINE.into());
+        }
+        match outcome {
+            "published" => {
+                let ok_target =
+                    tauri::async_runtime::spawn_blocking(move || reconcile(&task, false).is_ok())
+                        .await
+                        .map_err(|_| OFFLINE)?;
+                if !ok_target {
+                    return Err(
+                        "已发布的文件未通过复核，请核对原目标后重新连接，请勿重复建模。".into(),
+                    );
+                }
+                p_ack
+            }
+            "aborted" => {
+                let consistent = tauri::async_runtime::spawn_blocking(move || {
+                    staging(&task, true).is_ok() && reconcile(&task, false).is_err()
+                })
+                .await
+                .map_err(|_| OFFLINE)?;
+                if !consistent {
+                    return Err(OFFLINE.into());
+                }
+                p_ack
+            }
+            "unknown" => {
+                let resolved = tauri::async_runtime::spawn_blocking(move || {
+                    if reconcile(&task, true).is_ok() {
+                        "published"
+                    } else {
+                        "unknown"
+                    }
+                })
+                .await
+                .map_err(|_| OFFLINE)?;
+                confirmation(snap, resolved)
+            }
+            _ => return Err(OFFLINE.into()),
+        }
+    } else {
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
+            if reconcile(&task, true).is_ok() {
+                "published"
+            } else if matches!(staging(&task, true), Ok(Some(_))) {
+                "aborted"
+            } else {
+                "unknown"
+            }
+        })
+        .await
+        .map_err(|_| OFFLINE)?;
+        confirmation(snap, outcome)
+    };
     if let Err(err) = confirm_mode(w, snap, &ack, true).await {
         if err == DEFERRED_IO {
             s.exports.recover_lock().deferred_recovery = true;
@@ -790,11 +860,36 @@ pub async fn publish(
     session.builds.recover_lock().pending = Some((owner.clone(), snap.clone(), ack.clone()));
     // Reconnect holds the Worker first. Never take that lock under the publication permit.
     drop(permit);
-    let mut w = session.current(owner.generation).await?;
-    if session.sweep.recover_lock().study.as_ref() != Some(owner) {
-        return Err(OFFLINE.into());
+    let mut io_started: Option<tokio::time::Instant> = None;
+    let mut delay = 150u64;
+    let mut non_io_tries = 0u32;
+    loop {
+        let res = {
+            let mut w = session.current(owner.generation).await?;
+            if session.sweep.recover_lock().study.as_ref() != Some(owner) {
+                return Err(OFFLINE.into());
+            }
+            confirm_once(&mut w, &snap, &ack).await
+        };
+        match res {
+            Ok(()) => break,
+            Err(err) if err == DEFERRED_IO => {
+                let first = *io_started.get_or_insert_with(tokio::time::Instant::now);
+                if first.elapsed() >= std::time::Duration::from_secs(60) {
+                    return Err(OFFLINE.into());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                delay = (delay * 2).min(500);
+            }
+            Err(err) if err == RETRY_LOST_REPLY => {
+                non_io_tries += 1;
+                if non_io_tries >= 2 {
+                    return Err(OFFLINE.into());
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
-    confirm(&mut w, &snap, &ack).await?;
     session.builds.recover_lock().pending = None;
     Ok(())
 }
