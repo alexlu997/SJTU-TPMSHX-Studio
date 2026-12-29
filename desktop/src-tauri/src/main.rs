@@ -245,6 +245,9 @@ async fn simulate(
     session: State<'_, Session>,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
+    if !study::try_complete_deferred_recovery(&session, &mut worker).await? {
+        return Err("工作区正在恢复记录，请稍后刷新状态。".into());
+    }
     session.reserve_run(generation, engine::RUNNING_CLOSE)?;
     let result = worker.start_run_from(revision, config, source).await;
     session.set_prompt(generation, worker.close_prompt());
@@ -262,6 +265,9 @@ async fn job(
     }
     let mut worker = session.current(generation).await?;
     if action == "resume" {
+        if !study::try_complete_deferred_recovery(&session, &mut worker).await? {
+            return Err("工作区正在恢复记录，请稍后刷新状态。".into());
+        }
         session.reserve_run(generation, engine::RUNNING_CLOSE)?;
     }
     let result = worker.control(&action, expected_job_id).await;
@@ -500,6 +506,9 @@ async fn history_resume(
     row_version: u64,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
+    if !study::try_complete_deferred_recovery(&session, &mut worker).await? {
+        return Err("工作区正在恢复记录，请稍后刷新状态。".into());
+    }
     session.reserve_run(generation, engine::RUNNING_CLOSE)?;
     let result = worker.history_resume(job_id, row_version).await;
     session.set_prompt(generation, worker.close_prompt());

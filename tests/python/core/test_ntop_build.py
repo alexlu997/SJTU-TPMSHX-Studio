@@ -1713,3 +1713,347 @@ def test_v4_08_persistent_write_fault_across_restart_same_session_recovery(tmp_p
             assert recovered_staged['remote_job_id'] == original and recovered_staged['request_id'] == rid
         assert posts == [rid]
         cold.close()
+
+
+def _win_exclusive_open(path: Path):
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k32.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x80, None)
+    assert handle not in (0, -1, ctypes.c_void_p(-1).value), ctypes.get_last_error()
+    return k32, handle
+
+
+@pytest.mark.parametrize('scenario', ['audited', 'queued', 'lookup'])
+def test_v4_08_r4_windows_readable_unreplaceable_handle(tmp_path, monkeypatch, scenario):
+    import os
+    import time
+    from concurrent.futures import Future
+    from contextlib import ExitStack
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    from tm1.applications.protocol.framing import ProtocolError
+    from tm1.applications.worker import ntop_build as nb, study_api
+    from tm1.applications.worker.job_store import publish as publish_json
+    from tm1.applications.worker.study_protocol import CONTRACT
+
+    if os.name != 'nt':
+        pytest.skip('Windows readable-but-unreplaceable handle test requires Windows')
+
+    store = _study_store(tmp_path, monkeypatch)
+    plan, local, bundle, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    token = 'mock-' + _uid()
+    with _server(tmp_path, local, token, monkeypatch) as (remote, runtime):
+        check = build.check_environment(plan, remote, work_dir=tmp_path / 'test', token=token)
+        rid, jid = _uid(), _uid()
+        job = dict(request_id=rid, job_id=jid)
+        bind = dict(session_id=store.sid, generation=1, profile_id=plan.profile_id, mode='remote',
+                    profile_revision=1, origin=remote.origin, allow_tailscale_http=False)
+        task = dict(kind='ntop_build', mode='remote', profile_id=plan.profile_id,
+                    execution_sha256=check['execution_sha256'])
+        info = dict(plan=asdict(plan), checked=check, identity=nb.identity(bind))
+        r = dict(format=CONTRACT, session_id=store.sid, job=job, kind='ntop_build', state='submitted',
+                 study_id=None, attempt_id=None, revision=None, mode='remote', original_request_id=rid,
+                 error=None, progress=None, cpu_limit=1, last_seq=1, pause_requested=False, cancel_requested=False,
+                 profile_id=plan.profile_id, intent='a' * 64, settled=False, seq=1,
+                 ticket_sha256=nb.digest(dict(task=task, ntop=info)))
+        accepted = dict(r, task=task, ntop=info, software=store.software)
+        r['accepted_sha256'] = nb.digest(accepted)
+        store.save(r, exclusive=True)
+        store.active = job
+        store.jobs[jid] = rid
+        folder = store.folder(r)
+        folder.mkdir(parents=True)
+        store.put(folder / 'accepted.json', accepted, exclusive=True)
+        work = store.base / '_ntop' / rid / 'run'
+        expected_prov = bridge._sha256_file(bundle / 'provenance.json')
+        posts = []
+        post, record = bridge.remote_submit, build._record
+
+        def submit(*a, **kw):
+            posts.append(kw['request_id'])
+            reply = post(*a, **kw)
+            if scenario == 'lookup':
+                raise ConnectionError('response lost')
+            return reply
+
+        def fail_queued(path, row, **kw):
+            if scenario == 'queued' and row['state'] in ('queued', 'running'):
+                raise OSError(28, 'disk full')
+            record(path, row, **kw)
+
+        def progress(phase):
+            if phase == 'uploading':
+                nb._snapshot(store.root, work, dict(task=task, ntop=info, job=job, intent=r['intent']),
+                             expected_prov, None)
+
+        monkeypatch.setattr(bridge, 'remote_submit', submit)
+        out = folder / 'out'
+        jobdir = store.service.history.job_dir(store.sid, jid)
+        jobdir.mkdir(parents=True)
+        if scenario == 'audited':
+            staged = build.run_ntop_build(
+                plan, remote, bundle_dir=bundle, staging_dir=out, work_dir=work,
+                expected_provenance_sha256=expected_prov, execution_sha256=check['execution_sha256'],
+                request_id=rid, job_id=jid, confirmed_transfer_sha256=check['transfer_sha256'],
+                token=token, progress=progress,
+            )
+            store.put(folder / 'projection.json', staged, exclusive=True)
+            snap = dict(state='completed', last_seq=2, pause_requested=False, cancel_requested=False, latest={},
+                        outputs={}, summary=dict(projection=nb.digest(staged), export_sha256=expected_prov),
+                        error=None)
+            publish_json(jobdir / 'terminal.json', snap)
+            r.update(state='settling', actions=[], progress=dict(phase='auditing'), seq=r['seq'] + 1)
+            store.save(r)
+            fut = Future()
+            fut.set_result(nb.verified_result(store, r, snap))
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(build, '_record', fail_queued)
+                with pytest.raises(build.BuildError) as exc:
+                    build.run_ntop_build(
+                        plan, remote, bundle_dir=bundle, staging_dir=out, work_dir=work,
+                        expected_provenance_sha256=expected_prov, execution_sha256=check['execution_sha256'],
+                        request_id=rid, job_id=jid, confirmed_transfer_sha256=check['transfer_sha256'],
+                        token=token, progress=progress,
+                    )
+            snap = dict(nb.failure(exc.value, None), last_seq=2, pause_requested=False,
+                        cancel_requested=False, latest={})
+            publish_json(jobdir / 'terminal.json', snap)
+
+        req_path = store.requests / (rid + '.json')
+        fake_job = SimpleNamespace(job_id=jid, snapshot=lambda: snap)
+        # Real Windows open('rb') handle: readable by Python, yet os.replace raises PermissionError(winerror=5).
+        with req_path.open('rb'):
+            with pytest.raises(PermissionError):
+                if scenario == 'audited':
+                    store.ntop_audited(job, snap, fut)
+                else:
+                    store.settle(fake_job)
+            store.close()
+            cold = type(store)(store.service)
+            cold.service.studies = cold
+            assert not cold.invalid_requests
+            assert rid in cold.pending
+            assert study_api.caps(cold.service)['owner'] == 'recovering'
+            with pytest.raises(ProtocolError) as err:
+                nb.recover(cold, dict(request_id=rid, action='inspect'))
+            assert err.value.data['code'] == 'study.io'
+            assert not cold.invalid_requests and rid in cold.pending
+
+        # Handle closed in the SAME session — caps and inspect recover immediately without a second restart.
+        caps_after = study_api.caps(cold.service)
+        assert not cold.pending and not cold.invalid_requests
+        if scenario == 'audited':
+            assert caps_after['owner'] == 'publishing' and caps_after['active'] == job
+            inspected = nb.recover(cold, dict(request_id=rid, action='inspect'))
+            assert inspected['state'] == 'publishing' and inspected['code'] == 'publish_unknown'
+            with pytest.raises(ProtocolError):
+                nb.recover(cold, dict(request_id=rid, action='fetch', recovery_id=_uid()))
+        else:
+            assert caps_after['owner'] == 'idle'
+            inspected = nb.recover(cold, dict(request_id=rid, action='inspect'))
+            expected_rec = 'remote_unreachable' if scenario == 'queued' else 'submit_unknown'
+            assert inspected['pending'] is True and inspected['code'] == expected_rec
+            original = runtime.lookup_request(rid).job_id
+            deadline = time.monotonic() + 5
+            while bridge.remote_status(remote.origin, original, token=token)['state'] != 'completed':
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            attempt = _uid()
+            nb.bind(cold, dict(bind, request_id=attempt))
+            rec_job = nb.recover(cold, dict(request_id=rid, action='fetch', recovery_id=attempt))['job']
+            cur = cold.by_job(rec_job)
+            cur_folder = cold.folder(cur)
+            with ExitStack() as stack:
+                recovered_staged = nb._recover_run(
+                    cold.root, cur_folder, cold.get(cur_folder / 'accepted.json'), remote, token,
+                    lambda: False, lambda phase: None, stack, SimpleNamespace(),
+                )
+            assert recovered_staged['remote_job_id'] == original and recovered_staged['request_id'] == rid
+        assert posts == [rid]
+        cold.close()
+
+
+@pytest.mark.parametrize('boundary', ['repro_a_intent_lock', 'repro_b_ledger_lock', 'ack_intent_lock', 'settled_aborted_intent_lock'])
+def test_v4_01_r4_callback_boundary_locks_and_settled_intent_isolation(tmp_path, monkeypatch, boundary):
+    import os
+    from concurrent.futures import Future
+    from contextlib import ExitStack
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    from tm1.applications.protocol.framing import ProtocolError
+    from tm1.applications.worker import ntop_build as nb, study_api
+    from tm1.applications.worker.job_store import publish as publish_json
+    from tm1.applications.worker.study_protocol import CONTRACT
+
+    if os.name != 'nt':
+        pytest.skip('Windows exclusive lock test requires Windows')
+
+    store = _study_store(tmp_path, monkeypatch)
+    store.service.studies = store
+    plan, local, bundle, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    token = 'mock-' + _uid()
+    with _server(tmp_path, local, token, monkeypatch) as (remote, runtime):
+        check = build.check_environment(plan, remote, work_dir=tmp_path / 'test', token=token)
+        rid, jid = _uid(), _uid()
+        job = dict(request_id=rid, job_id=jid)
+        bind = dict(session_id=store.sid, generation=1, profile_id=plan.profile_id, mode='remote',
+                    profile_revision=1, origin=remote.origin, allow_tailscale_http=False)
+        task = dict(kind='ntop_build', mode='remote', profile_id=plan.profile_id,
+                    execution_sha256=check['execution_sha256'])
+        info = dict(plan=asdict(plan), checked=check, identity=nb.identity(bind))
+        r = dict(format=CONTRACT, session_id=store.sid, job=job, kind='ntop_build', state='submitted',
+                 study_id=None, attempt_id=None, revision=None, mode='remote', original_request_id=rid,
+                 error=None, progress=None, cpu_limit=1, last_seq=1, pause_requested=False, cancel_requested=False,
+                 profile_id=plan.profile_id, intent='a' * 64, settled=False, seq=1,
+                 ticket_sha256=nb.digest(dict(task=task, ntop=info)))
+        accepted = dict(r, task=task, ntop=info, software=store.software)
+        r['accepted_sha256'] = nb.digest(accepted)
+        store.save(r, exclusive=True)
+        store.active = job
+        store.jobs[jid] = rid
+        folder = store.folder(r)
+        folder.mkdir(parents=True)
+        store.put(folder / 'accepted.json', accepted, exclusive=True)
+        work = store.base / '_ntop' / rid / 'run'
+        expected_prov = bridge._sha256_file(bundle / 'provenance.json')
+        posts = []
+        post = bridge.remote_submit
+
+        def submit(*a, **kw):
+            posts.append(kw['request_id'])
+            return post(*a, **kw)
+
+        def progress(phase):
+            if phase == 'uploading':
+                nb._snapshot(store.root, work, dict(task=task, ntop=info, job=job, intent=r['intent']),
+                             expected_prov, None)
+
+        monkeypatch.setattr(bridge, 'remote_submit', submit)
+        staged = build.run_ntop_build(
+            plan, remote, bundle_dir=bundle, staging_dir=folder / 'out', work_dir=work,
+            expected_provenance_sha256=expected_prov, execution_sha256=check['execution_sha256'],
+            request_id=rid, job_id=jid, confirmed_transfer_sha256=check['transfer_sha256'],
+            token=token, progress=progress,
+        )
+        proj_path = folder / 'projection.json'
+        store.put(proj_path, staged, exclusive=True)
+        snap = dict(state='completed', last_seq=2, pause_requested=False, cancel_requested=False, latest={},
+                    outputs={}, summary=dict(projection=nb.digest(staged), export_sha256=expected_prov),
+                    error=None)
+        jobdir = store.service.history.job_dir(store.sid, jid)
+        jobdir.mkdir(parents=True)
+        publish_json(jobdir / 'terminal.json', snap)
+        intent_path = work / 'remote_intent.json'
+        req_path = store.requests / (rid + '.json')
+        assert intent_path.is_file() and req_path.is_file()
+
+        if boundary == 'repro_a_intent_lock':
+            r.update(state='settling', actions=[], progress=dict(phase='auditing'), seq=r['seq'] + 1)
+            store.save(r)
+            fut = Future()
+            fut.set_exception(OSError(5, 'projection unreadable'))
+            k32, handle = _win_exclusive_open(intent_path)
+            try:
+                store.ntop_audited(job, snap, fut, defer_persist=True)
+                assert store.active is None
+                assert rid in store.ntop_index_pending
+                assert not store.pending and not store.recovering
+                assert study_api.caps(store.service)['owner'] == 'idle'
+                with pytest.raises(ProtocolError) as err:
+                    nb.recover(store, dict(request_id=rid, action='inspect'))
+                assert err.value.data['code'] == 'study.io'
+            finally:
+                k32.CloseHandle(handle)
+            inspected = nb.recover(store, dict(request_id=rid, action='inspect'))
+            assert rid not in store.ntop_index_pending
+            assert inspected['pending'] is True and inspected['code'] == 'download_pending'
+            attempt = _uid()
+            nb.bind(store, dict(bind, request_id=attempt))
+            rec_job = nb.recover(store, dict(request_id=rid, action='fetch', recovery_id=attempt))['job']
+            cur = store.by_job(rec_job)
+            cur_folder = store.folder(cur)
+            with ExitStack() as stack:
+                recovered = nb._recover_run(
+                    store.root, cur_folder, store.get(cur_folder / 'accepted.json'), remote, token,
+                    lambda: False, lambda phase: None, stack, SimpleNamespace(),
+                )
+            assert recovered['remote_job_id'] == runtime.lookup_request(rid).job_id
+        elif boundary == 'repro_b_ledger_lock':
+            r.update(state='settling', actions=[], progress=dict(phase='auditing'), seq=r['seq'] + 1)
+            store.save(r)
+            fut = Future()
+            fut.set_result(nb.verified_result(store, r, snap))
+            k32, handle = _win_exclusive_open(req_path)
+            try:
+                store.ntop_audited(job, snap, fut, defer_persist=True)
+                assert jid in store.deferred_audits and store.has_deferred()
+                assert store.active == job
+                assert study_api.caps(store.service)['owner'] == 'study'
+            finally:
+                k32.CloseHandle(handle)
+            caps_after = study_api.caps(store.service)
+            assert not store.deferred_audits and not store.has_deferred()
+            assert caps_after['owner'] == 'publishing' and caps_after['active'] == job
+            disk = store.request(rid)
+            assert disk['state'] == 'publishing' and disk['staged']['remote_job_id'] == runtime.lookup_request(rid).job_id
+            # Stale callback after active changed must be dropped cleanly.
+            other_job = dict(request_id=_uid(), job_id=_uid())
+            store.active = other_job
+            store.ntop_audited(job, snap, fut, defer_persist=True)
+            assert store.active == other_job and not store.deferred_audits
+        else:
+            r.update(state='publishing', staged=staged, seq=r['seq'] + 1)
+            store.save(r)
+            aborted_ack = dict(v=1, job=job, outcome='aborted', plan_sha256=plan.plan_sha256,
+                               execution_sha256=check['execution_sha256'],
+                               **{k: None for k in nb.DIGESTS})
+            if boundary == 'ack_intent_lock':
+                k32, handle = _win_exclusive_open(intent_path)
+                try:
+                    acked = nb.ack(store, aborted_ack)
+                    assert acked['state'] == 'failed' and acked['settled'] is True
+                    assert store.active is None and rid in store.ntop_index_pending
+                    assert not store.pending and not store.recovering
+                    assert study_api.caps(store.service)['owner'] == 'idle'
+                    with pytest.raises(ProtocolError) as err:
+                        nb.recover(store, dict(request_id=rid, action='inspect'))
+                    assert err.value.data['code'] == 'study.io'
+                finally:
+                    k32.CloseHandle(handle)
+                inspected = nb.recover(store, dict(request_id=rid, action='inspect'))
+                assert inspected['pending'] is True and inspected['code'] == 'download_pending'
+            else:
+                nb.ack(store, aborted_ack)
+                store.close()
+                k32, handle = _win_exclusive_open(intent_path)
+                try:
+                    cold = type(store)(store.service)
+                    cold.service.studies = cold
+                    # Settled aborted intent lock must NOT freeze the whole workbench into recovering.
+                    assert not cold.pending and not cold.recovering and not cold.invalid_requests
+                    assert rid in cold.ntop_index_pending
+                    assert study_api.caps(cold.service)['owner'] == 'idle'
+                    with pytest.raises(ProtocolError) as err:
+                        nb.recover(cold, dict(request_id=rid, action='inspect'))
+                    assert err.value.data['code'] == 'study.io'
+                finally:
+                    k32.CloseHandle(handle)
+                caps_after = study_api.caps(cold.service)
+                assert caps_after['owner'] == 'idle'
+                assert caps_after['ntop_build_v1']['pending'] is True
+                assert rid in caps_after['ntop_build_v1']['pending_request_ids']
+                inspected = nb.recover(cold, dict(request_id=rid, action='inspect'))
+                assert inspected['pending'] is True and inspected['code'] == 'download_pending'
+                cold.close()
+                return
+        assert posts == [rid]
+        store.close()

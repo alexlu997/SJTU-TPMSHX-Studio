@@ -331,10 +331,13 @@ class Service:
             raise ProtocolError(-32000, 'job.not_found', 'Reopen the archive before reading fields.', job_id=job_id)
         return job.snapshot()
 
-    def _record_settled(self, job):
+    def _record_settled(self, job, *, defer_persist=False):
         if self.studies and job.job_id in self.studies.jobs:
             if job.job_id not in self.children:
-                self.studies.settle(job)
+                if defer_persist:
+                    self.studies.settle(job, defer_persist=True)
+                else:
+                    self.studies.settle(job)
         elif self.history is not None:
             self.history.on_job_settled(job)
         self.store.trim()
@@ -367,7 +370,7 @@ class Service:
             job.event('state', dict(failed('failed', code, '研究任务未通过校验。'), ended_utc=utc_now()))
         else:
             job.settle(0)
-        self._record_settled(job)
+        self._record_settled(job, defer_persist=True)
 
     def spawn(self, job):
         from .job_store import failed, utc_now
@@ -499,7 +502,7 @@ class Service:
         job = self.store.get(job_id)
         event = job.settle(child.exit_code)
         if event is not None or self.studies and job_id in self.studies.jobs:
-            self._record_settled(job)
+            self._record_settled(job, defer_persist=True)
         self.notify(event)
 
     def tick(self):
@@ -514,7 +517,7 @@ class Service:
             self.notify(job.event('control', dict(action='start_revoked')))
             event = job.settle()
             if event is not None:
-                self._record_settled(job)
+                self._record_settled(job, defer_persist=True)
             self.notify(event)
             child.process.kill()
             if child.group:
@@ -522,9 +525,11 @@ class Service:
             child.close_input()
         if self.store.recovering and now >= self.next_recovery:
             for event in self.store.recover():
-                self._record_settled(self.store.get(event['job_id']))
+                self._record_settled(self.store.get(event['job_id']), defer_persist=True)
                 self.notify(event)
             self.next_recovery = now + 1.
+        if self.studies is not None:
+            self.studies.retry_deferred()
 
     def action(self, job_id, action):
         from .job_store import TERMINAL
@@ -599,7 +604,13 @@ def serve(reader, writer, args):
             if service.closing and not service.children and not service.helper and not service.store.recovering:
                 break
             try:
-                deadlines = [0.1] if service.children or service.store.recovering else []
+                deadlines = (
+                    [0.1]
+                    if service.children
+                    or service.store.recovering
+                    or (service.studies and service.studies.has_deferred())
+                    else []
+                )
                 if service.history:
                     deadlines.extend((service.history.field_pin_timeout(), service.studies.expire_previews()))
                 kind, value = events.get(timeout=min((d for d in deadlines if d is not None), default=None))
@@ -614,7 +625,7 @@ def serve(reader, writer, args):
             elif kind == 'exited':
                 service.child_exited(*value)
             elif kind == 'ntop_audited':
-                service.studies.ntop_audited(*value)
+                service.studies.ntop_audited(*value, defer_persist=True)
             elif kind == 'audit_done':
                 service.studies._complete_audit(*value)
             elif kind == 'helper_done':

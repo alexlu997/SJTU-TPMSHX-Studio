@@ -83,6 +83,7 @@ pub struct Publications {
     published: HashMap<String, (u32, String, Intent)>,
     failures: HashMap<String, &'static str>,
     pending: Option<Pending>,
+    pub(crate) deferred_recovery: bool,
 }
 #[derive(Clone)]
 struct Pending {
@@ -569,8 +570,13 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
         };
     }
     let caps = study::rpc(w, "study.caps", &json!({"v":1,"op":"caps"})).await?;
-    if caps["ok"] != true || caps["data"]["owner"] == "recovering" {
+    if caps["ok"] != true {
         return Err(engine_error());
+    }
+    if caps["data"]["owner"] == "recovering" {
+        // Keep the Worker alive in restricted mode so in-process recovery can finish on refresh.
+        session.exports.recover_lock().deferred_recovery = true;
+        return Ok(());
     }
     if let Some(p) = pending {
         if session.sweep.recover_lock().study.as_ref() != Some(&p.owner) {
@@ -593,10 +599,13 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
             }
             confirm(w, &p.confirmation).await?;
         }
-        session.exports.recover_lock().pending = None;
+        let mut exports = session.exports.recover_lock();
+        exports.pending = None;
+        exports.deferred_recovery = false;
         return Ok(());
     }
     if caps["data"]["owner"] != "publishing" {
+        session.exports.recover_lock().deferred_recovery = false;
         return Ok(());
     }
     let key = &caps["data"]["active"];
@@ -609,11 +618,16 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
     {
         return Err(engine_error());
     }
-    if snap["kind"] == "ntop_build" {
-        return crate::ntop_build::recover_publication(session, w, snap).await;
+    let res = if snap["kind"] == "ntop_build" {
+        crate::ntop_build::recover_publication(session, w, snap).await
+    } else {
+        let success = verified_target(snap.clone()).await;
+        confirm(w, &ack(snap, if success { "published" } else { "unknown" })).await
+    };
+    if res.is_ok() {
+        session.exports.recover_lock().deferred_recovery = false;
     }
-    let success = verified_target(snap.clone()).await;
-    confirm(w, &ack(snap, if success { "published" } else { "unknown" })).await
+    res
 }
 fn engine_error() -> String {
     crate::engine::OFFLINE.into()
@@ -805,6 +819,9 @@ pub async fn ntop_save(
     }
     {
         let mut w = session.current(generation).await?;
+        if !study::try_complete_deferred_recovery(&session, &mut w).await? {
+            return Ok(fail("busy"));
+        }
         let prior = study::rpc(
             &mut w,
             "study.lookup",

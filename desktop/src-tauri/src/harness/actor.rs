@@ -1590,6 +1590,9 @@ pub async fn report_sweep_approve(
         if let Some(parent) = parent {
             sweep::history_base(&mut w, &parent).await?;
         }
+        if !crate::study::try_complete_deferred_recovery(&session, &mut w).await? {
+            return Err("工作区正在恢复记录，请稍后刷新状态。".into());
+        }
         let frozen_compute = w.freeze_compute().await?;
         let approved = actor.sweeps.lock().await.consume(
             &row,

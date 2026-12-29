@@ -70,6 +70,26 @@ def install_mock(base):
             return result
 
         build.audit_build = altered
+    from tm1.applications.worker import ntop_build as worker_ntop
+
+    real_verified = worker_ntop.verified_result
+
+    def hooked_verified(store, r, snap, *args, **kwargs):
+        if r.get("kind") == "ntop_build":
+            if (base / "pause-audit").exists():
+                import time
+
+                (base / "audit-ready").touch()
+                deadline = time.monotonic() + 20
+                while not (base / "audit-release").exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("pause-audit timed out")
+                    time.sleep(0.02)
+            if (base / "fail-audit-io").exists():
+                raise OSError(5, "injected transient audit read fault")
+        return real_verified(store, r, snap, *args, **kwargs)
+
+    worker_ntop.verified_result = hooked_verified
     run = bridge._run_process
     bridge._run_process = lambda argv, *a, **kw: run(
         [sys.executable, "-I", "-S", "-B", base / "engine.py", *argv[1:]], *a, **kw
@@ -497,6 +517,211 @@ def test_worker_build(tmp_path):
                 snap_dir = workspace / "v1/studies/_ntop" / rid
                 assert (snap_dir / "run/preparation/inputs.json").is_file()
                 assert len(list((snap_dir / "run/preparation/upload").iterdir())) == 15
+        assert not client.events
+    check_private(workspace)
+
+
+def test_v4_01_r4_stdio_worker_survives_exclusive_locks(tmp_path):
+    import ctypes
+    from ctypes import wintypes
+    import time
+    import pytest
+    from .test_study import FIXTURES, call, view, wait, submit
+    from .test_p2c_history_store import desktop_worker
+
+    if os.name != "nt":
+        pytest.skip("Windows exclusive lock stdio worker test requires Windows")
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    def lock_exclusive(path: Path):
+        h = k32.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x80, None)
+        assert h not in (0, -1, ctypes.c_void_p(-1).value), ctypes.get_last_error()
+        return h
+
+    base, workspace = tmp_path / "mock", tmp_path / "workspace"
+    sid = f"{uuid4()}-1"
+    profile = str(uuid4())
+
+    def bind(client, rid):
+        params = dict(
+            v=1,
+            session_id=sid,
+            generation=1,
+            request_id=rid,
+            profile_id=profile,
+            profile_revision=1,
+            mode="remote",
+            origin=origin,
+            token=SENTINEL,
+            allow_tailscale_http=False,
+        )
+        assert client.call("study.ntop_bind", dict(request=params)) == {"bound": True}
+
+    with (
+        mock_service(base) as (origin, env),
+        desktop_worker(workspace, sid, hx=True, env=env) as (client, _),
+    ):
+        task = json.loads((FIXTURES / "continuous_hx_request.json").read_bytes())[
+            "request"
+        ]["task"]
+        opened = view(client, wait(client, submit(client, task)))
+        pick = call(client, "detail", key=opened["rows"]["items"][0]["key"])["choices"][
+            0
+        ]["pick"]
+
+        def prepare_build_task():
+            preview = wait(
+                client,
+                submit(
+                    client,
+                    dict(
+                        kind="preview",
+                        source=dict(kind="candidate", pick=pick),
+                        sample=dict(
+                            route="phase_v2", counts=[2] * 3, sampling="boundaries"
+                        ),
+                    ),
+                ),
+            )["result"]["value"]
+            common = dict(
+                preview_token=preview["preview_token"],
+                plan_sha256=preview["plan_sha256"],
+                profile_id=profile,
+                mode="remote",
+                target=dict(stage="phase_ntop"),
+            )
+            check_rid = str(uuid4())
+            bind(client, check_rid)
+            ticket = wait(
+                client, call(client, "submit", request_id=check_rid, task=dict(kind="ntop_check", **common))
+            )["result"]["value"]
+            return dict(
+                kind="ntop_build",
+                check_id=ticket["check_id"],
+                execution_sha256=ticket["execution_sha256"],
+                confirmed_warning_sha256=preview["warning_sha256"],
+                confirmed_transfer_sha256=ticket["transfer_sha256"],
+                **common,
+            )
+
+        # Repro A: exclusive lock on remote_intent.json when failed audit persists and calls track().
+        item_a = prepare_build_task()
+        (base / "pause-audit").touch()
+        (base / "fail-audit-io").touch()
+        rid_a = str(uuid4())
+        bind(client, rid_a)
+        sub_a = call(client, "submit", request_id=rid_a, task=item_a)
+        deadline = time.monotonic() + 30
+        while not (base / "audit-ready").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        intent_a = workspace / "v1/studies/_ntop" / rid_a / "run/remote_intent.json"
+        assert intent_a.is_file()
+        handle_a = lock_exclusive(intent_a)
+        try:
+            (base / "audit-release").touch()
+            failed_a = wait(client, sub_a, "failed")
+            assert failed_a["error"]["code"] == "io"
+            assert "staged" not in failed_a
+            # Worker MUST remain alive and idle; inspect reports study.io while intent is locked.
+            caps_a = call(client, "caps")
+            assert caps_a["owner"] == "idle"
+            mid = client.send(
+                "study.ntop_recover",
+                dict(request=dict(v=1, action="inspect", request_id=rid_a)),
+            )
+            assert client.response(mid)["error"]["data"]["code"] == "study.io"
+        finally:
+            k32.CloseHandle(handle_a)
+        # Same live Worker immediately indexes pending recovery once unlocked.
+        caps_a2 = call(client, "caps")
+        assert caps_a2["owner"] == "idle"
+        assert rid_a in caps_a2["ntop_build_v1"]["pending_request_ids"]
+        inspected_a = client.call(
+            "study.ntop_recover",
+            dict(request=dict(v=1, action="inspect", request_id=rid_a)),
+        )
+        assert inspected_a["pending"] is True and inspected_a["code"] == "download_pending"
+        for marker in ("pause-audit", "fail-audit-io", "audit-ready", "audit-release"):
+            (base / marker).unlink(missing_ok=True)
+        # Fetch on the SAME live Worker without creating a second remote job.
+        rec_a = str(uuid4())
+        bind(client, rec_a)
+        fetched_a = client.call(
+            "study.ntop_recover",
+            dict(request=dict(v=1, action="fetch", request_id=rid_a, recovery_id=rec_a)),
+        )
+        pub_a = wait(client, fetched_a, "publishing")
+        ack_a = dict(
+            v=1,
+            job=pub_a["job"],
+            outcome="published",
+            **{
+                k: pub_a["staged"][k]
+                for k in (
+                    "provenance_sha256",
+                    "receipt_sha256",
+                    "tree_sha256",
+                    "plan_sha256",
+                    "execution_sha256",
+                )
+            },
+        )
+        assert client.call("study.ntop_publish_ack", dict(request=ack_a))["state"] == "completed"
+        assert len([d for d in (base / "bridge").iterdir() if (d / "input.json").is_file()]) == 1
+
+        # Repro B: exclusive lock on requests/<rid>.json when ntop_audited callback fires on the service thread.
+        item_b = prepare_build_task()
+        (base / "pause-audit").touch()
+        rid_b = str(uuid4())
+        bind(client, rid_b)
+        sub_b = call(client, "submit", request_id=rid_b, task=item_b)
+        job_b = sub_b["job"]
+        deadline = time.monotonic() + 30
+        while not (base / "audit-ready").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        ledger_b = workspace / "v1/studies/_requests" / f"{rid_b}.json"
+        assert ledger_b.is_file()
+        handle_b = lock_exclusive(ledger_b)
+        try:
+            (base / "audit-release").touch()
+            time.sleep(0.45)
+            # Worker MUST stay alive and keep active study lease while ledger is locked.
+            caps_b = call(client, "caps")
+            assert caps_b["owner"] == "study" and caps_b["active"] == job_b
+            st_mid = client.send("study.status", dict(request=dict(v=1, op="status", job=job_b)))
+            assert client.response(st_mid)["error"]["data"]["code"] == "study.io"
+        finally:
+            k32.CloseHandle(handle_b)
+        # Once unlocked, deferred audit finishes cleanly into publishing on the SAME live Worker.
+        pub_b = wait(client, sub_b, "publishing")
+        assert pub_b["staged"]["probes"]["passed"] is True
+        ack_b = dict(
+            v=1,
+            job=pub_b["job"],
+            outcome="published",
+            **{
+                k: pub_b["staged"][k]
+                for k in (
+                    "provenance_sha256",
+                    "receipt_sha256",
+                    "tree_sha256",
+                    "plan_sha256",
+                    "execution_sha256",
+                )
+            },
+        )
+        assert client.call("study.ntop_publish_ack", dict(request=ack_b))["state"] == "completed"
+        assert call(client, "caps")["owner"] == "idle"
+        assert len([d for d in (base / "bridge").iterdir() if (d / "input.json").is_file()]) == 2
         assert not client.events
     check_private(workspace)
 

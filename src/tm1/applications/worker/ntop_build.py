@@ -42,6 +42,7 @@ DIGESTS = ("provenance_sha256", "receipt_sha256", "tree_sha256")
 
 
 def capabilities(store):
+    store.retry_deferred()
     policy = build.load_policy()
     return dict(
         modes=["local", "remote"],
@@ -910,17 +911,32 @@ def ack(store, q):
     r.pop("staged")
     store.save(r)
     store.active = None
-    track(store, r)
+    try:
+        track(store, r)
+    except Exception as error:
+        from .study_store import _is_transient_io
+
+        if not _is_transient_io(error):
+            raise
+        store.ntop_index_pending.add(r["job"]["request_id"])
     return store.snapshot(r)
 
 
 def recover(store, request):
+    from .study_store import _is_transient_io
+
+    store.retry_deferred()
     if store.pending:
         store.reconcile()
     rid = request["request_id"]
-    if rid in store.pending:
+    if rid in store.pending or rid in store.ntop_index_pending:
         reject("io")
-    origin = store.request(rid)
+    try:
+        origin = store.request(rid)
+    except Exception as error:
+        if _is_transient_io(error):
+            reject("io")
+        raise
     if (
         not origin
         or origin["kind"] != "ntop_build"
@@ -930,12 +946,24 @@ def recover(store, request):
     current = origin
     if "recovery_id" in origin:
         validate(origin["recovery_id"], "ID", "recovery_id")
-        if origin["recovery_id"] in store.pending:
+        if origin["recovery_id"] in store.pending or origin["recovery_id"] in store.ntop_index_pending:
             reject("io")
-        current = store.request(origin["recovery_id"])
+        try:
+            current = store.request(origin["recovery_id"])
+        except Exception as error:
+            if _is_transient_io(error):
+                reject("io")
+            raise
         if not current or current["original_request_id"] != rid:
             reject("evidence_invalid")
-    resume = resume_code(store, current)
+    if current["job"]["request_id"] in store.ntop_index_pending:
+        reject("io")
+    try:
+        resume = resume_code(store, current)
+    except Exception as error:
+        if _is_transient_io(error):
+            reject("io")
+        raise
     code = resume or (current.get("error") or {}).get("code")
     action = request["action"]
     if (
@@ -943,9 +971,14 @@ def recover(store, request):
         and code == "publish_unknown"
         and not current.get("resolution")
     ):
-        resolution = store.get(
-            store.base / "_exports" / current["job"]["request_id"] / "resolution.json"
-        )
+        try:
+            resolution = store.get(
+                store.base / "_exports" / current["job"]["request_id"] / "resolution.json"
+            )
+        except Exception as error:
+            if _is_transient_io(error):
+                reject("io")
+            raise
         if resolution != dict(
             ack_sha256=digest(current["ack"]),
             job=current["job"],
@@ -953,7 +986,12 @@ def recover(store, request):
         ):
             reject("evidence_invalid")
         current["resolution"] = resolution
-        store.save(current)
+        try:
+            store.save(current)
+        except Exception as error:
+            if _is_transient_io(error):
+                reject("io")
+            raise
         store.ntop_pending.discard(rid)
     if action in ("inspect", "reconcile"):
         return dict(
@@ -976,7 +1014,12 @@ def recover(store, request):
         or resume not in PENDING - {"publish_unknown"}
     ):
         reject("action_unsupported")
-    snapshot = store.get(store.base / "_ntop" / rid / "snapshot.json")
+    try:
+        snapshot = store.get(store.base / "_ntop" / rid / "snapshot.json")
+    except Exception as error:
+        if _is_transient_io(error):
+            reject("io")
+        raise
     if (
         snapshot["job"] != origin["job"]
         or snapshot["intent"] != origin["intent"]

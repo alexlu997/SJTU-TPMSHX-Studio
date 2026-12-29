@@ -512,6 +512,10 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
         _ => return Ok(fail("invalid")),
     };
     let mut w = session.current(generation).await?;
+    let recovered = try_complete_deferred_recovery(&session, &mut w).await?;
+    if !recovered && op == "study.control" {
+        return Ok(fail("busy"));
+    }
     let observed = session.sweep.recover_lock().study.clone();
     let mut result = rpc(&mut w, op, &request).await?;
     if op == "study.caps" && result["ok"] == true {
@@ -520,9 +524,12 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
                 caps.remove("ntop_build_v1");
             }
         }
+        let deferred = session.exports.recover_lock().deferred_recovery;
         let gate = session.sweep.recover_lock();
         let owner = if gate.closing {
             "closing"
+        } else if deferred || result["data"]["owner"] == "recovering" {
+            "recovering"
         } else if gate.is_active() {
             "sweep"
         } else if gate.study.is_some() && result["data"]["owner"] != "publishing" {
@@ -633,6 +640,9 @@ pub async fn start(
 
 async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value> {
     let mut w = session.current(lease.generation).await?;
+    if !try_complete_deferred_recovery(session, &mut w).await? {
+        return Ok(fail("busy"));
+    }
     let key = json!({"v":1,"op":"lookup","request_id":lease.request});
     let prior = rpc(&mut w, "study.lookup", &key).await?;
     if prior["ok"] != true {
@@ -803,7 +813,13 @@ pub async fn recover(session: &Session, worker: &mut Worker) -> Reply<()> {
     let old = session.sweep.recover_lock().study.clone();
     let _permit = session.publication.lock().await;
     ntop_save::recover(session, worker).await?;
-    crate::ntop_build::recover_pending(session, worker).await?;
+    if session.exports.recover_lock().deferred_recovery {
+        return Ok(());
+    }
+    if let Err(err) = crate::ntop_build::recover_pending(session, worker).await {
+        session.exports.recover_lock().deferred_recovery = true;
+        return Err(err);
+    }
     if let Some(owner) = old {
         if owner.generation == worker.generation {
             return Err(OFFLINE.into());
@@ -811,6 +827,28 @@ pub async fn recover(session: &Session, worker: &mut Worker) -> Reply<()> {
         release(session, &owner);
     }
     Ok(())
+}
+
+pub async fn try_complete_deferred_recovery(session: &Session, worker: &mut Worker) -> Reply<bool> {
+    if !session.exports.recover_lock().deferred_recovery {
+        return Ok(true);
+    }
+    let _permit = session.publication.lock().await;
+    let old = session.sweep.recover_lock().study.clone();
+    ntop_save::recover(session, worker).await?;
+    if session.exports.recover_lock().deferred_recovery {
+        return Ok(false);
+    }
+    if let Err(err) = crate::ntop_build::recover_pending(session, worker).await {
+        session.exports.recover_lock().deferred_recovery = true;
+        return Err(err);
+    }
+    if let Some(owner) = old {
+        if owner.generation != worker.generation {
+            release(session, &owner);
+        }
+    }
+    Ok(true)
 }
 
 async fn retire(session: &Session, owner: &Lease) {
@@ -1903,5 +1941,83 @@ mod tests {
         release(&session, &b);
         session.sweep.lock().unwrap().freeze_for_close();
         assert_eq!(reserve(&session, &a), Err("closing"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the repository Python and native libraries"]
+    async fn deferred_recovery_recovers_in_place_on_same_generation() {
+        use crate::workspace::{paths, uuid};
+        use std::fs;
+
+        let s = Session::default();
+        let req_dir = paths().v1.join("studies/_requests");
+        fs::create_dir_all(&req_dir).unwrap();
+        let rid = uuid().unwrap();
+        let jid = uuid().unwrap();
+        let ledger = req_dir.join(format!("{rid}.json"));
+        let raw = json!({
+            "format": "tm1.desktop-study/1",
+            "session_id": format!("{}-1", uuid().unwrap()),
+            "job": {"request_id": rid, "job_id": jid},
+            "kind": "preview",
+            "study_id": Value::Null,
+            "attempt_id": Value::Null,
+            "revision": Value::Null,
+            "intent": "0".repeat(64),
+            "state": "submitted",
+            "settled": false,
+            "seq": 1,
+            "last_seq": 1,
+            "cpu_limit": 1,
+            "actions": [],
+            "pause_requested": false,
+            "cancel_requested": false,
+            "error": Value::Null,
+            "progress": Value::Null,
+        });
+        fs::write(&ledger, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        // Hold an open read handle on Windows so Python can read the ledger while os.replace fails.
+        let held = fs::File::open(&ledger).unwrap();
+        let mut worker = Worker::start(&s.watch).await.unwrap();
+        let g = worker.generation;
+        recover(&s, &mut worker).await.unwrap();
+        assert!(worker.alive());
+        assert!(s.exports.recover_lock().deferred_recovery);
+        s.active_generation.store(g, Ordering::Release);
+        *s.worker.lock().await = Some(worker);
+
+        // While still locked: deferred recovery remains pending, caps reports recovering, admit is blocked.
+        {
+            let mut w = s.current(g).await.unwrap();
+            assert!(!try_complete_deferred_recovery(&s, &mut w).await.unwrap());
+            let caps = rpc(&mut w, "study.caps", &json!({"v":1,"op":"caps"}))
+                .await
+                .unwrap();
+            assert_eq!(caps["ok"], true, "{caps}");
+            assert_eq!(caps["data"]["owner"], "recovering", "{caps}");
+        }
+        let probe_req =
+            json!({"v":1,"op":"submit","request_id":uuid().unwrap(),"task":{"kind":"quick"}});
+        let mut probe_lease = Lease::new(g, &probe_req).unwrap();
+        let blocked = admit(&s, &mut probe_lease, &probe_req).await.unwrap();
+        assert_eq!(blocked["ok"], false);
+        assert_eq!(blocked["error"]["code"], "busy");
+
+        // Release the handle: in-place recovery completes on the SAME generation without restarting Worker.
+        drop(held);
+        {
+            let mut w = s.current(g).await.unwrap();
+            assert!(try_complete_deferred_recovery(&s, &mut w).await.unwrap());
+            assert_eq!(w.generation, g);
+            assert!(w.alive());
+            assert!(!s.exports.recover_lock().deferred_recovery);
+            let caps = rpc(&mut w, "study.caps", &json!({"v":1,"op":"caps"}))
+                .await
+                .unwrap();
+            assert_eq!(caps["ok"], true, "{caps}");
+            assert_eq!(caps["data"]["owner"], "idle", "{caps}");
+        }
+        s.stop(Duration::from_secs(6)).await;
     }
 }

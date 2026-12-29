@@ -942,6 +942,9 @@ pub async fn ntop_build(
         if !w.supports_ntop() {
             return Ok(fail("unsupported"));
         }
+        if !study::try_complete_deferred_recovery(&s, &mut w).await? {
+            return Ok(fail("busy"));
+        }
         let prior = rpc(
             &mut w,
             "study.lookup",
@@ -1005,6 +1008,15 @@ pub async fn ntop_recover(
     let mut w = s.current(generation).await?;
     if !w.supports_ntop() {
         return Ok(fail("unsupported"));
+    }
+    if !study::try_complete_deferred_recovery(&s, &mut w).await? {
+        return Ok(fail(
+            if matches!(request["action"].as_str(), Some("inspect" | "reconcile")) {
+                "io"
+            } else {
+                "busy"
+            },
+        ));
     }
     let mut inspect = rpc(
         &mut w,

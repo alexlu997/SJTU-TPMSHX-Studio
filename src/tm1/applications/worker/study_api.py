@@ -96,13 +96,19 @@ def caps(service):
                         parameter_version=sco2_effective_nu_config().parameter_version, resources_sha256=resources_sha256())
         features.update(desktop_hx_v1=available(), phase_v2=available(), study_mesh=available(),
                         spline_gradient_v1=available(), full_3d=available(), phase_qc=available(), implicit=available())
-    owner = "recovering" if store.recovering else "run" if service.children else "idle"
-    if store.active:
-        owner = (
-            "publishing"
-            if store.by_job(store.active)["state"] == "publishing"
-            else "study"
-        )
+    store.retry_deferred()
+    if store.recovering:
+        owner = "recovering"
+    elif store.active:
+        try:
+            active_state = store.by_job(store.active)["state"]
+        except Exception:
+            active_state = "settling"
+        owner = "publishing" if active_state == "publishing" else "study"
+    elif service.children:
+        owner = "run"
+    else:
+        owner = "idle"
     return dict(
         contract=CONTRACT,
         owner=owner,
@@ -177,13 +183,21 @@ def dispatch(service, request):
     except ProtocolError as exc:
         if exc.data["code"].startswith("study."):
             raise
+        from .study_store import _is_transient_io
+
+        if _is_transient_io(exc):
+            reject("io")
         code = exc.data["code"]
         if code in ("history.cpu_unavailable", "history.capacity"):
             reject("capacity")
         if code.startswith(("history.", "result.")):
             reject("stale_source")
         reject("evidence_invalid")
-    except Exception:
+    except Exception as exc:
+        from .study_store import _is_transient_io
+
+        if _is_transient_io(exc):
+            reject("io")
         if request.get("task", {}).get("kind") not in notebooks.KINDS:
             traceback.print_exc()
         reject("evidence_invalid")
