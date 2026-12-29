@@ -21,8 +21,9 @@ PYTHON_SHA256 = '76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d
 
 # Pin the published builds independently of the checkout that supplies the Worker.
 BASE_NATIVE = 'db7d30eebb6c19903cc8ba8f190cfac9370ff010'
+GEOMETRY_NATIVE = '2220d265f30bcfc31daa2f760ba2b8fc4cf0e93c'
 BUILDS = {
-    'geometry': (BASE_NATIVE, 5),
+    'geometry': (GEOMETRY_NATIVE, 5),
     'preparation': (BASE_NATIVE, 5),
     'solver': (BASE_NATIVE, 3),
     'result': (BASE_NATIVE, 3),
