@@ -747,7 +747,7 @@ def withdraw_record(store, r, *, save=None):
     else:
         updated_origin["recovery_id"] = prior_id
     (save or store.save)(updated_origin)
-    return prior
+    return updated_origin if prior_id == original else prior
 
 
 def withdraw(store, r, *, save=None):
@@ -915,7 +915,11 @@ def ack(store, q):
 
 
 def recover(store, request):
+    if store.pending:
+        store.reconcile()
     rid = request["request_id"]
+    if rid in store.pending:
+        reject("io")
     origin = store.request(rid)
     if (
         not origin
@@ -926,6 +930,8 @@ def recover(store, request):
     current = origin
     if "recovery_id" in origin:
         validate(origin["recovery_id"], "ID", "recovery_id")
+        if origin["recovery_id"] in store.pending:
+            reject("io")
         current = store.request(origin["recovery_id"])
         if not current or current["original_request_id"] != rid:
             reject("evidence_invalid")

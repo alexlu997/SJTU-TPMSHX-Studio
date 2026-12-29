@@ -15,6 +15,7 @@ import traceback
 from uuid import uuid4
 
 from tm1._version import __version__
+from tm1.applications.protocol.framing import ProtocolError
 from tm1.file_io.output_lock import hold_lock, LockBusy
 from . import ntop_build as notebooks
 from .compute_settings import available_threads, freeze_compute, require_capacity
@@ -42,6 +43,29 @@ ROUTES = dict(
 LABELS = dict(quick="快速选型", parametric="参数化优化", continuous="连续场优化")
 META = ("accepted", "evidence", "view")
 RESULT_CACHE_BYTES = 8 * 1024**2
+
+
+def _is_transient_io(error):
+    if isinstance(error, ProtocolError):
+        return (
+            error.data.get("code") == "history.path_invalid"
+            and (error.data.get("details") or {}).get("transient") is True
+        )
+    if isinstance(error, notebooks.build.BuildError):
+        return error.code in ("io", "disk_full")
+    if isinstance(error, OSError):
+        if isinstance(error, (FileNotFoundError, IsADirectoryError, NotADirectoryError)):
+            return False
+        return error.errno in (5, 11, 16, 28) or getattr(error, "winerror", None) in (21, 23, 32, 33, 1117)
+    return False
+
+
+def _transient_io_code(error):
+    if isinstance(error, notebooks.build.BuildError) and error.code in ("io", "disk_full"):
+        return error.code
+    if isinstance(error, OSError) and error.errno == 28:
+        return "disk_full"
+    return "io"
 
 
 class ProjectionCache:
@@ -563,6 +587,24 @@ class StudyStore:
             item["diagnostic_zh"] = "尝试记录、请求账本或原件核验失败，已隔离。"
         return item
 
+    def _rebuild_ntop_pending(self):
+        self.ntop_pending.clear()
+        blocked = self.invalid_requests | set(self.pending)
+        for rid in sorted(set(self.jobs.values())):
+            if rid in blocked:
+                continue
+            try:
+                r = self.request(rid)
+                if r and r["kind"] == "ntop_build" and (r["settled"] or r["state"] == "publishing"):
+                    notebooks.track(self, r)
+            except Exception as error:
+                if _is_transient_io(error):
+                    if rid not in self.pending:
+                        self.pending.append(rid)
+                else:
+                    self.invalid_requests.add(rid)
+                    traceback.print_exc()
+
     def reconcile(self):
         self.pending = []
         for path in self.requests.glob("*.json"):
@@ -572,8 +614,6 @@ class StudyStore:
                 r = self.request(path.stem)
                 jid = r["job"]["job_id"]
                 self.jobs[jid] = path.stem
-                if r["kind"] == "ntop_build" and (r["settled"] or r["state"] == "publishing"):
-                    notebooks.track(self, r)
                 if r["settled"]:
                     continue
                 if r["state"] == "publishing":
@@ -616,10 +656,14 @@ class StudyStore:
                 self.finish(r, data, recovered=True)
             except LockBusy:
                 self.pending.append(path.stem)
-            except Exception:
-                # Keep the failed request intact and do not poll it as an active job.
-                self.invalid_requests.add(path.stem)
-                traceback.print_exc()
+            except Exception as error:
+                if _is_transient_io(error):
+                    self.pending.append(path.stem)
+                else:
+                    # Keep the failed request intact and do not poll it as an active job.
+                    self.invalid_requests.add(path.stem)
+                    traceback.print_exc()
+        self._rebuild_ntop_pending()
         # A damaged or missing request must not hide a committed attempt.
         for folder in self.base.iterdir():
             if is_id(folder.name):
@@ -1165,9 +1209,24 @@ class StudyStore:
             try:
                 updated, should_withdraw = notebooks.prepare_finish(self, r, snap, False, verified)
             except Exception as error:
+                if r["kind"] == "ntop_build" and verified is not None and _is_transient_io(error):
+                    try:
+                        updated, should_withdraw = notebooks.prepare_finish(self, r, snap, False, None)
+                    except Exception as retry_error:
+                        error = retry_error
+                    else:
+                        self._persist_notebook(r, updated, should_withdraw)
+                        return
                 if r["kind"] == "ntop_build" and isinstance(error, notebooks.build.BuildError):
                     updated, should_withdraw = notebooks.prepare_finish(
                         self, r, notebooks.failure(error, None), False
+                    )
+                elif r["kind"] == "ntop_build" and _is_transient_io(error):
+                    updated, should_withdraw = notebooks.prepare_finish(
+                        self,
+                        r,
+                        notebooks.failure(notebooks.build.BuildError(_transient_io_code(error)), None),
+                        False,
                     )
                 else:
                     updated = copy.deepcopy(r)

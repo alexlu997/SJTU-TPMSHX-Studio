@@ -77,7 +77,14 @@ def _errors(default):
     except TimeoutError:
         raise BuildError('build_timeout') from None
     except OSError as exc:
-        raise BuildError('disk_full' if exc.errno == 28 else default) from None
+        if exc.errno == 28:
+            raise BuildError('disk_full') from None
+        if (
+            not isinstance(exc, (FileNotFoundError, IsADirectoryError, NotADirectoryError))
+            and (exc.errno in (5, 11, 16) or getattr(exc, 'winerror', None) in (21, 23, 32, 33, 1117))
+        ):
+            raise BuildError('io') from None
+        raise BuildError(default) from None
     except Exception as exc:
         if default == 'volume_failed':
             raise BuildError(default, details=dict(condition='shape')) from None

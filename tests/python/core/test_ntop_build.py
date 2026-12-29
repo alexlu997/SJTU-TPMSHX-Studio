@@ -1149,3 +1149,567 @@ def test_corrupt_projection_still_fails_evidence_invalid(tmp_path, monkeypatch):
     assert disk['error']['code'] == 'evidence_invalid' and store.active is None
     assert nb.recover(store, dict(request_id=rid, action='inspect'))['pending'] is False
     store.close()
+
+
+def _prefixed_uuid4(prefix: str) -> str:
+    return prefix + _uid()[len(prefix):]
+
+
+@pytest.mark.parametrize('order', [('1', '7'), ('d', '7')])
+@pytest.mark.parametrize('previous_attempts', [0, 2])
+@pytest.mark.parametrize('source', ['spawn_crash', 'child_terminal', 'origin_save_fail'])
+def test_v4_02_r3_first_restart_order_and_job_child_capacity(tmp_path, monkeypatch, order, previous_attempts, source):
+    import os
+    import time
+    from contextlib import ExitStack
+    from dataclasses import asdict
+    from queue import Queue
+    from types import SimpleNamespace
+    from tm1.applications.worker import compute_settings, control, ntop_build as nb, study_store
+    from tm1.applications.worker.history_store import _resolve_root_final_path
+    from tm1.applications.worker.job_store import JobStore, failed, publish as publish_json
+    from tm1.applications.worker.study_protocol import CONTRACT
+
+    origin_prefix, attempt_prefix = order
+    root = tmp_path / 'ws'
+    root.mkdir()
+    sid = _uid() + '-1'
+    jobs_root = root / 'v1' / 'jobs' / sid
+    jobs_root.mkdir(parents=True)
+    publish_json(root / 'v1' / 'compute_settings.json', dict(revision=1, choice=dict(mode='manual', threads=2)))
+    job_store = JobStore(jobs_root)
+    history = SimpleNamespace(
+        root=root, _root_final_path=_resolve_root_final_path(root), v1_dir=root / 'v1',
+        session_id=sid, hx=True,
+        job_dir=lambda s, jid: root / 'v1' / 'jobs' / s / jid,
+        on_job_settled=lambda job: None,
+    )
+
+    class RealSpawnService:
+        def __init__(self):
+            self.history = history
+            self.store = job_store
+            self.build_fingerprint = dict(engine_commit=None, digest='0' * 64, libraries=[])
+            self.children = {}
+            self.helper = None
+            self.incoming = Queue()
+            self.studies = None
+
+        def ensure_idle(self):
+            pass
+
+        _record_settled = control.Service._record_settled
+        spawn = control.Service.spawn
+
+    service = RealSpawnService()
+    store = study_store.StudyStore(service)
+    service.studies = store
+
+    plan, local, bundle, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    token = 'mock-' + _uid()
+    with _server(tmp_path, local, token, monkeypatch) as (remote, runtime):
+        check = build.check_environment(plan, remote, work_dir=tmp_path / 'test', token=token)
+        args = _args(tmp_path / 'build', check, bundle)
+        rid = _prefixed_uuid4(origin_prefix)
+        args['request_id'] = rid
+        work = store.base / '_ntop' / rid / 'run'
+        args['work_dir'] = work
+        bind = dict(session_id=store.sid, generation=1, profile_id=plan.profile_id, mode='remote',
+                    profile_revision=1, origin=remote.origin, allow_tailscale_http=False)
+        task = dict(kind='ntop_build', mode='remote', profile_id=plan.profile_id)
+        info = dict(plan=asdict(plan), checked=check, identity=nb.identity(bind))
+        job = dict(request_id=rid, job_id=args['job_id'])
+        accepted = dict(task=task, ntop=info, job=job, intent='a' * 64)
+        r = dict(format=CONTRACT, session_id=store.sid, job=job, kind='ntop_build', state='submitted',
+                 study_id=None, attempt_id=None, revision=None, mode='remote', original_request_id=rid,
+                 error=None, progress=None, cpu_limit=2, last_seq=1, pause_requested=False, cancel_requested=False,
+                 profile_id=plan.profile_id, intent=accepted['intent'], settled=False, seq=1,
+                 ticket_sha256=nb.digest(dict(task=task, ntop=info)))
+        store.save(r, exclusive=True)
+        store.active = job
+        posts = []
+        post = bridge.remote_submit
+
+        def submit_post(*a, **kw):
+            posts.append(kw['request_id'])
+            return post(*a, **kw)
+
+        def progress(phase):
+            if phase == 'uploading':
+                nb._snapshot(store.root, work, accepted, args['expected_provenance_sha256'], None)
+
+        monkeypatch.setattr(bridge, 'remote_submit', submit_post)
+        staged = build.run_ntop_build(plan, remote, token=token, progress=progress, **args)
+        r.update(state='publishing', staged=staged)
+        store.save(r)
+        aborted_ack = dict(v=1, job=r['job'], outcome='aborted', plan_sha256=plan.plan_sha256,
+                           execution_sha256=check['execution_sha256'],
+                           **{k: None for k in nb.DIGESTS})
+        nb.ack(store, aborted_ack)
+
+        monkeypatch.setattr(compute_settings, 'available_threads', lambda: 2)
+        monkeypatch.setattr(study_store, 'available_threads', lambda: 2)
+        for idx in range(previous_attempts):
+            prev_id = _prefixed_uuid4('4' if idx == 0 else '5')
+            nb.bind(store, dict(bind, request_id=prev_id))
+            with monkeypatch.context() as patch:
+                patch.setattr(service, 'spawn', lambda j: None)
+                started = nb.recover(store, dict(request_id=rid, action='fetch', recovery_id=prev_id))['job']
+            store.finish(store.by_job(started), nb.failure(build.BuildError('download_pending'), None))
+
+        prior = nb.recover(store, dict(request_id=rid, action='inspect'))['job']
+        prior_ack = nb.recover(store, dict(request_id=rid, action='inspect'))['ack']
+
+        attempt = _prefixed_uuid4(attempt_prefix)
+        nb.bind(store, dict(bind, request_id=attempt))
+        threads_now = [2]
+        real_spawn = service.spawn
+        origin_path = store.requests / (rid + '.json')
+        real_replace = os.replace
+
+        class Crash(BaseException):
+            pass
+
+        def drop_and_spawn(j):
+            threads_now[0] = 1
+            return real_spawn(j)
+
+        def write_child_terminal_and_crash(j):
+            outcome = failed('failed', 'history.cpu_unavailable', '当前可用线程不足。')
+            outcome['summary']['not_handed_off'] = True
+            publish_json(j.directory / 'terminal.json', outcome)
+            raise Crash()
+
+        fail_origin = [2]
+
+        def fail_origin_replace(src, dst):
+            if Path(dst) == origin_path and fail_origin[0] > 0:
+                fail_origin[0] -= 1
+                raise OSError(28, 'origin replace failed')
+            return real_replace(src, dst)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(compute_settings, 'available_threads', lambda: threads_now[0])
+            patch.setattr(study_store, 'available_threads', lambda: threads_now[0])
+            if source == 'spawn_crash':
+                patch.setattr(service, 'spawn', drop_and_spawn)
+                patch.setattr(store, 'settle', lambda j: (_ for _ in ()).throw(Crash()))
+                with pytest.raises(Crash):
+                    nb.recover(store, dict(request_id=rid, action='fetch', recovery_id=attempt))
+            elif source == 'child_terminal':
+                patch.setattr(service, 'spawn', write_child_terminal_and_crash)
+                with pytest.raises(Crash):
+                    nb.recover(store, dict(request_id=rid, action='fetch', recovery_id=attempt))
+            else:
+                # Let origin["recovery_id"] = attempt succeed first, then fail twice during withdrawal.
+                def arm_then_spawn(j):
+                    patch.setattr(os, 'replace', fail_origin_replace)
+                    return drop_and_spawn(j)
+
+                patch.setattr(service, 'spawn', arm_then_spawn)
+                with pytest.raises(OSError):
+                    nb.recover(store, dict(request_id=rid, action='fetch', recovery_id=attempt))
+
+        # FIRST cold restart with fresh session and fresh JobStore — must immediately index origin.
+        store.close()
+        job_store.close()
+        new_sid = _uid() + '-2'
+        new_jobs_root = root / 'v1' / 'jobs' / new_sid
+        new_jobs_root.mkdir(parents=True)
+        new_job_store = JobStore(new_jobs_root)
+        new_history = SimpleNamespace(
+            root=root, _root_final_path=_resolve_root_final_path(root), v1_dir=root / 'v1',
+            session_id=new_sid, hx=True,
+            job_dir=lambda s, jid: root / 'v1' / 'jobs' / s / jid,
+            on_job_settled=lambda job: None,
+        )
+        new_service = RealSpawnService()
+        new_service.history = new_history
+        new_service.store = new_job_store
+        cold = study_store.StudyStore(new_service)
+        new_service.studies = cold
+
+        assert not cold.invalid_requests and not cold.pending and not cold.recovering
+        assert rid in cold.ntop_pending
+        assert nb.capabilities(cold)['pending'] is True and rid in nb.capabilities(cold)['pending_request_ids']
+        inspected = nb.recover(cold, dict(request_id=rid, action='inspect'))
+        assert inspected['pending'] is True and inspected['code'] == 'download_pending'
+        assert inspected['job'] == prior and inspected['ack'] == prior_ack
+        assert cold.request(attempt)['error']['code'] == 'capacity'
+
+        # Immediately fetchable on FIRST restart with POST == 1.
+        monkeypatch.setattr(compute_settings, 'available_threads', lambda: 2)
+        monkeypatch.setattr(study_store, 'available_threads', lambda: 2)
+        final_attempt = _uid()
+        nb.bind(cold, dict(bind, session_id=new_sid, request_id=final_attempt))
+        with monkeypatch.context() as patch:
+            patch.setattr(new_service, 'spawn', lambda j: None)
+            rec_job = nb.recover(cold, dict(request_id=rid, action='fetch', recovery_id=final_attempt))['job']
+        cur = cold.by_job(rec_job)
+        cur_folder = cold.folder(cur)
+        original = runtime.lookup_request(rid).job_id
+        deadline = time.monotonic() + 5
+        while bridge.remote_status(remote.origin, original, token=token)['state'] != 'completed':
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        with ExitStack() as stack:
+            recovered_staged = nb._recover_run(
+                cold.root, cur_folder, cold.get(cur_folder / 'accepted.json'), remote, token,
+                lambda: False, lambda phase: None, stack, SimpleNamespace(),
+            )
+        assert recovered_staged['remote_job_id'] == original and recovered_staged['request_id'] == rid
+        assert posts == [rid]
+        cold.close()
+        new_job_store.close()
+
+
+@pytest.mark.parametrize('case', ['win_lock', 'read_once', 'read_persistent', 'tampered', 'non_transient_path'])
+def test_v4_01_r3_transient_audit_read_and_windows_sharing_lock(tmp_path, monkeypatch, case):
+    import ctypes
+    import os
+    import time
+    from concurrent.futures import Future
+    from contextlib import ExitStack
+    from dataclasses import asdict
+    from queue import Queue
+    from types import SimpleNamespace
+    from tm1.applications.protocol.framing import ProtocolError
+    from tm1.applications.worker import ntop_build as nb
+    from tm1.applications.worker.job_store import publish as publish_json
+    from tm1.applications.worker.study_protocol import CONTRACT
+
+    if case == 'win_lock' and os.name != 'nt':
+        pytest.skip('Windows sharing-lock test requires Windows')
+
+    store = _study_store(tmp_path, monkeypatch)
+    store.service.incoming = Queue()
+    plan, local, bundle, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    token = 'mock-' + _uid()
+    with _server(tmp_path, local, token, monkeypatch) as (remote, runtime):
+        check = build.check_environment(plan, remote, work_dir=tmp_path / 'test', token=token)
+        rid, jid = _uid(), _uid()
+        job = dict(request_id=rid, job_id=jid)
+        bind = dict(session_id=store.sid, generation=1, profile_id=plan.profile_id, mode='remote',
+                    profile_revision=1, origin=remote.origin, allow_tailscale_http=False)
+        task = dict(kind='ntop_build', mode='remote', profile_id=plan.profile_id,
+                    execution_sha256=check['execution_sha256'])
+        info = dict(plan=asdict(plan), checked=check, identity=nb.identity(bind))
+        r = dict(format=CONTRACT, session_id=store.sid, job=job, kind='ntop_build', state='submitted',
+                 study_id=None, attempt_id=None, revision=None, mode='remote', original_request_id=rid,
+                 error=None, progress=None, cpu_limit=1, last_seq=1, pause_requested=False, cancel_requested=False,
+                 profile_id=plan.profile_id, intent='a' * 64, settled=False, seq=1,
+                 ticket_sha256=nb.digest(dict(task=task, ntop=info)))
+        accepted = dict(r, task=task, ntop=info, software=store.software)
+        r['accepted_sha256'] = nb.digest(accepted)
+        store.save(r, exclusive=True)
+        store.active = job
+        store.jobs[jid] = rid
+        folder = store.folder(r)
+        folder.mkdir(parents=True)
+        store.put(folder / 'accepted.json', accepted, exclusive=True)
+        work = store.base / '_ntop' / rid / 'run'
+        expected_prov = bridge._sha256_file(bundle / 'provenance.json')
+        posts = []
+        post = bridge.remote_submit
+
+        def submit(*a, **kw):
+            posts.append(kw['request_id'])
+            return post(*a, **kw)
+
+        def progress(phase):
+            if phase == 'uploading':
+                nb._snapshot(store.root, work, dict(task=task, ntop=info, job=job, intent=r['intent']),
+                             expected_prov, None)
+
+        monkeypatch.setattr(bridge, 'remote_submit', submit)
+        staged = build.run_ntop_build(
+            plan, remote, bundle_dir=bundle, staging_dir=folder / 'out', work_dir=work,
+            expected_provenance_sha256=expected_prov, execution_sha256=check['execution_sha256'],
+            request_id=rid, job_id=jid, confirmed_transfer_sha256=check['transfer_sha256'],
+            token=token, progress=progress,
+        )
+        proj_path = folder / 'projection.json'
+        store.put(proj_path, staged, exclusive=True)
+        snap = dict(state='completed', last_seq=2, pause_requested=False, cancel_requested=False, latest={},
+                    outputs={}, summary=dict(projection=nb.digest(staged), export_sha256=expected_prov),
+                    error=None)
+        jobdir = store.service.history.job_dir(store.sid, jid)
+        jobdir.mkdir(parents=True)
+        publish_json(jobdir / 'terminal.json', snap)
+        fake_job = SimpleNamespace(job_id=jid, snapshot=lambda: snap)
+
+        if case == 'tampered':
+            mutated = dict(staged, content_sha256='0' * 64)
+            store.put(proj_path, mutated)
+
+        if case == 'non_transient_path':
+            r.update(state='settling', actions=[], progress=dict(phase='auditing'), seq=r['seq'] + 1)
+            store.save(r)
+            fut = Future()
+            fut.set_exception(ProtocolError(-32000, 'history.path_invalid', 'Symlink or reparse point rejected.'))
+            store.ntop_audited(job, snap, fut)
+        else:
+            lock_handle = None
+            real_read_text = Path.read_text
+            read_fails = [1 if case == 'read_once' else 5 if case == 'read_persistent' else 0]
+
+            def fail_read_text(self, *a, **kw):
+                if self == proj_path and read_fails[0] > 0:
+                    read_fails[0] -= 1
+                    raise OSError(5, 'transient read fault')
+                return real_read_text(self, *a, **kw)
+
+            with monkeypatch.context() as patch:
+                if case in ('read_once', 'read_persistent'):
+                    patch.setattr(Path, 'read_text', fail_read_text)
+                if case == 'win_lock':
+                    from ctypes import wintypes
+
+                    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+                    k32.CreateFileW.restype = wintypes.HANDLE
+                    k32.CreateFileW.argtypes = [
+                        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+                    ]
+                    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                    lock_handle = k32.CreateFileW(str(proj_path), 0x80000000, 0, None, 3, 0x80, None)
+                    assert lock_handle not in (0, -1, ctypes.c_void_p(-1).value)
+                try:
+                    store.settle(fake_job)
+                    kind, payload = store.service.incoming.get(timeout=15)
+                    assert kind == 'ntop_audited'
+                    cb_job, cb_snap, cb_future = payload
+                    assert cb_future.exception() is not None
+                finally:
+                    if lock_handle is not None:
+                        k32.CloseHandle(lock_handle)
+                        lock_handle = None
+                # For read_once / win_lock, fault is now cleared before callback runs; for read_persistent, still active.
+                if case == 'read_persistent':
+                    store.ntop_audited(cb_job, cb_snap, cb_future)
+            if case != 'read_persistent':
+                store.ntop_audited(cb_job, cb_snap, cb_future)
+
+        disk = store.request(rid)
+        if case in ('win_lock', 'read_once'):
+            assert disk['state'] == 'publishing' and disk['error'] is None and not disk['settled']
+            assert disk['staged']['remote_job_id'] == runtime.lookup_request(rid).job_id
+            assert store.active == job and rid in store.ntop_pending
+        elif case == 'read_persistent':
+            assert disk['state'] == 'failed' and disk['settled'] is True and 'staged' not in disk
+            assert disk['error']['code'] == 'io' and store.active is None and rid in store.ntop_pending
+            assert store.snapshot(disk)['error']['recovery_code'] == 'download_pending'
+            # After readability returns, user can safely fetch and re-verify the original job with POST == 1.
+            for reverse in (False, True):
+                store = _restart(store, reverse)
+                inspected = nb.recover(store, dict(request_id=rid, action='inspect'))
+                assert inspected['pending'] is True and inspected['code'] == 'download_pending'
+            attempt = _uid()
+            nb.bind(store, dict(bind, request_id=attempt))
+            rec_job = nb.recover(store, dict(request_id=rid, action='fetch', recovery_id=attempt))['job']
+            cur = store.by_job(rec_job)
+            cur_folder = store.folder(cur)
+            original = runtime.lookup_request(rid).job_id
+            deadline = time.monotonic() + 5
+            while bridge.remote_status(remote.origin, original, token=token)['state'] != 'completed':
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            with ExitStack() as stack:
+                recovered_staged = nb._recover_run(
+                    store.root, cur_folder, store.get(cur_folder / 'accepted.json'), remote, token,
+                    lambda: False, lambda phase: None, stack, SimpleNamespace(),
+                )
+            assert recovered_staged['remote_job_id'] == original and recovered_staged['request_id'] == rid
+        else:
+            assert disk['state'] == 'failed' and disk['settled'] is True and 'staged' not in disk
+            assert disk['error']['code'] == 'evidence_invalid' and store.active is None
+            assert rid not in store.ntop_pending
+            with pytest.raises(ProtocolError):
+                nb.recover(store, dict(request_id=rid, action='fetch', recovery_id=_uid()))
+        assert posts == [rid]
+        store.close()
+
+
+@pytest.mark.parametrize('scenario', ['audited', 'queued', 'lookup'])
+@pytest.mark.parametrize('stage', ['write', 'fsync', 'replace'])
+def test_v4_08_persistent_write_fault_across_restart_same_session_recovery(tmp_path, monkeypatch, scenario, stage):
+    import io
+    import os
+    import time
+    from concurrent.futures import Future
+    from contextlib import ExitStack
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    from tm1.applications.protocol.framing import ProtocolError
+    from tm1.applications.worker import ntop_build as nb
+    from tm1.applications.worker.job_store import publish as publish_json
+    from tm1.applications.worker.study_protocol import CONTRACT
+
+    store = _study_store(tmp_path, monkeypatch)
+    plan, local, bundle, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    token = 'mock-' + _uid()
+    with _server(tmp_path, local, token, monkeypatch) as (remote, runtime):
+        check = build.check_environment(plan, remote, work_dir=tmp_path / 'test', token=token)
+        rid, jid = _uid(), _uid()
+        job = dict(request_id=rid, job_id=jid)
+        bind = dict(session_id=store.sid, generation=1, profile_id=plan.profile_id, mode='remote',
+                    profile_revision=1, origin=remote.origin, allow_tailscale_http=False)
+        task = dict(kind='ntop_build', mode='remote', profile_id=plan.profile_id,
+                    execution_sha256=check['execution_sha256'])
+        info = dict(plan=asdict(plan), checked=check, identity=nb.identity(bind))
+        r = dict(format=CONTRACT, session_id=store.sid, job=job, kind='ntop_build', state='submitted',
+                 study_id=None, attempt_id=None, revision=None, mode='remote', original_request_id=rid,
+                 error=None, progress=None, cpu_limit=1, last_seq=1, pause_requested=False, cancel_requested=False,
+                 profile_id=plan.profile_id, intent='a' * 64, settled=False, seq=1,
+                 ticket_sha256=nb.digest(dict(task=task, ntop=info)))
+        accepted = dict(r, task=task, ntop=info, software=store.software)
+        r['accepted_sha256'] = nb.digest(accepted)
+        store.save(r, exclusive=True)
+        store.active = job
+        store.jobs[jid] = rid
+        folder = store.folder(r)
+        folder.mkdir(parents=True)
+        store.put(folder / 'accepted.json', accepted, exclusive=True)
+        work = store.base / '_ntop' / rid / 'run'
+        expected_prov = bridge._sha256_file(bundle / 'provenance.json')
+        posts = []
+        post, record = bridge.remote_submit, build._record
+
+        def submit(*a, **kw):
+            posts.append(kw['request_id'])
+            reply = post(*a, **kw)
+            if scenario == 'lookup':
+                raise ConnectionError('response lost')
+            return reply
+
+        def fail_queued(path, row, **kw):
+            if scenario == 'queued' and row['state'] in ('queued', 'running'):
+                raise OSError(28, 'disk full')
+            record(path, row, **kw)
+
+        def progress(phase):
+            if phase == 'uploading':
+                nb._snapshot(store.root, work, dict(task=task, ntop=info, job=job, intent=r['intent']),
+                             expected_prov, None)
+
+        monkeypatch.setattr(bridge, 'remote_submit', submit)
+        out = folder / 'out'
+        jobdir = store.service.history.job_dir(store.sid, jid)
+        jobdir.mkdir(parents=True)
+        if scenario == 'audited':
+            staged = build.run_ntop_build(
+                plan, remote, bundle_dir=bundle, staging_dir=out, work_dir=work,
+                expected_provenance_sha256=expected_prov, execution_sha256=check['execution_sha256'],
+                request_id=rid, job_id=jid, confirmed_transfer_sha256=check['transfer_sha256'],
+                token=token, progress=progress,
+            )
+            store.put(folder / 'projection.json', staged, exclusive=True)
+            snap = dict(state='completed', last_seq=2, pause_requested=False, cancel_requested=False, latest={},
+                        outputs={}, summary=dict(projection=nb.digest(staged), export_sha256=expected_prov),
+                        error=None)
+            publish_json(jobdir / 'terminal.json', snap)
+            r.update(state='settling', actions=[], progress=dict(phase='auditing'), seq=r['seq'] + 1)
+            store.save(r)
+            fut = Future()
+            fut.set_result(nb.verified_result(store, r, snap))
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(build, '_record', fail_queued)
+                with pytest.raises(build.BuildError) as exc:
+                    build.run_ntop_build(
+                        plan, remote, bundle_dir=bundle, staging_dir=out, work_dir=work,
+                        expected_provenance_sha256=expected_prov, execution_sha256=check['execution_sha256'],
+                        request_id=rid, job_id=jid, confirmed_transfer_sha256=check['transfer_sha256'],
+                        token=token, progress=progress,
+                    )
+            snap = dict(nb.failure(exc.value, None), last_seq=2, pause_requested=False,
+                        cancel_requested=False, latest={})
+            publish_json(jobdir / 'terminal.json', snap)
+
+        req_path = store.requests / (rid + '.json')
+        real_fsync, real_replace, real_open = os.fsync, os.replace, Path.open
+        # Fail BOTH saves in normal settle AND BOTH saves in first cold-start reconcile (4+ failures).
+        fault_active = [True]
+
+        def fail_fsync(fd):
+            if fault_active[0]:
+                raise OSError(28, 'persistent disk full on fsync')
+            return real_fsync(fd)
+
+        def fail_replace(src, dst):
+            if Path(dst) == req_path and fault_active[0]:
+                raise OSError(28, 'persistent disk full on replace')
+            return real_replace(src, dst)
+
+        def fail_open(self, mode='r', *a, **kw):
+            handle = real_open(self, mode, *a, **kw)
+            if self.parent == store.requests and self.name.startswith(f'.{rid}.json-') and 'x' in mode and fault_active[0]:
+                class BrokenWriter(io.RawIOBase):
+                    def write(self, data):
+                        raise OSError(28, 'persistent disk full on write')
+
+                    def close(self):
+                        handle.close()
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        handle.close()
+
+                return BrokenWriter()
+            return handle
+
+        fake_job = SimpleNamespace(job_id=jid, snapshot=lambda: snap)
+        with monkeypatch.context() as patch:
+            if stage == 'fsync':
+                patch.setattr(os, 'fsync', fail_fsync)
+            elif stage == 'replace':
+                patch.setattr(os, 'replace', fail_replace)
+            else:
+                patch.setattr(Path, 'open', fail_open)
+            with pytest.raises(OSError):
+                if scenario == 'audited':
+                    store.ntop_audited(job, snap, fut)
+                else:
+                    store.settle(fake_job)
+            # First cold restart while disk fault is STILL active.
+            store.close()
+            cold = type(store)(store.service)
+            assert not cold.invalid_requests
+            assert rid in cold.pending
+            # Inspect while still unwritable reports io, NOT evidence_invalid.
+            with pytest.raises(ProtocolError) as err:
+                nb.recover(cold, dict(request_id=rid, action='inspect'))
+            assert err.value.data['code'] == 'study.io'
+            assert not cold.invalid_requests and rid in cold.pending
+
+        # Disk becomes writable IN THE SAME SESSION — no second restart required!
+        inspected = nb.recover(cold, dict(request_id=rid, action='inspect'))
+        assert not cold.pending and not cold.invalid_requests and inspected['pending'] is True
+        if scenario == 'audited':
+            assert inspected['state'] == 'publishing' and inspected['code'] == 'publish_unknown'
+            assert cold.active == job
+            with pytest.raises(ProtocolError):
+                nb.recover(cold, dict(request_id=rid, action='fetch', recovery_id=_uid()))
+        else:
+            expected_rec = 'remote_unreachable' if scenario == 'queued' else 'submit_unknown'
+            assert inspected['code'] == expected_rec
+            original = runtime.lookup_request(rid).job_id
+            deadline = time.monotonic() + 5
+            while bridge.remote_status(remote.origin, original, token=token)['state'] != 'completed':
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            attempt = _uid()
+            nb.bind(cold, dict(bind, request_id=attempt))
+            rec_job = nb.recover(cold, dict(request_id=rid, action='fetch', recovery_id=attempt))['job']
+            cur = cold.by_job(rec_job)
+            cur_folder = cold.folder(cur)
+            with ExitStack() as stack:
+                recovered_staged = nb._recover_run(
+                    cold.root, cur_folder, cold.get(cur_folder / 'accepted.json'), remote, token,
+                    lambda: False, lambda phase: None, stack, SimpleNamespace(),
+                )
+            assert recovered_staged['remote_job_id'] == original and recovered_staged['request_id'] == rid
+        assert posts == [rid]
+        cold.close()
