@@ -430,3 +430,11 @@ def test_check_junit_runs_without_markdown_it(tmp_path):
     proc = subprocess.run([sys.executable, '-X', 'utf8', '-B', '-c', script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert 'JUnit OK: 5 passed' in proc.stdout
+
+
+def test_shared_notebook_contract_routes_to_worker_and_packaging():
+    for name in ('bridge.py', 'policy.json', 'build.py', 'probes.py', 'exe_trust.py'):
+        flags = classify_paths(['src/tm1/applications/ntop/' + name])
+        assert flags['backend'] and flags['worker_extra'] and flags['rust']
+    assert classify_paths(['engineering/scripts/generate_ntop_remote.py'])['backend']
+    assert classify_paths(['desktop/tests/verify_kit.py'])['rust']

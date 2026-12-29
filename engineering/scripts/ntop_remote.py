@@ -1,3 +1,5 @@
+# Generated from src/tm1/applications/ntop/bridge.py. Edit the source only.
+# Run python engineering/scripts/generate_ntop_remote.py to update this file.
 """Standalone HTTP bridge and CLI client for remote headless nTopCL builds.
 
 Uses only the Python standard library so a single file copy runs directly on a
@@ -6,12 +8,15 @@ Windows workstation hosting nTop Automate (`ntopcl.exe`) without installing tm1.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import csv
+import ctypes as ct
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import hmac
 from http import HTTPStatus
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import ipaddress
@@ -22,7 +27,12 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import select
 import shutil
+import signal
+import socket
+import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,7 +41,7 @@ import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
-from urllib.request import ProxyHandler, Request, build_opener, urlopen
+from urllib.request import HTTPHandler, HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import uuid
 import zipfile
 
@@ -47,9 +57,13 @@ def _utc_now() -> str:
 
 
 def _is_safe_filename(name: str, *, suffix: str = '') -> bool:
-    if not name or name in ('.', '..') or name.startswith('.') or '..' in name:
+    if not isinstance(name, str) or not name or name in ('.', '..') or name.startswith('.') or '..' in name:
         return False
     if any(ch in name for ch in '/\\:\x00\r\n\t'):
+        return False
+    if (name.endswith((' ', '.')) or any(ord(c) < 32 or c in '<>"|?*' for c in name)
+            or name.split('.')[0].rstrip().upper() in {'AUX', 'CON', 'PRN', 'NUL', 'CONIN$', 'CONOUT$'}
+            or re.fullmatch(r'(?i)(COM|LPT)[0-9¹²³]', name.split('.')[0].rstrip())):
         return False
     if suffix and not name.lower().endswith(suffix.lower()):
         return False
@@ -60,8 +74,8 @@ def _resolve_template(templates_dir: Path, name: str) -> Path:
     if not _is_safe_filename(name, suffix='.ntop'):
         raise ValueError(f'Invalid template name: {name!r}')
     root = templates_dir.resolve()
-    candidate = (root / name).resolve()
-    if candidate.parent != root or not candidate.is_file():
+    candidate = root / name
+    if not candidate.is_file() or not _ordinary(candidate):
         raise FileNotFoundError(f'Template not found: {name}')
     return candidate
 
@@ -109,7 +123,7 @@ def _list_templates(templates_dir: Path) -> list[dict[str, Any]]:
         return []
     rows: list[dict[str, Any]] = []
     for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if entry.is_file() and _is_safe_filename(entry.name, suffix='.ntop'):
+        if _ordinary(entry) and _is_safe_filename(entry.name, suffix='.ntop'):
             stat = entry.stat()
             rows.append({
                 'name': entry.name,
@@ -120,36 +134,31 @@ def _list_templates(templates_dir: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _extract_zip_safely(zip_bytes: bytes, dest_dir: Path, *, max_uncompressed_bytes: int) -> list[str]:
-    dest = dest_dir.resolve()
-    dest.mkdir(parents=True, exist_ok=True)
-    extracted: list[str] = []
-    total_size = 0
-    with zipfile.ZipFile(io.BytesIO(zip_bytes), 'r') as archive:
+def _extract_zip_safely(zip_bytes, dest_dir, *, max_uncompressed_bytes):
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    extracted = []
+    names = set()
+    total = 0
+    source = io.BytesIO(zip_bytes) if isinstance(zip_bytes, bytes) else zip_bytes
+    with zipfile.ZipFile(source, 'r') as archive:
+        if len(archive.infolist()) > 128:
+            raise ValueError('Too many ZIP entries')
         for info in archive.infolist():
-            if info.is_dir():
-                continue
-            rel = info.filename.replace('\\', '/')
-            if rel.startswith('/') or rel.startswith('../') or '/../' in f'/{rel}':
-                raise ValueError(f'Zip entry escapes target directory: {info.filename!r}')
-            if info.file_size < 0:
-                raise ValueError(f'Invalid zip entry size: {info.filename!r}')
-            target = (dest / rel).resolve()
-            if dest not in target.parents:
-                raise ValueError(f'Zip entry resolves outside target directory: {info.filename!r}')
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(info, 'r') as src, target.open('wb') as dst:
-                while True:
-                    chunk = src.read(1 << 20)
-                    if not chunk:
-                        break
-                    total_size += len(chunk)
-                    if total_size > max_uncompressed_bytes:
-                        raise ValueError(
-                            f'Uncompressed bundle exceeds limit of {max_uncompressed_bytes} bytes'
-                        )
-                    dst.write(chunk)
-            extracted.append(rel)
+            name = info.filename
+            total += info.file_size
+            if (not _is_safe_filename(name) or name != info.orig_filename or name.casefold() in names
+                    or info.file_size < 0 or info.file_size > DEFAULT_MAX_UPLOAD_BYTES
+                    or total > max_uncompressed_bytes or info.flag_bits & 1
+                    or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                    or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG)
+                    or info.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError('Invalid ZIP entry')
+            names.add(name.casefold())
+            with archive.open(info, 'r') as src, (dest_dir / name).open('xb') as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+                if dst.tell() != info.file_size:
+                    raise ValueError('Invalid ZIP size')
+            extracted.append(name)
     return sorted(extracted)
 
 
@@ -187,6 +196,18 @@ def _render_inputs_payload(
 ) -> dict[str, Any]:
     if not isinstance(raw_inputs, dict):
         raise ValueError('inputs must be a JSON object matching nTopCL -j schema')
+    for entry in raw_inputs.get('inputs', []):
+        if not isinstance(entry, dict):
+            raise ValueError('Invalid input')
+        value = entry.get('value')
+        if entry.get('type') == 'file_path' or isinstance(value, str) and ('{{' in value or any(c in value for c in '/\\:')):
+            if not isinstance(value, str):
+                raise ValueError('Invalid path')
+            prefix, _, name = value.partition('/')
+            if not _is_safe_filename(name) or prefix not in ('{{INPUT_DIR}}', '{{OUTPUT_DIR}}'):
+                raise ValueError('Invalid bound path')
+            if prefix == '{{INPUT_DIR}}' and not _ordinary(input_dir / name):
+                raise ValueError('Missing input')
     mapping = {
         '{{INPUT_DIR}}': str(input_dir.resolve()),
         '{{OUTPUT_DIR}}': str(output_dir.resolve()),
@@ -195,22 +216,341 @@ def _render_inputs_payload(
     return _substitute_placeholders(raw_inputs, mapping)
 
 
-def _kill_process_tree(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    if sys.platform == 'win32':
-        subprocess.run(
-            ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
-            capture_output=True,
-            check=False,
-        )
-    else:
-        proc.terminate()
+class Cancelled(RuntimeError):
+    """The caller stopped the operation."""
+
+
+def checkpoint(cancel=None):
+    if cancel is not None and cancel():
+        raise Cancelled('cancelled')
+
+
+@contextmanager
+def license_slot(lock, cancel=None):
+    while not lock.acquire(timeout=0.05):
+        checkpoint(cancel)
     try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
+        checkpoint(cancel)
+        yield
+    finally:
+        lock.release()
+
+
+def _child_env(cwd):
+    keep = {'SYSTEMROOT', 'WINDIR', 'HOMEDRIVE', 'HOMEPATH', 'USERPROFILE', 'PROGRAMDATA',
+            'APPDATA', 'LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'COMMONPROGRAMFILES'}
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    env['TEMP'] = env['TMP'] = str(cwd)
+    if os.name == 'nt':
+        env['PATH'] = os.path.join(os.environ['SystemRoot'], 'System32')
+    return env
+
+
+def _windows_process(argv, cwd, streams, timeout_s, cancel):
+    """Assign a suspended process to a private job before it can create children."""
+    import msvcrt
+
+    ptr, dword, word = ct.c_void_p, ct.c_uint32, ct.c_uint16
+    size, wide = ct.c_size_t, ct.c_wchar_p
+    api = ct.WinDLL('kernel32', use_last_error=True)
+
+    def call(name, result, types, *args):
+        fn = getattr(api, name)
+        fn.argtypes, fn.restype = types, result
+        return fn(*args)
+
+    def require(ok):
+        if not ok:
+            raise ct.WinError(ct.get_last_error())
+
+    class Startup(ct.Structure):
+        _fields_ = [
+            ('cb', dword), ('reserved', ptr), ('desktop', ptr), ('title', ptr),
+            ('position_size_chars_fill', dword * 7), ('flags', dword), ('show', word),
+            ('reserved_size', word), ('reserved_data', ptr),
+            ('stdin', ptr), ('stdout', ptr), ('stderr', ptr), ('attributes', ptr),
+        ]
+
+    class Process(ct.Structure):
+        _fields_ = [('process', ptr), ('thread', ptr), ('pid', dword), ('tid', dword)]
+
+    class BasicLimits(ct.Structure):
+        _fields_ = [('time', ct.c_int64 * 2), ('flags', dword), ('working_set', size * 2),
+                    ('active', dword), ('affinity', size), ('priority', dword), ('scheduling', dword)]
+
+    class Limits(ct.Structure):
+        _fields_ = [('basic', BasicLimits), ('io', ct.c_uint64 * 6), ('memory', size * 4)]
+
+    class Accounting(ct.Structure):
+        _fields_ = [('time', ct.c_int64 * 4), ('faults', dword), ('total', dword),
+                    ('active', dword), ('terminated', dword)]
+
+    with ExitStack() as stack:
+        def own(handle):
+            require(handle)
+            stack.callback(call, 'CloseHandle', dword, [ptr], handle)
+            return handle
+
+        job = own(call('CreateJobObjectW', ptr, [ptr, wide], None, None))
+        limits = Limits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        require(call('SetInformationJobObject', dword, [ptr, dword, ptr, dword],
+                     job, 9, ct.byref(limits), ct.sizeof(limits)))
+        length = size()
+        init_args = [ptr, dword, dword, ptr]
+        call('InitializeProcThreadAttributeList', dword, init_args, None, 1, 0, ct.byref(length))
+        require(length.value)
+        attributes = ct.create_string_buffer(length.value)
+        require(call('InitializeProcThreadAttributeList', dword, init_args,
+                     attributes, 1, 0, ct.byref(length)))
+        stack.callback(call, 'DeleteProcThreadAttributeList', None, [ptr], attributes)
+        handles = (ptr * 3)(*(msvcrt.get_osfhandle(f.fileno()) for f in streams))
+        startup = Startup()
+        startup.cb = ct.sizeof(startup)
+        startup.flags = 0x100  # STARTF_USESTDHANDLES
+        startup.stdin, startup.stdout, startup.stderr = handles
+        startup.attributes = ct.addressof(attributes)
+        require(call('UpdateProcThreadAttribute', dword, [ptr, dword, size, ptr, size, ptr, ptr],
+                     attributes, 0, 0x20002, handles, ct.sizeof(handles), None, None))
+        proc = Process()
+        env = _child_env(cwd)
+        block = ct.create_unicode_buffer(''.join(f'{k}={env[k]}\0' for k in sorted(env, key=str.upper)) + '\0')
+        command = ct.create_unicode_buffer(subprocess.list2cmdline(argv))
+        # CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+        flags = 0x4 | 0x08000000 | 0x80000 | 0x400
+        try:
+            for h in handles:
+                os.set_handle_inheritable(h, True)
+            require(call('CreateProcessW', dword, [wide, wide, ptr, ptr, dword, dword, ptr, wide, ptr, ptr],
+                         argv[0], command, None, None, True, flags, block, str(cwd),
+                         ct.byref(startup), ct.byref(proc)))
+        finally:
+            for f in streams:
+                f.close()
+        process, thread = own(proc.process), own(proc.thread)
+        if not call('AssignProcessToJobObject', dword, [ptr, ptr], job, process):
+            error = ct.WinError(ct.get_last_error())
+            require(call('TerminateProcess', dword, [ptr, dword], process, 1))
+            require(call('WaitForSingleObject', dword, [ptr, dword], process, 5000) == 0)
+            raise error
+        try:
+            checkpoint(cancel)
+            require(call('ResumeThread', dword, [ptr], thread) == 1)
+            end = time.monotonic() + timeout_s
+            while True:
+                checkpoint(cancel)
+                status = call('WaitForSingleObject', dword, [ptr, dword], process, 50)
+                if status == 0:
+                    code = dword()
+                    require(call('GetExitCodeProcess', dword, [ptr, ptr], process, ct.byref(code)))
+                    return code.value
+                require(status == 258)
+                if time.monotonic() >= end:
+                    raise TimeoutError('build_timeout')
+        finally:
+            # ActiveProcesses can reach zero before the last process handle signals.
+            # Pin the current membership before termination and wait for both conditions.
+            capacity = 32
+            handles_to_wait = [process]
+            try:
+                while True:
+                    ids = ct.create_string_buffer(8 + capacity * ct.sizeof(size))
+                    if call('QueryInformationJobObject', dword, [ptr, dword, ptr, dword, ptr],
+                            job, 3, ids, len(ids), None):
+                        break
+                    require(ct.get_last_error() == 234 and capacity < (1 << 20))
+                    capacity *= 2
+                count = dword.from_buffer(ids, 4).value
+                for pid in (size * count).from_buffer(ids, 8):
+                    if pid == proc.pid:
+                        continue
+                    child = call('OpenProcess', ptr, [dword, dword, dword], 0x101000, False, pid)
+                    if not child and ct.get_last_error() == 87:
+                        continue
+                    own(child)
+                    member = dword()
+                    require(call('IsProcessInJob', dword, [ptr, ptr, ptr], child, job, ct.byref(member)))
+                    if member.value:
+                        handles_to_wait.append(child)
+            finally:
+                require(call('TerminateJobObject', dword, [ptr, dword], job, 1))
+            end = time.monotonic() + 10
+            for h in handles_to_wait:
+                timeout = max(0, int((end - time.monotonic()) * 1000))
+                if call('WaitForSingleObject', dword, [ptr, dword], h, timeout) != 0:
+                    raise RuntimeError('cancel_unknown')
+            info = Accounting()
+            while True:
+                require(call('QueryInformationJobObject', dword, [ptr, dword, ptr, dword, ptr],
+                             job, 1, ct.byref(info), ct.sizeof(info), None))
+                if info.active == 0:
+                    break
+                if time.monotonic() >= end:
+                    raise RuntimeError('cancel_unknown')
+                time.sleep(0.01)
+
+
+def _posix_process(argv, cwd, streams, timeout_s, cancel):
+    with subprocess.Popen(argv, cwd=cwd, stdin=streams[0], stdout=streams[1], stderr=streams[2],
+                          start_new_session=True, env=_child_env(cwd)) as proc:
+        try:
+            end = time.monotonic() + timeout_s
+            while proc.poll() is None:
+                checkpoint(cancel)
+                if time.monotonic() >= end:
+                    raise TimeoutError('build_timeout')
+                time.sleep(0.05)
+            return proc.returncode
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def _run_process(argv, cwd, *, timeout_s, cancel=None):
+    """Drain both pipes to EOF. Keep at most 64 KiB per pipe."""
+    checkpoint(cancel)
+    argv = [str(arg) for arg in argv]
+    if not Path(argv[0]).is_absolute() or any('\0' in arg for arg in argv):
+        raise ValueError('engine_unavailable')
+    limit = 65536
+    captured = [bytearray(), bytearray()]
+    over_limit = threading.Event()
+    threads = []
+
+    def drain(fd, dest):
+        with os.fdopen(fd, 'rb', buffering=0) as pipe:
+            while chunk := pipe.read(16384):
+                if len(dest) + len(chunk) > limit:
+                    over_limit.set()
+                dest.extend(chunk[:limit - len(dest)])
+
+    try:
+        with ExitStack() as stack:
+            streams = [stack.enter_context(open(os.devnull, 'rb'))]
+            for buf in captured:
+                reader, writer = os.pipe()
+                streams.append(stack.enter_context(os.fdopen(writer, 'wb', buffering=0)))
+                worker = threading.Thread(target=drain, args=(reader, buf), daemon=True)
+                worker.start()
+                threads.append(worker)
+            runner = _windows_process if os.name == 'nt' else _posix_process
+            code = runner(argv, cwd, streams, timeout_s, cancel)
+    finally:
+        for worker in threads:
+            worker.join(10)
+            if worker.is_alive():
+                raise RuntimeError('cancel_unknown')
+    if over_limit.is_set() and argv[-1] == '--version':
+        raise ValueError('engine_unavailable')
+    return code, *(bytes(buf) for buf in captured)
+
+
+def engine_version(argv, cwd, *, cancel=None):
+    code, out, err = _run_process([*argv, '--version'], cwd, timeout_s=10, cancel=cancel)
+    if code != 0 or len(out) + len(err) > 65536:
+        raise ValueError('engine_unavailable')
+    return (out or err).decode('utf-8').strip()
+
+
+def _ordinary(path, *, directory=False):
+    info = path.lstat()
+    return (not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            and (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1))
+
+
+def read_json(data):
+    """Reject duplicate keys and nonfinite JSON numbers."""
+    def unique(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError('Duplicate JSON key')
+            result[key] = value
+        return result
+
+    def number(text):
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError('Non-finite JSON value')
+        return value
+
+    return json.loads(data.decode('utf-8') if isinstance(data, bytes) else data,
+                      object_pairs_hook=unique, parse_float=number, parse_constant=number)
+
+
+def _bounded_json(path, limit=1 << 20):
+    if not _ordinary(path) or not 0 < path.stat().st_size <= limit:
+        raise ValueError('output_invalid')
+    with path.open('rb') as src:
+        raw = src.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('output_invalid')
+    return read_json(raw)
+
+
+def snapshot_template(source, target, *, expected_sha256='', expected_bytes=None):
+    if not _ordinary(source) or (expected_bytes is not None and source.stat().st_size != expected_bytes):
+        raise ValueError('template_mismatch')
+    with source.open('rb') as src, target.open('xb') as dst:
+        shutil.copyfileobj(src, dst, 1 << 20)
+    digest = _sha256_file(target)
+    if (not target.stat().st_size or digest != _sha256_file(source)
+            or (expected_sha256 and digest != expected_sha256)
+            or (expected_bytes is not None and target.stat().st_size != expected_bytes)):
+        raise ValueError('template_mismatch')
+    return digest
+
+
+def inspect_schema(argv, template, work_dir, *, expected_sha256='', expected_bytes=None, cancel=None):
+    with tempfile.TemporaryDirectory(prefix='schema-', dir=work_dir) as tmp:
+        directory = Path(tmp)
+        snapshot = directory / template.name
+        digest = snapshot_template(template, snapshot, expected_sha256=expected_sha256, expected_bytes=expected_bytes)
+        code, _, _ = _run_process([*argv, '-v', '2', '-t', snapshot], directory, timeout_s=120, cancel=cancel)
+        if _sha256_file(snapshot) != digest:
+            raise ValueError('template_mismatch')
+        return {
+            'protocol': PROTOCOL_VERSION, 'template': template.name, 'template_sha256': digest,
+            'exit_code': code, 'log': '',
+            'input_template': _bounded_json(directory / 'input_template.json') if not code else None,
+            'output_template': _bounded_json(directory / 'output_template.json') if not code else None,
+        }
+
+
+def collect_manifest(directory):
+    files = []
+    for path in sorted(directory.iterdir(), key=lambda p: p.name):
+        if not _ordinary(path) or not _is_safe_filename(path.name):
+            raise ValueError('output_invalid')
+        files.append({'name': path.name, 'bytes': path.stat().st_size, 'sha256': _sha256_file(path)})
+    return files
+
+
+def execute_notebook(argv, job_dir, template_name, template_sha256, *, save_notebook=True,
+                     timeout_s=DEFAULT_TIMEOUT_S, cancel=None):
+    """Run a private snapshot. The input document and output directory must be fresh."""
+    checkpoint(cancel)
+    outputs = job_dir / 'outputs'
+    source = job_dir / 'template_snapshot.ntop'
+    if (not _is_safe_filename(template_name, suffix='.ntop') or not _ordinary(source)
+            or _sha256_file(source) != template_sha256 or not _ordinary(outputs, directory=True)
+            or any(outputs.iterdir()) or not _ordinary(job_dir / 'input.json')):
+        raise ValueError('output_invalid')
+    notebook = source
+    if save_notebook:
+        notebook = outputs / template_name
+        snapshot_template(source, notebook, expected_sha256=template_sha256)
+    cmd = [*argv, '-v', '2', '-j', job_dir / 'input.json', '-o', outputs / 'output.json']
+    if save_notebook:
+        cmd.append('-s')
+    code, out, err = _run_process([*cmd, notebook], job_dir, timeout_s=timeout_s, cancel=cancel)
+    checkpoint(cancel)
+    if not code and save_notebook and (
+            not _ordinary(notebook) or not notebook.stat().st_size or _sha256_file(notebook) == template_sha256):
+        raise ValueError('output_invalid')
+    return code, out[:65536], err[:65536]
 
 
 @dataclass
@@ -232,7 +572,8 @@ class JobRecord:
     output_json: Any = None
     log_tail: str = ''
     cancel_requested: bool = False
-    process: subprocess.Popen[str] | None = None
+    request_id: str = ''
+    manifest_digest: str = ''
 
     def public_view(self) -> dict[str, Any]:
         outputs_dir = self.job_dir / 'outputs'
@@ -240,6 +581,7 @@ class JobRecord:
         return {
             'protocol': PROTOCOL_VERSION,
             'job_id': self.job_id,
+            **({'request_id': self.request_id, 'manifest_digest': self.manifest_digest} if self.request_id else {}),
             'template': self.template,
             'template_sha256': self.template_sha256,
             'save_notebook': self.save_notebook,
@@ -257,6 +599,18 @@ class JobRecord:
         }
 
 
+def request_digest(manifest, inputs, stage, template, digest, save=True, artifact=False):
+    return _canonical_json_sha256([sorted(manifest, key=lambda item: item['name']), _canonical_json_sha256(inputs),
+                                   stage, template, digest, save, artifact])
+
+
+class RequestConflict(ValueError):
+    pass
+
+
+_JOB_ID = re.compile(r'[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}')
+
+
 class BridgeRuntime:
     """Single-worker queue executing headless nTopCL builds on a workstation."""
 
@@ -272,9 +626,8 @@ class BridgeRuntime:
         keep_jobs: int = DEFAULT_KEEP_JOBS,
         extra_ntop_args: list[str] | None = None,
     ) -> None:
-        if not token or len(token) < 8:
-            raise ValueError('A shared bearer token of at least 8 characters is required')
-        self.ntopcl_exe = ntopcl_exe
+        _check_token(token)
+        self.ntopcl_exe = shutil.which(ntopcl_exe) or ntopcl_exe
         self.templates_dir = templates_dir.resolve()
         self.work_dir = work_dir.resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -287,44 +640,32 @@ class BridgeRuntime:
         self._ntop_lock = threading.Lock()
         self._jobs: dict[str, JobRecord] = {}
         self._order: list[str] = []
-        self._cached_version: str | None = None
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._worker = threading.Thread(target=self._run_loop, name='ntop-bridge-worker', daemon=True)
         self._worker.start()
 
     def close(self) -> None:
+        with self._lock:
+            for rec in self._jobs.values():
+                self._cancel_locked(rec)
         self._queue.put(None)
-        self._worker.join(timeout=5)
+        self._worker.join(timeout=15)
 
     def check_token(self, auth_header: str | None) -> bool:
         if not auth_header or not auth_header.startswith('Bearer '):
             return False
         provided = auth_header[7:].strip()
-        return hmac.compare_digest(provided, self.token)
+        return provided.isascii() and hmac.compare_digest(provided, self.token)
 
-    def ntopcl_version(self) -> str:
-        if self._cached_version is not None:
-            return self._cached_version
+    def ntopcl_version(self, cancel=None) -> str:
         try:
-            proc = subprocess.run(
-                [self.ntopcl_exe, *self.extra_ntop_args, '--version'],
-                capture_output=True,
-                text=True,
-                encoding='utf-8',
-                errors='replace',
-                timeout=10,
-                check=False,
-            )
-            out = (proc.stdout or proc.stderr or '').strip()
-            version = out.splitlines()[-1] if out else f'exit {proc.returncode}'
-        except OSError as exc:
-            version = f'unavailable: {exc}'
-        except subprocess.TimeoutExpired:
-            version = 'timeout'
-        self._cached_version = version
+            with license_slot(self._ntop_lock, cancel):
+                version = engine_version([self.ntopcl_exe, *self.extra_ntop_args], self.work_dir, cancel=cancel)
+        except (OSError, RuntimeError, ValueError):
+            version = 'unavailable'
         return version
 
-    def health(self) -> dict[str, Any]:
+    def health(self, cancel=None) -> dict[str, Any]:
         with self._lock:
             states = {'queued': 0, 'running': 0, 'completed': 0, 'failed': 0, 'cancelled': 0}
             for rec in self._jobs.values():
@@ -333,52 +674,122 @@ class BridgeRuntime:
         return {
             'protocol': PROTOCOL_VERSION,
             'status': 'ok',
+            'capabilities': ['request_lookup_v1'],
             'time_utc': _utc_now(),
-            'ntopcl_version': self.ntopcl_version(),
+            'ntopcl_version': self.ntopcl_version(cancel),
             'templates_count': len(_list_templates(self.templates_dir)),
             'jobs': states,
         }
 
-    def inspect_template_schema(self, template_name: str) -> dict[str, Any]:
+    def inspect_template_schema(self, template_name: str, *, cancel=None) -> dict[str, Any]:
         tpl_path = _resolve_template(self.templates_dir, template_name)
-        with self._ntop_lock, tempfile.TemporaryDirectory(prefix='ntop-schema-', dir=self.work_dir) as tmp:
-            tmp_dir = Path(tmp)
-            snapshot = tmp_dir / tpl_path.name
-            shutil.copy2(tpl_path, snapshot)
-            tpl_sha = _sha256_file(snapshot)
-            cmd = [self.ntopcl_exe, *self.extra_ntop_args, '-v', '2', '-t', str(snapshot)]
-            proc = subprocess.run(
-                cmd,
-                cwd=tmp_dir,
-                capture_output=True,
-                text=True,
-                encoding='utf-8',
-                errors='replace',
-                timeout=min(120, self.timeout_s),
-                check=False,
-            )
-            in_path = tmp_dir / 'input_template.json'
-            out_path = tmp_dir / 'output_template.json'
-            return {
-                'protocol': PROTOCOL_VERSION,
-                'template': template_name,
-                'template_sha256': tpl_sha,
-                'exit_code': proc.returncode,
-                'input_template': json.loads(in_path.read_text(encoding='utf-8')) if in_path.is_file() else None,
-                'output_template': json.loads(out_path.read_text(encoding='utf-8')) if out_path.is_file() else None,
-                'log': ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-8000:],
-            }
+        with license_slot(self._ntop_lock, cancel):
+            return inspect_schema([self.ntopcl_exe, *self.extra_ntop_args], tpl_path, self.work_dir, cancel=cancel)
+
+    def _request_path(self, request_id):
+        if str(uuid.UUID(request_id, version=4)) != request_id:
+            raise ValueError('Invalid request id')
+        return self.work_dir / f'request-{request_id}.json'
+
+    def _persist(self, rec, *, create=False):
+        if not rec.request_id:
+            return
+        path = self._request_path(rec.request_id)
+        row = {
+            'request_id': rec.request_id, 'manifest_digest': rec.manifest_digest,
+            'job_id': rec.job_id, 'template': rec.template, 'template_sha256': rec.template_sha256,
+            'save_notebook': rec.save_notebook, 'state': rec.state, 'created_utc': rec.created_utc,
+            'started_utc': rec.started_utc, 'finished_utc': rec.finished_utc, 'exit_code': rec.exit_code,
+            'cancel_requested': rec.cancel_requested, 'output_files': rec.output_files,
+        }
+        tmp = path.with_suffix(f'.{uuid.uuid4().hex}.tmp')
+        with tmp.open('x', encoding='utf-8') as stream:
+            json.dump(row, stream, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if create:
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                raise RequestConflict('request_conflict') from None
+            finally:
+                tmp.unlink()
+        else:
+            os.replace(tmp, path)
+
+    def _lookup_locked(self, request_id):
+        path = self._request_path(request_id)
+        if not path.is_file():
+            return None
+        row = _bounded_json(path)
+        job_id = row['job_id']
+        if job_id in self._jobs:
+            return self._jobs[job_id]
+        if job_id and not _JOB_ID.fullmatch(job_id):
+            raise ValueError('Invalid job id')
+        rec = JobRecord(**row)
+        if job_id:
+            rec.job_dir = self.work_dir / f'job-{job_id}'
+            if rec.state in ('queued', 'running'):
+                rec.state = 'interrupted'
+                self._persist(rec)
+            if rec.state == 'completed' and (rec.job_dir / 'outputs/output.json').is_file():
+                rec.output_json = _bounded_json(rec.job_dir / 'outputs/output.json')
+            self._jobs[job_id] = rec
+            self._order.append(job_id)
+        return rec
+
+    def lookup_request(self, request_id, *, cancel=False):
+        with self._lock:
+            rec = self._lookup_locked(request_id)
+            if cancel:
+                if rec is None:
+                    rec = JobRecord('', '', False, state='cancelled', request_id=request_id,
+                                    cancel_requested=True, finished_utc=_utc_now())
+                    self._persist(rec, create=True)
+                else:
+                    self._cancel_locked(rec)
+            return rec
+
+    def _cancel_locked(self, rec):
+        if rec.state in ('queued', 'running'):
+            rec.cancel_requested = True
+            if rec.state == 'queued':
+                rec.state = 'cancelled'
+                rec.finished_utc = _utc_now()
+                rec.error = 'Cancelled before execution'
+            self._persist(rec)
+        return rec
+
+    def _register(self, rec):
+        with self._lock:
+            if rec.request_id:
+                previous = self._lookup_locked(rec.request_id)
+                if previous is not None:
+                    if previous.manifest_digest != rec.manifest_digest:
+                        raise RequestConflict('request_conflict')
+                    return previous
+                self._persist(rec, create=True)
+            self._jobs[rec.job_id] = rec
+            self._order.append(rec.job_id)
+            self._prune_old_jobs_locked()
+            self._queue.put(rec.job_id)
+            return rec
 
     def submit_job(
         self,
         *,
         template_name: str,
         inputs_payload: dict[str, Any],
-        bundle_zip_bytes: bytes | None,
+        bundle_zip_bytes,
         save_notebook: bool = False,
         build_artifact: bool = True,
         expected_template_sha256: str = '',
+        request_id: str = '',
+        stage: str = '',
     ) -> JobRecord:
+        if request_id:
+            self._request_path(request_id)
         tpl_path = _resolve_template(self.templates_dir, template_name)
         if expected_template_sha256 and not _is_sha256_hex(expected_template_sha256.lower()):
             raise ValueError(f'Invalid expected_template_sha256: {expected_template_sha256!r}')
@@ -392,8 +803,7 @@ class BridgeRuntime:
         try:
             # Snapshot the exact template bytes at submission time and bind its digest.
             snapshot_path = job_dir / 'template_snapshot.ntop'
-            shutil.copy2(tpl_path, snapshot_path)
-            tpl_sha = _sha256_file(snapshot_path)
+            tpl_sha = snapshot_template(tpl_path, snapshot_path)
             if expected_template_sha256 and not hmac.compare_digest(tpl_sha, expected_template_sha256.lower()):
                 raise ValueError(
                     f'Template {template_name!r} sha256 {tpl_sha} does not match expected {expected_template_sha256}'
@@ -404,6 +814,12 @@ class BridgeRuntime:
                     input_dir,
                     max_uncompressed_bytes=self.max_upload_bytes * 2,
                 )
+            manifest = [m for m in collect_manifest(input_dir) if m['name'] != '_bridge_inputs.json']
+            if stage in VOLUME_ORDER:
+                names = {m['name'] for m in manifest}
+                if (names not in (set(_V2_BASE_NAMES) | {'job_probes.csv'}, set(_V2_IMPLICIT_NAMES) | {'job_probes.csv'})
+                        or not request_id or not save_notebook or not expected_template_sha256 or build_artifact):
+                    raise ValueError('Invalid notebook submission')
             rendered_inputs = _render_inputs_payload(
                 inputs_payload,
                 input_dir=input_dir,
@@ -425,13 +841,18 @@ class BridgeRuntime:
             save_notebook=bool(save_notebook),
             job_dir=job_dir,
             build_artifact=bool(build_artifact),
+            request_id=request_id,
+            manifest_digest=request_digest(manifest, inputs_payload, stage, template_name, tpl_sha,
+                                           save_notebook, build_artifact) if request_id else '',
         )
-        with self._lock:
-            self._jobs[job_id] = record
-            self._order.append(job_id)
-            self._prune_old_jobs_locked()
-        self._queue.put(job_id)
-        return record
+        try:
+            result = self._register(record)
+        except Exception:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
+        if result is not record:
+            shutil.rmtree(job_dir, ignore_errors=True)
+        return result
 
     def get_job(self, job_id: str) -> JobRecord | None:
         with self._lock:
@@ -442,17 +863,7 @@ class BridgeRuntime:
             rec = self._jobs.get(job_id)
             if rec is None:
                 return None
-            if rec.state in ('completed', 'failed', 'cancelled'):
-                return rec
-            rec.cancel_requested = True
-            proc = rec.process
-            if rec.state == 'queued':
-                rec.state = 'cancelled'
-                rec.finished_utc = _utc_now()
-                rec.error = 'Cancelled before execution'
-        if proc is not None:
-            _kill_process_tree(proc)
-        return rec
+            return self._cancel_locked(rec)
 
     def _prune_old_jobs_locked(self) -> None:
         finished = [
@@ -473,7 +884,11 @@ class BridgeRuntime:
             job_id = self._queue.get()
             if job_id is None:
                 return
-            self._execute_job(job_id)
+            try:
+                self._execute_job(job_id)
+            except OSError:
+                # A durable submission still blocks replay if the terminal write fails.
+                continue
 
     def _execute_job(self, job_id: str) -> None:
         with self._lock:
@@ -482,88 +897,37 @@ class BridgeRuntime:
                 return
             rec.state = 'running'
             rec.started_utc = _utc_now()
+            try:
+                self._persist(rec)
+            except OSError:
+                rec.state = 'failed'
+                rec.error = 'persistence_failed'
+                return
 
         job_dir = rec.job_dir
         output_dir = job_dir / 'outputs'
-        input_json_path = job_dir / 'input.json'
         output_json_path = output_dir / 'output.json'
-        log_path = output_dir / 'ntopcl.log'
-
         try:
-            snapshot_path = job_dir / 'template_snapshot.ntop'
-            if not snapshot_path.is_file():
-                raise FileNotFoundError('Job template snapshot is missing')
-            actual_sha = _sha256_file(snapshot_path)
-            if not hmac.compare_digest(actual_sha, rec.template_sha256):
-                raise RuntimeError(
-                    f'Template snapshot digest changed before execution ({actual_sha} != {rec.template_sha256})'
+            def cancelled():
+                return rec.cancel_requested
+
+            with license_slot(self._ntop_lock, cancelled):
+                exit_code, out, err = execute_notebook(
+                    [self.ntopcl_exe, *self.extra_ntop_args], job_dir, rec.template, rec.template_sha256,
+                    save_notebook=rec.save_notebook, timeout_s=self.timeout_s, cancel=cancelled,
                 )
-            run_notebook = snapshot_path
-            if rec.save_notebook:
-                run_notebook = output_dir / rec.template
-                shutil.copy2(snapshot_path, run_notebook)
-
-            cmd = [
-                self.ntopcl_exe,
-                *self.extra_ntop_args,
-                '-v',
-                '2',
-                '-j',
-                str(input_json_path),
-                '-o',
-                str(output_json_path),
-            ]
-            if rec.save_notebook:
-                cmd.append('-s')
-            cmd.append(str(run_notebook))
-
-            with self._ntop_lock, log_path.open('w', encoding='utf-8', errors='replace') as log_stream:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=job_dir,
-                    stdout=log_stream,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding='utf-8',
-                    errors='replace',
-                )
-                with self._lock:
-                    rec.process = proc
-                    if rec.cancel_requested:
-                        _kill_process_tree(proc)
-
-                timed_out = False
-                try:
-                    exit_code = proc.wait(timeout=self.timeout_s)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    _kill_process_tree(proc)
-                    exit_code = -1
-
-            log_text = log_path.read_text(encoding='utf-8', errors='replace') if log_path.is_file() else ''
-            parsed_out: Any = None
-            if output_json_path.is_file():
-                try:
-                    parsed_out = json.loads(output_json_path.read_text(encoding='utf-8'))
-                except ValueError:
-                    parsed_out = None
-
-            out_files = [
-                {
-                    'name': p.relative_to(output_dir).as_posix(),
-                    'bytes': p.stat().st_size,
-                    'sha256': _sha256_file(p),
-                }
-                for p in sorted(output_dir.rglob('*'))
-                if p.is_file()
-            ]
+            log_text = '' if rec.request_id else (out + err).decode('utf-8', 'replace').replace(self.token, '[redacted]')
+            if not rec.request_id:
+                with (output_dir / 'ntopcl.log').open('x', encoding='utf-8') as log:
+                    log.write(log_text)
+            parsed_out = _bounded_json(output_json_path) if output_json_path.is_file() else None
+            out_files = collect_manifest(output_dir)
             artifact_path: Path | None = None
             if rec.build_artifact:
                 artifact_path = job_dir / 'artifact.zip'
                 artifact_path.write_bytes(_zip_directory(output_dir))
 
             with self._lock:
-                rec.process = None
                 rec.exit_code = exit_code
                 rec.output_files = out_files
                 rec.output_json = parsed_out
@@ -573,27 +937,29 @@ class BridgeRuntime:
                 if rec.cancel_requested:
                     rec.state = 'cancelled'
                     rec.error = 'Cancelled during execution'
-                elif timed_out:
-                    rec.state = 'failed'
-                    rec.error = f'nTopCL exceeded timeout ({self.timeout_s}s)'
                 elif exit_code == 0:
                     rec.state = 'completed'
                 else:
                     rec.state = 'failed'
                     rec.error = f'nTopCL exited with code {exit_code}'
+                self._persist(rec)
                 self._prune_old_jobs_locked()
         except Exception as exc:
             with self._lock:
-                rec.process = None
-                rec.state = 'failed'
-                rec.error = str(exc)
+                rec.state = 'cancelled' if isinstance(exc, Cancelled) else 'failed'
+                rec.error = 'build_timeout' if isinstance(exc, TimeoutError) else rec.state
                 rec.finished_utc = _utc_now()
+                self._persist(rec)
                 self._prune_old_jobs_locked()
 
 
 class _BridgeHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # A disconnected client cannot receive an error. Never print request data.
+        sys.stderr.write('Bridge request failed.\n')
 
     def __init__(self, server_address: tuple[str, int], runtime: BridgeRuntime) -> None:
         self.runtime = runtime
@@ -604,7 +970,14 @@ class _BridgeHandler(BaseHTTPRequestHandler):
     server: _BridgeHTTPServer
 
     def log_message(self, format: str, *args: Any) -> None:
-        sys.stderr.write(f'[{_utc_now()}] {self.address_string()} - {format % args}\n')
+        pass
+
+    def _disconnected(self):
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         body = (json.dumps(payload, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
@@ -615,12 +988,12 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _require_auth(self) -> bool:
-        if not self.server.runtime.check_token(self.headers.get('Authorization')):
+        if len(self.headers.get_all('Authorization', [])) != 1 or not self.server.runtime.check_token(self.headers.get('Authorization')):
             self._send_json(HTTPStatus.UNAUTHORIZED, {'error': 'Unauthorized'})
             return False
         return True
 
-    def _read_body(self) -> bytes | None:
+    def _read_body(self):
         raw_len = self.headers.get('Content-Length')
         if raw_len is None:
             self._send_json(HTTPStatus.LENGTH_REQUIRED, {'error': 'Content-Length header is required'})
@@ -636,18 +1009,47 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                 {'error': f'Body exceeds limit ({self.server.runtime.max_upload_bytes} bytes)'},
             )
             return None
-        return self.rfile.read(length) if length else b''
+        if self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length')) != 1:
+            self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Invalid body framing'})
+            return None
+        body = tempfile.TemporaryFile(dir=self.server.runtime.work_dir)
+        try:
+            while length:
+                chunk = self.rfile.read(min(length, 1 << 20))
+                if not chunk:
+                    raise ConnectionError('Incomplete body')
+                length -= len(chunk)
+                body.write(chunk)
+            body.seek(0)
+            return body
+        except Exception:
+            body.close()
+            raise
+
+    def _request(self, request_id, *, cancel=False):
+        try:
+            rec = self.server.runtime.lookup_request(request_id, cancel=cancel)
+        except (ValueError, OSError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Invalid request'})
+            return
+        if rec is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Unknown request'})
+            return
+        self._send_json(HTTPStatus.OK, rec.public_view())
 
     def do_GET(self) -> None:
         parts = urlsplit(self.path)
         segments = [unquote(seg) for seg in parts.path.strip('/').split('/') if seg]
 
         if segments == ['health']:
-            self._send_json(HTTPStatus.OK, self.server.runtime.health())
+            self._send_json(HTTPStatus.OK, self.server.runtime.health(self._disconnected))
             return
 
         if not self._require_auth():
             return
+
+        if len(segments) == 3 and segments[:2] == ['v1', 'requests']:
+            return self._request(segments[2])
 
         if segments == ['v1', 'templates']:
             self._send_json(
@@ -661,12 +1063,12 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 
         if len(segments) == 4 and segments[:2] == ['v1', 'templates'] and segments[3] == 'schema':
             try:
-                schema = self.server.runtime.inspect_template_schema(segments[2])
-            except (ValueError, FileNotFoundError) as exc:
-                self._send_json(HTTPStatus.NOT_FOUND, {'error': str(exc)})
+                schema = self.server.runtime.inspect_template_schema(segments[2], cancel=self._disconnected)
+            except (ValueError, FileNotFoundError):
+                self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Not found'})
                 return
-            except Exception as exc:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {'error': str(exc)})
+            except Exception:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {'error': 'Schema failed'})
                 return
             self._send_json(HTTPStatus.OK, schema)
             return
@@ -685,19 +1087,20 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Job outputs not available'})
                 return
             filename = segments[4]
-            if not filename or '/' in filename or '\\' in filename or filename in ('.', '..'):
+            if not _is_safe_filename(filename):
                 self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Invalid output filename'})
                 return
             outputs_root = (rec.job_dir / 'outputs').resolve()
-            candidate = (outputs_root / filename).resolve()
-            if candidate.parent != outputs_root or not candidate.is_file():
+            candidate = outputs_root / filename
+            if (not candidate.is_file() or not _ordinary(candidate)
+                    or filename not in {m['name'] for m in rec.output_files}):
                 self._send_json(HTTPStatus.NOT_FOUND, {'error': f'Output file not found: {filename}'})
                 return
             size = candidate.stat().st_size
             self.send_response(HTTPStatus.OK)
             self.send_header('Content-Type', 'application/octet-stream')
             self.send_header('Content-Length', str(size))
-            self.send_header('Content-Disposition', f'attachment; filename="{candidate.name}"')
+            self.send_header('Content-Disposition', f"attachment; filename*=UTF-8''{quote(candidate.name)}")
             self.end_headers()
             with candidate.open('rb') as stream:
                 while chunk := stream.read(1 << 20):
@@ -734,6 +1137,9 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         segments = [unquote(seg) for seg in parts.path.strip('/').split('/') if seg]
 
+        if len(segments) == 4 and segments[:2] == ['v1', 'requests'] and segments[3] == 'cancel':
+            return self._request(segments[2], cancel=True)
+
         if len(segments) == 4 and segments[:2] == ['v1', 'jobs'] and segments[3] == 'cancel':
             rec = self.server.runtime.cancel_job(segments[2])
             if rec is None:
@@ -754,16 +1160,21 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                     save_notebook = self.headers.get('X-TM1-Save-Notebook', 'false').lower() == 'true'
                     build_artifact = self.headers.get('X-TM1-Build-Artifact', 'true').lower() != 'false'
                     expected_template_sha256 = self.headers.get('X-TM1-Expected-Template-SHA256', '').strip()
-                    inputs_payload = json.loads(unquote(raw_inputs_header)) if raw_inputs_header else None
+                    inputs_payload = read_json(unquote(raw_inputs_header)) if raw_inputs_header else None
                     if inputs_payload is None:
-                        with zipfile.ZipFile(io.BytesIO(body), 'r') as zf:
+                        with zipfile.ZipFile(body, 'r') as zf:
                             if '_bridge_inputs.json' in zf.namelist():
-                                inputs_payload = json.loads(zf.read('_bridge_inputs.json').decode('utf-8'))
+                                if zf.getinfo('_bridge_inputs.json').file_size > 1 << 20:
+                                    raise ValueError('Inputs too large')
+                                inputs_payload = read_json(zf.read('_bridge_inputs.json'))
                             else:
                                 inputs_payload = {'inputs': []}
-                    bundle_bytes: bytes | None = body
+                    bundle_bytes = body
                 else:
-                    req = json.loads(body.decode('utf-8'))
+                    raw = body.read((1 << 20) + 1)
+                    if len(raw) > 1 << 20:
+                        raise ValueError('Body too large')
+                    req = read_json(raw)
                     if not isinstance(req, dict):
                         raise ValueError('JSON body must be an object')
                     template_name = str(req.get('template', '')).strip()
@@ -780,13 +1191,20 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                     save_notebook=save_notebook,
                     build_artifact=build_artifact,
                     expected_template_sha256=expected_template_sha256,
+                    request_id=self.headers.get('X-TM1-Request-Id', ''),
+                    stage=self.headers.get('X-TM1-Stage', ''),
                 )
-            except (ValueError, KeyError, zipfile.BadZipFile) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
+            except RequestConflict:
+                self._send_json(HTTPStatus.CONFLICT, {'error': 'request_conflict'})
                 return
-            except FileNotFoundError as exc:
-                self._send_json(HTTPStatus.NOT_FOUND, {'error': str(exc)})
+            except (ValueError, KeyError, TypeError, zipfile.BadZipFile, NotImplementedError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Invalid submission'})
                 return
+            except FileNotFoundError:
+                self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Not found'})
+                return
+            finally:
+                body.close()
             self._send_json(HTTPStatus.ACCEPTED, rec.public_view())
             return
 
@@ -813,28 +1231,292 @@ def _should_bypass_proxy(url: str) -> bool:
     return isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_NET
 
 
-def _http_request(
-    url: str,
-    *,
-    method: str = 'GET',
-    token: str = '',
-    headers: dict[str, str] | None = None,
-    data: bytes | None = None,
-    timeout_s: int = 60,
-) -> tuple[int, bytes]:
-    req_headers = dict(headers or {})
+def _tail_interface(host):
+    """Check the Windows route and interface alias for an explicit IPv4 peer."""
+    if sys.platform != 'win32' or ipaddress.ip_address(host) not in _TAILSCALE_NET:
+        raise ValueError('untrusted_transport')
+    api = ct.WinDLL('iphlpapi')
+    index = ct.c_ulong()
+    luid = ct.c_ulonglong()
+    alias = ct.create_unicode_buffer(257)
+    addr = int.from_bytes(socket.inet_aton(host), 'little')
+    if (api.GetBestInterface(ct.c_ulong(addr), ct.byref(index)) or not index.value
+            or api.ConvertInterfaceIndexToLuid(index, ct.byref(luid))
+            or api.ConvertInterfaceLuidToAlias(ct.byref(luid), alias, len(alias))
+            or alias.value.casefold() != 'tailscale'):
+        raise ValueError('untrusted_transport')
+    return index.value
+
+
+def validate_origin(origin, *, allow_tailscale_http=False, loopback=False):
+    if (not isinstance(origin, str) or not origin.isascii() or not origin
+            or re.search(r'[\x00-\x20\x7f\\@?#%*]', origin)):
+        raise ValueError('untrusted_transport')
+    parts = urlsplit(origin)
+    host = parts.hostname
+    if (not host or not re.fullmatch(r'[A-Za-z0-9.:_-]+', host) or parts.path not in ('', '/')
+            or parts.netloc.endswith(':') or parts.port == 0 or parts.scheme not in ('https', 'http')):
+        raise ValueError('untrusted_transport')
+    if parts.scheme == 'http' and not (loopback and host in ('127.0.0.1', '::1')):
+        if allow_tailscale_http is not True or ipaddress.ip_address(host) not in _TAILSCALE_NET:
+            raise ValueError('untrusted_transport')
+        _tail_interface(host)
+    return origin.rstrip('/')
+
+
+def _check_token(token):
+    if not isinstance(token, str) or not re.fullmatch(r'[\x21-\x7e]{8,4096}', token):
+        raise ValueError('credential_required')
+
+
+class _DirectHTTP(http.client.HTTPConnection):
+    def connect(self):
+        if self.host in ('127.0.0.1', '::1'):
+            super().connect()
+            return
+        index = _tail_interface(self.host)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        # Pin the Windows IP_UNICAST_IF in network byte order before TCP connect.
+        self.sock.setsockopt(socket.IPPROTO_IP, 31, index.to_bytes(4, 'big'))
+        self.sock.connect((self.host, self.port))
+        if (self.sock.getpeername() != (self.host, self.port)
+                or ipaddress.ip_address(self.sock.getsockname()[0]) not in _TAILSCALE_NET
+                or _tail_interface(self.host) != index):
+            self.close()
+            raise ValueError('untrusted_transport')
+
+
+class _DirectHTTPS(http.client.HTTPSConnection):
+    def connect(self):
+        addresses = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+        peers = {ipaddress.ip_address(row[4][0]) for row in addresses}
+        if not peers or any(not (ip.is_private or ip in _TAILSCALE_NET)
+                            or ip.is_unspecified or ip.is_multicast or ip.is_link_local for ip in peers):
+            raise ValueError('untrusted_transport')
+        # Keep the host for SNI and certificate verification. Connect to the checked IP.
+        self._create_connection = lambda address, timeout, source_address: socket.create_connection(
+            (addresses[0][4][0], self.port), timeout, source_address)
+        super().connect()
+        if ipaddress.ip_address(self.sock.getpeername()[0]) not in peers:
+            self.close()
+            raise ValueError('untrusted_transport')
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        fp.close()
+        raise ValueError('untrusted_transport')
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+class _DirectHandler(HTTPHandler, HTTPSHandler):
+    def __init__(self, connections, cancel):
+        self.cancel = cancel
+        super().__init__()
+        self.connections = connections
+
+    def _open(self, request, cls):
+        def create(*args, **kwargs):
+            if cls is _DirectHTTPS:
+                kwargs['context'] = ssl.create_default_context()
+            conn = cls(*args, **kwargs)
+            connect = conn.connect
+
+            def checked_connect():
+                connect()
+                conn.live_socket = conn.sock
+                checkpoint(self.cancel)
+            conn.connect = checked_connect
+            self.connections.append(conn)
+            return conn
+        return self.do_open(create, request)
+
+    def http_open(self, request):
+        return self._open(request, _DirectHTTP)
+
+    def https_open(self, request):
+        return self._open(request, _DirectHTTPS)
+
+
+@contextmanager
+def _response(url, *, token='', method='GET', headers=None, data=None, timeout_s=60,
+              allow_tailscale_http=False, cancel=None):
+    checkpoint(cancel)
+    parts = urlsplit(url)
+    if parts.fragment or parts.query or re.search(r'[\x00-\x20\x7f\\]', url):
+        raise ValueError('untrusted_transport')
+    validate_origin(f'{parts.scheme}://{parts.netloc}', allow_tailscale_http=allow_tailscale_http, loopback=True)
+    request = Request(url, data=data, headers=headers or {}, method=method)
     if token:
-        req_headers['Authorization'] = f'Bearer {token}'
-    req = Request(url, data=data, headers=req_headers, method=method)
-    opener = build_opener(ProxyHandler({})) if _should_bypass_proxy(url) else None
+        _check_token(token)
+        request.add_unredirected_header('Authorization', f'Bearer {token}')
+    connections = []
+    opener = build_opener(ProxyHandler({}), _NoRedirect(), _DirectHandler(connections, cancel))
+    stop = threading.Event()
+    deadline = time.monotonic() + timeout_s
+
+    def interrupt():
+        while not stop.wait(0.05):
+            if time.monotonic() >= deadline or cancel and cancel():
+                for conn in connections:
+                    if getattr(conn, 'live_socket', None):
+                        try:
+                            conn.live_socket.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                break
+
+    monitor = threading.Thread(target=interrupt, daemon=True)
+    monitor.start()
     try:
-        ctx = opener.open(req, timeout=timeout_s) if opener is not None else urlopen(req, timeout=timeout_s)
-        with ctx as resp:
-            return resp.status, resp.read()
-    except HTTPError as err:
-        return err.code, err.read()
-    except URLError as err:
-        raise RuntimeError(f'Cannot reach nTop bridge at {url}: {err.reason}') from err
+        try:
+            response = opener.open(request, timeout=timeout_s)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            yield response
+    except (URLError, OSError, http.client.HTTPException):
+        checkpoint(cancel)
+        raise RuntimeError('remote_unreachable') from None
+    finally:
+        stop.set()
+        monitor.join()
+        for conn in connections:
+            conn.close()
+
+
+def _http_request(url, *, limit=2 << 20, **options):
+    with _response(url, **options) as resp:
+        if resp.status >= 300:
+            return resp.status, b''
+        data = resp.read(limit + 1)
+        checkpoint(options.get('cancel'))
+        if len(data) > limit:
+            raise ValueError('Oversized response')
+        return resp.status, data
+
+
+def remote_json(origin, path, *, token, allow_tailscale_http=False, **options):
+    base = validate_origin(origin, allow_tailscale_http=allow_tailscale_http)
+    _check_token(token)
+    status, data = _http_request(base + path, token=token, allow_tailscale_http=allow_tailscale_http, **options)
+    if status in (401, 403):
+        raise ValueError('credential_required')
+    if status == 409:
+        raise ValueError('request_conflict')
+    if status not in (200, 202):
+        raise RuntimeError('remote_unreachable')
+    obj = read_json(data)
+    if not isinstance(obj, dict) or obj.get('protocol') != PROTOCOL_VERSION:
+        raise ValueError('output_invalid')
+    return obj
+
+
+def remote_submit(origin, *, template, template_sha256, request_id, stage, archive, **options):
+    if (not _is_safe_filename(template, suffix='.ntop') or not _is_sha256_hex(template_sha256)
+            or str(uuid.UUID(request_id, version=4)) != request_id or stage not in VOLUME_ORDER):
+        raise ValueError('Invalid submission')
+    size = archive.seek(0, 2)
+    if not 0 < size <= DEFAULT_MAX_UPLOAD_BYTES:
+        raise ValueError('capacity')
+    archive.seek(0)
+    headers = {
+        'Content-Type': 'application/zip', 'Content-Length': str(size), 'X-TM1-Stage': stage,
+        'X-TM1-Template': quote(template, safe=''), 'X-TM1-Expected-Template-SHA256': template_sha256,
+        'X-TM1-Save-Notebook': 'true', 'X-TM1-Build-Artifact': 'false', 'X-TM1-Request-Id': request_id,
+    }
+    return remote_json(origin, '/v1/jobs', method='POST', headers=headers, data=archive, **options)
+
+
+def _job_path(job_id):
+    if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
+        raise ValueError('Invalid job id')
+    return f'/v1/jobs/{job_id}'
+
+
+def remote_status(origin, job_id, **options):
+    return remote_json(origin, _job_path(job_id), **options)
+
+
+def remote_cancel(origin, job_id, **options):
+    return remote_json(origin, _job_path(job_id) + '/cancel', method='POST', **options)
+
+
+def remote_lookup(origin, request_id, *, revoke=False, **options):
+    if str(uuid.UUID(request_id, version=4)) != request_id:
+        raise ValueError('Invalid request id')
+    path = f'/v1/requests/{request_id}'
+    return remote_json(origin, path + '/cancel', method='POST', **options) if revoke else remote_json(origin, path, **options)
+
+
+def fetch_verified_file(origin, job_id, member, dest_path, *, token, max_bytes, allow_tailscale_http=False,
+                        cancel=None, timeout_s=120):
+    """Write a fresh private file. A partial file is never a verified result."""
+    base = validate_origin(origin, allow_tailscale_http=allow_tailscale_http)
+    _check_token(token)
+    name, size, expected = member['name'], member['bytes'], member['sha256']
+    if (not _is_safe_filename(name) or type(size) is not int or not 0 < size <= max_bytes
+            or not _is_sha256_hex(expected)):
+        raise ValueError('output_invalid')
+    url = base + _job_path(job_id) + '/files/' + quote(name, safe='')
+    with _response(url, token=token, timeout_s=timeout_s, cancel=cancel,
+                   allow_tailscale_http=allow_tailscale_http) as response:
+        if (response.status != 200 or response.headers.get_all('Content-Length') != [str(size)]
+                or response.getheader('Transfer-Encoding') or response.getheader('Content-Encoding')):
+            raise ValueError('download_pending')
+        digest = hashlib.sha256()
+        total = 0
+        with dest_path.open('xb') as dst:
+            while True:
+                checkpoint(cancel)
+                chunk = response.read1(min(size - total + 1, 1 << 18))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > size:
+                    raise ValueError('download_pending')
+                dst.write(chunk)
+                digest.update(chunk)
+        if total != size or digest.hexdigest() != expected:
+            raise ValueError('download_pending')
+    return dest_path
+
+
+def pack_verified_upload(stream, directory, manifest, inputs, *, cancel=None):
+    """Check and compress the same bytes in a single pass."""
+    names = sorted(m['name'] for m in manifest)
+    if (not _ordinary(directory, directory=True) or sorted(p.name for p in directory.iterdir()) != names
+            or len(set(n.casefold() for n in names)) != len(names) or '_bridge_inputs.json' in names
+            or any(not _is_safe_filename(name) for name in names)):
+        raise ValueError('Upload directory contents changed since prepare')
+    total = 0
+    with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        for member in sorted(manifest, key=lambda m: m['name']):
+            path = directory / member['name']
+            size = member['bytes']
+            total += size
+            if not _ordinary(path) or path.stat().st_size != size or total > DEFAULT_MAX_UPLOAD_BYTES * 2:
+                raise ValueError('Upload size changed since prepare')
+            digest = hashlib.sha256()
+            with path.open('rb') as src, archive.open(path.name, 'w') as dst:
+                remaining = size
+                while True:
+                    checkpoint(cancel)
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise ValueError('Upload size changed since prepare')
+                    digest.update(chunk)
+                    dst.write(chunk)
+            if remaining or digest.hexdigest() != member['sha256']:
+                raise ValueError('Upload digest changed since prepare')
+        archive.writestr('_bridge_inputs.json', (json.dumps(inputs, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+    if stream.tell() > DEFAULT_MAX_UPLOAD_BYTES:
+        raise ValueError('capacity')
 
 
 def _pack_bundle_with_inputs(
@@ -844,36 +1526,13 @@ def _pack_bundle_with_inputs(
     upload_manifest: list[dict[str, Any]] | None = None,
 ) -> bytes:
     buf = io.BytesIO()
+    if upload_manifest is not None:
+        if bundle_dir is None:
+            raise ValueError('upload_manifest requires bundle_dir')
+        pack_verified_upload(buf, bundle_dir, upload_manifest, inputs_payload)
+        return buf.getvalue()
     with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
-        if upload_manifest is not None:
-            if bundle_dir is None:
-                raise ValueError('upload_manifest requires bundle_dir')
-            root = bundle_dir.resolve()
-            if not root.is_dir():
-                raise FileNotFoundError(f'Upload directory not found: {root}')
-            actual_files = sorted(
-                p.relative_to(root).as_posix()
-                for p in root.rglob('*')
-                if p.is_file() or p.is_symlink()
-            )
-            expected_names = sorted(str(rec['name']) for rec in upload_manifest)
-            if actual_files != expected_names:
-                raise ValueError(
-                    f'Upload directory contents {actual_files!r} do not match prepared manifest {expected_names!r}'
-                )
-            for rec in sorted(upload_manifest, key=lambda r: str(r['name'])):
-                rel_name = str(rec['name'])
-                member = root / rel_name
-                if member.is_symlink() or not member.is_file():
-                    raise ValueError(f'Upload member {rel_name!r} must be a regular file')
-                raw_bytes = member.read_bytes()
-                if len(raw_bytes) != int(rec['bytes']):
-                    raise ValueError(f'Upload member {rel_name!r} size changed since prepare')
-                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-                if not hmac.compare_digest(actual_sha, str(rec['sha256']).lower()):
-                    raise ValueError(f'Upload member {rel_name!r} sha256 changed since prepare')
-                archive.writestr(rel_name, raw_bytes)
-        elif bundle_dir is not None:
+        if bundle_dir is not None:
             root = bundle_dir.resolve()
             if not root.is_dir():
                 raise FileNotFoundError(f'Bundle directory not found: {root}')
@@ -960,6 +1619,97 @@ def _extract_ntop_volumes_mm3(entries: list[Any]) -> list[float] | None:
     return None
 
 
+VOLUME_ORDER = {
+    'phase_ntop': ('Core', 'CoreFluidA', 'CoreFluidB'),
+    'shell_ntop': ('Core', 'Final', 'FluidA', 'FluidB', 'Outer'),
+}
+MAX_CLOSURE = 0.005
+
+
+def _positive(value):
+    if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+        raise ValueError('Expected a positive finite number')
+    return float(value)
+
+
+def _strict_volumes(doc, stage):
+    if isinstance(doc, dict):
+        if set(doc) != {'outputs'}:
+            raise ValueError('Unexpected output fields')
+        doc = doc['outputs']
+    if stage not in VOLUME_ORDER or not isinstance(doc, list) or len(doc) != 1 or not isinstance(doc[0], dict):
+        raise ValueError('Expected exactly one volume output')
+    item = doc[0]
+    if (set(item) - {'name', 'type', 'value', 'components'} or item.get('name') != 'Volumes_mm3'
+            or item.get('type') != 'list<real>'):
+        raise ValueError('Invalid volume output contract')
+    val = item.get('value')
+    if (not isinstance(val, dict) or set(val) != {'dim', 'version', 'value'} or val['dim'] != {}
+            or val['version'] != [1, 0, 0] or any(type(x) is not int for x in val['version'])
+            or not isinstance(val['value'], list) or len(val['value']) != len(VOLUME_ORDER[stage])):
+        raise ValueError('Invalid volume list')
+    numbers = []
+    for scalar in val['value']:
+        if (not isinstance(scalar, dict) or set(scalar) != {'val', 'isFinite', 'units'}
+                or scalar['isFinite'] is not True or scalar['units'] != {}):
+            raise ValueError('Invalid volume entry')
+        numbers.append(_positive(scalar['val']))
+    components = item.get('components', [])
+    expected = [{'type': 'real', 'components': [], 'value': x} for x in val['value']]
+    if components != [] and _canonical_json_sha256(components) != _canonical_json_sha256(expected):
+        raise ValueError('Inconsistent volume components')
+    return numbers
+
+
+def validate_volumes(output_json, *, strict=False, stage='', domain_mm=None, t_shell_mm=None):
+    """Check raw JSON before a strict audit. Preserve the low-level CLI output fields."""
+    if isinstance(output_json, (str, bytes)):
+        if len(output_json) > 1 << 20:
+            raise ValueError('Output too large')
+        output_json = read_json(output_json)
+    if not strict:
+        outputs = _extract_output_entries(output_json)
+        for idx, item in enumerate(outputs):
+            if not isinstance(item, dict) or not item or 'value' not in item:
+                raise RuntimeError(f'Remote job output.json outputs[{idx}] is empty or missing value')
+            _validate_output_json_value(item.get('value'), f'outputs[{idx}]', allow_zero_scalar=False)
+        vols = _extract_ntop_volumes_mm3(outputs)
+        if vols is None:
+            return {}
+        if any(v <= 0.0 for v in vols):
+            raise RuntimeError('Remote job Volumes_mm3 contains non-positive value')
+        result = {'volumes_mm3': vols}
+        if len(vols) == 5:
+            result['volume_closure_rel_err'] = abs(sum(vols[1:4]) - vols[4]) / max(vols[4], 1e-12)
+        elif len(vols) == 3:
+            result['volume_sum_mm3'] = sum(vols)
+        return result
+
+    vols = _strict_volumes(output_json, stage)
+    if not isinstance(domain_mm, (list, tuple)) or len(domain_mm) != 3:
+        raise ValueError('Invalid core domain')
+    dims = [_positive(v) for v in domain_mm]
+    core_box = _positive(math.prod(dims))
+    result = {'volumes_mm3': vols, 'core_box_mm3': core_box}
+    if stage == 'shell_ntop':
+        s = _positive(t_shell_mm)
+        expected_outer = _positive(math.prod(d + 2 * s for d in dims))
+        outer_err = abs(vols[4] - expected_outer) / expected_outer
+        if outer_err > MAX_CLOSURE or vols[0] > core_box or vols[1] < vols[0]:
+            raise ValueError('Inconsistent core, final or outer volume')
+        result.update(outer_box_mm3=expected_outer, outer_rel=outer_err)
+        terms, reference = vols[1:4], vols[4]
+    else:
+        if t_shell_mm is not None:
+            raise ValueError('Unexpected shell thickness')
+        terms, reference = vols, core_box
+    closure = abs(math.fsum([*terms, -reference])) / reference
+    if not math.isfinite(closure) or closure > MAX_CLOSURE:
+        raise ValueError('Volume closure exceeds 0.5%')
+    result.update(closure_rel=closure, reference_mm3=reference)
+    return result
+
+
 def fetch_remote_output_file(
     server_url: str,
     *,
@@ -968,15 +1718,18 @@ def fetch_remote_output_file(
     filename: str,
     dest_path: Path,
     timeout_s: int = 120,
+    allow_tailscale_http=False,
 ) -> Path:
     """Download one named file from a completed remote job without zipping large artifacts."""
-    if not filename or '/' in filename or '\\' in filename or filename in ('.', '..'):
+    if not _is_safe_filename(filename):
         raise ValueError(f'Invalid remote output filename: {filename!r}')
-    base = server_url.rstrip('/')
+    base = validate_origin(server_url, allow_tailscale_http=allow_tailscale_http, loopback=True)
+    opts = {'allow_tailscale_http': True} if allow_tailscale_http else {}
     st, data = _http_request(
         f'{base}/v1/jobs/{quote(job_id, safe="")}/files/{quote(filename, safe="")}',
-        token=token,
+        token=token, **opts,
         timeout_s=timeout_s,
+        limit=DEFAULT_MAX_UPLOAD_BYTES,
     )
     if st != HTTPStatus.OK:
         raise RuntimeError(f'Remote file download failed for {filename!r} (HTTP {st})')
@@ -1001,12 +1754,14 @@ def submit_remote_build(
     upload_manifest: list[dict[str, Any]] | None = None,
     required_outputs: tuple[str, ...] | list[str] = (),
     require_output_json: bool = False,
+    allow_tailscale_http=False,
 ) -> dict[str, Any]:
     """Upload an export bundle, wait for remote nTopCL execution, and verify outputs."""
     if expected_template_sha256 and not _is_sha256_hex(expected_template_sha256.lower()):
         raise ValueError(f'Invalid expected_template_sha256: {expected_template_sha256!r}')
 
-    base = server_url.rstrip('/')
+    base = validate_origin(server_url, allow_tailscale_http=allow_tailscale_http, loopback=True)
+    opts = {'allow_tailscale_http': True} if allow_tailscale_http else {}
     # Single-read verify-and-pack prevents TOCTOU tampering between verification and ZIP creation.
     payload = _pack_bundle_with_inputs(bundle_dir, inputs_payload, upload_manifest=upload_manifest)
     headers = {
@@ -1020,16 +1775,16 @@ def submit_remote_build(
     status, raw = _http_request(
         f'{base}/v1/jobs',
         method='POST',
-        token=token,
+        token=token, **opts,
         headers=headers,
         data=payload,
         timeout_s=max(120, timeout_s),
     )
     if status not in (HTTPStatus.OK, HTTPStatus.ACCEPTED):
         raise RuntimeError(f'Submit failed (HTTP {status}): {raw.decode("utf-8", errors="replace")}')
-    job = json.loads(raw.decode('utf-8'))
+    job = read_json(raw)
     job_id = str(job.get('job_id') or '')
-    if not job_id:
+    if not _is_safe_filename(job_id):
         raise RuntimeError('Submit response missing job_id')
 
     deadline = time.monotonic() + timeout_s
@@ -1037,10 +1792,10 @@ def submit_remote_build(
         if time.monotonic() > deadline:
             raise TimeoutError(f'Timed out waiting for remote nTop job {job_id}')
         time.sleep(poll_interval_s)
-        st, body = _http_request(f'{base}/v1/jobs/{job_id}', token=token, timeout_s=30)
+        st, body = _http_request(f'{base}/v1/jobs/{job_id}', token=token, timeout_s=30, **opts)
         if st != HTTPStatus.OK:
             raise RuntimeError(f'Poll failed (HTTP {st}): {body.decode("utf-8", errors="replace")}')
-        job = json.loads(body.decode('utf-8'))
+        job = read_json(body)
         if str(job.get('job_id') or '') != job_id:
             raise RuntimeError(
                 f'Poll response job_id mismatch: got {job.get("job_id")!r}, expected {job_id!r}'
@@ -1058,21 +1813,7 @@ def submit_remote_build(
                     f'Remote job executed template sha256 {got_sha!r}, expected {expected_template_sha256.lower()!r}'
                 )
         if require_output_json:
-            outputs = _extract_output_entries(job.get('output_json'))
-            for idx, item in enumerate(outputs):
-                if not isinstance(item, dict) or not item or 'value' not in item:
-                    raise RuntimeError(f'Remote job output.json outputs[{idx}] is empty or missing value')
-                _validate_output_json_value(item.get('value'), f'outputs[{idx}]', allow_zero_scalar=False)
-            vols = _extract_ntop_volumes_mm3(outputs)
-            if vols is not None:
-                if any(v <= 0.0 for v in vols):
-                    raise RuntimeError(f'Remote job Volumes_mm3 contains non-positive value: {vols!r}')
-                job['volumes_mm3'] = vols
-                if len(vols) == 5:
-                    closure = abs((vols[1] + vols[2] + vols[3]) - vols[4]) / max(vols[4], 1e-12)
-                    job['volume_closure_rel_err'] = closure
-                elif len(vols) == 3:
-                    job['volume_sum_mm3'] = vols[0] + vols[1] + vols[2]
+            job.update(validate_volumes(job.get('output_json')))
         if required_outputs:
             by_name = {str(item.get('name')): item for item in (job.get('output_files') or []) if isinstance(item, dict)}
             for req_name in required_outputs:
@@ -1081,7 +1822,7 @@ def submit_remote_build(
                     raise RuntimeError(f'Remote job missing non-empty required output {req_name!r}')
 
     if output_dir is not None and job.get('artifact_ready'):
-        st, zip_bytes = _http_request(f'{base}/v1/jobs/{job_id}/artifact', token=token, timeout_s=max(120, timeout_s))
+        st, zip_bytes = _http_request(f'{base}/v1/jobs/{job_id}/artifact', token=token, timeout_s=max(120, timeout_s), limit=DEFAULT_MAX_UPLOAD_BYTES, **opts)
         if st != HTTPStatus.OK:
             raise RuntimeError(f'Artifact download failed (HTTP {st})')
         extracted = _extract_zip_safely(zip_bytes, output_dir, max_uncompressed_bytes=DEFAULT_MAX_UPLOAD_BYTES * 2)
@@ -1259,6 +2000,7 @@ def _validate_point_map_csv(
     expected_cols: int,
     counts: list[int],
     domain_mm: list[float],
+    cancel=None,
 ) -> tuple[float, float]:
     """Stream-verify headerless x-fastest point-map CSV and return (min, max) of value column 3."""
     nx, ny, nz = counts
@@ -1271,6 +2013,8 @@ def _validate_point_map_csv(
     v_max = -math.inf
     with path.open('r', encoding='utf-8', newline='') as stream:
         for line in stream:
+            if not row_idx % 512:
+                checkpoint(cancel)
             if not line.strip():
                 raise ValueError(f'{path.name}: blank line at row {row_idx}')
             parts = line.rstrip('\r\n').split(',')
@@ -1314,6 +2058,7 @@ def _validate_all_phase_grid_csvs(
     *,
     counts: list[int],
     domain_mm: list[float],
+    cancel=None,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
     """Stream-verify all 8 phase/gradient/L/t grid CSVs in lockstep (1e-7 mm cross-file tolerance & L > 2*t > 0)."""
     nx, ny, nz = counts
@@ -1338,6 +2083,8 @@ def _validate_all_phase_grid_csvs(
     try:
         try:
             for lines in zip(*streams, strict=True):
+                if not row_idx % 512:
+                    checkpoint(cancel)
                 ix = row_idx % nx
                 iy = (row_idx // nx) % ny
                 iz = row_idx // (nx * ny)
@@ -1407,8 +2154,12 @@ def verify_sealed_v2_bundle(
     bundle_dir: Path,
     *,
     expected_provenance_sha256: str = '',
+    cancel=None,
 ) -> dict[str, Any]:
     """Verify a sealed 14- or 15-file Route 2 nTop package on disk without mutating it."""
+    checkpoint(cancel)
+    if not _ordinary(bundle_dir, directory=True):
+        raise ValueError('Invalid bundle root')
     root = bundle_dir.resolve()
     if not root.is_dir():
         raise FileNotFoundError(f'Bundle directory not found: {root}')
@@ -1418,7 +2169,10 @@ def verify_sealed_v2_bundle(
     if not mapping_path.is_file() or not prov_path.is_file():
         raise ValueError(f'{root}: missing ntop_mapping.json or provenance.json')
 
-    actual_prov_sha = _sha256_file(prov_path)
+    if not _ordinary(prov_path) or not _ordinary(mapping_path):
+        raise ValueError('Invalid bundle metadata')
+    prov_bytes = prov_path.read_bytes()
+    actual_prov_sha = hashlib.sha256(prov_bytes).hexdigest()
     if expected_provenance_sha256:
         if not _is_sha256_hex(expected_provenance_sha256.lower()):
             raise ValueError(f'Invalid expected_provenance_sha256: {expected_provenance_sha256!r}')
@@ -1427,8 +2181,9 @@ def verify_sealed_v2_bundle(
                 f'provenance.json sha256 {actual_prov_sha} does not match expected {expected_provenance_sha256}'
             )
 
-    mapping = json.loads(mapping_path.read_text(encoding='utf-8'))
-    provenance = json.loads(prov_path.read_text(encoding='utf-8'))
+    mapping_bytes = mapping_path.read_bytes()
+    mapping = read_json(mapping_bytes)
+    provenance = read_json(prov_bytes)
     if mapping.get('format') != 'tm1.ntop-reverse-mapping/2':
         raise ValueError(f'Unsupported mapping format: {mapping.get("format")!r}')
     if provenance.get('format') != 'tm1.ntop-provenance/2':
@@ -1441,18 +2196,19 @@ def verify_sealed_v2_bundle(
         raise ValueError(f'Unexpected ordered_names in ntop_mapping.json: {ordered_names!r}')
     has_implicit = 'tpms_implicit.csv' in ordered_names
 
-    actual_entries = sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() or p.is_symlink())
+    actual_entries = sorted(p.name for p in root.iterdir())
     if sorted(ordered_names) != actual_entries:
         raise ValueError(f'Bundle files {actual_entries!r} do not match sealed ordered_names {sorted(ordered_names)!r}')
     for rel_name in ordered_names:
         member = root / rel_name
-        if member.is_symlink() or not member.is_file():
+        if not _ordinary(member):
             raise ValueError(f'{rel_name}: must be a regular file')
 
     mapping_files = mapping.get('files')
     if not isinstance(mapping_files, list) or [f.get('name') for f in mapping_files] != list(ordered_names[:-2]):
         raise ValueError('ntop_mapping.json files list does not match ordered_names')
     for rec in mapping_files:
+        checkpoint(cancel)
         member = root / rec['name']
         if member.stat().st_size != int(rec['bytes']):
             raise ValueError(f'{rec["name"]}: size mismatch ({member.stat().st_size} != {rec["bytes"]})')
@@ -1462,8 +2218,8 @@ def verify_sealed_v2_bundle(
 
     mapping_rec = {
         'name': 'ntop_mapping.json',
-        'bytes': mapping_path.stat().st_size,
-        'sha256': _sha256_file(mapping_path),
+        'bytes': len(mapping_bytes),
+        'sha256': hashlib.sha256(mapping_bytes).hexdigest(),
     }
     if provenance.get('files') != [*mapping_files, mapping_rec]:
         raise ValueError('provenance.json files manifest does not match ntop_mapping.json')
@@ -1874,7 +2630,7 @@ def verify_sealed_v2_bundle(
 
     # Lockstep-validate all 8 grid CSVs (phase/grad/L/t) enforcing 1e-7 mm cross-file alignment & L > 2*t > 0.
     (l_min, l_max), (t_min, t_max) = _validate_all_phase_grid_csvs(
-        root, counts=raw_counts, domain_mm=domain_mm
+        root, counts=raw_counts, domain_mm=domain_mm, cancel=cancel
     )
     fields_meta = mapping.get('fields') or {}
     decl_l = fields_meta.get('L') or {}
@@ -1934,7 +2690,7 @@ def verify_sealed_v2_bundle(
             or any(type(c) is not int or c < 2 for c in imp_counts)
         ):
             raise ValueError(f'Invalid implicit.requested_counts for 15-file bundle: {imp_counts!r}')
-        _validate_point_map_csv(root / 'tpms_implicit.csv', expected_cols=4, counts=imp_counts, domain_mm=domain_mm)
+        _validate_point_map_csv(root / 'tpms_implicit.csv', expected_cols=4, counts=imp_counts, domain_mm=domain_mm, cancel=cancel)
 
     return {
         'bundle_dir': root,
@@ -1959,9 +2715,9 @@ def compute_port_boxes_mm(
     dom = [_parse_finite_float(v, f'domain_mm[{i}]') for i, v in enumerate(domain_mm)]
     if any(v <= 0.0 for v in dom):
         raise ValueError(f'domain_mm must be positive finite, got {dom!r}')
-    if not (math.isfinite(t_shell_mm) and t_shell_mm > 0):
+    if isinstance(t_shell_mm, bool) or not (math.isfinite(t_shell_mm) and t_shell_mm > 0):
         raise ValueError(f't_shell_mm must be positive finite, got {t_shell_mm!r}')
-    if not (math.isfinite(eta_mm) and 0.0 < eta_mm < 0.5 * t_shell_mm):
+    if isinstance(eta_mm, bool) or not (math.isfinite(eta_mm) and 0.0 < eta_mm < 0.5 * t_shell_mm):
         raise ValueError(f'eta_mm={eta_mm!r} must satisfy 0 < eta_mm < t_shell_mm / 2 ({0.5 * t_shell_mm})')
     if len(ports) != 4:
         raise ValueError(f'Expected 4 ports, found {len(ports)}')
@@ -1989,7 +2745,7 @@ def compute_port_boxes_mm(
         nu = [0, 0, 0]
         nu[axis] = int(sgn)
         expected_flow = [-v for v in nu] if port['role'] == 'inlet' else nu
-        if list(port['flow']) != expected_flow:
+        if any(isinstance(x, bool) for x in port['flow']) or list(port['flow']) != expected_flow:
             raise ValueError(f'Port {pair} flow {port["flow"]!r} != expected {expected_flow!r}')
         lo = [_parse_finite_float(port['ranges_mm'][d][0], f'port {pair} lo[{d}]') for d in range(3)]
         hi = [_parse_finite_float(port['ranges_mm'][d][1], f'port {pair} hi[{d}]') for d in range(3)]
@@ -2138,60 +2894,10 @@ _POINT_KEYS = frozenset({'Ai_lo', 'Ai_hi', 'Ao_lo', 'Ao_hi', 'Bi_lo', 'Bi_hi', '
 _DIMENSIONLESS_SCALAR_KEYS = frozenset({'delta_levelset', 'epsG', 'Gmax'})
 
 
-def prepare_remote_job(
-    *,
-    bundle_dir: Path,
-    stage: str,
-    run_dir: Path,
-    mesh_tol_mm: float = 0.05,
-    t_shell_mm: float = 1.5,
-    template: str = '',
-    server_url: str = '',
-    token: str = '',
-    schema_file: Path | None = None,
-    expected_provenance_sha256: str = '',
-    expected_template_sha256: str = '',
-    allow_screening: bool = False,
-) -> dict[str, Any]:
-    """Verify a sealed Route 2 bundle, bind it to the workstation schema, and stage inputs in run_dir."""
-    if stage not in ('implicit', 'phase', 'shell', 'phase_ntop', 'shell_ntop'):
-        raise ValueError(f'stage must be implicit, phase, shell, phase_ntop, or shell_ntop, got {stage!r}')
+def derive_inputs(mapping, stage, schema_doc, resolved_template, expected_template_sha256, t_shell_mm, mesh_tol_mm):
     is_ntop_only = stage.endswith('_ntop')
-    if not is_ntop_only and not (math.isfinite(mesh_tol_mm) and mesh_tol_mm > 0):
-        raise ValueError(f'mesh_tol_mm must be positive finite, got {mesh_tol_mm!r}')
-
-    verified = verify_sealed_v2_bundle(bundle_dir, expected_provenance_sha256=expected_provenance_sha256)
-    mapping = verified['mapping']
-    qc_coverage = (mapping.get('qc') or {}).get('coverage')
-    if qc_coverage != 'full_voxel':
-        if not (allow_screening and stage in ('phase', 'phase_ntop') and qc_coverage == 'screening'):
-            raise ValueError(
-                f'Bundle QC coverage is {qc_coverage!r}; full_voxel QC is required for stage={stage!r} '
-                '(pass --allow-screening only for stage=phase/phase_ntop with coverage=screening)'
-            )
     domain_mm = [float(v) for v in mapping['domain_mm']]
-    topology = str(mapping['tpms']['topology'])
-
-    if stage == 'implicit' and 'tpms_implicit.csv' not in verified['ordered_names']:
-        raise ValueError('stage=implicit requires a 15-file bundle containing tpms_implicit.csv')
-
-    resolved_template = _resolve_stage_template(stage, topology, template)
-
-    if schema_file is not None:
-        schema_doc = json.loads(schema_file.read_text(encoding='utf-8'))
-    elif server_url:
-        st, body = _http_request(
-            f'{server_url.rstrip("/")}/v1/templates/{quote(resolved_template, safe="")}/schema',
-            token=token,
-            timeout_s=120,
-        )
-        if st != HTTPStatus.OK:
-            raise RuntimeError(f'Schema query failed (HTTP {st}): {body.decode("utf-8", errors="replace")}')
-        schema_doc = json.loads(body.decode('utf-8'))
-    else:
-        raise ValueError('Supply either --server or --schema-file to prepare inputs')
-
-    if schema_doc.get('exit_code') != 0:
+    if type(schema_doc.get('exit_code')) is not int or schema_doc['exit_code'] != 0:
         raise RuntimeError(f'Remote template schema extraction failed: exit_code={schema_doc.get("exit_code")!r}')
     if schema_doc.get('template') != resolved_template:
         raise ValueError(
@@ -2258,7 +2964,7 @@ def prepare_remote_job(
         if not isinstance(spec, dict):
             raise ValueError(f'Template input entry must be an object: {spec!r}')
         name = str(spec.get('name', ''))
-        if not name or name in seen_names:
+        if not isinstance(name, str) or not name or name in seen_names:
             raise ValueError(f'Invalid or duplicate template input name: {name!r}')
         seen_names.add(name)
         if name not in expected_stage_names:
@@ -2297,6 +3003,83 @@ def prepare_remote_job(
             f'Template {resolved_template!r} schema is missing required inputs for stage={stage}: {missing_required}'
         )
 
+    inputs_doc = {
+        'description': str(in_tpl.get('description', '')),
+        'title': str(in_tpl.get('title', resolved_template)),
+        'inputs': filled_inputs,
+    }
+    return inputs_doc, eta_mm, port_boxes
+
+
+def probe_bytes_for(mapping):
+    return ''.join(f'{x:.17g},{y:.17g},{z:.17g}\n' for x, y, z in _build_probe_points_mm(mapping)).encode('ascii')
+
+
+def prepare_remote_job(
+    *,
+    bundle_dir: Path,
+    stage: str,
+    run_dir: Path,
+    mesh_tol_mm: float = 0.05,
+    t_shell_mm: float = 1.5,
+    template: str = '',
+    server_url: str = '',
+    token: str = '',
+    schema_file: Path | None = None,
+    expected_provenance_sha256: str = '',
+    expected_template_sha256: str = '',
+    allow_screening: bool = False,
+    schema_doc=None,
+    persist_receipt=True,
+    cancel=None,
+    allow_tailscale_http=False,
+) -> dict[str, Any]:
+    """Verify a sealed Route 2 bundle, bind it to the workstation schema, and stage inputs in run_dir."""
+    if stage not in ('implicit', 'phase', 'shell', 'phase_ntop', 'shell_ntop'):
+        raise ValueError(f'stage must be implicit, phase, shell, phase_ntop, or shell_ntop, got {stage!r}')
+    is_ntop_only = stage.endswith('_ntop')
+    if not is_ntop_only and not (math.isfinite(mesh_tol_mm) and mesh_tol_mm > 0):
+        raise ValueError(f'mesh_tol_mm must be positive finite, got {mesh_tol_mm!r}')
+
+    verified = verify_sealed_v2_bundle(bundle_dir, expected_provenance_sha256=expected_provenance_sha256, cancel=cancel)
+    mapping = verified['mapping']
+    qc_coverage = (mapping.get('qc') or {}).get('coverage')
+    if qc_coverage != 'full_voxel':
+        if not (allow_screening and stage in ('phase', 'phase_ntop') and qc_coverage == 'screening'):
+            raise ValueError(
+                f'Bundle QC coverage is {qc_coverage!r}; full_voxel QC is required for stage={stage!r} '
+                '(pass --allow-screening only for stage=phase/phase_ntop with coverage=screening)'
+            )
+    domain_mm = [float(v) for v in mapping['domain_mm']]
+    topology = str(mapping['tpms']['topology'])
+
+    if stage == 'implicit' and 'tpms_implicit.csv' not in verified['ordered_names']:
+        raise ValueError('stage=implicit requires a 15-file bundle containing tpms_implicit.csv')
+
+    resolved_template = _resolve_stage_template(stage, topology, template)
+
+    if schema_doc is not None:
+        if schema_file is not None or server_url:
+            raise ValueError('Ambiguous schema source')
+    elif schema_file is not None:
+        schema_doc = _bounded_json(schema_file)
+    elif server_url:
+        validate_origin(server_url, allow_tailscale_http=allow_tailscale_http, loopback=True)
+        st, body = _http_request(
+            f'{server_url.rstrip("/")}/v1/templates/{quote(resolved_template, safe="")}/schema',
+            token=token,
+            timeout_s=120, allow_tailscale_http=allow_tailscale_http,
+        )
+        if st != HTTPStatus.OK:
+            raise RuntimeError(f'Schema query failed (HTTP {st}): {body.decode("utf-8", errors="replace")}')
+        schema_doc = read_json(body)
+    else:
+        raise ValueError('Supply either --server or --schema-file to prepare inputs')
+
+    inputs_doc, eta_mm, port_boxes = derive_inputs(mapping, stage, schema_doc, resolved_template,
+                                                   expected_template_sha256, t_shell_mm, mesh_tol_mm)
+    actual_tpl_sha = schema_doc['template_sha256'].lower()
+    filled_inputs = inputs_doc['inputs']
     run_root = run_dir.resolve()
     if run_root.exists() and any(run_root.iterdir()):
         raise ValueError(f'run_dir must be empty or not yet exist: {run_root}')
@@ -2318,10 +3101,10 @@ def prepare_remote_job(
     )
 
     for rel_name in verified['ordered_names']:
+        checkpoint(cancel)
         shutil.copy2(verified['bundle_dir'] / rel_name, upload_dir / rel_name)
 
-    probes = _build_probe_points_mm(mapping)
-    probe_bytes = ''.join(f'{p[0]:.17g},{p[1]:.17g},{p[2]:.17g}\n' for p in probes).encode('ascii')
+    probe_bytes = probe_bytes_for(mapping)
     probe_sha = hashlib.sha256(probe_bytes).hexdigest()
     (upload_dir / 'job_probes.csv').write_bytes(probe_bytes)
     expected_bundle_members['job_probes.csv'] = (len(probe_bytes), probe_sha)
@@ -2357,11 +3140,6 @@ def prepare_remote_job(
             if rel not in expected_bundle_members:
                 raise ValueError(f'Referenced input file missing from upload staging: {rel!r}')
 
-    inputs_doc = {
-        'description': str(in_tpl.get('description', '')),
-        'title': str(in_tpl.get('title', resolved_template)),
-        'inputs': filled_inputs,
-    }
     inputs_bytes = (json.dumps(inputs_doc, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
     inputs_path = run_root / 'inputs.json'
     inputs_path.write_bytes(inputs_bytes)
@@ -2385,7 +3163,7 @@ def prepare_remote_job(
         't_shell_mm': float(t_shell_mm) if stage in ('shell', 'shell_ntop') else None,
         'eta_mm': eta_mm,
         'port_boxes_mm': port_boxes,
-        'probe_count': len(probes),
+        'probe_count': len(mapping['formula']['probes']),
         'required_outputs': required_outputs,
         'inputs_json': str(inputs_path),
         'inputs_sha256': hashlib.sha256(inputs_bytes).hexdigest(),
@@ -2393,8 +3171,65 @@ def prepare_remote_job(
         'upload_manifest': upload_manifest,
     }
     receipt_path = run_root / 'build_receipt.json'
-    receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    if persist_receipt:
+        receipt_path.write_bytes((json.dumps(receipt, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
     return receipt
+
+
+def verify_preparation(receipt, *, expected_provenance_sha256='', schema_doc=None, cancel=None):
+    """Rebuild the inputs and upload manifest from the original sealed package."""
+    if receipt.get('protocol') != PROTOCOL_VERSION:
+        raise ValueError('Invalid receipt protocol')
+    stage = receipt['stage']
+    template = receipt['template']
+    sha = receipt['template_sha256']
+    if stage not in _EXACT_INPUTS_BY_STAGE or not _is_sha256_hex(sha):
+        raise ValueError('Invalid stage or template_sha256')
+    if (receipt.get('required_outputs') != _required_outputs_for_stage(stage, template)
+            or receipt.get('save_notebook') is not stage.endswith('_ntop')):
+        raise ValueError('Inconsistent required_outputs or save_notebook')
+    anchor = expected_provenance_sha256 or receipt['provenance_sha256']
+    if not _is_sha256_hex(anchor) or receipt['provenance_sha256'] != anchor:
+        raise ValueError('Invalid preparation anchor')
+    verified = verify_sealed_v2_bundle(Path(receipt['bundle_dir']), expected_provenance_sha256=anchor, cancel=cancel)
+    mapping = verified['mapping']
+    topology = mapping['tpms']['topology']
+    if (_resolve_stage_template(stage, topology, template) != template or topology != receipt['topology']
+            or receipt['mapping_sha256'] != verified['mapping_sha256']
+            or mapping['phase']['phase_plan_sha256'] != receipt['phase_plan_sha256']
+            or receipt['domain_mm'] != mapping['domain_mm']
+            or receipt['probe_count'] != len(mapping['formula']['probes'])):
+        raise ValueError('Invalid receipt metadata')
+    raw = Path(receipt['inputs_json']).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != receipt['inputs_sha256']:
+        raise ValueError('Invalid prepared inputs.json digest')
+    inputs = read_json(raw)
+    if schema_doc is None:
+        schema_doc = {'exit_code': 0, 'template': template, 'template_sha256': sha, 'input_template': inputs}
+    shell = stage in ('shell', 'shell_ntop')
+    if not shell and receipt['t_shell_mm'] is not None:
+        raise ValueError('Unexpected shell thickness')
+    thickness = _positive(receipt['t_shell_mm']) if shell else None
+    mesh_tol = 0.05 if stage.endswith('_ntop') else _positive(receipt['mesh_tol_mm'])
+    expected, eta, boxes = derive_inputs(mapping, stage, schema_doc, template, sha, thickness, mesh_tol)
+    if receipt['eta_mm'] != eta or receipt['port_boxes_mm'] != boxes:
+        raise ValueError('Inconsistent port box geometry')
+    if _canonical_json_sha256(inputs) != _canonical_json_sha256(expected):
+        for got, want in zip(inputs['inputs'], expected['inputs']):
+            if got != want:
+                label = 'port box' if want['name'] in _POINT_KEYS else want['name']
+                raise ValueError(f'Unexpected {label} input')
+        raise ValueError('Invalid prepared inputs')
+    probes = probe_bytes_for(mapping)
+    members = [*verified['provenance']['files'],
+               {'name': 'provenance.json', 'bytes': (verified['bundle_dir'] / 'provenance.json').stat().st_size,
+                'sha256': anchor},
+               {'name': 'job_probes.csv', 'bytes': len(probes), 'sha256': hashlib.sha256(probes).hexdigest()}]
+    upload = Path(receipt['upload_dir'])
+    if (not _ordinary(upload, directory=True) or receipt['upload_manifest'] != sorted(members, key=lambda m: m['name'])
+            or collect_manifest(upload) != receipt['upload_manifest']):
+        raise ValueError('Upload changed since prepare')
+    return {**verified, 'inputs': expected, 'inputs_bytes': raw, 'job_probes': probes}
 
 
 def _resolve_token(arg_token: str) -> str:
@@ -2421,7 +3256,7 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument('--keep-jobs', type=int, default=DEFAULT_KEEP_JOBS)
 
     p_health = sub.add_parser('health', help='Query remote bridge health')
-    p_health.add_argument('--server', required=True, help='Bridge base URL, e.g. http://100.91.218.124:8765')
+    p_health.add_argument('--server', required=True, help='Bridge base URL, use an approved HTTPS origin')
 
     p_tpl = sub.add_parser('templates', help='List whitelisted templates on remote bridge')
     p_tpl.add_argument('--server', required=True)
@@ -2471,7 +3306,11 @@ def main(argv: list[str] | None = None) -> int:
     p_can.add_argument('--job-id', required=True)
     p_can.add_argument('--token', default='')
 
+    for client in (p_health, p_tpl, p_sch, p_prep, p_sub, p_fetch, p_can):
+        client.add_argument('--allow-tailscale-http', action='store_true', help='Allow a verified Tailscale IPv4 route')
     args = parser.parse_args(argv)
+    if getattr(args, 'server', ''):
+        validate_origin(args.server, allow_tailscale_http=args.allow_tailscale_http, loopback=True)
     if args.cmd == 'init-token':
         print(secrets.token_hex(32))
         return 0
@@ -2488,10 +3327,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         server = _BridgeHTTPServer((args.host, args.port), runtime)
         print(
-            f'TM1 nTop bridge ({PROTOCOL_VERSION}) listening on http://{args.host}:{args.port}\n'
-            f'  templates: {runtime.templates_dir}\n'
-            f'  work_dir : {runtime.work_dir}\n'
-            f'  ntopcl   : {args.ntopcl} ({runtime.ntopcl_version()})',
+            f'TM1 nTop bridge ({PROTOCOL_VERSION}) listening on port {server.server_address[1]}',
             flush=True,
         )
         try:
@@ -2504,8 +3340,9 @@ def main(argv: list[str] | None = None) -> int:
             runtime.close()
         return 0
 
+    opts = {'allow_tailscale_http': True} if args.allow_tailscale_http else {}
     if args.cmd == 'health':
-        status, body = _http_request(f'{args.server.rstrip("/")}/health', timeout_s=15)
+        status, body = _http_request(f'{args.server.rstrip("/")}/health', timeout_s=15, **opts)
         print(body.decode('utf-8', errors='replace'))
         return 0 if status == HTTPStatus.OK else 1
 
@@ -2521,7 +3358,7 @@ def main(argv: list[str] | None = None) -> int:
             t_shell_mm=args.shell_mm,
             template=args.template,
             server_url=args.server,
-            token=prep_token,
+            token=prep_token, **opts,
             schema_file=args.schema_file,
             expected_provenance_sha256=args.provenance_sha256,
             expected_template_sha256=args.template_sha256,
@@ -2534,7 +3371,7 @@ def main(argv: list[str] | None = None) -> int:
     base = args.server.rstrip('/')
 
     if args.cmd == 'templates':
-        status, body = _http_request(f'{base}/v1/templates', token=token, timeout_s=15)
+        status, body = _http_request(f'{base}/v1/templates', token=token, timeout_s=15, **opts)
         print(body.decode('utf-8', errors='replace'))
         return 0 if status == HTTPStatus.OK else 1
 
@@ -2542,14 +3379,14 @@ def main(argv: list[str] | None = None) -> int:
         status, body = _http_request(
             f'{base}/v1/templates/{quote(args.template, safe="")}/schema',
             token=token,
-            timeout_s=120,
+            timeout_s=120, **opts,
         )
         print(body.decode('utf-8', errors='replace'))
         return 0 if status == HTTPStatus.OK else 1
 
     if args.cmd == 'fetch-file':
         saved = fetch_remote_output_file(
-            base, token=token, job_id=args.job_id, filename=args.file, dest_path=args.out, timeout_s=args.timeout_s
+            base, token=token, job_id=args.job_id, filename=args.file, dest_path=args.out, timeout_s=args.timeout_s, **opts
         )
         print(json.dumps({'saved': str(saved), 'bytes': saved.stat().st_size, 'sha256': _sha256_file(saved)}, indent=2))
         return 0
@@ -2559,167 +3396,27 @@ def main(argv: list[str] | None = None) -> int:
             f'{base}/v1/jobs/{quote(args.job_id, safe="")}/cancel',
             method='POST',
             token=token,
-            timeout_s=30,
+            timeout_s=30, **opts,
         )
         print(body.decode('utf-8', errors='replace'))
         return 0 if status == HTTPStatus.OK else 1
 
     save_notebook_flag = bool(args.save_notebook)
     if args.receipt is not None:
-        rec_doc = json.loads(args.receipt.read_text(encoding='utf-8'))
-        if not isinstance(rec_doc, dict) or rec_doc.get('protocol') != PROTOCOL_VERSION:
-            raise SystemExit(f'Invalid or unsupported receipt protocol in {args.receipt}')
-        stage_name = str(rec_doc.get('stage') or '')
-        if stage_name not in ('implicit', 'phase', 'shell', 'phase_ntop', 'shell_ntop'):
-            raise SystemExit(f'Invalid stage in receipt {args.receipt}: {stage_name!r}')
-        is_ntop_stage = stage_name.endswith('_ntop')
-        save_notebook_flag = bool(save_notebook_flag or rec_doc.get('save_notebook') or is_ntop_stage)
-        template_name = str(rec_doc.get('template') or '')
-        expected_tpl_sha = str(rec_doc.get('template_sha256') or '').lower()
-        if not template_name or not _is_sha256_hex(expected_tpl_sha):
-            raise SystemExit(f'Receipt {args.receipt} missing valid template or template_sha256')
-        inputs_sha = str(rec_doc.get('inputs_sha256') or '').lower()
-        if not _is_sha256_hex(inputs_sha) or not rec_doc.get('inputs_json'):
-            raise SystemExit(f'Receipt {args.receipt} missing valid inputs_json or inputs_sha256')
-        inputs_path = Path(rec_doc['inputs_json'])
-        # Single-read verify-and-parse eliminates TOCTOU on inputs.json.
-        raw_inputs_bytes = inputs_path.read_bytes()
-        if not hmac.compare_digest(hashlib.sha256(raw_inputs_bytes).hexdigest(), inputs_sha):
-            raise SystemExit(f'Prepared inputs.json digest mismatch for receipt {args.receipt}')
-        inputs_payload = json.loads(raw_inputs_bytes.decode('utf-8'))
-        upload_manifest = rec_doc.get('upload_manifest')
-        if not isinstance(upload_manifest, list) or not upload_manifest or not rec_doc.get('upload_dir'):
-            raise SystemExit(f'Receipt {args.receipt} missing valid upload_dir or upload_manifest')
+        rec_doc = _bounded_json(args.receipt)
+        try:
+            prepared = verify_preparation(rec_doc)
+        except (KeyError, TypeError, ValueError) as exc:
+            if 'changed since prepare' in str(exc):
+                raise
+            raise SystemExit(str(exc)) from None
+        template_name = rec_doc['template']
+        expected_tpl_sha = rec_doc['template_sha256']
+        inputs_payload = prepared['inputs']
         bundle_dir = Path(rec_doc['upload_dir'])
-        stage_required = _required_outputs_for_stage(stage_name, template_name)
-        declared_required = rec_doc.get('required_outputs')
-        if not isinstance(declared_required, list) or not set(stage_required).issubset(set(declared_required)):
-            raise SystemExit(
-                f'Receipt {args.receipt} required_outputs {declared_required!r} missing stage minimum {stage_required!r}'
-            )
-        # Cross-verify receipt semantic consistency against the staged provenance & mapping snapshot.
-        rec_prov_sha = str(rec_doc.get('provenance_sha256') or '').lower()
-        rec_map_sha = str(rec_doc.get('mapping_sha256') or '').lower()
-        if not _is_sha256_hex(rec_prov_sha) or not _is_sha256_hex(rec_map_sha):
-            raise SystemExit(f'Receipt {args.receipt} missing valid provenance_sha256 or mapping_sha256')
-        manifest_by_name = {
-            str(item.get('name')): item for item in upload_manifest if isinstance(item, dict)
-        }
-        prov_rec = manifest_by_name.get('provenance.json')
-        map_rec = manifest_by_name.get('ntop_mapping.json')
-        if prov_rec is None or not hmac.compare_digest(str(prov_rec.get('sha256', '')).lower(), rec_prov_sha):
-            raise SystemExit(f'Receipt {args.receipt} upload_manifest provenance.json disagrees with provenance_sha256')
-        if map_rec is None or not hmac.compare_digest(str(map_rec.get('sha256', '')).lower(), rec_map_sha):
-            raise SystemExit(f'Receipt {args.receipt} upload_manifest ntop_mapping.json disagrees with mapping_sha256')
-        staged_map_bytes = (bundle_dir / 'ntop_mapping.json').read_bytes()
-        if (
-            len(staged_map_bytes) != int(map_rec.get('bytes', -1))
-            or not hmac.compare_digest(hashlib.sha256(staged_map_bytes).hexdigest(), rec_map_sha)
-        ):
-            raise SystemExit(f'Staged ntop_mapping.json changed since prepare for receipt {args.receipt}')
-        staged_map = json.loads(staged_map_bytes.decode('utf-8'))
-        staged_topo = str((staged_map.get('tpms') or {}).get('topology') or '')
-        if rec_doc.get('topology') != staged_topo:
-            raise SystemExit(f'Receipt {args.receipt} topology {rec_doc.get("topology")!r} disagrees with staged {staged_topo!r}')
-        in_list = inputs_payload.get('inputs')
-        if not isinstance(in_list, list):
-            raise SystemExit(f'Receipt {args.receipt} inputs.json missing inputs list')
-        in_by_name: dict[str, dict[str, Any]] = {}
-        for item in in_list:
-            if not isinstance(item, dict) or not item.get('name'):
-                raise SystemExit(f'Receipt {args.receipt} inputs.json contains invalid entry')
-            nm = str(item['name'])
-            if nm in in_by_name:
-                raise SystemExit(f'Receipt {args.receipt} inputs.json contains duplicate input {nm!r}')
-            in_by_name[nm] = item
-        if set(in_by_name) != _EXACT_INPUTS_BY_STAGE[stage_name]:
-            raise SystemExit(f'Receipt {args.receipt} inputs.json input set does not match stage {stage_name!r}')
-        # Verify canonical file-path bindings and strictly positive mesh_tol_mm (when STL stage).
-        if stage_name == 'implicit':
-            expected_file_vals = {
-                'implicit_csv': '{{INPUT_DIR}}/tpms_implicit.csv',
-                'output_stl': '{{OUTPUT_DIR}}/CoreBody.stl',
-            }
-        else:
-            expected_file_vals = {
-                'phase_x_csv': '{{INPUT_DIR}}/phase_x.csv',
-                'phase_y_csv': '{{INPUT_DIR}}/phase_y.csv',
-                'phase_z_csv': '{{INPUT_DIR}}/phase_z.csv',
-                'grad_phase_x_csv': '{{INPUT_DIR}}/grad_phase_x.csv',
-                'grad_phase_y_csv': '{{INPUT_DIR}}/grad_phase_y.csv',
-                'grad_phase_z_csv': '{{INPUT_DIR}}/grad_phase_z.csv',
-                'tfield_csv': '{{INPUT_DIR}}/tfield.csv',
-                'probe_in_csv': '{{INPUT_DIR}}/job_probes.csv',
-                'probe_out_csv': '{{OUTPUT_DIR}}/probe_values.csv',
-            }
-            if not is_ntop_stage:
-                expected_file_vals['output_stl'] = '{{OUTPUT_DIR}}/FinalBody.stl' if stage_name == 'shell' else '{{OUTPUT_DIR}}/CoreBody.stl'
-        for fk, fexp in expected_file_vals.items():
-            if in_by_name[fk].get('value') != fexp:
-                raise SystemExit(
-                    f'Receipt {args.receipt} inputs.json file binding {fk}={in_by_name[fk].get("value")!r} != {fexp!r}'
-                )
-        mesh_tol_val: float | None = None
-        if not is_ntop_stage:
-            mesh_tol_entry = in_by_name['mesh_tol_mm']
-            mt_val_raw = _parse_finite_float(mesh_tol_entry.get('value'), 'inputs.mesh_tol_mm')
-            mt_scale = _convert_length_mm(1.0, mesh_tol_entry.get('units'), 'mesh_tol_mm')
-            mesh_tol_val = mt_val_raw / mt_scale
-            if mesh_tol_val <= 0.0:
-                raise SystemExit(f'Receipt {args.receipt} inputs.json mesh_tol_mm must be > 0, got {mesh_tol_val}')
-        dom_mm = [_parse_finite_float(v, f'domain_mm[{i}]') for i, v in enumerate(staged_map['domain_mm'])]
-        for axis_i, key_name in enumerate(('Lx_mm', 'Ly_mm', 'Lz_mm')):
-            entry = in_by_name[key_name]
-            got_val = _parse_finite_float(entry.get('value'), f'inputs.{key_name}')
-            exp_val = _convert_length_mm(dom_mm[axis_i], entry.get('units'), key_name)
-            if abs(got_val - exp_val) > 1e-6 * max(1.0, abs(exp_val)):
-                raise SystemExit(f'Receipt {args.receipt} inputs.json {key_name} disagrees with staged ntop_mapping.json')
-        if stage_name in ('phase', 'shell', 'phase_ntop', 'shell_ntop'):
-            staged_wall = staged_map.get('wall') or {}
-            staged_tpms = staged_map.get('tpms') or {}
-            for key_name, expected_raw in (
-                ('delta_levelset', staged_tpms.get('delta_levelset')),
-                ('epsG', staged_wall.get('epsG')),
-                ('Gmax', staged_wall.get('Gmax')),
-            ):
-                got_v = _parse_finite_float(in_by_name[key_name].get('value'), f'inputs.{key_name}')
-                exp_v = _parse_finite_float(expected_raw, key_name)
-                if abs(got_v - exp_v) > 1e-9 * max(1.0, abs(exp_v)):
-                    raise SystemExit(
-                        f'Receipt {args.receipt} inputs.json {key_name} ({got_v}) disagrees with staged {exp_v}'
-                    )
-            r_entry = in_by_name['R_mm']
-            got_r = _parse_finite_float(r_entry.get('value'), 'inputs.R_mm')
-            exp_r = _convert_length_mm(_parse_finite_float(staged_wall.get('R_mm'), 'wall.R_mm'), r_entry.get('units'), 'R_mm')
-            if abs(got_r - exp_r) > 1e-6 * max(1.0, abs(exp_r)):
-                raise SystemExit(f'Receipt {args.receipt} inputs.json R_mm disagrees with staged ntop_mapping.json')
-        if stage_name in ('shell', 'shell_ntop'):
-            ts_entry = in_by_name['t_shell_mm']
-            ts_val_raw = _parse_finite_float(ts_entry.get('value'), 'inputs.t_shell_mm')
-            ts_scale = _convert_length_mm(1.0, ts_entry.get('units'), 't_shell_mm')
-            t_shell_mm_val = ts_val_raw / ts_scale
-            if t_shell_mm_val <= 0.0:
-                raise SystemExit(f'Receipt {args.receipt} shell inputs.json t_shell_mm must be > 0')
-            eta_val = _compute_shell_eta_mm(stage_name, mesh_tol_val)
-            if eta_val >= 0.5 * t_shell_mm_val:
-                raise SystemExit(f'Receipt {args.receipt} shell inputs.json eta_mm >= t_shell_mm/2')
-            exp_boxes = compute_port_boxes_mm(
-                staged_map['ports'], dom_mm, t_shell_mm=t_shell_mm_val, eta_mm=eta_val
-            )
-            for box_key, exp_pt in exp_boxes.items():
-                pt_entry = in_by_name[box_key]
-                if not isinstance(pt_entry.get('value'), list) or len(pt_entry['value']) != 3:
-                    raise SystemExit(f'Receipt {args.receipt} shell inputs.json invalid {box_key}')
-                got_pt = [_parse_finite_float(a, f'inputs.{box_key}[{d}]') for d, a in enumerate(pt_entry['value'])]
-                exp_conv = [_convert_length_mm(b, pt_entry.get('units'), f'{box_key}[{d}]') for d, b in enumerate(exp_pt)]
-                if any(
-                    abs(a - b) > 1e-6 * max(1.0, abs(b))
-                    for a, b in zip(got_pt, exp_conv, strict=True)
-                ):
-                    raise SystemExit(
-                        f'Receipt {args.receipt} shell inputs.json port box {box_key} disagrees with staged ntop_mapping.json'
-                    )
-        required_outputs = list(dict.fromkeys([*stage_required, *(str(x) for x in declared_required)]))
+        required_outputs = rec_doc['required_outputs']
+        upload_manifest = rec_doc['upload_manifest']
+        save_notebook_flag |= rec_doc['save_notebook']
         require_output_json = True
     else:
         if not args.template or args.inputs is None:
@@ -2744,7 +3441,7 @@ def main(argv: list[str] | None = None) -> int:
         expected_template_sha256=expected_tpl_sha,
         upload_manifest=upload_manifest,
         required_outputs=required_outputs,
-        require_output_json=require_output_json,
+        require_output_json=require_output_json, **opts,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get('state') == 'completed' else 1

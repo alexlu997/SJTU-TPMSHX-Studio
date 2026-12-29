@@ -53,6 +53,7 @@ _BACKEND_PREFIXES = (
 _BACKEND_EXACT = frozenset({
     'desktop/scripts/templates.py',
     'desktop/tests/test_engine.py',
+    'desktop/tests/verify_kit.py',
     'main.py',
     'pyproject.toml',
     'requirements.txt',
@@ -63,6 +64,7 @@ _BACKEND_EXACT = frozenset({
 
 _WORKER_EXTRA_PREFIXES = (
     'src/tm1/applications/worker/',
+    'src/tm1/applications/ntop/',
     'tests/python/worker/',
 )
 
@@ -86,12 +88,14 @@ _RUST_PREFIXES = (
     'examples/cases/',
     'src/tm1/applications/protocol/',
     'src/tm1/applications/worker/',
+    'src/tm1/applications/ntop/',
     'tests/python/worker/fixtures/',
 )
 _RUST_EXACT = frozenset({
     'desktop/scripts/make_icons.py',
     'desktop/scripts/templates.py',
     'desktop/tests/test_engine.py',
+    'desktop/tests/verify_kit.py',
     'desktop/package.json',
     'desktop/pnpm-lock.yaml',
     '.github/workflows/desktop.yml',
@@ -790,6 +794,11 @@ def check_repo_hygiene(
     violations.extend(check_abi_parity(repo_root))
     violations.extend(check_markdown_links(repo_root, tracked_files=tracked))
     violations.extend(check_manifest_paths(repo_root, tracked_files=tracked))
+    generator = repo_root / 'engineering/scripts/generate_ntop_remote.py'
+    sync = subprocess.run([sys.executable, '-X', 'utf8', '-B', str(generator), '--check'],
+                          capture_output=True, encoding='utf-8', check=False)
+    if sync.returncode:
+        violations.append(f'ntop_remote.py: {sync.stderr.strip()}')
     return violations
 
 

@@ -1,0 +1,491 @@
+"""Exercise the shared staging contract with a local process and a loopback workstation."""
+from __future__ import annotations
+
+import base64
+from contextlib import contextmanager
+from dataclasses import replace
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+import threading
+from urllib.parse import quote
+import uuid
+
+import pytest
+
+from tm1.applications.ntop import bridge, build, exe_trust
+from test_ntop_remote import _write_sealed_bundle
+
+
+def volumes(values):
+    data = [{'isFinite': True, 'units': {}, 'val': v} for v in values]
+    return [{'name': 'Volumes_mm3', 'type': 'list<real>', 'components': [],
+             'value': {'dim': {}, 'version': [1, 0, 0], 'value': data}}]
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_volume_contract_and_limits(wrapped):
+    def verify(values, stage='phase_ntop', dims=(10, 10, 10), s=None):
+        data = volumes(values)
+        return bridge.validate_volumes({'outputs': data} if wrapped else data, strict=True,
+                                       stage=stage, domain_mm=dims, t_shell_mm=s)
+
+    assert verify([100, 500, 405])['closure_rel'] == .005
+    assert verify([100, 500, 395])['closure_rel'] == .005
+    assert verify([100, 200, 400, 405, 1000], 'shell_ntop', (8, 8, 8), 1)['closure_rel'] == .005
+    assert verify([100, 200, 400, 405, 1005], 'shell_ntop', (8, 8, 8), 1)['outer_rel'] == .005
+    for bad in ([100], [1] * 5, [1] * 6, [True, 499, 500], [float('nan'), 400, 500],
+                [math.inf, 400, 500], [-0.0, 500, 500], [-1.0, 500, 501], [100, 500, math.nextafter(405, math.inf)]):
+        with pytest.raises(ValueError):
+            verify(bad)
+    for bad in ([200, 100, 400, 500, 1000], [513, 600, 200, 200, 1000], [100, 200, 400, 406, 1000],
+                [100, 200, 400, 406, 1006], [100, 200, 400, 1000, 400], [1] * 6, [1] * 3):
+        with pytest.raises(ValueError):
+            verify(bad, 'shell_ntop', (8, 8, 8), 1)
+    assert bridge.validate_volumes(volumes([100])) == {'volumes_mm3': [100.]}
+
+
+def test_volume_shape_and_duplicate_keys():
+    raw = json.dumps(volumes([1, 3, 4]))
+    for data in (raw.replace('"name"', '"name": "bad", "name"'), raw.replace('"isFinite": true', '"isFinite": false'),
+                 raw.replace('[1, 0, 0]', '[true, 0, 0]'), raw.replace('"units": {}', '"units": "m"'),
+                 raw.replace('"dim": {}', '"dim": {"m": 3}'), raw.replace('"val": 1', '"val": NaN'),
+                 raw.replace('"val": 1', '"val": 1e500'), raw.replace('"components": []', '"components":[false]'),
+                 raw.replace('"val": 1', '"val": "1"'), raw.replace('"type":', '"log": "x", "type":'),
+                 volumes([1, 3, 4]) * 2, {'outputs': volumes([1, 3, 4]), 'extra': []}):
+        with pytest.raises(ValueError):
+            bridge.validate_volumes(data, strict=True, stage='phase_ntop', domain_mm=[2, 2, 2])
+
+
+def _schema(entry):
+    stage = entry['stage']
+    keys = ('phase_x_csv phase_y_csv phase_z_csv grad_phase_x_csv grad_phase_y_csv grad_phase_z_csv '
+            'tfield_csv probe_in_csv probe_out_csv Lx_mm Ly_mm Lz_mm R_mm delta_levelset epsG Gmax')
+    values = [4000, 11000, 12648]
+    if stage == 'shell_ntop':
+        keys += ' t_shell_mm Ai_lo Ai_hi Ao_lo Ao_hi Bi_lo Bi_hi Bo_lo Bo_hi'
+        values = [4000, 12000, 11000, 14179, 37179]
+    inputs = []
+    for name in keys.split():
+        kind = 'point' if name.endswith(('_lo', '_hi')) else 'file_path' if name.endswith('_csv') else 'real'
+        item = dict(name=name, type=kind, description='private-directory', value='private-directory')
+        if kind == 'point' or name.endswith('_mm'):
+            item['units'] = 'mm'
+        inputs.append(item)
+    return dict(protocol=bridge.PROTOCOL_VERSION, template=entry['filename'], template_sha256=entry['sha256'],
+                input_template={'inputs': inputs, 'title': 'private-directory'}, exit_code=0,
+                output_template=volumes(values), log='private-directory')
+
+
+def test_all_four_approved_schema_bindings():
+    policy = build.load_policy()
+    assert policy['ntop_versions'] == ['6.6.2'] and len(policy['templates']) == 4
+    for t in policy['templates']:
+        assert t['template_K'] == 4 and t['accepted_plan_K'] == [4, 8, 12]
+        assert t['bytes'] > 8_000_000 and len(t['sha256']) == 64
+        clean = build.bind_schema(_schema(t), t, '6.6.2')
+        assert 'private-directory' not in json.dumps(clean)
+        for mutate in (lambda a: a.append(a[0]), lambda a: a.reverse(), lambda a: a[0].update(units='mm'),
+                       lambda a: a[-1].update(required=False), lambda a: a[1].update(unknown=1)):
+            raw = _schema(t)
+            mutate(raw['input_template']['inputs'])
+            with pytest.raises(build.BuildError, match='schema_mismatch'):
+                build.bind_schema(raw, t, '6.6.2')
+
+
+_ENGINE = r"""
+import json, os, sys, pathlib
+from pathlib import Path
+
+assert not any(k.upper() == 'TM1_NTOP_TOKEN' for k in os.environ)
+args = sys.argv[1:]
+if '--version' in args:
+    print('nTop 6.6.2')
+    raise SystemExit
+model = Path(args[-1])
+schema = json.loads(model.read_text(encoding='utf-8'))
+if '-t' in args:
+    for key in ('input_template', 'output_template'):
+        Path(key + '.json').write_text(json.dumps(schema[key]), encoding='utf-8')
+    raise SystemExit
+assert args[:3] == ['-v', '2', '-j'] and args[4] == '-o' and args[6] == '-s'
+inputs = json.loads(Path(args[3]).read_text(encoding='utf-8'))
+values = {t['name']:t['value'] for t in inputs['inputs']}
+assert values['Lx_mm'] == 48 and values['Ly_mm'] == 24
+xyz = Path(values['probe_in_csv']).read_text(encoding='ascii').splitlines()
+header = 'x_mm,y_mm,z_mm,Px,Py,Pz,Jxx,Jxy,Jxz,Jyx,Jyy,Jyz,Jzx,Jzy,Jzz,Fsolid\n'
+rows = ''.join(row + ',0,0,0,1,0,0,0,1,0,0,0,1,-0.2\n' for row in xyz)
+Path(values['probe_out_csv']).write_bytes((header + rows).encode())
+Path(args[5]).write_text(json.dumps(schema['output_template']), encoding='utf-8')
+model.write_bytes(b'fresh notebook')
+"""
+
+
+def _uid():
+    return str(uuid.uuid4())
+
+
+def _case(tmp_path, monkeypatch, stage, k, implicit=False):
+    count = 16 if implicit else 15
+
+    def fields(mapping):
+        mapping.update(warnings_zh=[], source={'source_sha256': 'e' * 64})
+        mapping['wall'].update(wall_rule='normal_offset_v2', K=k)
+        mapping['tpms'].update(phase_rule='neumann_dct1_hermite_v2')
+        mapping['phase'].update(algorithm='neumann_dct1_hermite_v2')
+        formula = mapping['formula']
+        formula.update(version='tm1.ntop-formula/2', K=k,
+                       probes=[dict(formula['probes'][0], xyz_mm=[i, 2.0, 3.0]) for i in range(count)])
+        checks = {name: {'state': 'pass'} for name in ('condition', 'determinant', 'period_error', 'rotation_deg', 'row_cosine')}
+        mapping['qc'].update(refinement={'passed': True}, distortion=dict(unresolved_count=0, checks=checks))
+
+    bundle = _write_sealed_bundle(tmp_path / 'source', with_implicit=implicit, mutate_mapping=fields)
+    mapping = json.loads((bundle / 'ntop_mapping.json').read_bytes())
+    plan = build.BuildPlan(plan_sha256=mapping['plan_sha256'], source_sha256='e' * 64, revision=1, topology='Gyroid',
+                           plan_K=k, stage=stage, profile_id=_uid(), profile_revision=1, include_implicit=implicit,
+                           t_shell_mm=1.5 if stage == 'shell_ntop' else None)
+    policy = build.load_policy()
+    entry = build._select(plan, policy)
+    folder = tmp_path / '中文 模板'
+    folder.mkdir()
+    template = folder / entry['filename']
+    template.write_bytes(json.dumps(_schema(entry)).encode())
+    entry.update(bytes=template.stat().st_size, sha256=bridge._sha256_file(template))
+    monkeypatch.setattr(build, 'load_policy', lambda: policy)
+    mock = tmp_path / '模拟 命令.py'
+    mock.write_text(_ENGINE, encoding='utf-8')
+    runner = bridge._run_process
+
+    def run(args, *a, **kw):
+        assert str(args[0]) == sys.executable
+        return runner([sys.executable, '-I', '-S', '-B', mock, *args[1:]], *a, **kw)
+
+    monkeypatch.setattr(bridge, '_run_process', run)
+
+    @contextmanager
+    def pin(path):
+        yield path, None
+
+    monkeypatch.setattr(exe_trust, '_pin', pin)
+    monkeypatch.setattr(exe_trust, '_authenticode', lambda *a: ('nTopology, Inc.',))
+    return plan, build.Local(Path(sys.executable), folder), bundle, template
+
+
+def _args(base, checked, bundle):
+    return dict(staging_dir=base / 'out', work_dir=base / 'private', bundle_dir=bundle,
+                expected_provenance_sha256=bridge._sha256_file(bundle / 'provenance.json'),
+                execution_sha256=checked['execution_sha256'], request_id=_uid(), job_id=_uid(),
+                confirmed_transfer_sha256=checked.get('transfer_sha256'))
+
+
+@contextmanager
+def _server(tmp_path, local, token, monkeypatch):
+    runtime = bridge.BridgeRuntime(ntopcl_exe=sys.executable, templates_dir=local.templates_dir,
+                                   work_dir=tmp_path / 'server', token=token)
+    server = bridge._BridgeHTTPServer(('127.0.0.1', 0), runtime)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    original = bridge.validate_origin
+    url = f'http://127.0.0.1:{server.server_port}'
+
+    def allow_loopback(origin, **kw):
+        assert origin == url
+        return original(origin, loopback=True)
+
+    monkeypatch.setattr(bridge, 'validate_origin', allow_loopback)
+    try:
+        yield build.Remote(url), runtime
+    finally:
+        server.shutdown()
+        server.server_close()
+        runtime.close()
+        thread.join(5)
+
+
+@pytest.mark.parametrize('stage,k,implicit', [('phase_ntop', 4, False), ('shell_ntop', 12, True)])
+def test_local_and_remote_same_inputs_and_audits(tmp_path, monkeypatch, stage, k, implicit):
+    plan, local, bundle, _ = _case(tmp_path, monkeypatch, stage, k, implicit)
+    token = 'test_Sentinel+/' + _uid()
+    monkeypatch.setenv('TM1_NTOP_TOKEN', token)
+    check = build.check_environment(plan, local, work_dir=tmp_path / 'check')
+    assert check['template_verified'] and check['schema_verified'] and 'transfer_sha256' not in check
+    local_args = _args(tmp_path / 'local', check, bundle)
+    staged = build.run_ntop_build(plan, local, **local_args)
+    assert staged['probes']['count'] == (16 if implicit else 15)
+    assert staged['closure_rel'] == 0
+    assert len([f for f in local_args['staging_dir'].rglob('*') if f.is_file()]) == (21 if implicit else 20)
+    with _server(tmp_path, local, token, monkeypatch) as (remote, runtime):
+        preflight = build.check_environment(plan, remote, token=token, work_dir=tmp_path / 'check-remote')
+        assert not runtime._jobs and preflight['execution_sha256'] != check['execution_sha256']
+        args = _args(tmp_path / 'remote', preflight, bundle)
+        with pytest.raises(build.BuildError, match='build_changed'):
+            build.run_ntop_build(plan, remote, token=token, **dict(args, confirmed_transfer_sha256=None))
+        assert not runtime._jobs
+        phases = []
+        pulled = build.run_ntop_build(plan, remote, token=token, progress=phases.append, **args)
+        assert phases[-1] == 'auditing' and len(runtime._jobs) == 1
+        assert pulled['tree']['artifacts'] == staged['tree']['artifacts']
+        for field in ('content_sha256', 'probes', 'volumes_mm3', 'closure_rel'):
+            assert staged[field] == pulled[field]
+        assert pulled['remote_job_id'] == runtime.lookup_request(args['request_id']).job_id
+        directory = args['staging_dir']
+        proof = json.loads((directory / 'build_receipt.json').read_bytes())
+        assert proof['plan_K'] == k and proof['template_K'] == 4
+        rows = [[role, m['name'], m['bytes'], m['sha256']] for role, group in (
+            ('bundle', proof['bundle']['files']), ('root', proof['artifacts'])) for m in group]
+        assert hashlib.sha256(json.dumps(rows, separators=(',', ':')).encode()).hexdigest() == pulled['content_sha256']
+        rows.append(['root', 'build_receipt.json', (directory / 'build_receipt.json').stat().st_size, pulled['receipt_sha256']])
+        assert hashlib.sha256(json.dumps(rows, separators=(',', ':')).encode()).hexdigest() == pulled['tree_sha256']
+        for path in tmp_path.rglob('*'):
+            if path.is_file():
+                raw = path.read_bytes()
+                assert all(s not in raw for s in (token.encode(), quote(token, safe='').encode(), base64.b64encode(token.encode())))
+                if path.is_relative_to(directory):
+                    assert all(s not in raw for s in (str(tmp_path).encode(), remote.origin.encode(), b'private-directory'))
+        assert token not in repr(pulled)
+        (directory / 'model.ntop').write_bytes(b'changed')
+        with pytest.raises(build.BuildError, match='output_invalid'):
+            build.verify_tree(directory, pulled)
+
+
+def test_local_preflight_fails_closed(tmp_path, monkeypatch):
+    plan, local, bundle, template = _case(tmp_path, monkeypatch, 'shell_ntop', 8)
+    check = build.check_environment(plan, local, work_dir=tmp_path / 'check')
+    assert check['plan_K'] == 8
+    with pytest.raises(build.BuildError, match='template_missing'):
+        build.check_environment(replace(plan, topology='Diamond'), local, work_dir=tmp_path / 'check')
+    for bad in (replace(plan, plan_K=5), replace(plan, plan_K=True), replace(plan, t_shell_mm=.2),
+                replace(plan, t_shell_mm=True), replace(plan, t_shell_mm=float('inf'))):
+        with pytest.raises(build.BuildError):
+            build.check_environment(bad, local, work_dir=tmp_path / 'check')
+    with pytest.raises(build.BuildError, match='build_changed'):
+        build.run_ntop_build(replace(plan, profile_revision=2), local, **_args(tmp_path / 'rev', check, bundle))
+    with pytest.raises(build.BuildError, match='stale_source'):
+        build.run_ntop_build(plan, local, **dict(_args(tmp_path / 'anchor', check, bundle),
+                                               expected_provenance_sha256='0' * 64))
+    template.write_bytes(b'x' * template.stat().st_size)
+    with pytest.raises(build.BuildError, match='template_mismatch'):
+        build.run_ntop_build(plan, local, **_args(tmp_path / 'replaced', check, bundle))
+
+
+def test_signer_version_and_optional_exe_pin(tmp_path, monkeypatch):
+    plan, local, _, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    policy = build.load_policy()
+    calls = []
+
+    def version(*a, **kw):
+        calls.append(a)
+        return 'nTop 6.6.2'
+
+    monkeypatch.setattr(bridge, 'engine_version', version)
+    for signer in [(), ('nTopology, Inc. Backup',), ('nTop Inc.', 'another company')]:
+        monkeypatch.setattr(exe_trust, '_authenticode', lambda *a: signer)
+        with pytest.raises(build.BuildError, match='engine_untrusted'):
+            build.check_environment(plan, local, work_dir=tmp_path / 'check')
+    monkeypatch.setattr(exe_trust, '_authenticode', lambda *a: ('nTopology, Inc.',))
+    policy['allowed_exe_sha256'] = ['0' * 64]
+    with pytest.raises(build.BuildError, match='engine_untrusted'):
+        build.check_environment(plan, local, work_dir=tmp_path / 'check')
+    assert not calls
+    policy['allowed_exe_sha256'] = [bridge._sha256_file(local.exe)]
+    assert build.check_environment(plan, local, work_dir=tmp_path / 'check')['engine_version'] == '6.6.2'
+    assert len(calls) == 1
+    for text in ('nTop 6.6.3', '6.6.2\nanother', 'nTop 6.6.20', '6.6.2-extra', 'x 6.6.2'):
+        with pytest.raises(ValueError):
+            exe_trust.parse_version(text, policy)
+
+
+def test_windows_candidate_filter_and_untrusted_path(tmp_path):
+    for path in (r'\\?\C:\nTopCL.exe', r'\\server\share\ntopcl.exe', r'\\.\ntopcl.exe', r'C:\a:x\ntopcl.exe',
+                 r'..\ntopcl.exe', 'C:ntopcl.exe', r'C:\ntopcl.exe:evil', r'C:\x\..\ntopcl.exe', r'C:\ntopcl.cmd'):
+        with pytest.raises(ValueError):
+            exe_trust._local_path(path)
+    fake = tmp_path / 'nTopCL.exe'
+    fake.write_bytes(b'not a PE')
+    with pytest.raises(ValueError):
+        with exe_trust._pin(fake):
+            pytest.fail('Unsigned executable accepted')
+    if sys.platform == 'win32':
+        found = exe_trust.discover_candidates(f';.;relative;{tmp_path};;{tmp_path};')
+        assert found.count(fake) == 1 and all(p.is_absolute() for p in found)
+        with pytest.raises(ValueError):
+            exe_trust._authenticode(fake, None)
+    else:
+        assert not exe_trust.discover_candidates(str(tmp_path))
+
+
+@pytest.mark.parametrize('phase', ['revalidating', 'packing', 'modeling', 'auditing'])
+def test_cancel_local_boundaries(tmp_path, monkeypatch, phase):
+    plan, local, bundle, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    check = build.check_environment(plan, local, work_dir=tmp_path / 'check')
+    args = _args(tmp_path / 'job', check, bundle)
+    seen = []
+    with pytest.raises(build.BuildError, match='cancelled'):
+        build.run_ntop_build(plan, local, progress=seen.append, cancel=lambda: phase in seen, **args)
+    assert not (args['staging_dir'] / 'build_receipt.json').exists()
+
+
+def test_remote_unknown_and_download_pending(tmp_path, monkeypatch):
+    plan, local, bundle, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    token = 'mock-' + _uid()
+    with _server(tmp_path, local, token, monkeypatch) as (remote, runtime):
+        check = build.check_environment(plan, remote, work_dir=tmp_path / 'test', token=token)
+        original = bridge.remote_submit
+
+        def drop(*a, **kw):
+            original(*a, **kw)
+            raise ConnectionError(token)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(bridge, 'remote_submit', drop)
+            args = _args(tmp_path / 'unknown', check, bundle)
+            with pytest.raises(build.BuildError, match='submit_unknown') as raised:
+                build.run_ntop_build(plan, remote, token=token, **args)
+            assert token not in repr(raised.value) and len(runtime._jobs) == 1
+            intent = json.loads((args['work_dir'] / 'remote_intent.json').read_bytes())
+            assert intent['job_id'] is None
+            recovered = bridge.remote_lookup(remote.origin, intent['request_id'], token=token)
+            assert recovered['manifest_digest'] == intent['manifest_digest']
+
+        def wrong_bytes(origin, job, member, path, **opts):
+            return fetch(origin, job, dict(member, sha256='0' * 64), path, **opts)
+
+        fetch = bridge.fetch_verified_file
+        monkeypatch.setattr(bridge, 'fetch_verified_file', wrong_bytes)
+        args = _args(tmp_path / 'pending', check, bundle)
+        with pytest.raises(build.BuildError, match='download_pending'):
+            build.run_ntop_build(plan, remote, token=token, **args)
+        assert not (args['staging_dir'] / 'build_receipt.json').exists()
+        assert len(runtime._jobs) == 2
+        intent = json.loads((args['work_dir'] / 'remote_intent.json').read_bytes())
+        assert intent['job_id'] and len(intent['output_files']) == 3
+
+
+def test_remote_cancellation_outcomes(tmp_path, monkeypatch):
+    plan, local, bundle, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    token = 'mock-' + _uid()
+    with _server(tmp_path, local, token, monkeypatch) as (remote, runtime):
+        check = build.check_environment(plan, remote, work_dir=tmp_path / 'test', token=token)
+        opts = dict(token=token)
+        seen = []
+        with pytest.raises(build.BuildError, match='cancelled'):
+            build.run_ntop_build(plan, remote, progress=seen.append, cancel=lambda: 'uploading' in seen,
+                                 **opts, **_args(tmp_path / 'before', check, bundle))
+        assert not runtime._jobs
+        with monkeypatch.context() as patch:
+            def wait(*a, cancel, **kw):
+                while not cancel():
+                    threading.Event().wait(.01)
+                raise bridge.Cancelled()
+
+            patch.setattr(bridge, 'execute_notebook', wait)
+            for code in ('cancelled', 'cancel_unknown'):
+                if code == 'cancel_unknown':
+                    patch.setattr(bridge, 'remote_cancel', lambda *a, **kw: {})
+                args = _args(tmp_path / code, check, bundle)
+                seen = []
+                with pytest.raises(build.BuildError, match=code):
+                    build.run_ntop_build(plan, remote, progress=seen.append,
+                                         cancel=lambda: 'modeling' in seen, **opts, **args)
+                rec = runtime.lookup_request(args['request_id'])
+                if code == 'cancelled':
+                    assert rec.state == 'cancelled'
+                else:
+                    runtime.cancel_job(rec.job_id)
+        seen = []
+        with pytest.raises(build.BuildError, match='save_cancelled'):
+            build.run_ntop_build(plan, remote, progress=seen.append, cancel=lambda: 'downloading' in seen,
+                                 **opts, **_args(tmp_path / 'after', check, bundle))
+
+
+def test_transport_rejects_downgrade_before_send(monkeypatch):
+    monkeypatch.setattr(bridge, 'build_opener', lambda *a: pytest.fail('Unexpected network access'))
+    for origin in ('http://100.100.100.100:8765', 'http://127.0.0.1:8765', 'http://10.0.0.1',
+                   'https://user@host', 'https://*.test', 'https://host?key', 'https://host/path', 'https://host#'):
+        with pytest.raises(ValueError):
+            bridge.remote_json(origin, '/health', token='dummy-token')
+    for token in ('', 'tiny', 'bad\r\ntoken', 'x' * 4097):
+        with pytest.raises(ValueError):
+            bridge.remote_json('https://example.test', '/health', token=token)
+    assert bridge.validate_origin('https://example.test/') == 'https://example.test'
+    with pytest.raises(ValueError):
+        bridge.validate_origin('http://10.0.0.1', allow_tailscale_http=True)
+    http = 'http://100.100.100.100:8765'
+    monkeypatch.setattr(bridge, '_tail_interface', lambda host: 7)
+    assert bridge.validate_origin(http, allow_tailscale_http=True) == http
+    with pytest.raises(ValueError):
+        bridge.validate_origin(http, allow_tailscale_http=1)
+
+
+def test_route_changes_before_bearer(monkeypatch):
+    seen = []
+    addresses = iter([7, 9])
+
+    class Connection:
+        def settimeout(self, _):
+            pass
+
+        def setsockopt(self, proto, opt, index):
+            assert index == b'\0\0\0\7'
+
+        def connect(self, peer):
+            self.peer = peer
+
+        def getpeername(self):
+            return self.peer
+
+        def getsockname(self):
+            return ('100.100.100.101', 555)
+
+        def sendall(self, data):
+            seen.append(data)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bridge, '_tail_interface', lambda host: next(addresses))
+    monkeypatch.setattr(bridge.socket, 'socket', lambda *a: Connection())
+    conn = bridge._DirectHTTP('100.100.100.100', 8765, timeout=1)
+    with pytest.raises(ValueError, match='untrusted_transport'):
+        conn.request('GET', '/', headers={'Authorization': 'Bearer dummy-token'})
+    assert not seen
+
+
+@pytest.mark.parametrize(('member', 'replacement', 'code'), [
+    ('model.ntop', b'changed', 'output_invalid'),
+    ('output.json', b'[{"name":"Volumes_mm3","value":[]}]', 'volume_failed'),
+    ('probe_values.csv', b'x,y,z\n0,1,2\n', 'probe_failed'),
+])
+def test_reject_tampering_before_audit(tmp_path, monkeypatch, member, replacement, code):
+    plan, local, bundle, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    checked = build.check_environment(plan, local, work_dir=tmp_path / 'check')
+    args = _args(tmp_path / 'build', checked, bundle)
+
+    def mutate(phase):
+        if phase == 'auditing':
+            (args['staging_dir'] / member).write_bytes(replacement)
+
+    with pytest.raises(build.BuildError, match=code):
+        build.run_ntop_build(plan, local, progress=mutate, **args)
+    assert not (args['staging_dir'] / 'build_receipt.json').exists()
+
+
+def test_cancel_schema_and_license_wait(tmp_path, monkeypatch):
+    plan, local, _, template = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    with build._LICENSE, pytest.raises(build.BuildError, match='cancelled'):
+        with build._errors('engine_untrusted'), bridge.license_slot(build._LICENSE, lambda: True):
+            pytest.fail('Busy license acquired')
+    ready = threading.Event()
+    real = bridge._run_process
+
+    def cancel_schema(argv, *a, **kw):
+        if '-t' in argv:
+            ready.set()
+        return real(argv, *a, **kw)
+
+    monkeypatch.setattr(bridge, '_run_process', cancel_schema)
+    with pytest.raises(build.BuildError, match='cancelled'):
+        build.check_environment(plan, local, work_dir=tmp_path / 'check', cancel=ready.is_set)
+    assert ready.is_set() and template.exists() and not build._LICENSE.locked()
