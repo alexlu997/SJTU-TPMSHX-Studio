@@ -1,6 +1,6 @@
 # SJTU-TPMSHX-Studio
 
-SJTU-TPMSHX-Studio combines the TM1 C++/Python TPMS heat exchanger solver with the Tauri desktop workbench, study/optimization suite, and deterministic AI report harness (`desktop/`). C++ performs the numerical calculations (including experimental resistance calibration `desktop_hx_v1`, H30 engineering metrics, and Route 2 3D graded `L`/`t` Poisson phase & lattice QC); Python provides the worker, CLI, Bayesian optimization, and nTop reverse-modeling APIs; Rust and React provide the Windows x64 desktop studio.
+SJTU-TPMSHX-Studio combines the TM1 C++/Python TPMS heat exchanger solver with the Tauri desktop workbench, study/optimization suite, and deterministic AI report harness (`desktop/`). C++ performs the numerical calculations (including experimental resistance calibration `desktop_hx_v1`, H30 engineering metrics, and Route 2 3D graded `L`/`t` Poisson phase with continuous full-box/6-face topological certification); Python provides the worker, CLI, Bayesian optimization, and dual-mode nTop reverse-modeling APIs (`tm1.ntop-build/1`); Rust and React provide the Windows x64 desktop studio.
 
 ## Computation layout
 
@@ -26,7 +26,7 @@ Start with `src/tm1/compute.py` to trace the three-stage call order, or `src/tm1
 │   ├── physical_models/         # Fluid/TPMS/Nu/D-F models & surrogates
 │   ├── model_configs/           # Single-source JSON parameters & units
 │   ├── data_types/, file_io/, run_control/
-│   ├── applications/            # cli/, design/, optimization/, worker/, protocol/
+│   ├── applications/            # cli/, design/, ntop/, optimization/, worker/, protocol/
 │   └── dev_tools/               # Environment lock checker
 ├── native/                      # C++20 computational core & nanobind bindings
 │   ├── geometry/, preprocess/, postprocess/, numerics/
