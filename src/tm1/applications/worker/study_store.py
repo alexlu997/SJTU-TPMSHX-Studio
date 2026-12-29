@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from tm1._version import __version__
 from tm1.file_io.output_lock import hold_lock, LockBusy
+from . import ntop_build as notebooks
 from .compute_settings import available_threads, freeze_compute, require_capacity
 from .history_store import (
     _ensure_local_subtree,
@@ -34,6 +35,8 @@ ROUTES = dict(
     resume="optimization.resume",
     fine="optimization.fine_check",
     export="optimization.export_ntop",
+    ntop_check="optimization.export_ntop",
+    ntop_build="optimization.export_ntop",
 )
 LABELS = dict(quick="快速选型", parametric="参数化优化", continuous="连续场优化")
 META = ("accepted", "evidence", "view")
@@ -151,6 +154,9 @@ def progress(snap):
     if not event:
         return None
     data = (latest.get("update") or {}).get("data", {})
+    phase = event["data"].get("phase")
+    if phase in notebooks.PHASES:
+        return dict(phase=phase)
     pct = (latest.get("progress") or {}).get("data", {}).get("percent")
     done, budget = data.get("n_evaluated"), data.get("design_budget")
     if pct is None and done is not None and budget:
@@ -226,6 +232,9 @@ class StudyStore:
         self.jobs = {}
         self.cursors = {}
         self.previews = {}
+        self.bindings = {}
+        self.checks = {}
+        self.ntop_pending = set()
         self.locked = None
         self.hx = history.hx
         self.seeds = set()
@@ -240,6 +249,8 @@ class StudyStore:
         self.reconcile()
 
     def close(self):
+        self.bindings.clear()
+        self.checks.clear()
         self.locked = None
         self.helpers.shutdown(wait=True)
         self.pool.shutdown(wait=True)
@@ -514,12 +525,18 @@ class StudyStore:
                 r = self.request(path.stem)
                 jid = r["job"]["job_id"]
                 self.jobs[jid] = path.stem
+                if r["kind"] == "ntop_build":
+                    notebooks.track(self, r)
                 if r["settled"]:
                     continue
                 if r["state"] == "publishing":
                     self.active = r["job"]
                     continue
                 folder = self.folder(r)
+                if r["kind"] == "ntop_build" and not (folder / "accepted.json").exists():
+                    notebooks.interrupt(self, r)
+                    self.save(r)
+                    continue
                 if not (folder / "accepted.json").exists() or (
                     r["study_id"]
                     and not (self.base / r["study_id"] / "manifest.json").exists()
@@ -746,7 +763,15 @@ class StudyStore:
         for token, (expires, *_) in list(self.previews.items()):
             if expires <= current:
                 del self.previews[token]
+        for key, binding in list(self.bindings.items()):
+            if binding.expires <= current:
+                del self.bindings[key]
+        for key, ticket in list(self.checks.items()):
+            if ticket["expires"] <= current or ticket["preview_token"] not in self.previews:
+                del self.checks[key]
         deadlines = [p[0] for p in self.previews.values()]
+        deadlines.extend(b.expires for b in self.bindings.values())
+        deadlines.extend(t["expires"] for t in self.checks.values())
         if self.locked:
             deadlines.append(self.locked[1])
         if deadlines:
@@ -770,9 +795,11 @@ class StudyStore:
         self.results.put(rid, result)
         return result
 
-    def submit(self, q):
+    def submit(self, q, *, recovery=None):
         rid = q["request_id"]
         intent = digest(dict(workspace=str(self.root), request=q))
+        if recovery:
+            intent = digest([intent, recovery["request_id"], recovery["action"]])
         existing = self.request(rid)
         if existing:
             if existing["intent"] != intent:
@@ -781,7 +808,9 @@ class StudyStore:
         self.service.ensure_idle()
         task = q["task"]
         kind = task["kind"]
-        persistent = kind in ROUTES and kind != "export"
+        ntop = kind in notebooks.KINDS
+        uses_preview = (kind == "export" or ntop) and not recovery
+        persistent = kind in ROUTES and not ntop and kind != "export"
         if kind in ("quick", "seed", "continuous", "parametric", "load") and self.hx != self._desktop_task(task):
             reject("invalid", "task.desktop_hx_v1")
         if kind == "quick":
@@ -796,13 +825,16 @@ class StudyStore:
             reject("stale_source", "task.based_on_sha256")
         self.expire_previews()
         effective = task
-        if kind == "export":
+        preview = None
+        if uses_preview:
             preview = self.previews.get(task["preview_token"])
             if not preview or preview[1] != task["plan_sha256"]:
                 reject("stale_source")
-            if task.get("confirmed_warning_sha256") != preview[3]:
+            if kind != "ntop_check" and task.get("confirmed_warning_sha256") != preview[3]:
                 reject("invalid", "task.confirmed_warning_sha256")
             effective = preview[2]
+        if ntop:
+            private_info = notebooks.admission(self, rid, task, preview, recovery)
         source = effective.get("source", {})
         pick = effective.get("pick") or source.get("pick")
         key = task.get("key") or (pick and pick["key"])
@@ -902,14 +934,21 @@ class StudyStore:
             original=original,
             parent=ref,
             archive=archive,
-            preview=effective if kind == "export" else None,
-            **(dict(preview_expires_utc=preview[0].isoformat()) if kind == "export" else {}),
+            preview=effective if uses_preview else None,
+            **(dict(preview_expires_utc=preview[0].isoformat()) if uses_preview else {}),
+            **(dict(ntop=private_info) if ntop else {}),
             software=self.software,
             compute_meta=meta,
             capacity=available_threads(),
             input_sha256=digest(task),
             created_utc=now(),
         )
+        if ntop:
+            r.update(mode=task["mode"], profile_id=task["profile_id"], accepted_sha256=digest(a),
+                     ticket_sha256=digest(dict(task=task, ntop=private_info)),
+                     original_request_id=private_info.get("original_request_id", rid))
+            if recovery:
+                r["recovery_action"] = recovery["action"]
         folder = self.folder(r)
         if persistent:
             if ref:
@@ -947,11 +986,19 @@ class StudyStore:
             self.put(folder / "accepted.json", a, exclusive=True)
             if persistent:
                 self.put(self.base / sid / "manifest.json", m)
-            if kind == "export":
+            if uses_preview and kind in ("export", "ntop_build"):
                 del self.previews[task["preview_token"]]
+                if ntop:
+                    del self.checks[task["check_id"]]
+            if recovery:
+                origin = self.request(recovery["request_id"])
+                origin["recovery_id"] = rid
+                self.save(origin)
             args = dict(
                 desktop_study=True,
                 **(dict(phase_preview=True) if phase_preview else {}),
+                **(dict(ntop_action=kind[5:], profile_id=task["profile_id"],
+                        profile_revision=private_info["profile_revision"]) if ntop else {}),
                 accepted_sha256=_sha256_file_raw(folder / "accepted.json"),
                 request_id=rid,
                 study_id=sid,
@@ -964,6 +1011,8 @@ class StudyStore:
                 limit,
                 job_id=job["job_id"],
             )
+            if ntop and not created:
+                reject("request_conflict")
             if created:
                 if kind in ("seed", "load", "preview"):
                     self.service.start_helper(child)
@@ -1003,10 +1052,26 @@ class StudyStore:
             cancel_requested=snap["cancel_requested"],
             progress=progress(snap),
         )
+        if r["kind"] == "ntop_build" and snap["state"] == "completed" and not r["cancel_requested"]:
+            r.update(state="settling", actions=[], progress=dict(phase="auditing"), seq=r["seq"] + 1)
+            self.save(r)
+            future = self.helpers.submit(notebooks.verified_result, self, r, snap)
+            future.add_done_callback(lambda f: self.service.incoming.put(("ntop_audited", (r["job"], snap, f))))
+            return
+        self._finish_checked(r, snap)
+
+    def ntop_audited(self, job, snap, future):
+        # Only the service thread can close admission or enter publication.
+        r = self.by_job(job)
+        if self.active == job and r["state"] == "settling" and not r["settled"]:
+            self._finish_checked(r, snap, future)
+
+    def _finish_checked(self, r, snap, verified=None):
         try:
-            self.finish(r, snap)
+            self.finish(r, snap, verified=verified)
         except Exception:
-            traceback.print_exc()
+            if r["kind"] not in notebooks.KINDS:
+                traceback.print_exc()
             r.update(
                 state="failed",
                 settled=True,
@@ -1016,12 +1081,17 @@ class StudyStore:
             self.save(r)
             self.active = None
 
-    def finish(self, r, data, recovered=False):
+    def finish(self, r, data, recovered=False, verified=None):
         folder = self.folder(r)
         rid = r["job"]["request_id"]
         state = data["state"]
         if state not in TERMINAL:
             state = "interrupted"
+        if r["kind"] in notebooks.KINDS:
+            notebooks.finish(self, r, data, recovered, verified)
+            self.save(r)
+            self.active = None if r["settled"] else r["job"]
+            return
         error = (data.get("error") or {}).get("code", "")
         if state in ("failed", "interrupted"):
             code = error.removeprefix("study.")
@@ -1070,6 +1140,7 @@ class StudyStore:
                     self.previews[value["preview_token"]] = (
                         utc(value["expires_utc"]), value["plan_sha256"],
                         self.get(folder / "accepted.json")["task"], value.get("warning_sha256"),
+                        notebooks.preview_info(value, data["summary"].get("plan_k")),
                     )
                 elif r["kind"] == "seed":
                     self.seeds.add(value["base_sha256"])
@@ -1204,6 +1275,8 @@ class StudyStore:
 
     def ack(self, q):
         r = self.by_job(q["job"])
+        if r["kind"] != "export":
+            reject("invalid")
         if r.get("ack") == q:
             return self.snapshot(r)
         if (
@@ -1263,7 +1336,10 @@ class StudyStore:
                     else [],
                 )
                 self.save(r)
-            r["progress"] = progress(snap)
+            if r["kind"] == "ntop_build" and state == "settling":
+                r["progress"] = dict(phase="auditing")
+            else:
+                r["progress"] = progress(snap)
         dto = {
             k: r[k]
             for k in (
@@ -1283,10 +1359,17 @@ class StudyStore:
                 "error",
             )
         }
+        if r["kind"] == "ntop_build":
+            dto["original_request_id"] = r["original_request_id"]
+            if "ack" in r:
+                dto["build_ack"] = r["ack"]
+                dto["build_proof"] = r["build_proof"]
+                if r.get("resolution"):
+                    dto["resolved"] = True
         if "staged" in r:
             dto["staged"] = r["staged"]
         dto.update(
-            actions=[] if r["settled"] else r["actions"],
+            actions=[] if r["settled"] or r["state"] == "publishing" else r["actions"],
             warnings_zh=[],
             effective_threads=r["cpu_limit"] if r["state"] != "submitted" else None,
             result=self._result(r),

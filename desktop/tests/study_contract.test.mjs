@@ -186,3 +186,40 @@ test('shared study schema stays synchronized and validates the new optional fiel
   await api.study(31,intent(full))
   assert.equal(sent.length,3)
 })
+
+test('notebook IPC shapes, forbidden generic tasks and the ordered receipt vector',async()=>{
+  const {readFile}=await import('node:fs/promises')
+  const {createHash}=await import('node:crypto')
+  const read=async path=>JSON.parse(await readFile(new URL(path,import.meta.url),'utf8'))
+  const schema=await read('./fixtures/study_v1/contract.json')
+  const examples=await read('./fixtures/study_v1/examples.json')
+  const fixture=name=>read('../../tests/python/worker/fixtures/study_v1/'+name+'.json')
+  for(const name of ['ntop_check','ntop_build','ntop_build_receipt','ntop_build_ack'])
+    assert.deepEqual(examples[name],await fixture(name))
+  for(const name of ['caps','caps_no_bo'])assert.deepEqual((await fixture(name)).data.ntop_build_v1,examples.caps.ntop_build_v1)
+  let calls=0
+  await connect(()=>{calls++})
+  for(const [kind,spec] of [['ntop_check','NtopCheck'],['ntop_build','NtopBuild']]){
+    const {v,request_id,...task}=examples[kind].request
+    assert.equal(v,1)
+    const fields={...schema[spec]}
+    delete fields.v
+    delete fields.request_id
+    assert.deepEqual(schema.Task['@kind'][kind],fields)
+    await assert.rejects(api.study(31,{op:'submit',request_id,task:{kind,...task}}))
+  }
+  for(const op of ['ntop_bind','ntop_publish_ack','ntop_recover'])await assert.rejects(api.study(31,{op}))
+  assert.equal(calls,0)
+  const {rows,content_sha256,receipt_bytes}=examples.ntop_tree_vector
+  const hash=bytes=>createHash('sha256').update(bytes).digest('hex')
+  const receipt=examples.ntop_build_receipt.value
+  const ack=examples.ntop_build_ack.request
+  assert.deepEqual(rows.slice(-6).map(r=>r[1]),['model.ntop','probe_values.csv','output.json','inputs.json','job_probes.csv','build_receipt.json'])
+  assert.equal(hash(JSON.stringify(rows.slice(0,-1))),content_sha256)
+  assert.equal(hash(receipt_bytes),receipt.receipt_sha256)
+  assert.equal(hash(JSON.stringify(rows)),receipt.tree_sha256)
+  assert.notEqual(hash(JSON.stringify(rows.toReversed())),receipt.tree_sha256)
+  for(const k of ['tree_sha256','receipt_sha256','provenance_sha256','execution_sha256','plan_sha256'])
+    assert.equal(receipt[k],ack[k])
+  assert.equal(ack.job.request_id,receipt.request_id)
+})

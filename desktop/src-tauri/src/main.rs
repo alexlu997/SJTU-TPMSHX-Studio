@@ -5,6 +5,8 @@ mod case_file;
 mod engine;
 mod harness;
 mod mesh;
+mod ntop_build;
+mod ntop_config;
 mod ntop_save;
 mod result_export;
 mod save;
@@ -42,6 +44,7 @@ struct Session {
     dialog: Mutex<()>,
     publication: Mutex<()>,
     exports: std::sync::Mutex<ntop_save::Publications>,
+    builds: std::sync::Mutex<ntop_build::Publications>,
     watch: tree::Watch,
     // Keep (generation, prompt) under one mutex so stale-generation cleanup never clears a newer prompt.
     prompt: std::sync::Mutex<(u32, Option<&'static str>)>,
@@ -612,6 +615,10 @@ fn main() {
             study::study,
             ntop_save::ntop_save,
             ntop_save::ntop_reveal,
+            ntop_config::ntop_configure,
+            ntop_build::ntop_check,
+            ntop_build::ntop_build,
+            ntop_build::ntop_recover,
             connect,
             harness::actor::report_threads,
             harness::actor::report_profiles,
@@ -726,7 +733,7 @@ fn main() {
                 };
                 let prompt = study
                     .as_ref()
-                    .map(|lease| if lease.cancellable { engine::RUNNING_CLOSE } else {
+                    .map(|lease| if lease.can_cancel() { engine::RUNNING_CLOSE } else {
                         "研究任务正在收尾。关闭后请重新核对任务和导出结果，避免重复发布。确定关闭？"
                     })
                     .or(sweep_prompt)

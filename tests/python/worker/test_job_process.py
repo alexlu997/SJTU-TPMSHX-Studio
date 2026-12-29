@@ -331,3 +331,15 @@ def test_killed_quick_design_child_leaves_no_pool_process_and_other_jobs_answer(
         except Exception as error:
             facts = evidence(); note(f'failed: {error!r}: {facts!r}')
             raise AssertionError(facts) from error
+
+
+def test_child_env_drops_the_notebook_credential():
+    from types import SimpleNamespace
+    from pathlib import Path
+    from tm1.applications.worker.control import desktop_child_env
+
+    job = SimpleNamespace(record={"cpu_limit": 1}, directory=Path("private"))
+    values = {"Tm1_Ntop_Token": "must-not-propagate", "TMP": "scratch"}
+    for study in (True, False):
+        child = desktop_child_env(values, job, study=study)
+        assert "must-not-propagate" not in child.values() and child["TMP"] == "scratch"

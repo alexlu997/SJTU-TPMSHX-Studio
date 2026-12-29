@@ -10,6 +10,7 @@ import traceback
 
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.run_control.cancellation import CancelledError
+from . import ntop_build as notebooks
 from .case_config import decode_archived
 from .history_store import (
     _pin_members,
@@ -109,12 +110,34 @@ def caps(service):
         features=features,
         limits=limits,
         defaults=defaults,
+        **({"ntop_build_v1": notebooks.capabilities(store)} if store.hx else {}),
     )
+
+
+def ntop_bind(service, request):
+    try:
+        return notebooks.bind(service.studies, request)
+    finally:
+        request.clear()
+
+
+def ntop_publish_ack(service, request):
+    return notebooks.ack(service.studies, request)
+
+
+def ntop_recover(service, request):
+    store = service.studies
+    try:
+        return notebooks.recover(store, request)
+    finally:
+        rid = request.get("recovery_id")
+        if rid and (store.active or {}).get("request_id") != rid:
+            notebooks.release_binding(store, rid)
 
 
 def dispatch(service, request):
     store = service.studies
-    op = request.get("op", "publish_ack")
+    op = request.get("op")
     try:
         if op == "caps":
             result = caps(service)
@@ -127,8 +150,13 @@ def dispatch(service, request):
         elif op == "lookup":
             result = store.snapshot(store.request(request["request_id"]))
         elif op == "submit":
-            result = store.submit(request)
-        elif op == "publish_ack":
+            try:
+                result = store.submit(request)
+            finally:
+                rid = request["request_id"]
+                if request["task"]["kind"] in notebooks.KINDS and (store.active or {}).get("request_id") != rid:
+                    notebooks.release_binding(store, rid)
+        elif op is None and "outcome" in request:
             result = store.ack(request)
         else:
             r = store.by_job(request["job"])
@@ -138,6 +166,9 @@ def dispatch(service, request):
                     or request["action"] not in store.snapshot(r)["actions"]
                 ):
                     reject("action_unsupported")
+                if r["kind"] in notebooks.KINDS:
+                    r["cancel_requested"] = True
+                    store.save(r)
                 service.action(request["job"]["job_id"], request["action"])
             result = store.snapshot(r)
         if len(compact(result).encode()) > 2 * 1024**2:
@@ -153,7 +184,8 @@ def dispatch(service, request):
             reject("stale_source")
         reject("evidence_invalid")
     except Exception:
-        traceback.print_exc()
+        if request.get("task", {}).get("kind") not in notebooks.KINDS:
+            traceback.print_exc()
         reject("evidence_invalid")
 
 
@@ -334,7 +366,7 @@ def resolve_design(folder, original, pick, current=None):
     return cfg, artifact, folder / relative(rel) / "batch.json"
 
 
-def helper(root, folder, a, source, stack, cancel=None):
+def helper(root, folder, a, source, stack, cancel=None, context=None):
     task = a["task"]
     kind = task["kind"]
     if kind == "seed":
@@ -392,7 +424,11 @@ def helper(root, folder, a, source, stack, cancel=None):
     plan = nt.plan(cfg, effective, a, source, artifact, batch, verified_result_sha256=verified, cancel=cancel)
     if cancel is not None and cancel.cancelled():
         raise CancelledError()
+    if kind == "ntop_build":
+        return plan
     if kind == "preview":
+        if context is not None and plan.phase is not None:
+            context.plan_k = plan.phase.iterations
         expires = datetime.now(timezone.utc) + TOKEN_TTL
         return dict(
             plan.preview,
@@ -431,9 +467,17 @@ def run_helper(directory, expected, build, host, cancel=None):
         publish(directory / "terminal.json", outcome)
 
 
-def execute(job, context, build):
+def execute(job, context, build, private=None):
     try:
         with ExitStack() as stack:
+            if job["args"].get("ntop_action"):
+                try:
+                    return _execute(job, context, build, stack, private)
+                except Exception as exc:
+                    return notebooks.failure(exc, context)
+                finally:
+                    if private:
+                        private.clear()
             return _execute(job, context, build, stack)
     except ProtocolError as exc:
         return failed("failed", exc.data["code"], "研究任务未通过校验。")
@@ -450,7 +494,7 @@ def execute(job, context, build):
         return failed("failed", code, "研究任务未通过校验。")
 
 
-def _execute(job, context, build, stack):
+def _execute(job, context, build, stack, private=None):
     from tm1.applications.optimization.study_view import optimization_view, quick_view
     from .history_store import _ensure_local_subtree
 
@@ -473,6 +517,8 @@ def _execute(job, context, build, stack):
     if a["job"]["job_id"] != job["job_id"] or a["software"] != software(build):
         reject("build_changed")
     task, original, ref = a["task"], a["original"], a["parent"]
+    if args.get("ntop_action") or task["kind"] in notebooks.KINDS:
+        notebooks.verify_private(job, a, private)
     if job["route"] == "study.helper" and task["kind"] not in ("seed", "load", "preview"):
         reject("evidence_invalid")
     source = None
@@ -489,13 +535,21 @@ def _execute(job, context, build, stack):
         source = parent / "out"
         files = stack.enter_context(pinned_tree(root, source, evidence["files"]))
     if not persistent:
-        value = helper(root, folder, a, source, stack, getattr(context, "phase_cancel", None))
+        def replan():
+            return helper(root, folder, a, source, stack, getattr(context, "phase_cancel", None), context)
+
+        if task["kind"] in notebooks.KINDS:
+            value = notebooks.execute(root, folder, a, private, context, replan, stack)
+        else:
+            value = replan()
         path = folder / "projection.json"
         publish(path, value)
         return dict(
             state="completed",
             outputs=dict(projection=str(path)),
-            summary=dict(projection=digest(value)),
+            summary=dict(projection=digest(value), **{
+                k: getattr(context, k) for k in ("plan_k", "export_sha256") if hasattr(context, k)
+            }),
             error=None,
         )
     out = folder / "out"

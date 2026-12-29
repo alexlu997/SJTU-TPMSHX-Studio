@@ -35,6 +35,7 @@ class ChildChannel:
         self.stream = stream
         self.lock = Lock()
         self.parent_lost = Event()
+        self.phase_cancel = None
         self.last = {}
         self.samples = {}
         self.timers = {}
@@ -52,6 +53,8 @@ class ChildChannel:
                 data = data[self.stream.write(data):]
         except OSError:
             self.parent_lost.set()
+            if self.phase_cancel is not None:
+                self.phase_cancel.cancel()
 
     def _sample(self, kind):
         with self.lock:
@@ -116,6 +119,12 @@ def run(reader, writer, directory):
     channel = ChildChannel(writer)
     start, pause, cancel = Event(), Event(), Event()
     host = {}
+    phase_cancel = None
+
+    def stop():
+        cancel.set()
+        if phase_cancel is not None:
+            phase_cancel.cancel()
 
     def receive():
         try:
@@ -124,19 +133,22 @@ def run(reader, writer, directory):
                     if start.is_set():
                         break
                     host.update(params['host'])
+                    params['host'].clear()
                     if params['pause_requested']:
                         pause.set()
                     if params['cancel_requested']:
-                        cancel.set()
+                        stop()
                     start.set()
                 elif method == 'child.pause':
                     pause.set()
                 else:
-                    cancel.set()
+                    stop()
         except (OSError, ProtocolError):
             pass
         finally:
             channel.parent_lost.set()
+            if phase_cancel is not None:
+                phase_cancel.cancel()
             start.set()
 
     with ExitStack() as lifecycle:
@@ -154,6 +166,7 @@ def run(reader, writer, directory):
             publish(directory / 'terminal.json',
                     failed('interrupted', 'worker.child_not_started', 'The parent ended before child.start'))
             return 0
+        private = host.pop('ntop_private', None)
         expected = host.pop('desktop_digest', None)
         study = host.pop('study', False)
         build = host.pop('resume_build', None)
@@ -167,6 +180,18 @@ def run(reader, writer, directory):
                 return 0
         else:
             job = read_json(directory / 'job.json')
+        action = job['args'].get('ntop_action')
+        if action or private is not None:
+            if not (action in ('check', 'build') and study and expected and build and private
+                    and build.get('desktop_physics') == 'hx-v1' and job['route'] == 'optimization.export_ntop'
+                    and job['args'].get('desktop_study') is True):
+                publish(directory / 'terminal.json', failed('failed', 'study.invalid', '建模请求无效。'))
+                channel.terminal()
+                return 0
+            from tm1.physical_models.tpms_phase import cancel_flag
+            phase_cancel = channel.phase_cancel = cancel_flag()
+            if cancel.is_set() or channel.parent_lost.is_set():
+                phase_cancel.cancel()
         actions = supported_actions(job['route'], job['args'])
 
         def cancelled():
@@ -195,14 +220,18 @@ def run(reader, writer, directory):
         try:
             if study and expected is not None:
                 from .study_api import execute
-                outcome = execute(job, context, build)
+                context.phase_cancel = phase_cancel
+                outcome = execute(job, context, build, private)
             else:
                 outcome = catalog.handler(job['route'])(job['args'], context)
-            if outcome['state'] == 'failed' and context.cause is not None:
+            if not action and outcome['state'] == 'failed' and context.cause is not None:
                 traceback.print_exception(context.cause)
         except Exception as error:
-            traceback.print_exception(error)
-            outcome = failed('failed', 'internal.error', str(error), type=type(error).__name__)
+            if action:
+                outcome = failed('failed', 'study.output_invalid', '建模请求失败。')
+            else:
+                traceback.print_exception(error)
+                outcome = failed('failed', 'internal.error', str(error), type=type(error).__name__)
         publish(directory / 'terminal.json', outcome)
         channel.terminal()
     return 0

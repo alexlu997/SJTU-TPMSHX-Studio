@@ -1058,6 +1058,8 @@ def test_hx_quick(tmp_path):
     with desktop_worker(tmp_path, f"{uuid4()}-1", hx=True) as (client, _):
         caps = call(client, "caps")
         assert caps["defaults"]["quick_fluids"] == ["air", "water", "sco2", "co2"]
+        golden = json.loads((FIXTURES / "caps_no_bo.json").read_bytes())
+        assert caps["ntop_build_v1"] == golden["data"]["ntop_build_v1"]
         assert caps["limits"]["token_ttl_s"] == 600 and caps["limits"]["max_qc_voxels"] == 64_000_000
         for k in ("desktop_hx_v1", "phase_v2", "study_mesh", "spline_gradient_v1", "phase_qc", "implicit"):
             assert caps["features"][k]["enabled"]

@@ -555,6 +555,7 @@ pub struct Worker {
     seq: u64,
     pub hello: Value,
     pub study_ops: Vec<String>,
+    pub ntop: crate::ntop_config::Profiles,
     pub cases: Vec<Value>,
     pub validated: Option<(u32, Value)>,
     pub trial: Option<(u32, Value)>,
@@ -591,6 +592,13 @@ impl Worker {
         pinned.reclaim();
         let replay = bench::import(&session)?;
         let mut cmd = python(&temp)?;
+        #[cfg(test)]
+        if let Some(dir) = crate::ntop_config::fixture_dir() {
+            cmd.env(
+                "PYTHONPATH",
+                std::env::join_paths([dir, root(), root().join("src")]).map_err(|_| OFFLINE)?,
+            );
+        }
         cmd.args([
             "main.py",
             "worker",
@@ -716,6 +724,7 @@ impl Worker {
             seq: 0,
             hello: Value::Null,
             study_ops: Vec::new(),
+            ntop: Default::default(),
             cases: Vec::new(),
             validated: None,
             trial: None,
@@ -778,6 +787,7 @@ impl Worker {
         Ok(json!({"job":self.status(),"topology":topology,"grid":grid,"config":config}))
     }
     fn disconnect(&mut self) {
+        self.ntop = Default::default();
         self.connected = false;
         self.handles = Handles::default();
         self.in_flight.clear();
@@ -825,6 +835,20 @@ impl Worker {
         }
         Ok(hash.to_owned())
     }
+    pub fn supports_ntop(&self) -> bool {
+        [
+            "study.caps",
+            "study.submit",
+            "study.lookup",
+            "study.control",
+            "study.status",
+            "study.ntop_bind",
+            "study.ntop_publish_ack",
+            "study.ntop_recover",
+        ]
+        .iter()
+        .all(|name| self.study_ops.iter().any(|s| s == name))
+    }
     pub fn study_session(&self) -> Reply<String> {
         self.session
             .file_name()
@@ -843,7 +867,11 @@ impl Worker {
     }
     pub(crate) async fn rpc(&mut self, method: &str, params: Value) -> Reply<Value> {
         self.reap_direct().await?;
-        self.request(method, params).await
+        let reply = self.request(method, params).await?;
+        if method.starts_with("study.") {
+            self.ntop.observe_reply(method, &reply);
+        }
+        Ok(reply)
     }
     async fn request(&mut self, method: &str, params: Value) -> Reply<Value> {
         if !self.connected {
@@ -873,20 +901,29 @@ impl Worker {
     async fn exchange_rpc(&mut self, method: &str, params: Value) -> Reply<Value> {
         self.seq += 1;
         let id = self.seq.to_string();
-        let frame =
-            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-                .map_err(|e| e.to_string())?;
-        if frame.len() > MAX_FRAME {
+        let mut frame = if method == "study.ntop_bind" {
+            self.ntop.frame(&id, &params)?
+        } else {
+            crate::ntop_config::Frame(
+                serde_json::to_vec(
+                    &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+                )
+                .map_err(|e| e.to_string())?,
+                false,
+            )
+        };
+        if frame.0.len() > MAX_FRAME {
             return Err("请求超过协议上限".into());
         }
         self.connected = false;
         let exchange = async {
             let input = self.child.stdin.as_mut().ok_or("计算服务输入已关闭")?;
             input
-                .write_u32(frame.len() as u32)
+                .write_u32(frame.0.len() as u32)
                 .await
                 .map_err(io_error)?;
-            input.write_all(&frame).await.map_err(io_error)?;
+            input.write_all(&frame.0).await.map_err(io_error)?;
+            frame.clear_private();
             let output = self.child.stdout.as_mut().ok_or("计算服务输出已关闭")?;
             loop {
                 let n = output.read_u32().await.map_err(io_error)? as usize;
@@ -2215,6 +2252,30 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn old_study_ops_do_not_enable_build() {
+        let mut w = mock_worker();
+        let old = [
+            "study.caps",
+            "study.submit",
+            "study.lookup",
+            "study.control",
+            "study.status",
+            "study.publish_ack",
+        ];
+        w.study_ops = old.iter().map(|s| s.to_string()).collect();
+        assert!(!w.supports_ntop());
+        for op in [
+            "study.ntop_bind",
+            "study.ntop_publish_ack",
+            "study.ntop_recover",
+        ] {
+            assert!(!w.supports_ntop());
+            w.study_ops.push(op.into());
+        }
+        assert!(w.supports_ntop());
+    }
+
     pub(super) fn mock_worker() -> Worker {
         let dir = paths().v1.join("tmp");
         fs::create_dir_all(&dir).unwrap();

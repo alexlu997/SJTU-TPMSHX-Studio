@@ -53,6 +53,8 @@ def _read(reader, catalog, events):
                         raise ProtocolError(-32601, 'protocol.invalid_arguments', 'Unknown method', path='method')
                     catalog.validate(method, 'params', params)
                 except ProtocolError as exc:
+                    if method == 'study.ntop_bind' and isinstance(params, dict):
+                        params.clear()
                     frame = encode(exc.reply(identifier))
                     if method in ('history.open', 'history.report_facts'):
                         jid = params.get('job_id') if isinstance(params, dict) and isinstance(params.get('job_id'), str) else None
@@ -156,7 +158,7 @@ JOB_OBJECT_VARIABLE = 'TM1_JOB_OBJECT'
 
 def desktop_child_env(env, job, *, study):
     # The desktop host clears the environment before it sets the parent limits.
-    child = env.copy()
+    child = {k: v for k, v in env.items() if k.upper() != 'TM1_NTOP_TOKEN'}
     for key in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'OMP_NUM_THREADS'):
         child.pop(key, None)
     if study:
@@ -309,6 +311,8 @@ class Service:
 
     def close(self):
         self.closing = True
+        if self.studies:
+            self.studies.bindings.clear()
         if self.mesh_cancel is not None:
             self.mesh_cancel.cancel()
         if self.helper_cancel is not None:
@@ -434,6 +438,13 @@ class Service:
                 from .history_store import desktop_job_digest
                 host = dict(host, desktop_digest=desktop_job_digest(job.record))
                 if self.studies and job_id in self.studies.jobs:
+                    if job.record['args'].get('ntop_action'):
+                        from .ntop_build import take_binding
+                        private = take_binding(self.studies, job)
+                        if not private:
+                            child.close_input()
+                            return
+                        host['ntop_private'] = private
                     host['study'] = True
                     host['resume_build'] = self.build_fingerprint
                 if self.history.hx or job.record['route'] == 'run.resume':
@@ -443,6 +454,12 @@ class Service:
         elif method == 'child.event':
             if job.state != 'running' or params['type'] in ('state', 'control'):
                 child.close_input()
+                return
+            if job.record['args'].get('ntop_action'):
+                from .ntop_build import PHASES
+                phase = params['data'].get('phase')
+                if params['type'] == 'progress' and phase in PHASES:
+                    job.event('progress', dict(phase=phase))
                 return
             if params['type'] == 'runtime':
                 job.runtime_update(params['data'])
@@ -595,6 +612,8 @@ def serve(reader, writer, args):
                 service.close()
             elif kind == 'exited':
                 service.child_exited(*value)
+            elif kind == 'ntop_audited':
+                service.studies.ntop_audited(*value)
             elif kind == 'audit_done':
                 service.studies._complete_audit(*value)
             elif kind == 'helper_done':
@@ -703,6 +722,8 @@ def serve(reader, writer, args):
                         jid = params.get('job_id')
                         if isinstance(jid, str):
                             service.history.revoke_authorization(jid)
+                    if method.startswith('study.ntop_') and not isinstance(error, ProtocolError):
+                        error = ProtocolError(-32603, 'study.internal', '建模请求失败。')
                     frame = _reply_frame(identifier, _exception_reply(identifier, error))
                 service.client(frame)
         return service.final_status

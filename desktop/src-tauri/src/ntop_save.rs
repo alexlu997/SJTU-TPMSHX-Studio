@@ -39,7 +39,7 @@ const NAMES: [&str; 7] = [
     "ntop_mapping.json",
     "provenance.json",
 ];
-const V2_NAMES: [&str; 14] = [
+pub(crate) const V2_NAMES: [&str; 14] = [
     "Lfield.csv",
     "tfield.csv",
     "geometry.csv",
@@ -55,7 +55,7 @@ const V2_NAMES: [&str; 14] = [
     "ntop_mapping.json",
     "provenance.json",
 ];
-const V2_IMPLICIT_NAMES: [&str; 15] = [
+pub(crate) const V2_IMPLICIT_NAMES: [&str; 15] = [
     "Lfield.csv",
     "tfield.csv",
     "geometry.csv",
@@ -72,7 +72,7 @@ const V2_IMPLICIT_NAMES: [&str; 15] = [
     "ntop_mapping.json",
     "provenance.json",
 ];
-const V2_FORMAT: &str = "tm1.ntop-reverse-mapping/2";
+pub(crate) const V2_FORMAT: &str = "tm1.ntop-reverse-mapping/2";
 const DENIED: &str = "path_denied";
 const UNKNOWN: &str = "publish_unknown";
 const IO: &str = "io";
@@ -92,10 +92,10 @@ struct Pending {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Member {
-    name: String,
-    bytes: u64,
-    sha256: String,
+pub(crate) struct Member {
+    pub(crate) name: String,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -112,7 +112,7 @@ struct Intent {
     metadata: PackageMeta,
 }
 
-fn identity(dir: &Pinned) -> Reply<[u32; 3]> {
+pub(crate) fn identity(dir: &Pinned) -> Reply<[u32; 3]> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if !save::local_handle(dir.file())
         || unsafe { GetFileInformationByHandle(dir.file().as_raw_handle(), &mut info) } == 0
@@ -126,7 +126,7 @@ fn identity(dir: &Pinned) -> Reply<[u32; 3]> {
     ])
 }
 
-fn verify_parent(parent: &Path, protected: &[&Path]) -> Reply<Vec<Pinned>> {
+pub(crate) fn verify_parent(parent: &Path, protected: &[&Path]) -> Reply<Vec<Pinned>> {
     let raw = parent.to_str().ok_or(DENIED)?;
     if raw.split(['\\', '/']).any(|c| matches!(c, "." | "..")) {
         return Err(DENIED.into());
@@ -150,11 +150,11 @@ fn verify_parent(parent: &Path, protected: &[&Path]) -> Reply<Vec<Pinned>> {
     }
     Ok(pins)
 }
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 pub struct Destination {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     _pins: Vec<Pinned>,
 }
 pub fn destination(path: PathBuf) -> Reply<Destination> {
@@ -163,7 +163,7 @@ pub fn destination(path: PathBuf) -> Reply<Destination> {
     Ok(Destination { path, _pins: pins })
 }
 
-fn token() -> Reply<String> {
+pub(crate) fn token() -> Reply<String> {
     let mut bytes = [0u8; 32];
     if unsafe {
         BCryptGenRandom(
@@ -278,7 +278,7 @@ fn exact(dir: &Path, files: &[Member]) -> Reply<()> {
     }
     Ok(())
 }
-fn io_error(e: std::io::Error) -> String {
+pub(crate) fn io_error(e: std::io::Error) -> String {
     if matches!(e.raw_os_error(), Some(39 | 112)) {
         "disk_full"
     } else {
@@ -286,7 +286,7 @@ fn io_error(e: std::io::Error) -> String {
     }
     .into()
 }
-fn create(p: &Path) -> Reply<File> {
+pub(crate) fn create(p: &Path) -> Reply<File> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -295,7 +295,7 @@ fn create(p: &Path) -> Reply<File> {
         .open(p)
         .map_err(io_error)
 }
-fn transfer(file: &mut File, m: &Member, mut dest: Option<File>) -> Reply<()> {
+pub(crate) fn transfer(file: &mut File, m: &Member, mut dest: Option<File>) -> Reply<()> {
     if file.metadata().map_err(io_error)?.len() != m.bytes {
         return Err(IO.into());
     }
@@ -459,7 +459,7 @@ fn commit(
     write_record(journal, "receipt.json", &intent).map_err(|_| UNKNOWN)?;
     Ok(intent)
 }
-fn journal(job: &Value, init: bool) -> Reply<(PathBuf, Vec<Pinned>)> {
+pub(crate) fn journal(job: &Value, init: bool) -> Reply<(PathBuf, Vec<Pinned>)> {
     let id = job["request_id"]
         .as_str()
         .filter(|s| study::id(s))
@@ -609,6 +609,9 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
     {
         return Err(engine_error());
     }
+    if snap["kind"] == "ntop_build" {
+        return crate::ntop_build::recover_publication(session, w, snap).await;
+    }
     let success = verified_target(snap.clone()).await;
     confirm(w, &ack(snap, if success { "published" } else { "unknown" })).await
 }
@@ -726,7 +729,7 @@ pub fn merge(session: &Session, generation: u32, value: &mut Value) {
         value["data"]["error"] = study::error(UNKNOWN)
     }
 }
-fn choose(owner: isize) -> windows::core::Result<Option<PathBuf>> {
+pub(crate) fn choose_native(owner: isize, purpose: &str) -> windows::core::Result<Option<PathBuf>> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -740,14 +743,23 @@ fn choose(owner: isize) -> windows::core::Result<Option<PathBuf>> {
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(
             dialog.GetOptions()?
-                | FOS_PICKFOLDERS
+                | if purpose == "choose_exe" {
+                    FOS_FILEMUSTEXIST
+                } else {
+                    FOS_PICKFOLDERS
+                }
                 | FOS_FORCEFILESYSTEM
                 | FOS_PATHMUSTEXIST
                 | FOS_NOCHANGEDIR
                 | FOS_NODEREFERENCELINKS
                 | FOS_DONTADDTORECENT,
         )?;
-        dialog.SetTitle(w!("选择 nTop 逆向包的上级文件夹"))?;
+        dialog.SetTitle(match purpose {
+            "choose_exe" => w!("选择已安装的 ntopcl.exe"),
+            "choose_templates" => w!("选择 nTop 模板文件夹"),
+            "build" => w!("选择 nTop 建模结果的上级文件夹"),
+            _ => w!("选择 nTop 逆向包的上级文件夹"),
+        })?;
         if let Err(err) = dialog.Show(Some(HWND(owner as _))) {
             if err.code().0 as u32 == 0x800704c7 {
                 return Ok(None);
@@ -815,7 +827,7 @@ pub async fn ntop_save(
         }
     }
     let owner = window.hwnd().map_err(|_| IO)?.0 as isize;
-    let path = tauri::async_runtime::spawn_blocking(move || choose(owner)).await;
+    let path = tauri::async_runtime::spawn_blocking(move || choose_native(owner, "export")).await;
     let parent = match path {
         Ok(Ok(Some(path))) => path,
         Ok(Ok(None)) => {
@@ -853,7 +865,7 @@ pub async fn ntop_reveal(app: tauri::AppHandle, generation: u32, request: Value)
         .find(|(g, t, _)| *g == generation && request["reveal_token"] == *t)
         .map(|(_, _, i)| i.clone());
     let Some(intent) = intent else {
-        return Ok(fail("stale_source"));
+        return crate::ntop_build::reveal(app.clone(), generation, request).await;
     };
     let result = tauri::async_runtime::spawn_blocking(move || -> Reply<bool> {
         let exe = std::env::current_exe().map_err(io_error)?;

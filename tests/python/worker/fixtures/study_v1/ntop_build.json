@@ -1,0 +1,17 @@
+{
+  "request": {
+    "v": 1,
+    "request_id": "00000003-1234-4321-9876-123456789abc",
+    "preview_token": "5975cf1bba432391c94667f5886225f69377c0aa8b9fa21fddfb21c89bcf9092",
+    "plan_sha256": "64879f7d6b960a01909762d911a32d4582c20010c5641ee90278b644a9e3b525",
+    "mode": "remote",
+    "profile_id": "00000002-1234-4321-9876-123456789abc",
+    "target": {
+      "stage": "shell_ntop",
+      "t_shell_mm": 1.5
+    },
+    "check_id": "00000004-1234-4321-9876-123456789abc",
+    "execution_sha256": "be6bdfe81ec4a456a537a4460f1f45e1fe33d30b4e220b0874299b82fd3a71e2",
+    "confirmed_transfer_sha256": "27f576cafbb263ed44be8bd094f66114da26877706f96c4c31d5a97ffebf2e29"
+  }
+}

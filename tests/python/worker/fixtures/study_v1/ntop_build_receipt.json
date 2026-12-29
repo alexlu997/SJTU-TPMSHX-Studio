@@ -1,0 +1,47 @@
+{
+  "type": "ntop_build",
+  "value": {
+    "format": "tm1.ntop-build/1",
+    "request_id": "00000003-1234-4321-9876-123456789abc",
+    "mode": "remote",
+    "topology": "Gyroid",
+    "template_sha256": "8f996b8f896d96a04ed7deea01cdf5a6c2dfd10806c528c3b98091a958556d83",
+    "engine_version": "6.6.2",
+    "model_bytes": 10,
+    "bundle_count": 14,
+    "folder_label": "nTop-建模结果-00000006-1234-4321-9876-123456789abc",
+    "volumes_mm3": [
+      90,
+      747,
+      130,
+      123,
+      1000
+    ],
+    "closure_rel": 0,
+    "probes": {
+      "count": 15,
+      "passed": true,
+      "max_xyz_mm": 0,
+      "max_phase_rad": 0,
+      "max_grad_rel": 0,
+      "max_surface_frac": 0,
+      "max_error_rows": {
+        "xyz": 0,
+        "phase": 0,
+        "gradient": 0,
+        "surface": 0
+      },
+      "diagnostics": false,
+      "foot_points": false
+    },
+    "warnings_zh": [],
+    "reveal_token": null,
+    "plan_sha256": "64879f7d6b960a01909762d911a32d4582c20010c5641ee90278b644a9e3b525",
+    "execution_sha256": "be6bdfe81ec4a456a537a4460f1f45e1fe33d30b4e220b0874299b82fd3a71e2",
+    "stage": "shell_ntop",
+    "t_shell_mm": 1.5,
+    "provenance_sha256": "c7bc716846e7756cc4fcd87f70ef5d8b78a49ee24d100510dc872f105635e459",
+    "receipt_sha256": "525dbfce4b759915788430599a0c0b3c39c6f9d4898097e14ca62ebb4a1d8b59",
+    "tree_sha256": "27100230e334a114e08d24880d62c8edf9e056fe37c77875fe5c5e8ce7f0554e"
+  }
+}
