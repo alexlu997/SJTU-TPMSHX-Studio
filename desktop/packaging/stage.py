@@ -187,9 +187,9 @@ modules = {name: importlib.import_module('_tm1_' + name) for name in sys.argv[1:
 geom = modules['geometry']
 if not callable(geom.lattice_surface):
     raise ValueError('Missing lattice_surface')
-if getattr(geom, 'PHASE_INTERFACE_VERSION', None) != 2:
+if getattr(geom, 'PHASE_INTERFACE_VERSION', None) != 3:
     raise ValueError(f'Unexpected PHASE_INTERFACE_VERSION: {getattr(geom, "PHASE_INTERFACE_VERSION", None)!r}')
-for sym in ('phase_sample', 'phase_surface', 'PhaseCancel', 'Connectivity', 'xy_coefficients', 'tensor_knots', 'axis_coefficients'):
+for sym in ('phase_sample', 'phase_surface', 'lattice_cover', 'PhaseCancel', 'Connectivity', 'xy_coefficients', 'tensor_knots', 'axis_coefficients'):
     if not callable(getattr(geom, sym, None)):
         raise ValueError(f'Missing geometry symbol {sym}')
 for stage in ('preparation', 'solver', 'result'):
