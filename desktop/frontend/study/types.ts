@@ -8,7 +8,13 @@ export type Code = 'invalid'|'unsupported'|'missing_dependency'|'busy'|'closing'
   |'engine_untrusted'|'engine_unavailable'|'template_missing'|'template_mismatch'|'schema_mismatch'
   |'credential_required'|'untrusted_transport'|'remote_unreachable'|'submit_unknown'|'cancel_unknown'
   |'cancelled'|'save_cancelled'|'download_pending'|'build_timeout'|'output_invalid'|'volume_failed'|'probe_failed'|'delivery_unverified'
-export type Err = {code:Code; message_zh:string; field:string|null; retryable:boolean; current_revision:number|null}
+export type ProbeMetric='xyz'|'phase'|'gradient'|'surface'|'foot_points'|'diagnostics'|'schema'
+export type VolumeCondition='count'|'shape'|'outer_box'|'closure'|'ordering'|'non_positive'
+export type AuditDetails=({metric:ProbeMetric;row_index?:number}|{condition:VolumeCondition;expected_count?:number;actual_count?:number})&
+  {observed?:number;limit?:number}
+export type StagingHint='unverified'|'none'|`.tm1-${string}`
+export type Err = {code:Code; message_zh:string; field:string|null; retryable:boolean; current_revision:number|null
+  details?:AuditDetails;recovery_code?:Code;staging?:StagingHint}
 export type Reply<T> = {v:1;ok:true;data:T}|{v:1;ok:false;error:Err}
 export type Family = 'quick'|'parametric'|'continuous'
 export type Mode = 'pareto_q_dp'|'min_mass'|'min_volume'
@@ -203,7 +209,7 @@ type ContinuousTopology={
   leaf_counts:Record<string,number>;represented_leaves?:number;components_continuous:Partial<Record<Material,number>>
   unresolved_boxes:number;reason:string|null;code?:string;failures?:string[]
   regions?:{phase:Material;face_mask:number;face:Port['face']|null;face_radius_lower_mm:number}[]
-  openings?:{side:string;root:number;xyz_mm:Vec;radius_lower_mm:number}[]
+  openings?:{port_index:number;side:string;root:number;xyz_mm:Vec;radius_lower_mm:number}[]
 }
 type FragmentAudit={
   halo_schedule:number[];failures:string[];reason?:string
@@ -262,6 +268,7 @@ export type NtopBuild=NtopCheck & {check_id:string;execution_sha256:string;confi
 export type NtopRecover={request_id:string;action:'inspect'|'fetch'|'cancel'|'reconcile'}
 export type NtopRecoverView={
   request_id:string;profile_id:string;job:JobKey;mode:NtopMode;pending:boolean;state:State;code:Code|null
+  staging?:StagingHint
 }
 export type NtopCheckResult={
   check_id:string;expires_utc:string;mode:NtopMode;stage:NtopTarget['stage'];target:NtopTarget;topology:Topology

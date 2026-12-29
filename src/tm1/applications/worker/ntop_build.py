@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import math
 import os
 from pathlib import Path
 import shutil
@@ -210,6 +211,7 @@ def admission(store, rid, task, preview, recovery):
             checked=previous["checked"],
             original_request_id=recovery["request_id"],
             recovery_action=recovery["action"],
+            remote_job_id=recovery["remote_job_id"],
         )
     if not preview[4]:
         reject("unsupported")
@@ -424,20 +426,52 @@ def execute(root, folder, a, private, context, replan, stack):
     )
 
 
+def audit_details(code, data):
+    """Accept only a closed set of scalar audit facts at both process boundaries."""
+    if not isinstance(data, dict):
+        return {}
+    if code == "probe_failed" and data.get("metric") in SCHEMA["NtopProbeMetric"].split("|"):
+        if data == {"metric": "schema"}:
+            return data
+        keys = {"metric", "row_index"}
+        counts = ["row_index"]
+    elif code == "volume_failed" and data.get("condition") in SCHEMA["NtopVolumeCondition"].split("|"):
+        counts = ["expected_count", "actual_count"] if data["condition"] == "count" else []
+        keys = {"condition", *counts}
+    else:
+        return {}
+    if any(type(data.get(k)) is not int or not 0 <= data[k] <= 2**53 - 1 for k in counts):
+        return {}
+    if set(data) == keys:
+        return data
+    values = {"observed", "limit"}
+    if set(data) == keys | values and (not counts or code == "probe_failed") and all(
+        (type(data[k]) is float and math.isfinite(data[k]))
+        or (type(data[k]) is int and abs(data[k]) < 2**53)
+        for k in values
+    ):
+        return data
+    return {}
+
+
 def failure(error, context):
     code = error.code if isinstance(error, build.BuildError) else "invalid"
-    if isinstance(error, OSError) and error.errno == 28:
-        code = "disk_full"
+    if isinstance(error, OSError):
+        code = "disk_full" if error.errno == 28 else "io"
     if isinstance(error, ProtocolError):
         code = error.data["code"].removeprefix("study.")
     if isinstance(error, bridge.Cancelled) or (
-        context.control.cancel_check() and code == "invalid"
+        code == "invalid" and context is not None and context.control.cancel_check()
     ):
         code = "cancelled"
     if code == "cancelled":
         return dict(state="cancelled", outputs={}, summary={}, error=None)
     code = code if code in ERRORS else "output_invalid"
-    return failed("failed", "study." + code, problem(code)["message_zh"])
+    details = audit_details(code, error.details) if isinstance(error, build.BuildError) else {}
+    result = failed("failed", "study." + code, problem(code)["message_zh"], **details)
+    if isinstance(error, build.BuildError) and error.remote_job_id:
+        result["summary"]["remote_job_id"] = error.remote_job_id
+    return result
 
 
 def _checked(info, mode, value):
@@ -642,30 +676,69 @@ def _remote_intent(store, r):
     return store.get(path) if path.exists() else None
 
 
+def resume_code(store, r):
+    """Keep the local failure separate from the last confirmed remote state."""
+    code = (r.get("error") or {}).get("code")
+    ack = r.get("ack") or {}
+    if r.get("resolution") or ack.get("outcome") == "published":
+        return None
+    if r["state"] == "publishing" or ack.get("outcome") == "unknown":
+        return "publish_unknown"
+    if r["mode"] != "remote" or code not in PENDING | {"disk_full", "io"}:
+        return None
+    intent = _remote_intent(store, r)
+    if not intent or intent["state"] in ("cancelled", "failed"):
+        return None
+    if ack:
+        return "download_pending" if (
+            ack["outcome"] == "aborted" and intent["state"] == "completed"
+            and intent["job_id"] and intent.get("output_files")
+        ) else None
+    if code in PENDING:
+        return code
+    if intent.get("output_files"):
+        return "download_pending"
+    if r.get("recovery_action") == "cancel" or r.get("cancel_requested"):
+        return "cancel_unknown"
+    return "remote_unreachable" if intent["job_id"] or r.get("remote_job_id") else "submit_unknown"
+
+
 def track(store, r):
     origin = r["original_request_id"]
     if not is_id(origin):
         reject("evidence_invalid")
-    if r.get("recovery_id") or r.get("resolution"):
+    if r.get("recovery_id"):
         return
     if (
         origin != r["job"]["request_id"]
         and store.request(origin).get("recovery_id") != r["job"]["request_id"]
     ):
         return
-    if (
-        r["state"] == "publishing"
-        or (r.get("error") or {}).get("code") == "publish_unknown"
-    ):
-        store.ntop_pending.add(origin)
-    elif (
-        r["mode"] == "remote"
-        and (r.get("error") or {}).get("code") in PENDING
-        and _remote_intent(store, r)
-    ):
+    if resume_code(store, r):
         store.ntop_pending.add(origin)
     else:
         store.ntop_pending.discard(origin)
+
+
+def withdraw(store, r):
+    """Restore the last attempt only if this reservation still owns the pointer."""
+    rid = r["job"]["request_id"]
+    original = r["original_request_id"]
+    origin = store.request(original)
+    if origin.get("recovery_id") != rid:
+        return
+    prior_id = r["previous_request_id"]
+    validate(prior_id, "ID", "previous_request_id")
+    prior = origin if prior_id == original else store.request(prior_id)
+    if (not prior or prior["original_request_id"] != original or not prior["settled"]
+            or prior["kind"] != "ntop_build" or prior["profile_id"] != origin["profile_id"]):
+        reject("evidence_invalid")
+    if prior_id == original:
+        origin.pop("recovery_id")
+    else:
+        origin["recovery_id"] = prior_id
+    store.save(origin)
+    track(store, prior)
 
 
 def interrupt(store, r):
@@ -679,7 +752,7 @@ def interrupt(store, r):
                 else "cancel_unknown"
                 if r["cancel_requested"] or r.get("recovery_action") == "cancel"
                 else "remote_unreachable"
-                if intent["job_id"]
+                if intent["job_id"] or r.get("remote_job_id")
                 else "submit_unknown"
             )
     r.update(
@@ -714,6 +787,8 @@ def finish(store, r, data, recovered, verified=None):
     release_binding(store, rid)
     state = data["state"]
     code = (data.get("error") or {}).get("code", "").removeprefix("study.")
+    if code == "worker.child_start_failed" and "previous_request_id" in r:
+        withdraw(store, r)
     if state == "interrupted" or code.startswith("worker."):
         interrupt(store, r)
         return
@@ -736,9 +811,16 @@ def finish(store, r, data, recovered, verified=None):
             state, code = "failed", "cancel_unknown"
             r["state"] = state
     if state == "failed":
+        remote_id = (data.get("summary") or {}).get("remote_job_id")
+        if remote_id and code in ("disk_full", "io") and r["mode"] == "remote":
+            bridge._job_path(remote_id)
+            r["remote_job_id"] = remote_id
         r["error"] = problem(
             code if code in ERRORS or code == "evidence_invalid" else "internal"
         )
+        details = audit_details(code, (data.get("error") or {}).get("details"))
+        if details:
+            r["error"]["details"] = details
     elif state == "completed":
         if r["kind"] == "ntop_check":
             if recovered or r["session_id"] != store.sid:
@@ -807,7 +889,8 @@ def recover(store, request):
         current = store.request(origin["recovery_id"])
         if not current or current["original_request_id"] != rid:
             reject("evidence_invalid")
-    code = (current.get("error") or {}).get("code")
+    resume = resume_code(store, current)
+    code = resume or (current.get("error") or {}).get("code")
     action = request["action"]
     if (
         action == "reconcile"
@@ -839,10 +922,12 @@ def recover(store, request):
         )
     if (
         not current["settled"]
-        or current.get("ack")
+        or (current.get("ack") and (
+            current["ack"]["outcome"] != "aborted" or action != "fetch"
+        ))
         or origin["mode"] != "remote"
         or rid not in store.ntop_pending
-        or code not in PENDING
+        or resume not in PENDING - {"publish_unknown"}
     ):
         reject("action_unsupported")
     snapshot = store.get(store.base / "_ntop" / rid / "snapshot.json")
@@ -859,7 +944,9 @@ def recover(store, request):
         dict(
             v=1, op="submit", request_id=recovery_id, task=snapshot["accepted"]["task"]
         ),
-        recovery=dict(request, accepted=snapshot["accepted"]),
+        recovery=dict(request, accepted=snapshot["accepted"],
+                      previous_request_id=current["job"]["request_id"],
+                      remote_job_id=current.get("remote_job_id")),
     )
 
 
@@ -899,7 +986,7 @@ def _recover_run(root, folder, a, profile, token, cancel, progress, stack, conte
     ):
         reject("stale_source")
     revoke = info["recovery_action"] == "cancel"
-    job_id = intent["job_id"]
+    job_id = intent["job_id"] or info.get("remote_job_id")
     opts = build._remote_options(profile, token)
     unknown = (
         "cancel_unknown"
@@ -926,7 +1013,7 @@ def _recover_run(root, folder, a, profile, token, cancel, progress, stack, conte
                 and job.get("job_id") == ""
                 and not job.get("manifest_digest")
             ):
-                build._record(run, dict(intent, state="cancelled"))
+                build.persist_intent(run, dict(intent, state="cancelled"))
                 raise build.BuildError("cancelled")
             if job.get("manifest_digest") != expected:
                 raise build.BuildError(unknown)
@@ -938,7 +1025,7 @@ def _recover_run(root, folder, a, profile, token, cancel, progress, stack, conte
         if intent.get("output_files") and job["state"] != "completed":
             raise build.BuildError("download_pending")
         intent.update(job_id=job_id, state=job["state"])
-        build._record(run, intent)
+        build.persist_intent(run, intent)
         if job["state"] == "cancelled":
             raise build.BuildError("cancelled")
         if job["state"] in ("queued", "running"):
@@ -951,7 +1038,7 @@ def _recover_run(root, folder, a, profile, token, cancel, progress, stack, conte
                     build._stop_remote(profile, opts, job_id, bind_job, "cancelled")
                 except build.BuildError as exc:
                     if exc.code == "cancelled":
-                        build._record(run, dict(intent, state="cancelled"))
+                        build.persist_intent(run, dict(intent, state="cancelled"))
                     raise
             raise build.BuildError("remote_unreachable")
         if job["state"] == "interrupted":
@@ -960,7 +1047,7 @@ def _recover_run(root, folder, a, profile, token, cancel, progress, stack, conte
         if intent.get("output_files", members) != members:
             raise build.BuildError("download_pending")
         intent.update(output_files=members)
-        build._record(run, intent)
+        build.persist_intent(run, intent)
     if revoke:
         raise build.BuildError("save_cancelled")
     out = folder / "out"

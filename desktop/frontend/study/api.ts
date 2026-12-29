@@ -1,6 +1,6 @@
 import {call} from '../bridge'
 import {isId, ntopPhases, phases, sameKey, sameRef, sampleCount, sha, validTarget} from './projection'
-import type {Code, NtopBuild, NtopCheck, NtopConfigure, NtopProfile, NtopRecover, NtopRecoverView} from './types'
+import type {Code, NtopBuild, NtopCheck, NtopConfigure, NtopProfile, NtopRecover, NtopRecoverView, ProbeMetric, StagingHint, VolumeCondition} from './types'
 import type {Err, JobKey, Key, Pick, Ref, Reply, Request, Responses, Save, Snap, Task, Template, Tiny, View} from './types'
 
 export const ntopErrors:Record<Code,string>={
@@ -30,9 +30,56 @@ export class StudyError extends Error {
   }
 }
 export const message = (e:unknown) => e instanceof Error?e.message:String(e)
+const metrics:Record<ProbeMetric,string>={
+  xyz:'坐标偏差 / mm',phase:'相位偏差 / rad',gradient:'梯度相对误差',surface:'表面误差与壁厚之比',
+  foot_points:'足点一致性',diagnostics:'投影诊断',schema:'探针表格式'
+}
+const conditions:Record<VolumeCondition,string>={
+  count:'体积个数不符',shape:'体积输出格式不符',outer_box:'外包盒相对误差',closure:'体积闭合相对误差',
+  ordering:'体积大小关系不符（芯体不得超过芯体盒，成品不得小于芯体）',non_positive:'体积必须大于零'
+}
+function checkDetails({code,details:d}:Err){
+  if(d===undefined)return
+  requireValue(d&&typeof d==='object'&&!Array.isArray(d),'审计诊断')
+  let keys:string
+  if('metric' in d){
+    requireValue(code==='probe_failed'&&typeof d.metric==='string'&&Object.hasOwn(metrics,d.metric)&&
+      (d.row_index===undefined?d.metric==='schema':count(d.row_index,0)),'探针诊断')
+    keys=d.row_index===undefined?'metric':'metric row_index'
+  }else{
+    requireValue(code==='volume_failed'&&typeof d.condition==='string'&&Object.hasOwn(conditions,d.condition),'体积诊断')
+    if(d.condition==='count'){
+      exact(d,'condition actual_count expected_count')
+      requireValue((d.expected_count===3||d.expected_count===5)&&count(d.actual_count!,0),'体积个数')
+      return
+    }
+    keys='condition'
+  }
+  if('observed' in d||'limit' in d){
+    requireValue(Number.isFinite(d.observed)&&Number.isFinite(d.limit),'审计数值')
+    keys+=' observed limit'
+  }
+  exact(d,keys)
+}
+function diagnostic(issue:Err){
+  const d=issue.details
+  if(!d)return ''
+  try{checkDetails(issue)}catch{return ''}
+  const label='metric' in d?(d.row_index==null?'':'数据第 '+d.row_index+' 行（0 起）· ')+metrics[d.metric]:conditions[d.condition]
+  if('condition' in d&&d.condition==='count')return ' '+label+'，应有 '+d.expected_count+' 个，实有 '+d.actual_count+' 个。'
+  const comparison='metric' in d&&d.metric==='phase'?'须小于':'限值'
+  return ' '+label+(d.observed==null?'。':'，实测 '+Number(d.observed.toPrecision(8))+'，'+comparison+' '+d.limit+'。')
+}
+const staging=(s:unknown)=>s==='none'||s==='unverified'||typeof s==='string'&&s.startsWith('.tm1-')&&isId(s.slice(5))
+export function stagingMessage(s?:StagingHint){
+  if(!s||!staging(s))return ''
+  if(s==='unverified')return ' 无法核实暂存目录的身份，请勿处理同名目录。'
+  if(s==='none')return ' 未发现本次暂存目录。'
+  return ' 已核实上次保存位置留有暂存目录 '+s+'。如需继续保存，请先完成保存。核对本次目录并确认无用后，可将其移入回收站。'
+}
 export function ntopMessage(error:unknown){
   if(error instanceof StudyError&&Object.hasOwn(ntopErrors,error.issue.code))
-    return ntopErrors[error.issue.code]+'（'+error.issue.code+'）'
+    return ntopErrors[error.issue.code]+'（'+error.issue.code+'）'+diagnostic(error.issue)+stagingMessage(error.issue.staging)
   return '未取得有效的建模答复，请核对原任务状态。'
 }
 function requireValue(valid:unknown,field:string):asserts valid {
@@ -307,6 +354,12 @@ export async function ntopConfigure(generation:number,r:NtopConfigure){
 }
 function ntopSnap(s:Snap,kind:'ntop_build'|'ntop_check',original?:string){
   job(s.job)
+  if(s.error){
+    checkDetails(s.error)
+    if(s.error.staging!==undefined)requireValue(staging(s.error.staging),'暂存标识')
+    if(s.error.recovery_code!==undefined)requireValue(recoverable(s.error.recovery_code)||
+      ['remote_unreachable','credential_required'].includes(s.error.recovery_code),'恢复状态')
+  }
   requireValue(s.kind===kind&&count(s.seq,0)&&typeof s.settled==='boolean'&&Object.hasOwn(phases,s.state)&&
     (kind==='ntop_check'?s.original_request_id===undefined:isId(s.original_request_id)&&(!original||s.original_request_id===original))&&
     Array.isArray(s.actions)&&s.actions.every(a=>a==='cancel')&&(!s.progress||!s.progress.phase||Object.hasOwn(ntopPhases,s.progress.phase)),'建模任务')
@@ -341,7 +394,8 @@ export async function ntopRecover(generation:number,r:NtopRecover){
   requireValue(isId(r.request_id)&&['inspect','cancel','fetch','reconcile'].includes(r.action),'恢复请求')
   if(r.action==='inspect'){
     const info=await send<NtopRecoverView>('ntop_recover',r,generation)
-    exact(info,'request_id profile_id mode pending state code job')
+    exact(info,'request_id profile_id mode pending state code job'+optionalKeys(info,'staging'))
+    if(info.staging!==undefined)requireValue(staging(info.staging),'暂存标识')
     job(info.job)
     requireValue(info.request_id===r.request_id&&isId(info.profile_id)&&(info.mode==='local'||info.mode==='remote')&&
       typeof info.pending==='boolean'&&Object.hasOwn(phases,info.state)&&(info.code===null||Object.hasOwn(ntopErrors,info.code)),'恢复任务身份')

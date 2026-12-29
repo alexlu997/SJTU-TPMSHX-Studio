@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -49,10 +50,12 @@ class Remote:
 
 
 class BuildError(RuntimeError):
-    """Expose only a stable code across the private execution boundary."""
+    """Keep the diagnostic separate from the private job ID."""
 
-    def __init__(self, code):
+    def __init__(self, code, *, remote_job_id=None, details=None):
         self.code = code
+        self.remote_job_id = remote_job_id
+        self.details = details
         super().__init__(code)
 
 
@@ -62,6 +65,13 @@ def _errors(default):
         yield
     except BuildError:
         raise
+    except bridge.VolumeError as exc:
+        details = exc.details
+        if 'observed' in details and not math.isfinite(details['observed']):
+            details = dict(condition=details['condition'])
+        raise BuildError('volume_failed', details=details) from None
+    except probes.ProbeSchemaError as exc:
+        raise BuildError('probe_failed', details=exc.details) from None
     except (bridge.Cancelled, InterruptedError):
         raise BuildError('cancelled') from None
     except TimeoutError:
@@ -69,6 +79,10 @@ def _errors(default):
     except OSError as exc:
         raise BuildError('disk_full' if exc.errno == 28 else default) from None
     except Exception as exc:
+        if default == 'volume_failed':
+            raise BuildError(default, details=dict(condition='shape')) from None
+        if default == 'probe_failed':
+            raise BuildError(default, details=dict(metric='schema')) from None
         code = str(exc)
         if code not in ('credential_required', 'untrusted_transport', 'cancel_unknown', 'capacity',
                         'remote_unreachable', 'request_conflict', 'template_mismatch', 'engine_unavailable'):
@@ -248,13 +262,29 @@ def _bind_job(job, checked, request_id, digest, job_id=None):
 def _record(work_dir, row, *, first=False):
     """Persist the intent before POST and each recovery fact before the next step."""
     path = work_dir / 'remote_intent.json'
-    temp = path if first else work_dir / f'.{uuid.uuid4().hex}.tmp'
+    temp = work_dir / f'.{uuid.uuid4().hex}.tmp'
     with temp.open('x', encoding='utf-8') as stream:
         json.dump(row, stream, sort_keys=True, allow_nan=False)
         stream.flush()
         os.fsync(stream.fileno())
-    if not first:
+    if first:
+        # A partial first write must never look like a submitted request.
+        if os.name == 'nt':
+            os.rename(temp, path)
+        else:
+            os.link(temp, path)
+            temp.unlink()
+    else:
         os.replace(temp, path)
+
+
+def persist_intent(work_dir, row, *, first=False):
+    try:
+        _record(work_dir, row, first=first)
+    except OSError as exc:
+        # Keep the confirmed ID in the private child terminal if the journal lags.
+        raise BuildError('disk_full' if exc.errno == 28 else 'io',
+                         remote_job_id=row['job_id']) from None
 
 
 def _wait(seconds, cancel):
@@ -324,7 +354,7 @@ def _remote_build(profile, token, request_id, checked, receipt, prepared, work_d
         if archive.tell() > limits['upload_bytes']:
             raise BuildError('capacity')
         _progress('uploading', progress, cancel)
-        _record(work_dir, intent, first=True)
+        persist_intent(work_dir, intent, first=True)
         bridge.checkpoint(cancel)
         try:
             job = bridge.remote_submit(profile.origin, template=template, template_sha256=checked['template_sha256'],
@@ -336,7 +366,7 @@ def _remote_build(profile, token, request_id, checked, receipt, prepared, work_d
                 raise BuildError(str(exc)) from None
             raise BuildError('submit_unknown') from None
     intent.update(job_id=job_id, state=job['state'])
-    _record(work_dir, intent)
+    persist_intent(work_dir, intent)
     end = time.monotonic() + limits['timeout_s']
     interval = 0.15
     try:
@@ -358,9 +388,10 @@ def _remote_build(profile, token, request_id, checked, receipt, prepared, work_d
         raise BuildError('build_timeout')
     members = _validate_files(job, checked, limits)
     intent.update(state='completed', output_files=members)
-    _record(work_dir, intent)
+    persist_intent(work_dir, intent)
     outputs = work_dir / 'outputs'
-    outputs.mkdir()
+    with _errors('io'):
+        outputs.mkdir()
     try:
         _progress('downloading', progress, cancel)
         for member in members:
@@ -368,6 +399,8 @@ def _remote_build(profile, token, request_id, checked, receipt, prepared, work_d
                                        max_bytes=member['bytes'], cancel=cancel, **opts)
     except (bridge.Cancelled, InterruptedError):
         raise BuildError('save_cancelled') from None
+    except OSError as exc:
+        raise BuildError({28: 'disk_full', 5: 'io'}.get(exc.errno, 'download_pending')) from None
     except Exception:
         raise BuildError('download_pending') from None
     if bridge._canonical_json_sha256(bridge._bounded_json(outputs / 'output.json')) != bridge._canonical_json_sha256(job['output_json']):
@@ -425,7 +458,7 @@ def audit_build(mapping, stage, output_path, probe_path, *, t_shell_mm=None, can
                                         L_ref_mm=mapping['fields']['L']['min_mm'],
                                         t_min_mm=mapping['formula']['t_min'], cancel=cancel)
         if not table['passed']:
-            raise BuildError('probe_failed')
+            raise BuildError('probe_failed', details=table['details'])
         bridge.checkpoint(cancel)
         summary = dict(count=table['count'], passed=True, max_xyz_mm=table['max_xyz_err_mm'],
                        max_phase_rad=table['max_phase_err_rad'], max_grad_rel=table['max_grad_spectral_err_rel'],
@@ -586,5 +619,6 @@ def run_ntop_build(plan: BuildPlan, profile: Local | Remote, *, bundle_dir: Path
         else:
             remote_id, members = _remote_build(profile, token, request_id, checked, receipt, prepared,
                                                work_dir, limits, cancel, progress)
-        return _seal(plan, checked, receipt, prepared, policy, request_id, job_id, remote_id, members,
-                     work_dir, staging_dir, cancel, progress)
+        with _errors('io' if remote_id else 'output_invalid'):
+            return _seal(plan, checked, receipt, prepared, policy, request_id, job_id, remote_id, members,
+                         work_dir, staging_dir, cancel, progress)

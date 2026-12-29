@@ -894,7 +894,11 @@ def _certified(qc):
         and graph.get("certified") is True
         and graph.get("scope") == "full_box_continuous_v1"
         and graph["unresolved_boxes"] == 0
-        and len(graph["openings"]) == 4
+        and len(graph["openings"]) == len(qc["ports"]) == 4
+        and all(
+            witness["port_index"] == i and witness["side"] == qc["ports"][i]["side"]
+            for i, witness in enumerate(graph["openings"])
+        )
     )
 
 

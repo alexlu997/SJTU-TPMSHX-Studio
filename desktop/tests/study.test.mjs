@@ -491,10 +491,50 @@ test('useStudy merges detail on current reading without reverting pages, blocks 
     assert.equal(apiRef.state.caps.owner,'idle')
     assert.equal(apiRef.blocked,false)
 
-    // Hold a privileged submit across reconnect. Only the new generation may report its outcome.
     const held=deferred(),lookups=[],requests=[]
     const context={preview:fx.preview,mode:'remote',target:fx.check.target,profile_id:fx.checking.profile_id}
     const build={...context,kind:'ntop_build',check:fx.check,transfer:fx.check.transfer_sha256}
+    for(const [phase,releaseAt] of [['failed',3],['cancelled',3],['completed',3],['failed',6]]){
+      let refresh=0,posts=0,frame
+      const checked=deferred()
+      handler=async(method,{request:r})=>{
+        if(method==='ntop_build'){
+          posts++
+          frame={...fx.snap,actions:['cancel'],kind:'ntop_build',job:{...fx.job,request_id:r.request_id},original_request_id:r.request_id,seq:1}
+          return ok(frame)
+        }
+        if(r.op==='status')return ok({...frame,actions:[],seq:2,state:phase,settled:true,
+          error:phase==='failed'?{code:'submit_unknown',message_zh:'待核对'}:null,
+          result:phase==='completed'?{type:'ntop_build',value:{...fx.build,request_id:frame.original_request_id}}:null})
+        if(r.op==='caps'){
+          if(++refresh===Math.min(releaseAt,5))checked.resolve()
+          return ok({...fx.caps,active:null,owner:refresh<releaseAt?'study':'idle',ntop_build_v1:{
+            ...fx.caps.ntop_build_v1,pending:phase==='failed',pending_request_ids:phase==='failed'?[frame.original_request_id]:[]}})
+        }
+        throw Error('unexpected recovery call '+method+' '+r.op+' '+posts)
+      }
+      await React.act(async()=>{
+        if(phase==='completed')assert.equal((await apiRef.run(build)).type,'ntop_build')
+        else await assert.rejects(apiRef.run(build),e=>e.issue?.code===(phase==='failed'?'submit_unknown':'cancelled'))
+      })
+      assert.equal(apiRef.blocked,true)
+      await React.act(async()=>{
+        let timer
+        try{await Promise.race([checked.promise,new Promise(resolve=>{timer=setTimeout(resolve,3000)})])}
+        finally{clearTimeout(timer)}
+      })
+      if(releaseAt>5){
+        assert.equal(refresh,5)
+        assert.equal(apiRef.blocked,true)
+        await React.act(async()=>{await apiRef.refreshCaps()})
+      }
+      assert.equal(apiRef.blocked,false)
+      assert.equal(refresh,releaseAt)
+      assert.equal(posts,1)
+      if(phase==='failed')assert.deepEqual(apiRef.pendingBuilds,[frame.original_request_id])
+      await React.act(async()=>{apiRef.recovery(frame.original_request_id)})
+    }
+    // Hold a privileged submit across reconnect. Only the new generation may report its outcome.
     handler=async(method,{request:r})=>{
       if(method==='ntop_build'){requests.push(r);return held.promise}
       if(r.op==='lookup'){lookups.push(r.request_id);return ok(null)}

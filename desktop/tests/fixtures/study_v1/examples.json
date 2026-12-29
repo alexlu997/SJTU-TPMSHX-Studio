@@ -1,4 +1,10 @@
 {
+  "ntop_failures": [
+    {"code":"probe_failed","details":{"row_index":0,"metric":"phase","observed":0.02,"limit":0.01}},
+    {"code":"probe_failed","details":{"row_index":13,"metric":"phase","observed":0.02,"limit":0.01}},
+    {"code":"volume_failed","details":{"condition":"closure","observed":0.9998914930555556,"limit":0.005}},
+    {"code":"volume_failed","details":{"condition":"count","expected_count":3,"actual_count":2}}
+  ],
   "q": {"request":{"op":"submit","request_id":"88888882-2222-4222-8222-222222222222","task":{"arrangement":"cross","based_on_sha256":null,"cases":[{"P_in_cold_Pa":200000,"P_in_hot_Pa":101325,"Q_W":500,"T_in_cold_K":300,"T_in_hot_K":420,"case":1,"cold_fluid":"water","dP_cold_limit_frac":0.03,"dP_hot_limit_frac":0.05,"dT_hot_K":null,"hot_fluid":"air","mdot_cold_kg_s":0.05,"mdot_hot_kg_s":0.02}],"desktop_hx_v1":true,"height_m":null,"k_s_W_mK":17,"kind":"quick","max_length_m":0.3,"max_span_m":0.2,"mode":"auto","nodes":{"L_cell_mm":[6,7],"t_wall_mm":[0.4],"topologies":["Diamond","Gyroid"]},"parameter_version":"sco2-effective-nu-20260920-v1","port_template":{"kind":"full_open"},"prop_model":"const","refine":false,"resources_sha256":"ef6626100cc1c797f8faff71ea60bc14e78e8c16a9b38a86b007568335127f90","rho_s_kg_m3":7800},"v":1}},
   "f": {"request":{"v":1,"op":"submit","request_id":"22222222-2222-4222-8222-222222222222","task":{"kind":"fine","key":{"ref":{"study_id":"33333333-3333-4333-8333-333333333333","attempt_id":"44444444-4444-4444-8444-444444444444","revision":4,"evidence_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"index":7,"row_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"recommendation_revision":1,"fine_grid":null}}},
   "p": {"request":{"v":1,"op":"submit","request_id":"55555555-5555-4555-8555-555555555555","task":{"kind":"preview","source":{"kind":"run","job_id":"66666666-6666-4666-8666-666666666666","row_version":3,"result_id":"result-01"},"sample":{"counts":[20,10,2],"sampling":"boundaries","route":"phase_v2","extrusion_depth_mm":30}}}},

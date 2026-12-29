@@ -83,6 +83,7 @@ export function fixtures(){
   qc.wall.reach_lower_mm=0.18
   qc.wall.tube={method:'local_h2',min_margin_lower_mm:0.024,global_reach_lower_mm:0.14,nonpositive_count:0}
   qc.continuous_topology={scope:'full_box_continuous_v1',certified:true,boxes_evaluated:5111,volume_boxes:4321,max_depth:8,
+    openings:qc.ports.map(({side},port_index)=>({side,port_index,root:port_index+5,xyz_mm:[0,0,0],radius_lower_mm:0.02})),
     leaf_counts:{D_A:1000,D_B:1000,D_S:1300,A_S:200,B_S:200},unresolved_boxes:0,reason:null,failures:[],
     components_continuous:{A:1,B:1,S:2},regions:['A','B','S','S'].map(phase=>({phase,face:'x_max',face_mask:2,face_radius_lower_mm:0.003}))}
   const attempts=[2,4,8].flatMap(halo=>[2,4].map(scale=>({halo,scale,physical_mask:2,escape_mask:0})))
@@ -174,13 +175,20 @@ export function notebookIpc(m,w,ok,statuses){
       if(bare)delete receipt.t_shell_mm
       const code=w.buildFailure
       w.buildFailure=undefined
-      if(code&&code!=='probe_failed')record(id,code,job,receipt)
+      if(code&&!['probe_failed','volume_failed'].includes(code))record(id,code,job,receipt)
       if(!code&&w.failReveal)record(id,'delivery_unverified',job,receipt)
       const frames=[{...s,seq:2,state:'completed',settled:true,result:null},
         {...s,state:'settling',seq:5,actions:[],progress:{phase:'auditing'}},
         {...s,state:'publishing',seq:6,actions:[],progress:{phase:'publishing'}},
         terminal(s,{type:'ntop_build',value:receipt})]
-      const result=schedule(s,w.holdBuild?[]:code?[terminal(s,null,code)]:frames)
+      const failure=code&&terminal(s,null,code)
+      if(failure&&w.auditDetails){failure.error.details=w.auditDetails;w.auditDetails=undefined}
+      if(code==='disk_full'){
+        const staging='.tm1-'+uuid()
+        Object.assign(failure.error,{staging,recovery_code:'download_pending'})
+        Object.assign(issues.get(id),{staging,code:'download_pending'})
+      }
+      const result=schedule(s,w.holdBuild?[]:code?[failure]:frames)
       if(w.dropResponse){w.dropResponse=false;throw Error('模拟传输中断')}
       return result
     }

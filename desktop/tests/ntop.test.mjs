@@ -237,4 +237,19 @@ test('new geometry evidence distinguishes rejoining, clipped solids and unresolv
   assert.match(html,/class="st-ok">法向分离已证明/)
   assert.match(render({...qc,continuous_topology:{...qc.continuous_topology,certified:false,reason:'cover_depth'}}),/细分深度已达上限/)
   assert.doesNotMatch(render(preview.qc),/整盒全域连续拓扑/)
+  for(const missing of [0,1,null]){
+    const graph=qc.continuous_topology
+    const content=render({...qc,continuous_topology:{...graph,certified:missing===null,
+      openings:graph.openings.filter(o=>o.port_index!==missing).reverse()}})
+    let at=-1
+    preview.ports.forEach((p,i)=>{
+      const title='开口 '+(i+1)+' · '+p.side+' '+(p.role==='inlet'?'入口':'出口')+' · '+
+        p.face[0]+(p.face.endsWith('max')?' 最大面':' 最小面')+' · '
+      const pos=content.indexOf(title+(i===missing?'缺少连续开口见证':'分量 '+(i+5)))
+      assert.ok(pos>at,title)
+      assert.ok(content.indexOf(title+'本侧')>pos)
+      at=pos
+    })
+    assert.equal(content.split('缺少连续开口见证').length,missing===null?1:2)
+  }
 })

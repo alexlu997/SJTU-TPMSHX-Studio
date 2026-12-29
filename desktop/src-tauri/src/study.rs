@@ -463,6 +463,24 @@ fn release(session: &Session, lease: &Lease) {
         gate.study = None
     }
 }
+fn release_settled(session: &Session, generation: u32, observed: Option<&Lease>, snap: &Value) {
+    let Some(owner) = observed else { return };
+    if owner.generation == generation
+        && owner.publishing.get().is_none()
+        && snap["settled"] == true
+        && snap["kind"] != "export"
+        && snap["state"] != "publishing"
+        && snap["build_ack"].is_null()
+        && snap["job"]["request_id"] == owner.request
+        && owner
+            .job
+            .as_deref()
+            .is_some_and(|id| snap["job"]["job_id"] == id)
+    {
+        // release checks the serial and retirement under the same lock.
+        release(session, owner);
+    }
+}
 pub(crate) fn public(mut value: Value) -> Value {
     if let Some(obj) = value["data"].as_object_mut() {
         obj.remove("staged");
@@ -494,6 +512,7 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
         _ => return Ok(fail("invalid")),
     };
     let mut w = session.current(generation).await?;
+    let observed = session.sweep.recover_lock().study.clone();
     let mut result = rpc(&mut w, op, &request).await?;
     if op == "study.caps" && result["ok"] == true {
         if !w.supports_ntop() {
@@ -515,24 +534,8 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
             result["data"]["owner"] = json!(owner);
         }
     }
-    if result["ok"] == true
-        && result["data"]["settled"] == true
-        && !matches!(
-            result["data"]["kind"].as_str(),
-            Some("export" | "ntop_build")
-        )
-    {
-        let job = &result["data"]["job"];
-        let mut gate = session.sweep.recover_lock();
-        if !gate.retiring_study
-            && gate.study.as_ref().is_some_and(|a| {
-                a.generation == generation
-                    && job["request_id"] == a.request
-                    && a.job.as_deref().is_some_and(|id| job["job_id"] == id)
-            })
-        {
-            gate.study = None;
-        }
+    if result["ok"] == true {
+        release_settled(&session, generation, observed.as_ref(), &result["data"]);
     }
     if op == "study.control"
         && request["action"] == "cancel"
@@ -1135,7 +1138,8 @@ mod tests {
         )
         .await
         .unwrap();
-        if !fault.is_empty() && !matches!(fault, "unknown" | "collision") {
+        if !fault.is_empty() && !matches!(fault, "unknown" | "collision" | "second_layer" | "copy")
+        {
             assert!(result.is_err(), "missing fault {fault}: {result:?}");
             s.current(g).await.unwrap().confirm_exit().await.unwrap();
             s.worker.lock().await.take();
@@ -1234,6 +1238,11 @@ mod tests {
             ("remote", ""),
             ("remote", "drop"),
             ("remote", "partial"),
+            ("remote", "second_layer"),
+            ("remote", "copy"),
+            ("remote", "collision"),
+            ("remote", "before_rename"),
+            ("remote", "after_rename"),
             ("local", "before_rename"),
             ("local", "after_rename"),
             ("local", "after_receipt"),
@@ -1325,14 +1334,36 @@ mod tests {
                 if network { "" } else { fault },
             )
             .await;
-            if network {
+            let aborted = matches!(
+                fault,
+                "second_layer" | "copy" | "collision" | "before_rename"
+            );
+            if aborted {
+                assert_eq!(built["state"], "failed");
+                let label = built["error"]["staging"].as_str().unwrap();
+                assert!(label.strip_prefix(".tm1-").is_some_and(id), "{built}");
+                let path = target.join(label);
+                assert!(path.is_dir());
+                assert_eq!(path.join("bundle").exists(), fault != "second_layer");
+                if fault == "copy" {
+                    assert_eq!(built["error"]["code"], "disk_full");
+                }
+                if fault == "collision" {
+                    assert_eq!(built["error"]["code"], "destination_exists");
+                }
+            }
+            let retry = remote && aborted;
+            if network || retry {
                 let expected = if fault == "drop" {
                     "submit_unknown"
                 } else {
                     "download_pending"
                 };
-                assert_eq!(built["error"]["code"], expected, "{built}");
-                fs::rename(dir.join(fault), dir.join(format!("{fault}.done"))).unwrap();
+                if network {
+                    assert_eq!(built["error"]["code"], expected, "{built}");
+                    fs::rename(dir.join(fault), dir.join(format!("{fault}.done"))).unwrap();
+                }
+                let g = s.active_generation.load(Ordering::Acquire);
                 s.current(g).await.unwrap().confirm_exit().await.unwrap();
                 s.worker.lock().await.take();
                 let mut fresh = Worker::start(&s.watch).await.unwrap();
@@ -1351,13 +1382,62 @@ mod tests {
                 let mut summary = info.clone();
                 summary["data"].as_object_mut().unwrap().remove("ack");
                 assert_eq!(summary["data"]["pending"], true);
+                assert_eq!(summary["data"]["code"], expected);
+                if retry {
+                    assert_eq!(info["data"]["ack"]["outcome"], "aborted");
+                    let status = rpc(
+                        &mut *s.current(g).await.unwrap(),
+                        "study.status",
+                        &json!({"v":1,"op":"status","job":built["job"]}),
+                    )
+                    .await
+                    .unwrap();
+                    let snap = status["data"].clone();
+                    let label = nb::residue(snap.clone()).await;
+                    assert_eq!(label, built["error"]["staging"]);
+                    let path = target.join(label.as_str().unwrap());
+                    let backup = target.join(uuid().unwrap());
+                    fs::rename(&path, &backup).unwrap();
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("other.txt"), b"keep").unwrap();
+                    assert_eq!(nb::residue(snap).await, "unverified");
+                    assert_eq!(fs::read(path.join("other.txt")).unwrap(), b"keep");
+                    fs::rename(&path, target.join(uuid().unwrap())).unwrap();
+                    fs::rename(backup, path).unwrap();
+                }
                 eprintln!("P2A_inspect_{fault} {summary}");
                 let fetch = nb::recovery_request(
                     &info["data"],
                     json!({"v":1,"action":"fetch","request_id":rid}),
                 )
                 .unwrap();
-                built = notebook_run(&s, fetch, Some(&target), "").await;
+                let new_target = lab.join(uuid().unwrap());
+                fs::create_dir(&new_target).unwrap();
+                let saved = notebook_run(
+                    &s,
+                    fetch,
+                    Some(if retry { &new_target } else { &target }),
+                    "",
+                )
+                .await;
+                if retry {
+                    assert_eq!(saved["state"], "completed", "{saved}");
+                    assert_eq!(saved["result"]["value"]["request_id"], rid);
+                    assert!(new_target
+                        .join(saved["result"]["value"]["folder_label"].as_str().unwrap())
+                        .join("model.ntop")
+                        .is_file());
+                    let old = rpc(
+                        &mut *s.current(g).await.unwrap(),
+                        "study.status",
+                        &json!({"v":1,"op":"status","job":built["job"]}),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(old["data"]["build_ack"], info["data"]["ack"]);
+                    continue;
+                }
+                built = saved;
                 eprintln!("P2A_fetch_{fault} {built}");
             }
             if fault == "unknown" {
@@ -1429,7 +1509,7 @@ mod tests {
                         .is_some_and(hash));
                     let model = folder.join("model.ntop");
                     if fault == "after_rename" {
-                        let old = target.join("old.ntop");
+                        let old = target.join(format!("{rid}-old.ntop"));
                         fs::rename(&model, &old).unwrap();
                         fs::copy(&old, &model).unwrap();
                     } else {
@@ -1477,7 +1557,7 @@ mod tests {
             .flatten()
             .filter(|e| e.path().join("input.json").is_file())
             .count();
-        assert_eq!(jobs, 3);
+        assert_eq!(jobs, 8);
         let scan=Command::new(std::env::var_os("TM1_PYTHON").unwrap()).args(["-B","-c","import runpy,sys,pathlib;scan=runpy.run_path(sys.argv[1])['check_private'];scan(pathlib.Path(sys.argv[2]));scan(pathlib.Path(sys.argv[3]))"])
             .arg(root.join("tests/python/worker/test_ntop_build.py")).arg(&paths().root).arg(&target).status().unwrap();
         assert!(scan.success());
@@ -1704,6 +1784,43 @@ mod tests {
         assert!(s.current(other.generation).await.is_ok());
         assert_eq!(s.sweep.lock().unwrap().study.as_ref(), Some(&other));
         s.stop(Duration::from_secs(4)).await;
+    }
+
+    #[test]
+    fn settled_status_releases_only_the_observed_non_publisher() {
+        let s = Session::default();
+        for (kind, state) in [
+            ("ntop_check", "completed"),
+            ("ntop_build", "failed"),
+            ("ntop_build", "cancelled"),
+        ] {
+            let req = json!({"request_id":crate::workspace::uuid().unwrap(),"task":{"kind":kind}});
+            let mut lease = Lease::new(7, &req).unwrap();
+            lease.job = Some(crate::workspace::uuid().unwrap());
+            let snap = json!({"job":{"request_id":lease.request,"job_id":lease.job},"kind":kind,"settled":true,"state":state});
+            reserve(&s, &lease).unwrap();
+            s.sweep.recover_lock().retiring_study = true;
+            release_settled(&s, 7, Some(&lease), &snap);
+            s.sweep.recover_lock().retiring_study = false;
+            release_settled(&s, 8, Some(&lease), &snap);
+            let mut stale = snap.clone();
+            stale["job"]["job_id"] = json!(crate::workspace::uuid().unwrap());
+            release_settled(&s, 7, Some(&lease), &stale);
+            assert_eq!(s.sweep.recover_lock().study.as_ref(), Some(&lease));
+            release_settled(&s, 7, Some(&lease), &snap);
+            for generation in [7, 8] {
+                let mut next = Lease::new(generation, &req).unwrap();
+                next.job = lease.job.clone();
+                reserve(&s, &next).unwrap();
+                release_settled(&s, 7, Some(&lease), &snap);
+                next.publishing.set(()).unwrap();
+                let mut published = snap.clone();
+                published["state"] = json!("completed");
+                release_settled(&s, generation, Some(&next), &published);
+                assert_eq!(s.sweep.recover_lock().study.as_ref(), Some(&next));
+                release(&s, &next);
+            }
+        }
     }
 
     #[tokio::test]

@@ -187,6 +187,37 @@ test('shared study schema stays synchronized and validates the new optional fiel
   assert.equal(sent.length,3)
 })
 
+test('audit failures carry closed scalar evidence and no publishable result',async()=>{
+  const {default:schema}=await import('./fixtures/study_v1/contract.json',{with:{type:'json'}})
+  const {default:examples}=await import('./fixtures/study_v1/examples.json',{with:{type:'json'}})
+  const {createElement}=await import('react')
+  const {renderToStaticMarkup}=await import('react-dom/server')
+  const {BuildFailure}=await load('study/NtopBuild.tsx')
+  let error
+  await connect(()=>ok({...snap,kind:'ntop_build',state:'failed',settled:true,original_request_id:job.request_id,actions:[],result:null,error}))
+  const read=()=>api.study(31,{op:'status',job})
+  for(const failure of examples.ntop_failures){
+    error={...failure,message_zh:'private'}
+    const d=error.details
+    assert.ok(d.metric?schema.NtopProbeMetric.split('|').includes(d.metric):schema.NtopVolumeCondition.split('|').includes(d.condition))
+    const frame=await read()
+    assert.equal(frame.result,null)
+    const html=renderToStaticMarkup(createElement(BuildFailure,{error:new api.StudyError(frame.error)}))
+    assert.ok(html.includes(d.metric?'第 '+d.row_index+' 行（0 起）':d.condition==='count'?'应有 3 个，实有 2 个':'体积闭合相对误差'))
+    assert.doesNotMatch(html,/private|打开所在文件夹/)
+    if(d.metric)assert.match(html,/相位偏差 .*实测 0.02，须小于 0.01/)
+    for(const extra of [{path:'private'}, {observed:Infinity}, {row_index:-1}, {raw:'CSV'}, {metric:'unrecognized'}]){
+      error={...failure,details:{...d,...extra}}
+      await assert.rejects(read())
+    }
+  }
+  assert.ok(schema.NtopError.split('|').includes('io'))
+  for(const staging of ['.tm1-wrong','path/name','..','unverified/dir']){
+    error={code:'io',staging}
+    await assert.rejects(read())
+  }
+})
+
 test('notebook IPC shapes, forbidden generic tasks and the ordered receipt vector',async()=>{
   const {readFile}=await import('node:fs/promises')
   const {createHash}=await import('node:crypto')

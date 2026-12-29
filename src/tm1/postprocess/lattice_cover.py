@@ -153,8 +153,10 @@ def _verify(graph, main_sites, ports, probes, sites):
                 radius = min(radius, _down(point[j + 1] - lo), _down(hi - point[j + 1]))
         if radius <= 0:
             missing = True
+            continue
         openings.append(
             dict(
+                port_index=i,
                 side=side,
                 root=main[side],
                 xyz_mm=list(point[1:]),

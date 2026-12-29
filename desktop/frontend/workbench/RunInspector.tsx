@@ -113,7 +113,7 @@ function EngineeringMetrics({metrics,crossFlow}:{metrics?:Record<string,Metric>;
   </section>
 }
 
-export function RunInspector({ntop,receipt,updating,selection, groups, probe, onClear,load,save,timing,frame}: {ntop?:{open:()=>void;reason?:string};receipt?:string;updating?:boolean;timing?:string;frame?:ReturnType<typeof measureFrame>;save?:(kind:'png'|'csv')=>void;load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
+export function RunInspector({ntop,receipt,updating,selection, groups, probe, onClear,load,save,timing,frame}: {ntop?:{open:()=>void;reason?:string;build?:boolean};receipt?:string;updating?:boolean;timing?:string;frame?:ReturnType<typeof measureFrame>;save?:(kind:'png'|'csv')=>void;load?:()=>void;selection: Selection; groups: Groups; probe: Probe | null; onClear: () => void}) {
   const {field: f, run: {job: {warnings}}} = selection
   const run=runtime(selection.run.job)
   const energy = f.metrics.energy_imbalance_rel.value
@@ -137,7 +137,7 @@ export function RunInspector({ntop,receipt,updating,selection, groups, probe, on
       <button data-load-case disabled={!load} onClick={load}>{selection.run.entry?.read_only?'复制为当前实验口径草稿':'载入参数到算例'}</button>
       <button title="导出当前场图 PNG" aria-label="导出场图 PNG" data-export-png disabled={!save} onClick={()=>save?.('png')}>PNG</button>
       <button title="导出指标 CSV" aria-label="导出指标 CSV" data-export-csv disabled={!save} onClick={()=>save?.('csv')}>CSV</button>
-      {ntop&&<button data-export-ntop title={ntop.reason} disabled={!!ntop.reason} onClick={ntop.open}>导出 nTop 逆向包</button>}
+      {ntop&&<button data-export-ntop title={ntop.reason} disabled={!!ntop.reason} onClick={ntop.open}>{ntop.build?'导出与 nTop 建模':'导出 nTop 逆向包'}</button>}
     </div>}
     {ntop?.reason&&<p className="save-receipt">{ntop.reason}</p>}
     {receipt&&<p className="save-receipt" role="status">{receipt}</p>}

@@ -38,6 +38,17 @@ const ROOT_FILES: [&str; 6] = [
 const DIGESTS: [&str; 3] = ["provenance_sha256", "receipt_sha256", "tree_sha256"];
 type Id = [u32; 3];
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reservation {
+    job: Value,
+    original: Value,
+    tree_sha256: Value,
+    parent: PathBuf,
+    parent_id: Id,
+    staging: String,
+}
+
 #[derive(Default)]
 pub struct Publications {
     live: HashMap<String, (u32, String, Intent)>,
@@ -386,11 +397,28 @@ fn commit(source: &Path, selected: Destination, journal: &Path, snap: &Value) ->
     }
     let staging = format!(".tm1-{}", workspace::uuid()?);
     let path = parent.join(&staging);
+    let parent_id = identity(parent_pin)?;
+    write(
+        journal,
+        "reservation.json",
+        &Reservation {
+            job: snap["job"].clone(),
+            original: snap["original_request_id"].clone(),
+            tree_sha256: s["tree_sha256"].clone(),
+            parent: parent.clone(),
+            parent_id,
+            staging: staging.clone(),
+        },
+    )?;
     fs::create_dir(&path).map_err(io_error)?;
-    let dir = Pinned::for_rename(path.clone())?;
+    let dir = Pinned::for_rename(path.clone()).map_err(|_| UNKNOWN)?;
     if dir.absolute_name()? != parent_pin.absolute_name()?.join(&staging) {
-        return Err(INVALID.into());
+        return Err(UNKNOWN.into());
     }
+    let folder_id = identity(&dir).map_err(|_| UNKNOWN)?;
+    write(journal, "folder.json", &folder_id).map_err(|_| UNKNOWN)?;
+    #[cfg(test)]
+    fault_at("second_layer").map_err(|_| "io")?;
     fs::create_dir(path.join("bundle")).map_err(io_error)?;
     let bundle = Pinned::new(path.join("bundle"))?;
     let mut outputs = vec![];
@@ -407,8 +435,8 @@ fn commit(source: &Path, selected: Destination, journal: &Path, snap: &Value) ->
         job: snap["job"].clone(),
         staged: s.clone(),
         parent: parent.clone(),
-        parent_id: identity(parent_pin)?,
-        folder_id: identity(&dir)?,
+        parent_id,
+        folder_id,
         bundle_id: identity(&bundle)?,
         file_ids: outputs.iter().map(file_id).collect::<Reply<_>>()?,
         staging,
@@ -419,6 +447,8 @@ fn commit(source: &Path, selected: Destination, journal: &Path, snap: &Value) ->
     for ((file, m), out) in inputs.iter_mut().zip(&all).zip(outputs) {
         let before = file_id(file)?;
         transfer(file, m, Some(out))?;
+        #[cfg(test)]
+        fault_at("copy").map_err(|_| "disk_full")?;
         if file_id(file)? != before {
             return Err(INVALID.into());
         }
@@ -429,6 +459,8 @@ fn commit(source: &Path, selected: Destination, journal: &Path, snap: &Value) ->
     let target = parent.join(&intent.folder_label);
     #[cfg(test)]
     fault_at("before_rename")?;
+    // After this point a crash needs full delivery reconciliation.
+    write(journal, "renaming.json", &folder_id)?;
     #[cfg(test)]
     if fault_at("collision").is_err() {
         fs::create_dir(&target).unwrap();
@@ -568,35 +600,69 @@ fn reconcile(snap: &Value, repair: bool) -> Reply<Intent> {
     Ok(i)
 }
 
-fn pre_rename(snap: &Value) -> bool {
-    let verify = || -> Reply<bool> {
-        let (_, pins) = journal(&snap["job"], false)?;
-        let pin = pins.last().ok_or(UNKNOWN)?;
-        let intent = read_intent(pin, "intent.json", &snap["job"])?;
-        if intent.staged != snap["staged"]
-            || pin
-                .absolute_name()?
-                .join("receipt.json")
-                .try_exists()
-                .map_err(io_error)?
+fn staging(snap: &Value, interrupted: bool) -> Reply<Option<String>> {
+    let (path, pins) = journal(&snap["job"], false)?;
+    let pin = pins.last().ok_or(UNKNOWN)?;
+    if path.join("receipt.json").try_exists().map_err(io_error)?
+        || interrupted && path.join("renaming.json").try_exists().map_err(io_error)?
+    {
+        return Err(UNKNOWN.into());
+    }
+    if !path
+        .join("reservation.json")
+        .try_exists()
+        .map_err(io_error)?
+    {
+        if path.join("intent.json").try_exists().map_err(io_error)?
+            || path.join("folder.json").try_exists().map_err(io_error)?
         {
-            return Ok(false);
+            return Err(UNKNOWN.into());
         }
-        let exe = std::env::current_exe().map_err(io_error)?;
-        let parent = verify_parent(
-            &intent.parent,
-            &[&paths().root, exe.parent().ok_or(INVALID)?],
-        )?;
-        let dir = Pinned::new(intent.parent.join(&intent.staging))?;
-        Ok(identity(parent.last().ok_or(UNKNOWN)?)? == intent.parent_id
-            && identity(&dir)? == intent.folder_id
-            && !intent
-                .parent
-                .join(&intent.folder_label)
-                .try_exists()
-                .map_err(io_error)?)
+        return Ok(None);
+    }
+    let r: Reservation =
+        serde_json::from_slice(&pin.read_bounded("reservation.json")?).map_err(|_| UNKNOWN)?;
+    let proof = if snap["state"] == "publishing" {
+        &snap["staged"]
+    } else {
+        &snap["build_proof"]
     };
-    verify().unwrap_or(false)
+    if r.job != snap["job"]
+        || r.original != snap["original_request_id"]
+        || r.tree_sha256 != proof["tree_sha256"]
+        || !r.staging.strip_prefix(".tm1-").is_some_and(study::id)
+    {
+        return Err(UNKNOWN.into());
+    }
+    let exe = std::env::current_exe().map_err(io_error)?;
+    let parent = verify_parent(&r.parent, &[&paths().root, exe.parent().ok_or(INVALID)?])?;
+    let base = parent.last().ok_or(UNKNOWN)?;
+    if identity(base)? != r.parent_id {
+        return Err(UNKNOWN.into());
+    }
+    let dir = r.parent.join(&r.staging);
+    if !path.join("folder.json").try_exists().map_err(io_error)?
+        && !dir.try_exists().map_err(io_error)?
+    {
+        return Ok(None);
+    }
+    let expected: Id =
+        serde_json::from_slice(&pin.read_bounded("folder.json")?).map_err(|_| UNKNOWN)?;
+    let held = Pinned::new(dir)?;
+    if identity(&held)? != expected
+        || held.absolute_name()? != base.absolute_name()?.join(&r.staging)
+    {
+        return Err(UNKNOWN.into());
+    }
+    Ok(Some(r.staging))
+}
+
+pub(crate) async fn residue(snap: Value) -> Value {
+    match tauri::async_runtime::spawn_blocking(move || staging(&snap, false)).await {
+        Ok(Ok(Some(name))) => json!(name),
+        Ok(Ok(None)) => json!("none"),
+        _ => json!("unverified"),
+    }
 }
 pub async fn recover_publication(s: &Session, w: &mut Worker, snap: &Value) -> Reply<()> {
     if !w.supports_ntop() {
@@ -606,7 +672,7 @@ pub async fn recover_publication(s: &Session, w: &mut Worker, snap: &Value) -> R
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         if reconcile(&task, true).is_ok() {
             "published"
-        } else if pre_rename(&task) {
+        } else if matches!(staging(&task, true), Ok(Some(_))) {
             "aborted"
         } else {
             "unknown"
@@ -665,7 +731,13 @@ pub async fn publish(
             .join(sid)
             .join(task["job"]["request_id"].as_str().ok_or(INVALID)?)
             .join("out");
-        commit(&source, parent, &dir, &task)
+        let result = commit(&source, parent, &dir, &task);
+        if let Err(e) = &result {
+            if e != UNKNOWN && e != "power_loss" && staging(&task, false).is_err() {
+                return Err(UNKNOWN.into());
+            }
+        }
+        result
     })
     .await;
     let key = owner.request.clone();
@@ -715,8 +787,15 @@ pub async fn merge(s: &Session, generation: u32, reply: &mut Value, authorize: b
     else {
         return;
     };
-    if let Some(code) = s.builds.recover_lock().failures.get(&rid) {
-        reply["data"]["error"] = study::error(code);
+    if reply["data"]["build_ack"]["outcome"] == "aborted" {
+        let hint = residue(reply["data"].clone()).await;
+        if let Some(code) = s.builds.recover_lock().failures.get(&rid) {
+            let local = study::error(code);
+            for (key, value) in local.as_object().unwrap() {
+                reply["data"]["error"][key] = value.clone();
+            }
+        }
+        reply["data"]["error"]["staging"] = hint;
         return;
     }
     let unknown = reply["data"]["build_ack"]["outcome"] == "unknown";
@@ -936,6 +1015,18 @@ pub async fn ntop_recover(
     if inspect["ok"] != true {
         return Ok(inspect);
     }
+    let aborted = inspect["data"]["ack"]["outcome"] == "aborted";
+    if aborted {
+        let snap = status(&mut w, &inspect["data"]["job"]).await?;
+        if !confirmed(&snap, &inspect["data"]["ack"]) {
+            return Ok(fail(UNKNOWN));
+        }
+        let hint = residue(snap["data"].clone()).await;
+        if hint == "unverified" {
+            inspect["data"]["code"] = json!(UNKNOWN);
+        }
+        inspect["data"]["staging"] = hint;
+    }
     if request["action"] == "inspect" {
         if let Some(map) = inspect["data"].as_object_mut() {
             map.remove("ack");
@@ -964,7 +1055,11 @@ pub async fn ntop_recover(
     }
     if info["mode"] != "remote"
         || info["pending"] != true
-        || !info["ack"].is_null()
+        || (!info["ack"].is_null()
+            && !(aborted
+                && request["action"] == "fetch"
+                && info["code"] == "download_pending"
+                && info["staging"] != "unverified"))
         || info["state"] == "publishing"
         || s.sweep.recover_lock().occupied()
     {

@@ -7,6 +7,7 @@ import {setTimeout as delay} from 'node:timers/promises'
 import {resolve,extname} from 'node:path'
 import assert from 'node:assert/strict'
 import {fixtures,notebookIpc} from './mock.mjs'
+import examples from './examples.json' with {type:'json'}
 
 const desktop=fileURLToPath(new URL('../../../',import.meta.url))
 const evidence=resolve(desktop,'../.cache/p2b/views')
@@ -253,6 +254,7 @@ try{
     await shot(width+'-selected-run')
     if(width===940)await click('检查器')
     await until("visible('[data-export-ntop]')&&!visible('[data-export-ntop]').disabled")
+    assert.equal(await evaluate("visible('[data-export-ntop]').textContent"),width===940?'导出 nTop 逆向包':'导出与 nTop 建模')
     await evaluate("visible('[data-export-ntop]').click()")
     await until("visible('.st-sampling input:nth-last-child(1)')")
     await shot(width+'-2d-depth')
@@ -504,12 +506,16 @@ try{
   await click('取消建模',modal)
   await until("visible('.st-export').innerText.includes('已取消')")
   await click('关闭',modal)
-  await evaluate('window.holdBuild=false;window.buildFailure="probe_failed"')
-  await begin();await check();await click(generate)
-  await until("visible('.st-export').innerText.includes('探针审计未通过')")
-  assert.equal(await evaluate("!!button('打开所在文件夹')"),false)
-  await click('关闭',modal)
-  for(const code of ['submit_unknown','cancel_unknown','save_cancelled','download_pending','publish_unknown','delivery_unverified']){
+  await evaluate('window.holdBuild=false')
+  for(const {code,details} of examples.ntop_failures){
+    await evaluate("window.buildFailure='"+code+"';window.auditDetails="+JSON.stringify(details))
+    await begin();await check();await click(generate)
+    const text=details.metric?'数据第 '+details.row_index+' 行（0 起）':details.condition==='count'?'应有 3 个，实有 2 个':'体积闭合相对误差'
+    await until("visible('.st-export').innerText.includes('"+text+"')")
+    assert.equal(await evaluate("!!button('打开所在文件夹')||visible('.st-export').innerText.includes('不应展示底层文本')"),false)
+    await click('关闭',modal)
+  }
+  for(const code of ['submit_unknown','cancel_unknown','save_cancelled','download_pending','disk_full','publish_unknown','delivery_unverified']){
     await begin()
     if(!['publish_unknown','delivery_unverified'].includes(code))await remote()
     await check()
@@ -530,6 +536,10 @@ try{
         await inspect()
       }
       await click('复核本地交付')
+    }else if(code==='disk_full'){
+      await until("visible('.ntop-recovery')?.innerText.includes('暂存目录 .tm1-')")
+      assert.equal(await evaluate("!!button('撤销工位作业')"),false)
+      await click('选择新位置保存原作业')
     }else if(code==='cancel_unknown'){
       await click('撤销工位作业')
       await until("visible('.st-export').innerText.includes('已确认作业取消')")

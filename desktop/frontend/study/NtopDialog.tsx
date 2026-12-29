@@ -1,7 +1,7 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {CircleCheck, CircleX, FolderOpen} from 'lucide-react'
 import {GeometryQuality} from './GeometryQuality'
-import {BuildProgress, BuildReceipt, NtopBuild} from './NtopBuild'
+import {BuildFailure, BuildProgress, BuildReceipt, NtopBuild} from './NtopBuild'
 import {message, ntopMessage, recoverable, reveal, StudyError} from './api'
 import {canBuild, checks, choiceLabel, format, integer, canPublish, samePreview, numberInput, phases, sampleCount, supportsBuild, tracks, warningDigest} from './projection'
 import {Modal} from './StudyHistory'
@@ -89,6 +89,7 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
   const [plan,ready]=useState<Preview>(),[receipt,saved]=useState<Receipt>()
   const [modeling,model]=useState(false)
   const [built,delivered]=useState<{receipt:NtopBuildReceipt;template:string}>()
+  const [buildError,showFailure]=useState<StudyError>()
   const [confirmed,confirm]=useState<string>()
   const [error,fail]=useState(''),[status,notify]=useState('')
   const [busy,working]=useState<'preview'|'save'|'check'|'build'|'config'>(),[unknown,block]=useState(false)
@@ -104,7 +105,7 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
   const max=caps?.limits.max_phase_points
   function invalidate(){
     ticket.current++
-    ready(undefined);model(false);confirm(undefined);fail('');notify('')
+    ready(undefined);model(false);confirm(undefined);fail('');notify('');showFailure(undefined)
   }
   useLayoutEffect(()=>()=>{ticket.current++},[])
   useEffect(()=>{
@@ -158,9 +159,10 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
     !!enabled&&!busy&&!study.blocked&&!unknown&&!modeling
   function rejectBuild(e:unknown){
     invalidate()
-    if(e instanceof StudyError&&e.requestId&&recoverable(e.issue.code)){
+    if(e instanceof StudyError&&e.requestId&&(e.issue.recovery_code||recoverable(e.issue.code))){
       close();study.patch({recoveryId:e.requestId})
-    }else fail(ntopMessage(e))
+    }else if(e instanceof StudyError&&(e.issue.details||e.issue.staging))showFailure(e)
+    else fail(ntopMessage(e))
   }
   async function publish(){
     if(!allowed||!plan||active.current)return
@@ -189,6 +191,7 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
     <div className="st-scroll">
       <p><b>{target.label}</b> · {dimension}D{source.kind==='candidate'&&' · '+choiceLabel(source.pick)}</p>
       <p className="st-warn">{target.qualification}</p>
+      {buildError&&<BuildFailure error={buildError}/>}
       {built?<BuildReceipt study={study} {...built} recheck={e=>{
         close();study.recheckDelivery(built.receipt,e)
       }}/>:receipt?<SavedPackage receipt={receipt} generation={generation}/>:<>
@@ -230,6 +233,7 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
     <div className="st-actions">
       {building&&snap&&!snap.settled?<BuildProgress study={study} checking={busy==='check'}/>:
         error?<span role="alert">{error}</span>:<span role="status">{busy==='build'?'请选择本机保存位置…':busy==='check'?'正在检查环境…':progress}</span>}
+      {!busy&&study.blocked&&<button onClick={()=>void study.refreshCaps()}>刷新状态</button>}
       {!done&&!checking&&<button data-testid="ntop-preview" disabled={!!busy||study.blocked||!enabled||unknown} onClick={preview}>检查几何并预览</button>}
       {checking&&<button data-testid="cancel-preview" disabled={!cancellable} onClick={cancel}>取消预览</button>}
       <button disabled={!!busy} onClick={close}>{done?'完成':'关闭'}</button>

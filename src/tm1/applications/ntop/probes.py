@@ -25,6 +25,12 @@ _OPTIONAL_FOOT_COLS = ('d_mm', 'T_foot_mm')
 _ALLOWED_PROBE_COLS = frozenset((*_MANDATORY_PROBE_COLS, *_OPTIONAL_DIAG_COLS, *_OPTIONAL_FOOT_COLS))
 
 
+class ProbeSchemaError(ValueError):
+    def __init__(self, row_index, message):
+        super().__init__(message)
+        self.details = dict(metric='schema', row_index=row_index)
+
+
 def _finite_float(val: Any, label: str) -> float:
     if isinstance(val, bool):
         raise ValueError(f'{label}: boolean is not a valid float')
@@ -86,13 +92,16 @@ def verify_probe_csv(
             if cancel is not None and cancel():
                 raise InterruptedError('cancelled')
             if len(raw_row) != len(clean_header):
-                raise ValueError(f'{actual_csv_path}: row {idx} has missing or extra columns')
+                raise ProbeSchemaError(idx, f'row {idx} has missing or extra columns')
             if idx >= len(expected_probes):
-                raise ValueError('Probe row count mismatch: extra rows')
-            rows.append({k: float(v) for k, v in zip(clean_header, raw_row, strict=True)})
+                raise ProbeSchemaError(idx, 'Probe row count mismatch: extra rows')
+            try:
+                rows.append({k: float(v) for k, v in zip(clean_header, raw_row, strict=True)})
+            except ValueError:
+                raise ProbeSchemaError(idx, 'Invalid probe number') from None
 
     if len(rows) != len(expected_probes):
-        raise ValueError(f'Probe row count mismatch: actual {len(rows)} vs expected {len(expected_probes)}')
+        raise ProbeSchemaError(len(rows), f'Probe row count mismatch: actual {len(rows)} vs expected {len(expected_probes)}')
 
     diag_checked = len(diag_present) == len(_OPTIONAL_DIAG_COLS)
     foot_checked = len(foot_present) == len(_OPTIONAL_FOOT_COLS)
@@ -105,6 +114,14 @@ def verify_probe_csv(
     max_df_frac = 0.0
     scale_j = L_ref / (2.0 * math.pi)
     violations: list[str] = []
+    details = {}
+
+    def violation(metric, message, observed=None, limit=None):
+        if not violations:
+            details.update(row_index=i, metric=metric)
+            if observed is not None and math.isfinite(observed):
+                details.update(observed=observed, limit=limit)
+        violations.append(f'row {i}: {message}')
 
     for i, (exp, act) in enumerate(zip(expected_probes, rows, strict=True)):
         if cancel is not None and cancel():
@@ -135,7 +152,7 @@ def verify_probe_csv(
         )
         f_act = float(act['Fsolid'])
         if not (np.isfinite(act_xyz).all() and np.isfinite(act_p).all() and np.isfinite(act_j).all() and math.isfinite(f_act)):
-            violations.append(f'row {i}: non-finite probe output')
+            violation('schema', 'non-finite probe output')
             continue
 
         dxyz = float(np.max(np.abs(act_xyz - exp_xyz)))
@@ -143,7 +160,7 @@ def verify_probe_csv(
             peaks['xyz'] = i
             max_xyz = dxyz
         if dxyz > MAX_XYZ:
-            violations.append(f'row {i}: probe xyz mismatch {act_xyz.tolist()} vs {exp_xyz.tolist()}')
+            violation('xyz', 'probe xyz mismatch', dxyz, MAX_XYZ)
 
         dp = float(np.max(np.abs(act_p - exp_p)))
         if dp > max_dp:
@@ -165,24 +182,24 @@ def verify_probe_csv(
 
         # Strict < max_phase_rad per Section 5.4 gate; <= for J and F ratios.
         if dp >= lim_p:
-            violations.append(f'row {i}: |dP|={dp:.6g} rad >= {lim_p}')
+            violation('phase', f'|dP|={dp:.6g} rad >= {lim_p}', dp, lim_p)
         if dj_spec > lim_j:
-            violations.append(f'row {i}: spectral |dJ|={dj_spec:.6g} > {lim_j}')
+            violation('gradient', f'spectral |dJ|={dj_spec:.6g} > {lim_j}', dj_spec, lim_j)
         if df_frac > lim_f:
-            violations.append(f'row {i}: |dF|/T={df_frac:.6g} > {lim_f}')
+            violation('surface', f'|dF|/T={df_frac:.6g} > {lim_f}', df_frac, lim_f)
 
         foot_near = False
         if foot_checked:
             d_val = act['d_mm']
             tf_val = act['T_foot_mm']
             if not (math.isfinite(d_val) and math.isfinite(tf_val) and tf_val > 0.0):
-                violations.append(f'row {i}: invalid d_mm={d_val!r} or T_foot_mm={tf_val!r}')
+                violation('foot_points', 'invalid d_mm or T_foot_mm')
                 continue
             expected_f_from_foot = abs(d_val) - 0.5 * tf_val
-            if abs(f_act - expected_f_from_foot) > 1e-5 * max(1.0, tf_val):
-                violations.append(
-                    f'row {i}: Fsolid={f_act:.6g} disagrees with |d_mm|-T_foot_mm/2={expected_f_from_foot:.6g}'
-                )
+            delta = abs(f_act - expected_f_from_foot)
+            limit = 1e-5 * max(1.0, tf_val)
+            if delta > limit:
+                violation('foot_points', 'Fsolid disagrees with the foot point', delta, limit)
             foot_near = abs(d_val) <= 0.55 * tf_val + 1e-9
 
         if diag_checked:
@@ -192,15 +209,15 @@ def verify_probe_csv(
             # Native wall_at() enforces near-wall bounds iff |d| <= 0.55*T (F <= 0.05*T); optional foot columns cannot cancel it.
             near_wall = (exp_f <= 0.05 * t_loc + 1e-9) or (f_act <= 0.05 * t_loc + 1e-9) or foot_near
             if not math.isfinite(res_val) or res_val < 0.0:
-                violations.append(f'row {i}: invalid residual={res_val!r} (must be finite >= 0)')
+                violation('diagnostics', 'invalid residual', res_val, 0)
             elif near_wall and res_val > 1e-4 * t_min:
-                violations.append(f'row {i}: near-wall residual={res_val:.6g} > {1e-4 * t_min:.6g}')
+                violation('diagnostics', 'near-wall residual', res_val, 1e-4 * t_min)
             if not math.isfinite(tan_val) or tan_val < 0.0:
-                violations.append(f'row {i}: invalid tangent={tan_val!r} (must be finite >= 0)')
+                violation('diagnostics', 'invalid tangent', tan_val, 0)
             elif near_wall and tan_val > 1e-3 * t_min:
-                violations.append(f'row {i}: near-wall tangent={tan_val:.6g} > {1e-3 * t_min:.6g}')
+                violation('diagnostics', 'near-wall tangent', tan_val, 1e-3 * t_min)
             if not math.isfinite(reg_val) or reg_val not in (0.0, 1.0) or reg_val != 1.0:
-                violations.append(f'row {i}: invalid regular={reg_val!r} (must be 1)')
+                violation('diagnostics', 'invalid regular', reg_val, 1)
 
     return {
         'passed': len(violations) == 0,
@@ -214,4 +231,5 @@ def verify_probe_csv(
         'max_grad_fro_err_rel': max_dj_fro,
         'max_surface_err_frac': max_df_frac,
         'violations': violations[:20],
+        **({'details': details} if violations else {}),
     }

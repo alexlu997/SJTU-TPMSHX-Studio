@@ -38,10 +38,34 @@ def test_full_face_and_thread_determinism():
     assert all(v["boxes_evaluated"] > 0 for v in g["faces"].values())
     assert all(k > 0 for k in g["leaf_counts"].values())
     assert g["components_continuous"] == {"A": 1, "B": 1, "S": 3}
-    assert len(g["openings"]) == 4
+    assert [v["port_index"] for v in g["openings"]] == list(range(4))
     for v in g["openings"]:
         assert v["root"] == g["main"][v["side"]]
         assert v["radius_lower_mm"] > 0
+
+
+@pytest.mark.parametrize("missing", [0, 1])
+def test_missing_anchor_preserves_the_original_port_number(missing):
+    p = solve_phase([7] * 3, 7.0, 0.6)
+    ports = [
+        dict(side=side, role="outlet" if i else "inlet", face="x_max" if i else "x_min",
+             flow=[1, 0, 0], ranges_mm=[[7*i, 7*i], [0, 7], [0, 7]])
+        for side in "AB" for i in (0, 1)
+    ]
+    if missing:
+        ports[0], ports[1] = ports[1], ports[0]
+        ports[0].update(role="inlet", flow=[-1, 0, 0])
+        ports[1].update(role="outlet", flow=[-1, 0, 0])
+    ports[missing]["ranges_mm"][1:] = [[0, 4.2], [0, 0.06]]
+    result = qc.quality_check(p, ports=ports)
+    graph = result["continuous_topology"]
+    assert result["ports"][missing]["connected_mm2"] > 0
+    assert graph["reason"] == "missing_strict_anchor" and not result["export_allowed"]
+    assert [v["port_index"] for v in graph["openings"]] == [i for i in range(4) if i != missing]
+    for witness in graph["openings"]:
+        port = ports[witness["port_index"]]
+        assert witness["xyz_mm"][0] == port["ranges_mm"][0][0]
+        assert witness["side"] == port["side"]
 
 
 def test_physical_vertex_tangent_and_subvoxel_pocket():

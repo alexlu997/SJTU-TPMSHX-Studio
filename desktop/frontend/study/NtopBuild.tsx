@@ -1,6 +1,6 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {FolderOpen} from 'lucide-react'
-import {ntopConfigure, ntopErrors, ntopMessage, ntopRecover, recoverable, reveal, StudyError} from './api'
+import {ntopConfigure, ntopErrors, ntopMessage, ntopRecover, recoverable, reveal, stagingMessage, StudyError} from './api'
 import {canBuild, canCancel, format, ntopProgress, numberInput, phases} from './projection'
 import {Modal} from './StudyHistory'
 import type {Study} from './state'
@@ -188,6 +188,10 @@ export function NtopBuild({study,caps,plan,confirmed,busy,lock,done,rejected}:{
   </div>
 }
 
+export function BuildFailure({error}:{error:StudyError}){
+  return <p role="alert" className="st-warn">{ntopMessage(error)}</p>
+}
+
 export function BuildReceipt({study,receipt:r,template,recheck}:{
   study:Study;receipt:NtopBuildReceipt;template?:string;recheck:(error?:unknown)=>void
 }){
@@ -232,7 +236,7 @@ export function NtopRecovery({study,id}:{study:Study;id:string}){
   const [error,fail]=useState(''),[status,notify]=useState('')
   const active=useRef(false)
   const code=recoveries[id]?.code
-  const local=!!view&&(view.state==='completed'||view.state==='publishing'||view.code==='publish_unknown'||
+  const local=!!view&&(view.staging==='unverified'||view.state==='completed'||view.state==='publishing'||view.code==='publish_unknown'||
     view.code==='delivery_unverified'||code==='delivery_unverified'||code==='publish_unknown')
   const remote=view?.mode==='remote'&&view.pending&&!local&&['submit_unknown','cancel_unknown','download_pending','save_cancelled',
     'remote_unreachable','credential_required'].includes(view.code??'')
@@ -277,11 +281,14 @@ export function NtopRecovery({study,id}:{study:Study;id:string}){
       }}/>:<>
         <h3>只核对原请求，不重新提交建模</h3>
         {code&&<p className="st-warn">{ntopErrors[code]}（{code}）</p>}
+        {!view&&recoveries[id]?.staging&&<p className="st-warn">{stagingMessage(recoveries[id].staging)}</p>}
         <div className="ntop-buttons"><button data-testid="ntop-inspect" disabled={!ready} onClick={()=>void run('inspect')}>核对状态</button>
+          <button disabled={!!action} onClick={()=>void study.refreshCaps()}>刷新状态</button>
           <small>先读取本地记录。工位的最终状态须通过原作业核实。</small></div>
         {view&&<>
           <p role="status">{modes[view.mode]} · 记录状态 {phases[view.state]}{view.pending?' · 待核对':''}</p>
           {view.code&&view.code!==code&&<p className="st-warn">{ntopErrors[view.code]}（{view.code}）</p>}
+          {view.staging&&<p role="status" className="st-warn">{stagingMessage(view.staging)}</p>}
           {local&&<div className="ntop-buttons"><button className="primary" disabled={!ready} onClick={()=>void run('reconcile')}>复核本地交付</button>
             <small>重新核对原保存目录和全部文件，核验通过后才能打开。</small></div>}
           {remote&&<>
@@ -289,7 +296,7 @@ export function NtopRecovery({study,id}:{study:Study;id:string}){
             <Profile mode="remote" generation={generation} profile={profile} busy={!!action}
               lock={v=>working(v?'config':undefined)} change={setProfile}/>
             <div className="ntop-buttons">
-              <button className="primary" disabled={!ready||!configured(profile)} onClick={()=>void run('fetch')}>继续下载保存</button>
+              <button className="primary" disabled={!ready||!configured(profile)} onClick={()=>void run('fetch')}>{view.staging?'选择新位置保存原作业':'继续下载保存'}</button>
               {view.code!=='download_pending'&&view.code!=='save_cancelled'&&
                 <button className="stop-action" disabled={!ready||!configured(profile)} onClick={()=>void run('cancel')}>撤销工位作业</button>}
             </div>

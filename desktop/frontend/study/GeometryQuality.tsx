@@ -29,7 +29,7 @@ function label(s?:string|null){
 const value=(v:unknown):string=>v==null?'未提供':Array.isArray(v)?v.map(value).join(' × '):typeof v==='number'?format(v,8):String(v)
 const mm=(v:unknown)=>v==null?'未提供':value(v)+' mm'
 
-function Topology({graph:g}:{graph:NonNullable<Quality['continuous_topology']>}){
+function Topology({graph:g,ports}:{graph:NonNullable<Quality['continuous_topology']>;ports:Preview['ports']}){
   const leaves=Object.values(g.leaf_counts)
   const failed=!!g.failures?.length
   return <details open data-testid="continuous-topology">
@@ -42,8 +42,12 @@ function Topology({graph:g}:{graph:NonNullable<Quality['continuous_topology']>})
     <details><summary>物理面正面积见证 · {g.regions?.length?g.regions.filter(r=>r.face_mask&&r.face_radius_lower_mm>0).length+' / '+g.regions.length:'未提供'}</summary>
       {g.regions?.map((r,i)=><p key={i}>{r.phase} 相 · 分量 {i} · {r.face_mask&&r.face_radius_lower_mm>0?
         label(r.face)+' · 半径下界 '+mm(r.face_radius_lower_mm):'缺少正面积见证'}</p>)}
-      {g.openings?.map((o,i)=><p key={'port'+i}>开口 {i+1} · {o.side} 相 · 分量 {o.root} · 半径下界 {mm(o.radius_lower_mm)}</p>)}
     </details>
+    {ports.map((port,i)=>{
+      const o=g.openings?.find(o=>o.port_index===i&&o.side===port.side)
+      return <p key={i} className={o?'':'st-warn'}>开口 {i+1} · {port.side} {port.role==='inlet'?'入口':'出口'} · {label(port.face)} · {o?
+        <>分量 {o.root} · 半径下界 {mm(o.radius_lower_mm)}</>:'缺少连续开口见证'}</p>
+    })}
   </details>
 }
 function Fragments({audit:a}:{audit:NonNullable<Quality['fragment_audit']>}){
@@ -78,7 +82,7 @@ export function GeometryQuality({plan:p}:{plan:Preview}){
       <p>净距下界 {mm(w.clearance_lower_mm)} · 可达半径下界 {mm(w.reach_lower_mm)}</p>
       <p>最薄处 {mm(w.min_normal_xyz_mm)} · 最差坐标 {mm(w.worst_xyz_mm)}</p><p>{w.reason_zh}</p>
     </details>}
-    {q.continuous_topology&&<Topology graph={q.continuous_topology}/>}
+    {q.continuous_topology&&<Topology graph={q.continuous_topology} ports={p.ports}/>}
     {q.fragment_audit&&<Fragments audit={q.fragment_audit}/>}
     {q.ports?.some(port=>port.opposite_mm2>0)&&<p className="st-warn">开口暴露对侧流道，需选择性封堵。</p>}
     {q.distortion&&<details><summary>周期、雅可比与畸变</summary>
@@ -93,7 +97,7 @@ export function GeometryQuality({plan:p}:{plan:Preview}){
     </details>}
     {q.ports&&<details><summary>开口贯通与对侧暴露 · {label(q.port_scope)}</summary>
       {q.ports.map((port,j)=><p className={port.opposite_mm2>0||!port.connected_mm2?'st-warn':''} key={j}>
-        {port.side} {port.role==='inlet'?'入口':'出口'} · {label(port.face)} · 本侧 {value(port.own_mm2)} mm² · 连通 {value(port.connected_mm2)} mm² · 对侧暴露 {value(port.opposite_mm2)} mm²</p>)}
+        开口 {j+1} · {port.side} {port.role==='inlet'?'入口':'出口'} · {label(port.face)} · 本侧 {value(port.own_mm2)} mm² · 连通 {value(port.connected_mm2)} mm² · 对侧暴露 {value(port.opposite_mm2)} mm²</p>)}
     </details>}
     {r&&<p>加密复核 · {r.passed?'通过':'未通过'} · {r.direction} · 最大相位差 {r.max_phase_rad} rad · 雅可比相对误差 {r.relative_J} · 壁厚相对误差 {r.relative_t}</p>}
     <h3>隐式场 · {i.requested?i.eligible?'允许附带':'禁止附带':'未请求'}</h3>

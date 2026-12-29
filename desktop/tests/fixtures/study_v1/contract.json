@@ -383,5 +383,7 @@
     "profile_id?": "ID"
   },
   "NtopPhase": "checking|revalidating|packing|uploading|queued|modeling|downloading|auditing|publishing|reconciling",
-  "NtopError": "invalid|stale_source|build_changed|engine_untrusted|engine_unavailable|template_missing|template_mismatch|schema_mismatch|credential_required|untrusted_transport|remote_unreachable|submit_unknown|cancel_unknown|cancelled|save_cancelled|download_pending|build_timeout|output_invalid|volume_failed|probe_failed|request_conflict|capacity|path_denied|disk_full|publish_unknown"
+  "NtopError": "invalid|stale_source|build_changed|engine_untrusted|engine_unavailable|template_missing|template_mismatch|schema_mismatch|credential_required|untrusted_transport|remote_unreachable|submit_unknown|cancel_unknown|cancelled|save_cancelled|download_pending|build_timeout|output_invalid|volume_failed|probe_failed|request_conflict|capacity|path_denied|disk_full|io|publish_unknown",
+  "NtopProbeMetric": "xyz|phase|gradient|surface|foot_points|diagnostics|schema",
+  "NtopVolumeCondition": "count|shape|outer_box|closure|ordering|non_positive"
 }

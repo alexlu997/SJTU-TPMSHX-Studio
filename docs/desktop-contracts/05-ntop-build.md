@@ -17,6 +17,11 @@ refinement, distortion, ports, and optional implicit interpolation gate.
 The product does not use screening. Both notebook stages use the phase maps
 even when the user includes the implicit file.
 
+Each witness in `continuous_topology.openings` has a zero-based `port_index`
+into `ports`. Show all ports in their original order. Use one-based labels
+for the table and warnings. Mark a missing witness at its original port.
+Do not reuse the next witness. The cover and plan digests include the index.
+
 The Worker passes a frozen `BuildPlan` and a private `Local(exe, templates_dir)`
 or `Remote(origin, allow_tailscale_http=False)` to
 `tm1.applications.ntop.build`. A local profile is the first choice. A remote
@@ -175,6 +180,15 @@ profile rejects it. The v1 service needs a trusted TLS front end for HTTPS.
    build. A workstation can retain or expire its own copy. Neither action
    proves publication.
 
+If the first intent write fails, stop before submission. After that write,
+keep the original request, any confirmed job ID and the last valid intent.
+Report a local `disk_full` or `io` separately from `error.recovery_code`.
+Look up the request if the job ID is missing. Otherwise check that job and
+compare any saved manifest before download. Recovery never submits a build.
+Keep the previous attempt ID until a recovery child takes over. If startup
+fails before handoff, restore the previous pointer. If handoff is uncertain,
+check the intent. Index only the current attempt on restart.
+
 ## Strict acceptance
 
 Require one `Volumes_mm3` output of type `list<real>` in a top-level list
@@ -213,6 +227,14 @@ residual ≤ 1e-4 formula.t_min and tangent ≤ 1e-3 formula.t_min. Report
 presence flags and zero-based peak row indices. Missing diagnostics have no
 measured value. Use `ntop_audit.py audit-build` to repeat the two numerical
 audits. Keep the full STL and seal audits separate.
+
+For a rejected audit, `error.details` can identify the first failing probe
+by zero-based data `row_index` and `metric` (xyz, phase, gradient, surface,
+foot_points, diagnostics or schema). A header error has no row. A volume
+failure uses `condition` (count, shape, outer_box, closure, ordering or
+non_positive). For count, supply `expected_count` and `actual_count`.
+For a measured error, supply finite `observed` and `limit` values together.
+Do not include source text, file names or exception messages.
 
 ## Directory and digests
 
@@ -273,7 +295,7 @@ The publisher adds publishing and reconciling. A staged result is private.
 | build_timeout, output_invalid | Check the time budget or rejected engine output. Do not publish. |
 | volume_failed, probe_failed | A strict audit failed. Keep the evidence private. |
 | request_conflict | The ID already binds different input or a cancellation tombstone. |
-| capacity, path_denied, disk_full | Stop staging. Resolve limits, ownership or storage before another attempt. |
+| capacity, path_denied, disk_full, io | Stop staging. Resolve limits, ownership or storage before another attempt. |
 | publish_unknown | Reopen the original pinned destination and verify every member and journal digest before reconciliation. Never publish a second copy. |
 
 Rust must pin the source and destination chains, journal the intent before
@@ -282,3 +304,16 @@ record the receipt before ack. Send published with matching provenance,
 receipt and tree digests. Send aborted or unknown with null digests. For a
 lost ack, inspect status before replaying that same ack. Keep unresolved
 records across restarts.
+
+Record the parent identity and staging name before directory creation.
+Record the directory ID before the first child and mark the rename boundary.
+After a confirmed abort, `staging` reports the verified `.tm1-<uuid>` name,
+`none` or `unverified`. Never remove a directory by name alone. For a verified
+abort and a completed remote manifest, allow a new destination for the same
+job. Preserve the first ack. If identity or delivery is uncertain, or the
+job was published, allow only local reconciliation.
+
+Release a settled check or build lease only for the observed generation,
+serial, request and job. Keep the lease during publication and retirement.
+After settlement, if Study still owns the session without an active job,
+retry the capabilities query at most four times. Allow a manual refresh.

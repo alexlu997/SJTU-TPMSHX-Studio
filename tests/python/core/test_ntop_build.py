@@ -327,6 +327,212 @@ def test_cancel_local_boundaries(tmp_path, monkeypatch, phase):
     assert not (args['staging_dir'] / 'build_receipt.json').exists()
 
 
+def _study_store(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tm1.applications.worker import study_store
+    from tm1.applications.worker.history_store import _resolve_root_final_path
+
+    root = tmp_path / 'ws'
+    root.mkdir()
+    history = SimpleNamespace(root=root, _root_final_path=_resolve_root_final_path(root), v1_dir=root / 'v1',
+                              session_id=_uid() + '-1', hx=True, job_dir=lambda sid, jid: root / sid / jid)
+    service = SimpleNamespace(history=history, build_fingerprint=dict(engine_commit=None, digest='0' * 64, libraries=[]),
+                              ensure_idle=lambda: None, store=SimpleNamespace(jobs={}, accept=lambda *a, **kw: (kw, True)),
+                              spawn=lambda job: None, children={}, helper=None)
+    monkeypatch.setattr(study_store, 'freeze_compute', lambda *args: (1, {}))
+    return study_store.StudyStore(service)
+
+
+def _restart(store, reverse):
+    from tm1.applications.worker import ntop_build as nb
+    store.close()
+    cold = type(store)(store.service)
+    assert not cold.invalid_requests
+    before = cold.ntop_pending.copy()
+    cold.ntop_pending.clear()
+    for rid in sorted(cold.jobs.values(), reverse=reverse):
+        nb.track(cold, cold.request(rid))
+    assert cold.ntop_pending == before
+    return cold
+
+
+@pytest.mark.parametrize('fault', [
+    'submitting', 'queued', 'completed', 'outputs', 'lookup', 'published', 'unknown', 'aborted',
+    'accept', 'spawn', 'pointer', 'registered',
+])
+def test_remote_delivery_recovery(tmp_path, monkeypatch, fault):
+    import time
+    from contextlib import ExitStack
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    from tm1.applications.protocol.framing import ProtocolError
+    from tm1.applications.worker import ntop_build as nb
+    from tm1.applications.worker.study_protocol import CONTRACT
+
+    store = _study_store(tmp_path, monkeypatch)
+    plan, local, bundle, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
+    token = 'mock-' + _uid()
+    with _server(tmp_path, local, token, monkeypatch) as (remote, runtime):
+        check = build.check_environment(plan, remote, work_dir=tmp_path / 'test', token=token)
+        args = _args(tmp_path / 'build', check, bundle)
+        rid = args['request_id']
+        work = store.base / '_ntop' / rid / 'run'
+        args['work_dir'] = work
+        bind = dict(session_id=store.sid, generation=1, profile_id=plan.profile_id, mode='remote',
+                    profile_revision=1, origin=remote.origin, allow_tailscale_http=False)
+        task = dict(kind='ntop_build', mode='remote', profile_id=plan.profile_id)
+        info = dict(plan=asdict(plan), checked=check, identity=nb.identity(bind))
+        job = dict(request_id=rid, job_id=args['job_id'])
+        accepted = dict(task=task, ntop=info, job=job, intent='a' * 64)
+        r = dict(format=CONTRACT, session_id=store.sid, job=job, kind='ntop_build', state='submitted',
+                 study_id=None, attempt_id=None, revision=None, mode='remote', original_request_id=rid,
+                 error=None, progress=None, cpu_limit=1, last_seq=1, pause_requested=False, cancel_requested=False,
+                 profile_id=plan.profile_id, intent=accepted['intent'], settled=False, seq=1,
+                 ticket_sha256=nb.digest(dict(task=task, ntop=info)))
+        store.save(r, exclusive=True)
+        store.active = job
+        posts, lookups = [], []
+        post, lookup, record, mkdir = bridge.remote_submit, bridge.remote_lookup, build._record, Path.mkdir
+
+        def submit(*a, **kw):
+            posts.append(kw['request_id'])
+            reply = post(*a, **kw)
+            if fault == 'lookup':
+                raise ConnectionError('response lost')
+            return reply
+
+        def locate(origin, request_id, **kw):
+            lookups.append(request_id)
+            return lookup(origin, request_id, **kw)
+
+        def fail_write(path, row, **kw):
+            if fault == row['state'] or fault == 'queued' and row['state'] == 'running':
+                raise OSError(28, token)
+            record(path, row, **kw)
+
+        def fail_directory(path, *a, **kw):
+            if path == work / 'outputs':
+                raise OSError(5, token)
+            mkdir(path, *a, **kw)
+
+        def progress(phase):
+            if phase == 'uploading':
+                nb._snapshot(store.root, work, accepted, args['expected_provenance_sha256'], None)
+
+        def recover(action, **kw):
+            return nb.recover(store, dict(request_id=rid, action=action, **kw))
+
+        def fetch():
+            attempt = _uid()
+            nb.bind(store, dict(bind, request_id=attempt))
+            return recover('fetch', recovery_id=attempt)['job']
+
+        def confirm(row, staged, outcome):
+            row.update(state='publishing', staged=staged)
+            store.save(row)
+            ack = dict(v=1, job=row['job'], outcome=outcome, plan_sha256=plan.plan_sha256,
+                       execution_sha256=check['execution_sha256'],
+                       **{key: staged[key] if outcome == 'published' else None for key in nb.DIGESTS})
+            nb.ack(store, ack)
+            return ack
+
+        monkeypatch.setattr(bridge, 'remote_submit', submit)
+        monkeypatch.setattr(bridge, 'remote_lookup', locate)
+        if fault in ('published', 'unknown', 'aborted'):
+            staged = build.run_ntop_build(plan, remote, token=token, progress=progress, **args)
+            ack = confirm(r, staged, fault)
+            store = _restart(store, True)
+            assert recover('inspect')['pending'] == (fault != 'published')
+            if fault != 'aborted':
+                with pytest.raises(ProtocolError):
+                    fetch()
+                assert posts == [rid]
+                store.close()
+                return
+            with pytest.raises(ProtocolError):
+                recover('cancel', recovery_id=_uid())
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(build, '_record', fail_write)
+                if fault not in ('submitting', 'queued', 'completed', 'lookup'):
+                    patch.setattr(Path, 'mkdir', fail_directory)
+                with pytest.raises(build.BuildError) as exc:
+                    build.run_ntop_build(plan, remote, token=token, progress=progress, **args)
+            store.finish(r, nb.failure(exc.value, None))
+            assert token not in str(store.snapshot(r))
+            assert recover('inspect')['pending'] == (fault != 'submitting')
+            store = _restart(store, False)
+            if fault == 'submitting':
+                assert not posts and not recover('inspect')['pending'] and r['error']['code'] == 'disk_full'
+                assert not (work / 'remote_intent.json').exists()
+                store.close()
+                return
+            intent = nb._remote_intent(store, r)
+            assert intent['request_id'] == rid
+            if fault == 'queued':
+                assert intent['state'] == 'submitting' and r['remote_job_id'] == runtime.lookup_request(rid).job_id
+            if fault == 'completed':
+                assert intent['job_id'] and not intent.get('output_files')
+            expected = {'queued': 'remote_unreachable', 'completed': 'remote_unreachable', 'lookup': 'submit_unknown'}
+            assert recover('inspect')['code'] == expected.get(fault, 'download_pending')
+        if fault in ('accept', 'spawn', 'pointer', 'registered'):
+            for previous in (0, 2):
+                for _ in range(previous):
+                    started = fetch()
+                    store.finish(store.by_job(started), nb.failure(build.BuildError('download_pending'), None))
+                prior = recover('inspect')['job']
+
+                def stop(*args, **kw):
+                    if fault == 'pointer':
+                        raise InterruptedErrorBeforeSpawn
+                    if fault == 'registered':
+                        jid = args[0]['job_id']
+                        store.service.children[jid] = True
+                        store.service.history.job_dir(store.sid, jid).mkdir(parents=True)
+                    raise OSError(5, 'startup failure')
+
+                class InterruptedErrorBeforeSpawn(BaseException):
+                    pass
+
+                with monkeypatch.context() as patch:
+                    if fault == 'accept':
+                        patch.setattr(store.service.store, 'accept', stop)
+                    else:
+                        patch.setattr(store.service, 'spawn', stop)
+                    with pytest.raises((OSError, InterruptedErrorBeforeSpawn)):
+                        fetch()
+                if fault in ('accept', 'spawn'):
+                    assert recover('inspect')['job'] == prior and store.active is None
+                store.service.children.clear()
+                store = _restart(store, bool(previous))
+                assert recover('inspect')['pending']
+                assert (recover('inspect')['job'] == prior) == (fault != 'registered')
+        assert recover('inspect')['pending']
+        original = runtime.lookup_request(rid).job_id
+        deadline = time.monotonic() + 5
+        while bridge.remote_status(remote.origin, original, token=token)['state'] != 'completed':
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        job = fetch()
+        current = store.by_job(job)
+        folder = store.folder(current)
+        with ExitStack() as stack:
+            staged = nb._recover_run(store.root, folder, store.get(folder / 'accepted.json'), remote, token,
+                                     lambda: False, lambda phase: None, stack, SimpleNamespace())
+        assert staged['remote_job_id'] == original and staged['request_id'] == rid
+        assert posts == [rid] and lookups == ([rid] if fault == 'lookup' else [])
+        published = confirm(current, staged, 'published')
+        for reverse in (True, False):
+            store = _restart(store, reverse)
+            assert recover('inspect')['ack'] == published and not store.ntop_pending
+            if fault == 'aborted':
+                assert store.request(rid)['ack'] == ack
+            with pytest.raises(ProtocolError):
+                fetch()
+        assert posts == [rid]
+        store.close()
+
+
 def test_remote_unknown_and_download_pending(tmp_path, monkeypatch):
     plan, local, bundle, _ = _case(tmp_path, monkeypatch, 'phase_ntop', 4)
     token = 'mock-' + _uid()

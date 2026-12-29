@@ -45,6 +45,7 @@ export function StudyBar({study,back}:{study:Study;back?:()=>void}){
     <span title={p?progressText(p):undefined}>{p?progressText(p):!study.busy&&caps?.owner==='idle'?'本地研究 · 结果与普通运行分开保存':''}</span>
     {!!study.pendingBuilds.length&&<button data-testid="ntop-pending" disabled={study.busy}
       onClick={()=>study.patch({recoveryId:study.pendingBuilds[0]})}>核对建模结果（{study.pendingBuilds.length}）</button>}
+    {!study.busy&&(notebook||!!study.pendingBuilds.length)&&<button onClick={()=>void study.refreshCaps()}>刷新状态</button>}
     {!notebook&&s&&!s.settled&&s.actions.includes('pause')&&<button disabled={!!control||s.pause_requested||s.cancel_requested}
       onClick={()=>void study.control('pause')}><Pause/>暂停</button>}
     {s&&(notebook?canCancel(s):!s.settled&&s.actions.includes('cancel'))&&<button className="stop-action" disabled={!!control||s.cancel_requested}

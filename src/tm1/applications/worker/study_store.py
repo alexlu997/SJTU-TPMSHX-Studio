@@ -525,7 +525,7 @@ class StudyStore:
                 r = self.request(path.stem)
                 jid = r["job"]["job_id"]
                 self.jobs[jid] = path.stem
-                if r["kind"] == "ntop_build":
+                if r["kind"] == "ntop_build" and (r["settled"] or r["state"] == "publishing"):
                     notebooks.track(self, r)
                 if r["settled"]:
                     continue
@@ -534,6 +534,8 @@ class StudyStore:
                     continue
                 folder = self.folder(r)
                 if r["kind"] == "ntop_build" and not (folder / "accepted.json").exists():
+                    if "previous_request_id" in r:
+                        notebooks.withdraw(self, r)
                     notebooks.interrupt(self, r)
                     self.save(r)
                     continue
@@ -560,6 +562,8 @@ class StudyStore:
                             else dict(state="interrupted")
                         )
                 else:
+                    if "previous_request_id" in r:
+                        notebooks.withdraw(self, r)
                     data = dict(state="interrupted")
                 self.finish(r, data, recovered=True)
             except LockBusy:
@@ -949,6 +953,8 @@ class StudyStore:
                      original_request_id=private_info.get("original_request_id", rid))
             if recovery:
                 r["recovery_action"] = recovery["action"]
+                r["previous_request_id"] = recovery["previous_request_id"]
+                r["remote_job_id"] = recovery["remote_job_id"]
         folder = self.folder(r)
         if persistent:
             if ref:
@@ -990,10 +996,6 @@ class StudyStore:
                 del self.previews[task["preview_token"]]
                 if ntop:
                     del self.checks[task["check_id"]]
-            if recovery:
-                origin = self.request(recovery["request_id"])
-                origin["recovery_id"] = rid
-                self.save(origin)
             args = dict(
                 desktop_study=True,
                 **(dict(phase_preview=True) if phase_preview else {}),
@@ -1013,6 +1015,12 @@ class StudyStore:
             )
             if ntop and not created:
                 reject("request_conflict")
+            if recovery:
+                origin = self.request(recovery["request_id"])
+                if origin.get("recovery_id", origin["job"]["request_id"]) != r["previous_request_id"]:
+                    reject("stale_source")
+                origin["recovery_id"] = rid
+                self.save(origin)
             if created:
                 if kind in ("seed", "load", "preview"):
                     self.service.start_helper(child)
@@ -1022,9 +1030,15 @@ class StudyStore:
                         self._warm_water(task)
         except Exception:
             if job["job_id"] not in self.service.children and self.service.helper != job["job_id"]:
-                r.update(state="interrupted", settled=True, error=problem("io"))
-                self.save(r)
-                self.active = None
+                try:
+                    if ntop:
+                        notebooks.release_binding(self, rid)
+                    if recovery:
+                        notebooks.withdraw(self, r)
+                    r.update(state="interrupted", settled=True, error=problem("io"))
+                    self.save(r)
+                finally:
+                    self.active = None
             raise
         return self.snapshot(self.request(rid))
 
@@ -1069,9 +1083,12 @@ class StudyStore:
     def _finish_checked(self, r, snap, verified=None):
         try:
             self.finish(r, snap, verified=verified)
-        except Exception:
+        except Exception as error:
             if r["kind"] not in notebooks.KINDS:
                 traceback.print_exc()
+            if r["kind"] == "ntop_build" and isinstance(error, notebooks.build.BuildError):
+                self.finish(r, notebooks.failure(error, None))
+                return
             r.update(
                 state="failed",
                 settled=True,
@@ -1361,6 +1378,10 @@ class StudyStore:
         }
         if r["kind"] == "ntop_build":
             dto["original_request_id"] = r["original_request_id"]
+            if r["settled"] and r.get("error") and r["original_request_id"] in self.ntop_pending:
+                resume = notebooks.resume_code(self, r)
+                if resume:
+                    dto["error"] = dict(r["error"], recovery_code=resume)
             if "ack" in r:
                 dto["build_ack"] = r["ack"]
                 dto["build_proof"] = r["build_proof"]

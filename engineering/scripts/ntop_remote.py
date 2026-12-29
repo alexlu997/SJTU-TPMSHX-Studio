@@ -1626,6 +1626,12 @@ VOLUME_ORDER = {
 MAX_CLOSURE = 0.005
 
 
+class VolumeError(ValueError):
+    def __init__(self, condition, **values):
+        super().__init__(condition)
+        self.details = dict(condition=condition, **values)
+
+
 def _positive(value):
     if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
         raise ValueError('Expected a positive finite number')
@@ -1646,14 +1652,20 @@ def _strict_volumes(doc, stage):
     val = item.get('value')
     if (not isinstance(val, dict) or set(val) != {'dim', 'version', 'value'} or val['dim'] != {}
             or val['version'] != [1, 0, 0] or any(type(x) is not int for x in val['version'])
-            or not isinstance(val['value'], list) or len(val['value']) != len(VOLUME_ORDER[stage])):
+            or not isinstance(val['value'], list)):
         raise ValueError('Invalid volume list')
+    count = len(VOLUME_ORDER[stage])
+    if len(val['value']) != count:
+        raise VolumeError('count', expected_count=count, actual_count=len(val['value']))
     numbers = []
     for scalar in val['value']:
         if (not isinstance(scalar, dict) or set(scalar) != {'val', 'isFinite', 'units'}
                 or scalar['isFinite'] is not True or scalar['units'] != {}):
             raise ValueError('Invalid volume entry')
-        numbers.append(_positive(scalar['val']))
+        number = scalar['val']
+        if type(number) in (float, int) and math.isfinite(number) and number <= 0:
+            raise VolumeError('non_positive', observed=float(number), limit=0)
+        numbers.append(_positive(number))
     components = item.get('components', [])
     expected = [{'type': 'real', 'components': [], 'value': x} for x in val['value']]
     if components != [] and _canonical_json_sha256(components) != _canonical_json_sha256(expected):
@@ -1695,8 +1707,12 @@ def validate_volumes(output_json, *, strict=False, stage='', domain_mm=None, t_s
         s = _positive(t_shell_mm)
         expected_outer = _positive(math.prod(d + 2 * s for d in dims))
         outer_err = abs(vols[4] - expected_outer) / expected_outer
-        if outer_err > MAX_CLOSURE or vols[0] > core_box or vols[1] < vols[0]:
-            raise ValueError('Inconsistent core, final or outer volume')
+        if outer_err > MAX_CLOSURE:
+            raise VolumeError('outer_box', observed=outer_err, limit=MAX_CLOSURE)
+        if vols[0] > core_box:
+            raise VolumeError('ordering', observed=vols[0], limit=core_box)
+        if vols[1] < vols[0]:
+            raise VolumeError('ordering', observed=vols[1], limit=vols[0])
         result.update(outer_box_mm3=expected_outer, outer_rel=outer_err)
         terms, reference = vols[1:4], vols[4]
     else:
@@ -1705,7 +1721,7 @@ def validate_volumes(output_json, *, strict=False, stage='', domain_mm=None, t_s
         terms, reference = vols, core_box
     closure = abs(math.fsum([*terms, -reference])) / reference
     if not math.isfinite(closure) or closure > MAX_CLOSURE:
-        raise ValueError('Volume closure exceeds 0.5%')
+        raise VolumeError('closure', observed=closure, limit=MAX_CLOSURE)
     result.update(closure_rel=closure, reference_mm3=reference)
     return result
 

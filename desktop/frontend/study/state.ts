@@ -1,7 +1,7 @@
 import {useEffect, useLayoutEffect, useReducer, useRef} from 'react'
 import {message, ntopBuild, ntopCheck, ntopMessage, ntopRecover, readView, recoverable, save, study, StudyError} from './api'
 import {buildEvidence, canBuild, canCancel, sameKey, samePick, sameRef, saveRequest, validBuildReceipt, validCheckResult, validReceipt, type BuildEvidence, type Layer} from './projection'
-import type {Code, NtopBuildReceipt, NtopCheck, NtopCheckResult, NtopMode, NtopRecoverView, NtopTarget} from './types'
+import type {Code, NtopBuildReceipt, NtopCheck, NtopCheckResult, NtopMode, NtopRecoverView, NtopTarget, StagingHint} from './types'
 import type {Action, Caps, Detail, JobKey, Key, Kind, Load, Page, Pick, Preview, Receipt, Ref, Result, Snap, Task, Tiny, View} from './types'
 
 export type Tab='quick'|'optimization'
@@ -10,7 +10,7 @@ export const sameJob=(a:JobKey,b:JobKey)=>a.request_id===b.request_id&&a.job_id=
 export const newer=(job:JobKey,old:Snap|undefined,next:Snap)=>sameJob(job,next.job)&&
   Number.isSafeInteger(next.seq)&&next.seq>=0&&(!old||sameJob(job,old.job)&&!old.settled&&next.seq>old.seq&&
     next.kind===old.kind&&next.original_request_id===old.original_request_id)
-type Recovery={code?:Code;receipt?:NtopBuildReceipt;expected?:BuildEvidence}
+type Recovery={code?:Code;receipt?:NtopBuildReceipt;expected?:BuildEvidence;staging?:StagingHint}
 type Reading={view?:View;openSeq?:number;selected?:Key;detail?:Detail;layer?:Layer;loadingRows?:boolean}
 type Model={
   generation:number;tab:Tab;caps?:Caps;list:Page<Tiny>;snap?:Snap;pending?:Kind;control?:Action
@@ -298,7 +298,7 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     controlling.current=false
     sessionStorage.removeItem(storage)
     patch({pending:undefined,control:undefined,live:false})
-    void refreshCaps(false,true)
+    void refreshCaps(false,true,!!f.snap?.settled)
   }
   async function follow(f:Flight,first:Snap):Promise<Result|null>{
     accept(f,first)
@@ -334,7 +334,7 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
       const id=f.original
       if(error||phase==='cancelled'){
         const issue=error??{code:'cancelled' as const,message_zh:'任务已取消。',field:null,current_revision:null,retryable:false}
-        if(id&&recoverable(issue.code))recovery(id,{code:issue.code,expected:f.expected})
+        if(id&&(issue.recovery_code||recoverable(issue.code)))recovery(id,{code:issue.code,expected:f.expected,staging:issue.staging})
         if(id&&issue.code==='cancelled')recovery(id)
         throw new StudyError(issue,id,true)
       }
@@ -367,14 +367,21 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
       throw Error('导出回执不完整，请核对发布状态。')
     return result
   }
-  function refreshCaps(recover=true,force=false):Promise<void>{
+  function refreshCaps(recover=true,force=false,settled=false):Promise<void>{
     if(!alive())return Promise.resolve()
     return capsCoalescer.current.run(gen,recover,force,async(query,shouldRecover)=>{
       try{
-        const caps=await study(gen,{op:'caps'})
-        if(!alive()||capsCoalescer.current.current()!==query)return
-        ownerRef.current=caps.owner
-        patch({caps})
+        let caps:Caps|undefined
+        for(const wait of settled?[0,60,120,240,480]:[0]){
+          if(wait)await new Promise(resolve=>setTimeout(resolve,wait))
+          if(!alive()||capsCoalescer.current.current()!==query||settled&&flight.current)return
+          caps=await study(gen,{op:'caps'})
+          if(!alive()||capsCoalescer.current.current()!==query||settled&&flight.current)return
+          ownerRef.current=caps.owner
+          patch({caps})
+          if(caps.owner!=='study'||caps.active!=null)break
+        }
+        if(!caps)return
         if(!shouldRecover()||flight.current)return
         const request=sessionStorage.getItem(storage)
         const previous=request?await study(gen,{op:'lookup',request_id:request}):null
@@ -424,6 +431,7 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
       openingOpenId.current=null
     }
     flight.current=f
+    capsCoalescer.current.reset()
     sessionStorage.setItem(storage,request)
     patch({
       snap:undefined,pending:kind,error:'',live:record,opening:false,recovered:undefined,
