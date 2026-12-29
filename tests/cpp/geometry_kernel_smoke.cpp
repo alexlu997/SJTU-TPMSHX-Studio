@@ -5,6 +5,7 @@
 #include "tpmshx/lattice_surface.hpp"
 #include "tpmshx/phase_wall.hpp"
 #include "tpmshx/lattice_qc.hpp"
+#include "tpmshx/lattice_cover.hpp"
 #include "tpmshx/model_coefficients.hpp"
 #include "tpmshx/zones.hpp"
 #include "../../native/geometry/field_continuous.hpp"
@@ -687,6 +688,15 @@ void check_phase_wall() {
         rejects<std::runtime_error>([&] {
             g::extract_phase_surface(grid,{13,13,13},g::LatticePhase::fluid_b,{},&stop);
         }, "phase surface ignored cancellation");
+        const g::CoverOptions options{{.75,1.62,1.26,0.,60.,0.,1.e-10},1'000'000,32u<<20,12,2};
+        const auto atlas=g::lattice_cover(grid,options,{{0.,0.,0.,2.}},nullptr);
+        check(atlas.front()[8]==5 && atlas.size()==13 && atlas[6][1]>0., "closed box incidence");
+        rejects<std::runtime_error>([&] { g::lattice_cover(grid,options,{},&stop); },
+                                    "cover ignored cancellation");
+        auto limited=options;
+        limited.boxes=32;
+        rejects<std::length_error>([&] { g::lattice_cover(grid,limited,{},nullptr); },
+                                   "cover ignored capacity");
         grid.iterations = 5;
         rejects<std::invalid_argument>([&] { grid.validate(); },"invalid projection count accepted");
     }

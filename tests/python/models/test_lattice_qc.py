@@ -138,6 +138,24 @@ def test_e03_implicit_shape_gate():
         assert qc.prepare_implicit(p, q, shape)[1] is None
 
 
+def test_implicit_rejects_equal_distance_and_local_proof(monkeypatch):
+    p = solve_phase([7] * 3, 7, 0.6)
+    proof = qc._tube_bound(p)
+    assert proof["certified"]
+    grid = qc.ImplicitGrid(tuple(np.array([0.0, 7.0]) for _ in range(3)), np.zeros((2, 2, 2)))
+    proof["tube"].update(method="local_h2", global_reach_lower_mm=0.3)
+    assert qc._implicit_clearance(p, grid, {"wall": proof}, None, float("inf")) is None
+    proof["tube"]["global_reach_lower_mm"] = 0.5
+    monkeypatch.setattr(qc, "_implicit_tube_bound", lambda *_: dict(certified=True, reach_lower_mm=0.5))
+
+    def equal_distance(self, xyz, **kwargs):
+        z = np.zeros(len(xyz))
+        return dict(F=z, d=z + (0.5 - 1e-12), residual=z, tangent=z, resolved=z == 0, q=z + 1)
+
+    monkeypatch.setattr(type(p), "sample", equal_distance)
+    assert qc._implicit_clearance(p, grid, {"wall": proof}, None, float("inf")) is None
+
+
 @pytest.mark.parametrize("phase", list("ABS"))
 @pytest.mark.parametrize("topology", ["Gyroid", "Diamond"])
 @pytest.mark.parametrize("detail", ["low", "medium", "high"])

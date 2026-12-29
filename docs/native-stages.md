@@ -5,7 +5,7 @@ All four native extensions are built with CMake + nanobind 3.1.0 via `engineerin
 ## Active ABI versions
 
 ```toml
-_tm1_geometry = { INTERFACE_VERSION = 5, PHASE_INTERFACE_VERSION = 2 }
+_tm1_geometry = { INTERFACE_VERSION = 5, PHASE_INTERFACE_VERSION = 3 }
 _tm1_preparation = { INTERFACE_VERSION = 5, A1_INTERFACE_VERSION = 1 }
 _tm1_solver = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }
 _tm1_result = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }
@@ -17,6 +17,28 @@ Binding entry points:
 - `_tm1_preparation`: [preparation_module.cpp](../native/bindings/preparation_module.cpp)
 - `_tm1_solver`: [solver_module.cpp](../native/bindings/solver_module.cpp) (`solver_plane*.cpp`, `solver_volume*.cpp`)
 - `_tm1_result`: [result_module.cpp](../native/bindings/result_module.cpp)
+
+## Geometry phase interface 3
+
+The `lattice_cover` entry point takes the same read-only phase maps as
+`phase_sample`. It also takes verified tangent-ball bounds, the
+half-width slope bound, a time budget, phase and width uncertainty
+bounds, resource limits, site queries and a `PhaseCancel` flag. It
+returns owned numeric rows for the volume graph, strict site incidence,
+the six physical face graphs and optional period seams. The Python QC
+layer validates the plan, constructs the interval proof and seals the
+result. The standalone C++ kernel requires those trusted bounds.
+
+The kernel releases the GIL, uses the requested thread pool and assigns
+component identifiers by spatial traversal. It polls cancellation and
+the common deadline. Use IEEE binary64, round-to-nearest with gradual
+underflow, strict MSVC floating point or disabled fast math and FMA
+contraction on GCC and Clang. The point evaluator uses absolute-error
+intervals for the Hermite basis and a quadrant-reduced Taylor expansion.
+It includes phase reduction, trigonometric remainder and rounding error.
+See [the numerical contract](numerical-contracts.md#route-2-continuous-core-certificate)
+for the projection and incidence tests. A geometry build with an older
+phase interface cannot issue these certificates.
 
 ## Binding and loading rules
 
