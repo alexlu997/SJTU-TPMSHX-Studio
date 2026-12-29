@@ -745,7 +745,19 @@ pub async fn recover_publication(s: &Session, w: &mut Worker, snap: &Value) -> R
                 })
                 .await
                 .map_err(|_| OFFLINE)?;
-                confirmation(snap, resolved)
+                let resolved_ack = confirmation(snap, resolved);
+                if resolved_ack != p_ack {
+                    let mut builds = s.builds.recover_lock();
+                    match builds.pending.as_mut() {
+                        Some((cur_owner, cur_snap, cur_ack))
+                            if *cur_owner == owner && *cur_snap == p_snap && *cur_ack == p_ack =>
+                        {
+                            *cur_ack = resolved_ack.clone();
+                        }
+                        _ => return Err(OFFLINE.into()),
+                    }
+                }
+                resolved_ack
             }
             _ => return Err(OFFLINE.into()),
         }
