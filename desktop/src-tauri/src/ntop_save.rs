@@ -578,12 +578,19 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
         session.exports.recover_lock().deferred_recovery = true;
         return Ok(());
     }
+    if caps["data"]["owner"] == "study" {
+        return Err(engine_error());
+    }
     if let Some(p) = pending {
         if session.sweep.recover_lock().study.as_ref() != Some(&p.owner) {
             return Err(engine_error());
         }
         let query = json!({"v":1,"op":"status","job":p.snap["job"]});
         let status = study::rpc(w, "study.status", &query).await?;
+        if status["ok"] == false && status["error"]["code"] == "io" {
+            session.exports.recover_lock().deferred_recovery = true;
+            return Ok(());
+        }
         if status["ok"] != true || status["data"]["job"] != p.snap["job"] {
             return Err(engine_error());
         }
@@ -610,6 +617,10 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
     }
     let key = &caps["data"]["active"];
     let status = study::rpc(w, "study.status", &json!({"v":1,"op":"status","job":key})).await?;
+    if status["ok"] == false && status["error"]["code"] == "io" {
+        session.exports.recover_lock().deferred_recovery = true;
+        return Ok(());
+    }
     let snap = &status["data"];
     if status["ok"] != true
         || snap["job"] != *key
@@ -618,14 +629,15 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
     {
         return Err(engine_error());
     }
+    session.exports.recover_lock().deferred_recovery = false;
     let res = if snap["kind"] == "ntop_build" {
         crate::ntop_build::recover_publication(session, w, snap).await
     } else {
         let success = verified_target(snap.clone()).await;
         confirm(w, &ack(snap, if success { "published" } else { "unknown" })).await
     };
-    if res.is_ok() {
-        session.exports.recover_lock().deferred_recovery = false;
+    if res.is_err() {
+        session.exports.recover_lock().deferred_recovery = true;
     }
     res
 }

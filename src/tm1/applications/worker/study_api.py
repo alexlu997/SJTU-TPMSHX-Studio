@@ -102,9 +102,13 @@ def caps(service):
     elif store.active:
         try:
             active_state = store.by_job(store.active)["state"]
-        except Exception:
-            active_state = "settling"
-        owner = "publishing" if active_state == "publishing" else "study"
+            owner = "publishing" if active_state == "publishing" else "study"
+        except Exception as exc:
+            from .study_store import _is_transient_io
+
+            if not _is_transient_io(exc):
+                raise
+            owner = "study" if store.is_in_flight_active() else "recovering"
     elif service.children:
         owner = "run"
     else:
@@ -128,13 +132,42 @@ def ntop_bind(service, request):
 
 
 def ntop_publish_ack(service, request):
-    return notebooks.ack(service.studies, request)
+    try:
+        return notebooks.ack(service.studies, request)
+    except ProtocolError as exc:
+        if exc.data["code"].startswith("study."):
+            raise
+        from .study_store import _is_transient_io
+
+        if _is_transient_io(exc):
+            reject("io")
+        raise
+    except Exception as exc:
+        from .study_store import _is_transient_io
+
+        if _is_transient_io(exc):
+            reject("io")
+        raise
 
 
 def ntop_recover(service, request):
     store = service.studies
     try:
         return notebooks.recover(store, request)
+    except ProtocolError as exc:
+        if exc.data["code"].startswith("study."):
+            raise
+        from .study_store import _is_transient_io
+
+        if _is_transient_io(exc):
+            reject("io")
+        raise
+    except Exception as exc:
+        from .study_store import _is_transient_io
+
+        if _is_transient_io(exc):
+            reject("io")
+        raise
     finally:
         rid = request.get("recovery_id")
         if rid and (store.active or {}).get("request_id") != rid:

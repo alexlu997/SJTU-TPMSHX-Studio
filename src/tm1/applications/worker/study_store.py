@@ -263,6 +263,7 @@ class StudyStore:
         self.checks = {}
         self.ntop_pending = set()
         self.ntop_index_pending = set()
+        self.auditing = set()
         self.deferred_audits = {}
         self.deferred_settles = {}
         self._draining = False
@@ -299,6 +300,18 @@ class StudyStore:
 
     def has_deferred(self):
         return bool(self.deferred_audits or self.deferred_settles)
+
+    def is_in_flight_active(self):
+        if not self.active:
+            return False
+        jid = self.active["job_id"]
+        return (
+            jid in getattr(self.service, "children", ())
+            or getattr(self.service, "helper", None) == jid
+            or jid in self.auditing
+            or jid in self.deferred_settles
+            or jid in self.deferred_audits
+        )
 
     def refresh_ntop_index(self):
         for rid in tuple(self.ntop_index_pending):
@@ -1258,6 +1271,7 @@ class StudyStore:
                 raise
             r.clear()
             r.update(settling)
+            self.auditing.add(job.job_id)
             future = self.helpers.submit(notebooks.verified_result, self, copy.deepcopy(r), snap)
             future.add_done_callback(lambda f: self.service.incoming.put(("ntop_audited", (r["job"], snap, f))))
             return
@@ -1272,6 +1286,7 @@ class StudyStore:
     def ntop_audited(self, job, snap, future, *, defer_persist=False):
         # Only the service thread can close admission or enter publication.
         if self.active != job:
+            self.auditing.discard(job["job_id"])
             self.deferred_audits.pop(job["job_id"], None)
             return
         try:
@@ -1282,6 +1297,7 @@ class StudyStore:
             if _is_transient_io(error):
                 self.deferred_audits[job["job_id"]] = (job, snap, future)
                 return
+            self.auditing.discard(job["job_id"])
             raise
         self.deferred_audits.pop(job["job_id"], None)
         if self.active == job and r["state"] == "settling" and not r["settled"]:
@@ -1291,7 +1307,9 @@ class StudyStore:
                 if defer_persist and _is_transient_io(error) and self.active == job:
                     self.deferred_audits[job["job_id"]] = (job, snap, future)
                     return
+                self.auditing.discard(job["job_id"])
                 raise
+        self.auditing.discard(job["job_id"])
 
     def _persist_notebook(self, r, updated, should_withdraw):
         # Persist validated state before syncing in-memory indexes or lease.

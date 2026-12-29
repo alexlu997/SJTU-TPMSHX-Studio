@@ -726,5 +726,184 @@ def test_v4_01_r4_stdio_worker_survives_exclusive_locks(tmp_path):
     check_private(workspace)
 
 
+def test_v4_10_stdio_dedicated_ntop_ipc_transient_io_codes(tmp_path):
+    import ctypes
+    from ctypes import wintypes
+    import pytest
+    from .test_study import FIXTURES, call, view, wait, submit
+    from .test_p2c_history_store import desktop_worker
+
+    if os.name != "nt":
+        pytest.skip("Windows handle lock test requires Windows")
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    def lock_exclusive(path: Path):
+        h = k32.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x80, None)
+        assert h not in (0, -1, ctypes.c_void_p(-1).value), ctypes.get_last_error()
+        return h
+
+    base, workspace = tmp_path / "mock", tmp_path / "workspace"
+    sid = f"{uuid4()}-1"
+    profile = str(uuid4())
+
+    def bind(client, rid):
+        params = dict(
+            v=1,
+            session_id=sid,
+            generation=1,
+            request_id=rid,
+            profile_id=profile,
+            profile_revision=1,
+            mode="remote",
+            origin=origin,
+            token=SENTINEL,
+            allow_tailscale_http=False,
+        )
+        assert client.call("study.ntop_bind", dict(request=params)) == {"bound": True}
+
+    with (
+        mock_service(base) as (origin, env),
+        desktop_worker(workspace, sid, hx=True, env=env) as (client, _),
+    ):
+        task = json.loads((FIXTURES / "continuous_hx_request.json").read_bytes())[
+            "request"
+        ]["task"]
+        opened = view(client, wait(client, submit(client, task)))
+        pick = call(client, "detail", key=opened["rows"]["items"][0]["key"])["choices"][
+            0
+        ]["pick"]
+        preview = wait(
+            client,
+            submit(
+                client,
+                dict(
+                    kind="preview",
+                    source=dict(kind="candidate", pick=pick),
+                    sample=dict(
+                        route="phase_v2", counts=[2] * 3, sampling="boundaries"
+                    ),
+                ),
+            ),
+        )["result"]["value"]
+        common = dict(
+            preview_token=preview["preview_token"],
+            plan_sha256=preview["plan_sha256"],
+            profile_id=profile,
+            mode="remote",
+            target=dict(stage="phase_ntop"),
+        )
+        check_rid = str(uuid4())
+        bind(client, check_rid)
+        ticket = wait(
+            client,
+            call(client, "submit", request_id=check_rid, task=dict(kind="ntop_check", **common)),
+        )["result"]["value"]
+        item = dict(
+            kind="ntop_build",
+            check_id=ticket["check_id"],
+            execution_sha256=ticket["execution_sha256"],
+            confirmed_warning_sha256=preview["warning_sha256"],
+            confirmed_transfer_sha256=ticket["transfer_sha256"],
+            **common,
+        )
+        rid = str(uuid4())
+        bind(client, rid)
+        pub = wait(client, call(client, "submit", request_id=rid, task=item), "publishing")
+        staged = pub["staged"]
+        ledger = workspace / "v1/studies/_requests" / f"{rid}.json"
+        aborted_ack = dict(
+            v=1,
+            job=pub["job"],
+            outcome="aborted",
+            plan_sha256=staged["plan_sha256"],
+            execution_sha256=staged["execution_sha256"],
+            provenance_sha256=None,
+            receipt_sha256=None,
+            tree_sha256=None,
+        )
+
+        # Case 1: open('rb') readable-but-unreplaceable ledger on study.ntop_publish_ack -> standard study.io.
+        with ledger.open("rb"):
+            mid = client.send("study.ntop_publish_ack", dict(request=aborted_ack))
+            err = client.response(mid)["error"]["data"]
+            assert err["code"] == "study.io", err
+            assert err["details"]["study"]["code"] == "io", err
+        assert call(client, "status", job=pub["job"])["state"] == "publishing"
+
+        # Case 2: exclusive Windows lock on ledger at ack entry -> standard study.io (not history.path_invalid).
+        h = lock_exclusive(ledger)
+        try:
+            mid = client.send("study.ntop_publish_ack", dict(request=aborted_ack))
+            err = client.response(mid)["error"]["data"]
+            assert err["code"] == "study.io", err
+            assert err["details"]["study"]["code"] == "io", err
+        finally:
+            k32.CloseHandle(h)
+
+        # Hard-rejection control: tampered digest stays study.stale_source (not study.io).
+        bad_ack = dict(aborted_ack, execution_sha256="0" * 64)
+        mid = client.send("study.ntop_publish_ack", dict(request=bad_ack))
+        err = client.response(mid)["error"]["data"]
+        assert err["code"] == "study.stale_source", err
+
+        # Valid aborted ack now succeeds cleanly.
+        acked = client.call("study.ntop_publish_ack", dict(request=aborted_ack))
+        assert acked["state"] == "failed" and acked["settled"] is True
+        assert call(client, "caps")["owner"] == "idle"
+
+        # Case 3: open('rb') on aborted origin ledger during study.ntop_recover(fetch) -> standard study.io.
+        rec1 = str(uuid4())
+        bind(client, rec1)
+        with ledger.open("rb"):
+            mid = client.send(
+                "study.ntop_recover",
+                dict(request=dict(v=1, action="fetch", request_id=rid, recovery_id=rec1)),
+            )
+            err = client.response(mid)["error"]["data"]
+            assert err["code"] == "study.io", err
+            assert err["details"]["study"]["code"] == "io", err
+        assert call(client, "caps")["owner"] == "idle"
+        inspected = client.call(
+            "study.ntop_recover",
+            dict(request=dict(v=1, action="inspect", request_id=rid)),
+        )
+        assert inspected["pending"] is True and inspected["code"] == "download_pending"
+
+        # After unlock, recovery fetch succeeds cleanly with POST == 1.
+        rec2 = str(uuid4())
+        bind(client, rec2)
+        fetched = client.call(
+            "study.ntop_recover",
+            dict(request=dict(v=1, action="fetch", request_id=rid, recovery_id=rec2)),
+        )
+        pub2 = wait(client, fetched, "publishing")
+        pub_ack = dict(
+            v=1,
+            job=pub2["job"],
+            outcome="published",
+            **{
+                k: pub2["staged"][k]
+                for k in (
+                    "provenance_sha256",
+                    "receipt_sha256",
+                    "tree_sha256",
+                    "plan_sha256",
+                    "execution_sha256",
+                )
+            },
+        )
+        assert client.call("study.ntop_publish_ack", dict(request=pub_ack))["state"] == "completed"
+        assert len([d for d in (base / "bridge").iterdir() if (d / "input.json").is_file()]) == 1
+        assert not client.events
+    check_private(workspace)
+
+
 if __name__ == "__main__":
     serve(Path(sys.argv[1]))

@@ -513,12 +513,21 @@ fn confirmed(status: &Value, ack: &Value) -> bool {
 async fn status(w: &mut Worker, job: &Value) -> Reply<Value> {
     rpc(w, "study.status", &json!({"v":1,"op":"status","job":job})).await
 }
+const DEFERRED_IO: &str = "__TM1_DEFERRED_IO__";
+
 async fn confirm(w: &mut Worker, snap: &Value, ack: &Value) -> Reply<()> {
+    confirm_mode(w, snap, ack, false).await
+}
+
+async fn confirm_mode(w: &mut Worker, snap: &Value, ack: &Value, defer_io: bool) -> Reply<()> {
     study::validate(ack, "BuildAck")?;
     for _ in 0..2 {
         let current = status(w, &snap["job"]).await?;
         if confirmed(&current, ack) {
             return Ok(());
+        }
+        if defer_io && current["ok"] == false && current["error"]["code"] == "io" {
+            return Err(DEFERRED_IO.into());
         }
         let data = &current["data"];
         if current["ok"] != true
@@ -535,6 +544,9 @@ async fn confirm(w: &mut Worker, snap: &Value, ack: &Value) -> Reply<()> {
         fault_at("lost_ack")?;
         if confirmed(&reply, ack) {
             return Ok(());
+        }
+        if defer_io && reply["ok"] == false && reply["error"]["code"] == "io" {
+            return Err(DEFERRED_IO.into());
         }
     }
     Err(OFFLINE.into())
@@ -681,7 +693,13 @@ pub async fn recover_publication(s: &Session, w: &mut Worker, snap: &Value) -> R
     .await
     .map_err(|_| OFFLINE)?;
     let ack = confirmation(snap, outcome);
-    confirm(w, snap, &ack).await?;
+    if let Err(err) = confirm_mode(w, snap, &ack, true).await {
+        if err == DEFERRED_IO {
+            s.exports.recover_lock().deferred_recovery = true;
+            return Ok(());
+        }
+        return Err(err);
+    }
     s.builds.recover_lock().pending = None;
     Ok(())
 }
@@ -692,6 +710,10 @@ pub async fn recover_pending(s: &Session, w: &mut Worker) -> Reply<()> {
             return Err(OFFLINE.into());
         }
         let current = status(w, &snap["job"]).await?;
+        if current["ok"] == false && current["error"]["code"] == "io" {
+            s.exports.recover_lock().deferred_recovery = true;
+            return Ok(());
+        }
         if !confirmed(&current, &ack) {
             return Err(OFFLINE.into());
         }
