@@ -457,23 +457,25 @@ def _reclaim_abandoned_stages(root: Path) -> None:
                 continue
             if lock.is_symlink() or not lock.is_file():
                 continue
-            meta = json.loads(marker.read_text(encoding="utf-8"))
-            if (
-                not isinstance(meta, dict)
-                or meta.get("format") != _STAGE_FORMAT
-                or meta.get("target_name") != root.name
-                or meta.get("stage_name") != stage.name
-                or type(meta.get("stage_dev")) is not int
-                or type(meta.get("stage_ino")) is not int
-            ):
-                continue
             cleared = False
             with hold_lock(lock):
+                if marker.is_symlink() or not marker.is_file():
+                    continue
+                meta = json.loads(marker.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(meta, dict)
+                    or meta.get("format") != _STAGE_FORMAT
+                    or meta.get("target_name") != root.name
+                    or meta.get("stage_name") != stage.name
+                    or type(meta.get("stage_dev")) is not int
+                    or type(meta.get("stage_ino")) is not int
+                ):
+                    continue
                 try:
                     info = os.lstat(stage)
                 except FileNotFoundError:
                     marker.unlink(missing_ok=True)
-                    cleared = True
+                    cleared = not marker.exists()
                 else:
                     if (
                         stage.is_symlink()
@@ -485,7 +487,7 @@ def _reclaim_abandoned_stages(root: Path) -> None:
                     shutil.rmtree(stage)
                     if not stage.exists():
                         marker.unlink(missing_ok=True)
-                        cleared = True
+                        cleared = not marker.exists()
             if cleared:
                 lock.unlink(missing_ok=True)
         except (LockBusy, OSError, ValueError):
@@ -506,11 +508,12 @@ def certify_adjoint_design(optimization, output, *, accept_research_warnings=Fal
     if not optimization.merit.feasible(best, settings) or best.values[0] <= optimization.first.values[0]:
         raise ValueError("no feasible surrogate improvement")
     root = Path(output)
+    _reclaim_abandoned_stages(root)
     if root.exists():
         raise FileExistsError(str(root))
     root.parent.mkdir(parents=True, exist_ok=True)
-    _reclaim_abandoned_stages(root)
     stage, marker, lock = _stage_paths(root, uuid4().hex)
+    committed = False
     cleared = False
     try:
         with hold_lock(lock):
@@ -585,18 +588,33 @@ def certify_adjoint_design(optimization, output, *, accept_research_warnings=Fal
             _write_manifest(stage / "manifest.json", manifest)
             _reclaim_abandoned_stages(root)
             stage.rename(root)
+            committed = True
             if not stage.exists():
-                marker.unlink(missing_ok=True)
-                cleared = True
+                try:
+                    marker.unlink(missing_ok=True)
+                    cleared = not marker.exists()
+                except OSError:
+                    cleared = False
         if cleared:
-            lock.unlink(missing_ok=True)
+            try:
+                lock.unlink(missing_ok=True)
+            except OSError:
+                pass
         return manifest
     except BaseException:
-        if stage.exists():
-            shutil.rmtree(stage, ignore_errors=True)
-        if not stage.exists():
-            marker.unlink(missing_ok=True)
-            lock.unlink(missing_ok=True)
+        if not committed:
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+            if not stage.exists():
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if not marker.exists():
+                    try:
+                        lock.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         raise
 
 
@@ -611,6 +629,7 @@ def main(argv=None):
     parser.add_argument("--accept-research-warnings", action="store_true",
                         help="Accept recorded geometric warnings for offline research export only")
     args = parser.parse_args(argv)
+    _reclaim_abandoned_stages(args.output)
     if args.output.exists() or args.steps < 1:
         parser.error("use a new output directory and a positive step budget")
     _resolve_extensions()
