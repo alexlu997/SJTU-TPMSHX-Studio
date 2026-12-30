@@ -234,6 +234,22 @@ def _open_verified_output_file(path: Path, *, expected_bytes: int, expected_sha2
             err = ct.get_last_error()
             if err in (2, 3):
                 raise FileNotFoundError(err, 'not found', str(path))
+            # Distinguish explicit non-ordinary objects (directories/symlinks/reparse/hardlinks)
+            # from transient sharing/permission errors on an ordinary file.
+            try:
+                lst = path.lstat()
+            except FileNotFoundError:
+                raise FileNotFoundError(err, 'not found', str(path)) from None
+            except OSError:
+                raise OSError(err, 'cannot open file', str(path)) from None
+            reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+            if (
+                (getattr(lst, 'st_file_attributes', 0) & reparse_flag)
+                or stat.S_ISLNK(lst.st_mode)
+                or not stat.S_ISREG(lst.st_mode)
+                or lst.st_nlink != 1
+            ):
+                raise ValueError('output_invalid')
             raise OSError(err, 'cannot open file', str(path))
         try:
             info = _BY_HANDLE_FILE_INFORMATION()
@@ -769,14 +785,45 @@ class JobRecord:
 
 
 def _safe_ordinary_size(path: Path | None) -> int | None:
+    """Return size of an ordinary single-link file only if a lightweight non-blocking read-open succeeds."""
     if path is None:
         return None
-    try:
-        if not _ordinary(path):
+    if sys.platform == 'win32':
+        kernel = ct.WinDLL('kernel32', use_last_error=True)
+        create = kernel.CreateFileW
+        create.restype = ct.c_void_p
+        create.argtypes = [ct.c_wchar_p, ct.c_uint32, ct.c_uint32, ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.c_void_p]
+        close = kernel.CloseHandle
+        close.restype = ct.c_uint32
+        close.argtypes = [ct.c_void_p]
+        get_info = kernel.GetFileInformationByHandle
+        get_info.restype = ct.c_uint32
+        get_info.argtypes = [ct.c_void_p, ct.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+        handle = create(str(path), 0x80000000, 0x00000001, None, 3, 0x00200000, None)
+        if not handle or handle == ct.c_void_p(-1).value:
             return None
-        return path.stat().st_size
+        try:
+            info = _BY_HANDLE_FILE_INFORMATION()
+            if not get_info(handle, ct.byref(info)):
+                return None
+            if (info.dwFileAttributes & (0x10 | 0x400)) or info.nNumberOfLinks != 1:
+                return None
+            return (info.nFileSizeHigh << 32) | info.nFileSizeLow
+        finally:
+            close(handle)
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
     except OSError:
         return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        return st.st_size
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def _deliverable_manifest(rec: JobRecord) -> list[dict[str, Any]]:
@@ -1486,8 +1533,23 @@ class BridgeRuntime:
             if rec.state in ('queued', 'running'):
                 rec.state = 'interrupted'
                 self._persist(rec)
-            if rec.state == 'completed' and (rec.job_dir / 'outputs/output.json').is_file():
-                rec.output_json = _bounded_json(rec.job_dir / 'outputs/output.json')
+            if rec.state == 'completed':
+                oj = next(
+                    (m for m in rec.output_files if isinstance(m, dict) and m.get('name') == 'output.json'),
+                    None,
+                )
+                if (oj is not None and type(oj.get('bytes')) is int
+                        and 0 < oj['bytes'] <= (1 << 20)
+                        and isinstance(oj.get('sha256'), str)):
+                    try:
+                        with _open_verified_output_file(
+                            rec.job_dir / 'outputs/output.json',
+                            expected_bytes=oj['bytes'],
+                            expected_sha256=oj['sha256'],
+                        ) as chunks:
+                            rec.output_json = read_json(b''.join(chunks))
+                    except (FileNotFoundError, ValueError, OSError):
+                        rec.output_json = None
             self._jobs[job_id] = rec
             self._order.append(job_id)
             self._sync_health_locked()
@@ -1712,8 +1774,19 @@ class BridgeRuntime:
                 parsed_out = None
                 out_files = []
             elif exit_code == 0:
-                parsed_out = _bounded_json(output_json_path) if output_json_path.is_file() else None
                 out_files = collect_manifest(output_dir)
+                oj_entry = next((m for m in out_files if m.get('name') == 'output.json'), None)
+                if oj_entry is not None:
+                    if type(oj_entry['bytes']) is not int or not 0 < oj_entry['bytes'] <= (1 << 20):
+                        raise ValueError('output_invalid')
+                    with _open_verified_output_file(
+                        output_json_path,
+                        expected_bytes=oj_entry['bytes'],
+                        expected_sha256=oj_entry['sha256'],
+                    ) as chunks:
+                        parsed_out = read_json(b''.join(chunks))
+                else:
+                    parsed_out = None
                 if rec.build_artifact and out_files:
                     zip_raw = _zip_verified_manifest(output_dir, out_files)
                     artifact_path = job_dir / 'artifact.zip'
@@ -1802,7 +1875,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             return True
 
     def _send_json(self, status: int, payload: dict[str, Any], *, extra_headers: dict[str, str] | None = None) -> None:
-        body = (json.dumps(payload, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+        body = (json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
@@ -2617,11 +2690,16 @@ def validate_volumes(output_json, *, strict=False, stage='', domain_mm=None, t_s
     return result
 
 
-def _verify_artifact_zip_against_manifest(zip_bytes: bytes, job: dict[str, Any]) -> None:
+def _validated_client_manifest(job: dict[str, Any]) -> dict[str, tuple[int, str]]:
+    """Validate job terminal status and return the unique deliverable (size, sha256) manifest."""
+    if not isinstance(job, dict):
+        raise RuntimeError('Remote job status must be an object')
+    state = job.get('state')
+    exit_code = job.get('exit_code')
     raw_manifest = job.get('output_files')
     if not isinstance(raw_manifest, list) or not raw_manifest:
-        raise RuntimeError('Remote job missing output_files manifest for artifact verification')
-    expected: dict[str, tuple[int, str]] = {}
+        raise RuntimeError('Remote job missing output_files manifest')
+    entries: dict[str, tuple[int, str]] = {}
     for item in raw_manifest:
         if not isinstance(item, dict):
             raise RuntimeError('Invalid output_files entry in remote job')
@@ -2632,31 +2710,96 @@ def _verify_artifact_zip_against_manifest(zip_bytes: bytes, job: dict[str, Any])
                 or type(size) is not int or size < 0
                 or not isinstance(sha, str) or not _is_sha256_hex(sha.lower())):
             raise RuntimeError(f'Invalid output_files manifest record: {item!r}')
-        if name in expected:
+        if name in entries:
             raise RuntimeError(f'Duplicate output_files manifest entry: {name!r}')
-        expected[name] = (size, sha.lower())
-    if job.get('state') != 'completed':
-        expected = {k: v for k, v in expected.items() if k == 'ntopcl.log'}
-        if not expected:
-            raise RuntimeError('Non-completed remote job has no deliverable diagnostic artifact')
-    seen: set[str] = set()
+        entries[name] = (size, sha.lower())
+    if state == 'completed':
+        if type(exit_code) is not int or exit_code != 0:
+            raise RuntimeError(f'Completed remote job has invalid exit_code: {exit_code!r}')
+        return entries
+    if state == 'failed':
+        if type(exit_code) is not int or exit_code == 0 or job.get('request_id'):
+            raise RuntimeError(f'Failed remote job is not deliverable (exit_code={exit_code!r})')
+        diag = {k: v for k, v in entries.items() if k == 'ntopcl.log'}
+        if not diag:
+            raise RuntimeError('Failed remote job has no deliverable diagnostic ntopcl.log')
+        return diag
+    raise RuntimeError(f'Remote job state {state!r} is not deliverable')
+
+
+def _verify_artifact_zip_against_manifest(
+    zip_bytes: bytes,
+    job: dict[str, Any],
+    *,
+    max_uncompressed_bytes: int | None = None,
+    require_output_json: bool = False,
+) -> None:
+    expected = _validated_client_manifest(job)
+    max_total = DEFAULT_MAX_UPLOAD_BYTES * 2 if max_uncompressed_bytes is None else max_uncompressed_bytes
     with zipfile.ZipFile(io.BytesIO(zip_bytes), 'r') as archive:
-        for info in archive.infolist():
-            if info.is_dir():
-                raise RuntimeError(f'Unexpected directory entry in artifact ZIP: {info.filename!r}')
+        infos = archive.infolist()
+        if len(infos) > 128:
+            raise ValueError('Too many ZIP entries')
+        declared_total = 0
+        seen_casefold: set[str] = set()
+        seen_names: set[str] = set()
+        for info in infos:
             name = info.filename
-            if name in seen or name not in expected:
-                raise RuntimeError(f'Unexpected or duplicate artifact ZIP member: {name!r}')
+            declared_total += info.file_size
+            if (info.is_dir() or not _is_safe_filename(name) or name != info.orig_filename
+                    or name.casefold() in seen_casefold
+                    or info.file_size < 0 or info.file_size > DEFAULT_MAX_UPLOAD_BYTES
+                    or declared_total > max_total or info.flag_bits & 1
+                    or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                    or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG)
+                    or info.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError('Invalid ZIP entry')
+            if name not in expected:
+                raise RuntimeError(f'Unexpected artifact ZIP member: {name!r}')
+            exp_size, _ = expected[name]
+            if info.file_size != exp_size:
+                raise RuntimeError(f'Artifact ZIP member {name!r} declared size disagrees with manifest')
+            seen_casefold.add(name.casefold())
+            seen_names.add(name)
+        if seen_names != set(expected):
+            raise RuntimeError(f'Artifact ZIP missing manifest entries: {sorted(set(expected) - seen_names)}')
+
+        inline_oj = job.get('output_json')
+        has_oj_member = 'output.json' in seen_names
+        if job.get('state') == 'completed':
+            if inline_oj is not None and not has_oj_member:
+                raise RuntimeError('Artifact ZIP missing output.json while inline output_json is present')
+            if has_oj_member and inline_oj is None:
+                raise RuntimeError('Artifact ZIP contains output.json while inline output_json is missing')
+
+        actual_total = 0
+        for info in infos:
+            name = info.filename
             exp_size, exp_sha = expected[name]
-            raw = archive.read(info)
-            if len(raw) != exp_size or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), exp_sha):
+            if name == 'output.json' and exp_size > (1 << 20):
+                raise RuntimeError('Artifact output.json exceeds 1 MiB limit')
+            hasher = hashlib.sha256()
+            actual_size = 0
+            oj_buf = bytearray() if name == 'output.json' else None
+            with archive.open(info, 'r') as src:
+                while chunk := src.read(1 << 20):
+                    actual_size += len(chunk)
+                    actual_total += len(chunk)
+                    if actual_size > exp_size or actual_size > DEFAULT_MAX_UPLOAD_BYTES or actual_total > max_total:
+                        raise ValueError('Invalid ZIP size')
+                    hasher.update(chunk)
+                    if oj_buf is not None:
+                        if len(oj_buf) + len(chunk) > (1 << 20):
+                            raise RuntimeError('Artifact output.json exceeds 1 MiB limit')
+                        oj_buf.extend(chunk)
+            if actual_size != exp_size or not hmac.compare_digest(hasher.hexdigest(), exp_sha):
                 raise RuntimeError(f'Artifact ZIP member {name!r} does not match verified job manifest')
-            if name == 'output.json' and job.get('output_json') is not None:
-                if read_json(raw) != job['output_json']:
+            if oj_buf is not None:
+                decoded = read_json(bytes(oj_buf))
+                if _canonical_json_sha256(decoded) != _canonical_json_sha256(inline_oj):
                     raise RuntimeError('Artifact output.json disagrees with inline job output_json')
-            seen.add(name)
-    if seen != set(expected):
-        raise RuntimeError(f'Artifact ZIP missing manifest entries: {sorted(set(expected) - seen)}')
+                if require_output_json:
+                    validate_volumes(decoded)
 
 
 def fetch_remote_output_file(
@@ -2686,22 +2829,10 @@ def fetch_remote_output_file(
     job = read_json(raw_job)
     if not isinstance(job, dict) or str(job.get('job_id') or '') != job_id:
         raise RuntimeError(f'Remote job status mismatch for {job_id!r}')
-    manifest = job.get('output_files')
-    if not isinstance(manifest, list):
-        raise RuntimeError(f'Remote job {job_id!r} missing output_files manifest')
-    if job.get('state') == 'completed' and job.get('exit_code') == 0:
-        allowed = manifest
-    elif (job.get('state') == 'failed' and type(job.get('exit_code')) is int
-          and job['exit_code'] != 0 and not job.get('request_id')):
-        allowed = [m for m in manifest if isinstance(m, dict) and m.get('name') == 'ntopcl.log']
-    else:
-        raise RuntimeError(f'Remote job {job_id!r} is not deliverable (state={job.get("state")!r})')
-    member = next((m for m in allowed if isinstance(m, dict) and m.get('name') == filename), None)
-    if (member is None or type(member.get('bytes')) is not int or member['bytes'] < 0
-            or not isinstance(member.get('sha256'), str) or not _is_sha256_hex(member['sha256'].lower())):
+    allowed = _validated_client_manifest(job)
+    if filename not in allowed:
         raise RuntimeError(f'Remote job {job_id!r} manifest does not authorize {filename!r}')
-    exp_size = member['bytes']
-    exp_sha = member['sha256'].lower()
+    exp_size, exp_sha = allowed[filename]
 
     st, data = _http_request(
         f'{base}/v1/jobs/{quote(job_id, safe="")}/files/{quote(filename, safe="")}',
@@ -2713,6 +2844,12 @@ def fetch_remote_output_file(
         raise RuntimeError(f'Remote file download failed for {filename!r} (HTTP {st})')
     if len(data) != exp_size or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), exp_sha):
         raise RuntimeError(f'Remote file {filename!r} digest mismatch against verified job manifest')
+    if filename == 'output.json' and job.get('state') == 'completed':
+        inline_oj = job.get('output_json')
+        if inline_oj is None or len(data) > (1 << 20):
+            raise RuntimeError('Remote output.json disagrees with inline job output_json')
+        if _canonical_json_sha256(read_json(data)) != _canonical_json_sha256(inline_oj):
+            raise RuntimeError('Remote output.json disagrees with inline job output_json')
     dest = dest_path.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.parent / f'.{dest.name}.{uuid.uuid4().hex}.tmp'
@@ -2793,6 +2930,8 @@ def submit_remote_build(
     if job.get('state') == 'completed':
         if str(job.get('job_id') or '') != job_id:
             raise RuntimeError(f'Completed response job_id mismatch: {job.get("job_id")!r} != {job_id!r}')
+        if type(job.get('exit_code')) is not int or job['exit_code'] != 0:
+            raise RuntimeError(f'Completed remote job has invalid exit_code: {job.get("exit_code")!r}')
         if job.get('template') != template:
             raise RuntimeError(f'Remote job returned template {job.get("template")!r}, expected {template!r}')
         if expected_template_sha256:
@@ -2804,17 +2943,23 @@ def submit_remote_build(
         if require_output_json:
             job.update(validate_volumes(job.get('output_json')))
         if required_outputs:
-            by_name = {str(item.get('name')): item for item in (job.get('output_files') or []) if isinstance(item, dict)}
+            by_name = _validated_client_manifest(job)
             for req_name in required_outputs:
-                rec = by_name.get(req_name)
-                if rec is None or int(rec.get('bytes', 0)) <= 0 or not _is_sha256_hex(str(rec.get('sha256', '')).lower()):
+                entry = by_name.get(req_name)
+                if entry is None or entry[0] <= 0:
                     raise RuntimeError(f'Remote job missing non-empty required output {req_name!r}')
 
     if output_dir is not None and job.get('artifact_ready'):
+        _validated_client_manifest(job)
         st, zip_bytes = _http_request(f'{base}/v1/jobs/{job_id}/artifact', token=token, timeout_s=max(120, timeout_s), limit=DEFAULT_MAX_UPLOAD_BYTES, **opts)
         if st != HTTPStatus.OK:
             raise RuntimeError(f'Artifact download failed (HTTP {st})')
-        _verify_artifact_zip_against_manifest(zip_bytes, job)
+        _verify_artifact_zip_against_manifest(
+            zip_bytes,
+            job,
+            max_uncompressed_bytes=DEFAULT_MAX_UPLOAD_BYTES * 2,
+            require_output_json=require_output_json,
+        )
         extracted = _extract_zip_safely(zip_bytes, output_dir, max_uncompressed_bytes=DEFAULT_MAX_UPLOAD_BYTES * 2)
         job['downloaded_files'] = extracted
         job['downloaded_dir'] = str(output_dir.resolve())

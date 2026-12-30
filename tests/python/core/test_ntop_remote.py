@@ -1585,6 +1585,7 @@ def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tm
             return 200, json.dumps({
                 'job_id': 'job1',
                 'state': 'completed',
+                'exit_code': 0,
                 'template': _tpl,
                 'template_sha256': tpl_sha,
                 'output_json': _out,
@@ -1694,7 +1695,7 @@ def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tm
             (202, json.dumps({'job_id': 'j25', 'state': 'queued'}).encode('utf-8'))
             if method == 'POST'
             else (200, json.dumps({
-                'job_id': 'j25', 'state': 'completed', 'template': 'tpms_shelled_gyroid.ntop',
+                'job_id': 'j25', 'state': 'completed', 'exit_code': 0, 'template': 'tpms_shelled_gyroid.ntop',
                 'template_sha256': tpl_sha, 'output_json': native_shell_out,
                 'output_files': [
                     {'name': 'FinalBody.stl', 'bytes': 1234, 'sha256': 'a' * 64},
@@ -2918,6 +2919,231 @@ def test_r3_c03b_download_integrity_prebuilt_tamper_and_missing_cache_recovery(t
         # _verify_artifact_zip_against_manifest rejects it BEFORE writing to output_dir.
         with pytest.raises(RuntimeError, match='manifest|disagrees'):
             bridge._verify_artifact_zip_against_manifest(tampered_buf.getvalue(), jdoc)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+        rt.close()
+
+
+def test_r4_c01_to_c05_type_strict_json_cache_status_large_inline_manifest_and_zip_bounds(
+    tmp_path: Path, monkeypatch
+):
+    import ctypes
+    import uuid
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, Request, build_opener
+    from tm1.applications.ntop import bridge
+
+    # 1) R4-C-01: Type-strict JSON comparison (1.00 vs true MUST fail!) + single-source manifest->inline binding + restart recovery!
+    oj_num = b'{"outputs":[{"name":"Volumes_mm3","value":[1.00,2,3]}]}'
+    oj_bool = b'{"outputs":[{"name":"Volumes_mm3","value":[true,2,3]}]}'
+    assert len(oj_num) == len(oj_bool) == 55
+    buf_bool = io.BytesIO()
+    with zipfile.ZipFile(buf_bool, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        zf.writestr('output.json', oj_bool)
+    fake_job_bool = {
+        'job_id': '20261230T000000Z-12345678',
+        'state': 'completed',
+        'exit_code': 0,
+        'output_json': json.loads(oj_num),
+        'output_files': [{'name': 'output.json', 'bytes': len(oj_bool), 'sha256': hashlib.sha256(oj_bool).hexdigest()}],
+    }
+    with pytest.raises(RuntimeError, match='disagrees with inline'):
+        bridge._verify_artifact_zip_against_manifest(buf_bool.getvalue(), fake_job_bool, require_output_json=True)
+
+    # Server-side: mutating output.json between collect_manifest and _open_verified_output_file fails the job cleanly
+    # (never publishing mismatched inline vs manifest), and restart recovery refuses tampered output.json on disk!
+    tpl_dir = tmp_path / 'templates'
+    tpl_dir.mkdir()
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-r4')
+    tpl_sha = hashlib.sha256(b'tpl-r4').hexdigest()
+    helper = tmp_path / 'helper_r4.py'
+    mode_file = tmp_path / 'mode.txt'
+    mode_file.write_text('volumes', encoding='utf-8')
+    helper.write_text(
+        'import json, sys\n'
+        'from pathlib import Path\n'
+        'args = sys.argv[1:]\n'
+        'if "--version" in args:\n'
+        '    print("nTop 6.6.2"); sys.exit(0)\n'
+        'if "-t" in args:\n'
+        '    Path("input_template.json").write_text(json.dumps({"inputs":[{"name":"x"}]}), encoding="utf-8")\n'
+        '    Path("output_template.json").write_text(json.dumps({"outputs":[]}), encoding="utf-8")\n'
+        '    sys.exit(0)\n'
+        'out_j = Path(args[args.index("-o") + 1])\n'
+        'out_j.parent.mkdir(parents=True, exist_ok=True)\n'
+        f'mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()\n'
+        'if mode == "large_compact":\n'
+        '    out_j.write_bytes(b"{\\"series\\":[" + b",".join([b"1"]*200000) + b"]}")\n'
+        'else:\n'
+        f'    out_j.write_bytes({oj_num!r})\n'
+        'if "-s" in args: Path(args[-1]).write_bytes(b"new-notebook-A")\n',
+        encoding='utf-8',
+    )
+    token = 'r4-token-123456'
+    work_dir = tmp_path / 'work'
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(helper)],
+        templates_dir=tpl_dir,
+        work_dir=work_dir,
+        token=token,
+    )
+    srv = bridge._BridgeHTTPServer(('127.0.0.1', 0), rt)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f'http://127.0.0.1:{srv.server_port}'
+
+    def _raw_get(path: str) -> tuple[int, bytes]:
+        req = Request(base + path, headers={'Authorization': f'Bearer {token}'})
+        try:
+            resp = opener.open(req, timeout=10)
+        except HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, resp.read()
+
+    try:
+        # 1b) Mutating output.json to [true,2,3] right AFTER collect_manifest fails job (no inconsistent completion).
+        orig_collect = bridge.collect_manifest
+        mutated_once = {'done': False}
+
+        def _mutate_after_collect(directory):
+            manifest = orig_collect(directory)
+            if Path(directory).name == 'outputs' and not mutated_once['done']:
+                mutated_once['done'] = True
+                (Path(directory) / 'output.json').write_bytes(oj_bool)
+            return manifest
+
+        monkeypatch.setattr(bridge, 'collect_manifest', _mutate_after_collect)
+        rec_race = rt.submit_job(
+            template_name='t.ntop', inputs_payload={'inputs': []}, bundle_zip_bytes=b'',
+            save_notebook=True, build_artifact=True, expected_template_sha256=tpl_sha,
+            request_id=str(uuid.uuid4()),
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec_race.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        monkeypatch.setattr(bridge, 'collect_manifest', orig_collect)
+        assert rec_race.state == 'failed' and rec_race.output_files == [] and rec_race.output_json is None
+
+        # 2) Normal completed job with durable request_id + prebuilt artifact.zip for R4-C-02 & restart recovery.
+        req_id = str(uuid.uuid4())
+        rec_ok = rt.submit_job(
+            template_name='t.ntop', inputs_payload={'inputs': []}, bundle_zip_bytes=b'',
+            save_notebook=True, build_artifact=True, expected_template_sha256=tpl_sha,
+            request_id=req_id,
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec_ok.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert rec_ok.state == 'completed' and rec_ok.artifact_zip is not None
+
+        # R4-C-02a: Exclusive Windows handle on prebuilt artifact.zip -> status reports artifact_bytes=0,
+        # while /artifact rebuilds from verified outputs -> 200.
+        if sys.platform == 'win32':
+            k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            k32.CreateFileW.restype = ctypes.c_void_p
+            k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            excl = k32.CreateFileW(str(rec_ok.artifact_zip), 0x80000000, 0, None, 3, 0, None)
+            assert excl and excl != ctypes.c_void_p(-1).value
+            try:
+                st_j, body_j = _raw_get(f'/v1/jobs/{rec_ok.job_id}')
+                assert st_j == 200 and json.loads(body_j)['artifact_bytes'] == 0
+                st_a, _ = _raw_get(f'/v1/jobs/{rec_ok.job_id}/artifact')
+                assert st_a == 200
+            finally:
+                k32.CloseHandle(excl)
+
+        # R4-C-02b: Replacing prebuilt artifact.zip with an empty directory -> status reports 0, /artifact returns 404!
+        bak_zip = rec_ok.job_dir / 'artifact.zip.saved'
+        rec_ok.artifact_zip.rename(bak_zip)
+        rec_ok.artifact_zip.mkdir()
+        st_j, body_j = _raw_get(f'/v1/jobs/{rec_ok.job_id}')
+        assert st_j == 200 and json.loads(body_j)['artifact_bytes'] == 0
+        assert _raw_get(f'/v1/jobs/{rec_ok.job_id}/artifact')[0] == 404
+        rec_ok.artifact_zip.rmdir()
+        bak_zip.rename(rec_ok.artifact_zip)
+
+        # R4-C-03: 400 KB compact output.json stays well under 2 MiB status limit so fetch_remote_output_file succeeds!
+        mode_file.write_text('large_compact', encoding='utf-8')
+        rec_big = rt.submit_job(
+            template_name='t.ntop', inputs_payload={'inputs': []}, bundle_zip_bytes=b'',
+            save_notebook=True, build_artifact=False, expected_template_sha256=tpl_sha,
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec_big.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert rec_big.state == 'completed'
+        dl_small = bridge.fetch_remote_output_file(
+            base, token=token, job_id=rec_big.job_id, filename='t.ntop', dest_path=tmp_path / 'small_t.ntop'
+        )
+        assert dl_small.read_bytes() == b'new-notebook-A'
+
+        # R4-C-01 restart recovery: tamper outputs/output.json on disk, start fresh BridgeRuntime on same work_dir,
+        # lookup_request preserves request identity and sets output_json=None (never serves tampered 2.00!).
+        (rec_ok.job_dir / 'outputs' / 'output.json').write_bytes(oj_num.replace(b'1.00', b'2.00'))
+        rt_restart = bridge.BridgeRuntime(
+            ntopcl_exe=sys.executable,
+            extra_ntop_args=['-I', '-B', str(helper)],
+            templates_dir=tpl_dir,
+            work_dir=work_dir,
+            token=token,
+        )
+        try:
+            recovered = rt_restart.lookup_request(req_id)
+            assert recovered is not None and recovered.job_id == rec_ok.job_id
+            assert recovered.output_json is None
+        finally:
+            rt_restart.close()
+
+        # R4-C-04: Abnormal exit_code (7, False, None) and duplicate manifest entries rejected by BOTH client validators!
+        base_job = {
+            'job_id': rec_ok.job_id, 'state': 'completed', 'exit_code': 0,
+            'output_files': [{'name': 't.ntop', 'bytes': 14, 'sha256': hashlib.sha256(b'new-notebook-A').hexdigest()}],
+        }
+        for bad_exit in (7, False, None):
+            with pytest.raises(RuntimeError, match='invalid exit_code'):
+                bridge._validated_client_manifest({**base_job, 'exit_code': bad_exit})
+        dup_job = {
+            **base_job,
+            'output_files': [
+                base_job['output_files'][0],
+                {'name': 't.ntop', 'bytes': 14, 'sha256': '0' * 64},
+            ],
+        }
+        with pytest.raises(RuntimeError, match='Duplicate'):
+            bridge._validated_client_manifest(dup_job)
+
+        # R4-C-05: Pre-check rejects oversized ZIP entry BEFORE calling archive.open()!
+        big_member = b'Z' * 8192
+        z_big = io.BytesIO()
+        with zipfile.ZipFile(z_big, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('big.bin', big_member)
+        job_big = {
+            'job_id': '20261230T000000Z-abcdef01', 'state': 'completed', 'exit_code': 0,
+            'output_files': [{'name': 'big.bin', 'bytes': len(big_member), 'sha256': hashlib.sha256(big_member).hexdigest()}],
+        }
+        opened = {'count': 0}
+        orig_open = zipfile.ZipFile.open
+
+        def _spy_open(self, *a, **kw):
+            opened['count'] += 1
+            return orig_open(self, *a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(bridge, 'DEFAULT_MAX_UPLOAD_BYTES', 4096)
+            mp.setattr(zipfile.ZipFile, 'open', _spy_open)
+            with pytest.raises(ValueError, match='Invalid ZIP entry'):
+                bridge._verify_artifact_zip_against_manifest(z_big.getvalue(), job_big, max_uncompressed_bytes=4096)
+        assert opened['count'] == 0
     finally:
         srv.shutdown()
         srv.server_close()
