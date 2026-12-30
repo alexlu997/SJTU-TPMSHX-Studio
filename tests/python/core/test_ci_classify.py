@@ -497,31 +497,3 @@ def test_worker_protocol_react_files_route_to_integration_while_ui_only_skips():
             'linux_postprocess': False,
             'integration': False,
         }, ui_only
-
-
-def test_ci_workflows_guard_desktop_integration_and_pwsh_errors():
-    import yaml
-
-    repo_root = Path(__file__).resolve().parents[3]
-    desktop_wf = yaml.safe_load((repo_root / '.github/workflows/desktop.yml').read_text(encoding='utf-8'))
-    steps = desktop_wf['jobs']['desktop']['steps']
-    validate_step = next(s for s in steps if s.get('name') == 'Validate integration inputs')
-    assert validate_step.get('working-directory') == '.'
-    assert "$ErrorActionPreference = 'Stop'" in validate_step['run']
-
-    install_step = next(s for s in steps if s.get('name') == 'Install locked Python environment for desktop integration')
-    assert install_step.get('env', {}).get('PYTHONPATH') == 'src'
-    assert install_step.get('working-directory') == '.'
-
-    for step_name in ('Run isolated Rust real-worker integration tests', 'Run desktop Python integration suite'):
-        step = next(s for s in steps if s.get('name') == step_name)
-        assert "$ErrorActionPreference = 'Stop'" in step['run']
-        assert '$PSNativeCommandUseErrorActionPreference = $true' in step['run']
-
-    native_wf = yaml.safe_load((repo_root / '.github/workflows/native.yml').read_text(encoding='utf-8'))
-    for job_name in ('windows-slow', 'windows-py312-compat', 'windows-bo'):
-        pwsh_steps = [s for s in native_wf['jobs'][job_name]['steps'] if s.get('shell') == 'pwsh']
-        assert pwsh_steps, job_name
-        for step in pwsh_steps:
-            assert "$ErrorActionPreference = 'Stop'" in step['run'], (job_name, step.get('name'))
-            assert '$PSNativeCommandUseErrorActionPreference = $true' in step['run'], (job_name, step.get('name'))

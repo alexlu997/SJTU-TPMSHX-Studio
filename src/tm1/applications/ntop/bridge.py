@@ -203,6 +203,32 @@ def _zip_directory(source_dir: Path) -> bytes:
     return buf.getvalue()
 
 
+def _zip_verified_manifest(outputs_dir: Path, manifest: list[dict[str, Any]]) -> bytes:
+    if not manifest:
+        raise FileNotFoundError('No deliverable output files')
+    root = outputs_dir.resolve()
+    if not _ordinary(root, directory=True):
+        raise ValueError('output_invalid')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        for item in manifest:
+            name = item.get('name')
+            expected_bytes = item.get('bytes')
+            expected_sha = item.get('sha256')
+            if (not isinstance(name, str) or not _is_safe_filename(name)
+                    or type(expected_bytes) is not int or expected_bytes < 0
+                    or not isinstance(expected_sha, str) or not _is_sha256_hex(expected_sha)):
+                raise ValueError('output_invalid')
+            candidate = root / name
+            if not candidate.is_file() or not _ordinary(candidate):
+                raise FileNotFoundError(name)
+            raw = candidate.read_bytes()
+            if len(raw) != expected_bytes or hashlib.sha256(raw).hexdigest() != expected_sha:
+                raise ValueError('output_invalid')
+            archive.writestr(name, raw)
+    return buf.getvalue()
+
+
 def _substitute_placeholders(value: Any, mapping: dict[str, str]) -> Any:
     if isinstance(value, str):
         out = value
@@ -611,8 +637,8 @@ class JobRecord:
     manifest_digest: str = ''
 
     def public_view(self) -> dict[str, Any]:
-        outputs_dir = self.job_dir / 'outputs'
-        has_zip = bool(self.artifact_zip and self.artifact_zip.is_file())
+        deliverable = _deliverable_manifest(self)
+        has_zip = bool(deliverable and self.artifact_zip and _ordinary(self.artifact_zip))
         return {
             'protocol': PROTOCOL_VERSION,
             'job_id': self.job_id,
@@ -626,12 +652,21 @@ class JobRecord:
             'finished_utc': self.finished_utc,
             'exit_code': self.exit_code,
             'error': self.error,
-            'artifact_ready': has_zip or (self.state in ('completed', 'failed', 'cancelled') and outputs_dir.is_dir()),
+            'artifact_ready': bool(deliverable),
             'artifact_bytes': self.artifact_zip.stat().st_size if has_zip and self.artifact_zip else 0,
             'output_files': list(self.output_files),
             'output_json': self.output_json,
             'log_tail': self.log_tail,
         }
+
+
+def _deliverable_manifest(rec: JobRecord) -> list[dict[str, Any]]:
+    if rec.state == 'completed' and rec.exit_code == 0 and rec.output_files:
+        return list(rec.output_files)
+    if (rec.state == 'failed' and type(rec.exit_code) is int and rec.exit_code != 0
+            and not rec.request_id and rec.output_files):
+        return [m for m in rec.output_files if m.get('name') == 'ntopcl.log']
+    return []
 
 
 def request_digest(manifest, inputs, stage, template, digest, save=True, artifact=False):
@@ -680,7 +715,30 @@ class _BY_HANDLE_FILE_INFORMATION(ct.Structure):
     ]
 
 
-def _win_pin_and_identify_file(path: Path, stack: ExitStack) -> tuple[str, tuple[int, int, int, int], str]:
+def _win_final_path_to_launch_str(final_path: str) -> str:
+    if final_path.startswith('\\\\?\\UNC\\'):
+        plain = '\\\\' + final_path[8:]
+    elif final_path.startswith('\\\\?\\'):
+        plain = final_path[4:]
+    else:
+        plain = final_path
+    p = Path(plain)
+    if not p.is_absolute():
+        raise _EngineIdentityError('engine_unverifiable')
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+    for part in (*reversed(p.parents), p):
+        if part == part.parent:
+            continue
+        try:
+            info = part.lstat()
+        except OSError:
+            raise _EngineIdentityError('engine_unverifiable') from None
+        if (getattr(info, 'st_file_attributes', 0) & reparse_flag) or stat.S_ISLNK(info.st_mode):
+            raise _EngineIdentityError('engine_unverifiable')
+    return final_path if len(plain) >= 248 and final_path.startswith('\\\\?\\') else plain
+
+
+def _win_pin_and_identify_file(path: Path, stack: ExitStack) -> tuple[tuple[str, tuple[int, int, int, int], str], str]:
     kernel = ct.WinDLL('kernel32')
     create = kernel.CreateFileW
     create.restype = ct.c_void_p
@@ -714,6 +772,7 @@ def _win_pin_and_identify_file(path: Path, stack: ExitStack) -> tuple[str, tuple
     nchars = get_final(handle, name_buf, len(name_buf), 0)
     if not (0 < nchars < len(name_buf)):
         raise _EngineIdentityError('engine_unverifiable')
+    launch_str = _win_final_path_to_launch_str(name_buf.value)
 
     expected_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
     hasher = hashlib.sha256()
@@ -732,10 +791,13 @@ def _win_pin_and_identify_file(path: Path, stack: ExitStack) -> tuple[str, tuple
 
     file_index = (info.nFileIndexHigh << 32) | info.nFileIndexLow
     mtime_ft = (info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime
-    return (name_buf.value, (info.dwVolumeSerialNumber, file_index, expected_size, mtime_ft), hasher.hexdigest())
+    ident = (name_buf.value, (info.dwVolumeSerialNumber, file_index, expected_size, mtime_ft), hasher.hexdigest())
+    return ident, launch_str
 
 
-def _posix_pin_and_identify_file(path: Path, stack: ExitStack, *, follow_symlink: bool = False) -> tuple[str, tuple[int, int, int, int], str]:
+def _posix_pin_and_identify_file(
+    path: Path, stack: ExitStack, *, follow_symlink: bool = False
+) -> tuple[tuple[str, tuple[int, int, int, int], str], str]:
     target = path.resolve() if follow_symlink else path
     flags = os.O_RDONLY | (0 if follow_symlink else getattr(os, 'O_NOFOLLOW', 0))
     try:
@@ -747,6 +809,10 @@ def _posix_pin_and_identify_file(path: Path, stack: ExitStack, *, follow_symlink
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise _EngineIdentityError('engine_unverifiable')
+        resolved = target.resolve(strict=True)
+        lst = os.lstat(resolved)
+        if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino) or not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
+            raise _EngineIdentityError('engine_unverifiable')
         hasher = hashlib.sha256()
         total = 0
         while chunk := os.read(fd, 1 << 20):
@@ -754,48 +820,66 @@ def _posix_pin_and_identify_file(path: Path, stack: ExitStack, *, follow_symlink
             hasher.update(chunk)
         if total != st.st_size:
             raise _EngineIdentityError('engine_unverifiable')
-        return (str(target.resolve()), (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), hasher.hexdigest())
+        ident = (str(resolved), (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), hasher.hexdigest())
+        return ident, str(resolved)
     except OSError:
         raise _EngineIdentityError('engine_unverifiable') from None
 
 
-def _is_existing_fs_entry(arg: str) -> bool:
-    if not arg:
-        return False
-    try:
-        Path(arg).lstat()
-        return True
-    except OSError:
-        return False
+def _normalize_extra_args(extra_args: list[str]) -> tuple[tuple[str, str], ...]:
+    """Classify and freeze file-like extra args as absolute paths once at runtime startup."""
+    specs: list[tuple[str, str]] = []
+    for raw in extra_args:
+        arg = str(raw)
+        if not arg:
+            specs.append(('arg', arg))
+            continue
+        try:
+            Path(arg).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            if any(ch in arg for ch in ('/', '\\', ':')) or arg in ('.', '..'):
+                specs.append(('file', os.path.abspath(arg)))
+            else:
+                specs.append(('arg', arg))
+        except OSError:
+            specs.append(('unverifiable', arg))
+        else:
+            specs.append(('file', os.path.abspath(arg)))
+    return tuple(specs)
 
 
 @contextmanager
-def _pin_engine_files(ntopcl_exe: str, extra_args: list[str]):
-    """Pin the executable and all file-like extra arguments and yield their verified identity."""
+def _pin_engine_files(ntopcl_exe: str, extra_arg_specs: tuple[tuple[str, str], ...]):
+    """Pin the executable and all file-like extra arguments and yield (identity, pinned_argv)."""
     resolved_exe = shutil.which(ntopcl_exe) or ntopcl_exe
     exe_path = Path(resolved_exe)
     with ExitStack() as stack:
         if sys.platform == 'win32':
-            exe_id = _win_pin_and_identify_file(exe_path, stack)
+            exe_id, exe_launch = _win_pin_and_identify_file(exe_path, stack)
         else:
-            exe_id = _posix_pin_and_identify_file(exe_path, stack, follow_symlink=True)
+            exe_id, exe_launch = _posix_pin_and_identify_file(exe_path, stack, follow_symlink=True)
         arg_ids = []
-        for arg in extra_args:
-            if _is_existing_fs_entry(arg):
-                arg_path = Path(arg)
+        pinned_argv = [exe_launch]
+        for kind, val in extra_arg_specs:
+            if kind == 'unverifiable':
+                raise _EngineIdentityError('engine_unverifiable')
+            if kind == 'file':
+                arg_path = Path(val)
                 if sys.platform == 'win32':
-                    fid = _win_pin_and_identify_file(arg_path, stack)
+                    fid, launch_val = _win_pin_and_identify_file(arg_path, stack)
                 else:
-                    fid = _posix_pin_and_identify_file(arg_path, stack, follow_symlink=False)
-                arg_ids.append(('file', str(arg), fid))
+                    fid, launch_val = _posix_pin_and_identify_file(arg_path, stack, follow_symlink=False)
+                arg_ids.append(('file', val, fid))
+                pinned_argv.append(launch_val)
             else:
-                arg_ids.append(('arg', str(arg)))
-        yield (exe_id, tuple(arg_ids))
+                arg_ids.append(('arg', val))
+                pinned_argv.append(val)
+        yield (exe_id, tuple(arg_ids)), pinned_argv
 
 
-def _probe_engine_identity(ntopcl_exe: str, extra_args: list[str]) -> tuple | None:
+def _probe_engine_identity(ntopcl_exe: str, extra_arg_specs: tuple[tuple[str, str], ...]) -> tuple | None:
     try:
-        with _pin_engine_files(ntopcl_exe, extra_args) as identity:
+        with _pin_engine_files(ntopcl_exe, extra_arg_specs) as (identity, _):
             return identity
     except (_EngineIdentityError, OSError):
         return None
@@ -835,7 +919,8 @@ class BridgeRuntime:
         extra_ntop_args: list[str] | None = None,
     ) -> None:
         _check_token(token)
-        self.ntopcl_exe = shutil.which(ntopcl_exe) or ntopcl_exe
+        resolved_exe = shutil.which(ntopcl_exe) or ntopcl_exe
+        self.ntopcl_exe = os.path.abspath(resolved_exe)
         self.templates_dir = templates_dir.resolve()
         self.work_dir = work_dir.resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -843,7 +928,8 @@ class BridgeRuntime:
         self.timeout_s = max(10, int(timeout_s))
         self.max_upload_bytes = max(1 << 20, int(max_upload_bytes))
         self.keep_jobs = max(1, int(keep_jobs))
-        self.extra_ntop_args = list(extra_ntop_args or [])
+        self._extra_arg_specs = _normalize_extra_args(list(extra_ntop_args or []))
+        self.extra_ntop_args = [val for _, val in self._extra_arg_specs]
         self._lock = threading.Lock()
         self._ntop_lock = threading.Lock()
         self._health_lock = threading.Lock()
@@ -885,39 +971,41 @@ class BridgeRuntime:
             return 0
         return count
 
-    def _warmup_engine_version(self, *, initial: bool = False, cancel=None) -> bool:
+    def _warmup_engine_version(self, *, initial: bool = False, cancel=None) -> str:
         def _cancelled() -> bool:
             return self._closed.is_set() or (bool(cancel()) if cancel else False)
 
         if _cancelled():
-            return False
+            return 'unavailable'
         if not initial:
             with self._probes_cv:
                 if self._closed.is_set():
-                    return False
+                    return 'unavailable'
                 self._active_probes += 1
         try:
             if initial:
                 if not self._ntop_lock.acquire(blocking=True):
-                    return False
+                    return 'busy'
             else:
                 if self._has_queued_or_running_jobs() or not self._ntop_lock.acquire(blocking=False):
-                    return False
-            self._set_engine_busy(True)
+                    return 'busy'
             try:
                 with self._schema_lock:
                     if self._engine_invalidated or self._closed.is_set():
-                        return False
+                        return 'unavailable'
                     if self._pinned_engine_identity is not None and self._engine_generation >= 1:
-                        return True
+                        return 'ok'
+                    if not initial and time.monotonic() < self._next_warmup_at:
+                        return 'unavailable'
+                self._set_engine_busy(True)
                 try:
-                    with _pin_engine_files(self.ntopcl_exe, self.extra_ntop_args) as pre_id:
+                    with _pin_engine_files(self.ntopcl_exe, self._extra_arg_specs) as (pre_id, pinned_argv):
                         version = engine_version(
-                            [self.ntopcl_exe, *self.extra_ntop_args],
+                            pinned_argv,
                             self.work_dir,
                             cancel=_cancelled,
                         )
-                        post_id = _probe_engine_identity(self.ntopcl_exe, self.extra_ntop_args)
+                        post_id = _probe_engine_identity(self.ntopcl_exe, self._extra_arg_specs)
                 except (_EngineIdentityError, OSError, RuntimeError, ValueError, Cancelled):
                     version = 'unavailable'
                     pre_id = None
@@ -931,14 +1019,14 @@ class BridgeRuntime:
                 ):
                     with self._schema_lock:
                         if self._engine_invalidated or self._closed.is_set():
-                            return False
+                            return 'unavailable'
                         self._pinned_engine_identity = post_id
                         self._engine_generation = max(1, self._engine_generation + 1)
                         self._warmup_failures = 0
                         self._next_warmup_at = 0.0
                     with self._health_lock:
                         self._health_snapshot = {**self._health_snapshot, 'ntopcl_version': version}
-                    return True
+                    return 'ok'
                 with self._schema_lock:
                     if not initial:
                         delay = _WARMUP_BACKOFF_S[min(self._warmup_failures, len(_WARMUP_BACKOFF_S) - 1)]
@@ -946,7 +1034,7 @@ class BridgeRuntime:
                         self._next_warmup_at = time.monotonic() + delay
                 with self._health_lock:
                     self._health_snapshot = {**self._health_snapshot, 'ntopcl_version': 'unavailable'}
-                return False
+                return 'unavailable'
             finally:
                 self._set_engine_busy(False)
                 self._ntop_lock.release()
@@ -1023,17 +1111,17 @@ class BridgeRuntime:
         if pinned is None or gen < 1:
             raise EngineUnavailable('engine_unavailable')
         try:
-            with _pin_engine_files(self.ntopcl_exe, self.extra_ntop_args) as live_id:
+            with _pin_engine_files(self.ntopcl_exe, self._extra_arg_specs) as (live_id, pinned_argv):
                 if live_id != pinned:
                     self._invalidate_engine()
                     raise RuntimeError('engine_replaced')
-                yield gen, pinned
+                yield gen, pinned, pinned_argv
         except _EngineIdentityError:
             self._invalidate_engine()
             raise RuntimeError('engine_replaced') from None
 
     def _recheck_pinned_engine(self, expected_gen: int, expected_id: tuple) -> None:
-        live_id = _probe_engine_identity(self.ntopcl_exe, self.extra_ntop_args)
+        live_id = _probe_engine_identity(self.ntopcl_exe, self._extra_arg_specs)
         gen, pinned = self._require_pinned_identity(live_id)
         if gen != expected_gen or pinned != expected_id:
             self._invalidate_engine()
@@ -1048,7 +1136,7 @@ class BridgeRuntime:
             pinned = self._pinned_engine_identity
             gen = self._engine_generation
         if pinned is not None and gen >= 1:
-            live_id = _probe_engine_identity(self.ntopcl_exe, self.extra_ntop_args)
+            live_id = _probe_engine_identity(self.ntopcl_exe, self._extra_arg_specs)
             if live_id is None or live_id != pinned:
                 self._invalidate_engine()
                 raise RuntimeError('engine_replaced')
@@ -1057,9 +1145,10 @@ class BridgeRuntime:
             raise EngineUnavailable('engine_unavailable')
         if self._has_queued_or_running_jobs():
             raise SchemaBusy('busy')
-        if not self._warmup_engine_version(initial=False, cancel=cancel):
-            if self._has_queued_or_running_jobs():
-                raise SchemaBusy('busy')
+        status = self._warmup_engine_version(initial=False, cancel=cancel)
+        if status == 'busy':
+            raise SchemaBusy('busy')
+        if status != 'ok':
             raise EngineUnavailable('engine_unavailable')
         with self._schema_lock:
             if self._engine_invalidated or self._pinned_engine_identity is None or self._engine_generation < 1:
@@ -1194,11 +1283,11 @@ class BridgeRuntime:
                 if self._has_queued_or_running_jobs():
                     raise SchemaBusy('busy')
                 checkpoint(_cancelled)
-                with self._pinned_engine_context() as (cur_gen, cur_eng_id):
+                with self._pinned_engine_context() as (cur_gen, cur_eng_id, pinned_argv):
                     if cur_gen != gen or cur_eng_id != eng_id:
                         raise RuntimeError('engine_replaced')
                     result = inspect_schema(
-                        [self.ntopcl_exe, *self.extra_ntop_args],
+                        pinned_argv,
                         tpl_path,
                         self.work_dir,
                         expected_sha256=digest,
@@ -1476,12 +1565,12 @@ class BridgeRuntime:
             with license_slot(self._ntop_lock, cancelled):
                 self._set_engine_busy(True)
                 try:
-                    with self._pinned_engine_context() as (exec_gen, exec_id):
+                    with self._pinned_engine_context() as (exec_gen, exec_id, pinned_argv):
                         def _verify_live():
                             self._recheck_pinned_engine(exec_gen, exec_id)
 
                         exit_code, out, err = execute_notebook(
-                            [self.ntopcl_exe, *self.extra_ntop_args],
+                            pinned_argv,
                             job_dir,
                             rec.template,
                             rec.template_sha256,
@@ -1497,28 +1586,47 @@ class BridgeRuntime:
             if not rec.request_id:
                 with (output_dir / 'ntopcl.log').open('x', encoding='utf-8') as log:
                     log.write(log_text)
-            parsed_out = _bounded_json(output_json_path) if output_json_path.is_file() else None
-            out_files = collect_manifest(output_dir)
-            artifact_path: Path | None = None
-            if rec.build_artifact:
-                artifact_path = job_dir / 'artifact.zip'
-                artifact_path.write_bytes(_zip_directory(output_dir))
+            if rec.cancel_requested:
+                parsed_out = None
+                out_files = []
+                artifact_path = None
+            elif exit_code == 0:
+                parsed_out = _bounded_json(output_json_path) if output_json_path.is_file() else None
+                out_files = collect_manifest(output_dir)
+                artifact_path = None
+                if rec.build_artifact and out_files:
+                    artifact_path = job_dir / 'artifact.zip'
+                    artifact_path.write_bytes(_zip_verified_manifest(output_dir, out_files))
+            else:
+                parsed_out = None
+                all_files = collect_manifest(output_dir)
+                out_files = [] if rec.request_id else [m for m in all_files if m['name'] == 'ntopcl.log']
+                artifact_path = None
+                if rec.build_artifact and out_files:
+                    artifact_path = job_dir / 'artifact.zip'
+                    artifact_path.write_bytes(_zip_verified_manifest(output_dir, out_files))
 
             with self._lock:
                 rec.exit_code = exit_code
-                rec.output_files = out_files
-                rec.output_json = parsed_out
                 rec.log_tail = log_text[-8000:]
-                rec.artifact_zip = artifact_path
                 rec.finished_utc = _utc_now()
                 if rec.cancel_requested:
                     rec.state = 'cancelled'
                     rec.error = 'Cancelled during execution'
+                    rec.output_files = []
+                    rec.output_json = None
+                    rec.artifact_zip = None
                 elif exit_code == 0:
                     rec.state = 'completed'
+                    rec.output_files = out_files
+                    rec.output_json = parsed_out
+                    rec.artifact_zip = artifact_path
                 else:
                     rec.state = 'failed'
                     rec.error = f'nTopCL exited with code {exit_code}'
+                    rec.output_files = out_files
+                    rec.output_json = None
+                    rec.artifact_zip = artifact_path
                 try:
                     self._persist(rec)
                 finally:
@@ -1689,17 +1797,19 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 
         if len(segments) == 5 and segments[:2] == ['v1', 'jobs'] and segments[3] == 'files':
             rec = self.server.runtime.get_job(segments[2])
-            if rec is None or rec.state in ('queued', 'running'):
+            deliverable = _deliverable_manifest(rec) if rec is not None else []
+            if rec is None or not deliverable:
                 self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Job outputs not available'})
                 return
             filename = segments[4]
             if not _is_safe_filename(filename):
                 self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Invalid output filename'})
                 return
+            member = next((m for m in deliverable if m.get('name') == filename), None)
             outputs_root = (rec.job_dir / 'outputs').resolve()
             candidate = outputs_root / filename
-            if (not candidate.is_file() or not _ordinary(candidate)
-                    or filename not in {m['name'] for m in rec.output_files}):
+            if (member is None or not candidate.is_file() or not _ordinary(candidate)
+                    or candidate.stat().st_size != member['bytes']):
                 self._send_json(HTTPStatus.NOT_FOUND, {'error': f'Output file not found: {filename}'})
                 return
             size = candidate.stat().st_size
@@ -1715,17 +1825,19 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 
         if len(segments) == 4 and segments[:2] == ['v1', 'jobs'] and segments[3] == 'artifact':
             rec = self.server.runtime.get_job(segments[2])
-            if rec is None or rec.state in ('queued', 'running'):
+            deliverable = _deliverable_manifest(rec) if rec is not None else []
+            if rec is None or not deliverable:
                 self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Artifact not available'})
                 return
-            if rec.artifact_zip is not None and rec.artifact_zip.is_file():
+            if rec.artifact_zip is not None and _ordinary(rec.artifact_zip):
                 data = rec.artifact_zip.read_bytes()
             else:
                 outputs_dir = rec.job_dir / 'outputs'
-                if not outputs_dir.is_dir():
+                try:
+                    data = _zip_verified_manifest(outputs_dir, deliverable)
+                except (FileNotFoundError, ValueError, OSError):
                     self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Artifact not available'})
                     return
-                data = _zip_directory(outputs_dir)
             self.send_response(HTTPStatus.OK)
             self.send_header('Content-Type', 'application/zip')
             self.send_header('Content-Length', str(len(data)))

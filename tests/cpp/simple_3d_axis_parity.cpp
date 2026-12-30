@@ -366,8 +366,11 @@ ParityDigests hash_sweep_and_solver_suite() {
         auto check_close = [](const std::vector<double>& a, const std::vector<double>& b, const char* name) {
             if (a.size() != b.size()) throw std::runtime_error(std::string("size mismatch: ") + name);
             for (std::size_t idx = 0; idx < a.size(); ++idx) {
-                const double tol = 1e-12 * std::max(1.0, std::abs(a[idx]));
-                if (std::abs(a[idx] - b[idx]) > tol) {
+                if (!std::isfinite(a[idx]) || !std::isfinite(b[idx])) {
+                    throw std::runtime_error(std::string("Non-finite 1T/4T value on 8192-cell grid: ") + name);
+                }
+                const double tol = 1e-12 * std::max(1.0, std::max(std::abs(a[idx]), std::abs(b[idx])));
+                if (!(std::abs(a[idx] - b[idx]) <= tol)) {
                     throw std::runtime_error(std::string("1T vs 4T mismatch on 8192-cell grid: ") + name);
                 }
             }
@@ -389,10 +392,14 @@ ParityDigests hash_sweep_and_solver_suite() {
         sol_digest = fnv_mix_vec(sol_digest, c1.u);
         sol_digest = fnv_mix_vec(sol_digest, c1.v);
         sol_digest = fnv_mix_vec(sol_digest, c1.w);
-        append_finite(solver_values, c1.u, "par.u");
-        append_finite(solver_values, c1.v, "par.v");
-        append_finite(solver_values, c1.w, "par.w");
-        append_finite(solver_values, c1.p, "par.p");
+        append_finite(solver_values, c1.u, "par1.u");
+        append_finite(solver_values, c1.v, "par1.v");
+        append_finite(solver_values, c1.w, "par1.w");
+        append_finite(solver_values, c1.p, "par1.p");
+        append_finite(solver_values, c4.u, "par4.u");
+        append_finite(solver_values, c4.v, "par4.v");
+        append_finite(solver_values, c4.w, "par4.w");
+        append_finite(solver_values, c4.p, "par4.p");
     }
     return {mom_digest, sol_digest, std::move(solver_values)};
 }

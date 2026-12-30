@@ -220,12 +220,25 @@ print(json.dumps(actual))
 
 
 def _validated_crate_file(root: Path, candidate: Path, *, label: str) -> Path:
-    info = candidate.lstat()
-    if getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400):
-        raise ValueError(f'Unsafe reparse point in crate {root.name}: {label}')
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ValueError(f'Non-regular license file in crate {root.name}: {label}')
-    resolved = candidate.resolve()
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+    try:
+        rel = candidate.relative_to(root)
+    except ValueError:
+        raise ValueError(f'Unsafe license path outside {root.name}: {label}') from None
+    if not rel.parts or any(part in ('', '.', '..') for part in rel.parts):
+        raise ValueError(f'Unsafe license path outside {root.name}: {label}')
+    cur = root
+    for idx, part in enumerate(rel.parts):
+        cur = cur / part
+        info = cur.lstat()
+        if (getattr(info, 'st_file_attributes', 0) & reparse_flag) or stat.S_ISLNK(info.st_mode):
+            raise ValueError(f'Unsafe reparse point in crate {root.name}: {label}')
+        if idx < len(rel.parts) - 1:
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f'Non-directory component in crate {root.name}: {label}')
+        elif not stat.S_ISREG(info.st_mode):
+            raise ValueError(f'Non-regular license file in crate {root.name}: {label}')
+    resolved = cur.resolve()
     if not resolved.is_relative_to(root):
         raise ValueError(f'Unsafe license path outside {root.name}: {label}')
     return resolved
@@ -233,24 +246,44 @@ def _validated_crate_file(root: Path, candidate: Path, *, label: str) -> Path:
 
 def _crate_license_files(crate_dir: Path, license_file: str | None) -> tuple[list[Path], list[Path]]:
     root = crate_dir.resolve()
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
     license_texts: list[Path] = []
     notices: list[Path] = []
     seen: set[Path] = set()
 
-    def _add(target: list[Path], path: Path, label: str) -> None:
+    def _add(path: Path, label: str) -> None:
         resolved = _validated_crate_file(root, path, label=label)
-        if resolved not in seen and resolved.read_bytes().strip():
-            seen.add(resolved)
-            target.append(resolved)
+        if resolved in seen or not resolved.read_bytes().strip():
+            return
+        seen.add(resolved)
+        if resolved.name.lower().startswith('notice'):
+            notices.append(resolved)
+        else:
+            license_texts.append(resolved)
 
     if license_file:
-        candidate = root / license_file
-        if not candidate.resolve().is_relative_to(root):
+        rel_spec = Path(license_file)
+        if rel_spec.is_absolute() or any(part == '..' for part in rel_spec.parts):
             raise ValueError(f'Unsafe license_file path outside {root.name}: {license_file}')
-        if candidate.exists() or candidate.is_symlink():
-            _add(license_texts, candidate, license_file)
+        clean_parts = [part for part in rel_spec.parts if part not in ('', '.')]
+        if not clean_parts:
+            raise ValueError(f'Unsafe license_file path outside {root.name}: {license_file}')
+        cur = root
+        missing = False
+        for idx, part in enumerate(clean_parts):
+            cur = cur / part
+            try:
+                info = cur.lstat()
+            except FileNotFoundError:
+                missing = True
+                break
+            if (getattr(info, 'st_file_attributes', 0) & reparse_flag) or stat.S_ISLNK(info.st_mode):
+                raise ValueError(f'Unsafe reparse point in crate {root.name}: {license_file}')
+            if idx < len(clean_parts) - 1 and not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f'Non-directory component in crate {root.name}: {license_file}')
+        if not missing:
+            _add(cur, license_file)
     if not license_texts:
-        reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
         for entry in sorted(root.iterdir()):
             low = entry.name.lower()
             info = entry.lstat()
@@ -266,22 +299,20 @@ def _crate_license_files(crate_dir: Path, license_file: str | None) -> tuple[lis
                                 f'Unsafe reparse point in crate {root.name}: {child.relative_to(root).as_posix()}'
                             )
                         if not stat.S_ISDIR(cinfo.st_mode):
-                            _add(license_texts, child, child.relative_to(root).as_posix())
+                            _add(child, child.relative_to(root).as_posix())
                 else:
-                    _add(license_texts, entry, entry.name)
+                    _add(entry, entry.name)
             elif low.startswith(('license', 'licence', 'copying')):
                 if is_reparse or not stat.S_ISDIR(info.st_mode):
-                    _add(license_texts, entry, entry.name)
+                    _add(entry, entry.name)
     # Always collect non-empty NOTICE* files alongside explicit, discovered, or supplemented license texts.
-    # A NOTICE file alone never substitutes for a missing license text.
+    # A NOTICE file (root or nested) never substitutes for a missing license text.
     for entry in sorted(root.iterdir()):
         if entry.name.lower().startswith('notice'):
             info = entry.lstat()
-            is_reparse = bool(
-                getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
-            ) or stat.S_ISLNK(info.st_mode)
+            is_reparse = bool(getattr(info, 'st_file_attributes', 0) & reparse_flag) or stat.S_ISLNK(info.st_mode)
             if is_reparse or not stat.S_ISDIR(info.st_mode):
-                _add(notices, entry, entry.name)
+                _add(entry, entry.name)
     return license_texts, notices
 
 

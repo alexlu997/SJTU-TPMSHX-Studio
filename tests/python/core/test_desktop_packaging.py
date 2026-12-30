@@ -509,3 +509,128 @@ def test_manifest_in_excludes_repo_only_desktop_packaging_test() -> None:
     fl.process_template_line('exclude tests/python/core/test_desktop_packaging.py')
     assert os.path.normpath('tests/python/core/test_desktop_packaging.py') not in fl.files
     assert os.path.normpath('tests/python/core/test_ci_classify.py') in fl.files
+    # Solver sdist ships test_ci_classify.py without .github/workflows/*.yml; keep workflow checks repo-only.
+    ci_test_src = (REPO_ROOT / 'tests/python/core/test_ci_classify.py').read_text(encoding='utf-8')
+    assert '.github/workflows' not in ci_test_src
+
+
+def test_rust_license_nested_notice_and_explicit_intermediate_reparse_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_url = 'registry+https://github.com/rust-lang/crates.io-index'
+    lock_sha = '3' * 64
+
+    def _run(crates: list[dict[str, object]], supplements: list[dict[str, object]] | None = None):
+        supp_dir = tmp_path / f'pkg_r2_{id(crates)}_{len(supplements or [])}'
+        (supp_dir / 'rust-licenses').mkdir(parents=True, exist_ok=True)
+        supp_entries = []
+        lock_blocks = []
+        for s in supplements or []:
+            body = str(s['text']).encode('utf-8')
+            fname = f"{s['name']}-{s['version']}.txt"
+            (supp_dir / 'rust-licenses' / fname).write_bytes(body)
+            supp_entries.append({
+                'name': s['name'], 'version': s['version'], 'license': 'MIT',
+                'source': source_url, 'checksum': lock_sha,
+                'upstream_repository': 'https://example.invalid/y', 'upstream_commit': 'e' * 40,
+                'upstream_path': 'LICENSE', 'upstream_url': 'https://example.invalid/y/LICENSE',
+                'file': f'rust-licenses/{fname}', 'sha256': hashlib.sha256(body).hexdigest(),
+            })
+            lock_blocks.append(
+                f'[[package]]\nname = "{s["name"]}"\nversion = "{s["version"]}"\n'
+                f'source = "{source_url}"\nchecksum = "{lock_sha}"\n'
+            )
+        (supp_dir / 'rust-licenses.json').write_text(
+            json.dumps({'format': 'tm1.rust-licenses/1', 'supplements': supp_entries}),
+            encoding='utf-8',
+        )
+        cargo_lock = supp_dir / 'Cargo.lock'
+        cargo_lock.write_text('\n'.join(lock_blocks) + '\n', encoding='utf-8')
+        packages = [{'id': 'root', 'name': 'tm1-next', 'version': '0.4.1', 'manifest_path': str(tmp_path / 'Cargo.toml')}]
+        nodes = [{'id': 'root', 'deps': []}]
+        for idx, c in enumerate(crates):
+            pid = f'p{idx}'
+            pkg = {
+                'id': pid, 'name': c['name'], 'version': c['version'],
+                'license': 'MIT', 'source': source_url,
+                'manifest_path': str(Path(c['dir']) / 'Cargo.toml'),
+            }
+            if 'license_file' in c:
+                pkg['license_file'] = c['license_file']
+            packages.append(pkg)
+            nodes[0]['deps'].append({'pkg': pid, 'dep_kinds': [{'kind': None}]})
+            nodes.append({'id': pid, 'deps': []})
+        fake_meta = {'packages': packages, 'resolve': {'root': 'root', 'nodes': nodes}}
+        monkeypatch.setattr(stage_mod.subprocess, 'check_output', lambda *a, **kw: json.dumps(fake_meta))
+        return stage_mod.collect_rust_licenses(tmp_path / 'Cargo.toml', cargo_lock, supp_dir, cargo_exe=Path('cargo'))
+
+    # 1) Nested licenses/NOTICE.txt and licences/dep/NOTICE and explicit NOTICE.md cannot satisfy license text.
+    c_nested_notice = tmp_path / 'c_nested_notice'
+    (c_nested_notice / 'licenses').mkdir(parents=True)
+    (c_nested_notice / 'licenses/NOTICE.txt').write_text('Nested attribution only\n', encoding='utf-8')
+    with pytest.raises(FileNotFoundError, match='Missing license file'):
+        _run([{'name': 'nested-n', 'version': '1.0.0', 'dir': c_nested_notice}])
+
+    # With a supplement, BOTH the supplement and nested licenses/NOTICE.txt are archived.
+    files_ns, idx_ns = _run(
+        [{'name': 'nested-n', 'version': '1.0.0', 'dir': c_nested_notice}],
+        supplements=[{'name': 'nested-n', 'version': '1.0.0', 'text': 'MIT full text\n'}],
+    )
+    assert idx_ns[0]['supplemented'] is True
+    assert [arc for _, arc in files_ns] == [
+        'rust/nested-n-1.0.0/nested-n-1.0.0.txt',
+        'rust/nested-n-1.0.0/licenses/NOTICE.txt',
+    ]
+
+    c_deep_notice = tmp_path / 'c_deep_notice'
+    (c_deep_notice / 'licences/dep').mkdir(parents=True)
+    (c_deep_notice / 'licences/dep/NOTICE').write_text('Deep notice\n', encoding='utf-8')
+    with pytest.raises(FileNotFoundError, match='Missing license file'):
+        _run([{'name': 'deep-n', 'version': '1.0.0', 'dir': c_deep_notice}])
+
+    c_exp_notice = tmp_path / 'c_exp_notice'
+    c_exp_notice.mkdir()
+    (c_exp_notice / 'NOTICE.md').write_text('Explicit notice\n', encoding='utf-8')
+    with pytest.raises(FileNotFoundError, match='Missing license file'):
+        _run([{'name': 'exp-n', 'version': '1.0.0', 'dir': c_exp_notice, 'license_file': 'NOTICE.md'}])
+
+    # 2) Explicit license_file traversing an in-crate reparse/symlink intermediate directory is rejected.
+    c_alias = tmp_path / 'c_alias'
+    (c_alias / 'inside').mkdir(parents=True)
+    (c_alias / 'inside/MIT').write_text('MIT text\n', encoding='utf-8')
+    if sys.platform == 'win32':
+        subprocess.run(
+            ['cmd', '/c', 'mklink', '/J', str(c_alias / 'alias'), str(c_alias / 'inside')],
+            check=True, capture_output=True, text=True,
+        )
+    else:
+        (c_alias / 'alias').symlink_to(c_alias / 'inside')
+    with pytest.raises(ValueError, match='Unsafe reparse'):
+        stage_mod._crate_license_files(c_alias, 'alias/MIT')
+
+
+def test_ci_workflows_guard_desktop_integration_and_pwsh_errors() -> None:
+    import yaml
+
+    desktop_wf = yaml.safe_load((REPO_ROOT / '.github/workflows/desktop.yml').read_text(encoding='utf-8'))
+    steps = desktop_wf['jobs']['desktop']['steps']
+    validate_step = next(s for s in steps if s.get('name') == 'Validate integration inputs')
+    assert validate_step.get('working-directory') == '.'
+    assert "$ErrorActionPreference = 'Stop'" in validate_step['run']
+
+    install_step = next(s for s in steps if s.get('name') == 'Install locked Python environment for desktop integration')
+    assert install_step.get('env', {}).get('PYTHONPATH') == 'src'
+    assert install_step.get('working-directory') == '.'
+
+    for step_name in ('Run isolated Rust real-worker integration tests', 'Run desktop Python integration suite'):
+        step = next(s for s in steps if s.get('name') == step_name)
+        assert "$ErrorActionPreference = 'Stop'" in step['run']
+        assert '$PSNativeCommandUseErrorActionPreference = $true' in step['run']
+
+    native_wf = yaml.safe_load((REPO_ROOT / '.github/workflows/native.yml').read_text(encoding='utf-8'))
+    for job_name in ('windows-slow', 'windows-py312-compat', 'windows-bo'):
+        pwsh_steps = [s for s in native_wf['jobs'][job_name]['steps'] if s.get('shell') == 'pwsh']
+        assert pwsh_steps, job_name
+        for step in pwsh_steps:
+            assert "$ErrorActionPreference = 'Stop'" in step['run'], (job_name, step.get('name'))
+            assert '$PSNativeCommandUseErrorActionPreference = $true' in step['run'], (job_name, step.get('name'))

@@ -2519,3 +2519,282 @@ def test_c04_c05_c06_cancel_persist_error_bad_schema_and_close_probe_cancellatio
             rt.inspect_template_schema('a.ntop')
     finally:
         rt.close()
+
+
+def _relink_dir(link: Path, target: Path) -> None:
+    import subprocess
+
+    if link.exists() or link.is_symlink():
+        if sys.platform == 'win32':
+            subprocess.run(['cmd', '/c', 'rmdir', str(link)], check=True, capture_output=True, text=True)
+        else:
+            link.unlink()
+    if sys.platform == 'win32':
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)], check=True, capture_output=True, text=True)
+    else:
+        link.symlink_to(target)
+
+
+def test_r2_c03a_c03b_pinned_launch_path_and_strict_artifact_delivery(tmp_path: Path, monkeypatch):
+    import uuid
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, Request, build_opener
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    tpl_dir.mkdir()
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-r2-c03')
+    tpl_sha = hashlib.sha256(b'tpl-r2-c03').hexdigest()
+
+    dir_a = tmp_path / 'dir_a'
+    dir_b = tmp_path / 'dir_b'
+    dir_a.mkdir()
+    dir_b.mkdir()
+    exec_log = tmp_path / 'exec_r2.log'
+    _write_tag_helper(dir_a / 'helper.py', 'A', exec_log=exec_log)
+    _write_tag_helper(dir_b / 'helper.py', 'B', exec_log=exec_log)
+    current = tmp_path / 'current'
+    _relink_dir(current, dir_a)
+    token = 'r2-c03-token-123456'
+
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(current / 'helper.py')],
+        templates_dir=tpl_dir,
+        work_dir=tmp_path / 'work',
+        token=token,
+    )
+    srv = bridge._BridgeHTTPServer(('127.0.0.1', 0), rt)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f'http://127.0.0.1:{srv.server_port}'
+
+    def _raw_get(path: str) -> tuple[int, bytes]:
+        req = Request(base + path, headers={'Authorization': f'Bearer {token}'})
+        try:
+            resp = opener.open(req, timeout=10)
+        except HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, resp.read()
+
+    try:
+        assert rt.health()['ntopcl_version'] == 'nTop 6.6.2'
+        # 1) R2-C-03a flip-and-restore between before_launch and process spawn:
+        #    pinned canonical path executes A (never B!), and B never impersonates A.
+        orig_run = bridge._run_process
+        seen_argvs: list[list[str]] = []
+
+        def _flip_and_restore(argv, cwd, **kw):
+            seen_argvs.append([str(x) for x in argv])
+            _relink_dir(current, dir_b)
+            try:
+                return orig_run(argv, cwd, **kw)
+            finally:
+                _relink_dir(current, dir_a)
+
+        monkeypatch.setattr(bridge, '_run_process', _flip_and_restore)
+        rec1 = rt.submit_job(
+            template_name='t.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=False,
+            expected_template_sha256=tpl_sha,
+            request_id=str(uuid.uuid4()),
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec1.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert rec1.state == 'completed'
+        assert rec1.output_json == {'engine': 'A'}
+        assert exec_log.read_text(encoding='utf-8').splitlines() == ['A']
+        assert str(dir_a.resolve()) in seen_argvs[-1][3]
+        # Completed on-demand /artifact serves ONLY verified manifest files (ignores rogue disk files).
+        (rec1.job_dir / 'outputs' / 'rogue.txt').write_text('rogue', encoding='utf-8')
+        st_art, z_bytes = _raw_get(f'/v1/jobs/{rec1.job_id}/artifact')
+        assert st_art == 200
+        with zipfile.ZipFile(io.BytesIO(z_bytes), 'r') as zf:
+            names = set(zf.namelist())
+            assert 'output.json' in names and 't.ntop' in names and 'rogue.txt' not in names
+
+        # 2) R2-C-03a + R2-C-03b flip-and-keep: B still never launches, after_launch fails the job,
+        #    and BOTH /files/* and /artifact return 404 (never leaking rejected outputs!).
+        def _flip_and_keep(argv, cwd, **kw):
+            _relink_dir(current, dir_b)
+            return orig_run(argv, cwd, **kw)
+
+        monkeypatch.setattr(bridge, '_run_process', _flip_and_keep)
+        rec2 = rt.submit_job(
+            template_name='t.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=False,
+            expected_template_sha256=tpl_sha,
+            request_id=str(uuid.uuid4()),
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec2.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        monkeypatch.setattr(bridge, '_run_process', orig_run)
+        assert rec2.state == 'failed'
+        assert rec2.output_files == []
+        assert rec2.public_view()['artifact_ready'] is False
+        assert exec_log.read_text(encoding='utf-8').splitlines() == ['A', 'A']
+        assert _raw_get(f'/v1/jobs/{rec2.job_id}/files/output.json')[0] == 404
+        assert _raw_get(f'/v1/jobs/{rec2.job_id}/files/t.ntop')[0] == 404
+        assert _raw_get(f'/v1/jobs/{rec2.job_id}/artifact')[0] == 404
+        assert rt.health()['ntopcl_version'] == 'unavailable'
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+        rt.close()
+
+
+def test_r2_c01_relative_extra_arg_frozen_to_launch_cwd(tmp_path: Path, monkeypatch):
+    from tm1.applications.ntop import bridge
+
+    root = tmp_path / 'rel_root'
+    launch_dir = root / 'launch'
+    work_dir = root / 'run'
+    tpl_dir = root / 'templates'
+    for d in (launch_dir, work_dir, tpl_dir):
+        d.mkdir(parents=True)
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-rel')
+    tpl_sha = hashlib.sha256(b'tpl-rel').hexdigest()
+
+    tool_parent = root / 'tool.py'
+    tool_work = work_dir / 'tool.py'
+    _write_tag_helper(tool_parent, 'A')
+    _write_tag_helper(tool_work, 'A')
+
+    monkeypatch.chdir(launch_dir)
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', '../tool.py'],
+        templates_dir=tpl_dir,
+        work_dir=work_dir,
+        token='r2-c01-token-123456',
+    )
+    try:
+        assert rt.health()['ntopcl_version'] == 'nTop 6.6.2'
+        # Overwriting root/run/tool.py to B (same size/mtime) must NOT affect execution because root/tool.py is bound.
+        st0 = tool_work.stat()
+        _write_tag_helper(tool_work, 'B')
+        os.utime(tool_work, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+
+        sc = rt.inspect_template_schema('t.ntop')
+        assert sc['input_template']['inputs'][0]['name'] == 'A'
+        rec = rt.submit_job(
+            template_name='t.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=False,
+            expected_template_sha256=tpl_sha,
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert rec.state == 'completed' and rec.output_json == {'engine': 'A'}
+
+        # Overwriting the bound root/tool.py to B immediately invalidates.
+        st1 = tool_parent.stat()
+        _write_tag_helper(tool_parent, 'B')
+        os.utime(tool_parent, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+        with pytest.raises(RuntimeError, match='engine_replaced'):
+            rt.inspect_template_schema('t.ntop')
+    finally:
+        rt.close()
+
+
+def test_r2_c02_schema_shares_recovery_backoff_and_returns_busy_during_recovery(tmp_path: Path, monkeypatch):
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, Request, build_opener
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    tpl_dir.mkdir()
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-r2-c02')
+    helper = tmp_path / 'helper_c02_r2.py'
+    helper.write_text('# stub\n', encoding='utf-8')
+    token = 'r2-c02-token-123456'
+
+    calls = {'version': 0}
+    block_recovery = {'active': False}
+    recovery_entered = threading.Event()
+    recovery_release = threading.Event()
+
+    def _fake_version(*args, **kwargs):
+        calls['version'] += 1
+        if block_recovery['active']:
+            recovery_entered.set()
+            assert recovery_release.wait(timeout=5)
+        return 'unavailable'
+
+    monkeypatch.setattr(bridge, 'engine_version', _fake_version)
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(helper)],
+        templates_dir=tpl_dir,
+        work_dir=tmp_path / 'work',
+        token=token,
+    )
+    srv = bridge._BridgeHTTPServer(('127.0.0.1', 0), rt)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f'http://127.0.0.1:{srv.server_port}'
+
+    def _get(path: str, *, auth: bool = True) -> tuple[int, dict[str, str], dict]:
+        hdrs = {'Authorization': f'Bearer {token}'} if auth else {}
+        req = Request(base + path, headers=hdrs)
+        try:
+            resp = opener.open(req, timeout=10)
+        except HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, dict(resp.headers.items()), json.loads(resp.read().decode('utf-8'))
+
+    try:
+        assert calls['version'] == 1
+        # Anonymous health never spawns version.
+        st, _, _ = _get('/health', auth=False)
+        assert st == 200 and calls['version'] == 1
+        # First authenticated health tries once -> 2 calls, sets backoff.
+        st, _, _ = _get('/health', auth=True)
+        assert st == 200 and calls['version'] == 2
+        # Rapid second auth health AND three rapid schema requests must ALL honor backoff (still 2 calls!).
+        st, _, _ = _get('/health', auth=True)
+        assert st == 200 and calls['version'] == 2
+        for _ in range(3):
+            st, _, doc = _get('/v1/templates/t.ntop/schema', auth=True)
+            assert st == 503 and doc['error'] == 'engine_unavailable'
+        assert calls['version'] == 2
+
+        # When auth /health is actively running a recovery probe, concurrent cold schema returns 503 busy + Retry-After: 1!
+        with rt._schema_lock:
+            rt._next_warmup_at = 0.0
+        block_recovery['active'] = True
+        t_rec = threading.Thread(target=lambda: _get('/health', auth=True))
+        t_rec.start()
+        assert recovery_entered.wait(timeout=5)
+        st_b, hdrs_b, doc_b = _get('/v1/templates/t.ntop/schema', auth=True)
+        assert st_b == 503
+        assert hdrs_b.get('Retry-After') == '1'
+        assert doc_b == {'protocol': bridge.PROTOCOL_VERSION, 'error': 'busy'}
+        recovery_release.set()
+        t_rec.join(timeout=5)
+        assert calls['version'] == 3
+    finally:
+        recovery_release.set()
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+        rt.close()
