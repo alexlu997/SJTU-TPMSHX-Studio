@@ -1,0 +1,377 @@
+"""Check the discrete adjoint against fresh nonlinear solves on each side of a step."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from itertools import product
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tests.python.worker.test_desktop_hx_matrix import cfg, control
+from tm1.compute import compute
+from tm1.cpp_interface import extensions
+from tm1.preprocess.api import prepare_inlet_mass_capacities
+from tm1.solvers.adjoint import FIELDS, METRICS, adjoint, cancel_token, prepare_adjoint
+
+MODES = ((2, True), (3, False), (3, True))
+FLUIDS = ('air', 'water')
+MATRIX = list(product(MODES, FLUIDS, FLUIDS, (False, True), (False, True), ('UU', 'mm', 'Um', 'mU'), (False, True)))
+COMBO = dict(id='combined', weights={'Q_adv_A': 1e-3, 'dP_B': -2e-4, 'T_out_A': 0.05}, unit='1')
+OBJECTIVES = (*METRICS, COMBO)
+NAMES = (*METRICS, 'combined')
+
+
+@pytest.fixture(scope='module')
+def evidence():
+    records = []
+    yield records
+    if path := os.getenv('TPMSHX_ADJOINT_FD_TABLE'):
+        Path(path).write_text(json.dumps(dict(steps=STEPS, cases=records), allow_nan=False), encoding='utf-8')
+
+
+def config_for(mode, a, b, partial, mass, graded):
+    dim = mode[0]
+    c = cfg(dim, a, b, layout=('XY' if dim == 2 else 'XYZ') if graded else '')
+    c = replace(c, solver=replace(c.solver, Nx=3, Ny=4, Nz=2 if dim == 3 else 1))
+    c = replace(c, **{'fluid_' + side: replace(getattr(c, 'fluid_' + side),
+                                              P_in_Pa=2e5 if fluid == 'water' else 6e5,
+                                              u_mps=0.045 if fluid == 'water' else 8.0)
+                      for side, fluid in zip('AB', (a, b), strict=True)})
+    if partial:
+        width = 0.015 if dim == 2 else 0.017
+        c = replace(c, bc_A=replace(c.bc_A, in_w=width, in_ctr=width / 2, out_w=width, out_ctr=0.03 - width / 2))
+    if mass != 'UU':
+        caps = prepare_inlet_mass_capacities(c)
+        c = replace(c, **{
+            'fluid_' + label: replace(side, mass_flow_kg_s=side.u_mps * caps[label])
+            for label, side, kind in zip('AB', (c.fluid_A, c.fluid_B), mass, strict=True) if kind == 'm'
+        })
+    return c
+
+
+def make_case(mode, a, b, nonuniform, partial, mass, graded):
+    c = config_for(mode, a, b, partial, mass, graded)
+    case = prepare_adjoint(c, second_order_upwind=mode[1])
+    if not nonuniform:
+        return case
+    data = case.prepared
+    widths = tuple(w.copy() for w in data['widths'])
+    widths[0][:] *= [0.85, 1.0, 1.15]
+    if mode[0] == 2:
+        sides = []
+        for side in data['sides']:
+            direction = side['direction']
+            axis = direction // 2
+            stream = widths[axis][::-1].copy() if direction % 2 else widths[axis]
+            sides.append(dict(side, axes=(widths[1 - axis], stream)))
+        data = dict(data, sides=tuple(sides))
+    else:
+        axes = tuple(dict(ax, widths=tuple(widths[d] for d in side['solver_axes']))
+                     for ax, side in zip(data['axes'], data['sides'], strict=True))
+        data = dict(data, axes=axes)
+    return replace(case, prepared=dict(data, widths=widths, adjoint_source='test_perturbation_v1', adjoint_fields={}))
+
+
+STEPS = (1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6)
+
+
+def directions(r, mode):
+    # Preserve reflection symmetry on a uniform volume. Exercise each side scale independently below.
+    rng = np.random.default_rng(431)
+    for where in ('random', 'port', 'interior'):
+        direction = {}
+        for key, arr in sorted(r['fields'].items()):
+            if key.startswith('scale_K'):
+                delta = np.full_like(arr, rng.uniform(0.5, 1.0))
+            elif where == 'random':
+                delta = rng.uniform(-1, 1, arr.shape)
+            else:
+                delta = np.zeros_like(arr)
+                delta[(0, 0) if where == 'port' else (1, 2)] = rng.uniform(-1, 1)
+            if arr.ndim == 3 and not mode[-1]:
+                delta[:, :, 1] = delta[:, :, 0]
+            if key in ('K', 'cF', 'scale_F_A', 'scale_F_B'):
+                delta = (1.0 if key == 'K' else -1.0) * (0.12 * np.abs(delta))
+            elif key in ('eps_A', 'eps_B'):
+                delta *= 0.08
+            elif key.startswith(('Dh', 'A0')):
+                delta = (-1.0 if key.startswith('Dh') else 1.0) * (np.abs(delta) + (delta != 0))
+            direction[key] = delta * arr
+        shift = tuple(r['diagnostics']['u_in_' + side] * (rng.uniform(-0.5, -0.2) if where == 'random' else 0.0)
+                      for side in 'AB')
+        yield where, direction, shift
+
+
+def scan(case, base, direction, shift, steps=STEPS):
+    def project(name):
+        g = base['gradients'][name]
+        total = sum(np.sum(g['d_' + key if key.startswith('scale_') else key] * value)
+                    for key, value in direction.items())
+        return total + np.dot(base['partial_u_in'][name], shift)
+
+    replay = [base['diagnostics']['replay_defect']]
+
+    def value(h):
+        fields = {key: base['fields'][key] + h * v for key, v in direction.items()}
+        result = case._test_perturb(fields, u_shift=tuple(h * x for x in shift), objectives=OBJECTIVES)
+        assert result['status'] == 'ok', (result['status'], result['reason'])
+        assert result['source'] == 'test_perturbation_v1' and not result['gradients']
+        replay.append(result['diagnostics']['replay_defect'])
+        return np.array([result['values'][name] for name in NAMES]), result['diagnostics']
+
+    ad = np.array([project(name) for name in NAMES])
+    fd, same, raw = [], [], []
+    for h in steps:
+        plus, fp = value(h)
+        minus, fm = value(-h)
+        fd.append((plus - minus) / (2 * h))
+        same.append(fp['active_fingerprint'] == fm['active_fingerprint'] == base['diagnostics']['active_fingerprint'])
+        raw.append(fp['branch_fingerprint'] == fm['branch_fingerprint'] == base['diagnostics']['branch_fingerprint'])
+    assert max(replay) <= 1e-10
+    return ad, np.array(fd), same, raw, max(replay)
+
+
+def isolated(base):
+    rng = np.random.default_rng(540)
+    for key, arr in sorted(base['fields'].items()):
+        for where in ('random', 'port', 'interior'):
+            if key.startswith('scale_K'):
+                if where != 'random':
+                    continue
+                delta = np.ones_like(arr)
+            elif where == 'random':
+                delta = rng.uniform(0.5, 1, arr.shape)
+            else:
+                delta = np.zeros_like(arr)
+                loc = (0, 0) if where == 'port' else (1, 2)
+                delta[loc if arr.ndim == 2 else loc + (0,)] = 1.
+            name = 'dP_B' if key in ('eps_B', 'scale_K_B', 'scale_F_B') else (
+                   'dP_A' if key in ('eps_A', 'scale_K_A', 'scale_F_A', 'K', 'cF') else 'Q_adv_A')
+            yield key, where, {key: delta * arr}, (0., 0.), name
+    for j, side in enumerate('AB'):
+        shift = [0., 0.]
+        shift[j] = base['diagnostics']['u_in_' + side]
+        yield 'u_in_' + side, 'scalar', {}, shift, 'dP_' + side
+
+
+def plateau(fd, same):
+    """Select the first adjacent pair with a stable active set and a relative FD gap below 5e-7."""
+    for i, (a, b) in enumerate(zip(fd[:-1], fd[1:], strict=True)):
+        if not same[i] or not same[i + 1] or max(abs(a), abs(b)) == 0.0:
+            continue
+        gap = abs(a - b) / max(abs(a), abs(b))
+        if gap < 5e-7:
+            ratio = STEPS[i] / STEPS[i + 1]
+            return i, b + (b - a) / (ratio * ratio - 1.0), gap
+    raise AssertionError(f'No stable adjacent FD steps in {fd} with active matches {same}')
+
+
+def verify(case, base, key, where, direction, shift, names=NAMES):
+    ad, fd, same, raw, replay = scan(case, base, direction, shift)
+    records = []
+    for name in names:
+        k = NAMES.index(name)
+        column = fd[:, k]
+        i, estimate, gap = plateau(column, same)
+        error = abs(ad[k] - estimate) / max(abs(ad[k]), abs(estimate))
+        assert error < 1e-6, (key, where, name, error, ad[k], column, same)
+        records.append(dict(name=name, ad=ad[k], fd=column.tolist(), step=i, estimate=estimate, gap=gap, error=error))
+    return dict(field=key, where=where, active=same, raw=raw, replay=replay, results=records)
+
+
+def solve_checked(case):
+    base = case.solve(OBJECTIVES, options={'return_fields': True})
+    assert base['abi'] == 1 and base['status'] == 'ok', (base['reason'], base['diagnostics'])
+    diag = base['diagnostics']
+    assert diag['replay_defect'] <= 1e-10 and diag['linear_residual'] <= 1e-10
+    assert diag['backsolves'] > len(NAMES) and diag['lu_peak_bytes'] > 0
+    assert diag['sou'] == case.controls['second_order_upwind']
+    assert not diag['pressure_clipped']
+    assert set(base['gradients']) == set(NAMES)
+    assert set(base['partial_reference']) == set(NAMES)
+    for row in base['gradients'].values():
+        assert set(row) == {*FIELDS, 'd_scale_F_A', 'd_scale_F_B', 'd_scale_K_A', 'd_scale_K_B'}
+        for arr in row.values():
+            assert arr.shape == base['shape'] and arr.dtype == np.float64 and arr.flags.c_contiguous
+            assert arr.flags.owndata and np.isfinite(arr).all()
+    return base
+
+
+def check_case(index):
+    args = MATRIX[index]
+    case = make_case(*args)
+    base = solve_checked(case)
+    sweeps = [verify(case, base, 'joint', where, direction, shift)
+              for where, direction, shift in directions(base, args)]
+    return dict(index=index, args=args, diagnostics=base['diagnostics'], sweeps=sweeps)
+
+
+def check_isolated(mode):
+    case = make_case(mode, 'air', 'air', True, False, 'mm', True)
+    base = solve_checked(case)
+    sweeps = [verify(case, base, key, where, direction, shift, [name])
+              for key, where, direction, shift, name in isolated(base)]
+    return dict(index='isolated', args=mode, diagnostics=base['diagnostics'], sweeps=sweeps)
+
+
+def test_layer_a_matrix(evidence):
+    # Run the release matrix on demand. Keep mixed fluids and all three schemes in the daily subset.
+    release = os.getenv('TPMSHX_ADJOINT_MATRIX') == '1'
+    indices = range(len(MATRIX)) if release else (0, 45, 83, 127, 139, 180, 222, 230, 276, 305, 335, 375)
+    workers = int(os.getenv('TPMSHX_ADJOINT_WORKERS', '1'))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        rows = list(pool.map(check_case, indices))
+        rows.extend(pool.map(check_isolated, MODES if release else MODES[:1]))
+    assert {row['diagnostics']['strict'] for row in rows} == {0, 1}
+    evidence.extend(rows)
+
+
+@pytest.mark.parametrize('mode', MODES)
+def test_water_length_structural_zero(mode, evidence):
+    case = make_case(mode, 'water', 'water', True, True, 'mU', True)
+    r = solve_checked(case)
+    ad, fd, same, raw, replay = scan(case, r, {'L': r['fields']['L']}, (0., 0.))
+    assert np.all(ad == 0.)
+    scales = [abs(r['values'][k]) for k in NAMES]
+    assert np.max(np.abs(fd) / scales) <= 1e-10
+    evidence.append(dict(index='zero', args=mode, diagnostics=r['diagnostics'], sweeps=[
+        dict(field='L', where='uniform', active=same, raw=raw, replay=replay, results=[
+            dict(name=name, ad=ad[i], fd=fd[:, i].tolist(), error=np.max(abs(fd[:, i])) / scales[i])
+            for i, name in enumerate(NAMES)])]))
+
+
+@pytest.mark.parametrize('dim,direction', [(d, axis) for d in (2, 3) for axis in range(2 * d)])
+def test_axis_permutations(dim, direction, evidence):
+    c = config_for((dim, True), 'air', 'water', False, 'UU', True)
+    c = replace(c, geometry=replace(c.geometry, L_dom_m=0.03), bc_A=replace(c.bc_A, dir=direction),
+                bc_B=replace(c.bc_B, dir=(direction + 2) % (2 * dim), in_w=0.03, in_ctr=0.015,
+                             out_w=0.03, out_ctr=0.015))
+    case = prepare_adjoint(c)
+    base = solve_checked(case)
+    where, design, shift = next(directions(base, (True,)))
+    row = verify(case, base, 'axes', where, design, shift)
+    evidence.append(dict(index='axis', args=(dim, direction), diagnostics=base['diagnostics'], sweeps=[row]))
+
+
+@pytest.mark.parametrize('dim', (2, 3))
+def test_exact_report_metrics_and_abi(dim):
+    assert extensions.require_adjoint_capability() == 1
+    module = extensions.load('solver').module
+    assert (module.INTERFACE_VERSION, module.A1_INTERFACE_VERSION) == (3, 1)
+    c = cfg(dim)
+    solver = replace(c.solver, Nx=4, Ny=3, Nz=2 if dim == 3 else 1, mom_tol=1e-12, mass_local_tol=1e-12,
+                     mass_global_tol=1e-12, outer_tol_K=1e-12, model_h_temperature_tol_K=1e-12,
+                     model_h_q_relative_tol=1e-12, max_outer_ltne=100)
+    c = replace(c, solver=solver)
+    _, _, report = compute(c, control=control())
+    case = prepare_adjoint(c)
+    r = solve_checked(case)
+    for name in METRICS[:6]:
+        assert r['values'][name] == report.metrics[name.replace('_adv', '')].value
+    surrogate = case.solve(['Q_adv_A'], surrogate_fields=r['fields'], values_only=True)
+    assert surrogate['status'] == 'ok' and surrogate['source'] == 'geometry_surrogate_v1'
+    assert surrogate['primal_id'] != r['primal_id'] and not surrogate['gradients']
+    assert surrogate['values']['Q_adv_A'] == pytest.approx(r['values']['Q_adv_A'], rel=1e-11)
+    assert c.solver == solver
+
+
+@pytest.mark.parametrize('dim,delta', list(product((2, 3), (0.0, 0.12))))
+def test_legacy_shared_fields(dim, delta, evidence):
+    c = cfg(dim, layout='', delta=delta)
+    c = replace(c, df_mode='cfd_smooth', flags=replace(c.flags, desktop_hx_v1=False),
+                fluid_B=replace(c.fluid_B, P_in_Pa=2e5),
+                solver=replace(c.solver, Nx=4, Ny=3, Nz=2 if dim == 3 else 1))
+    case = prepare_adjoint(c)
+    r = solve_checked(case)
+    assert r['diagnostics']['legacy']
+    pattern = np.linspace(0.1, 0.9, r['fields']['K'].size).reshape(r['shape'])
+    if dim == 3:
+        pattern[:, :, 1] = pattern[:, :, 0]
+    fields = {key: arr * pattern for key, arr in r['fields'].items()
+              if key in ('eps_A', 'eps_B', 'A0_A', 'A0_B', 'Dh_A', 'Dh_B')}
+    row = verify(case, r, 'shared', 'graded', fields, (0., 0.), ['Q_adv_A', 'dP_A', 'dP_B'])
+    evidence.append(dict(index='legacy', args=(dim, delta), diagnostics=r['diagnostics'], sweeps=[row]))
+
+
+@pytest.mark.parametrize('delta', [0., 0.12])
+def test_legacy_weak_absolute_pressure(delta, evidence):
+    # The 2 MPa offset removes significant digits from a 0.01 Pa derivative.
+    # Fit the even truncation terms of central FD on two disjoint sets of wider steps.
+    c = cfg(2, layout='', delta=delta)
+    c = replace(c, df_mode='cfd_smooth', flags=replace(c.flags, desktop_hx_v1=False),
+                solver=replace(c.solver, Nx=4, Ny=3))
+    case = prepare_adjoint(c)
+    base = solve_checked(case)
+    fields = {k: base['fields'][k] for k in ('eps_A', 'eps_B', 'A0_A', 'A0_B')}
+    steps = np.linspace(0.14, 0.03, 45)
+    ad, fd, same, raw, replay = scan(case, base, fields, (0., 0.), (*steps.tolist(), *STEPS))
+    assert all(same)
+    rows = []
+    for j in (2, 3):
+        wide = fd[:len(steps), j]
+        estimates = [np.polynomial.polynomial.polyfit(steps[i::2] ** 2, wide[i::2], 3)[0] for i in (0, 1)]
+        gap = abs(estimates[0] - estimates[1]) / max(map(abs, estimates))
+        assert gap < 5e-7
+        estimate = np.polynomial.polynomial.polyfit(steps ** 2, wide, 3)[0]
+        error = abs(ad[j] - estimate) / max(abs(ad[j]), abs(estimate))
+        assert error < 1e-6
+        rows.append(dict(name=NAMES[j], ad=ad[j], fd=fd[:, j].tolist(), gap=gap, estimate=estimate, error=error))
+    evidence.append(dict(index='weak', args=(2, delta), diagnostics=base['diagnostics'], sweeps=[
+        dict(field='shared', where='uniform', steps=[*steps.tolist(), *STEPS], active=same, raw=raw,
+             replay=replay, results=rows)]))
+
+
+@pytest.mark.parametrize('dim', (2, 3))
+def test_fail_closed(dim):
+    c = config_for((dim, True), 'air', 'water', False, 'UU', True)
+    case = prepare_adjoint(c)
+    token = cancel_token()
+    token.cancel()
+    single = (replace(case, prepared=dict(case.prepared, solve_b=False)) if dim == 3
+              else replace(case, controls=dict(case.controls, second_order_upwind=False)))
+    tied = replace(c, fluid_B=replace(c.fluid_B, T_in_K=c.fluid_A.T_in_K))
+    bad = np.zeros(tuple(len(w) for w in case.prepared['widths']))
+    for result, status in (
+        (adjoint(cfg(dim, 'sco2', 'water')), 'unsupported_mode'),
+        (single.solve(), 'unsupported_mode'),
+        (case.solve(cancel=token), 'cancelled'),
+        (case.solve(options={'memory_bytes': 1024}), 'resource_limit'),
+        (case.solve(options={'max_steps': 1}), 'linear_failed'),
+        (case.solve(options={'replay_tol': 1e-16}), 'primal_not_stationary'),
+        (adjoint(c, primal_tol=None), 'primal_not_stationary'),
+        (adjoint(tied, options={'branch_policy': 'reject'}), 'nonsmooth'),
+        (case._test_perturb({'K': bad}), 'unsupported_mode'),
+    ):
+        assert result['status'] == status, (status, result['status'], result['reason'])
+        assert not result['gradients'] and not result['partial_u_in']
+    with pytest.raises(ValueError):
+        case.solve(options={'rtol': 1e-5})
+    with pytest.raises(ValueError):
+        case.solve([dict(id='fake', weights={'Q_adv_A': 1.})])
+    with pytest.raises(ValueError):
+        case.solve(['Q_richardson_A'])
+    with pytest.raises(ValueError):
+        case.solve(surrogate_fields={'K': bad})
+    with pytest.raises(ValueError):
+        replace(case, prepared=dict(case.prepared, adjoint_fields={})).solve()
+
+
+@pytest.mark.parametrize('dim', (2, 3))
+def test_mismatched_port_evidence(dim):
+    case = prepare_adjoint(cfg(dim))
+    side, other = case.prepared['sides']
+    if dim == 2:
+        opening, *rest = side['openings']
+        side = dict(side, openings=(np.zeros_like(opening), *rest))
+    else:
+        side = dict(side, inlet_opening=np.zeros_like(side['inlet_opening']))
+    bad = replace(case, prepared=dict(case.prepared, sides=(side, other)))
+    if dim == 2:
+        with pytest.raises(ValueError, match='port geometry'):
+            bad.solve()
+    else:
+        result = bad.solve()
+        assert result['status'] == 'unsupported_mode' and not result['gradients']

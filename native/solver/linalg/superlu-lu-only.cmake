@@ -2,7 +2,7 @@
 # Deliberately excludes MC64, ILU drivers, METIS, Fortran and other precisions.
 # Shared utility files still contain upstream unused ILU utility functions.
 # Private C allocation/ABORT hooks return through the protected C solve boundary.
-# Raw vendor calls outside the protected CSC/CSR C solve calls are unsupported.
+# The protected C boundary also owns reusable COLAMD factors and back solves.
 set(HAVE_METIS 0)
 set(HAVE_COLAMD 1)
 set(XSDK_INDEX_SIZE 32)
@@ -44,6 +44,9 @@ endif()
 # Its upstream void definition conflicts with slu_util.h's int declaration,
 # so preserve its original header-free compilation instead of vendor edits.
 foreach(source IN LISTS lu_sources)
+    if(NOT EXISTS "${source}")
+        message(FATAL_ERROR "Missing locked SuperLU LU source: ${source}")
+    endif()
     if(NOT source STREQUAL "${SUPERLU_SOURCE}/SRC/input_error.c")
         set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS "${superlu_hooks_option}")
     endif()

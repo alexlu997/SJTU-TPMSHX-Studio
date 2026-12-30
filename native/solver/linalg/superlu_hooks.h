@@ -3,7 +3,7 @@
 
 /* Private build header: preincluded in every compiled SuperLU C unit. */
 #include <superlu_config.h>
-#include "tpmshx/superlu_solve.h"
+#include "tpmshx/adjoint_lu.h"
 
 #ifdef __cplusplus
 extern "C" {
