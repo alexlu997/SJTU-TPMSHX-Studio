@@ -24,11 +24,19 @@ typedef struct {
     const tpmshx_superlu_colamd* ordering;
     Allocation* blocks;
     size_t live_blocks, live_bytes, peak_bytes, attempts;
+    size_t byte_limit;
+    tpmshx_lu* keep;
 #ifdef TPMSHX_SUPERLU_TESTING
     const tpmshx_superlu_test_control* test;
 #endif
     tpmshx_superlu_result* output;
 } Context;
+
+struct tpmshx_lu {
+    Context memory;
+    SuperMatrix lower, upper;
+    int n, *col, *row;
+};
 
 #if defined(_MSC_VER)
 #define TPMSHX_THREAD_LOCAL __declspec(thread)
@@ -62,6 +70,7 @@ void* tpmshx_superlu_malloc(size_t size) {
     if (!context || !context->armed) abort();
     ++context->attempts;
     if (size > SIZE_MAX-sizeof(Allocation)
+        || (context->byte_limit && sizeof(Allocation)+size > context->byte_limit-context->live_bytes)
 #ifdef TPMSHX_SUPERLU_TESTING
         || (context->test && context->test->fail_allocation == context->attempts)
 #endif
@@ -154,6 +163,11 @@ static int protected_solve(Context* context, int n, int nnz,
         dgssv(&options, &matrix, perm_c, perm_r, &lower, &upper, &rhs, &statistics, &info);
         context->output->info = (int)info;
         StatFree(&statistics);
+        if (!info && context->keep) {
+            context->keep->lower = lower;
+            context->keep->upper = upper;
+            return context->status;
+        }
         if (lower.Store) Destroy_SuperNode_Matrix(&lower);
         if (upper.Store) Destroy_CompCol_Matrix(&upper);
     }
@@ -208,6 +222,99 @@ static int solve_sparse(Context* context, int rowwise,
     result->peak_bytes = context->peak_bytes;
     result->outstanding_blocks = context->live_blocks;
     result->outstanding_bytes = context->live_bytes;
+    return status;
+}
+
+void tpmshx_lu_free(tpmshx_lu* factor) {
+    if (!factor) return;
+    release(&factor->memory);
+    free(factor);
+}
+
+int tpmshx_lu_factor(int n, int nnz, const int* ptr, const int* idx, double* values,
+    size_t max_nnz, size_t max_bytes, tpmshx_lu** out, size_t* fill, tpmshx_superlu_result* result) {
+    size_t base;
+    tpmshx_lu* f;
+    Context* c;
+    int status;
+    if (!out || !result || !fill) return TPMSHX_SUPERLU_INVALID_ARGUMENT;
+    *out = NULL;
+    *fill = 0;
+    memset(result, 0, sizeof(*result));
+    if (active) return TPMSHX_SUPERLU_REENTRANT;
+    if (n <= 0 || n > 27000 || nnz <= 0 || !ptr || !idx || !values ||
+        ptr[0] != 0 || ptr[n] != nnz) return TPMSHX_SUPERLU_INVALID_ARGUMENT;
+    base = sizeof(*f) + (size_t)n * (2*sizeof(int) + sizeof(double));
+    if (base >= max_bytes || (size_t)nnz > max_nnz) return TPMSHX_SUPERLU_ALLOCATION;
+    for (int j = 0; j < n; ++j) {
+        if (ptr[j+1] < ptr[j] || ptr[j+1] > nnz) return TPMSHX_SUPERLU_INVALID_ARGUMENT;
+        for (int k = ptr[j]; k < ptr[j+1]; ++k)
+            if (idx[k] < 0 || idx[k] >= n || (k > ptr[j] && idx[k] <= idx[k-1]))
+                return TPMSHX_SUPERLU_INVALID_ARGUMENT;
+    }
+    f = (tpmshx_lu*)calloc(1, base);
+    if (!f) return TPMSHX_SUPERLU_ALLOCATION;
+    f->n = n;
+    f->col = (int*)(f+1);
+    f->row = f->col+n;
+    c = &f->memory;
+    c->byte_limit = max_bytes-base;
+    c->keep = f;
+    c->output = result;
+    active = c;
+    status = protected_solve(c, n, nnz, ptr, idx, values, (double*)(f->row+n), f->col, f->row);
+    active = NULL;
+    c->armed = 0;
+    c->output = NULL;
+    result->peak_bytes = base+c->peak_bytes;
+    result->allocation_attempts = c->attempts;
+    if (status == TPMSHX_SUPERLU_OK && !result->info) {
+        *fill = (size_t)((SCformat*)f->lower.Store)->nnz + (size_t)((NCformat*)f->upper.Store)->nnz;
+        if (*fill <= max_nnz) {
+            result->outstanding_bytes = base+c->live_bytes;
+            result->outstanding_blocks = 1+c->live_blocks;
+            *out = f;
+            return status;
+        }
+        status = TPMSHX_SUPERLU_ALLOCATION;
+    }
+    tpmshx_lu_free(f);
+    return status;
+}
+
+static int protected_backsolve(Context* c, tpmshx_lu* f, int count, double* rhs) {
+    if (setjmp(c->jump)) return c->status;
+    c->armed = 1;
+    {
+        DNformat store = {f->n, rhs};
+        SuperMatrix b = {SLU_DN, SLU_D, SLU_GE, f->n, count, &store};
+        SuperLUStat_t stat = {0};
+        int info = 0;
+        StatInit(&stat);
+        dgstrs(NOTRANS, &f->lower, &f->upper, f->col, f->row, &b, &stat, &info);
+        c->output->info = info;
+        StatFree(&stat);
+    }
+    return c->status;
+}
+
+int tpmshx_lu_solve_many(tpmshx_lu* factor, int count, double* rhs, size_t max_bytes,
+                         tpmshx_superlu_result* result) {
+    Context c = {0};
+    int status;
+    if (!result || !factor || !rhs || count <= 0 || count > INT_MAX/factor->n)
+        return TPMSHX_SUPERLU_INVALID_ARGUMENT;
+    memset(result, 0, sizeof(*result));
+    if (active) return TPMSHX_SUPERLU_REENTRANT;
+    if (!max_bytes) return TPMSHX_SUPERLU_ALLOCATION;
+    c.output = result;
+    c.byte_limit = max_bytes;
+    active = &c;
+    status = protected_backsolve(&c, factor, count, rhs);
+    active = NULL;
+    release(&c);
+    result->peak_bytes = c.peak_bytes;
+    result->allocation_attempts = c.attempts;
     return status;
 }
 

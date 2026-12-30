@@ -17,6 +17,8 @@ struct FaceDerivative {
     std::array<double, 3> weights{};
     bool known_inflow = false;
     bool unknown_inflow = false;
+    int limiter = -1;
+    double limiter_margin = 0.;
 };
 
 FaceDerivative reconstruct_face_derivative(

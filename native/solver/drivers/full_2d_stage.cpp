@@ -305,6 +305,11 @@ PlaneEnergyState energy_state(const Full2DThermalState& state) {
 }
 PlaneRaw::~PlaneRaw() = default;
 SavedPlaneRun::~SavedPlaneRun() = default;
+void SavedPlaneRun::adjoint_input(Full2DProblem& data, Full2DControl& control) const {
+    // The stage owns all arrays. Keep it alive until the adjoint call returns.
+    data = impl_->data;
+    control = impl_->control;
+}
 void SavedPlaneRun::ImplDeleter::operator()(Impl* p) const noexcept { delete p; }
 
 void SavedPlaneRun::initialize(const size_t* shape, const double* const* arrays, const size_t* sizes,

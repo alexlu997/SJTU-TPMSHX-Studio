@@ -7,7 +7,7 @@ All four native extensions are built with CMake + nanobind 3.1.0 via `engineerin
 ```toml
 _tm1_geometry = { INTERFACE_VERSION = 5, PHASE_INTERFACE_VERSION = 3 }
 _tm1_preparation = { INTERFACE_VERSION = 5, A1_INTERFACE_VERSION = 1 }
-_tm1_solver = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }
+_tm1_solver = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1, ADJOINT_INTERFACE_VERSION = 1 }
 _tm1_result = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }
 ```
 
@@ -39,6 +39,46 @@ It includes phase reduction, trigonometric remainder and rounding error.
 See [the numerical contract](numerical-contracts.md#route-2-continuous-core-certificate)
 for the projection and incidence tests. A geometry build with an older
 phase interface cannot issue these certificates.
+
+## Steady discrete adjoint interface 1
+
+Use `tm1.solvers.adjoint.prepare_adjoint(config)` for a dual water or air case.
+The wrapper packs the full saved case and applies private primal tolerances.
+Call `case.solve(objectives, options=..., cancel=...)` or use the native entry
+`adjoint_v1(prepared, controls, objectives, options, cancel=None)`.
+The native solver retains the staggered faces. It checks the final residual
+before it solves the coupled transpose. Only `status == "ok"` permits use of
+the gradients. The default budget permits 14,000 flow unknowns per side.
+Controlled benchmarks can use 27,000 subject to the memory limit.
+
+Select one to eight objectives. Use `Q_adv_A`, `Q_adv_B`, `dP_A`, `dP_B`,
+`T_out_A`, `T_out_B`, or `exchange_A_to_solid`. For a weighted sum, give
+`id`, `weights`, and `unit`. The signed duties use the main boundary powers
+in W/m for the coarse plane and W for a volume. The exchange uses the
+volume integral of A-side heat transfer to the solid. Pressure uses Pa.
+Temperature uses K. The interface excludes Richardson extrapolation and
+the true-enthalpy solver.
+
+Each gradient is an owned C-order binary64 array in physical axis order.
+The inputs are `K` (m²), `cF` (1/m), `eps_A/B` (1), `A0_A/B` (1/m),
+`Dh_A/B` (m), `k_ss` (W/(m K)), and `L` (m). Apply the separate
+`d_scale_F_A/B` and `d_scale_K_A/B` terms to changes in side factors.
+Sum the cell terms for a scalar factor. At fixed mass flow the porosity
+gradient includes the change in inlet speed. Use `partial_u_in` only for
+independent speed changes. For legacy cases, keep the porosity split
+fixed and combine the two area and diameter gradients for shared fields.
+For a change in dispersion or legacy heat transfer geometry, apply
+`partial_reference` to the independent reference dimensions and to
+the side and reference area densities and hydraulic diameters.
+
+Use `return_fields=True` in the options to inspect the prepared design.
+Pass all ten fields through `surrogate_fields` for a research design.
+The native result records its source. A research call cannot produce an
+official forward result. Use the private perturbation method only for tests.
+Check `diagnostics` for replay defects, true linear residuals, factor fill,
+memory, and active branches. The raw fingerprint includes roundoff signs.
+The active fingerprint ignores fluxes below the relative roundoff threshold
+of 1e-13 and slopes with only roundoff variation. Both use the same Jacobian.
 
 ## Binding and loading rules
 

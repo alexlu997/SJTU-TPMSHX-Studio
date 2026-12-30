@@ -91,3 +91,10 @@ class QuickRun:
 def run_quick(labels: Sequence[bytes], widths: Sequence[Annotated[NDArray[numpy.float64], dict(shape=(None,), order='C', device='cpu', writable=False)]], fields: Sequence[Annotated[NDArray[numpy.float64], dict(shape=(None, None, None), order='C', device='cpu', writable=False)]], initial: Sequence[Annotated[NDArray[numpy.float64], dict(shape=(None, None, None), order='C', device='cpu', writable=False)]], geometry: Sequence[float], sides: Sequence[Sequence[float]], tol: float, direction: int, max_iterations: int, chunk: int | None, alpha: float, qtol: float | None, models: Sequence[tuple[str, str, str, int]], cancel: Callable, progress: Callable, hx_multiplier: float | None = None) -> QuickRun: ...
 
 A1_INTERFACE_VERSION: int = 1
+ADJOINT_INTERFACE_VERSION: int = 1
+
+class AdjointCancel:
+    def cancel(self) -> None: ...
+
+def adjoint_v1(prepared: dict, controls: dict, objectives: list[dict], options: dict,
+               cancel: AdjointCancel | None = None) -> dict: ...

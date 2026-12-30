@@ -106,6 +106,7 @@ class SavedPlaneRun {
 public:
     SavedPlaneRun(const SavedPlane&, const PlaneRequest&, const PlaneControl&, const RunStateRecord*);
     ~SavedPlaneRun();
+    void adjoint_input(Full2DProblem& data, Full2DControl& control) const;
     Full2DPhase phase() const;
     Full2DPhase advance();
     int drive(tpmshx_checkpoint_due_v1, void*);

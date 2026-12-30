@@ -181,8 +181,18 @@ target_compile_options(tpmshx_run_state PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
 target_compile_options(tpmshx_solver_stage PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
 include("${TPMSHX_ROOT}/native/bindings/nanobind.cmake")
 tpmshx_bind_stage(solver)
+add_library(tpmshx_adjoint STATIC
+    adjoint/state.cpp adjoint/residual.cpp adjoint/flow_rows.cpp
+    adjoint/thermal_vjp.cpp adjoint/objectives.cpp adjoint/linear.cpp adjoint/verify.cpp)
+target_link_libraries(tpmshx_adjoint PUBLIC tpmshx_solver_stage tpmshx_capture_math SuperLU::LU)
+target_compile_options(tpmshx_adjoint PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
+target_link_libraries(_tm1_solver PRIVATE tpmshx_adjoint)
+if(MSVC)
+    target_compile_options(_tm1_solver PRIVATE /WX)
+endif()
 target_compile_options(_tm1_solver PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
 target_sources(_tm1_solver PRIVATE
+    "${TPMSHX_ROOT}/native/bindings/solver_adjoint.cpp"
     "${TPMSHX_ROOT}/native/bindings/solver_plane.cpp"
     "${TPMSHX_ROOT}/native/bindings/solver_plane_input.cpp"
     "${TPMSHX_ROOT}/native/bindings/solver_plane_capture.cpp"
@@ -297,7 +307,14 @@ target_include_directories(coupled_thermal_3d_unit SYSTEM PRIVATE "${TPMSHX_NATI
 target_compile_definitions(coupled_thermal_3d_unit PRIVATE EIGEN_MPL2_ONLY)
 add_test(NAME coupled_thermal_3d_unit COMMAND coupled_thermal_3d_unit)
 
-list(APPEND warning_targets conservative_energy_smoke simple_2d_smoke simple_3d_unit
+add_executable(adjoint_unit "${TPMSHX_ROOT}/tests/cpp/adjoint_unit.cpp")
+target_link_libraries(adjoint_unit PRIVATE tpmshx_adjoint)
+target_compile_options(adjoint_unit PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
+add_test(NAME adjoint_colamd_reuse COMMAND adjoint_unit lu)
+add_test(NAME adjoint_residual_vjp COMMAND adjoint_unit vjp)
+add_test(NAME adjoint_sou_schur COMMAND adjoint_unit schur)
+
+list(APPEND warning_targets tpmshx_adjoint adjoint_unit conservative_energy_smoke simple_2d_smoke simple_3d_unit
     simple_3d_axis_parity simple_3d_axis_parity_scalar tpmshx_simd_kernels_scalar
     tpmshx_pressure_scalar tpmshx_simple_scalar coupled_thermal_3d_unit)
 unset(TPMSHX_ENERGY_ROW_FP_OPTION)

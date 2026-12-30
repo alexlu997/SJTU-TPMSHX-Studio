@@ -15,6 +15,7 @@ from tm1.run_control.provenance import PUBLISHED_LIBRARY_DIR
 
 _VERSIONS = {'result': 3, 'geometry': 5, 'preparation': 5, 'solver': 3}
 A1_INTERFACE_VERSION = 1
+ADJOINT_INTERFACE_VERSION = 1
 PHASE_INTERFACE_VERSION = 3
 _PHASE_REQUIRED_SYMBOLS = (
     'phase_sample',
@@ -165,6 +166,20 @@ def require_desktop_hx_capability(
             )
         versions[stage] = int(actual)
     return versions
+
+
+def require_adjoint_capability(solver_path: str | Path | None = None) -> int:
+    """Require the independent adjoint API in a version 3 solver."""
+    selected = solver_path if solver_path is not None else os.environ.get('TPMSHX_NATIVE_SOLVER_EXTENSION')
+    loaded = load('solver', selected)
+    version = getattr(loaded.module, 'ADJOINT_INTERFACE_VERSION', None)
+    if (version != ADJOINT_INTERFACE_VERSION or not callable(getattr(loaded.module, 'adjoint_v1', None))
+            or not callable(getattr(loaded.module, 'AdjointCancel', None))):
+        raise RuntimeError(
+            f'native solver at {loaded.path} lacks adjoint_v1 '
+            f'(ADJOINT_INTERFACE_VERSION={version!r}, expected {ADJOINT_INTERFACE_VERSION})'
+        )
+    return int(version)
 
 
 def require_phase_capability(geometry_path: str | Path | None = None) -> int:

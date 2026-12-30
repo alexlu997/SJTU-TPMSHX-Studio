@@ -347,6 +347,17 @@ struct SavedVolumeRun::Impl {
 
 VolumeRaw::~VolumeRaw() = default;
 SavedVolumeRun::~SavedVolumeRun() = default;
+void SavedVolumeRun::adjoint_input(Full3DInput& data, Full3DControl& control) {
+    // The stage owns all arrays. Keep it alive until the adjoint call returns.
+    data = impl_->data;
+    for (auto* side : {&data.a, &data.b}) {
+        const auto source = side->hx_bootstrap;
+        if (!source.size) continue;
+        impl_->storage.emplace_back(source.data, source.data + source.size);
+        side->hx_bootstrap = {impl_->storage.back().data(), source.size};
+    }
+    control = impl_->control;
+}
 void SavedVolumeRun::ImplDeleter::operator()(Impl* p) const noexcept { delete p; }
 
 void SavedVolumeRun::initialize(const VolumeInput* in, const VolumeControl* c,

@@ -15,6 +15,12 @@ inline std::size_t cell_index(const detail::EnergyMesh& mesh, const std::array<s
     return c[0] * mesh.stride[0] + c[1] * mesh.stride[1] + c[2];
 }
 
+void record_limiter(FaceDerivative& face, double a, double b) {
+    const double x = std::abs(a), y = std::abs(b);
+    face.limiter = a * b <= 0. ? 0 : x <= y ? 1 : 2;
+    face.limiter_margin = face.limiter ? std::min({x, y, std::abs(x - y)}) : std::min(x, y);
+}
+
 }  // namespace
 
 // Reconstruct face temperature and exact active-branch partial derivatives dT_f / dT_k.
@@ -72,6 +78,7 @@ FaceDerivative reconstruct_face_derivative(
         const double dp = 0.5 * (width[u] + width[u + 1]);
         const double a = (t_up - t[cm]) / dm;
         const double b = (t[cp] - t_up) / dp;
+        record_limiter(out, a, b);
         if (a * b <= 0.) {
             out.temperature = t_up;
             out.count = 1;
@@ -123,6 +130,7 @@ FaceDerivative reconstruct_face_derivative(
             if (low) {
                 const double a = (t_up - t_in) / half_w;
                 const double b = (t[near_cell] - t_up) / dist;
+                record_limiter(out, a, b);
                 if (a * b <= 0.) {
                     out.temperature = t_up;
                     out.count = 1;
@@ -149,6 +157,7 @@ FaceDerivative reconstruct_face_derivative(
             }
             const double a = (t_up - t[near_cell]) / dist;
             const double b = (t_in - t_up) / half_w;
+            record_limiter(out, a, b);
             if (a * b <= 0.) {
                 out.temperature = t_up;
                 out.count = 1;

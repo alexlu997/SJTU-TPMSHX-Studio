@@ -99,6 +99,7 @@ class SavedVolumeRun {
 public:
     SavedVolumeRun(const SavedVolume&, const VolumeRequest&, const VolumeHostControl&, const RunStateRecord*);
     ~SavedVolumeRun();
+    void adjoint_input(Full3DInput& data, Full3DControl& control);
     Full3DPhase phase() const;
     Full3DPhase advance();
     Full3DPhase advance_complete();

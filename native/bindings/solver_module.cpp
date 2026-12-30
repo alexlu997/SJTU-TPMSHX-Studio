@@ -133,10 +133,13 @@ nb::list range_data(const QuickRun& run, size_t pass, size_t side) {
 
 void bind_plane(nb::module_& module);
 void bind_volume(nb::module_& module);
+void bind_adjoint(nb::module_& module);
 
 void bind_solver(nb::module_& module) {
     bind_plane(module);
     bind_volume(module);
+    bind_adjoint(module);
+    module.attr("ADJOINT_INTERFACE_VERSION") = 1;
     module.attr("A1_INTERFACE_VERSION") = 1;
     module.attr("INTERFACE_VERSION") = 3;
     module.attr("BUILD_ID") = TPMSHX_STATE_BUILD_ID;
