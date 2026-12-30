@@ -7,6 +7,7 @@ import pytest
 
 from tm1.applications.design.verify_3d import _cross_spans
 from tm1.applications.optimization import ntop_mapping as nt
+from tm1.applications.optimization import phase_bundle
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.applications.worker.study_security import (
     check_hdf,
@@ -182,7 +183,7 @@ def test_continuous_opening_indices_reach_the_preview(tmp_path, missing):
     assert obj.preview["export_allowed"] is (missing is None)
     if missing is None:
         graph["openings"][1]["port_index"] = 0
-        assert not nt._certified(qc)
+        assert not phase_bundle._certified(qc)
 
 
 def test_full_box_evidence_seal_and_stream_cancel(tmp_path):
@@ -382,7 +383,7 @@ def test_e02_bytes_seal_and_member_mutation(tmp_path):
     for name in nt.NAMES[-2:]:
         doc = read(folder / name)
         doc["files"][5]["sha256"] = hashlib.sha256(data).hexdigest()
-        (folder / name).write_bytes(nt._json_bytes(doc))
+        (folder / name).write_bytes(phase_bundle._json_bytes(doc))
     with pytest.raises(ProtocolError):
         nt.verify_package(obj, folder)
     (folder / "unexpected").write_bytes(b"")
@@ -446,7 +447,7 @@ def test_e03_denied_optional_grid_and_budget(tmp_path, monkeypatch):
     with pytest.raises(ProtocolError):
         _write_checked(refused, tmp_path / "no")
     del args[1]["sample"]["implicit_counts"]
-    monkeypatch.setattr(nt, "PACKAGE_LIMIT", 1024)
+    monkeypatch.setattr(phase_bundle, "PACKAGE_LIMIT", 1024)
     limited = nt.plan(*args)
     assert not limited.preview["export_allowed"]
     with pytest.raises(ProtocolError):

@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TypedDict
 from uuid import uuid4
 
 import numpy as np
 
+from tm1.applications.optimization.phase_bundle import (
+    MAX_EXPORT_POINTS, NAMES, FileRecord, _json_bytes, _stage_bundle, csv_blocks, digest, file_info,
+)
+from tm1.data_types.compute_config import validate_continuous_field_spec
 from tm1.file_io.file_set import staged_files
 from tm1.physical_models.continuous_field import (
     DEFAULT_L_BOUNDS,
@@ -30,26 +35,8 @@ DEFAULT_L_DOMAIN_M = 0.10    # m
 DEFAULT_H_DOMAIN_M = 0.05    # m
 DEFAULT_TPMS = 'Diamond'
 DEFAULT_KS = 17.0
-MAX_EXPORT_POINTS = 1_000_000
 FIELD_CONFIG_KEYS = ('tpms_type', 'k_s', 'L_domain', 'H_domain', 'n_ctrl_x',
                      'n_ctrl_y', 'symmetric_y', 'spline_order', 'L_bounds', 't_bounds')
-
-def csv_blocks(axes, fields, header=None):
-    """Stream canonical LF records in x-fastest order."""
-    shape = tuple(len(a) for a in axes)
-    columns = tuple(np.asarray(a).reshape(shape) for a in fields)
-    if header is not None:
-        yield (header+'\n').encode('utf-8')
-    fmt = ','.join(['%.17g']*(len(axes)+len(columns)))+'\n'
-    for start in range(0,columns[0].size,32768):
-        indices = np.unravel_index(np.arange(start,min(start+32768,columns[0].size)),shape,order='F')
-        values = [a[i] for a,i in zip(axes,indices)] + [a[indices] for a in columns]
-        for v in values:
-            if not np.isfinite(v).all():
-                raise ValueError('nonfinite point map')
-            v[v == 0.] = 0.
-        yield ''.join(fmt % row for row in zip(*values)).encode('ascii')
-
 
 def _write_scalar_field_csv(path: Path, axes_mm: tuple[np.ndarray, ...], field: np.ndarray) -> None:
     if field.shape != tuple(axis.size for axis in axes_mm):
@@ -97,7 +84,8 @@ def export_decision_vector(x_decision: np.ndarray,
                            Nz_export: int | None = None,
                            sampling: str = 'cell_centres',
                            extra_metadata: Optional[dict] = None,
-                           create_directory=None) -> dict:
+                           create_directory=None,
+                           _relative_names: bool = False) -> dict:
     counts = (Nx_export, Ny_export) + (() if n_ctrl_z is None else (Nz_export,))
     if any(type(count) is not int or count < 1 for count in counts):
         raise ValueError('export counts must be positive integers')
@@ -130,6 +118,7 @@ def export_decision_vector(x_decision: np.ndarray,
     geometry_path = os.path.join(out_dir, 'geometry.csv')
     controls_path = os.path.join(out_dir, 'controls.csv')
 
+    csv_name = os.path.basename if _relative_names else os.path.abspath
     summary = {
         'Nx_export':   int(Nx_export),
         'Ny_export':   int(Ny_export),
@@ -144,10 +133,10 @@ def export_decision_vector(x_decision: np.ndarray,
         't_avg_mm':    float(t_field.mean()),
         'L_bounds':    list(L_bounds),
         't_bounds':    list(t_bounds),
-        'csv_L':       os.path.abspath(L_path),
-        'csv_t':       os.path.abspath(t_path),
-        'csv_geometry': os.path.abspath(geometry_path),
-        'csv_controls': os.path.abspath(controls_path),
+        'csv_L':       csv_name(L_path),
+        'csv_t':       csv_name(t_path),
+        'csv_geometry': csv_name(geometry_path),
+        'csv_controls': csv_name(controls_path),
         'sampling': sampling,
         'coordinate_units': 'mm',
         'row_order': 'x fastest, then y, then z',
@@ -167,8 +156,12 @@ def export_decision_vector(x_decision: np.ndarray,
         controls = (fc.ctrl_x, fc.ctrl_y) + (() if fc.ctrl_z is None else (fc.ctrl_z,))
         _write_geometry_csv(stage / 'controls.csv', tuple(axis * 1000. for axis in controls),
                             fc.L_ctrl, fc.t_ctrl)
-        with open(stage / 'provenance.json', 'w') as f:
-            json.dump(summary, f, indent=2)
+        if _relative_names:
+            summary['format'] = 'tm1.ntop-csv/1'
+            (stage / 'provenance.json').write_bytes(_json_bytes(summary))
+        else:
+            with open(stage / 'provenance.json', 'w') as f:
+                json.dump(summary, f, indent=2)
 
     return summary
 
@@ -242,16 +235,66 @@ def continuous_export_input(report, history_index, counts):
     return cfg, row, evidence
 
 
-def export_study_design(report, history_index, out_dir, counts, *, create_directory=None):
+def _study_geometry(report, history_index, counts):
     cfg, row, evidence = continuous_export_input(report, history_index, counts)
     geom = cfg.geometry
     depth = {} if not cfg.is_3d else dict(Lz_domain_m=geom.Lz_m, Nz_export=counts[2])
-    return export_decision_vector(row['x_decision'], out_dir, **report['field_spec'], create_directory=create_directory,
+    return row, evidence, dict(
         Nx_export=counts[0], Ny_export=counts[1], **depth, sampling='boundaries',
         L_domain_m=geom.L_dom_m, H_domain_m=geom.H_dom_m,
-        tpms_type=geom.tpms, k_s=geom.k_s_W_mK,
+        tpms_type=geom.tpms, k_s=geom.k_s_W_mK)
+
+
+def export_study_design(report, history_index, out_dir, counts, *, create_directory=None):
+    row, evidence, geometry = _study_geometry(report, history_index, counts)
+    return export_decision_vector(row['x_decision'], out_dir, **report['field_spec'], **geometry,
+        create_directory=create_directory,
         extra_metadata=dict(design_id=row['index'], history_index=history_index,
                             directory=row['directory'], run_status=report['status'], **evidence))
+
+
+class CsvReceipt(TypedDict):
+    format: str
+    files: list[FileRecord]
+    content_sha256: str
+    provenance_sha256: str
+
+
+def export_standalone_csv_bundle(
+    report: dict, history_index: int, folder: str | Path, counts: Sequence[int],
+) -> CsvReceipt:
+    """Export a continuous Pareto row with relative names and a five-file digest.
+
+    The caller verifies the archive. This CSV bundle has no phase seal.
+    """
+    if (report.get('format') != 'optimization_v1' or report.get('status') != 'completed'
+            or type(history_index) is not int
+            or not 0 <= history_index < len(report['history'])):
+        raise ValueError('select an archived continuous design')
+    row, evidence, geometry = _study_geometry(report, history_index, counts)
+    if type(row['index']) is not int or row['index'] != history_index:
+        raise ValueError('the archived design index changed')
+    error = validate_continuous_field_spec(
+        dict(report['field_spec'], x_decision=row['x_decision']), is_3d=report['dimension'] == 3,
+    )
+    if error:
+        raise ValueError(error)
+    source = dict(design_id=row['index'], history_index=history_index,
+                  run_status=report['status'], row_sha256=digest(row))
+    if evidence:
+        source['evidence_sha256'] = digest(evidence)
+    names = (*NAMES[:4], NAMES[-1])
+    with _stage_bundle(Path(folder)) as stage:
+        summary = export_decision_vector(
+            row['x_decision'], stage, **report['field_spec'], **geometry,
+            extra_metadata=source, _relative_names=True,
+        )
+        if {item.name for item in stage.iterdir()} != set(names):
+            raise ValueError('unexpected CSV bundle members')
+        files = [file_info(stage / name) for name in names]
+    return dict(format=summary['format'], files=files, content_sha256=digest(files),
+                provenance_sha256=files[-1]['sha256'])
+
 
 def export_pareto_row(pareto_csv_path: str,
                       row_index: int,
