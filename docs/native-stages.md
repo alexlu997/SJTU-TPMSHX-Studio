@@ -46,3 +46,10 @@ phase interface cannot issue these certificates.
 - Bindings hold the GIL while unpacking/creating Python objects, copy/detach outputs into owned buffers, and release the GIL (`nb::gil_scoped_release`) around heavy native computation.
 - `_tm1_preparation` and `_tm1_solver` link static CoolProp independently; `_tm1_geometry` and `_tm1_result` have no CoolProp dependency.
 - All array inputs and outputs are contiguous `float64` (fields/coordinates) or `int32` (zone labels).
+
+## Publication and strict verification
+
+- Single-component publication supports `--component solver`, `--component geometry`, `--component preparation`, `--component result`, or `--component all` via `engineering/scripts/build_native_dependencies.py publish`.
+- `verify-published --strict` requires valid, duplicate-free UTF-8 build records with matching `component`, `platform`, 40-character lowercase `source_commit`, empty `source_changes`, and exact image `sha256` alongside export and system-dependency checks.
+- `--expect-commit <40-hex-sha>` implies `--strict` and requires every selected component record to match that commit.
+- SuperLU source verification checks locked SHA-256 digests for both the SciPy correction patch and its README before checkout verification or patch application.
