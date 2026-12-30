@@ -12,6 +12,8 @@ import threading
 from urllib.parse import quote
 from uuid import uuid4
 
+import pytest
+
 from tm1.applications.ntop import bridge, build, exe_trust
 
 SENTINEL = "Mock+Ntop/Session!94"
@@ -521,6 +523,7 @@ def test_worker_build(tmp_path):
     check_private(workspace)
 
 
+@pytest.mark.windows_only
 def test_v4_01_r4_stdio_worker_survives_exclusive_locks(tmp_path):
     import ctypes
     from ctypes import wintypes
@@ -726,6 +729,7 @@ def test_v4_01_r4_stdio_worker_survives_exclusive_locks(tmp_path):
     check_private(workspace)
 
 
+@pytest.mark.windows_only
 def test_v4_10_stdio_dedicated_ntop_ipc_transient_io_codes(tmp_path):
     import ctypes
     from ctypes import wintypes

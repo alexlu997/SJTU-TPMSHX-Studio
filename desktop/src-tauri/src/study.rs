@@ -1082,30 +1082,26 @@ mod tests {
         let parent = std::env::temp_dir().join(crate::workspace::uuid().unwrap());
         fs::create_dir(&parent).unwrap();
         let destination = ntop_save::destination(parent.clone()).unwrap();
+        let before_ack_io = ntop_save::test_ack_io_failures();
         let restore = async {
             if transient {
-                let prefix = format!(".{}.json-", lease.request);
-                let failed_write = tokio::time::timeout(Duration::from_secs(8), async {
-                    while !fs::read_dir(&requests).unwrap().any(|f| {
-                        f.unwrap()
-                            .file_name()
-                            .to_string_lossy()
-                            .starts_with(&prefix)
-                    }) {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                let observed_io = tokio::time::timeout(Duration::from_secs(30), async {
+                    while ntop_save::test_ack_io_failures() == before_ack_io {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
                 })
                 .await;
-                fs::set_permissions(&ledger, original.clone()).unwrap();
-                failed_write.unwrap();
-                assert!(s
+                let locked = s
                     .reserve_run(generation, crate::engine::RUNNING_CLOSE)
-                    .is_err());
+                    .is_err();
+                fs::set_permissions(&ledger, original.clone()).unwrap();
+                observed_io.unwrap();
+                assert!(locked);
             }
         };
         let (result, ()) = tokio::join!(drive(s, &lease, job.clone(), Some(destination)), restore);
         let mut worker = if transient {
+            assert!(ntop_save::test_ack_io_failures() > before_ack_io);
             result.unwrap();
             release(s, &lease);
             s.worker.lock().await.take().unwrap()

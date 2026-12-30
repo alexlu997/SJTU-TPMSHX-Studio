@@ -24,6 +24,7 @@ jobs:
       frontend: ${{ steps.classify.outputs.frontend }}
       rust: ${{ steps.classify.outputs.rust }}
       linux_postprocess: ${{ steps.classify.outputs.linux_postprocess }}
+      integration: ${{ steps.classify.outputs.integration }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,6 +37,7 @@ jobs:
           python -m pip install --disable-pip-version-check -c engineering/requirements/base.txt ruff markdown-it-py
           python -m ruff check .
           python -m engineering.scripts.generate_diagnostic_codes --check
+          python -X utf8 -B -S engineering/scripts/generate_ntop_remote.py --check
           python engineering/scripts/ci_classify.py check-hygiene
       - name: Classify changed paths
         id: classify
@@ -61,17 +63,7 @@ jobs:
       WORKER_EXTRA: ${{ needs.lint.outputs.worker_extra }}
     steps:
       - uses: actions/checkout@v7
-      - name: Activate MSVC
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $installation = & $vswhere -version '[18.0,19.0)' -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $installation) { throw 'Visual Studio 2026 (18.x) MSVC compiler is missing' }
-          & "$installation\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-          foreach ($name in @('PATH', 'INCLUDE', 'LIB', 'LIBPATH')) {
-            "$name=$([Environment]::GetEnvironmentVariable($name))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          }
-          'CXX=cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: ./.github/actions/setup-msvc
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
@@ -82,7 +74,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: native/lib/windows-x64
-          key: native-lib-v2-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**') }}
+          key: native-lib-v3-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**', '.github/actions/setup-msvc/action.yml') }}
       - name: Compute CoolProp cache key
         id: coolprop-key
         if: steps.native-lib-cache.outputs.cache-hit != 'true'
@@ -110,13 +102,18 @@ jobs:
           "$CI_PY" -m pip install --disable-pip-version-check --no-compile -r engineering/requirements/base.txt
           "$CI_PY" -m tm1.dev_tools.check_locked_environment engineering/requirements/base.txt
           "$CI_PY" -m pip check
+      - name: Type-check public interfaces and verify desktop templates
+        shell: bash
+        run: |
+          "$CI_PYTHON" -X utf8 -B -m mypy
+          "$CI_PYTHON" -X utf8 -B desktop/scripts/templates.py --check
       - name: Build and publish native extensions
         if: steps.native-lib-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py fetch
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py publish --component all
-          "$CI_PYTHON" engineering/scripts/build_native_dependencies.py verify-published
+          "$CI_PYTHON" engineering/scripts/build_native_dependencies.py verify-published --strict
       - name: Save CoolProp and locked native dependencies cache
         if: steps.native-lib-cache.outputs.cache-hit != 'true' && steps.native-deps-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -134,19 +131,29 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: native/lib/windows-x64
-          key: native-lib-v2-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**') }}
+          key: native-lib-v3-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**', '.github/actions/setup-msvc/action.yml') }}
       - name: Verify cached native extensions
         if: steps.native-lib-cache.outputs.cache-hit == 'true'
         shell: bash
         run: |
-          "$CI_PYTHON" engineering/scripts/build_native_dependencies.py verify-published
+          "$CI_PYTHON" engineering/scripts/build_native_dependencies.py verify-published --strict
+      - name: Upload verified Windows native libraries for desktop integration
+        if: needs.lint.outputs.integration == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-native-lib-windows
+          path: native/lib/windows-x64/
+          if-no-files-found: error
+          retention-days: 1
       - name: Run daily core pytest suite
         shell: pwsh
         run: |
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
-          $argsList = @('-m', 'pytest', '-n', '2', '--dist', 'loadscope', '--timeout=180', '-m', 'not bo', '-q', '-rs', '--durations=15', '--junitxml=daily.xml', '@tests/python/ci_daily.txt')
+          $argsList = @('-m', 'pytest', '-n', '2', '--dist', 'loadscope', '--timeout=180', '-m', 'not slow and not bo', '-q', '-rs', '--durations=15', '--junitxml=daily.xml', '@tests/python/ci_daily.txt')
+          $minTests = 1790
           if ($env:WORKER_EXTRA -eq 'true') {
+            $minTests = 1793
             $argsList += @(
               'tests/python/worker/test_study.py::test_old_attempt_audit_does_not_lock_valid_head',
               'tests/python/worker/test_study.py::test_real_quick',
@@ -155,7 +162,7 @@ jobs:
           }
           & $env:CI_PYTHON @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:CI_PYTHON engineering/scripts/ci_classify.py check-junit daily.xml --min-tests 1270 --allow-skipped 0
+          & $env:CI_PYTHON engineering/scripts/ci_classify.py check-junit daily.xml --min-tests $minTests --allow-skipped 0
 
   minimal-postprocess:
     name: minimal-postprocess (ubuntu)
@@ -193,15 +200,27 @@ jobs:
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py fetch-cmake --component result
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py fetch-nanobind --component result
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py publish --component result --python-lock engineering/requirements/postprocess.txt
+          "$CI_PYTHON" engineering/scripts/build_native_dependencies.py verify-published --component result --strict
       - name: Run postprocess tests
         run: |
           "$CI_PYTHON" -m pytest -q --junitxml=postprocess.xml tests/python/postprocess
-          "$CI_PYTHON" engineering/scripts/ci_classify.py check-junit postprocess.xml --min-tests 200 --allow-skipped 0
+          "$CI_PYTHON" engineering/scripts/ci_classify.py check-junit postprocess.xml --min-tests 240 --allow-skipped 0
 
   desktop:
     name: desktop
     needs: lint
-    if: needs.lint.outputs.frontend == 'true' || needs.lint.outputs.rust == 'true'
+    if: (needs.lint.outputs.frontend == 'true' || needs.lint.outputs.rust == 'true') && needs.lint.outputs.integration != 'true'
     uses: ./.github/workflows/desktop.yml
     with:
       run_rust: ${{ needs.lint.outputs.rust == 'true' }}
+      run_integration: false
+
+  desktop-integration:
+    name: desktop integration
+    needs: [lint, backend-windows]
+    if: needs.lint.outputs.integration == 'true'
+    uses: ./.github/workflows/desktop.yml
+    with:
+      run_rust: true
+      run_integration: true
+      native_artifact: ci-native-lib-windows

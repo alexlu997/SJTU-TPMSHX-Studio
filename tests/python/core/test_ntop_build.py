@@ -1363,7 +1363,10 @@ def test_v4_02_r3_first_restart_order_and_job_child_capacity(tmp_path, monkeypat
         new_job_store.close()
 
 
-@pytest.mark.parametrize('case', ['win_lock', 'read_once', 'read_persistent', 'tampered', 'non_transient_path'])
+@pytest.mark.parametrize('case', [
+    pytest.param('win_lock', marks=pytest.mark.windows_only),
+    'read_once', 'read_persistent', 'tampered', 'non_transient_path',
+])
 def test_v4_01_r3_transient_audit_read_and_windows_sharing_lock(tmp_path, monkeypatch, case):
     import ctypes
     import os
@@ -1731,6 +1734,7 @@ def _win_exclusive_open(path: Path):
     return k32, handle
 
 
+@pytest.mark.windows_only
 @pytest.mark.parametrize('scenario', ['audited', 'queued', 'lookup'])
 def test_v4_08_r4_windows_readable_unreplaceable_handle(tmp_path, monkeypatch, scenario):
     import os
@@ -1882,6 +1886,7 @@ def test_v4_08_r4_windows_readable_unreplaceable_handle(tmp_path, monkeypatch, s
         cold.close()
 
 
+@pytest.mark.windows_only
 @pytest.mark.parametrize('boundary', ['repro_a_intent_lock', 'repro_b_ledger_lock', 'ack_intent_lock', 'settled_aborted_intent_lock'])
 def test_v4_01_r4_callback_boundary_locks_and_settled_intent_isolation(tmp_path, monkeypatch, boundary):
     import os

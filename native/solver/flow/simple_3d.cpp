@@ -293,7 +293,7 @@ struct Kernel {
         const double wa=.25*((w(i,j-1,k)+w(i,j,k))+(w(i,j-1,k+1)+w(i,j,k+1)));
         const double speed=std::sqrt(std::fma(wa,wa,std::fma(v(i,j,k),v(i,j,k),ua*ua)));
         const double rl=.5*(rho(i,j-1,k)+rho(i,j,k)), ml=.5*(m.viscosity[c(i,j-1,k)]+m.viscosity[c(i,j,k)]);
-        const double permeability=m.permeability[c(i,j,k)], cf=m.forchheimer[c(i,j,k)];
+        const double permeability=.5*(m.permeability[c(i,j-1,k)]+m.permeability[c(i,j,k)]), cf=.5*(m.forchheimer[c(i,j-1,k)]+m.forchheimer[c(i,j,k)]);
         const double volume=g.dx[i]*(.5*(g.dy[j-1]+g.dy[j]))*g.dz[k];
         const double drag=(speed<1e-10?ml/permeability:std::fma(rl*cf,speed,ml/permeability))*volume;
         const double base=(((std::max(t.fe,0.)+t.de)+(t.dw+std::max(-t.fw,0.)))+std::max(t.ft,0.)+std::max(-t.fb,0.))+((((t.dn+std::max(t.fn,0.))+t.ds)+std::max(-t.fs,0.))+t.dt+t.db);
@@ -324,7 +324,7 @@ struct Kernel {
         const double va=.25*((v(i,j,k-1)+v(i,j+1,k-1))+(v(i,j,k)+v(i,j+1,k)));
         const double speed=std::sqrt(std::fma(va,va,std::fma(w(i,j,k),w(i,j,k),ua*ua)));
         const double rl=.5*(rho(i,j,k-1)+rho(i,j,k)), ml=.5*(m.viscosity[c(i,j,k-1)]+m.viscosity[c(i,j,k)]);
-        const double permeability=m.permeability[c(i,j,k)], cf=m.forchheimer[c(i,j,k)];
+        const double permeability=.5*(m.permeability[c(i,j,k-1)]+m.permeability[c(i,j,k)]), cf=.5*(m.forchheimer[c(i,j,k-1)]+m.forchheimer[c(i,j,k)]);
         const double volume=g.dx[i]*g.dy[j]*(.5*(g.dz[k-1]+g.dz[k]));
         const double drag=(speed<1e-10?ml/permeability:std::fma(rl*cf,speed,ml/permeability))*volume;
         const double base=((((std::max(t.fe,0.)+t.de)+(t.dw+std::max(-t.fw,0.)))+t.dn)+(((std::max(t.fn,0.)+t.ds)+std::max(-t.fs,0.))+t.dt))+((std::max(t.ft,0.)+t.db)+std::max(-t.fb,0.));
@@ -335,7 +335,7 @@ struct Kernel {
                 +sou_axis(w(i,std::max(j-2,0),k),w(i,std::max(j-1,0),k),w(i,j,k),w(i,std::min(j+1,ny-1),k),w(i,std::min(j+2,ny-1),k),
                 j>1,j>0 && j<ny-1,j<ny-2,j>0 && j<ny-1,t.fs,t.fn,g.dy,j,false)
                 +sou_axis(w(i,j,std::max(k-2,0)),w(i,j,std::max(k-1,0)),w(i,j,k),w(i,j,std::min(k+1,nz)),w(i,j,std::min(k+2,nz)),
-                k>2,k>1,k+2<=nz,k>1,t.fb,t.ft,g.dz,k,true);
+                k>2,k>1 && k+1<nz,k+2<=nz,k>1,t.fb,t.ft,g.dz,k,true);
         }
         if (predictor) {
             e.compensation=std::max(((t.fw+t.fs)-((t.fe+t.fn)+t.ft))+t.fb,0.);
@@ -344,7 +344,7 @@ struct Kernel {
                 +sou_bound(w(i,std::max(j-1,0),k),w(i,j,k),w(i,std::min(j+1,ny-1),k),
                 j>0 && j<ny-1,j>0 && j<ny-1,t.fs,t.fn,g.dy,j,false)
                 +sou_bound(w(i,j,std::max(k-1,0)),w(i,j,k),w(i,j,std::min(k+1,nz)),
-                k>1,k>1,t.fb,t.ft,g.dz,k,true);
+                k>1,k>1 && k+1<nz,t.fb,t.ft,g.dz,k,true);
         }
         e.predictor_diagonal=base+(drag+e.compensation);
         return e;

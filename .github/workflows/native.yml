@@ -45,6 +45,7 @@ jobs:
           python -m pip install --disable-pip-version-check -c engineering/requirements/base.txt ruff markdown-it-py
           python -m ruff check .
           python -m engineering.scripts.generate_diagnostic_codes --check
+          python -X utf8 -B -S engineering/scripts/generate_ntop_remote.py --check
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             python engineering/scripts/ci_classify.py check-hygiene --release-tag "$GITHUB_REF_NAME"
           else
@@ -74,9 +75,9 @@ jobs:
           "$CI_PY" engineering/scripts/build_native_dependencies.py fetch-cmake --component result
           "$CI_PY" engineering/scripts/build_native_dependencies.py fetch-nanobind --component result
           "$CI_PY" engineering/scripts/build_native_dependencies.py publish --component result --python-lock engineering/requirements/postprocess.txt
-          "$CI_PY" engineering/scripts/build_native_dependencies.py verify-published --component result
+          "$CI_PY" engineering/scripts/build_native_dependencies.py verify-published --component result --strict
           "$CI_PY" -m pytest -q --junitxml=postprocess.xml tests/python/postprocess
-          "$CI_PY" engineering/scripts/ci_classify.py check-junit postprocess.xml --min-tests 200 --allow-skipped 0
+          "$CI_PY" engineering/scripts/ci_classify.py check-junit postprocess.xml --min-tests 240 --allow-skipped 0
 
   windows-full:
     name: full windows (py3.13)
@@ -94,17 +95,7 @@ jobs:
       COLD_NATIVE: ${{ github.event_name == 'push' || inputs.cold_native }}
     steps:
       - uses: actions/checkout@v7
-      - name: Activate MSVC
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $installation = & $vswhere -version '[18.0,19.0)' -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $installation) { throw 'Visual Studio 2026 (18.x) MSVC compiler is missing' }
-          & "$installation\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-          foreach ($name in @('PATH', 'INCLUDE', 'LIB', 'LIBPATH')) {
-            "$name=$([Environment]::GetEnvironmentVariable($name))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          }
-          'CXX=cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: ./.github/actions/setup-msvc
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
@@ -116,7 +107,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: native/lib/windows-x64
-          key: native-lib-v2-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**') }}
+          key: native-lib-v3-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**', '.github/actions/setup-msvc/action.yml') }}
       - name: Install locked Python environment
         shell: bash
         run: |
@@ -127,39 +118,84 @@ jobs:
           "$CI_PY" -m pip install --disable-pip-version-check --no-compile -r engineering/requirements/base.txt
           "$CI_PY" -m tm1.dev_tools.check_locked_environment engineering/requirements/base.txt
           "$CI_PY" -m pip check
+      - name: Type-check public interfaces and verify desktop templates
+        shell: bash
+        run: |
+          "$CI_PYTHON" -X utf8 -B -m mypy
+          "$CI_PYTHON" -X utf8 -B desktop/scripts/templates.py --check
       - name: Build and verify all Windows native libraries
         if: env.COLD_NATIVE == 'true' || steps.native-lib-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py fetch
           "$CI_PYTHON" engineering/scripts/build_native_dependencies.py publish --component all
-          "$CI_PYTHON" engineering/scripts/build_native_dependencies.py verify-published
+          "$CI_PYTHON" engineering/scripts/build_native_dependencies.py verify-published --strict
       - name: Save verified Windows native libraries cache
         if: steps.native-lib-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: native/lib/windows-x64
-          key: native-lib-v2-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**') }}
+          key: native-lib-v3-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**', '.github/actions/setup-msvc/action.yml') }}
       - name: Verify cached Windows native libraries
         if: env.COLD_NATIVE != 'true' && steps.native-lib-cache.outputs.cache-hit == 'true'
         shell: bash
         run: |
-          "$CI_PYTHON" engineering/scripts/build_native_dependencies.py verify-published
+          "$CI_PYTHON" engineering/scripts/build_native_dependencies.py verify-published --strict
       - uses: actions/upload-artifact@v7
         with:
           name: full-native-lib-windows
           path: native/lib/windows-x64/
           if-no-files-found: error
           retention-days: 3
-      - name: Run full base pytest suite (excluding BO-only tests)
+      - name: Run full base pytest suite (excluding slow and BO-only tests)
         shell: pwsh
         run: |
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
-          & $env:CI_PYTHON -m pytest -n 2 --dist loadscope --timeout=180 -m "not slow and not heavy and not bo" -q -rs --durations=25 --junitxml=full_base.xml tests/python
+          & $env:CI_PYTHON -m pytest -n 2 --dist loadscope --timeout=180 -m "not slow and not bo" -q -rs --durations=25 --junitxml=full_base.xml tests/python
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:CI_PYTHON engineering/scripts/ci_classify.py check-junit full_base.xml --min-tests 1600 --allow-skipped 0
+          & $env:CI_PYTHON engineering/scripts/ci_classify.py check-junit full_base.xml --min-tests 2515 --allow-skipped 0
+
+  windows-slow:
+    name: slow windows (integration + audit, py3.13)
+    needs: windows-full
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: src
+      MPLCONFIGDIR: .cache/mpl
+      XDG_CACHE_HOME: .cache/xdg
+      PYTHONHASHSEED: '0'
+      PYTHONUTF8: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: engineering/requirements/base.txt
+      - uses: actions/download-artifact@v7
+        with:
+          name: full-native-lib-windows
+          path: native/lib/windows-x64/
+      - name: Install locked Python environment and run slow suite (excluding 500k HEOS cases)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m venv "$env:RUNNER_TEMP\tm1-slow"
+          $py = "$env:RUNNER_TEMP\tm1-slow\Scripts\python.exe"
+          Set-Content -LiteralPath .venv-path -Value $py -Encoding ascii
+          & $py -m pip install --disable-pip-version-check --no-compile -r engineering/requirements/base.txt
+          & $py -m tm1.dev_tools.check_locked_environment engineering/requirements/base.txt
+          & $py -m pip check
+          $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
+          $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
+          & $py -m pytest --timeout=1200 -m "slow and not bo" --ignore=tests/python/worker/test_3d_exact_heos_resume.py -q -rs --durations=20 --junitxml=slow.xml tests/python
+          & $py engineering/scripts/ci_classify.py check-junit slow.xml --min-tests 30 --allow-skipped 0
 
   windows-py312-compat:
     name: compat windows (py3.12)
@@ -189,18 +225,19 @@ jobs:
       - name: Install dependencies and run daily core suite on Python 3.12
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --disable-pip-version-check --no-compile -r engineering/requirements/base.txt
           python -m pip check
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
-          python -m pytest -n 2 --dist loadscope --timeout=180 -m "not bo" -q -rs --junitxml=py312.xml '@tests/python/ci_daily.txt'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python engineering/scripts/ci_classify.py check-junit py312.xml --min-tests 1270 --allow-skipped 0
+          python -m pytest -n 2 --dist loadscope --timeout=180 -m "not slow and not bo" -q -rs --junitxml=py312.xml '@tests/python/ci_daily.txt'
+          python engineering/scripts/ci_classify.py check-junit py312.xml --min-tests 1790 --allow-skipped 0
 
   windows-bo:
-    name: optional windows BO (py3.13)
+    name: windows BO (py3.13)
     needs: windows-full
-    if: inputs.include_bo
+    if: github.event_name == 'push' || inputs.include_bo
     runs-on: windows-2025
     timeout-minutes: 30
     env:
@@ -216,6 +253,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
+          cache: pip
+          cache-dependency-path: engineering/requirements/bo-windows.txt
       - uses: actions/download-artifact@v7
         with:
           name: full-native-lib-windows
@@ -223,6 +262,8 @@ jobs:
       - name: Install BO environment and run BoTorch tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m venv "$env:RUNNER_TEMP\tm1-bo"
           $py = "$env:RUNNER_TEMP\tm1-bo\Scripts\python.exe"
           & $py -m pip install --disable-pip-version-check --no-compile -r engineering/requirements/bo-windows.txt
@@ -230,7 +271,6 @@ jobs:
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
           & $py -m pytest -m bo -q -rs --junitxml=bo.xml tests/python
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $py engineering/scripts/ci_classify.py check-junit bo.xml --min-tests 7 --allow-skipped 0
 
   macos-opt-in:
@@ -265,15 +305,17 @@ jobs:
           "$CI_PY" -m pip check
           "$CI_PY" engineering/scripts/build_native_dependencies.py fetch
           "$CI_PY" engineering/scripts/build_native_dependencies.py publish --component all
-          "$CI_PY" engineering/scripts/build_native_dependencies.py verify-published
+          "$CI_PY" engineering/scripts/build_native_dependencies.py verify-published --strict
           export TPMSHX_NATIVE_SOLVER_EXTENSION="$(pwd)/native/lib/macos-arm64/_tm1_solver.abi3.so"
           export TPMSHX_REQUIRE_NATIVE_DEPS_TESTS=1
-          "$CI_PY" -m pytest -n 2 --dist loadscope --timeout=180 -m "not bo" -q -rs --junitxml=macos.xml @tests/python/ci_daily.txt
-          "$CI_PY" engineering/scripts/ci_classify.py check-junit macos.xml --min-tests 1270 --allow-skipped 0
+          "$CI_PY" -m pytest -n 2 --dist loadscope --timeout=180 -m "not slow and not bo and not windows_only" -q -rs --junitxml=macos.xml @tests/python/ci_daily.txt
+          "$CI_PY" engineering/scripts/ci_classify.py check-junit macos.xml --min-tests 1775 --allow-skipped 0
 
   desktop-full:
     name: full desktop
-    needs: preflight
+    needs: windows-full
     uses: ./.github/workflows/desktop.yml
     with:
       run_rust: true
+      run_integration: true
+      native_artifact: full-native-lib-windows

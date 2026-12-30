@@ -1585,6 +1585,7 @@ def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tm
             return 200, json.dumps({
                 'job_id': 'job1',
                 'state': 'completed',
+                'exit_code': 0,
                 'template': _tpl,
                 'template_sha256': tpl_sha,
                 'output_json': _out,
@@ -1616,7 +1617,7 @@ def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tm
         'import json, sys\n'
         'from pathlib import Path\n'
         'args = sys.argv[1:]\n'
-        'if "-V" in args:\n'
+        'if "-V" in args or "--version" in args:\n'
         '    print("nTop 6.6.2"); sys.exit(0)\n'
         'out_j = Path(args[args.index("-o") + 1])\n'
         'if "-s" in args: Path(args[-1]).write_bytes(b"rebuilt")\n'
@@ -1694,7 +1695,7 @@ def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tm
             (202, json.dumps({'job_id': 'j25', 'state': 'queued'}).encode('utf-8'))
             if method == 'POST'
             else (200, json.dumps({
-                'job_id': 'j25', 'state': 'completed', 'template': 'tpms_shelled_gyroid.ntop',
+                'job_id': 'j25', 'state': 'completed', 'exit_code': 0, 'template': 'tpms_shelled_gyroid.ntop',
                 'template_sha256': tpl_sha, 'output_json': native_shell_out,
                 'output_files': [
                     {'name': 'FinalBody.stl', 'bytes': 1234, 'sha256': 'a' * 64},
@@ -1761,3 +1762,1390 @@ def test_bad_zip_members(tmp_path):
             archive.writestr(info, b'x')
         with pytest.raises(ValueError):
             _extract_zip_safely(buf.getvalue(), tmp_path / str(idx), max_uncompressed_bytes=100)
+
+
+def test_bridge_nonblocking_health_warm_schema_cold_503_and_invalidation(tmp_path: Path, monkeypatch):
+    import uuid
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, Request, build_opener
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    work_dir = tmp_path / 'work'
+    tpl_dir.mkdir()
+    work_dir.mkdir()
+    tpl_a = tpl_dir / 'warm_a.ntop'
+    tpl_b = tpl_dir / 'cold_b.ntop'
+    tpl_a.write_bytes(b'template-a-v1')
+    tpl_b.write_bytes(b'template-b-v1')
+    sha_a1 = hashlib.sha256(b'template-a-v1').hexdigest()
+    sha_b1 = hashlib.sha256(b'template-b-v1').hexdigest()
+
+    fake_script = tmp_path / 'fake_engine.py'
+    fake_script.write_text('# mock v1\n', encoding='utf-8')
+    token = 'c-cache-token-123456'
+
+    counts = {'version': 0, 'schema': 0, 'build': 0}
+    count_lock = threading.Lock()
+    build_entered = threading.Event()
+    build_release = threading.Event()
+    schema_entered = threading.Event()
+    schema_release = threading.Event()
+    gate_schema = {'active': False, 'fail_once': False, 'mutate_tpl': None}
+
+    def fake_run(argv, cwd, *, timeout_s=10, cancel=None):
+        args = [str(a) for a in argv]
+        if '--version' in args:
+            with count_lock:
+                counts['version'] += 1
+            return 0, b'nTop 6.6.2\n', b''
+        if '-t' in args:
+            with count_lock:
+                counts['schema'] += 1
+            if gate_schema['fail_once']:
+                gate_schema['fail_once'] = False
+                return 3, b'', b'transient failure'
+            if gate_schema['mutate_tpl'] is not None:
+                target_p, new_bytes = gate_schema['mutate_tpl']
+                gate_schema['mutate_tpl'] = None
+                target_p.write_bytes(new_bytes)
+            if gate_schema['active']:
+                schema_entered.set()
+                assert schema_release.wait(timeout=10)
+            (Path(cwd) / 'input_template.json').write_text(json.dumps({'inputs': [{'name': 'implicit_csv'}]}), encoding='utf-8')
+            (Path(cwd) / 'output_template.json').write_text(json.dumps({'outputs': []}), encoding='utf-8')
+            return 0, b'', b''
+        with count_lock:
+            counts['build'] += 1
+        build_entered.set()
+        assert build_release.wait(timeout=10)
+        out_path = Path(args[args.index('-o') + 1])
+        out_path.write_text(json.dumps({'outputs': []}), encoding='utf-8')
+        Path(args[-1]).write_bytes(b'built-model-bytes')
+        return 0, b'', b''
+
+    monkeypatch.setattr(bridge, '_run_process', fake_run)
+    runtime = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=[str(fake_script)],
+        templates_dir=tpl_dir,
+        work_dir=work_dir,
+        token=token,
+    )
+    server = bridge._BridgeHTTPServer(('127.0.0.1', 0), runtime)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f'http://127.0.0.1:{server.server_port}'
+
+    def raw_get(path: str, *, auth: bool = True) -> tuple[int, dict[str, str], bytes]:
+        headers = {'Authorization': f'Bearer {token}'} if auth else {}
+        req = Request(base + path, headers=headers)
+        try:
+            resp = opener.open(req, timeout=5)
+        except HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, dict(resp.headers.items()), resp.read()
+
+    try:
+        # 1. Startup warmed version exactly once; repeated /health does not spawn --version.
+        assert counts['version'] == 1
+        st, _, body = raw_get('/health', auth=False)
+        assert st == 200
+        h0 = json.loads(body)
+        assert h0['ntopcl_version'] == 'nTop 6.6.2' and h0['busy'] is False and h0['queue_depth'] == 0
+        assert h0['templates_count'] == 2
+        assert counts['version'] == 1
+
+        # 2. Warm warm_a.ntop schema once; second request hits cache (no extra -t call).
+        st, _, body = raw_get('/v1/templates/warm_a.ntop/schema')
+        assert st == 200 and json.loads(body)['template_sha256'] == sha_a1
+        assert counts['schema'] == 1
+        st, _, body = raw_get('/v1/templates/warm_a.ntop/schema')
+        assert st == 200 and json.loads(body)['template_sha256'] == sha_a1
+        assert counts['schema'] == 1
+
+        # 3. While an active build holds _ntop_lock: /health, /v1/templates, and warm schema all succeed;
+        #    cold schema returns fast 503 + Retry-After: 1 + error="busy" without invoking -t.
+        rec = runtime.submit_job(
+            template_name='warm_a.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=False,
+            expected_template_sha256=sha_a1,
+        )
+        assert build_entered.wait(timeout=5)
+        st, _, body = raw_get('/health', auth=False)
+        assert st == 200
+        h_busy = json.loads(body)
+        assert h_busy['busy'] is True and h_busy['jobs']['running'] == 1 and h_busy['queue_depth'] == 0
+        assert counts['version'] == 1
+
+        st, _, body = raw_get('/v1/templates')
+        assert st == 200 and len(json.loads(body)['templates']) == 2
+
+        st, _, body = raw_get('/v1/templates/warm_a.ntop/schema')
+        assert st == 200 and json.loads(body)['template_sha256'] == sha_a1
+        assert counts['schema'] == 1
+
+        st, hdrs, body = raw_get('/v1/templates/cold_b.ntop/schema')
+        assert st == 503
+        assert hdrs.get('Retry-After') == '1'
+        assert json.loads(body) == {'protocol': bridge.PROTOCOL_VERSION, 'error': 'busy'}
+        assert counts['schema'] == 1
+
+        # Client remote_json maps schema 503 -> ValueError('engine_unavailable'),
+        # while non-schema 503 stays RuntimeError('remote_unreachable').
+        with monkeypatch.context() as mp:
+            mp.setattr(bridge, 'validate_origin', lambda origin, **kw: origin.rstrip('/'))
+            with pytest.raises(ValueError, match='engine_unavailable'):
+                bridge.remote_json(base, '/v1/templates/cold_b.ntop/schema', token=token)
+            mp.setattr(bridge, '_http_request', lambda *a, **kw: (503, b''))
+            with pytest.raises(RuntimeError, match='remote_unreachable'):
+                bridge.remote_json(base, '/v1/templates', token=token)
+
+        build_release.set()
+        deadline = time.monotonic() + 5
+        while runtime.get_job(rec.job_id).state != 'completed':
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+
+        # 4. Concurrent cold schema requests invoke at most ONE -t probe; second gets 503.
+        gate_schema['active'] = True
+        results: list[int] = []
+
+        def worker_call():
+            s, _, _ = raw_get('/v1/templates/cold_b.ntop/schema')
+            results.append(s)
+
+        t1 = threading.Thread(target=worker_call)
+        t1.start()
+        assert schema_entered.wait(timeout=5)
+        st2, hdrs2, _ = raw_get('/v1/templates/cold_b.ntop/schema')
+        assert st2 == 503 and hdrs2.get('Retry-After') == '1'
+        schema_release.set()
+        t1.join(timeout=5)
+        gate_schema['active'] = False
+        assert results == [200]
+        assert counts['schema'] == 2
+        st_hit, _, body_hit = raw_get('/v1/templates/cold_b.ntop/schema')
+        assert st_hit == 200 and json.loads(body_hit)['template_sha256'] == sha_b1
+        assert counts['schema'] == 2
+
+        # 5. Same-size + preserved-mtime overwrite invalidates warm cache immediately.
+        st_before = tpl_a.stat()
+        tpl_a.write_bytes(b'template-a-v2')
+        os.utime(tpl_a, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+        sha_a2 = hashlib.sha256(b'template-a-v2').hexdigest()
+        assert sha_a2 != sha_a1
+        st, _, body = raw_get('/v1/templates/warm_a.ntop/schema')
+        assert st == 200 and json.loads(body)['template_sha256'] == sha_a2
+        assert counts['schema'] == 3
+
+        # 6. /health completes even when _lock is held inside a paused _persist call.
+        persist_entered = threading.Event()
+        persist_release = threading.Event()
+        orig_persist = runtime._persist
+
+        def paused_persist(job_rec, *, create=False):
+            persist_entered.set()
+            assert persist_release.wait(timeout=5)
+            return orig_persist(job_rec, create=create)
+
+        monkeypatch.setattr(runtime, '_persist', paused_persist)
+        t_pers = threading.Thread(
+            target=lambda: runtime.lookup_request(str(uuid.uuid4()), cancel=True)
+        )
+        t_pers.start()
+        assert persist_entered.wait(timeout=5)
+        st, _, body = raw_get('/health', auth=False)
+        assert st == 200 and json.loads(body)['status'] == 'ok'
+        persist_release.set()
+        t_pers.join(timeout=5)
+        monkeypatch.setattr(runtime, '_persist', orig_persist)
+
+        # 6b. Returned cached dict is a fresh copy; mutating it must not corrupt the cache.
+        c1 = runtime.inspect_template_schema('warm_a.ntop')
+        c1['input_template']['inputs'].append({'name': 'mutated'})
+        c2 = runtime.inspect_template_schema('warm_a.ntop')
+        assert len(c2['input_template']['inputs']) == 1
+        assert counts['schema'] == 3
+
+        # 6c. Non-zero exit_code is not cached, and mid-probe file replacement must not return 200.
+        tpl_c = tpl_dir / 'transient_c.ntop'
+        tpl_c.write_bytes(b'template-c-v1')
+        gate_schema['fail_once'] = True
+        st, _, body = raw_get('/v1/templates/transient_c.ntop/schema')
+        assert st == 200 and json.loads(body)['exit_code'] == 3
+        assert counts['schema'] == 4
+        # Overwriting template during -t probe must reject (non-200) and not poison cache.
+        gate_schema['mutate_tpl'] = (tpl_c, b'template-c-v2')
+        st, _, _ = raw_get('/v1/templates/transient_c.ntop/schema')
+        assert st == 404
+        assert counts['schema'] == 5
+        sha_c2 = hashlib.sha256(b'template-c-v2').hexdigest()
+        st, _, body = raw_get('/v1/templates/transient_c.ntop/schema')
+        assert st == 200 and json.loads(body)['template_sha256'] == sha_c2
+        assert counts['schema'] == 6
+
+        # 7. Replacing the engine script invalidates version & schema cache and rejects new probes.
+        fake_script.write_text('# mock v2 replaced\n', encoding='utf-8')
+        st, _, _ = raw_get('/v1/templates/warm_a.ntop/schema')
+        assert st == 500
+        st, _, body = raw_get('/health', auth=False)
+        assert st == 200 and json.loads(body)['ntopcl_version'] == 'unavailable'
+    finally:
+        build_release.set()
+        schema_release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        runtime.close()
+
+
+def _write_tag_helper(path: Path, tag: str, *, flag_file: Path | None = None, exec_log: Path | None = None) -> None:
+    lines = [
+        'import json, sys',
+        'from pathlib import Path',
+        'args = sys.argv[1:]',
+    ]
+    if flag_file is not None:
+        lines.extend([
+            'if "--version" in args:',
+            f'    if not Path({str(flag_file)!r}).is_file():',
+            '        sys.exit(1)',
+            '    print("nTop 6.6.2")',
+            '    sys.exit(0)',
+        ])
+    else:
+        lines.extend([
+            'if "--version" in args:',
+            '    print("nTop 6.6.2")',
+            '    sys.exit(0)',
+        ])
+    lines.extend([
+        'if "-t" in args:',
+        f'    Path("input_template.json").write_text(json.dumps({{"inputs": [{{"name": {tag!r}}}]}}), encoding="utf-8")',
+        '    Path("output_template.json").write_text(json.dumps({"outputs": []}), encoding="utf-8")',
+        '    sys.exit(0)',
+    ])
+    if exec_log is not None:
+        lines.append(f'with Path({str(exec_log)!r}).open("a", encoding="utf-8") as f: f.write({(tag + chr(10))!r})')
+    lines.extend([
+        'out_j = Path(args[args.index("-o") + 1])',
+        'out_j.parent.mkdir(parents=True, exist_ok=True)',
+        f'out_j.write_text(json.dumps({{"engine": {tag!r}}}), encoding="utf-8")',
+        'if "-s" in args:',
+        f'    Path(args[-1]).write_bytes({("built-" + tag).encode("ascii")!r})',
+        'sys.exit(0)',
+    ])
+    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def test_c01_hardlinked_engine_cannot_pin_cache_or_execute(tmp_path: Path, monkeypatch):
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    work_dir = tmp_path / 'work'
+    tpl_dir.mkdir()
+    tpl = tpl_dir / 't.ntop'
+    tpl.write_bytes(b'tpl-v1')
+    tpl_sha = hashlib.sha256(b'tpl-v1').hexdigest()
+
+    helper = tmp_path / 'helper_hl.py'
+    exec_log = tmp_path / 'exec.log'
+    _write_tag_helper(helper, 'A', exec_log=exec_log)
+    alias = tmp_path / 'helper_hl_alias.py'
+    os.link(helper, alias)
+    assert helper.stat().st_nlink == 2
+
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(helper)],
+        templates_dir=tpl_dir,
+        work_dir=work_dir,
+        token='c01-token-123456',
+    )
+    try:
+        assert rt.health()['ntopcl_version'] == 'unavailable'
+        assert rt._pinned_engine_identity is None
+        assert rt._engine_generation == 0
+        with pytest.raises(bridge.EngineUnavailable):
+            rt.inspect_template_schema('t.ntop')
+        with pytest.raises(bridge.EngineUnavailable):
+            rt.submit_job(
+                template_name='t.ntop',
+                inputs_payload={'inputs': []},
+                bundle_zip_bytes=b'',
+                save_notebook=True,
+                build_artifact=False,
+                expected_template_sha256=tpl_sha,
+            )
+        # Same-length + preserved-mtime rewrite still cannot bypass unverifiable identity.
+        st0 = helper.stat()
+        _write_tag_helper(helper, 'B', exec_log=exec_log)
+        os.utime(helper, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+        with pytest.raises(bridge.EngineUnavailable):
+            rt.inspect_template_schema('t.ntop')
+        with pytest.raises(bridge.EngineUnavailable):
+            rt.submit_job(
+                template_name='t.ntop',
+                inputs_payload={'inputs': []},
+                bundle_zip_bytes=b'',
+                save_notebook=True,
+                build_artifact=False,
+                expected_template_sha256=tpl_sha,
+            )
+        assert not exec_log.exists()
+    finally:
+        rt.close()
+
+    # Single-link helper with non-file flags (-I, -B) pins cleanly and catches same-mtime rewrite.
+    clean_helper = tmp_path / 'helper_clean.py'
+    _write_tag_helper(clean_helper, 'A')
+    rt2 = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(clean_helper)],
+        templates_dir=tpl_dir,
+        work_dir=tmp_path / 'work2',
+        token='c01-token-123456',
+    )
+    try:
+        assert rt2.health()['ntopcl_version'] == 'nTop 6.6.2'
+        assert rt2._engine_generation == 1
+        sc = rt2.inspect_template_schema('t.ntop')
+        assert sc['input_template']['inputs'][0]['name'] == 'A'
+        st1 = clean_helper.stat()
+        _write_tag_helper(clean_helper, 'B')
+        assert clean_helper.stat().st_size == st1.st_size
+        os.utime(clean_helper, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+        with pytest.raises(RuntimeError, match='engine_replaced'):
+            rt2.inspect_template_schema('t.ntop')
+    finally:
+        rt2.close()
+
+    # Engine with no file-type extra args still pins cleanly.
+    monkeypatch.setattr(bridge, '_run_process', lambda *a, **kw: (0, b'nTop 6.6.2\n', b''))
+    rt3 = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B'],
+        templates_dir=tpl_dir,
+        work_dir=tmp_path / 'work3',
+        token='c01-token-123456',
+    )
+    try:
+        assert rt3.health()['ntopcl_version'] == 'nTop 6.6.2'
+        assert rt3._engine_generation == 1
+    finally:
+        rt3.close()
+
+
+def test_c02_warmup_failure_blocks_jobs_and_recovers_via_authenticated_health(tmp_path: Path, monkeypatch):
+    import uuid
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, Request, build_opener
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    work_dir = tmp_path / 'work'
+    tpl_dir.mkdir()
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-c02')
+    tpl_sha = hashlib.sha256(b'tpl-c02').hexdigest()
+
+    flag_file = tmp_path / 'ready.flag'
+    exec_log = tmp_path / 'exec_c02.log'
+    helper = tmp_path / 'helper_c02.py'
+    _write_tag_helper(helper, 'A', flag_file=flag_file, exec_log=exec_log)
+    token = 'c02-token-123456'
+
+    version_calls = {'n': 0}
+    orig_engine_version = bridge.engine_version
+
+    def _counting_version(*args, **kwargs):
+        version_calls['n'] += 1
+        return orig_engine_version(*args, **kwargs)
+
+    monkeypatch.setattr(bridge, 'engine_version', _counting_version)
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(helper)],
+        templates_dir=tpl_dir,
+        work_dir=work_dir,
+        token=token,
+    )
+    srv = bridge._BridgeHTTPServer(('127.0.0.1', 0), rt)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f'http://127.0.0.1:{srv.server_port}'
+
+    def _req(path: str, *, method: str = 'GET', auth: bool = True, data: bytes | None = None, headers: dict | None = None):
+        hdrs = dict(headers or {})
+        if auth:
+            hdrs['Authorization'] = f'Bearer {token}'
+        req = Request(base + path, data=data, headers=hdrs, method=method)
+        try:
+            resp = opener.open(req, timeout=10)
+        except HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, json.loads(resp.read().decode('utf-8'))
+
+    try:
+        assert version_calls['n'] == 1
+        # Anonymous /health never spawns --version.
+        st, h_anon = _req('/health', auth=False)
+        assert st == 200 and h_anon['ntopcl_version'] == 'unavailable'
+        assert version_calls['n'] == 1
+
+        # Direct submit while unverified returns 503 engine_unavailable with 0 executions.
+        post_body = json.dumps({
+            'template': 't.ntop', 'inputs': {'inputs': []},
+            'save_notebook': True, 'build_artifact': False, 'expected_template_sha256': tpl_sha,
+        }).encode('utf-8')
+        st, err_doc = _req(
+            '/v1/jobs', method='POST', data=post_body,
+            headers={'Content-Type': 'application/json', 'Content-Length': str(len(post_body))},
+        )
+        assert st == 503 and err_doc['error'] == 'engine_unavailable'
+        assert not exec_log.exists()
+
+        # First authenticated /health attempts recovery once while still broken; rapid second is rate-limited.
+        st, h_fail1 = _req('/health', auth=True)
+        assert st == 200 and h_fail1['ntopcl_version'] == 'unavailable'
+        assert version_calls['n'] == 2
+        st, h_fail2 = _req('/health', auth=True)
+        assert st == 200 and h_fail2['ntopcl_version'] == 'unavailable'
+        assert version_calls['n'] == 2
+
+        # Once engine recovers and backoff elapses, authenticated /health recovers cleanly.
+        flag_file.write_text('ok', encoding='utf-8')
+        with rt._schema_lock:
+            rt._next_warmup_at = 0.0
+        st, h_ok = _req('/health', auth=True)
+        assert st == 200 and h_ok['ntopcl_version'] == 'nTop 6.6.2'
+        assert version_calls['n'] == 3
+        assert rt._engine_generation == 1
+
+        # Schema & durable job now succeed.
+        st, sc = _req('/v1/templates/t.ntop/schema', auth=True)
+        assert st == 200 and sc['input_template']['inputs'][0]['name'] == 'A'
+
+        req_id = str(uuid.uuid4())
+        st, job = _req(
+            '/v1/jobs', method='POST', data=post_body,
+            headers={
+                'Content-Type': 'application/json',
+                'Content-Length': str(len(post_body)),
+                'X-TM1-Request-Id': req_id,
+            },
+        )
+        assert st == 202
+        deadline = time.monotonic() + 10
+        while rt.get_job(job['job_id']).state != 'completed':
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert exec_log.read_text(encoding='utf-8').splitlines() == ['A']
+
+        # Invalidate engine after pinning: authenticated /health must NOT silently recover a replaced engine,
+        # new request_id is rejected with 503, and same request_id replay still returns the original record.
+        _write_tag_helper(helper, 'B', flag_file=flag_file, exec_log=exec_log)
+        st, _ = _req('/v1/templates/t.ntop/schema', auth=True)
+        assert st == 500
+        st, h_inv = _req('/health', auth=True)
+        assert st == 200 and h_inv['ntopcl_version'] == 'unavailable'
+
+        st, replay = _req(
+            '/v1/jobs', method='POST', data=post_body,
+            headers={
+                'Content-Type': 'application/json',
+                'Content-Length': str(len(post_body)),
+                'X-TM1-Request-Id': req_id,
+            },
+        )
+        assert st == 202 and replay['job_id'] == job['job_id']
+
+        st, rejected = _req(
+            '/v1/jobs', method='POST', data=post_body,
+            headers={
+                'Content-Type': 'application/json',
+                'Content-Length': str(len(post_body)),
+                'X-TM1-Request-Id': str(uuid.uuid4()),
+            },
+        )
+        assert st == 503 and rejected['error'] == 'engine_unavailable'
+        assert exec_log.read_text(encoding='utf-8').splitlines() == ['A']
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+        rt.close()
+
+
+def test_c03_engine_pin_blocks_mid_execution_replacement_and_never_publishes_b(tmp_path: Path, monkeypatch):
+    import uuid
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    tpl_dir.mkdir()
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-c03')
+    tpl_sha = hashlib.sha256(b'tpl-c03').hexdigest()
+
+    helper = tmp_path / 'helper_c03.py'
+    exec_log = tmp_path / 'exec_c03.log'
+    _write_tag_helper(helper, 'A', exec_log=exec_log)
+
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(helper)],
+        templates_dir=tpl_dir,
+        work_dir=tmp_path / 'work1',
+        token='c03-token-123456',
+    )
+    try:
+        assert rt.health()['ntopcl_version'] == 'nTop 6.6.2'
+        # Subtest 1 (Windows read-lock pinning): attempting overwrite or os.replace after snapshot_template fails with PermissionError.
+        if sys.platform == 'win32':
+            orig_snap = bridge.snapshot_template
+            lock_results: list[str] = []
+
+            def _attack_after_snapshot(source, target, **kw):
+                digest = orig_snap(source, target, **kw)
+                if Path(target).name == 't.ntop':
+                    try:
+                        helper.write_text('# replaced\n', encoding='utf-8')
+                        lock_results.append('write_succeeded')
+                    except PermissionError:
+                        lock_results.append('write_blocked')
+                    tmp_b = tmp_path / 'replacement_b.py'
+                    _write_tag_helper(tmp_b, 'B', exec_log=exec_log)
+                    try:
+                        os.replace(tmp_b, helper)
+                        lock_results.append('replace_succeeded')
+                    except PermissionError:
+                        lock_results.append('replace_blocked')
+                return digest
+
+            monkeypatch.setattr(bridge, 'snapshot_template', _attack_after_snapshot)
+            rec = rt.submit_job(
+                template_name='t.ntop',
+                inputs_payload={'inputs': []},
+                bundle_zip_bytes=b'',
+                save_notebook=True,
+                build_artifact=False,
+                expected_template_sha256=tpl_sha,
+            )
+            deadline = time.monotonic() + 10
+            while rt.get_job(rec.job_id).state not in ('completed', 'failed'):
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            monkeypatch.setattr(bridge, 'snapshot_template', orig_snap)
+            assert lock_results == ['write_blocked', 'replace_blocked']
+            assert rec.output_json == {'engine': 'A'}
+            assert exec_log.read_text(encoding='utf-8').splitlines() == ['A']
+
+        # Subtest 2 (after_launch detects replacement if file was swapped during run): output B is NEVER published.
+        recheck_calls = {'n': 0}
+        orig_recheck = rt._recheck_pinned_engine
+
+        def _fail_after_launch(gen, eid):
+            recheck_calls['n'] += 1
+            if recheck_calls['n'] == 2:
+                rt._invalidate_engine()
+                raise RuntimeError('engine_replaced')
+            return orig_recheck(gen, eid)
+
+        monkeypatch.setattr(rt, '_recheck_pinned_engine', _fail_after_launch)
+        req_id = str(uuid.uuid4())
+        rec2 = rt.submit_job(
+            template_name='t.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=False,
+            expected_template_sha256=tpl_sha,
+            request_id=req_id,
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec2.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert rec2.state == 'failed'
+        assert rec2.output_files == []
+        assert rec2.output_json is None
+        assert rt.health()['ntopcl_version'] == 'unavailable'
+        # Durable request preserves the failed record and never re-submits.
+        looked = rt.lookup_request(req_id)
+        assert looked is not None and looked.job_id == rec2.job_id and looked.state == 'failed'
+    finally:
+        rt.close()
+
+
+def test_c04_c05_c06_cancel_persist_error_bad_schema_and_close_probe_cancellation(tmp_path: Path, monkeypatch):
+    import uuid
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    tpl_dir.mkdir()
+    tpl_a = tpl_dir / 'a.ntop'
+    tpl_b = tpl_dir / 'b.ntop'
+    tpl_a.write_bytes(b'tpl-a-1')
+    tpl_b.write_bytes(b'tpl-b-1')
+    sha_a = hashlib.sha256(b'tpl-a-1').hexdigest()
+
+    fake_script = tmp_path / 'fake_c456.py'
+    fake_script.write_text('# c456\n', encoding='utf-8')
+
+    mode = {'schema': 'ok', 'mutate_on_fail': False, 'block_probe': False}
+    probe_entered = threading.Event()
+    schema_calls = {'n': 0}
+
+    def _fake_run(argv, cwd, *, timeout_s=10, cancel=None):
+        args = [str(a) for a in argv]
+        if '--version' in args:
+            return 0, b'nTop 6.6.2\n', b''
+        if '-t' in args:
+            schema_calls['n'] += 1
+            if mode['block_probe']:
+                probe_entered.set()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if cancel and cancel():
+                        raise bridge.Cancelled('cancelled')
+                    time.sleep(0.01)
+            if mode['mutate_on_fail']:
+                tpl_b.write_bytes(b'tpl-b-mutated')
+                return 3, b'', b'fail'
+            if mode['schema'] == 'bad_scalar':
+                (Path(cwd) / 'input_template.json').write_text('42', encoding='utf-8')
+                (Path(cwd) / 'output_template.json').write_text('"bad"', encoding='utf-8')
+                return 0, b'', b''
+            if mode['schema'] == 'bad_outputs':
+                (Path(cwd) / 'input_template.json').write_text(json.dumps({'inputs': [{'name': 'x'}]}), encoding='utf-8')
+                (Path(cwd) / 'output_template.json').write_text(json.dumps({'outputs': 'not-a-list'}), encoding='utf-8')
+                return 0, b'', b''
+            (Path(cwd) / 'input_template.json').write_text(json.dumps({'inputs': [{'name': 'x'}]}), encoding='utf-8')
+            (Path(cwd) / 'output_template.json').write_text(json.dumps({'outputs': []}), encoding='utf-8')
+            return 0, b'', b''
+        return 0, b'', b''
+
+    monkeypatch.setattr(bridge, '_run_process', _fake_run)
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=[str(fake_script)],
+        templates_dir=tpl_dir,
+        work_dir=tmp_path / 'work',
+        token='c456-token-123456',
+    )
+    try:
+        # C-04: Queued cancel hitting _persist OSError must still sync health and allow cold schema probe.
+        exec_entered = threading.Event()
+        exec_release = threading.Event()
+        orig_exec = rt._execute_job
+
+        def _paused_exec(jid):
+            exec_entered.set()
+            assert exec_release.wait(timeout=5)
+            return orig_exec(jid)
+
+        monkeypatch.setattr(rt, '_execute_job', _paused_exec)
+        req_id = str(uuid.uuid4())
+        rec = rt.submit_job(
+            template_name='a.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=False,
+            expected_template_sha256=sha_a,
+            request_id=req_id,
+        )
+        assert exec_entered.wait(timeout=5)
+        orig_persist = rt._persist
+        monkeypatch.setattr(rt, '_persist', lambda *a, **kw: (_ for _ in ()).throw(OSError('disk full')))
+        with pytest.raises(OSError, match='disk full'):
+            rt.cancel_job(rec.job_id)
+        monkeypatch.setattr(rt, '_persist', orig_persist)
+        exec_release.set()
+        time.sleep(0.05)
+        monkeypatch.setattr(rt, '_execute_job', orig_exec)
+
+        h = rt.health()
+        assert h['jobs']['queued'] == 0 and h['queue_depth'] == 0 and h['busy'] is False
+        # Cold schema probe on b.ntop must succeed immediately (no spurious SchemaBusy).
+        sc_ok = rt.inspect_template_schema('b.ntop')
+        assert sc_ok['exit_code'] == 0 and schema_calls['n'] == 1
+
+        # C-05: Malformed JSON schemas must fail and NEVER enter cache; subsequent valid schema succeeds.
+        mode['schema'] = 'bad_scalar'
+        with pytest.raises(RuntimeError, match='output_invalid'):
+            rt.inspect_template_schema('a.ntop')
+        mode['schema'] = 'bad_outputs'
+        with pytest.raises(RuntimeError, match='output_invalid'):
+            rt.inspect_template_schema('a.ntop')
+        mode['schema'] = 'ok'
+        sc_a = rt.inspect_template_schema('a.ntop')
+        assert sc_a['input_template']['inputs'] == [{'name': 'x'}]
+        assert schema_calls['n'] == 4
+
+        # C-05 combo: non-zero exit_code + mid-probe template change raises template_mismatch instead of returning exit_code=3.
+        tpl_b.write_bytes(b'tpl-b-2')
+        mode['mutate_on_fail'] = True
+        with pytest.raises(ValueError, match='template_mismatch'):
+            rt.inspect_template_schema('b.ntop')
+        mode['mutate_on_fail'] = False
+
+        # C-06: close() cancels in-flight schema probe, waits for exit, and leaves cache empty & busy=False.
+        tpl_b.write_bytes(b'tpl-b-3')
+        mode['block_probe'] = True
+        probe_exc: list[BaseException] = []
+
+        def _probe_worker():
+            try:
+                rt.inspect_template_schema('b.ntop')
+            except BaseException as exc:  # noqa: BLE001
+                probe_exc.append(exc)
+
+        t_probe = threading.Thread(target=_probe_worker)
+        t_probe.start()
+        assert probe_entered.wait(timeout=5)
+        rt.close()
+        t_probe.join(timeout=2)
+        assert not t_probe.is_alive()
+        assert probe_exc and isinstance(probe_exc[0], bridge.Cancelled)
+        assert rt.health()['busy'] is False
+        assert len(rt._schema_cache) == 0
+        with pytest.raises(RuntimeError, match='runtime_closed'):
+            rt.inspect_template_schema('a.ntop')
+    finally:
+        rt.close()
+
+
+def _relink_dir(link: Path, target: Path) -> None:
+    import subprocess
+
+    if link.exists() or link.is_symlink():
+        if sys.platform == 'win32':
+            subprocess.run(['cmd', '/c', 'rmdir', str(link)], check=True, capture_output=True, text=True)
+        else:
+            link.unlink()
+    if sys.platform == 'win32':
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)], check=True, capture_output=True, text=True)
+    else:
+        link.symlink_to(target)
+
+
+def test_r2_c03a_c03b_pinned_launch_path_and_strict_artifact_delivery(tmp_path: Path, monkeypatch):
+    import uuid
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, Request, build_opener
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    tpl_dir.mkdir()
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-r2-c03')
+    tpl_sha = hashlib.sha256(b'tpl-r2-c03').hexdigest()
+
+    dir_a = tmp_path / 'dir_a'
+    dir_b = tmp_path / 'dir_b'
+    dir_a.mkdir()
+    dir_b.mkdir()
+    exec_log = tmp_path / 'exec_r2.log'
+    _write_tag_helper(dir_a / 'helper.py', 'A', exec_log=exec_log)
+    _write_tag_helper(dir_b / 'helper.py', 'B', exec_log=exec_log)
+    current = tmp_path / 'current'
+    _relink_dir(current, dir_a)
+    token = 'r2-c03-token-123456'
+
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(current / 'helper.py')],
+        templates_dir=tpl_dir,
+        work_dir=tmp_path / 'work',
+        token=token,
+    )
+    srv = bridge._BridgeHTTPServer(('127.0.0.1', 0), rt)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f'http://127.0.0.1:{srv.server_port}'
+
+    def _raw_get(path: str) -> tuple[int, bytes]:
+        req = Request(base + path, headers={'Authorization': f'Bearer {token}'})
+        try:
+            resp = opener.open(req, timeout=10)
+        except HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, resp.read()
+
+    try:
+        assert rt.health()['ntopcl_version'] == 'nTop 6.6.2'
+        # 1) R2-C-03a flip-and-restore between before_launch and process spawn:
+        #    pinned canonical path executes A (never B!), and B never impersonates A.
+        orig_run = bridge._run_process
+        seen_argvs: list[list[str]] = []
+
+        def _flip_and_restore(argv, cwd, **kw):
+            seen_argvs.append([str(x) for x in argv])
+            _relink_dir(current, dir_b)
+            try:
+                return orig_run(argv, cwd, **kw)
+            finally:
+                _relink_dir(current, dir_a)
+
+        monkeypatch.setattr(bridge, '_run_process', _flip_and_restore)
+        rec1 = rt.submit_job(
+            template_name='t.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=False,
+            expected_template_sha256=tpl_sha,
+            request_id=str(uuid.uuid4()),
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec1.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert rec1.state == 'completed'
+        assert rec1.output_json == {'engine': 'A'}
+        assert exec_log.read_text(encoding='utf-8').splitlines() == ['A']
+        assert str(dir_a.resolve()) in seen_argvs[-1][3]
+        # Completed on-demand /artifact serves ONLY verified manifest files (ignores rogue disk files).
+        (rec1.job_dir / 'outputs' / 'rogue.txt').write_text('rogue', encoding='utf-8')
+        st_art, z_bytes = _raw_get(f'/v1/jobs/{rec1.job_id}/artifact')
+        assert st_art == 200
+        with zipfile.ZipFile(io.BytesIO(z_bytes), 'r') as zf:
+            names = set(zf.namelist())
+            assert 'output.json' in names and 't.ntop' in names and 'rogue.txt' not in names
+
+        # 2) R2-C-03a + R2-C-03b flip-and-keep: B still never launches, after_launch fails the job,
+        #    and BOTH /files/* and /artifact return 404 (never leaking rejected outputs!).
+        def _flip_and_keep(argv, cwd, **kw):
+            _relink_dir(current, dir_b)
+            return orig_run(argv, cwd, **kw)
+
+        monkeypatch.setattr(bridge, '_run_process', _flip_and_keep)
+        rec2 = rt.submit_job(
+            template_name='t.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=False,
+            expected_template_sha256=tpl_sha,
+            request_id=str(uuid.uuid4()),
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec2.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        monkeypatch.setattr(bridge, '_run_process', orig_run)
+        assert rec2.state == 'failed'
+        assert rec2.output_files == []
+        assert rec2.public_view()['artifact_ready'] is False
+        assert exec_log.read_text(encoding='utf-8').splitlines() == ['A', 'A']
+        assert _raw_get(f'/v1/jobs/{rec2.job_id}/files/output.json')[0] == 404
+        assert _raw_get(f'/v1/jobs/{rec2.job_id}/files/t.ntop')[0] == 404
+        assert _raw_get(f'/v1/jobs/{rec2.job_id}/artifact')[0] == 404
+        assert rt.health()['ntopcl_version'] == 'unavailable'
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+        rt.close()
+
+
+def test_r2_c01_relative_extra_arg_frozen_to_launch_cwd(tmp_path: Path, monkeypatch):
+    from tm1.applications.ntop import bridge
+
+    root = tmp_path / 'rel_root'
+    launch_dir = root / 'launch'
+    work_dir = root / 'run'
+    tpl_dir = root / 'templates'
+    for d in (launch_dir, work_dir, tpl_dir):
+        d.mkdir(parents=True)
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-rel')
+    tpl_sha = hashlib.sha256(b'tpl-rel').hexdigest()
+
+    tool_parent = root / 'tool.py'
+    tool_work = work_dir / 'tool.py'
+    _write_tag_helper(tool_parent, 'A')
+    _write_tag_helper(tool_work, 'A')
+
+    monkeypatch.chdir(launch_dir)
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', '../tool.py'],
+        templates_dir=tpl_dir,
+        work_dir=work_dir,
+        token='r2-c01-token-123456',
+    )
+    try:
+        assert rt.health()['ntopcl_version'] == 'nTop 6.6.2'
+        # Overwriting root/run/tool.py to B (same size/mtime) must NOT affect execution because root/tool.py is bound.
+        st0 = tool_work.stat()
+        _write_tag_helper(tool_work, 'B')
+        os.utime(tool_work, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+
+        sc = rt.inspect_template_schema('t.ntop')
+        assert sc['input_template']['inputs'][0]['name'] == 'A'
+        rec = rt.submit_job(
+            template_name='t.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=False,
+            expected_template_sha256=tpl_sha,
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert rec.state == 'completed' and rec.output_json == {'engine': 'A'}
+
+        # Overwriting the bound root/tool.py to B immediately invalidates.
+        st1 = tool_parent.stat()
+        _write_tag_helper(tool_parent, 'B')
+        os.utime(tool_parent, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+        with pytest.raises(RuntimeError, match='engine_replaced'):
+            rt.inspect_template_schema('t.ntop')
+    finally:
+        rt.close()
+
+
+def test_r2_c02_schema_shares_recovery_backoff_and_returns_busy_during_recovery(tmp_path: Path, monkeypatch):
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, Request, build_opener
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    tpl_dir.mkdir()
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-r2-c02')
+    helper = tmp_path / 'helper_c02_r2.py'
+    helper.write_text('# stub\n', encoding='utf-8')
+    token = 'r2-c02-token-123456'
+
+    calls = {'version': 0}
+    block_recovery = {'active': False}
+    recovery_entered = threading.Event()
+    recovery_release = threading.Event()
+
+    def _fake_version(*args, **kwargs):
+        calls['version'] += 1
+        if block_recovery['active']:
+            recovery_entered.set()
+            assert recovery_release.wait(timeout=5)
+        return 'unavailable'
+
+    monkeypatch.setattr(bridge, 'engine_version', _fake_version)
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(helper)],
+        templates_dir=tpl_dir,
+        work_dir=tmp_path / 'work',
+        token=token,
+    )
+    srv = bridge._BridgeHTTPServer(('127.0.0.1', 0), rt)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f'http://127.0.0.1:{srv.server_port}'
+
+    def _get(path: str, *, auth: bool = True) -> tuple[int, dict[str, str], dict]:
+        hdrs = {'Authorization': f'Bearer {token}'} if auth else {}
+        req = Request(base + path, headers=hdrs)
+        try:
+            resp = opener.open(req, timeout=10)
+        except HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, dict(resp.headers.items()), json.loads(resp.read().decode('utf-8'))
+
+    try:
+        assert calls['version'] == 1
+        # Anonymous health never spawns version.
+        st, _, _ = _get('/health', auth=False)
+        assert st == 200 and calls['version'] == 1
+        # First authenticated health tries once -> 2 calls, sets backoff.
+        st, _, _ = _get('/health', auth=True)
+        assert st == 200 and calls['version'] == 2
+        # Rapid second auth health AND three rapid schema requests must ALL honor backoff (still 2 calls!).
+        st, _, _ = _get('/health', auth=True)
+        assert st == 200 and calls['version'] == 2
+        for _ in range(3):
+            st, _, doc = _get('/v1/templates/t.ntop/schema', auth=True)
+            assert st == 503 and doc['error'] == 'engine_unavailable'
+        assert calls['version'] == 2
+
+        # When auth /health is actively running a recovery probe, concurrent cold schema returns 503 busy + Retry-After: 1!
+        with rt._schema_lock:
+            rt._next_warmup_at = 0.0
+        block_recovery['active'] = True
+        t_rec = threading.Thread(target=lambda: _get('/health', auth=True))
+        t_rec.start()
+        assert recovery_entered.wait(timeout=5)
+        st_b, hdrs_b, doc_b = _get('/v1/templates/t.ntop/schema', auth=True)
+        assert st_b == 503
+        assert hdrs_b.get('Retry-After') == '1'
+        assert doc_b == {'protocol': bridge.PROTOCOL_VERSION, 'error': 'busy'}
+        recovery_release.set()
+        t_rec.join(timeout=5)
+        assert calls['version'] == 3
+    finally:
+        recovery_release.set()
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+        rt.close()
+
+
+def test_r3_c03b_download_integrity_prebuilt_tamper_and_missing_cache_recovery(tmp_path: Path, monkeypatch):
+    import uuid
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, Request, build_opener
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    tpl_dir.mkdir()
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-r3-c03b')
+    tpl_sha = hashlib.sha256(b'tpl-r3-c03b').hexdigest()
+
+    helper = tmp_path / 'helper_r3.py'
+    _write_tag_helper(helper, 'A')
+    token = 'r3-c03b-token-123456'
+
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(helper)],
+        templates_dir=tpl_dir,
+        work_dir=tmp_path / 'work',
+        token=token,
+    )
+    srv = bridge._BridgeHTTPServer(('127.0.0.1', 0), rt)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f'http://127.0.0.1:{srv.server_port}'
+
+    def _raw_get(path: str) -> tuple[int, bytes]:
+        req = Request(base + path, headers={'Authorization': f'Bearer {token}'})
+        try:
+            resp = opener.open(req, timeout=10)
+        except HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, resp.read()
+
+    try:
+        # 1) Completed job with prebuilt artifact.zip (build_artifact=True)
+        rec = rt.submit_job(
+            template_name='t.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=True,
+            expected_template_sha256=tpl_sha,
+            request_id=str(uuid.uuid4()),
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert rec.state == 'completed' and rec.artifact_zip is not None and rec.artifact_zip.is_file()
+        orig_zip_bytes = rec.artifact_zip.read_bytes()
+
+        # Baseline downloads succeed and match manifest.
+        st_f, body_f = _raw_get(f'/v1/jobs/{rec.job_id}/files/output.json')
+        assert st_f == 200 and json.loads(body_f) == {'engine': 'A'}
+        dl_ok = bridge.fetch_remote_output_file(
+            base, token=token, job_id=rec.job_id, filename='output.json', dest_path=tmp_path / 'dl_ok.json'
+        )
+        assert json.loads(dl_ok.read_text(encoding='utf-8')) == {'engine': 'A'}
+
+        # R3-C-03b-2: Removing prebuilt artifact.zip must NOT break GET /v1/jobs/<id> or GET /artifact!
+        saved_zip = rec.job_dir / 'artifact.zip.bak'
+        rec.artifact_zip.rename(saved_zip)
+        st_j, body_j = _raw_get(f'/v1/jobs/{rec.job_id}')
+        assert st_j == 200
+        jdoc = json.loads(body_j)
+        assert jdoc['state'] == 'completed' and jdoc['artifact_ready'] is True and jdoc['artifact_bytes'] == 0
+        st_rebuild, rebuilt_zip = _raw_get(f'/v1/jobs/{rec.job_id}/artifact')
+        assert st_rebuild == 200
+        with zipfile.ZipFile(io.BytesIO(rebuilt_zip), 'r') as zf:
+            assert json.loads(zf.read('output.json')) == {'engine': 'A'}
+
+        # R3-C-03b-1 (B): Tampering prebuilt artifact.zip (same member names, same size, B content) MUST return 404!
+        tampered_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(orig_zip_bytes), 'r') as zin, zipfile.ZipFile(
+            tampered_buf, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1
+        ) as zout:
+            for info in zin.infolist():
+                payload = zin.read(info)
+                if info.filename == 'output.json':
+                    payload = payload.replace(b'"A"', b'"B"')
+                zout.writestr(info.filename, payload)
+        rec.artifact_zip.write_bytes(tampered_buf.getvalue())
+        assert _raw_get(f'/v1/jobs/{rec.job_id}/artifact')[0] == 404
+
+        # Restore intact prebuilt artifact.zip -> serves verified A bytes again.
+        rec.artifact_zip.write_bytes(orig_zip_bytes)
+        st_restored, restored_zip = _raw_get(f'/v1/jobs/{rec.job_id}/artifact')
+        assert st_restored == 200
+        with zipfile.ZipFile(io.BytesIO(restored_zip), 'r') as zf:
+            assert json.loads(zf.read('output.json')) == {'engine': 'A'}
+
+        # R3-C-03b-1 (A): Same-length disk overwrite of outputs/output.json ("A" -> "B") MUST fail /files/* with 404
+        # AND fetch_remote_output_file must fail without writing B to target!
+        out_json = rec.job_dir / 'outputs' / 'output.json'
+        orig_out = out_json.read_bytes()
+        tampered_out = orig_out.replace(b'"A"', b'"B"')
+        assert len(tampered_out) == len(orig_out)
+        out_json.write_bytes(tampered_out)
+        assert _raw_get(f'/v1/jobs/{rec.job_id}/files/output.json')[0] == 404
+        bad_dest = tmp_path / 'must_not_exist.json'
+        with pytest.raises(RuntimeError):
+            bridge.fetch_remote_output_file(
+                base, token=token, job_id=rec.job_id, filename='output.json', dest_path=bad_dest
+            )
+        assert not bad_dest.exists()
+
+        # If prebuilt cache is ALSO gone while outputs/output.json is tampered -> rebuild fails closed with 404!
+        rec.artifact_zip.unlink()
+        assert _raw_get(f'/v1/jobs/{rec.job_id}/artifact')[0] == 404
+
+        # Client-side defense-in-depth: even if a rogue server returned tampered ZIP bytes for submit_remote_build,
+        # _verify_artifact_zip_against_manifest rejects it BEFORE writing to output_dir.
+        with pytest.raises(RuntimeError, match='manifest|disagrees'):
+            bridge._verify_artifact_zip_against_manifest(tampered_buf.getvalue(), jdoc)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+        rt.close()
+
+
+def test_r4_c01_to_c05_type_strict_json_cache_status_large_inline_manifest_and_zip_bounds(
+    tmp_path: Path, monkeypatch
+):
+    import ctypes
+    import uuid
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, Request, build_opener
+    from tm1.applications.ntop import bridge
+
+    # 1) R4-C-01: Type-strict JSON comparison (1.00 vs true MUST fail!) + single-source manifest->inline binding + restart recovery!
+    oj_num = b'{"outputs":[{"name":"Volumes_mm3","value":[1.00,2,3]}]}'
+    oj_bool = b'{"outputs":[{"name":"Volumes_mm3","value":[true,2,3]}]}'
+    assert len(oj_num) == len(oj_bool) == 55
+    buf_bool = io.BytesIO()
+    with zipfile.ZipFile(buf_bool, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        zf.writestr('output.json', oj_bool)
+    fake_job_bool = {
+        'job_id': '20261230T000000Z-12345678',
+        'state': 'completed',
+        'exit_code': 0,
+        'output_json': json.loads(oj_num),
+        'output_files': [{'name': 'output.json', 'bytes': len(oj_bool), 'sha256': hashlib.sha256(oj_bool).hexdigest()}],
+    }
+    with pytest.raises(RuntimeError, match='disagrees with inline'):
+        bridge._verify_artifact_zip_against_manifest(buf_bool.getvalue(), fake_job_bool, require_output_json=True)
+
+    # Server-side: mutating output.json between collect_manifest and _open_verified_output_file fails the job cleanly
+    # (never publishing mismatched inline vs manifest), and restart recovery refuses tampered output.json on disk!
+    tpl_dir = tmp_path / 'templates'
+    tpl_dir.mkdir()
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-r4')
+    tpl_sha = hashlib.sha256(b'tpl-r4').hexdigest()
+    helper = tmp_path / 'helper_r4.py'
+    mode_file = tmp_path / 'mode.txt'
+    mode_file.write_text('volumes', encoding='utf-8')
+    helper.write_text(
+        'import json, sys\n'
+        'from pathlib import Path\n'
+        'args = sys.argv[1:]\n'
+        'if "--version" in args:\n'
+        '    print("nTop 6.6.2"); sys.exit(0)\n'
+        'if "-t" in args:\n'
+        '    Path("input_template.json").write_text(json.dumps({"inputs":[{"name":"x"}]}), encoding="utf-8")\n'
+        '    Path("output_template.json").write_text(json.dumps({"outputs":[]}), encoding="utf-8")\n'
+        '    sys.exit(0)\n'
+        'out_j = Path(args[args.index("-o") + 1])\n'
+        'out_j.parent.mkdir(parents=True, exist_ok=True)\n'
+        f'mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()\n'
+        'if mode == "large_compact":\n'
+        '    out_j.write_bytes(b"{\\"series\\":[" + b",".join([b"1"]*200000) + b"]}")\n'
+        'else:\n'
+        f'    out_j.write_bytes({oj_num!r})\n'
+        'if "-s" in args: Path(args[-1]).write_bytes(b"new-notebook-A")\n',
+        encoding='utf-8',
+    )
+    token = 'r4-token-123456'
+    work_dir = tmp_path / 'work'
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(helper)],
+        templates_dir=tpl_dir,
+        work_dir=work_dir,
+        token=token,
+    )
+    srv = bridge._BridgeHTTPServer(('127.0.0.1', 0), rt)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f'http://127.0.0.1:{srv.server_port}'
+
+    def _raw_get(path: str) -> tuple[int, bytes]:
+        req = Request(base + path, headers={'Authorization': f'Bearer {token}'})
+        try:
+            resp = opener.open(req, timeout=10)
+        except HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, resp.read()
+
+    try:
+        # 1b) Mutating output.json to [true,2,3] right AFTER collect_manifest fails job (no inconsistent completion).
+        orig_collect = bridge.collect_manifest
+        mutated_once = {'done': False}
+
+        def _mutate_after_collect(directory):
+            manifest = orig_collect(directory)
+            if Path(directory).name == 'outputs' and not mutated_once['done']:
+                mutated_once['done'] = True
+                (Path(directory) / 'output.json').write_bytes(oj_bool)
+            return manifest
+
+        monkeypatch.setattr(bridge, 'collect_manifest', _mutate_after_collect)
+        rec_race = rt.submit_job(
+            template_name='t.ntop', inputs_payload={'inputs': []}, bundle_zip_bytes=b'',
+            save_notebook=True, build_artifact=True, expected_template_sha256=tpl_sha,
+            request_id=str(uuid.uuid4()),
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec_race.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        monkeypatch.setattr(bridge, 'collect_manifest', orig_collect)
+        assert rec_race.state == 'failed' and rec_race.output_files == [] and rec_race.output_json is None
+
+        # 2) Normal completed job with durable request_id + prebuilt artifact.zip for R4-C-02 & restart recovery.
+        req_id = str(uuid.uuid4())
+        rec_ok = rt.submit_job(
+            template_name='t.ntop', inputs_payload={'inputs': []}, bundle_zip_bytes=b'',
+            save_notebook=True, build_artifact=True, expected_template_sha256=tpl_sha,
+            request_id=req_id,
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec_ok.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert rec_ok.state == 'completed' and rec_ok.artifact_zip is not None
+
+        # R4-C-02a: Exclusive Windows handle on prebuilt artifact.zip -> status reports artifact_bytes=0,
+        # while /artifact rebuilds from verified outputs -> 200.
+        if sys.platform == 'win32':
+            k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            k32.CreateFileW.restype = ctypes.c_void_p
+            k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            excl = k32.CreateFileW(str(rec_ok.artifact_zip), 0x80000000, 0, None, 3, 0, None)
+            assert excl and excl != ctypes.c_void_p(-1).value
+            try:
+                st_j, body_j = _raw_get(f'/v1/jobs/{rec_ok.job_id}')
+                assert st_j == 200 and json.loads(body_j)['artifact_bytes'] == 0
+                st_a, _ = _raw_get(f'/v1/jobs/{rec_ok.job_id}/artifact')
+                assert st_a == 200
+            finally:
+                k32.CloseHandle(excl)
+
+        # R4-C-02b: Replacing prebuilt artifact.zip with an empty directory -> status reports 0, /artifact returns 404!
+        bak_zip = rec_ok.job_dir / 'artifact.zip.saved'
+        rec_ok.artifact_zip.rename(bak_zip)
+        rec_ok.artifact_zip.mkdir()
+        st_j, body_j = _raw_get(f'/v1/jobs/{rec_ok.job_id}')
+        assert st_j == 200 and json.loads(body_j)['artifact_bytes'] == 0
+        assert _raw_get(f'/v1/jobs/{rec_ok.job_id}/artifact')[0] == 404
+        rec_ok.artifact_zip.rmdir()
+        bak_zip.rename(rec_ok.artifact_zip)
+
+        # R4-C-03: 400 KB compact output.json stays well under 2 MiB status limit so fetch_remote_output_file succeeds!
+        mode_file.write_text('large_compact', encoding='utf-8')
+        rec_big = rt.submit_job(
+            template_name='t.ntop', inputs_payload={'inputs': []}, bundle_zip_bytes=b'',
+            save_notebook=True, build_artifact=False, expected_template_sha256=tpl_sha,
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec_big.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert rec_big.state == 'completed'
+        dl_small = bridge.fetch_remote_output_file(
+            base, token=token, job_id=rec_big.job_id, filename='t.ntop', dest_path=tmp_path / 'small_t.ntop'
+        )
+        assert dl_small.read_bytes() == b'new-notebook-A'
+
+        # R4-C-01 restart recovery: tamper outputs/output.json on disk, start fresh BridgeRuntime on same work_dir,
+        # lookup_request preserves request identity and sets output_json=None (never serves tampered 2.00!).
+        (rec_ok.job_dir / 'outputs' / 'output.json').write_bytes(oj_num.replace(b'1.00', b'2.00'))
+        rt_restart = bridge.BridgeRuntime(
+            ntopcl_exe=sys.executable,
+            extra_ntop_args=['-I', '-B', str(helper)],
+            templates_dir=tpl_dir,
+            work_dir=work_dir,
+            token=token,
+        )
+        try:
+            recovered = rt_restart.lookup_request(req_id)
+            assert recovered is not None and recovered.job_id == rec_ok.job_id
+            assert recovered.output_json is None
+        finally:
+            rt_restart.close()
+
+        # R4-C-04: Abnormal exit_code (7, False, None) and duplicate manifest entries rejected by BOTH client validators!
+        base_job = {
+            'job_id': rec_ok.job_id, 'state': 'completed', 'exit_code': 0,
+            'output_files': [{'name': 't.ntop', 'bytes': 14, 'sha256': hashlib.sha256(b'new-notebook-A').hexdigest()}],
+        }
+        for bad_exit in (7, False, None):
+            with pytest.raises(RuntimeError, match='invalid exit_code'):
+                bridge._validated_client_manifest({**base_job, 'exit_code': bad_exit})
+        dup_job = {
+            **base_job,
+            'output_files': [
+                base_job['output_files'][0],
+                {'name': 't.ntop', 'bytes': 14, 'sha256': '0' * 64},
+            ],
+        }
+        with pytest.raises(RuntimeError, match='Duplicate'):
+            bridge._validated_client_manifest(dup_job)
+
+        # R4-C-05: Pre-check rejects oversized ZIP entry BEFORE calling archive.open()!
+        big_member = b'Z' * 8192
+        z_big = io.BytesIO()
+        with zipfile.ZipFile(z_big, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('big.bin', big_member)
+        job_big = {
+            'job_id': '20261230T000000Z-abcdef01', 'state': 'completed', 'exit_code': 0,
+            'output_files': [{'name': 'big.bin', 'bytes': len(big_member), 'sha256': hashlib.sha256(big_member).hexdigest()}],
+        }
+        opened = {'count': 0}
+        orig_open = zipfile.ZipFile.open
+
+        def _spy_open(self, *a, **kw):
+            opened['count'] += 1
+            return orig_open(self, *a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(bridge, 'DEFAULT_MAX_UPLOAD_BYTES', 4096)
+            mp.setattr(zipfile.ZipFile, 'open', _spy_open)
+            with pytest.raises(ValueError, match='Invalid ZIP entry'):
+                bridge._verify_artifact_zip_against_manifest(z_big.getvalue(), job_big, max_uncompressed_bytes=4096)
+        assert opened['count'] == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+        rt.close()

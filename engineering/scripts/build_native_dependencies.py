@@ -137,6 +137,31 @@ def scipy_patch(cache: Path) -> Path:
     version = LOCK["sources"]["superlu"]["scipy-version"]
     return cache / "downloads" / f"scipy-{version}-superlu-changes.patch"
 
+def scipy_readme(cache: Path) -> Path:
+    version = LOCK["sources"]["superlu"]["scipy-version"]
+    return cache / "downloads" / f"scipy-{version}-superlu-README"
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+def verify_superlu_downloads(cache: Path) -> tuple[Path, Path]:
+    spec = LOCK["sources"]["superlu"]
+    patch = scipy_patch(cache)
+    readme = scipy_readme(cache)
+    for label, path, expected in (
+        ("SciPy SuperLU patch", patch, spec["scipy-patch-sha256"]),
+        ("SciPy SuperLU README", readme, spec["scipy-readme-sha256"]),
+    ):
+        if not path.is_file():
+            raise RuntimeError(f"Missing locked {label}: {path}; run fetch first")
+        actual = _file_sha256(path)
+        if actual != expected:
+            raise RuntimeError(
+                f"{label} SHA-256 mismatch for {path}: expected {expected}, got {actual}"
+            )
+    return patch, readme
+
 def _verify_checkout(cache: Path, source: Path, commit: str, log: Path, *,
                      superlu: bool = False, require_correction: bool = False) -> bool:
     build = cache / "build"
@@ -195,20 +220,28 @@ def _verify_checkout(cache: Path, source: Path, commit: str, log: Path, *,
             return False
         expected = pristine
         if superlu:
+            patch_path, _ = verify_superlu_downloads(cache)
             check("read-tree", "HEAD")
             files = LOCK["sources"]["superlu"]["scipy-patch-files"]
-            check("apply", "--cached", "-p6", *[f"--include={name}" for name in files], scipy_patch(cache).resolve())
+            check("apply", "--cached", "-p6", *[f"--include={name}" for name in files], patch_path.resolve())
             expected = check("write-tree").strip()
         check("diff-tree", "--no-renames", "--no-commit-id", "--name-status", "--exit-code", "-r", expected, actual)
         return superlu
 
-def verify_sources(cache: Path, *, models_only: bool = False) -> None:
+def verify_sources(cache: Path, *, models_only: bool = False, require_lu_correction: bool = False) -> None:
     for name, spec in LOCK["sources"].items():
         if models_only and name != "coolprop" and "cpm-name" not in spec:
             continue
         source = cache / "src" / spec["directory"]
         log = cache / "logs" / f"verify-source-{name}.log"
-        _verify_checkout(cache, source, spec["commit"], log, superlu=name == "superlu")
+        _verify_checkout(
+            cache,
+            source,
+            spec["commit"],
+            log,
+            superlu=name == "superlu",
+            require_correction=require_lu_correction and name == "superlu",
+        )
 
 def verify_lu_patch(cache: Path) -> None:
     spec = LOCK["sources"]["superlu"]
@@ -219,9 +252,7 @@ def apply_lu_patch(cache: Path) -> None:
     spec = LOCK["sources"]["superlu"]
     source = cache / "src" / spec["directory"]
     log = cache / "logs" / "patch-superlu.log"
-    patch = scipy_patch(cache)
-    if not patch.is_file():
-        raise RuntimeError("Missing locked SciPy correction; run fetch first")
+    patch, _ = verify_superlu_downloads(cache)
     if _verify_checkout(cache, source, spec["commit"], log, superlu=True):
         return
     command = ["git", "apply", "-p6", *[f"--include={name}" for name in spec["scipy-patch-files"]]]
@@ -274,11 +305,11 @@ def fetch(cache: Path, host: str) -> None:
     require_component(host, "all")
     for name in LOCK["sources"]:
         fetch_source(cache, name)
-    verify_sources(cache)
     superlu = LOCK["sources"]["superlu"]
     download(superlu["scipy-patch-url"], scipy_patch(cache))
-    download(superlu["scipy-readme-url"],
-             cache / "downloads" / f"scipy-{superlu['scipy-version']}-superlu-README")
+    download(superlu["scipy-readme-url"], scipy_readme(cache))
+    verify_superlu_downloads(cache)
+    verify_sources(cache)
     apply_lu_patch(cache)
     fetch_cmake(cache, host)
     fetch_nanobind(cache)
@@ -385,12 +416,16 @@ def build(cache: Path, host: str, python: Path, lock: Path, component: str) -> N
     if component in {"all", "coolprop"}:
         build_coolprop.build_archives(cache, host, python, cmake, LOCK, run,
                                       request_metadata=_request_build_metadata, record=_record_coolprop_build)
-    if component in {"all", "pilot", "preparation"}:
+    if component in {"all", "pilot", "solver", "preparation"}:
         generated = cache / "generated"
         run([python, "-m", "engineering.scripts.generate_native_model_coefficients", "--output",
              generated / "tpmshx/model_coefficients.hpp", "--df-output",
              generated / "tpmshx/preparation_df_data.hpp"], cache / "logs" / "generate-model-coefficients.log")
-        names = ("preparation",) if component == "preparation" else ("pilot", "preparation")
+        names = (
+            ("preparation",) if component == "preparation"
+            else ("pilot",) if component == "solver"
+            else ("pilot", "preparation")
+        )
         for build_name in names:
             role = "preparation" if build_name == "preparation" else "solver"
             library = coolprop_library(cache, host, role)
@@ -598,11 +633,12 @@ def verify(cache: Path, host: str, component: str = "all") -> None:
     geometry_only = component == "geometry"
     preparation_only = component == "preparation"
     result_only = component == "result"
+    solver_only = component == "solver"
     if not geometry_only and not result_only:
         if preparation_only:
             verify_sources(cache, models_only=True)
         else:
-            verify_sources(cache)
+            verify_sources(cache, require_lu_correction=True)
     build_name = component if component in {"geometry", "preparation", "result"} else "pilot"
     log = cache / "logs" / f"verify-{build_name}-{host}.log"
     version = run([cmake_path(cache, host), "--version"], log)
@@ -626,29 +662,30 @@ def verify(cache: Path, host: str, component: str = "all") -> None:
         if geometry_only:
             print(f"PASS: {host} locked CMake, geometry kernel smoke and system-only image", flush=True)
             return
-    preparation_dir = cache / "build" / f"preparation-{host}"
-    for caller in PREPARATION_CALLERS:
-        run([preparation_dir / f"{caller}{suffix}"], log)
-    prep_image = preparation_dir / image_name(host, "preparation")
-    probe = ("import importlib.util, json, sys; "
-             "spec = importlib.util.spec_from_file_location('_tm1_preparation', sys.argv[1]); "
-             "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
-             "status, msg, _, value = mod.property_backend(); "
-             "assert status == 0, msg; print(json.dumps(list(value)))")
-    backend_info = json.loads(run([sys.executable, "-c", probe, prep_image], log).strip())
-    spec = LOCK['sources']['coolprop']
-    if backend_info != [spec['version'], spec['commit']]:
-        raise RuntimeError('Preparation compiled CoolProp version/commit differs from the lock')
-    verify_model_exports(preparation_dir, host, 'preparation', log)
-    extension_build_record(cache, host, 'preparation')
-    if preparation_only:
-        print(f"PASS: {host} locked model inputs, preparation extension and independent callers", flush=True)
-        return
+    if not solver_only:
+        preparation_dir = cache / "build" / f"preparation-{host}"
+        for caller in PREPARATION_CALLERS:
+            run([preparation_dir / f"{caller}{suffix}"], log)
+        prep_image = preparation_dir / image_name(host, "preparation")
+        probe = ("import importlib.util, json, sys; "
+                 "spec = importlib.util.spec_from_file_location('_tm1_preparation', sys.argv[1]); "
+                 "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+                 "status, msg, _, value = mod.property_backend(); "
+                 "assert status == 0, msg; print(json.dumps(list(value)))")
+        backend_info = json.loads(run([sys.executable, "-c", probe, prep_image], log).strip())
+        spec = LOCK['sources']['coolprop']
+        if backend_info != [spec['version'], spec['commit']]:
+            raise RuntimeError('Preparation compiled CoolProp version/commit differs from the lock')
+        verify_model_exports(preparation_dir, host, 'preparation', log)
+        extension_build_record(cache, host, 'preparation')
+        if preparation_only:
+            print(f"PASS: {host} locked model inputs, preparation extension and independent callers", flush=True)
+            return
     verify_model_exports(build_dir, host, 'solver', log)
     extension_build_record(cache, host, 'solver')
-    for caller in ("conservative_energy_smoke", "simple_2d_smoke", "simple_3d_unit", "coupled_thermal_3d_unit"):
-        run([build_dir / f"{caller}{suffix}"], log)
-    print(f"PASS: {host} locked sources and core native smoke callers", flush=True)
+    ctest = cmake_path(cache, host).with_name("ctest.exe" if host == "windows-x64" else "ctest")
+    run([ctest, "--test-dir", build_dir, "-C", "Release", "--no-tests=error", "--output-on-failure"], log)
+    print(f"PASS: {host} locked sources and core native CTest suite", flush=True)
 
 def _recorded_image(record: Path, host: str, component: str) -> Path:
     data = json.loads(record.read_text(encoding="utf-8"))
@@ -662,12 +699,11 @@ def _recorded_image(record: Path, host: str, component: str) -> Path:
 
 def publish(cache: Path, host: str, python: Path, lock: Path, component: str = "all") -> Path:
     require_component(host, component)
-    selected_component = component if component in {"geometry", "preparation", "result"} else "all"
+    selected_component = component if component in {"solver", "geometry", "preparation", "result"} else "all"
     build(cache, host, python, lock, selected_component)
     verify(cache, host, selected_component)
     destination = ROOT / "native/lib" / host
-    libraries = ([(selected_component, selected_component + "-build.json")]
-                 if selected_component != "all" else PUBLISHED_LIBRARIES)
+    libraries = [entry for entry in PUBLISHED_LIBRARIES if selected_component in {"all", entry[0]}]
     log = cache / "logs" / f"publish-{host}.log"
     source_commit = None
     source_changes = None
@@ -792,8 +828,46 @@ def publish(cache: Path, host: str, python: Path, lock: Path, component: str = "
         print(f"Published verified library: {target}\nBuild record: {metadata}", flush=True)
     return selected[0][1]
 
-def verify_published(directory: Path, host: str, component: str, log: Path) -> None:
+def _load_strict_json_object(path: Path) -> dict:
+    def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
+    def _reject_constant(token: str) -> object:
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
+    data = json.loads(
+        path.read_text(encoding="utf-8"),
+        object_pairs_hook=_no_duplicate_keys,
+        parse_constant=_reject_constant,
+    )
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    return data
+
+def verify_published(
+    directory: Path,
+    host: str,
+    component: str,
+    log: Path,
+    *,
+    strict: bool = False,
+    expect_commit: str | None = None,
+) -> None:
+    if expect_commit is not None:
+        if not isinstance(expect_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", expect_commit):
+            raise ValueError(f"--expect-commit must be a 40-character lowercase hex SHA, got {expect_commit!r}")
+        strict = True
+    valid_components = {"all", *(kind for kind, _ in PUBLISHED_LIBRARIES)}
+    if component not in valid_components:
+        raise ValueError(f"Unsupported verify-published component: {component!r}")
     libraries = [(kind, record) for kind, record in PUBLISHED_LIBRARIES if component in {"all", kind}]
+    if not libraries:
+        raise ValueError(f"No published libraries selected for component {component!r}")
     print(f"Published directory: {directory}", flush=True)
     failures = []
     for kind, metadata_name in libraries:
@@ -801,37 +875,68 @@ def verify_published(directory: Path, host: str, component: str, log: Path) -> N
         metadata = directory / metadata_name
         print(f"{kind}: {library}", flush=True)
         record = None
+        record_error: str | None = None
         if not metadata.is_file():
-            print(f"  WARNING: build record missing ({metadata.name})", flush=True)
+            record_error = f"build record missing ({metadata.name})"
+            print(f"  {'FAIL' if strict else 'WARNING'}: {record_error}", flush=True)
         else:
             try:
-                record = json.loads(metadata.read_text(encoding="utf-8"))
-                if not isinstance(record, dict):
-                    raise ValueError("not a JSON object")
-                if not isinstance(record.get("source_changes"), (list, type(None))):
+                record = _load_strict_json_object(metadata)
+                if not strict and not isinstance(record.get("source_changes"), (list, type(None))):
                     raise ValueError("source_changes is not a list")
-            except ValueError as error:
+            except (OSError, UnicodeDecodeError, ValueError) as error:
                 record = None
-                print(f"  WARNING: build record unreadable ({metadata.name}: {error})", flush=True)
+                record_error = f"build record unreadable ({metadata.name}: {error})"
+                print(f"  {'FAIL' if strict else 'WARNING'}: {record_error}", flush=True)
+        component_failed = False
         if record is not None:
             changes = record.get("source_changes")
-            count = "unknown" if changes is None else len(changes)
+            count = "unknown" if changes is None else (len(changes) if isinstance(changes, list) else f"invalid({type(changes).__name__})")
             print(f"  build record: source_commit={record.get('source_commit')}, source_changes={count}",
                   flush=True)
-            if changes:
+            if not strict and changes:
                 print(f"  WARNING: dirty build; the source checkout had {len(changes)} tracked changes",
                       flush=True)
+        if strict:
+            strict_errors: list[str] = []
+            if record_error is not None:
+                strict_errors.append(record_error)
+            elif record is not None:
+                if record.get("component") != kind:
+                    strict_errors.append(f"component {record.get('component')!r} != {kind!r}")
+                if record.get("platform") != host:
+                    strict_errors.append(f"platform {record.get('platform')!r} != {host!r}")
+                commit = record.get("source_commit")
+                if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+                    strict_errors.append(f"invalid source_commit {commit!r}")
+                elif expect_commit is not None and commit != expect_commit:
+                    strict_errors.append(f"source_commit {commit} != expected {expect_commit}")
+                changes = record.get("source_changes")
+                if not isinstance(changes, list) or len(changes) != 0:
+                    strict_errors.append(f"source_changes must be empty list, got {changes!r}")
+                recorded_sha = record.get("sha256")
+                if not isinstance(recorded_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", recorded_sha):
+                    strict_errors.append(f"invalid sha256 {recorded_sha!r}")
+                elif library.is_file():
+                    actual_sha = _file_sha256(library)
+                    if actual_sha != recorded_sha:
+                        strict_errors.append(f"image sha256 {actual_sha} != build record {recorded_sha}")
+            if strict_errors:
+                component_failed = True
+                for err in strict_errors:
+                    print(f"  strict: FAIL: {err}", flush=True)
         if not library.is_file():
-            failures.append(kind)
+            component_failed = True
             print("  exports: FAIL: the published image is missing", flush=True)
-            continue
-        try:
-            verify_model_exports(directory, host, kind, log)
-        except RuntimeError as error:
+        else:
+            try:
+                verify_model_exports(directory, host, kind, log)
+                print("  exports: agree with the manifest", flush=True)
+            except RuntimeError as error:
+                component_failed = True
+                print(f"  exports: FAIL: {error}", flush=True)
+        if component_failed:
             failures.append(kind)
-            print(f"  exports: FAIL: {error}", flush=True)
-            continue
-        print("  exports: agree with the manifest", flush=True)
     if failures:
         raise RuntimeError(f"Published image check failed for: {', '.join(failures)}")
     print(f"PASS: {host} published images agree with the export manifests", flush=True)
@@ -842,14 +947,22 @@ def main() -> None:
                                            "verify-published"))
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache/native-deps")
     parser.add_argument("--python-lock", type=Path, default=ROOT / "engineering/requirements/base.txt")
-    parser.add_argument("--component", choices=("all", "coolprop", "pilot", "geometry", "preparation", "result"), default="all")
+    parser.add_argument("--component", choices=("all", "coolprop", "pilot", "solver", "geometry", "preparation", "result"), default="all")
     parser.add_argument("--directory", type=Path,
                         help="verify-published only: published image directory (default: this checkout's host directory)")
+    parser.add_argument("--strict", action="store_true",
+                        help="verify-published only: require clean, matching build records and image SHA-256")
+    parser.add_argument("--expect-commit", default=None,
+                        help="verify-published only: implies --strict and requires exact 40-char source_commit match")
     args = parser.parse_args()
     if args.directory is not None and args.action != "verify-published":
         parser.error("--directory applies only to verify-published")
+    if (args.strict or args.expect_commit is not None) and args.action != "verify-published":
+        parser.error("--strict and --expect-commit apply only to verify-published")
+    if args.expect_commit is not None and not re.fullmatch(r"[0-9a-f]{40}", args.expect_commit):
+        parser.error("--expect-commit must be a 40-character lowercase hexadecimal commit SHA")
     if args.action == "verify-published" and args.component in {"coolprop", "pilot"}:
-        parser.error("verify-published accepts --component all, geometry, preparation or result")
+        parser.error("verify-published accepts --component all, solver, geometry, preparation or result")
     python, host, cache = configured_python(), platform_name(), args.cache.resolve()
     if not cache.is_relative_to(ROOT / ".cache"):
         raise RuntimeError("Native dependency outputs must remain under this worktree's .cache/")
@@ -873,7 +986,8 @@ def main() -> None:
     elif args.action == "verify-published":
         directory = args.directory or ROOT / "native/lib" / host
         verify_published(directory.resolve(), host, args.component,
-                         cache / "logs" / f"verify-published-{host}.log")
+                         cache / "logs" / f"verify-published-{host}.log",
+                         strict=args.strict, expect_commit=args.expect_commit)
     else:
         check_environment(cache, python, args.python_lock.resolve())
         verify(cache, host, args.component)

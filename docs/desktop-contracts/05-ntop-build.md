@@ -154,6 +154,30 @@ profile rejects it. The v1 service needs a trusted TLS front end for HTTPS.
 
 1. Check `GET /health`, `GET /v1/templates` and the selected
    `GET /v1/templates/<name>/schema`. Reject case collisions and stale bytes.
+   `GET /health` returns an in-memory snapshot warmed at startup without
+   waiting on the nTop license lock or job persistence lock, and exposes
+   optional `busy` and `queue_depth` fields alongside the existing keys.
+   Anonymous `GET /health` never spawns engine subprocesses; if startup warmup
+   failed transiently (generation 0), an authenticated `GET /health` may run a
+   rate-limited, idle, cancellable recovery probe without blocking queued or
+   running work.
+   `GET /v1/templates/<name>/schema` serves content-verified cached schemas
+   keyed by verified engine identity (ordinary single-link files pinned
+   read-only during execution on Windows and launched via their handle-confirmed
+   canonical paths), template identity and freshly hashed template bytes; on a
+   cold miss while a build or recovery/schema probe holds the nTop license, it
+   returns `503 Service Unavailable` with `Retry-After: 1` and
+   `{"protocol":"tm1.ntop-remote/1","error":"busy"}` (mapped to
+   `engine_unavailable` by `remote_json` and `check_environment`). Recovery
+   backoff is shared across authenticated `GET /health` and schema probes.
+   Unverified engines (missing, hardlinked, symlinked, or failed startup warmup)
+   cannot cache schemas or accept new builds (`503 engine_unavailable`). If the
+   pinned engine changes on disk after startup, the runtime invalidates cached
+   versions and schemas and rejects new probes/builds until restarted. Both
+   `/v1/jobs/<id>/files/<name>` and `/v1/jobs/<id>/artifact` serve only
+   manifest-verified outputs of accepted runs (plus diagnostic `ntopcl.log` on
+   non-request CLI exits) and reject failed-identity, cancelled, or unverified
+   outputs.
 2. Write a private intent before `POST /v1/jobs`. Send the exact verified
    upload files plus `_bridge_inputs.json` in a ZIP. Bind the template name,
    expected SHA-256, stage and request ID. Save the notebook and disable the

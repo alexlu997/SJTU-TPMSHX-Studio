@@ -2,3 +2,5 @@
 *.sh text eol=lf
 src/tm1/applications/ntop/bridge.py text eol=lf
 engineering/scripts/ntop_remote.py text eol=lf
+desktop/fixtures/templates.json text eol=lf
+desktop/packaging/rust-licenses/*.txt text eol=lf

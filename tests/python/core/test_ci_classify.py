@@ -12,7 +12,6 @@ from engineering.scripts.ci_classify import (
     check_abi_parity,
     check_manifest_paths,
     check_markdown_links,
-    check_repo_hygiene,
     check_test_hygiene,
     check_version_parity,
     classify_paths,
@@ -104,21 +103,23 @@ def test_docs_only_triggers_no_heavy_lanes():
         'frontend': False,
         'rust': False,
         'linux_postprocess': False,
+        'integration': False,
     }
 
 
-def test_docs_plus_native_binding_routes_backend_and_linux_only():
+def test_docs_plus_native_binding_routes_backend_linux_rust_and_integration():
     flags = classify_paths(['docs/native-stages.md', 'native/bindings/geometry_module.cpp'])
     assert flags == {
         'backend': True,
         'worker_extra': False,
         'frontend': False,
-        'rust': False,
+        'rust': True,
         'linux_postprocess': True,
+        'integration': True,
     }
 
 
-def test_frontend_only_skips_backend_and_rust():
+def test_frontend_only_skips_backend_rust_and_integration():
     flags = classify_paths(['desktop/frontend/report/Compare.tsx', 'desktop/tests/charts.test.mjs'])
     assert flags == {
         'backend': False,
@@ -126,32 +127,35 @@ def test_frontend_only_skips_backend_and_rust():
         'frontend': True,
         'rust': False,
         'linux_postprocess': False,
+        'integration': False,
     }
 
 
-def test_rust_change_runs_rust_without_python_backend():
+def test_rust_change_runs_integration_without_linux_postprocess():
     flags = classify_paths(['desktop/src-tauri/src/harness/export.rs'])
     assert flags == {
-        'backend': False,
+        'backend': True,
         'worker_extra': False,
         'frontend': False,
         'rust': True,
         'linux_postprocess': False,
+        'integration': True,
     }
 
 
-def test_solver_change_runs_backend_and_linux_without_worker_extra_or_desktop():
+def test_solver_change_runs_backend_linux_and_desktop_integration_without_worker_extra():
     flags = classify_paths(['native/solver/drivers/full_2d.cpp', 'tests/cpp/result_stage_smoke.cpp'])
     assert flags == {
         'backend': True,
         'worker_extra': False,
         'frontend': False,
-        'rust': False,
+        'rust': True,
         'linux_postprocess': True,
+        'integration': True,
     }
 
 
-def test_worker_change_enables_worker_extra_and_rust_contract():
+def test_worker_change_enables_worker_extra_rust_and_integration():
     flags = classify_paths(['src/tm1/applications/worker/study_store.py'])
     assert flags == {
         'backend': True,
@@ -159,6 +163,7 @@ def test_worker_change_enables_worker_extra_and_rust_contract():
         'frontend': False,
         'rust': True,
         'linux_postprocess': True,
+        'integration': True,
     }
 
 
@@ -168,6 +173,24 @@ def test_shared_model_parameters_triggers_backend_linux_and_frontend():
     assert flags['linux_postprocess'] is True
     assert flags['frontend'] is True
     assert flags['rust'] is False
+    assert flags['integration'] is False
+
+
+def test_github_actions_and_desktop_python_tests_trigger_integration():
+    action_flags = classify_paths(['.github/actions/setup-msvc/action.yml'])
+    assert action_flags == {
+        'backend': True,
+        'worker_extra': False,
+        'frontend': True,
+        'rust': True,
+        'linux_postprocess': True,
+        'integration': True,
+    }
+    py_test_flags = classify_paths(['desktop/tests/ntop_build.py'])
+    assert py_test_flags['backend'] is True
+    assert py_test_flags['rust'] is True
+    assert py_test_flags['integration'] is True
+    assert py_test_flags['frontend'] is False
 
 
 def test_missing_base_or_unknown_path_fails_closed_to_all_lanes():
@@ -177,6 +200,7 @@ def test_missing_base_or_unknown_path_fails_closed_to_all_lanes():
         assert flags['linux_postprocess'] is True
         assert flags['frontend'] is True
         assert flags['rust'] is True
+        assert flags['integration'] is True
 
 
 def test_verify_junit_enforces_min_tests_and_zero_skips(tmp_path):
@@ -193,16 +217,6 @@ def test_verify_junit_enforces_min_tests_and_zero_skips(tmp_path):
     too_few.write_text('<testsuite tests="10" failures="0" errors="0" skipped="0"/>', encoding='utf-8')
     with pytest.raises(SystemExit):
         verify_junit(too_few, min_tests=1200)
-
-
-def test_check_repo_hygiene_passes_on_repository():
-    repo_root = Path(__file__).resolve().parents[3]
-    assert check_repo_hygiene(repo_root) == []
-    ver_line = (repo_root / 'src/tm1/_version.py').read_text(encoding='utf-8').strip()
-    ver = ver_line.split('=', 1)[1].strip().strip('"\'')
-    assert check_version_parity(repo_root, release_tag=f'v{ver}') == []
-    tag_issues = check_version_parity(repo_root, release_tag=f'v{ver}.99')
-    assert len(tag_issues) == 1 and 'release tag' in tag_issues[0]
 
 
 def test_check_test_hygiene_catches_unmarked_bo_and_postprocess_leak(tmp_path):
@@ -438,3 +452,37 @@ def test_shared_notebook_contract_routes_to_worker_and_packaging():
         assert flags['backend'] and flags['worker_extra'] and flags['rust']
     assert classify_paths(['engineering/scripts/generate_ntop_remote.py'])['backend']
     assert classify_paths(['desktop/tests/verify_kit.py'])['rust']
+
+
+def test_worker_protocol_react_files_route_to_integration_while_ui_only_skips():
+    for path in (
+        'desktop/frontend/bridge.ts',
+        'desktop/frontend/study/api.ts',
+        'desktop/frontend/study/projection.ts',
+        'desktop/frontend/study/NtopBuild.tsx',
+        'desktop/frontend/study/GeometryQuality.tsx',
+    ):
+        flags = classify_paths([path])
+        assert flags == {
+            'backend': True,
+            'worker_extra': False,
+            'frontend': True,
+            'rust': True,
+            'linux_postprocess': False,
+            'integration': True,
+        }, path
+
+    for ui_only in (
+        'desktop/frontend/styles/tokens.css',
+        'desktop/frontend/study/StudyWorkspace.tsx',
+        'desktop/tests/charts.test.mjs',
+    ):
+        flags = classify_paths([ui_only])
+        assert flags == {
+            'backend': False,
+            'worker_extra': False,
+            'frontend': True,
+            'rust': False,
+            'linux_postprocess': False,
+            'integration': False,
+        }, ui_only

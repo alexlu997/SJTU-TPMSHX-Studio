@@ -198,14 +198,15 @@ struct Kernel {
         const double ml = .5*(m.viscosity[c(i,j-1)]+m.viscosity[c(i,j)]);
         const double ua = .25*(u(i,j-1)+u(i+1,j-1)+u(i,j)+u(i+1,j));
         const double speed = std::sqrt(ua*ua+v(i,j)*v(i,j));
-        double cf = m.forchheimer[c(i,j)];
+        const double permeability = .5*(m.permeability[c(i,j-1)]+m.permeability[c(i,j)]);
+        double cf = .5*(m.forchheimer[c(i,j-1)]+m.forchheimer[c(i,j)]);
         if (anisotropy != 0. && speed > 1e-10) {
             const double ux2 = ua*ua, uy2 = v(i,j)*v(i,j);
             const double xi4 = 4.*ux2*uy2/(speed*speed*speed*speed);
             cf *= 1.+anisotropy*xi4;
         }
         const double volume = g.dx[i]*.5*(g.dy[j-1]+g.dy[j]);
-        const double drag = (speed < 1e-10 ? ml/m.permeability[c(i,j)] : ml/m.permeability[c(i,j)]+rl*cf*speed)*volume;
+        const double drag = (speed < 1e-10 ? ml/permeability : ml/permeability+rl*cf*speed)*volume;
         const double source = (s.pressure[c(i,j-1)]-s.pressure[c(i,j)])*g.dx[i];
         const double sou = sou_axis(v(std::max(i-2,0),j),v(std::max(i-1,0),j),v(i,j),v(std::min(i+1,nx-1),j),v(std::min(i+2,nx-1),j),
             i>1,i>0 && i<nx-1,i<nx-2,i>0 && i<nx-1,t.fw,t.fe,g.dx,i,false)

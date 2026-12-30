@@ -56,12 +56,14 @@ commit = "83a3c82b9e44c966ca2bc26991ffdb2bf63e1e2b"
 directory = "superlu-7.0.1"
 license = "BSD-3-Clause for compiled LU sources; MC64 is excluded"
 license-url = "https://raw.githubusercontent.com/xiaoyeli/superlu/83a3c82b9e44c966ca2bc26991ffdb2bf63e1e2b/License.txt"
-source-list = "native/solver/superlu-lu-only.cmake"
+source-list = "native/solver/linalg/superlu-lu-only.cmake"
 build-options = ["double-real LU only", "32-bit int_t", "macOS: system Accelerate NEWLAPACK LP64, USE_VENDOR_BLAS=1", "Windows: portable internal double CBLAS", "static PIC", "COLAMD", "no METIS", "no Fortran", "no examples/tests", "no MC64/ILU factorization paths", "SCIPY_FIX=1 for selected double-LU corrections"]
 scipy-version = "1.18.1"
 scipy-commit = "e4e854eaa8f18d807cd3496028e257e36caa93cc"
 scipy-patch-url = "https://raw.githubusercontent.com/scipy/scipy/e4e854eaa8f18d807cd3496028e257e36caa93cc/scipy/sparse/linalg/_dsolve/SuperLU/scipychanges.patch"
+scipy-patch-sha256 = "226d3f688c603de801893837fb88973123b766820fdba7ae67d854df3369fcee"
 scipy-readme-url = "https://raw.githubusercontent.com/scipy/scipy/e4e854eaa8f18d807cd3496028e257e36caa93cc/scipy/sparse/linalg/_dsolve/SuperLU/README.scipy"
+scipy-readme-sha256 = "eca05417b7deae60e152089490b64904d9200a58ca1f8162992776b9500c8d23"
 scipy-patch-files = ["SRC/dpanel_bmod.c", "SRC/dpivotL.c", "SRC/dsnode_bmod.c"]
 scipy-patch-exclusions = ["single/complex/ILU files: not compiled", "Python allocator and abort hooks: not imported", "Fortran symbol/header configuration: project selects system Accelerate LP64 or portable CBLAS", "METIS: not enabled"]
 macos-system-blas = "Accelerate framework, macOS >=13.3, dgemm/dgemv/dtrsm/dtrsv $NEWLAPACK LP64 symbols; already supplied by the operating system, no copied or downloaded binary"

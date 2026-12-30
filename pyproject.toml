@@ -63,10 +63,10 @@ testpaths = ["tests/python"]
 pythonpath = ["src"]
 addopts = ["--strict-markers"]
 markers = [
-    "slow: heavyweight real-solve test; excluded from the CI fast subset (-m \"not slow\")",
+    "slow: heavyweight real-solve or multi-scale geometry audit test; excluded from daily CI (-m \"not slow and not bo\")",
     "fast: cheap smoke subset (opt-in via -m fast)",
-    "heavy: call-duration >= 30s per census manifest (tests/python/_fast_tier_manifest.txt, conftest-applied); excluded by the development and CI subset",
     "bo: requires the optional locked BoTorch/PyTorch environment (selected via -m bo, excluded from base CI)",
+    "windows_only: exercises Windows file locking, Authenticode, or Win32 handle semantics (excluded on macOS)",
 ]
 
 [tool.mypy]

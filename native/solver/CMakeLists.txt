@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.31.8)
 project(tpmshx_dependency_pilot LANGUAGES C CXX)
+enable_testing()
 
 # Offline only. Downloading is a separate, explicit build-script operation.
 get_filename_component(TPMSHX_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
@@ -231,19 +232,74 @@ set_property(SOURCE
 
 add_executable(conservative_energy_smoke "${TPMSHX_ROOT}/tests/cpp/conservative_energy_smoke.cpp")
 target_link_libraries(conservative_energy_smoke PRIVATE tpmshx_energy)
+add_test(NAME conservative_energy_smoke COMMAND conservative_energy_smoke)
 
 add_executable(simple_2d_smoke "${TPMSHX_ROOT}/tests/cpp/simple_2d_smoke.cpp")
 target_link_libraries(simple_2d_smoke PRIVATE tpmshx_simple)
+add_test(NAME simple_2d_smoke COMMAND simple_2d_smoke)
 
 add_executable(simple_3d_unit "${TPMSHX_ROOT}/tests/cpp/simple_3d_unit.cpp")
 target_link_libraries(simple_3d_unit PRIVATE tpmshx_simple)
+add_test(NAME simple_3d_unit COMMAND simple_3d_unit)
+
+add_executable(simple_3d_axis_parity "${TPMSHX_ROOT}/tests/cpp/simple_3d_axis_parity.cpp")
+target_link_libraries(simple_3d_axis_parity PRIVATE tpmshx_simple)
+add_test(NAME simple_3d_axis_parity COMMAND simple_3d_axis_parity)
+
+# Dedicated TPMSHX_FORCE_SCALAR test target to cross-check AVX2 vs scalar parity.
+add_library(tpmshx_simd_kernels_scalar STATIC "${TPMSHX_ROOT}/native/solver/linalg/simd_kernels.cpp")
+target_include_directories(tpmshx_simd_kernels_scalar PUBLIC "${TPMSHX_ROOT}/native/solver")
+target_compile_definitions(tpmshx_simd_kernels_scalar PRIVATE TPMSHX_FORCE_SCALAR)
+target_compile_options(tpmshx_simd_kernels_scalar PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
+
+add_library(tpmshx_pressure_scalar STATIC "${TPMSHX_ROOT}/native/solver/flow/pressure_candidate.cpp"
+    "${TPMSHX_ROOT}/native/solver/linalg/classical_amg.cpp")
+if(APPLE)
+    target_sources(tpmshx_pressure_scalar PRIVATE "${TPMSHX_ROOT}/native/solver/linalg/classical_amg_svd_lp64.cpp")
+endif()
+target_include_directories(tpmshx_pressure_scalar PUBLIC "${TPMSHX_ROOT}/native/include" "${TPMSHX_ROOT}/native/solver")
+target_include_directories(tpmshx_pressure_scalar SYSTEM PRIVATE "${TPMSHX_NATIVE_DEPS_ROOT}/src/Eigen-5.0.1")
+target_compile_definitions(tpmshx_pressure_scalar PRIVATE EIGEN_MPL2_ONLY)
+target_link_libraries(tpmshx_pressure_scalar PUBLIC tpmshx_simd_kernels_scalar SuperLU::LU Threads::Threads)
+target_compile_options(tpmshx_pressure_scalar PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
+
+add_library(tpmshx_simple_scalar STATIC "${TPMSHX_ROOT}/native/solver/flow/simple_pressure.cpp"
+    "${TPMSHX_ROOT}/native/solver/flow/simple_convergence.cpp" "${TPMSHX_ROOT}/native/solver/flow/simple_2d.cpp"
+    "${TPMSHX_ROOT}/native/solver/flow/simple_3d.cpp")
+target_link_libraries(tpmshx_simple_scalar PUBLIC tpmshx_pressure_scalar)
+target_include_directories(tpmshx_simple_scalar PRIVATE "${TPMSHX_MODEL_INCLUDE_DIR}")
+target_include_directories(tpmshx_simple_scalar SYSTEM PRIVATE "${TPMSHX_NATIVE_DEPS_ROOT}/src/Eigen-5.0.1")
+target_compile_definitions(tpmshx_simple_scalar PRIVATE EIGEN_MPL2_ONLY)
+if(APPLE)
+    target_link_libraries(tpmshx_simple_scalar PUBLIC "-framework Accelerate")
+endif()
+target_compile_options(tpmshx_simple_scalar PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
+
+add_executable(simple_3d_axis_parity_scalar "${TPMSHX_ROOT}/tests/cpp/simple_3d_axis_parity.cpp")
+target_compile_definitions(simple_3d_axis_parity_scalar PRIVATE TPMSHX_EXPECT_SCALAR_ONLY)
+target_link_libraries(simple_3d_axis_parity_scalar PRIVATE tpmshx_simple_scalar)
+if(MSVC)
+    set_property(TARGET tpmshx_simple_scalar tpmshx_pressure_scalar
+        PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+endif()
+add_test(NAME simple_3d_axis_parity_scalar COMMAND simple_3d_axis_parity_scalar)
+add_test(
+    NAME simple_3d_avx2_vs_scalar
+    COMMAND "${CMAKE_COMMAND}"
+        "-DAVX2_EXE=$<TARGET_FILE:simple_3d_axis_parity>"
+        "-DSCALAR_EXE=$<TARGET_FILE:simple_3d_axis_parity_scalar>"
+        -P "${TPMSHX_ROOT}/tests/cpp/compare_parity_digests.cmake"
+)
 
 add_executable(coupled_thermal_3d_unit "${TPMSHX_ROOT}/tests/cpp/coupled_thermal_3d_unit.cpp")
 target_link_libraries(coupled_thermal_3d_unit PRIVATE tpmshx_model_h_3d tpmshx_enthalpy)
 target_include_directories(coupled_thermal_3d_unit SYSTEM PRIVATE "${TPMSHX_NATIVE_DEPS_ROOT}/src/Eigen-5.0.1")
 target_compile_definitions(coupled_thermal_3d_unit PRIVATE EIGEN_MPL2_ONLY)
+add_test(NAME coupled_thermal_3d_unit COMMAND coupled_thermal_3d_unit)
 
-list(APPEND warning_targets conservative_energy_smoke simple_2d_smoke simple_3d_unit coupled_thermal_3d_unit)
+list(APPEND warning_targets conservative_energy_smoke simple_2d_smoke simple_3d_unit
+    simple_3d_axis_parity simple_3d_axis_parity_scalar tpmshx_simd_kernels_scalar
+    tpmshx_pressure_scalar tpmshx_simple_scalar coupled_thermal_3d_unit)
 unset(TPMSHX_ENERGY_ROW_FP_OPTION)
 
 foreach(target IN LISTS warning_targets)

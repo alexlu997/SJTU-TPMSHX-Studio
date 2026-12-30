@@ -8,6 +8,7 @@ Windows workstation hosting nTop Automate (`ntopcl.exe`) without installing tm1.
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 import csv
 import ctypes as ct
@@ -117,20 +118,52 @@ def _canonical_json_sha256(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _hash_file_with_size(path: Path) -> tuple[int, str]:
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open('rb') as stream:
+        while chunk := stream.read(1 << 20):
+            total += len(chunk)
+            hasher.update(chunk)
+    return total, hasher.hexdigest()
+
+
+def _stable_template_identity(path: Path) -> tuple[tuple[int, int, int, int], int, float, str]:
+    for _ in range(2):
+        if not _ordinary(path):
+            raise ValueError('template_mismatch')
+        st1 = path.stat()
+        key1 = (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns)
+        nbytes, digest = _hash_file_with_size(path)
+        if not _ordinary(path):
+            raise ValueError('template_mismatch')
+        st2 = path.stat()
+        key2 = (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns)
+        if key1 == key2 and nbytes == st1.st_size:
+            return key1, nbytes, st1.st_mtime, digest
+    raise ValueError('template_mismatch')
+
+
 def _list_templates(templates_dir: Path) -> list[dict[str, Any]]:
     root = templates_dir.resolve()
     if not root.is_dir():
         return []
     rows: list[dict[str, Any]] = []
     for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if _ordinary(entry) and _is_safe_filename(entry.name, suffix='.ntop'):
-            stat = entry.stat()
-            rows.append({
-                'name': entry.name,
-                'bytes': stat.st_size,
-                'sha256': _sha256_file(entry),
-                'mtime_utc': datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-            })
+        if not _is_safe_filename(entry.name, suffix='.ntop'):
+            continue
+        try:
+            if not _ordinary(entry):
+                continue
+            _, nbytes, mtime, digest = _stable_template_identity(entry)
+        except (FileNotFoundError, ValueError):
+            continue
+        rows.append({
+            'name': entry.name,
+            'bytes': nbytes,
+            'sha256': digest,
+            'mtime_utc': datetime.fromtimestamp(mtime, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        })
     return rows
 
 
@@ -169,6 +202,146 @@ def _zip_directory(source_dir: Path) -> bytes:
         for path in sorted(root.rglob('*')):
             if path.is_file():
                 archive.write(path, arcname=path.relative_to(root).as_posix())
+    return buf.getvalue()
+
+
+@contextmanager
+def _open_verified_output_file(path: Path, *, expected_bytes: int, expected_sha256: str):
+    """Open an output file under read-only pinning, verify size + SHA-256, and yield chunked bytes from the same handle."""
+    if type(expected_bytes) is not int or expected_bytes < 0 or not _is_sha256_hex(expected_sha256):
+        raise ValueError('output_invalid')
+    if sys.platform == 'win32':
+        kernel = ct.WinDLL('kernel32', use_last_error=True)
+        create = kernel.CreateFileW
+        create.restype = ct.c_void_p
+        create.argtypes = [ct.c_wchar_p, ct.c_uint32, ct.c_uint32, ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.c_void_p]
+        close = kernel.CloseHandle
+        close.restype = ct.c_uint32
+        close.argtypes = [ct.c_void_p]
+        get_info = kernel.GetFileInformationByHandle
+        get_info.restype = ct.c_uint32
+        get_info.argtypes = [ct.c_void_p, ct.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+        read_file = kernel.ReadFile
+        read_file.restype = ct.c_uint32
+        read_file.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.POINTER(ct.c_uint32), ct.c_void_p]
+        set_ptr = kernel.SetFilePointerEx
+        set_ptr.restype = ct.c_uint32
+        set_ptr.argtypes = [ct.c_void_p, ct.c_int64, ct.POINTER(ct.c_int64), ct.c_uint32]
+
+        # FILE_SHARE_READ excludes write, delete, rename, and replace for the full verification + stream window.
+        handle = create(str(path), 0x80000000, 0x00000001, None, 3, 0x00200000, None)
+        if not handle or handle == ct.c_void_p(-1).value:
+            err = ct.get_last_error()
+            if err in (2, 3):
+                raise FileNotFoundError(err, 'not found', str(path))
+            # Distinguish explicit non-ordinary objects (directories/symlinks/reparse/hardlinks)
+            # from transient sharing/permission errors on an ordinary file.
+            try:
+                lst = path.lstat()
+            except FileNotFoundError:
+                raise FileNotFoundError(err, 'not found', str(path)) from None
+            except OSError:
+                raise OSError(err, 'cannot open file', str(path)) from None
+            reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+            if (
+                (getattr(lst, 'st_file_attributes', 0) & reparse_flag)
+                or stat.S_ISLNK(lst.st_mode)
+                or not stat.S_ISREG(lst.st_mode)
+                or lst.st_nlink != 1
+            ):
+                raise ValueError('output_invalid')
+            raise OSError(err, 'cannot open file', str(path))
+        try:
+            info = _BY_HANDLE_FILE_INFORMATION()
+            if not get_info(handle, ct.byref(info)):
+                raise OSError(ct.get_last_error(), 'stat failed', str(path))
+            if (info.dwFileAttributes & (0x10 | 0x400)) or info.nNumberOfLinks != 1:
+                raise ValueError('output_invalid')
+            actual_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+            if actual_size != expected_bytes:
+                raise ValueError('output_invalid')
+            hasher = hashlib.sha256()
+            chunk_buf = ct.create_string_buffer(1 << 20)
+            nread = ct.c_uint32(0)
+            total = 0
+            while True:
+                if not read_file(handle, chunk_buf, len(chunk_buf), ct.byref(nread), None):
+                    raise OSError(ct.get_last_error(), 'read failed', str(path))
+                if nread.value == 0:
+                    break
+                hasher.update(memoryview(chunk_buf)[:nread.value])
+                total += nread.value
+            if total != expected_bytes or not hmac.compare_digest(hasher.hexdigest(), expected_sha256):
+                raise ValueError('output_invalid')
+            if not set_ptr(handle, 0, None, 0):
+                raise OSError(ct.get_last_error(), 'seek failed', str(path))
+
+            def _iter_win_chunks():
+                sent = 0
+                while True:
+                    if not read_file(handle, chunk_buf, len(chunk_buf), ct.byref(nread), None):
+                        raise OSError(ct.get_last_error(), 'read failed', str(path))
+                    if nread.value == 0:
+                        break
+                    sent += nread.value
+                    yield bytes(memoryview(chunk_buf)[:nread.value])
+                if sent != expected_bytes:
+                    raise OSError('short read while streaming verified output')
+
+            yield _iter_win_chunks()
+        finally:
+            close(handle)
+        return
+
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != expected_bytes:
+            raise ValueError('output_invalid')
+        hasher = hashlib.sha256()
+        total = 0
+        while chunk := os.read(fd, 1 << 20):
+            total += len(chunk)
+            hasher.update(chunk)
+        if total != expected_bytes or not hmac.compare_digest(hasher.hexdigest(), expected_sha256):
+            raise ValueError('output_invalid')
+        os.lseek(fd, 0, os.SEEK_SET)
+
+        def _iter_posix_chunks():
+            sent = 0
+            while chunk := os.read(fd, 1 << 20):
+                sent += len(chunk)
+                yield chunk
+            if sent != expected_bytes:
+                raise OSError('short read while streaming verified output')
+
+        yield _iter_posix_chunks()
+    finally:
+        os.close(fd)
+
+
+def _zip_verified_manifest(outputs_dir: Path, manifest: list[dict[str, Any]]) -> bytes:
+    if not manifest:
+        raise FileNotFoundError('No deliverable output files')
+    root = outputs_dir.resolve()
+    if not _ordinary(root, directory=True):
+        raise ValueError('output_invalid')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        for item in manifest:
+            name = item.get('name')
+            expected_bytes = item.get('bytes')
+            expected_sha = item.get('sha256')
+            if (not isinstance(name, str) or not _is_safe_filename(name)
+                    or type(expected_bytes) is not int or expected_bytes < 0
+                    or not isinstance(expected_sha, str) or not _is_sha256_hex(expected_sha)):
+                raise ValueError('output_invalid')
+            candidate = root / name
+            with _open_verified_output_file(
+                candidate, expected_bytes=expected_bytes, expected_sha256=expected_sha
+            ) as chunks:
+                raw = b''.join(chunks)
+            archive.writestr(name, raw)
     return buf.getvalue()
 
 
@@ -529,7 +702,7 @@ def collect_manifest(directory):
 
 
 def execute_notebook(argv, job_dir, template_name, template_sha256, *, save_notebook=True,
-                     timeout_s=DEFAULT_TIMEOUT_S, cancel=None):
+                     timeout_s=DEFAULT_TIMEOUT_S, cancel=None, before_launch=None, after_launch=None):
     """Run a private snapshot. The input document and output directory must be fresh."""
     checkpoint(cancel)
     outputs = job_dir / 'outputs'
@@ -545,8 +718,12 @@ def execute_notebook(argv, job_dir, template_name, template_sha256, *, save_note
     cmd = [*argv, '-v', '2', '-j', job_dir / 'input.json', '-o', outputs / 'output.json']
     if save_notebook:
         cmd.append('-s')
+    if before_launch is not None:
+        before_launch()
     code, out, err = _run_process([*cmd, notebook], job_dir, timeout_s=timeout_s, cancel=cancel)
     checkpoint(cancel)
+    if after_launch is not None:
+        after_launch()
     if not code and save_notebook and (
             not _ordinary(notebook) or not notebook.stat().st_size or _sha256_file(notebook) == template_sha256):
         raise ValueError('output_invalid')
@@ -568,6 +745,8 @@ class JobRecord:
     template_sha256: str = ''
     build_artifact: bool = True
     artifact_zip: Path | None = None
+    artifact_bytes: int = 0
+    artifact_sha256: str = ''
     output_files: list[dict[str, Any]] = field(default_factory=list)
     output_json: Any = None
     log_tail: str = ''
@@ -576,8 +755,14 @@ class JobRecord:
     manifest_digest: str = ''
 
     def public_view(self) -> dict[str, Any]:
-        outputs_dir = self.job_dir / 'outputs'
-        has_zip = bool(self.artifact_zip and self.artifact_zip.is_file())
+        deliverable = _deliverable_manifest(self)
+        zip_size = _safe_ordinary_size(self.artifact_zip) if deliverable else None
+        has_zip = (
+            zip_size is not None
+            and self.artifact_bytes > 0
+            and bool(self.artifact_sha256)
+            and zip_size == self.artifact_bytes
+        )
         return {
             'protocol': PROTOCOL_VERSION,
             'job_id': self.job_id,
@@ -591,12 +776,63 @@ class JobRecord:
             'finished_utc': self.finished_utc,
             'exit_code': self.exit_code,
             'error': self.error,
-            'artifact_ready': has_zip or (self.state in ('completed', 'failed', 'cancelled') and outputs_dir.is_dir()),
-            'artifact_bytes': self.artifact_zip.stat().st_size if has_zip and self.artifact_zip else 0,
+            'artifact_ready': bool(deliverable),
+            'artifact_bytes': zip_size if has_zip else 0,
             'output_files': list(self.output_files),
             'output_json': self.output_json,
             'log_tail': self.log_tail,
         }
+
+
+def _safe_ordinary_size(path: Path | None) -> int | None:
+    """Return size of an ordinary single-link file only if a lightweight non-blocking read-open succeeds."""
+    if path is None:
+        return None
+    if sys.platform == 'win32':
+        kernel = ct.WinDLL('kernel32', use_last_error=True)
+        create = kernel.CreateFileW
+        create.restype = ct.c_void_p
+        create.argtypes = [ct.c_wchar_p, ct.c_uint32, ct.c_uint32, ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.c_void_p]
+        close = kernel.CloseHandle
+        close.restype = ct.c_uint32
+        close.argtypes = [ct.c_void_p]
+        get_info = kernel.GetFileInformationByHandle
+        get_info.restype = ct.c_uint32
+        get_info.argtypes = [ct.c_void_p, ct.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+        handle = create(str(path), 0x80000000, 0x00000001, None, 3, 0x00200000, None)
+        if not handle or handle == ct.c_void_p(-1).value:
+            return None
+        try:
+            info = _BY_HANDLE_FILE_INFORMATION()
+            if not get_info(handle, ct.byref(info)):
+                return None
+            if (info.dwFileAttributes & (0x10 | 0x400)) or info.nNumberOfLinks != 1:
+                return None
+            return (info.nFileSizeHigh << 32) | info.nFileSizeLow
+        finally:
+            close(handle)
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        return st.st_size
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _deliverable_manifest(rec: JobRecord) -> list[dict[str, Any]]:
+    if rec.state == 'completed' and rec.exit_code == 0 and rec.output_files:
+        return list(rec.output_files)
+    if (rec.state == 'failed' and type(rec.exit_code) is int and rec.exit_code != 0
+            and not rec.request_id and rec.output_files):
+        return [m for m in rec.output_files if m.get('name') == 'ntopcl.log']
+    return []
 
 
 def request_digest(manifest, inputs, stage, template, digest, save=True, artifact=False):
@@ -608,7 +844,229 @@ class RequestConflict(ValueError):
     pass
 
 
+class SchemaBusy(RuntimeError):
+    pass
+
+
+class EngineUnavailable(RuntimeError):
+    pass
+
+
+class _EngineIdentityError(RuntimeError):
+    pass
+
+
 _JOB_ID = re.compile(r'[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}')
+_SCHEMA_CACHE_MAX_ENTRIES = 32
+_SCHEMA_CACHE_MAX_BYTES = 4 << 20
+_WARMUP_BACKOFF_S = (1.0, 2.0, 5.0)
+
+
+class _FILETIME(ct.Structure):
+    _fields_ = [('dwLowDateTime', ct.c_uint32), ('dwHighDateTime', ct.c_uint32)]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ct.Structure):
+    _fields_ = [
+        ('dwFileAttributes', ct.c_uint32),
+        ('ftCreationTime', _FILETIME),
+        ('ftLastAccessTime', _FILETIME),
+        ('ftLastWriteTime', _FILETIME),
+        ('dwVolumeSerialNumber', ct.c_uint32),
+        ('nFileSizeHigh', ct.c_uint32),
+        ('nFileSizeLow', ct.c_uint32),
+        ('nNumberOfLinks', ct.c_uint32),
+        ('nFileIndexHigh', ct.c_uint32),
+        ('nFileIndexLow', ct.c_uint32),
+    ]
+
+
+def _win_final_path_to_launch_str(final_path: str) -> str:
+    if final_path.startswith('\\\\?\\UNC\\'):
+        plain = '\\\\' + final_path[8:]
+    elif final_path.startswith('\\\\?\\'):
+        plain = final_path[4:]
+    else:
+        plain = final_path
+    p = Path(plain)
+    if not p.is_absolute():
+        raise _EngineIdentityError('engine_unverifiable')
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+    for part in (*reversed(p.parents), p):
+        if part == part.parent:
+            continue
+        try:
+            info = part.lstat()
+        except OSError:
+            raise _EngineIdentityError('engine_unverifiable') from None
+        if (getattr(info, 'st_file_attributes', 0) & reparse_flag) or stat.S_ISLNK(info.st_mode):
+            raise _EngineIdentityError('engine_unverifiable')
+    return final_path if len(plain) >= 248 and final_path.startswith('\\\\?\\') else plain
+
+
+def _win_pin_and_identify_file(path: Path, stack: ExitStack) -> tuple[tuple[str, tuple[int, int, int, int], str], str]:
+    kernel = ct.WinDLL('kernel32')
+    create = kernel.CreateFileW
+    create.restype = ct.c_void_p
+    create.argtypes = [ct.c_wchar_p, ct.c_uint32, ct.c_uint32, ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.c_void_p]
+    close = kernel.CloseHandle
+    close.restype = ct.c_uint32
+    close.argtypes = [ct.c_void_p]
+    get_info = kernel.GetFileInformationByHandle
+    get_info.restype = ct.c_uint32
+    get_info.argtypes = [ct.c_void_p, ct.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    get_final = kernel.GetFinalPathNameByHandleW
+    get_final.restype = ct.c_uint32
+    get_final.argtypes = [ct.c_void_p, ct.c_wchar_p, ct.c_uint32, ct.c_uint32]
+    read_file = kernel.ReadFile
+    read_file.restype = ct.c_uint32
+    read_file.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.POINTER(ct.c_uint32), ct.c_void_p]
+
+    # Hold a non-inheritable FILE_SHARE_READ handle (excludes write, delete, rename/replace).
+    handle = create(str(path), 0x80000000, 0x00000001, None, 3, 0x00200000, None)
+    if not handle or handle == ct.c_void_p(-1).value:
+        raise _EngineIdentityError('engine_unverifiable')
+    stack.callback(close, handle)
+
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not get_info(handle, ct.byref(info)):
+        raise _EngineIdentityError('engine_unverifiable')
+    if (info.dwFileAttributes & (0x10 | 0x400)) or info.nNumberOfLinks != 1:
+        raise _EngineIdentityError('engine_unverifiable')
+
+    name_buf = ct.create_unicode_buffer(32768)
+    nchars = get_final(handle, name_buf, len(name_buf), 0)
+    if not (0 < nchars < len(name_buf)):
+        raise _EngineIdentityError('engine_unverifiable')
+    launch_str = _win_final_path_to_launch_str(name_buf.value)
+
+    expected_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+    hasher = hashlib.sha256()
+    chunk_buf = ct.create_string_buffer(1 << 20)
+    nread = ct.c_uint32(0)
+    total = 0
+    while True:
+        if not read_file(handle, chunk_buf, len(chunk_buf), ct.byref(nread), None):
+            raise _EngineIdentityError('engine_unverifiable')
+        if nread.value == 0:
+            break
+        hasher.update(memoryview(chunk_buf)[:nread.value])
+        total += nread.value
+    if total != expected_size:
+        raise _EngineIdentityError('engine_unverifiable')
+
+    file_index = (info.nFileIndexHigh << 32) | info.nFileIndexLow
+    mtime_ft = (info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime
+    ident = (name_buf.value, (info.dwVolumeSerialNumber, file_index, expected_size, mtime_ft), hasher.hexdigest())
+    return ident, launch_str
+
+
+def _posix_pin_and_identify_file(
+    path: Path, stack: ExitStack, *, follow_symlink: bool = False
+) -> tuple[tuple[str, tuple[int, int, int, int], str], str]:
+    target = path.resolve() if follow_symlink else path
+    flags = os.O_RDONLY | (0 if follow_symlink else getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        fd = os.open(target, flags)
+    except OSError:
+        raise _EngineIdentityError('engine_unverifiable') from None
+    stack.callback(os.close, fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise _EngineIdentityError('engine_unverifiable')
+        resolved = target.resolve(strict=True)
+        lst = os.lstat(resolved)
+        if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino) or not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
+            raise _EngineIdentityError('engine_unverifiable')
+        hasher = hashlib.sha256()
+        total = 0
+        while chunk := os.read(fd, 1 << 20):
+            total += len(chunk)
+            hasher.update(chunk)
+        if total != st.st_size:
+            raise _EngineIdentityError('engine_unverifiable')
+        ident = (str(resolved), (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), hasher.hexdigest())
+        return ident, str(resolved)
+    except OSError:
+        raise _EngineIdentityError('engine_unverifiable') from None
+
+
+def _normalize_extra_args(extra_args: list[str]) -> tuple[tuple[str, str], ...]:
+    """Classify and freeze file-like extra args as absolute paths once at runtime startup."""
+    specs: list[tuple[str, str]] = []
+    for raw in extra_args:
+        arg = str(raw)
+        if not arg:
+            specs.append(('arg', arg))
+            continue
+        try:
+            Path(arg).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            if any(ch in arg for ch in ('/', '\\', ':')) or arg in ('.', '..'):
+                specs.append(('file', os.path.abspath(arg)))
+            else:
+                specs.append(('arg', arg))
+        except OSError:
+            specs.append(('unverifiable', arg))
+        else:
+            specs.append(('file', os.path.abspath(arg)))
+    return tuple(specs)
+
+
+@contextmanager
+def _pin_engine_files(ntopcl_exe: str, extra_arg_specs: tuple[tuple[str, str], ...]):
+    """Pin the executable and all file-like extra arguments and yield (identity, pinned_argv)."""
+    resolved_exe = shutil.which(ntopcl_exe) or ntopcl_exe
+    exe_path = Path(resolved_exe)
+    with ExitStack() as stack:
+        if sys.platform == 'win32':
+            exe_id, exe_launch = _win_pin_and_identify_file(exe_path, stack)
+        else:
+            exe_id, exe_launch = _posix_pin_and_identify_file(exe_path, stack, follow_symlink=True)
+        arg_ids = []
+        pinned_argv = [exe_launch]
+        for kind, val in extra_arg_specs:
+            if kind == 'unverifiable':
+                raise _EngineIdentityError('engine_unverifiable')
+            if kind == 'file':
+                arg_path = Path(val)
+                if sys.platform == 'win32':
+                    fid, launch_val = _win_pin_and_identify_file(arg_path, stack)
+                else:
+                    fid, launch_val = _posix_pin_and_identify_file(arg_path, stack, follow_symlink=False)
+                arg_ids.append(('file', val, fid))
+                pinned_argv.append(launch_val)
+            else:
+                arg_ids.append(('arg', val))
+                pinned_argv.append(val)
+        yield (exe_id, tuple(arg_ids)), pinned_argv
+
+
+def _probe_engine_identity(ntopcl_exe: str, extra_arg_specs: tuple[tuple[str, str], ...]) -> tuple | None:
+    try:
+        with _pin_engine_files(ntopcl_exe, extra_arg_specs) as (identity, _):
+            return identity
+    except (_EngineIdentityError, OSError):
+        return None
+
+
+def _valid_schema_payload(result: dict[str, Any]) -> bool:
+    in_tpl = result.get('input_template')
+    out_tpl = result.get('output_template')
+    if not isinstance(in_tpl, dict) or not isinstance(in_tpl.get('inputs'), list):
+        return False
+    for entry in in_tpl['inputs']:
+        if not isinstance(entry, dict) or not isinstance(entry.get('name'), str) or not entry['name'].strip():
+            return False
+    if isinstance(out_tpl, dict):
+        outputs = out_tpl.get('outputs')
+        if not isinstance(outputs, list):
+            return False
+        return all(isinstance(item, dict) for item in outputs)
+    if isinstance(out_tpl, list):
+        return all(isinstance(item, dict) for item in out_tpl)
+    return False
 
 
 class BridgeRuntime:
@@ -627,7 +1085,8 @@ class BridgeRuntime:
         extra_ntop_args: list[str] | None = None,
     ) -> None:
         _check_token(token)
-        self.ntopcl_exe = shutil.which(ntopcl_exe) or ntopcl_exe
+        resolved_exe = shutil.which(ntopcl_exe) or ntopcl_exe
+        self.ntopcl_exe = os.path.abspath(resolved_exe)
         self.templates_dir = templates_dir.resolve()
         self.work_dir = work_dir.resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -635,21 +1094,285 @@ class BridgeRuntime:
         self.timeout_s = max(10, int(timeout_s))
         self.max_upload_bytes = max(1 << 20, int(max_upload_bytes))
         self.keep_jobs = max(1, int(keep_jobs))
-        self.extra_ntop_args = list(extra_ntop_args or [])
+        self._extra_arg_specs = _normalize_extra_args(list(extra_ntop_args or []))
+        self.extra_ntop_args = [val for _, val in self._extra_arg_specs]
         self._lock = threading.Lock()
         self._ntop_lock = threading.Lock()
+        self._health_lock = threading.Lock()
+        self._schema_lock = threading.Lock()
+        self._probes_cv = threading.Condition(self._schema_lock)
+        self._closed = threading.Event()
+        self._active_probes = 0
         self._jobs: dict[str, JobRecord] = {}
         self._order: list[str] = []
         self._queue: queue.Queue[str | None] = queue.Queue()
+        self._engine_busy = False
+        self._engine_generation = 0
+        self._pinned_engine_identity: tuple | None = None
+        self._engine_invalidated = False
+        self._warmup_failures = 0
+        self._next_warmup_at = 0.0
+        self._schema_cache: OrderedDict[str, tuple[tuple, bytes]] = OrderedDict()
+        self._schema_cache_bytes = 0
+        self._health_snapshot: dict[str, Any] = {
+            'ntopcl_version': 'unavailable',
+            'templates_count': self._count_templates_fast(),
+            'busy': False,
+            'queue_depth': 0,
+            'jobs': {'queued': 0, 'running': 0, 'completed': 0, 'failed': 0, 'cancelled': 0},
+        }
+        self._warmup_engine_version(initial=True)
         self._worker = threading.Thread(target=self._run_loop, name='ntop-bridge-worker', daemon=True)
         self._worker.start()
 
+    def _count_templates_fast(self) -> int:
+        if not self.templates_dir.is_dir():
+            return 0
+        count = 0
+        try:
+            for path in self.templates_dir.iterdir():
+                if _is_safe_filename(path.name, suffix='.ntop') and _ordinary(path):
+                    count += 1
+        except OSError:
+            return 0
+        return count
+
+    def _warmup_engine_version(self, *, initial: bool = False, cancel=None) -> str:
+        def _cancelled() -> bool:
+            return self._closed.is_set() or (bool(cancel()) if cancel else False)
+
+        if _cancelled():
+            return 'unavailable'
+        if not initial:
+            with self._probes_cv:
+                if self._closed.is_set():
+                    return 'unavailable'
+                self._active_probes += 1
+        try:
+            if initial:
+                if not self._ntop_lock.acquire(blocking=True):
+                    return 'busy'
+            else:
+                if self._has_queued_or_running_jobs() or not self._ntop_lock.acquire(blocking=False):
+                    return 'busy'
+            try:
+                with self._schema_lock:
+                    if self._engine_invalidated or self._closed.is_set():
+                        return 'unavailable'
+                    if self._pinned_engine_identity is not None and self._engine_generation >= 1:
+                        return 'ok'
+                    if not initial and time.monotonic() < self._next_warmup_at:
+                        return 'unavailable'
+                self._set_engine_busy(True)
+                try:
+                    with _pin_engine_files(self.ntopcl_exe, self._extra_arg_specs) as (pre_id, pinned_argv):
+                        version = engine_version(
+                            pinned_argv,
+                            self.work_dir,
+                            cancel=_cancelled,
+                        )
+                        post_id = _probe_engine_identity(self.ntopcl_exe, self._extra_arg_specs)
+                except (_EngineIdentityError, OSError, RuntimeError, ValueError, Cancelled):
+                    version = 'unavailable'
+                    pre_id = None
+                    post_id = None
+                if (
+                    version
+                    and version != 'unavailable'
+                    and pre_id is not None
+                    and post_id == pre_id
+                    and not _cancelled()
+                ):
+                    with self._schema_lock:
+                        if self._engine_invalidated or self._closed.is_set():
+                            return 'unavailable'
+                        self._pinned_engine_identity = post_id
+                        self._engine_generation = max(1, self._engine_generation + 1)
+                        self._warmup_failures = 0
+                        self._next_warmup_at = 0.0
+                    with self._health_lock:
+                        self._health_snapshot = {**self._health_snapshot, 'ntopcl_version': version}
+                    return 'ok'
+                with self._schema_lock:
+                    if not initial:
+                        delay = _WARMUP_BACKOFF_S[min(self._warmup_failures, len(_WARMUP_BACKOFF_S) - 1)]
+                        self._warmup_failures += 1
+                        self._next_warmup_at = time.monotonic() + delay
+                with self._health_lock:
+                    self._health_snapshot = {**self._health_snapshot, 'ntopcl_version': 'unavailable'}
+                return 'unavailable'
+            finally:
+                self._set_engine_busy(False)
+                self._ntop_lock.release()
+        finally:
+            if not initial:
+                with self._probes_cv:
+                    self._active_probes -= 1
+                    self._probes_cv.notify_all()
+
+    def _set_engine_busy(self, busy: bool) -> None:
+        with self._health_lock:
+            self._engine_busy = bool(busy)
+            jobs = self._health_snapshot['jobs']
+            self._health_snapshot = {
+                **self._health_snapshot,
+                'busy': bool(self._engine_busy or jobs['running'] > 0 or jobs['queued'] > 0),
+            }
+
+    def _sync_health_locked(self) -> None:
+        states = {'queued': 0, 'running': 0, 'completed': 0, 'failed': 0, 'cancelled': 0}
+        for rec in self._jobs.values():
+            if rec.state in states:
+                states[rec.state] += 1
+        with self._health_lock:
+            self._health_snapshot = {
+                **self._health_snapshot,
+                'jobs': states,
+                'queue_depth': states['queued'],
+                'busy': bool(self._engine_busy or states['running'] > 0 or states['queued'] > 0),
+            }
+
+    def update_templates_count(self, count: int) -> None:
+        with self._health_lock:
+            self._health_snapshot = {**self._health_snapshot, 'templates_count': max(0, int(count))}
+
+    def _has_queued_or_running_jobs(self) -> bool:
+        with self._health_lock:
+            jobs = self._health_snapshot['jobs']
+            return jobs['running'] > 0 or jobs['queued'] > 0
+
+    def _invalidate_engine(self) -> None:
+        with self._schema_lock:
+            self._engine_invalidated = True
+            self._engine_generation += 1
+            self._schema_cache.clear()
+            self._schema_cache_bytes = 0
+        with self._health_lock:
+            self._health_snapshot = {**self._health_snapshot, 'ntopcl_version': 'unavailable'}
+
+    def _require_pinned_identity(self, live_id: tuple | None) -> tuple[int, tuple]:
+        with self._schema_lock:
+            if self._closed.is_set():
+                raise RuntimeError('runtime_closed')
+            if self._engine_invalidated:
+                raise RuntimeError('engine_replaced')
+            pinned = self._pinned_engine_identity
+            gen = self._engine_generation
+        if pinned is None or gen < 1:
+            raise EngineUnavailable('engine_unavailable')
+        if live_id is None or live_id != pinned:
+            self._invalidate_engine()
+            raise RuntimeError('engine_replaced')
+        return gen, pinned
+
+    @contextmanager
+    def _pinned_engine_context(self):
+        with self._schema_lock:
+            if self._closed.is_set():
+                raise RuntimeError('runtime_closed')
+            if self._engine_invalidated:
+                raise RuntimeError('engine_replaced')
+            pinned = self._pinned_engine_identity
+            gen = self._engine_generation
+        if pinned is None or gen < 1:
+            raise EngineUnavailable('engine_unavailable')
+        try:
+            with _pin_engine_files(self.ntopcl_exe, self._extra_arg_specs) as (live_id, pinned_argv):
+                if live_id != pinned:
+                    self._invalidate_engine()
+                    raise RuntimeError('engine_replaced')
+                yield gen, pinned, pinned_argv
+        except _EngineIdentityError:
+            self._invalidate_engine()
+            raise RuntimeError('engine_replaced') from None
+
+    def _recheck_pinned_engine(self, expected_gen: int, expected_id: tuple) -> None:
+        live_id = _probe_engine_identity(self.ntopcl_exe, self._extra_arg_specs)
+        gen, pinned = self._require_pinned_identity(live_id)
+        if gen != expected_gen or pinned != expected_id:
+            self._invalidate_engine()
+            raise RuntimeError('engine_replaced')
+
+    def _verify_engine_identity(self, *, allow_warmup: bool = True, cancel=None) -> tuple[int, tuple]:
+        with self._schema_lock:
+            if self._closed.is_set():
+                raise RuntimeError('runtime_closed')
+            if self._engine_invalidated:
+                raise RuntimeError('engine_replaced')
+            pinned = self._pinned_engine_identity
+            gen = self._engine_generation
+        if pinned is not None and gen >= 1:
+            live_id = _probe_engine_identity(self.ntopcl_exe, self._extra_arg_specs)
+            if live_id is None or live_id != pinned:
+                self._invalidate_engine()
+                raise RuntimeError('engine_replaced')
+            return gen, pinned
+        if not allow_warmup:
+            raise EngineUnavailable('engine_unavailable')
+        if self._has_queued_or_running_jobs():
+            raise SchemaBusy('busy')
+        status = self._warmup_engine_version(initial=False, cancel=cancel)
+        if status == 'busy':
+            raise SchemaBusy('busy')
+        if status != 'ok':
+            raise EngineUnavailable('engine_unavailable')
+        with self._schema_lock:
+            if self._engine_invalidated or self._pinned_engine_identity is None or self._engine_generation < 1:
+                raise EngineUnavailable('engine_unavailable')
+            return self._engine_generation, self._pinned_engine_identity
+
+    def _lookup_schema_cache(self, name: str, cache_key: tuple) -> dict[str, Any] | None:
+        with self._schema_lock:
+            if self._closed.is_set() or self._engine_invalidated:
+                return None
+            entry = self._schema_cache.get(name)
+            if entry is None:
+                return None
+            stored_key, encoded = entry
+            if stored_key != cache_key:
+                self._schema_cache.pop(name, None)
+                self._schema_cache_bytes -= len(encoded)
+                return None
+            self._schema_cache.move_to_end(name)
+        return json.loads(encoded)
+
+    def _store_schema_cache(self, name: str, cache_key: tuple, encoded: bytes, *, expected_generation: int) -> bool:
+        if len(encoded) > _SCHEMA_CACHE_MAX_BYTES:
+            return True
+        with self._schema_lock:
+            if self._closed.is_set() or self._engine_invalidated or self._engine_generation != expected_generation:
+                return False
+            old = self._schema_cache.pop(name, None)
+            if old is not None:
+                self._schema_cache_bytes -= len(old[1])
+            self._schema_cache[name] = (cache_key, encoded)
+            self._schema_cache_bytes += len(encoded)
+            while (len(self._schema_cache) > _SCHEMA_CACHE_MAX_ENTRIES
+                   or self._schema_cache_bytes > _SCHEMA_CACHE_MAX_BYTES):
+                _, (_, evicted) = self._schema_cache.popitem(last=False)
+                self._schema_cache_bytes -= len(evicted)
+            return True
+
     def close(self) -> None:
+        self._closed.set()
         with self._lock:
             for rec in self._jobs.values():
-                self._cancel_locked(rec)
+                try:
+                    self._cancel_locked(rec)
+                except OSError:
+                    continue
+            self._sync_health_locked()
         self._queue.put(None)
         self._worker.join(timeout=15)
+        deadline = time.monotonic() + 15.0
+        with self._probes_cv:
+            while self._active_probes > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._probes_cv.wait(timeout=remaining)
+            self._schema_cache.clear()
+            self._schema_cache_bytes = 0
 
     def check_token(self, auth_header: str | None) -> bool:
         if not auth_header or not auth_header.startswith('Bearer '):
@@ -658,33 +1381,110 @@ class BridgeRuntime:
         return provided.isascii() and hmac.compare_digest(provided, self.token)
 
     def ntopcl_version(self, cancel=None) -> str:
-        try:
-            with license_slot(self._ntop_lock, cancel):
-                version = engine_version([self.ntopcl_exe, *self.extra_ntop_args], self.work_dir, cancel=cancel)
-        except (OSError, RuntimeError, ValueError):
-            version = 'unavailable'
-        return version
+        with self._health_lock:
+            return str(self._health_snapshot['ntopcl_version'])
 
-    def health(self, cancel=None) -> dict[str, Any]:
-        with self._lock:
-            states = {'queued': 0, 'running': 0, 'completed': 0, 'failed': 0, 'cancelled': 0}
-            for rec in self._jobs.values():
-                if rec.state in states:
-                    states[rec.state] += 1
+    def health(self, cancel=None, *, authenticated: bool = False) -> dict[str, Any]:
+        if authenticated and not self._closed.is_set():
+            should_recover = False
+            with self._schema_lock:
+                if (
+                    self._engine_generation == 0
+                    and not self._engine_invalidated
+                    and not self._closed.is_set()
+                    and time.monotonic() >= self._next_warmup_at
+                ):
+                    should_recover = True
+            if should_recover:
+                self._warmup_engine_version(initial=False, cancel=cancel)
+        with self._health_lock:
+            snap = self._health_snapshot
+            jobs = dict(snap['jobs'])
+            version = snap['ntopcl_version']
+            templates_count = snap['templates_count']
+            busy = snap['busy']
+            queue_depth = snap['queue_depth']
         return {
             'protocol': PROTOCOL_VERSION,
             'status': 'ok',
             'capabilities': ['request_lookup_v1'],
             'time_utc': _utc_now(),
-            'ntopcl_version': self.ntopcl_version(cancel),
-            'templates_count': len(_list_templates(self.templates_dir)),
-            'jobs': states,
+            'ntopcl_version': version,
+            'templates_count': templates_count,
+            'busy': busy,
+            'queue_depth': queue_depth,
+            'jobs': jobs,
         }
 
     def inspect_template_schema(self, template_name: str, *, cancel=None) -> dict[str, Any]:
-        tpl_path = _resolve_template(self.templates_dir, template_name)
-        with license_slot(self._ntop_lock, cancel):
-            return inspect_schema([self.ntopcl_exe, *self.extra_ntop_args], tpl_path, self.work_dir, cancel=cancel)
+        def _cancelled() -> bool:
+            return self._closed.is_set() or (bool(cancel()) if cancel else False)
+
+        if self._closed.is_set():
+            raise RuntimeError('runtime_closed')
+        with self._probes_cv:
+            if self._closed.is_set():
+                raise RuntimeError('runtime_closed')
+            self._active_probes += 1
+        try:
+            tpl_path = _resolve_template(self.templates_dir, template_name)
+            stat4, nbytes, _, digest = _stable_template_identity(tpl_path)
+            gen, eng_id = self._verify_engine_identity(cancel=_cancelled)
+            cache_key = (gen, eng_id, str(tpl_path), tpl_path.name, stat4, digest)
+            cached = self._lookup_schema_cache(tpl_path.name, cache_key)
+            if cached is not None:
+                return cached
+            if self._has_queued_or_running_jobs():
+                raise SchemaBusy('busy')
+            if not self._ntop_lock.acquire(blocking=False):
+                cached = self._lookup_schema_cache(tpl_path.name, cache_key)
+                if cached is not None:
+                    return cached
+                raise SchemaBusy('busy')
+            self._set_engine_busy(True)
+            try:
+                cached = self._lookup_schema_cache(tpl_path.name, cache_key)
+                if cached is not None:
+                    return cached
+                if self._has_queued_or_running_jobs():
+                    raise SchemaBusy('busy')
+                checkpoint(_cancelled)
+                with self._pinned_engine_context() as (cur_gen, cur_eng_id, pinned_argv):
+                    if cur_gen != gen or cur_eng_id != eng_id:
+                        raise RuntimeError('engine_replaced')
+                    result = inspect_schema(
+                        pinned_argv,
+                        tpl_path,
+                        self.work_dir,
+                        expected_sha256=digest,
+                        expected_bytes=nbytes,
+                        cancel=_cancelled,
+                    )
+                    checkpoint(_cancelled)
+                    post_stat4, post_bytes, _, post_digest = _stable_template_identity(tpl_path)
+                    if post_stat4 != stat4 or post_bytes != nbytes or post_digest != digest:
+                        raise ValueError('template_mismatch')
+                    self._recheck_pinned_engine(gen, eng_id)
+                if result.get('exit_code') != 0:
+                    return result
+                if (
+                    result.get('protocol') != PROTOCOL_VERSION
+                    or result.get('template') != tpl_path.name
+                    or result.get('template_sha256') != digest
+                    or not _valid_schema_payload(result)
+                ):
+                    raise RuntimeError('output_invalid')
+                encoded = json.dumps(result, ensure_ascii=False, allow_nan=False).encode('utf-8')
+                if not self._store_schema_cache(tpl_path.name, cache_key, encoded, expected_generation=gen):
+                    raise RuntimeError('engine_replaced')
+                return json.loads(encoded)
+            finally:
+                self._set_engine_busy(False)
+                self._ntop_lock.release()
+        finally:
+            with self._probes_cv:
+                self._active_probes -= 1
+                self._probes_cv.notify_all()
 
     def _request_path(self, request_id):
         if str(uuid.UUID(request_id, version=4)) != request_id:
@@ -733,10 +1533,26 @@ class BridgeRuntime:
             if rec.state in ('queued', 'running'):
                 rec.state = 'interrupted'
                 self._persist(rec)
-            if rec.state == 'completed' and (rec.job_dir / 'outputs/output.json').is_file():
-                rec.output_json = _bounded_json(rec.job_dir / 'outputs/output.json')
+            if rec.state == 'completed':
+                oj = next(
+                    (m for m in rec.output_files if isinstance(m, dict) and m.get('name') == 'output.json'),
+                    None,
+                )
+                if (oj is not None and type(oj.get('bytes')) is int
+                        and 0 < oj['bytes'] <= (1 << 20)
+                        and isinstance(oj.get('sha256'), str)):
+                    try:
+                        with _open_verified_output_file(
+                            rec.job_dir / 'outputs/output.json',
+                            expected_bytes=oj['bytes'],
+                            expected_sha256=oj['sha256'],
+                        ) as chunks:
+                            rec.output_json = read_json(b''.join(chunks))
+                    except (FileNotFoundError, ValueError, OSError):
+                        rec.output_json = None
             self._jobs[job_id] = rec
             self._order.append(job_id)
+            self._sync_health_locked()
         return rec
 
     def lookup_request(self, request_id, *, cancel=False):
@@ -758,7 +1574,10 @@ class BridgeRuntime:
                 rec.state = 'cancelled'
                 rec.finished_utc = _utc_now()
                 rec.error = 'Cancelled before execution'
-            self._persist(rec)
+            try:
+                self._persist(rec)
+            finally:
+                self._sync_health_locked()
         return rec
 
     def _register(self, rec):
@@ -769,10 +1588,20 @@ class BridgeRuntime:
                     if previous.manifest_digest != rec.manifest_digest:
                         raise RequestConflict('request_conflict')
                     return previous
+            with self._schema_lock:
+                if (
+                    self._closed.is_set()
+                    or self._engine_invalidated
+                    or self._pinned_engine_identity is None
+                    or self._engine_generation < 1
+                ):
+                    raise EngineUnavailable('engine_unavailable')
+            if rec.request_id:
                 self._persist(rec, create=True)
             self._jobs[rec.job_id] = rec
             self._order.append(rec.job_id)
             self._prune_old_jobs_locked()
+            self._sync_health_locked()
             self._queue.put(rec.job_id)
             return rec
 
@@ -894,6 +1723,7 @@ class BridgeRuntime:
         with self._lock:
             rec = self._jobs.get(job_id)
             if rec is None or rec.cancel_requested or rec.state != 'queued':
+                self._sync_health_locked()
                 return
             rec.state = 'running'
             rec.started_utc = _utc_now()
@@ -902,55 +1732,120 @@ class BridgeRuntime:
             except OSError:
                 rec.state = 'failed'
                 rec.error = 'persistence_failed'
+                self._sync_health_locked()
                 return
+            self._sync_health_locked()
 
         job_dir = rec.job_dir
         output_dir = job_dir / 'outputs'
         output_json_path = output_dir / 'output.json'
         try:
             def cancelled():
-                return rec.cancel_requested
+                return rec.cancel_requested or self._closed.is_set()
 
             with license_slot(self._ntop_lock, cancelled):
-                exit_code, out, err = execute_notebook(
-                    [self.ntopcl_exe, *self.extra_ntop_args], job_dir, rec.template, rec.template_sha256,
-                    save_notebook=rec.save_notebook, timeout_s=self.timeout_s, cancel=cancelled,
-                )
+                self._set_engine_busy(True)
+                try:
+                    with self._pinned_engine_context() as (exec_gen, exec_id, pinned_argv):
+                        def _verify_live():
+                            self._recheck_pinned_engine(exec_gen, exec_id)
+
+                        exit_code, out, err = execute_notebook(
+                            pinned_argv,
+                            job_dir,
+                            rec.template,
+                            rec.template_sha256,
+                            save_notebook=rec.save_notebook,
+                            timeout_s=self.timeout_s,
+                            cancel=cancelled,
+                            before_launch=_verify_live,
+                            after_launch=_verify_live,
+                        )
+                finally:
+                    self._set_engine_busy(False)
             log_text = '' if rec.request_id else (out + err).decode('utf-8', 'replace').replace(self.token, '[redacted]')
             if not rec.request_id:
                 with (output_dir / 'ntopcl.log').open('x', encoding='utf-8') as log:
                     log.write(log_text)
-            parsed_out = _bounded_json(output_json_path) if output_json_path.is_file() else None
-            out_files = collect_manifest(output_dir)
             artifact_path: Path | None = None
-            if rec.build_artifact:
-                artifact_path = job_dir / 'artifact.zip'
-                artifact_path.write_bytes(_zip_directory(output_dir))
+            artifact_bytes = 0
+            artifact_sha256 = ''
+            if rec.cancel_requested:
+                parsed_out = None
+                out_files = []
+            elif exit_code == 0:
+                out_files = collect_manifest(output_dir)
+                oj_entry = next((m for m in out_files if m.get('name') == 'output.json'), None)
+                if oj_entry is not None:
+                    if type(oj_entry['bytes']) is not int or not 0 < oj_entry['bytes'] <= (1 << 20):
+                        raise ValueError('output_invalid')
+                    with _open_verified_output_file(
+                        output_json_path,
+                        expected_bytes=oj_entry['bytes'],
+                        expected_sha256=oj_entry['sha256'],
+                    ) as chunks:
+                        parsed_out = read_json(b''.join(chunks))
+                else:
+                    parsed_out = None
+                if rec.build_artifact and out_files:
+                    zip_raw = _zip_verified_manifest(output_dir, out_files)
+                    artifact_path = job_dir / 'artifact.zip'
+                    artifact_path.write_bytes(zip_raw)
+                    artifact_bytes = len(zip_raw)
+                    artifact_sha256 = hashlib.sha256(zip_raw).hexdigest()
+            else:
+                parsed_out = None
+                all_files = collect_manifest(output_dir)
+                out_files = [] if rec.request_id else [m for m in all_files if m['name'] == 'ntopcl.log']
+                if rec.build_artifact and out_files:
+                    zip_raw = _zip_verified_manifest(output_dir, out_files)
+                    artifact_path = job_dir / 'artifact.zip'
+                    artifact_path.write_bytes(zip_raw)
+                    artifact_bytes = len(zip_raw)
+                    artifact_sha256 = hashlib.sha256(zip_raw).hexdigest()
 
             with self._lock:
                 rec.exit_code = exit_code
-                rec.output_files = out_files
-                rec.output_json = parsed_out
                 rec.log_tail = log_text[-8000:]
-                rec.artifact_zip = artifact_path
                 rec.finished_utc = _utc_now()
                 if rec.cancel_requested:
                     rec.state = 'cancelled'
                     rec.error = 'Cancelled during execution'
+                    rec.output_files = []
+                    rec.output_json = None
+                    rec.artifact_zip = None
+                    rec.artifact_bytes = 0
+                    rec.artifact_sha256 = ''
                 elif exit_code == 0:
                     rec.state = 'completed'
+                    rec.output_files = out_files
+                    rec.output_json = parsed_out
+                    rec.artifact_zip = artifact_path
+                    rec.artifact_bytes = artifact_bytes
+                    rec.artifact_sha256 = artifact_sha256
                 else:
                     rec.state = 'failed'
                     rec.error = f'nTopCL exited with code {exit_code}'
-                self._persist(rec)
-                self._prune_old_jobs_locked()
+                    rec.output_files = out_files
+                    rec.output_json = None
+                    rec.artifact_zip = artifact_path
+                    rec.artifact_bytes = artifact_bytes
+                    rec.artifact_sha256 = artifact_sha256
+                try:
+                    self._persist(rec)
+                finally:
+                    self._prune_old_jobs_locked()
+                    self._sync_health_locked()
         except Exception as exc:
             with self._lock:
                 rec.state = 'cancelled' if isinstance(exc, Cancelled) else 'failed'
                 rec.error = 'build_timeout' if isinstance(exc, TimeoutError) else rec.state
                 rec.finished_utc = _utc_now()
-                self._persist(rec)
-                self._prune_old_jobs_locked()
+                try:
+                    self._persist(rec)
+                finally:
+                    self._prune_old_jobs_locked()
+                    self._sync_health_locked()
 
 
 class _BridgeHTTPServer(ThreadingHTTPServer):
@@ -979,11 +1874,14 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         except OSError:
             return True
 
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-        body = (json.dumps(payload, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    def _send_json(self, status: int, payload: dict[str, Any], *, extra_headers: dict[str, str] | None = None) -> None:
+        body = (json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1042,7 +1940,12 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         segments = [unquote(seg) for seg in parts.path.strip('/').split('/') if seg]
 
         if segments == ['health']:
-            self._send_json(HTTPStatus.OK, self.server.runtime.health(self._disconnected))
+            auth_headers = self.headers.get_all('Authorization', [])
+            is_auth = len(auth_headers) == 1 and self.server.runtime.check_token(auth_headers[0])
+            self._send_json(
+                HTTPStatus.OK,
+                self.server.runtime.health(self._disconnected, authenticated=is_auth),
+            )
             return
 
         if not self._require_auth():
@@ -1052,11 +1955,13 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             return self._request(segments[2])
 
         if segments == ['v1', 'templates']:
+            rows = _list_templates(self.server.runtime.templates_dir)
+            self.server.runtime.update_templates_count(len(rows))
             self._send_json(
                 HTTPStatus.OK,
                 {
                     'protocol': PROTOCOL_VERSION,
-                    'templates': _list_templates(self.server.runtime.templates_dir),
+                    'templates': rows,
                 },
             )
             return
@@ -1064,6 +1969,19 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         if len(segments) == 4 and segments[:2] == ['v1', 'templates'] and segments[3] == 'schema':
             try:
                 schema = self.server.runtime.inspect_template_schema(segments[2], cancel=self._disconnected)
+            except SchemaBusy:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {'protocol': PROTOCOL_VERSION, 'error': 'busy'},
+                    extra_headers={'Retry-After': '1'},
+                )
+                return
+            except EngineUnavailable:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {'protocol': PROTOCOL_VERSION, 'error': 'engine_unavailable'},
+                )
+                return
             except (ValueError, FileNotFoundError):
                 self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Not found'})
                 return
@@ -1083,43 +2001,81 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 
         if len(segments) == 5 and segments[:2] == ['v1', 'jobs'] and segments[3] == 'files':
             rec = self.server.runtime.get_job(segments[2])
-            if rec is None or rec.state in ('queued', 'running'):
+            deliverable = _deliverable_manifest(rec) if rec is not None else []
+            if rec is None or not deliverable:
                 self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Job outputs not available'})
                 return
             filename = segments[4]
             if not _is_safe_filename(filename):
                 self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Invalid output filename'})
                 return
-            outputs_root = (rec.job_dir / 'outputs').resolve()
-            candidate = outputs_root / filename
-            if (not candidate.is_file() or not _ordinary(candidate)
-                    or filename not in {m['name'] for m in rec.output_files}):
+            member = next((m for m in deliverable if m.get('name') == filename), None)
+            if member is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {'error': f'Output file not found: {filename}'})
                 return
-            size = candidate.stat().st_size
-            self.send_response(HTTPStatus.OK)
-            self.send_header('Content-Type', 'application/octet-stream')
-            self.send_header('Content-Length', str(size))
-            self.send_header('Content-Disposition', f"attachment; filename*=UTF-8''{quote(candidate.name)}")
-            self.end_headers()
-            with candidate.open('rb') as stream:
-                while chunk := stream.read(1 << 20):
-                    self.wfile.write(chunk)
+            outputs_root = (rec.job_dir / 'outputs').resolve()
+            candidate = outputs_root / filename
+            headers_sent = False
+            try:
+                with _open_verified_output_file(
+                    candidate,
+                    expected_bytes=member['bytes'],
+                    expected_sha256=member['sha256'],
+                ) as chunks:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header('Content-Type', 'application/octet-stream')
+                    self.send_header('Content-Length', str(member['bytes']))
+                    self.send_header('Content-Disposition', f"attachment; filename*=UTF-8''{quote(candidate.name)}")
+                    self.end_headers()
+                    headers_sent = True
+                    for chunk in chunks:
+                        self.wfile.write(chunk)
+            except (FileNotFoundError, ValueError, OSError):
+                if headers_sent:
+                    raise
+                self._send_json(HTTPStatus.NOT_FOUND, {'error': f'Output file not available: {filename}'})
             return
 
         if len(segments) == 4 and segments[:2] == ['v1', 'jobs'] and segments[3] == 'artifact':
             rec = self.server.runtime.get_job(segments[2])
-            if rec is None or rec.state in ('queued', 'running'):
+            deliverable = _deliverable_manifest(rec) if rec is not None else []
+            if rec is None or not deliverable:
                 self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Artifact not available'})
                 return
-            if rec.artifact_zip is not None and rec.artifact_zip.is_file():
-                data = rec.artifact_zip.read_bytes()
-            else:
-                outputs_dir = rec.job_dir / 'outputs'
-                if not outputs_dir.is_dir():
+            if rec.artifact_zip is not None and rec.artifact_bytes > 0 and rec.artifact_sha256:
+                headers_sent = False
+                try:
+                    with _open_verified_output_file(
+                        rec.artifact_zip,
+                        expected_bytes=rec.artifact_bytes,
+                        expected_sha256=rec.artifact_sha256,
+                    ) as chunks:
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header('Content-Type', 'application/zip')
+                        self.send_header('Content-Length', str(rec.artifact_bytes))
+                        self.send_header('Content-Disposition', f'attachment; filename="job-{rec.job_id}.zip"')
+                        self.end_headers()
+                        headers_sent = True
+                        for chunk in chunks:
+                            self.wfile.write(chunk)
+                    return
+                except ValueError:
+                    if headers_sent:
+                        raise
+                    # Existing prebuilt archive failed size/SHA-256 or ordinary-file verification.
                     self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Artifact not available'})
                     return
-                data = _zip_directory(outputs_dir)
+                except OSError:
+                    if headers_sent:
+                        raise
+                    # Prebuilt cache missing or unreadable: fall back to manifest-verified rebuild below.
+                    pass
+            outputs_dir = rec.job_dir / 'outputs'
+            try:
+                data = _zip_verified_manifest(outputs_dir, deliverable)
+            except (FileNotFoundError, ValueError, OSError):
+                self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Artifact not available'})
+                return
             self.send_response(HTTPStatus.OK)
             self.send_header('Content-Type', 'application/zip')
             self.send_header('Content-Length', str(len(data)))
@@ -1196,6 +2152,12 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                 )
             except RequestConflict:
                 self._send_json(HTTPStatus.CONFLICT, {'error': 'request_conflict'})
+                return
+            except EngineUnavailable:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {'protocol': PROTOCOL_VERSION, 'error': 'engine_unavailable'},
+                )
                 return
             except (ValueError, KeyError, TypeError, zipfile.BadZipFile, NotImplementedError):
                 self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Invalid submission'})
@@ -1406,6 +2368,8 @@ def remote_json(origin, path, *, token, allow_tailscale_http=False, **options):
         raise ValueError('credential_required')
     if status == 409:
         raise ValueError('request_conflict')
+    if status == 503 and path.startswith('/v1/templates/') and path.endswith('/schema'):
+        raise ValueError('engine_unavailable')
     if status not in (200, 202):
         raise RuntimeError('remote_unreachable')
     obj = read_json(data)
@@ -1726,6 +2690,118 @@ def validate_volumes(output_json, *, strict=False, stage='', domain_mm=None, t_s
     return result
 
 
+def _validated_client_manifest(job: dict[str, Any]) -> dict[str, tuple[int, str]]:
+    """Validate job terminal status and return the unique deliverable (size, sha256) manifest."""
+    if not isinstance(job, dict):
+        raise RuntimeError('Remote job status must be an object')
+    state = job.get('state')
+    exit_code = job.get('exit_code')
+    raw_manifest = job.get('output_files')
+    if not isinstance(raw_manifest, list) or not raw_manifest:
+        raise RuntimeError('Remote job missing output_files manifest')
+    entries: dict[str, tuple[int, str]] = {}
+    for item in raw_manifest:
+        if not isinstance(item, dict):
+            raise RuntimeError('Invalid output_files entry in remote job')
+        name = item.get('name')
+        size = item.get('bytes')
+        sha = item.get('sha256')
+        if (not isinstance(name, str) or not _is_safe_filename(name)
+                or type(size) is not int or size < 0
+                or not isinstance(sha, str) or not _is_sha256_hex(sha.lower())):
+            raise RuntimeError(f'Invalid output_files manifest record: {item!r}')
+        if name in entries:
+            raise RuntimeError(f'Duplicate output_files manifest entry: {name!r}')
+        entries[name] = (size, sha.lower())
+    if state == 'completed':
+        if type(exit_code) is not int or exit_code != 0:
+            raise RuntimeError(f'Completed remote job has invalid exit_code: {exit_code!r}')
+        return entries
+    if state == 'failed':
+        if type(exit_code) is not int or exit_code == 0 or job.get('request_id'):
+            raise RuntimeError(f'Failed remote job is not deliverable (exit_code={exit_code!r})')
+        diag = {k: v for k, v in entries.items() if k == 'ntopcl.log'}
+        if not diag:
+            raise RuntimeError('Failed remote job has no deliverable diagnostic ntopcl.log')
+        return diag
+    raise RuntimeError(f'Remote job state {state!r} is not deliverable')
+
+
+def _verify_artifact_zip_against_manifest(
+    zip_bytes: bytes,
+    job: dict[str, Any],
+    *,
+    max_uncompressed_bytes: int | None = None,
+    require_output_json: bool = False,
+) -> None:
+    expected = _validated_client_manifest(job)
+    max_total = DEFAULT_MAX_UPLOAD_BYTES * 2 if max_uncompressed_bytes is None else max_uncompressed_bytes
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), 'r') as archive:
+        infos = archive.infolist()
+        if len(infos) > 128:
+            raise ValueError('Too many ZIP entries')
+        declared_total = 0
+        seen_casefold: set[str] = set()
+        seen_names: set[str] = set()
+        for info in infos:
+            name = info.filename
+            declared_total += info.file_size
+            if (info.is_dir() or not _is_safe_filename(name) or name != info.orig_filename
+                    or name.casefold() in seen_casefold
+                    or info.file_size < 0 or info.file_size > DEFAULT_MAX_UPLOAD_BYTES
+                    or declared_total > max_total or info.flag_bits & 1
+                    or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                    or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG)
+                    or info.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError('Invalid ZIP entry')
+            if name not in expected:
+                raise RuntimeError(f'Unexpected artifact ZIP member: {name!r}')
+            exp_size, _ = expected[name]
+            if info.file_size != exp_size:
+                raise RuntimeError(f'Artifact ZIP member {name!r} declared size disagrees with manifest')
+            seen_casefold.add(name.casefold())
+            seen_names.add(name)
+        if seen_names != set(expected):
+            raise RuntimeError(f'Artifact ZIP missing manifest entries: {sorted(set(expected) - seen_names)}')
+
+        inline_oj = job.get('output_json')
+        has_oj_member = 'output.json' in seen_names
+        if job.get('state') == 'completed':
+            if inline_oj is not None and not has_oj_member:
+                raise RuntimeError('Artifact ZIP missing output.json while inline output_json is present')
+            if has_oj_member and inline_oj is None:
+                raise RuntimeError('Artifact ZIP contains output.json while inline output_json is missing')
+
+        actual_total = 0
+        for info in infos:
+            name = info.filename
+            exp_size, exp_sha = expected[name]
+            if name == 'output.json' and exp_size > (1 << 20):
+                raise RuntimeError('Artifact output.json exceeds 1 MiB limit')
+            hasher = hashlib.sha256()
+            actual_size = 0
+            oj_buf = bytearray() if name == 'output.json' else None
+            with archive.open(info, 'r') as src:
+                while chunk := src.read(1 << 20):
+                    actual_size += len(chunk)
+                    actual_total += len(chunk)
+                    if actual_size > exp_size or actual_size > DEFAULT_MAX_UPLOAD_BYTES or actual_total > max_total:
+                        raise ValueError('Invalid ZIP size')
+                    hasher.update(chunk)
+                    if oj_buf is not None:
+                        if len(oj_buf) + len(chunk) > (1 << 20):
+                            raise RuntimeError('Artifact output.json exceeds 1 MiB limit')
+                        oj_buf.extend(chunk)
+            if actual_size != exp_size or not hmac.compare_digest(hasher.hexdigest(), exp_sha):
+                raise RuntimeError(f'Artifact ZIP member {name!r} does not match verified job manifest')
+            if oj_buf is not None:
+                decoded = read_json(bytes(oj_buf))
+                if _canonical_json_sha256(decoded) != _canonical_json_sha256(inline_oj):
+                    raise RuntimeError('Artifact output.json disagrees with inline job output_json')
+                if require_output_json:
+                    validate_volumes(decoded)
+
+
 def fetch_remote_output_file(
     server_url: str,
     *,
@@ -1736,11 +2812,28 @@ def fetch_remote_output_file(
     timeout_s: int = 120,
     allow_tailscale_http=False,
 ) -> Path:
-    """Download one named file from a completed remote job without zipping large artifacts."""
+    """Download one named file from a completed remote job and verify it against the job manifest."""
     if not _is_safe_filename(filename):
         raise ValueError(f'Invalid remote output filename: {filename!r}')
+    if not _is_safe_filename(job_id):
+        raise ValueError(f'Invalid remote job_id: {job_id!r}')
     base = validate_origin(server_url, allow_tailscale_http=allow_tailscale_http, loopback=True)
     opts = {'allow_tailscale_http': True} if allow_tailscale_http else {}
+    st_job, raw_job = _http_request(
+        f'{base}/v1/jobs/{quote(job_id, safe="")}',
+        token=token, **opts,
+        timeout_s=min(30, timeout_s),
+    )
+    if st_job != HTTPStatus.OK:
+        raise RuntimeError(f'Remote job status fetch failed for {job_id!r} (HTTP {st_job})')
+    job = read_json(raw_job)
+    if not isinstance(job, dict) or str(job.get('job_id') or '') != job_id:
+        raise RuntimeError(f'Remote job status mismatch for {job_id!r}')
+    allowed = _validated_client_manifest(job)
+    if filename not in allowed:
+        raise RuntimeError(f'Remote job {job_id!r} manifest does not authorize {filename!r}')
+    exp_size, exp_sha = allowed[filename]
+
     st, data = _http_request(
         f'{base}/v1/jobs/{quote(job_id, safe="")}/files/{quote(filename, safe="")}',
         token=token, **opts,
@@ -1749,9 +2842,26 @@ def fetch_remote_output_file(
     )
     if st != HTTPStatus.OK:
         raise RuntimeError(f'Remote file download failed for {filename!r} (HTTP {st})')
+    if len(data) != exp_size or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), exp_sha):
+        raise RuntimeError(f'Remote file {filename!r} digest mismatch against verified job manifest')
+    if filename == 'output.json' and job.get('state') == 'completed':
+        inline_oj = job.get('output_json')
+        if inline_oj is None or len(data) > (1 << 20):
+            raise RuntimeError('Remote output.json disagrees with inline job output_json')
+        if _canonical_json_sha256(read_json(data)) != _canonical_json_sha256(inline_oj):
+            raise RuntimeError('Remote output.json disagrees with inline job output_json')
     dest = dest_path.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
+    tmp = dest.parent / f'.{dest.name}.{uuid.uuid4().hex}.tmp'
+    try:
+        with tmp.open('xb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return dest
 
 
@@ -1820,6 +2930,8 @@ def submit_remote_build(
     if job.get('state') == 'completed':
         if str(job.get('job_id') or '') != job_id:
             raise RuntimeError(f'Completed response job_id mismatch: {job.get("job_id")!r} != {job_id!r}')
+        if type(job.get('exit_code')) is not int or job['exit_code'] != 0:
+            raise RuntimeError(f'Completed remote job has invalid exit_code: {job.get("exit_code")!r}')
         if job.get('template') != template:
             raise RuntimeError(f'Remote job returned template {job.get("template")!r}, expected {template!r}')
         if expected_template_sha256:
@@ -1831,16 +2943,23 @@ def submit_remote_build(
         if require_output_json:
             job.update(validate_volumes(job.get('output_json')))
         if required_outputs:
-            by_name = {str(item.get('name')): item for item in (job.get('output_files') or []) if isinstance(item, dict)}
+            by_name = _validated_client_manifest(job)
             for req_name in required_outputs:
-                rec = by_name.get(req_name)
-                if rec is None or int(rec.get('bytes', 0)) <= 0 or not _is_sha256_hex(str(rec.get('sha256', '')).lower()):
+                entry = by_name.get(req_name)
+                if entry is None or entry[0] <= 0:
                     raise RuntimeError(f'Remote job missing non-empty required output {req_name!r}')
 
     if output_dir is not None and job.get('artifact_ready'):
+        _validated_client_manifest(job)
         st, zip_bytes = _http_request(f'{base}/v1/jobs/{job_id}/artifact', token=token, timeout_s=max(120, timeout_s), limit=DEFAULT_MAX_UPLOAD_BYTES, **opts)
         if st != HTTPStatus.OK:
             raise RuntimeError(f'Artifact download failed (HTTP {st})')
+        _verify_artifact_zip_against_manifest(
+            zip_bytes,
+            job,
+            max_uncompressed_bytes=DEFAULT_MAX_UPLOAD_BYTES * 2,
+            require_output_json=require_output_json,
+        )
         extracted = _extract_zip_safely(zip_bytes, output_dir, max_uncompressed_bytes=DEFAULT_MAX_UPLOAD_BYTES * 2)
         job['downloaded_files'] = extracted
         job['downloaded_dir'] = str(output_dir.resolve())
@@ -3086,6 +4205,8 @@ def prepare_remote_job(
             token=token,
             timeout_s=120, allow_tailscale_http=allow_tailscale_http,
         )
+        if st == HTTPStatus.SERVICE_UNAVAILABLE:
+            raise RuntimeError('Remote nTop engine is busy (HTTP 503); retry schema query shortly')
         if st != HTTPStatus.OK:
             raise RuntimeError(f'Schema query failed (HTTP {st}): {body.decode("utf-8", errors="replace")}')
         schema_doc = read_json(body)
@@ -3397,6 +4518,9 @@ def main(argv: list[str] | None = None) -> int:
             token=token,
             timeout_s=120, **opts,
         )
+        if status == HTTPStatus.SERVICE_UNAVAILABLE:
+            print('Remote nTop engine is busy (HTTP 503); retry schema query shortly.', file=sys.stderr)
+            return 1
         print(body.decode('utf-8', errors='replace'))
         return 0 if status == HTTPStatus.OK else 1
 

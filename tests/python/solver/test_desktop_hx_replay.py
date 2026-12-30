@@ -194,3 +194,58 @@ def test_preflight_uses_only_open_cells(dim):
     assert row['drag']['campaign'] == 'water-air-hx-7-6'
     event = next(r for r in row['reasons'] if r['code'] == 'nu_re')
     assert event['count'] == (3 if dim == 2 else 12)
+
+
+def test_graded_3d_axis_swap_and_checkpoint_resume_consistency(tmp_path):
+    """Graded 3D fields must match across mirrored axis swap and exact checkpoint resume."""
+    c_base = cfg(3, 'air', 'water', layout='XYZ')
+    c_base = replace(
+        c_base,
+        geometry=replace(c_base.geometry, L_dom_m=0.04, H_dom_m=0.04, Lz_m=0.04),
+        solver=replace(c_base.solver, Nx=6, Ny=6, Nz=6),
+        bc_A=PartialBCConfig(dir=0, in_ctr=0.02, in_w=0.04, out_ctr=0.02, out_w=0.04),
+        bc_B=PartialBCConfig(dir=2, in_ctr=0.02, in_w=0.04, out_ctr=0.02, out_w=0.04),
+    )
+    # Flip along y for reverse-B mirror check on identical cube domain,
+    # and transpose x <-> z with dir_A=4 (+z) for cross-axis swap symmetry.
+    x_dec = list(c_base.zones.config['x_decision'])
+    l_ctrl = np.asarray(x_dec[:8], dtype=float).reshape(2, 2, 2)
+    t_ctrl = np.asarray(x_dec[8:], dtype=float).reshape(2, 2, 2)
+    x_mir = np.concatenate([l_ctrl[:, ::-1, :].ravel(), t_ctrl[:, ::-1, :].ravel()]).tolist()
+    c_mir = replace(
+        c_base,
+        bc_B=replace(c_base.bc_B, dir=3),
+        zones=replace(c_base.zones, config={**c_base.zones.config, 'x_decision': x_mir}),
+    )
+    x_swap = np.concatenate([np.transpose(l_ctrl, (2, 1, 0)).ravel(), np.transpose(t_ctrl, (2, 1, 0)).ravel()]).tolist()
+    c_swap = replace(
+        c_base,
+        bc_A=PartialBCConfig(dir=4, in_ctr=0.02, in_w=0.04, out_ctr=0.02, out_w=0.04),
+        zones=replace(c_base.zones, config={**c_base.zones.config, 'x_decision': x_swap}),
+    )
+
+    _, res_a, met_a = compute(c_base, control=control())
+    _, res_b, met_b = compute(c_mir, control=control())
+    _, res_s, met_s = compute(c_swap, control=control())
+    assert res_a.run_status['converged'] and res_b.run_status['converged'] and res_s.run_status['converged']
+    dp_a1, dp_b1 = met_a.metrics['dP_A'].value, met_a.metrics['dP_B'].value
+    dp_a2, dp_b2 = met_b.metrics['dP_A'].value, met_b.metrics['dP_B'].value
+    dp_a3, dp_b3 = met_s.metrics['dP_A'].value, met_s.metrics['dP_B'].value
+    assert abs(dp_a1 - dp_a2) / max(abs(dp_a1), 1.0) < 1e-4
+    assert abs(dp_b1 - dp_b2) / max(abs(dp_b1), 1.0) < 1e-4
+    assert abs(dp_a1 - dp_a3) / max(abs(dp_a1), 1.0) < 1e-4
+    assert abs(dp_b1 - dp_b3) / max(abs(dp_b1), 1.0) < 1e-4
+
+    # Verify save/checkpoint resume reproduces exact graded fields on the same build.
+    with pytest.raises(PausedRun):
+        compute_run(
+            c_base, tmp_path / 'graded_paused', checkpoint_interval_s=1.0,
+            control=control(), pause_check=lambda: True,
+        )
+    _, res_resumed, met_resumed = resume_run(
+        tmp_path / 'graded_paused' / 'checkpoint.h5', tmp_path / 'graded_resumed', control=control()
+    )
+    for key in ('Ta', 'Tb', 'Ts', 'P_thermal_A', 'P_thermal_B'):
+        np.testing.assert_array_equal(res_a.fields[key], res_resumed.fields[key])
+    assert met_resumed.metrics['dP_A'].value == pytest.approx(dp_a1, rel=1e-12)
+    assert met_resumed.metrics['dP_B'].value == pytest.approx(dp_b1, rel=1e-12)

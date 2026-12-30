@@ -199,7 +199,7 @@ class _Evidence:
         dim_raw = _read(value, 'dimension', 0)
         dim_out = dim_raw if (type(dim_raw) is int and dim_raw in (2, 3)) else 0
         sides_in = _read(value, 'sides', None)
-        sides_out = {}
+        sides_out: dict[str, dict[str, object] | _Fault | None] = {}
         if isinstance(sides_in, Mapping):
             num_keys = (
                 'core_volume_m3', 'wetted_area_m2', 'flow_length_m', 'hydraulic_diameter_m',
@@ -219,7 +219,9 @@ class _Evidence:
                 if not isinstance(row, Mapping):
                     raise TypeError(f'engineering_evidence.sides.{s} must be a mapping')
                 dir_raw = _read(row, 'direction', None)
-                packed = {'direction': dir_raw if (type(dir_raw) is int and 0 <= dir_raw < 6) else -1}
+                packed: dict[str, object] = {
+                    'direction': dir_raw if (type(dir_raw) is int and 0 <= dir_raw < 6) else -1
+                }
                 for k in num_keys:
                     packed[k] = self.number(_read(row, k, None))
                 for flag_key in ('ref_properties_valid', 'max_enthalpy_valid'):
