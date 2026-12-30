@@ -4,6 +4,7 @@ import importlib.metadata
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from time import perf_counter
@@ -84,7 +85,7 @@ for stage, expected_abi in extensions._VERSIONS.items():
 extensions.require_phase_capability()
 extensions.require_desktop_hx_capability()
 adjoint_abi = extensions.require_adjoint_capability()
-mcp_ws = v1 / 'tmp/mcp-embedded-smoke'
+mcp_ws = root.parent / 'mcp-embedded-smoke'
 mcp_ws.mkdir(parents=True, exist_ok=True)
 mcp_req = '\n'.join([
     json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
@@ -94,22 +95,26 @@ mcp_req = '\n'.join([
     json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}}),
     json.dumps({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {'name': 'tm1_capabilities', 'arguments': {}}}),
 ]) + '\n'
-mcp_proc = subprocess.run(
-    [sys.executable, '-I', '-B', '-m', 'tm1.mcp', '--workspace', str(mcp_ws)],
-    input=mcp_req,
-    text=True,
-    capture_output=True,
-    cwd=root,
-    timeout=60,
-)
-assert mcp_proc.returncode == 0, mcp_proc.stderr
-mcp_lines = [json.loads(line) for line in mcp_proc.stdout.splitlines() if line.strip()]
-assert [m['id'] for m in mcp_lines] == [1, 2, 3]
-assert mcp_lines[0]['result']['protocolVersion'] == '2025-11-25'
-mcp_tools = [t['name'] for t in mcp_lines[1]['result']['tools']]
-assert len(mcp_tools) == 14 and 'tm1_capabilities' in mcp_tools
-mcp_caps = mcp_lines[2]['result']['structuredContent']['data']
-assert mcp_caps['bo'] is ('torch' in expected) and mcp_caps['ntop_mode'] == 'none'
+try:
+    mcp_proc = subprocess.run(
+        [sys.executable, '-I', '-B', '-m', 'tm1.mcp', '--workspace', str(mcp_ws)],
+        input=mcp_req,
+        text=True,
+        encoding='utf-8',
+        capture_output=True,
+        cwd=root,
+        timeout=60,
+    )
+    assert mcp_proc.returncode == 0, mcp_proc.stderr
+    mcp_lines = [json.loads(line) for line in mcp_proc.stdout.splitlines() if line.strip()]
+    assert [m['id'] for m in mcp_lines] == [1, 2, 3]
+    assert mcp_lines[0]['result']['protocolVersion'] == '2025-11-25'
+    mcp_tools = [t['name'] for t in mcp_lines[1]['result']['tools']]
+    assert len(mcp_tools) == 14 and 'tm1_capabilities' in mcp_tools
+    mcp_caps = mcp_lines[2]['result']['structuredContent']['data']
+    assert mcp_caps['bo'] is ('torch' in expected) and mcp_caps['ntop_mode'] == 'none'
+finally:
+    shutil.rmtree(mcp_ws, ignore_errors=True)
 abi = extensions.load('geometry').module.INTERFACE_VERSION
 fixed = []
 for item in json.load(sys.stdin):
