@@ -72,7 +72,9 @@ _BACKEND_EXACT = frozenset({
 _WORKER_EXTRA_PREFIXES = (
     'src/tm1/applications/worker/',
     'src/tm1/applications/ntop/',
+    'src/tm1/mcp/',
     'tests/python/worker/',
+    'tests/python/mcp/',
 )
 
 _FRONTEND_PREFIXES = (
@@ -121,7 +123,9 @@ _INTEGRATION_PREFIXES = (
     'src/tm1/applications/protocol/',
     'src/tm1/applications/worker/',
     'src/tm1/applications/ntop/',
+    'src/tm1/mcp/',
     'tests/python/worker/fixtures/',
+    'tests/python/mcp/',
     'native/',
     'engineering/native_build/',
     'engineering/scripts/',
@@ -129,11 +133,16 @@ _INTEGRATION_PREFIXES = (
     '.github/actions/',
 )
 _INTEGRATION_EXACT = frozenset({
+    'src/tm1/applications/optimization/phase_bundle.py',
+    'src/tm1/file_io/vtk_export.py',
     'desktop/frontend/bridge.ts',
     'desktop/frontend/study/api.ts',
+    'desktop/frontend/study/designFields.ts',
     'desktop/frontend/study/projection.ts',
     'desktop/frontend/study/NtopBuild.tsx',
     'desktop/frontend/study/GeometryQuality.tsx',
+    'desktop/frontend/report/protocol.ts',
+    'desktop/frontend/report/useReport.ts',
     'desktop/scripts/templates.py',
     'desktop/scripts/run_worker_integration.py',
     'desktop/tests/test_engine.py',
@@ -523,11 +532,11 @@ def _read_expected_abis(extensions_path: Path) -> tuple[dict[str, dict[str, int]
     tree = ast.parse(extensions_path.read_text(encoding='utf-8'), filename=str(extensions_path))
     found: dict[str, list[tuple[ast.expr | None, int]]] = {}
     for name, value, lineno in _top_level_bindings(tree):
-        if name in ('_VERSIONS', 'A1_INTERFACE_VERSION', 'PHASE_INTERFACE_VERSION'):
+        if name in ('_VERSIONS', 'A1_INTERFACE_VERSION', 'PHASE_INTERFACE_VERSION', 'ADJOINT_INTERFACE_VERSION'):
             found.setdefault(name, []).append((value, lineno))
 
     violations: list[str] = []
-    for key in ('_VERSIONS', 'A1_INTERFACE_VERSION', 'PHASE_INTERFACE_VERSION'):
+    for key in ('_VERSIONS', 'A1_INTERFACE_VERSION', 'PHASE_INTERFACE_VERSION', 'ADJOINT_INTERFACE_VERSION'):
         entries = found.get(key, [])
         if len(entries) != 1:
             violations.append(f'src/tm1/cpp_interface/extensions.py: expected one {key} binding, found {len(entries)}')
@@ -537,10 +546,13 @@ def _read_expected_abis(extensions_path: Path) -> tuple[dict[str, dict[str, int]
     versions_node, versions_line = found['_VERSIONS'][0]
     a1_ver = _int_constant(found['A1_INTERFACE_VERSION'][0][0])
     phase_ver = _int_constant(found['PHASE_INTERFACE_VERSION'][0][0])
+    adjoint_ver = _int_constant(found['ADJOINT_INTERFACE_VERSION'][0][0])
     if a1_ver is None:
         violations.append('src/tm1/cpp_interface/extensions.py: A1_INTERFACE_VERSION must be an integer literal')
     if phase_ver is None:
         violations.append('src/tm1/cpp_interface/extensions.py: PHASE_INTERFACE_VERSION must be an integer literal')
+    if adjoint_ver is None:
+        violations.append('src/tm1/cpp_interface/extensions.py: ADJOINT_INTERFACE_VERSION must be an integer literal')
     if not isinstance(versions_node, ast.Dict):
         violations.append(f'src/tm1/cpp_interface/extensions.py:{versions_line}: _VERSIONS must be a dict literal')
         return None, violations
@@ -568,13 +580,17 @@ def _read_expected_abis(extensions_path: Path) -> tuple[dict[str, dict[str, int]
             f'src/tm1/cpp_interface/extensions.py:{versions_line}: _VERSIONS keys {sorted(stage_versions)} '
             f'do not match expected {sorted(_ABI_STAGES)}'
         )
-    if violations or a1_ver is None or phase_ver is None:
+    if violations or a1_ver is None or phase_ver is None or adjoint_ver is None:
         return None, violations
 
     return {
         '_tm1_geometry': {'INTERFACE_VERSION': stage_versions['geometry'], 'PHASE_INTERFACE_VERSION': phase_ver},
         '_tm1_preparation': {'INTERFACE_VERSION': stage_versions['preparation'], 'A1_INTERFACE_VERSION': a1_ver},
-        '_tm1_solver': {'INTERFACE_VERSION': stage_versions['solver'], 'A1_INTERFACE_VERSION': a1_ver},
+        '_tm1_solver': {
+            'INTERFACE_VERSION': stage_versions['solver'],
+            'A1_INTERFACE_VERSION': a1_ver,
+            'ADJOINT_INTERFACE_VERSION': adjoint_ver,
+        },
         '_tm1_result': {'INTERFACE_VERSION': stage_versions['result'], 'A1_INTERFACE_VERSION': a1_ver},
     }, []
 

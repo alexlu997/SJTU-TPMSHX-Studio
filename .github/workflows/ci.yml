@@ -74,7 +74,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: native/lib/windows-x64
-          key: native-lib-v3-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**', '.github/actions/setup-msvc/action.yml') }}
+          key: native-lib-v4-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**', '.github/actions/setup-msvc/action.yml') }}
       - name: Compute CoolProp cache key
         id: coolprop-key
         if: steps.native-lib-cache.outputs.cache-hit != 'true'
@@ -131,7 +131,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: native/lib/windows-x64
-          key: native-lib-v3-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**', '.github/actions/setup-msvc/action.yml') }}
+          key: native-lib-v4-windows-x64-cp313-${{ hashFiles('native/**', '!native/lib/**', '!native/**/*.md', 'tests/cpp/**', 'engineering/native_build/dependencies-lock.toml', 'engineering/native_build/cmake/**', 'engineering/scripts/build_native_dependencies.py', 'engineering/scripts/build_coolprop.py', 'engineering/scripts/generate_native_model_coefficients.py', 'src/tm1/model_configs/**', 'src/tm1/physical_models/df_surrogate/_prebuilt/**', '.github/actions/setup-msvc/action.yml') }}
       - name: Verify cached native extensions
         if: steps.native-lib-cache.outputs.cache-hit == 'true'
         shell: bash

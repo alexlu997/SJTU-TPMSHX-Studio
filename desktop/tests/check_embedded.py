@@ -71,6 +71,8 @@ for stage, expected_abi in extensions._VERSIONS.items():
     assert loaded.module.INTERFACE_VERSION == expected_abi
     if stage == 'geometry':
         assert callable(getattr(loaded.module, 'lattice_surface', None))
+    if stage == 'solver':
+        assert callable(getattr(loaded.module, 'adjoint_v1', None))
     sidecar = json.loads((native_dir / meta_name).read_text(encoding='utf-8'))
     assert set(sidecar.keys()) == sidecar_keys, (stage, sidecar.keys())
     assert sidecar['component'] == stage and sidecar['platform'] == 'windows-x64'
@@ -81,6 +83,33 @@ for stage, expected_abi in extensions._VERSIONS.items():
     assert recorded['verified_source_commit'] == sidecar['source_commit'] and recorded['source_changes'] == 0
 extensions.require_phase_capability()
 extensions.require_desktop_hx_capability()
+adjoint_abi = extensions.require_adjoint_capability()
+mcp_ws = v1 / 'tmp/mcp-embedded-smoke'
+mcp_ws.mkdir(parents=True, exist_ok=True)
+mcp_req = '\n'.join([
+    json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
+        'protocolVersion': '2025-11-25', 'clientInfo': {'name': 'verify_kit', 'version': '1'}, 'capabilities': {},
+    }}),
+    json.dumps({'jsonrpc': '2.0', 'method': 'notifications/initialized'}),
+    json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}}),
+    json.dumps({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {'name': 'tm1_capabilities', 'arguments': {}}}),
+]) + '\n'
+mcp_proc = subprocess.run(
+    [sys.executable, '-I', '-B', '-m', 'tm1.mcp', '--workspace', str(mcp_ws)],
+    input=mcp_req,
+    text=True,
+    capture_output=True,
+    cwd=root,
+    timeout=60,
+)
+assert mcp_proc.returncode == 0, mcp_proc.stderr
+mcp_lines = [json.loads(line) for line in mcp_proc.stdout.splitlines() if line.strip()]
+assert [m['id'] for m in mcp_lines] == [1, 2, 3]
+assert mcp_lines[0]['result']['protocolVersion'] == '2025-11-25'
+mcp_tools = [t['name'] for t in mcp_lines[1]['result']['tools']]
+assert len(mcp_tools) == 14 and 'tm1_capabilities' in mcp_tools
+mcp_caps = mcp_lines[2]['result']['structuredContent']['data']
+assert mcp_caps['bo'] is ('torch' in expected) and mcp_caps['ntop_mode'] == 'none'
 abi = extensions.load('geometry').module.INTERFACE_VERSION
 fixed = []
 for item in json.load(sys.stdin):
@@ -171,7 +200,7 @@ try:
 finally:
     exchange.close()
 assert not any((v1 / 'exchange').iterdir())
-print(json.dumps(dict(sqlite=sqlite, fixed=fixed, resources_sha256=resources_sha256(), packages=packages, absent=absent, geometry_abi=abi, geometry_bytes=cold.nbytes,
+print(json.dumps(dict(sqlite=sqlite, fixed=fixed, resources_sha256=resources_sha256(), packages=packages, absent=absent, geometry_abi=abi, adjoint_abi=adjoint_abi, mcp_tools=len(mcp_tools), geometry_bytes=cold.nbytes,
                       cold_ms=(mid-start)*1000, hot_ms=(end-mid)*1000, result_cache_hits=1,
                       reserved_bytes=exchange._reserved_bytes,
                       checks=['block.busy', 'mesh.too_large', 'empty', 'repeat release', 'cache clear', 'Ts to Ta',

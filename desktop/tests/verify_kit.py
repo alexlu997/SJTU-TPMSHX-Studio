@@ -99,7 +99,7 @@ def main():
     expected_wheels = packaging_inputs.resolve_wheel_specs(REPO_ROOT, include_bo='torch' in deps)
     assert deps == {name: ver for name, (ver, _) in expected_wheels.items()}
     expected_pins = packaging_inputs.load_native_pins(PACKAGING / 'native-pins.json')
-    expected_abis, _, _ = packaging_inputs.read_expected_abis_ast(REPO_ROOT / 'src/tm1/cpp_interface/extensions.py')
+    expected_abis, _ = packaging_inputs.read_expected_abis_ast(REPO_ROOT / 'src/tm1/cpp_interface/extensions.py')
     native_hashes = json.loads((dest / 'native-hashes.json').read_text(encoding='utf-8'))
     for comp, expected_commit in expected_pins.items():
         lib_name = f'_tm1_{comp}.pyd'

@@ -61,7 +61,8 @@ checks the seven-file archive and both phase packages before publication. It ack
 the staged test packages as aborted.
 
 For each staged base and CPU BO kit, run `desktop/tests/verify_kit.py` and
-`desktop/tests/study_flow.py` in a fresh lab. Verify the installed libraries and
+`desktop/tests/study_flow.py` in a fresh lab. Verify the installed libraries,
+adjoint capability (`ADJOINT_INTERFACE_VERSION = 1`), embedded stdio MCP handshake, and
 resource digest. Check the four fixed Shanghai one-thread digests separately from
 automatic-thread runs. WebView2 must complete five cases, consume 27 meshes, discard
 one late reply, release all handles and GPU objects, reload history, and reproduce

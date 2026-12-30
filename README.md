@@ -1,6 +1,6 @@
 # SJTU-TPMSHX-Studio
 
-SJTU-TPMSHX-Studio combines the TM1 C++17/Python TPMS heat exchanger solver with a Windows x64 Tauri desktop studio (Rust + React/WebGL2), a multi-objective study/optimization suite, and a deterministic AI report Agent harness (`desktop/src-tauri/src/harness/`). C++17 runs the numerical core (coupled 2D/3D flow-thermal solver with AVX2 SIMD and Block-GMG multigrid, experimental resistance calibration `desktop_hx_v1`, H30 engineering metrics, and Route 2 3D graded `L`/`t` Poisson phase with continuous full-box/6-face topological certification); Python runs the worker, CLI, stateless JSON API (`tm1.api`), Bayesian optimization, and dual-mode nTop reverse-modeling workflows (`tm1.ntop-build/1`); Rust and React run the desktop workbench and AI report harness.
+SJTU-TPMSHX-Studio combines the TM1 C++17/Python TPMS heat exchanger solver with a Windows x64 Tauri desktop studio (Rust + React/WebGL2), a multi-objective study/optimization suite, an official pure-stdlib stdio MCP server (`python -m tm1.mcp`), and a deterministic AI report Agent harness (`desktop/src-tauri/src/harness/`). C++17 runs the numerical core (coupled 2D/3D flow-thermal solver with AVX2 SIMD and Block-GMG multigrid, steady-state water/air discrete adjoint sensitivities `ADJOINT_INTERFACE_VERSION = 1`, experimental resistance calibration `desktop_hx_v1`, H30 engineering metrics, and Route 2 3D graded `L`/`t` Poisson phase with continuous full-box/6-face topological certification); Python runs the worker, CLI, stateless JSON API (`tm1.api`), stdio MCP server (`tm1.mcp`), Bayesian and free-form adjoint optimization, streaming ParaView export (`.vtr`/`.vti`/`.vtu`), and dual-mode nTop reverse-modeling workflows (`tm1.ntop-build/1`); Rust and React run the multiplexed desktop workbench and AI report harness.
 
 ## Deterministic AI report harness
 
@@ -10,8 +10,8 @@ The desktop studio embeds a Rust Agent harness (`desktop/src-tauri/src/harness/`
 | --- | --- | --- |
 | Prompt cache context | [context.rs](desktop/src-tauri/src/harness/context.rs) | Four-layer prompt assembly (byte-identical L0 static prefix, L1 epoch-anchored memory/compaction slot, L2 append-only history, L3 transient `<turn_context>`) for OpenAI Responses/Chat Completions and DeepSeek Reasoner. |
 | Dual-track compaction & memory | [compaction.rs](desktop/src-tauri/src/harness/compaction.rs), [ledger.rs](desktop/src-tauri/src/harness/ledger.rs), [memory.rs](desktop/src-tauri/src/harness/memory.rs) | Auto-compacts at 32k tokens (`llm_summary` or `deterministic_only`) while anchoring sealed `FactSet/v1` values in a deterministic Run Ledger; supports user-editable `memory.md` with privacy and verbatim-echo guards. |
-| Grounded tool calling & approval | [tools.rs](desktop/src-tauri/src/harness/tools.rs), [proposal.rs](desktop/src-tauri/src/harness/proposal.rs), [sweep.rs](desktop/src-tauri/src/harness/sweep.rs), [policy.rs](desktop/src-tauri/src/harness/policy.rs) | Exposes 8 strict-schema tools (`additionalProperties: false`), including single-case proposals and 2–8 point 1D sweeps; enforces literal user-turn `quote` grounding and SHA-256 `proposal_hash` approval gates. |
-| Fact verification & audit logs | [claims.rs](desktop/src-tauri/src/harness/claims.rs), [journal.rs](desktop/src-tauri/src/harness/journal.rs), [trace.rs](desktop/src-tauri/src/harness/trace.rs) | Verifies inline numerical citations (`[[fact:r{seq}c{col}:metric]]`) against sealed `FactSet/v1` records, persists hash-chained UTF-8 `thread.jsonl` logs indexed in SQLite, and emits ephemeral `ToolStep/v1` execution traces. |
+| Grounded tool calling & approval | [tools.rs](desktop/src-tauri/src/harness/tools.rs), [study_tools.rs](desktop/src-tauri/src/harness/study_tools.rs), [proposal.rs](desktop/src-tauri/src/harness/proposal.rs), [sweep.rs](desktop/src-tauri/src/harness/sweep.rs), [policy.rs](desktop/src-tauri/src/harness/policy.rs) | Exposes closed-schema tools (`additionalProperties: false`) for single-case proposals, 2–8 point 1D sweeps, read-only Study/QC evidence, and manual-only Study/nTop-preview proposals; enforces literal user-turn `quote` grounding, SHA-256 proposal hashes, and strict human-only isolation for native nTop delivery. |
+| Fact verification & audit logs | [claims.rs](desktop/src-tauri/src/harness/claims.rs), [journal.rs](desktop/src-tauri/src/harness/journal.rs), [trace.rs](desktop/src-tauri/src/harness/trace.rs) | Verifies inline numerical citations (`[[fact:r{seq}c{col}:metric]]`, `[[fact:s{seq}c{col}:metric]]`, `[[fact:q{seq}:metric]]`) against sealed `FactSet/v1`, `StudyFactSet/v1`, and `QcFactSet/v1` records, persists hash-chained UTF-8 `thread.jsonl` logs (schema v1–v5) indexed in SQLite, and emits ephemeral `ToolStep/v1` execution traces. |
 
 ## Computation layout
 
@@ -33,8 +33,9 @@ Start with `src/tm1/compute.py` to trace the three-stage call order, or `src/tm1
 │   └── tests/                   # Node unit tests, simulated-IPC Chrome checks, and kit verifiers
 ├── src/tm1/                     # Python package (`tm1`)
 │   ├── api.py, compute.py       # Stateless JSON API & three-stage runner
+│   ├── mcp/                     # Pure-stdlib stdio MCP server (`python -m tm1.mcp`)
 │   ├── preprocess/              # 2D/3D/Quick preparation & preflight
-│   ├── solvers/                 # Solver stage wrappers & physical ledger
+│   ├── solvers/                 # Solver stage wrappers, adjoint API & physical ledger
 │   ├── postprocess/             # Metrics evaluation, claims & export
 │   ├── cpp_interface/           # Native extension loaders & .pyi stubs
 │   ├── physical_models/         # Fluid/TPMS/Nu/D-F models & surrogates
@@ -44,7 +45,7 @@ Start with `src/tm1/compute.py` to trace the three-stage call order, or `src/tm1
 │   └── dev_tools/               # Environment lock checker
 ├── native/                      # C++17 computational core & nanobind bindings
 │   ├── geometry/, preprocess/, postprocess/, numerics/
-│   ├── solver/                  # drivers/, flow/, thermal/, linalg/, quick_design/, stage/
+│   ├── solver/                  # drivers/, flow/, thermal/, adjoint/, linalg/, quick_design/, stage/
 │   ├── include/tpmshx/          # Public C++ headers
 │   └── bindings/                # nanobind modules (_tm1_geometry/preparation/solver/result)
 ├── tests/                       # Python regression suite (tests/python/) & C++ unit tests (tests/cpp/)
@@ -62,6 +63,7 @@ python main.py                  # Show CLI / worker usage (launch TM1.exe for de
 python main.py run case.json    # Full 2D/3D CLI solve
 python main.py design ...       # Quick Design sizing
 python main.py optimize ...     # Multi-condition / parametric BO
+python -m tm1.mcp --workspace E:\TM1-MCP  # Official stdio MCP server (2025-11-25 / 2025-06-18)
 ```
 
 ## Documentation

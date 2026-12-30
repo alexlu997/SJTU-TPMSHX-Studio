@@ -143,7 +143,7 @@ def stage_python(python):
 
 def stage_native(engine):
     pins = packaging_inputs.load_native_pins(PINS_FILE)
-    expected_abis, _, _ = packaging_inputs.read_expected_abis_ast(
+    expected_abis, _ = packaging_inputs.read_expected_abis_ast(
         ROOT / 'src/tm1/cpp_interface/extensions.py'
     )
     records = {}
@@ -198,6 +198,8 @@ for stage, path_str in paths.items():
         raise ValueError(f'Missing or dirty staged sidecar for {stage}')
     if stage == 'geometry' and not callable(getattr(loaded.module, 'lattice_surface', None)):
         raise ValueError('Missing lattice_surface')
+    if stage == 'solver' and not callable(getattr(loaded.module, 'adjoint_v1', None)):
+        raise ValueError('Missing adjoint_v1')
     actual[stage] = loaded.module.INTERFACE_VERSION
 extensions.require_phase_capability(paths['geometry'])
 extensions.require_desktop_hx_capability(
@@ -205,6 +207,7 @@ extensions.require_desktop_hx_capability(
     solver_path=paths['solver'],
     result_path=paths['result'],
 )
+extensions.require_adjoint_capability(paths['solver'])
 print(json.dumps(actual))
 '''
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith('TPMSHX_')}

@@ -321,7 +321,7 @@ def load_rust_license_supplements(
     return result
 
 
-def read_expected_abis_ast(extensions_path: Path) -> tuple[dict[str, int], int, int]:
+def read_expected_abis_ast(extensions_path: Path) -> tuple[dict[str, int], dict[str, int]]:
     tree = ast.parse(extensions_path.read_text(encoding='utf-8'), filename=str(extensions_path))
     values: dict[str, ast.expr] = {}
     for node in tree.body:
@@ -350,4 +350,8 @@ def read_expected_abis_ast(extensions_path: Path) -> tuple[dict[str, int], int, 
             raise ValueError(f'{extensions_path}: {name} must be an int literal')
         return node.value
 
-    return versions, _get_int('A1_INTERFACE_VERSION'), _get_int('PHASE_INTERFACE_VERSION')
+    return versions, {
+        'a1': _get_int('A1_INTERFACE_VERSION'),
+        'phase': _get_int('PHASE_INTERFACE_VERSION'),
+        'adjoint': _get_int('ADJOINT_INTERFACE_VERSION'),
+    }

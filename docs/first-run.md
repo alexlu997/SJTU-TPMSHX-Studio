@@ -36,6 +36,7 @@ python main.py summary examples/cases/air_2d.json --dry-run
 python main.py run examples/cases/air_2d.json -o .cache/air_2d
 python main.py design examples/cases/design_case.json -o .cache/design
 python main.py optimize INPUT.json .cache/opt
+python -B -X utf8 -m tm1.mcp --workspace .cache/mcp-workspace
 ```
 
 Three-stage Python entry (`src/tm1/compute.py`):

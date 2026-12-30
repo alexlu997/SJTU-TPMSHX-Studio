@@ -53,12 +53,17 @@ def _make_abi_repo(root: Path) -> None:
         root / 'src/tm1/cpp_interface/extensions.py',
         "_VERSIONS = {'result': 3, 'geometry': 5, 'preparation': 5, 'solver': 3}\n"
         'A1_INTERFACE_VERSION = 1\n'
-        'PHASE_INTERFACE_VERSION = 2\n',
+        'PHASE_INTERFACE_VERSION = 2\n'
+        'ADJOINT_INTERFACE_VERSION = 1\n',
     )
     cpp_specs = {
         'geometry': 'module.attr("PHASE_INTERFACE_VERSION") = 2;\nmodule.attr("INTERFACE_VERSION") = 5;\n',
         'preparation': 'module.attr("A1_INTERFACE_VERSION") = 1;\nmodule.attr("INTERFACE_VERSION") = 5;\n',
-        'solver': 'module.attr("A1_INTERFACE_VERSION") = 1;\nmodule.attr("INTERFACE_VERSION") = 3;\n',
+        'solver': (
+            'module.attr("A1_INTERFACE_VERSION") = 1;\n'
+            'module.attr("ADJOINT_INTERFACE_VERSION") = 1;\n'
+            'module.attr("INTERFACE_VERSION") = 3;\n'
+        ),
         'result': 'module.attr("A1_INTERFACE_VERSION") = 1;\nmodule.attr("INTERFACE_VERSION") = 3;\n',
     }
     for stage, attrs in cpp_specs.items():
@@ -72,7 +77,7 @@ def _make_abi_repo(root: Path) -> None:
     stub_specs = {
         'geometry': 'INTERFACE_VERSION: int = 5\nPHASE_INTERFACE_VERSION: int = 2\n',
         'preparation': 'INTERFACE_VERSION: int = 5\nA1_INTERFACE_VERSION: int = 1\n',
-        'solver': 'INTERFACE_VERSION: int = 3\nA1_INTERFACE_VERSION: int = 1\n',
+        'solver': 'INTERFACE_VERSION: int = 3\nA1_INTERFACE_VERSION: int = 1\nADJOINT_INTERFACE_VERSION: int = 1\n',
         'result': 'INTERFACE_VERSION: int = 3\nA1_INTERFACE_VERSION: int = 1\n',
     }
     for stage, body in stub_specs.items():
@@ -82,7 +87,7 @@ def _make_abi_repo(root: Path) -> None:
         '# Native stages\n\n```toml\n'
         '_tm1_geometry = { INTERFACE_VERSION = 5, PHASE_INTERFACE_VERSION = 2 }\n'
         '_tm1_preparation = { INTERFACE_VERSION = 5, A1_INTERFACE_VERSION = 1 }\n'
-        '_tm1_solver = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }\n'
+        '_tm1_solver = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1, ADJOINT_INTERFACE_VERSION = 1 }\n'
         '_tm1_result = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }\n'
         '```\n',
     )
@@ -117,6 +122,17 @@ def test_docs_plus_native_binding_routes_backend_linux_rust_and_integration():
         'linux_postprocess': True,
         'integration': True,
     }
+
+
+def test_mcp_phase_bundle_and_vtk_paths_route_integration():
+    mcp_flags = classify_paths(['src/tm1/mcp/__main__.py'])
+    assert mcp_flags['backend'] and mcp_flags['worker_extra'] and mcp_flags['integration']
+    for rel in (
+        'src/tm1/applications/optimization/phase_bundle.py',
+        'src/tm1/file_io/vtk_export.py',
+    ):
+        flags = classify_paths([rel])
+        assert flags['backend'] and flags['integration']
 
 
 def test_frontend_only_skips_backend_rust_and_integration():
@@ -291,12 +307,21 @@ def test_abi_parity_allows_prose_reformatting_and_catches_all_drift_modes(tmp_pa
         tmp_path / 'docs/native-stages.md',
         '# Renamed heading\n\nSome prose mentioning 3/3/2/3 historically.\n\n```toml\n'
         '_tm1_result = { A1_INTERFACE_VERSION = 1, INTERFACE_VERSION = 3 }\n'
-        '_tm1_solver = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }\n'
+        '_tm1_solver = { ADJOINT_INTERFACE_VERSION = 1, INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }\n'
         '_tm1_preparation = { A1_INTERFACE_VERSION = 1, INTERFACE_VERSION = 5 }\n'
         '_tm1_geometry = { PHASE_INTERFACE_VERSION = 2, INTERFACE_VERSION = 5 }\n'
         '```\n',
     )
     assert check_abi_parity(tmp_path) == []
+
+    # Missing ADJOINT_INTERFACE_VERSION in solver stub fails.
+    _make_abi_repo(tmp_path)
+    _write(
+        tmp_path / 'src/tm1/cpp_interface/_tm1_solver.pyi',
+        'INTERFACE_VERSION: int = 3\nA1_INTERFACE_VERSION: int = 1\n',
+    )
+    assert any('_tm1_solver.pyi' in msg for msg in check_abi_parity(tmp_path))
+    _make_abi_repo(tmp_path)
 
     # Old ABI 3/3/2/3 in TOML fails.
     _write(
