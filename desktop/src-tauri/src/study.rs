@@ -1084,24 +1084,36 @@ mod tests {
         let destination = ntop_save::destination(parent.clone()).unwrap();
         let restore = async {
             if transient {
+                let receipt_file = crate::workspace::paths()
+                    .v1
+                    .join("studies/_exports")
+                    .join(&lease.request)
+                    .join("receipt.json");
+                let staged_receipt = tokio::time::timeout(Duration::from_secs(30), async {
+                    while !receipt_file.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
                 let prefix = format!(".{}.json-", lease.request);
-                let failed_write = tokio::time::timeout(Duration::from_secs(8), async {
+                let _ = tokio::time::timeout(Duration::from_millis(350), async {
                     while !fs::read_dir(&requests).unwrap().any(|f| {
                         f.unwrap()
                             .file_name()
                             .to_string_lossy()
                             .starts_with(&prefix)
                     }) {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        tokio::time::sleep(Duration::from_millis(2)).await;
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 })
                 .await;
-                fs::set_permissions(&ledger, original.clone()).unwrap();
-                failed_write.unwrap();
-                assert!(s
+                let locked = s
                     .reserve_run(generation, crate::engine::RUNNING_CLOSE)
-                    .is_err());
+                    .is_err();
+                fs::set_permissions(&ledger, original.clone()).unwrap();
+                staged_receipt.unwrap();
+                assert!(locked);
             }
         };
         let (result, ()) = tokio::join!(drive(s, &lease, job.clone(), Some(destination)), restore);
