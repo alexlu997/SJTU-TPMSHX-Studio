@@ -126,6 +126,15 @@ class Catalog:
             keys = ('study_token', 'pick', 'config_sha256', 'phase', 'detail')
             ops[mesh] = ('tm1.applications.worker.surface_mesh.export_study_mesh', keys)
             strict[mesh] = set(keys)
+            for op in ('export_field_block', 'export_field_group', 'cached_quality', 'export_paraview'):
+                ops['study.' + op] = ('tm1.applications.worker.study_api.design_read', ('request',))
+                strict['study.' + op] = {'request'}
+            for op in ('export_paraview', 'cancel_paraview', 'release_paraview'):
+                args = ('request_id',)
+                if op == 'export_paraview':
+                    args += ('job_id', 'expected_result_id', 'result_sha256', 'metrics_sha256', 'options')
+                ops['result.' + op] = ('tm1.applications.worker.control.' + op, args)
+                strict['result.' + op] = set(args)
             for op in ('ntop_bind', 'ntop_publish_ack', 'ntop_recover'):
                 ops['study.' + op] = ('tm1.applications.worker.study_api.' + op, ('request',))
                 strict['study.' + op] = {'request'}
@@ -172,6 +181,15 @@ class Catalog:
                         or any(type(value.get(k)) is not int or not 0 < value[k] <= limit
                                for k, limit in (('generation', 2**32 - 1), ('epoch', 2**53 - 1)))):
                     raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Invalid mesh identity', path=part)
+            if name.startswith('result.') and name.endswith('_paraview'):
+                from tm1.applications.worker.study_protocol import validate, reject
+                if name == 'result.export_paraview':
+                    validate(value, 'ResultExport', 'params')
+                    fields = value['options']['fields']
+                    if len(set(fields)) != len(fields):
+                        reject(field='params.options.fields')
+                else:
+                    validate(value['request_id'], 'ID', 'params.request_id')
             if name == 'geometry.export_study_mesh':
                 from tm1.applications.worker.study_protocol import validate
                 for key, spec in zip(self._required[name], ('H', 'Pick', 'H', 'A|B|S', 'low|medium|high')):

@@ -39,7 +39,7 @@ export type Availability = {enabled:boolean;reason_zh:string|null}
 export type Caps = {
   contract:'tm1.desktop-study/1';owner:Owner;active:JobKey|null
   ntop_build_v1?:NtopCaps
-  features:Record<'quick'|'quick_verify'|'parametric'|'continuous'|'bo'|'sobol'|'fine'|'continuous_fine'|'ntop'|'phase_v2'|'phase_qc'|'study_mesh'|'implicit'|'desktop_hx_v1'|'spline_gradient_v1'|'full_3d',Availability>
+  features:Record<'quick'|'quick_verify'|'parametric'|'continuous'|'bo'|'sobol'|'fine'|'continuous_fine'|'ntop'|'phase_v2'|'phase_qc'|'study_mesh'|'study_fields'|'implicit'|'desktop_hx_v1'|'spline_gradient_v1'|'full_3d',Availability>
   limits:Record<'max_export_points'|'quick_combinations'|'design_budget'|'conditions'|'control_axis'|'decision_dim'|'max_phase_points'|'max_package_bytes'|'max_implicit_points'|'max_qc_voxels'|'token_ttl_s',number>
   defaults:Defaults|null
 }
@@ -190,7 +190,8 @@ export type Origin = {kind:'study';label:string;pick:Pick;config_sha256:string}
 export type Load = {
   base_revision:number;source:Origin;shape:Grid;domain_mm:Vec;topology:Topology
   ports:Port[];L_range_mm:Range;t_range_mm:Range;warnings_zh:string[]
-} & ({mode:'editable';config:Case}|{mode:'locked';study_token:string;expires_utc:string;result_id:string|null;geometry_only:true})
+} & ({mode:'editable';config:Case}|{mode:'locked';study_token:string;expires_utc:string;result_id:string|null;geometry_only:true
+    thermal?:{inletsK:[number,number];converged:boolean;result_sha256:string;metrics_sha256:string}})
 export type Port = {
   side:'A'|'B';role:'inlet'|'outlet';face:'x_min'|'x_max'|'y_min'|'y_max'|'z_min'|'z_max'
   flow:Vec;center_mm:Vec;ranges_mm:[Range,Range,Range];full_face:boolean
@@ -221,10 +222,10 @@ export type Quality={
   state:string;core:string;coverage:string;boundary:string;manifold_seal:string;port_scope:string;export_allowed:boolean
   warnings:string[];failures:string[];unresolved:string[];checked_counts?:Grid
   wall?:{state:string;min_normal_mm?:number;min_clearance_mm?:number;min_required_mm?:number;certified?:boolean
-    reach_lower_mm?:number;worst_xyz_mm?:Vec;min_normal_xyz_mm?:Vec;clearance_lower_mm?:number|null;reason_zh?:string;tube?:Tube}
+    reach_lower_mm?:number;worst_xyz_mm?:Vec;min_normal_xyz_mm?:Vec;clearance_pair_mm?:[Vec,Vec]|null;clearance_lower_mm?:number|null;reason_zh?:string;tube?:Tube}
   fragment_audit?:FragmentAudit;continuous_topology?:ContinuousTopology
   distortion?:{checks?:Record<string,{state:string;observed:unknown;limit:unknown;reason_zh:string;worst_xyz_mm:Vec}>}
-  components?:Record<string,Record<string,{count:number;internal:number;boundary_fragments:number;mixed_roots:number}>>
+  components?:Record<string,Record<string,{count:number;internal:number;boundary_fragments:number;mixed_roots:number;fragments?:{first:number;first_xyz_mm?:Vec;bbox_mm?:[Vec,Vec]}[]}>>
   ports?:{side:string;role:string;face:string;connected_mm2:number;opposite_mm2:number;own_mm2:number}[]
   refinement?:{direction:string;passed:boolean;max_phase_rad:number;relative_J:number;relative_t:number}
 }

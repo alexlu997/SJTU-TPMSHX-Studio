@@ -26,10 +26,10 @@ Advertise the supported operations in `protocol.hello.operations` under `tm1.pro
   - `detail`: optional `"low" | "medium" | "high"`, default `"medium"`.
   - Reads saved HDF5 geometry (`L_field_m`, `t_field_m`, saved `topology`, saved `delta`, saved `dx/dy/dz` edges) and saved 3D field data; never uses editor form state.
   - Binary payload contains `positions`, `normals`, `indices`, and `scalars`.
-- `geometry.export_study_mesh({study_token, pick, config_sha256, phase, detail})` returns a `tm1.surface-mesh/1` descriptor. Use the current generation, a locked 3D load and `features.study_mesh.enabled`. Send `describe_mesh({generation, request: {source: "study", study_token, pick, config_sha256}, phase, detail})` through Tauri. Copy the pick and configuration digest from `load.source`. The pick binds the study attempt, revision, evidence, row, condition, grid and variant.
-- Check `source == "study"`, `geometry_only == true`, `pick`, `config_sha256`, and `study_result_id == load.result_id`. The descriptor also carries `pick_sha256`. The job, result, field, unit, schema and backend fields are null. Disable temperature controls, field probes and recoloring. If the Worker returns `study.stale_source`, load the candidate again.
+- `geometry.export_study_mesh({study_token, pick, config_sha256, phase, detail})` returns a `tm1.surface-mesh/1` descriptor. Use the current generation, a locked 3D load and `features.study_mesh.enabled`. Send `describe_mesh({generation, viewId: "study", request: {source: "study", study_token, pick, config_sha256}, phase, detail})` through Tauri. Copy the pick and configuration digest from `load.source`. The pick binds the study attempt, revision, evidence, row, condition, grid and variant.
+- Check `source == "study"`, `geometry_only == true`, `pick`, `config_sha256`, and `study_result_id == load.result_id`. The descriptor also carries `pick_sha256`. The job, result, field, unit, schema and backend fields are null. Only result meshes have a scalar tail. Study meshes always contain exactly `24 * V + 12 * T` bytes. Use an independent dynamic `Float32Array(V)` to display a verified study field from Contract 02 or 04. Keep the geometry, indices and mesh cache key when the field changes. Use the original Float64 nonuniform cell data to interpolate at vertices. Subtract the color minimum after interpolation and before conversion to Float32. Show the surface interpolation and the original cell value separately. Keep the porcelain material for geometry and screening. If the Worker returns `study.stale_source`, load the candidate again.
 - Get each nonempty block once with `mesh_bytes({generation, id: resource_id, discard})`. Set `discard` to true for a superseded reply, including a reply after the user leaves the view.
-- Rust keeps separate live handle slots for `field-block` and `surface-mesh` so loading a mesh never discards the active field block and vice versa. React applies single-flight coalescing, debounce, and generation checking; any late or superseded descriptor with a non-null `resource_id` must be discarded via Rust so the Worker releases its file and quota immediately.
+- Use the Contract 02 registry. The view and transfer kind isolate pending blocks, groups and meshes. React applies single-flight coalescing, debounce, and generation checking; any late or superseded descriptor with a non-null `resource_id` must be discarded via Rust so the Worker releases its file and quota immediately.
 
 ## 3. Units, Coordinates, and Winding
 
@@ -87,7 +87,13 @@ Total `byte_length`:
 - A case or study uses `24 * V + 12 * T` bytes.
 - `source == "result"`: `28 * V + 12 * T`
 
-Empty phase (`V == 0` and `T == 0`): valid. Set `bounds_m: null`, `byte_length: 0`, `resource_id: null`; do not create an exchange file and do not call `result.release_block`.
+Empty phase (`V == 0` and `T == 0`): valid. Set `bounds_m: null`, `byte_length: 0`, `resource_id: null`; do not create an exchange file and do not call `result.release_block`. On a generation-bound desktop request, return `mesh.empty_phase` so the binary transport does not expect a handle.
+
+### Quality coordinates
+
+Use the dedicated `study_cached_quality({generation, request})` command. The request uses the Contract 02 identity with `op:"cached_quality"`. The Worker returns the common study identity and `quality`, or null in this field if no check exists. This read never starts a check. Only use a cached preview for the same pick, source and field hashes, domain, depth and QC digest. The mesh must reproduce the same phase plan and sampling counts. Keep the original QC certification state.
+
+Place wall witnesses, minimum clearance endpoints and their segment, distortion witnesses and validated opening points in the mesh's local coordinates. Convert millimeters to meters once. Apply the root translation once for world projection. Label a fragment by adjacency, phase and first voxel. Distinguish the first voxel from the bounding box center. Neither point is a centroid. Omit invalid points. Keep markers outside the picking layer. Use the same clip vector as the mesh, including equality on the plane. A location request carries a new ticket, axis, point in mm and source digest. Enter section mode and set the fraction to the local axial coordinate divided by the domain length, clamped to [0,1].
 
 ## 6. Result Identity, Caching, and Scalar Sampling
 

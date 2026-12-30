@@ -34,6 +34,34 @@ from .study_store import META, bo_enabled, checked_view, software
 TOKEN_TTL = timedelta(minutes=10)
 
 
+def design_read(studies, request, *, exchange, export=None):
+    """Keep the verified archive pinned until the last array has been copied."""
+    keys = ("study_token", "pick", "config_sha256", "expected_result_id")
+    with studies.with_resolved_design(**{k: request[k] for k in keys}) as design:
+        op = request["op"]
+        pick = design["pick"]
+        common = dict(source="study", pick=pick, pick_sha256=digest(pick),
+                      config_sha256=design["config_sha256"], result_id=design["study_result_id"])
+        if op == "cached_quality":
+            return dict(common, quality=studies.quality_for(design))
+        if design["artifact"] is None:
+            if op == "export_paraview":
+                reject("unsupported")
+            return dict(common, available=False, reason="screening", descriptor=None)
+        job = design["producer_job_id"]
+        run = design["artifact"][1]
+        args = job, run / "results.h5", run / "metrics.json", common["result_id"]
+        stamp = design["verified"]
+        if op == "export_paraview":
+            return export(*args, stamp=stamp, design=dict(design, quality=studies.quality_for(design)))
+        if op == "export_field_group":
+            desc = exchange.verified_group(*args, request["group"])
+        else:
+            desc = exchange.verified_block(*args)
+        return dict(common, available=True, producer_job_id=job, result_sha256=stamp["result_sha256"],
+                    metrics_sha256=stamp["metrics_sha256"], descriptor=desc)
+
+
 def caps(service):
     from tm1.applications.design import defaults as design
     from tm1.applications.optimization import parametric_objectives as space
@@ -94,7 +122,7 @@ def caps(service):
                       max_package_bytes=MAX_BYTES, max_qc_voxels=MAX_VOXELS, token_ttl_s=int(TOKEN_TTL.total_seconds()))
         defaults.update(quick_fluids=["air", "water", "sco2", "co2"], desktop_hx_v1=True,
                         parameter_version=sco2_effective_nu_config().parameter_version, resources_sha256=resources_sha256())
-        features.update(desktop_hx_v1=available(), phase_v2=available(), study_mesh=available(),
+        features.update(desktop_hx_v1=available(), phase_v2=available(), study_mesh=available(), study_fields=available(),
                         spline_gradient_v1=available(), full_3d=available(), phase_qc=available(), implicit=available())
     store.retry_deferred()
     if store.recovering:
@@ -460,6 +488,13 @@ def helper(root, folder, a, source, stack, cancel=None, context=None):
             summary.update(mode="locked", study_token=secrets.token_hex(32),
                            expires_utc=(datetime.now(timezone.utc) + TOKEN_TTL).isoformat().replace("+00:00", "Z"),
                            result_id=artifact[3] if artifact else None, geometry_only=True)
+            if artifact:
+                stamp = nt.verify_result(cfg, nt.field(cfg), artifact)
+                summary["thermal"] = dict(
+                    inletsK=[cfg["fluid_" + side]["T_in_K"] for side in ("A", "B")],
+                    converged=stamp["converged"], result_sha256=stamp["result_sha256"],
+                    metrics_sha256=stamp["metrics_sha256"],
+                )
             publish(
                 folder / "locked.json", dict(config=cfg, token=summary["study_token"], source=origin, result_id=summary["result_id"])
             )

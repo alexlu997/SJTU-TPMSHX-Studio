@@ -232,7 +232,19 @@ fn valid(value: &Value, ty: &str) -> bool {
         }
     }
 }
-fn fits_json(value: &Value, limit: usize) -> bool {
+pub(crate) fn same_design(req: &Value, reply: &Value) -> bool {
+    use sha2::{Digest, Sha256};
+    let mut pick = req["pick"].clone();
+    pick.sort_all_objects();
+    validate(&pick, "Pick").is_ok()
+        && req["config_sha256"].as_str().is_some_and(hash)
+        && reply["config_sha256"] == req["config_sha256"]
+        && reply["pick"] == pick
+        && serde_json::to_vec(&pick)
+            .is_ok_and(|data| reply["pick_sha256"] == crate::ntop_save::hex(&Sha256::digest(data)))
+}
+
+pub(crate) fn fits_json(value: &Value, limit: usize) -> bool {
     struct Budget(usize);
     impl std::io::Write for Budget {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1743,6 +1755,39 @@ mod tests {
         let load = run(&s, g, json!({"kind":"load","base":base,"pick":pick}), None).await;
         let locked = &load["result"]["value"];
         let mut w = s.current(g).await.unwrap();
+        let mut read = json!({"v":1,"op":"export_field_block","pick":pick,
+            "config_sha256":locked["source"]["config_sha256"],"study_token":locked["study_token"],
+            "expected_result_id":locked["result_id"]});
+        crate::result_export::verify_staged_volume(&w, read.clone()).await;
+        let field = w
+            .design_read("export_field_block", read.clone())
+            .await
+            .unwrap();
+        assert_eq!(field["producer_job_id"], snap["job"]["job_id"]);
+        let desc = &field["descriptor"];
+        let raw = w
+            .consume(desc["resource_id"].as_str().unwrap(), false)
+            .await
+            .unwrap();
+        assert_eq!(desc["byte_length"], raw.len());
+        read["op"] = json!("export_field_group");
+        read["group"] = json!("pressure");
+        let group = w
+            .design_read("export_field_group", read.clone())
+            .await
+            .unwrap();
+        let d = &group["descriptor"];
+        let raw = w
+            .consume_group(d["resource_id"].as_str().unwrap(), false)
+            .await
+            .unwrap();
+        assert_eq!(d["byte_length"], raw.len());
+        assert!(w
+            .design_read("export_field_block", read.clone())
+            .await
+            .is_err());
+        read["expected_result_id"] = Value::Null;
+        assert!(w.design_read("export_field_group", read).await.is_err());
         let params = json!({"source":"study","pick":pick,"config_sha256":locked["source"]["config_sha256"],"study_token":locked["study_token"]});
         let desc = w
             .describe_mesh(

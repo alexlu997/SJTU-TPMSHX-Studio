@@ -5,7 +5,7 @@
 
 ## 1. Purpose
 
-Transfer one completed run's primary grid and one selected physical field group (absolute report pressure, speed magnitude, or single-side velocity components) in one immutable binary block. Contract 02 (`tm1.field-block/0`, `result.export_field_block`) remains frozen for the temperature triplet (`Ta`, `Tb`, `Ts`). Do not modify `/0` bytes, descriptors, or error semantics.
+Transfer a completed run's or a solved study candidate's primary grid and one selected physical field group (absolute report pressure, speed magnitude, or single-side velocity components) in one immutable binary block. Contract 02 (`tm1.field-block/0`, `result.export_field_block`) remains frozen for the temperature triplet (`Ta`, `Tb`, `Ts`). Do not modify `/0` bytes, descriptors, or error semantics.
 
 ## 2. RPC Inputs and Outputs
 
@@ -16,6 +16,8 @@ Advertise `result.export_field_group` in `protocol.hello.operations` under `tm1.
   - `expected_result_id`: required nonempty string matching the active temperature result identity.
   - `group`: required enum value, one of `"pressure"`, `"speed"`, `"velocity_A"`, `"velocity_B"`.
 - `result.release_block({resource_id})` -> `{released: boolean}` releases the resource through the same session-scoped exchange pool as Contract 02 and Contract 03.
+
+For a locked candidate use `describe_study_group({generation, viewId:"study", request})`. The Worker operation is `study.export_field_group({request})`. Use the Contract 02 study request with `op:"export_field_group"` and the required `group` above. Apply the same identity checks, solve and screening responses, errors and release rules. Only the nested descriptor changes to `tm1.field-block/1`. Keep the study keys outside this descriptor. Consume or discard with `field_group({generation,id:descriptor.resource_id,discard})`. Check the producer, result, hashes, shape and exact edge bytes against the temperature block before use.
 
 ## 3. Groups, Units, Components, and Provenance
 
@@ -74,3 +76,16 @@ Use the same domain error codes as Contract 02 (`job.not_found`, `result.not_rea
   ]
 }
 ```
+
+
+## ParaView export
+
+This file operation has no exchange handle. Use `export_paraview({generation,ticket,source,options})` with a fresh UUID ticket and a native save dialog. The history source contains `kind:"history",job_id,row_version,expected_result_id`. The study source contains `kind:"study",study_token,pick,config_sha256,expected_result_id`. Use `cancel_paraview({generation,ticket})` for the same export only.
+
+- Rust verifies the selected history row and sends `result.export_paraview({request_id,job_id,expected_result_id,result_sha256,metrics_sha256,options})`. For a solved study candidate use `study.export_paraview({request})` with the Contract 02 identity, `op:"export_paraview"`, `request_id` and `options`. Rust assigns a separate UUID for the Worker request. No Worker request or reply contains a destination path.
+- Options include `format`, unique `fields` and `compression` (`none` in the UI, or `zlib` on the wire). Only `vtu` requires `phase` and `detail`. Reject missing fields, invalid evidence, empty phases and 2D surfaces. Never resample a grid.
+- The default `vtr` preserves Float64 meter edges. The `vti` format requires relative spacing error and edge reconstruction error relative to the axis span at most 1e-12. On `paraview.nonuniform_grid`, select `vtr`. Use x-fastest cell order. In 2D use zero Z extent and a single Z coordinate at zero. Include the selected temperature, pressure, speed, interleaved three-component velocity and available design fields in meters. Set the third velocity component to zero in 2D.
+- A `vtu` file contains local meter coordinates, outward normals, zero-based Int64 triangle indices, cumulative offsets and UInt8 type 5. Sample the selected scalar fields from cell centers in chunks of at most 65,536 vertices. These display fields do not measure wall conditions.
+- Use raw appended little-endian XML data and UInt64 headers. Store compact UTF-8 provenance as the UInt8 FieldData array `tm1_json`. Exclude paths and credentials. For zlib, use the block count, block size, last size and compressed sizes as the header.
+- Serialize mesh extraction and export in the slow read queue. Publish the complete stage in the private session directory. Return `request_id, format, bytes, sha256, source_sha256, result_id, arrays, cells, points, compression`. Rust streams 128 KiB at a time, checks the byte count and digest, syncs the new file and publishes without replacement. Limit the file to 2 GiB and reserve 1 GiB of free space on each volume. The normal save limits still apply to all other formats.
+- Use `result.cancel_paraview({request_id})` to stop the matching operation and `result.release_paraview({request_id})` to remove its stage after success, cancellation or failure. Repeat calls have no side effects. Never delete an existing destination.

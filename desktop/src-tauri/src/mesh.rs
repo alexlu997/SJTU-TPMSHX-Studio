@@ -56,21 +56,7 @@ impl MeshLayout {
             return Err(INVALID.into());
         }
         if study {
-            use sha2::{Digest, Sha256};
-            let mut pick = params["pick"].clone();
-            pick.sort_all_objects();
-            let canonical = serde_json::to_vec(&pick).map_err(|_| INVALID)?;
-            let pick_hash: String = Sha256::digest(&canonical)
-                .iter()
-                .map(|v| format!("{v:02x}"))
-                .collect();
-            if crate::study::validate(&params["pick"], "Pick").is_err()
-                || v["pick"] != params["pick"]
-                || v["pick_sha256"] != pick_hash
-                || !params["config_sha256"]
-                    .as_str()
-                    .is_some_and(crate::study::hash)
-                || v["config_sha256"] != params["config_sha256"]
+            if !crate::study::same_design(params, v)
                 || v["geometry_only"] != true
                 || !v
                     .get("study_result_id")

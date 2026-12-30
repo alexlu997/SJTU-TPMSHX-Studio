@@ -22,23 +22,24 @@ export type Locked=Load & {mode:'locked'}
 type Owner=Field|Case|Locked
 export type Source={grid:SurfaceGrid} & (
   {input:Case;f?:never;field?:never;study?:never}|{f:Field;field:number;input?:never;study?:never}|
-  {study:Locked;generation:number;input?:never;f?:never;field?:never})
+  ({study:Locked;generation:number;input?:never;phasePlan?:string} & ({f:Field;field:number}|{f?:never;field?:never})))
 export function meshRequest({f,input,study}:Source){
   if(study)return {source:'study',study_token:study.study_token,pick:study.source.pick,config_sha256:study.source.config_sha256}
   return f?{source:'result',job_id:f.job_id,result_id:f.result_id}:{source:'config',config:input}
 }
-export function matchesMesh(d:Descriptor,{grid,f,input,study}:Source,phase:string,detail:string,initial?:string){
+export function matchesMesh(d:Descriptor,source:Source,phase:string,detail:string,initial?:string){
+  const {grid,f,input,study}=source
   if(d.phase!==phase||d.detail!==detail||d.topology!==(f?.topology??input?.geometry.tpms??study?.topology)||
      d.domain_m?.length!==3||!d.domain_m.every((v,i)=>Math.abs(v-grid.domain_m[i])<=1e-12)||
-     d.byte_length!==(f?28:24)*d.vertex_count+12*d.triangle_count)return false
+     d.byte_length!==(f&&!study?28:24)*d.vertex_count+12*d.triangle_count)return false
   if(study)return d.format==='tm1.surface-mesh/1'&&d.source==='study'&&d.geometry_only===true&&
     d.job_id===null&&d.result_id===null&&d.field===null&&d.unit===null&&d.study_result_id===study.result_id&&
-    d.wall_rule==='normal_offset_v2'&&/^[a-f0-9]{64}$/.test(d.phase_plan_sha256??'')&&
+    (!source.phasePlan||source.phasePlan===d.phase_plan_sha256)&&d.wall_rule==='normal_offset_v2'&&/^[a-f0-9]{64}$/.test(d.phase_plan_sha256??'')&&
     d.config_sha256===study.source.config_sha256&&!!d.pick?.key?.ref&&samePick(d.pick,study.source.pick)
   return d.format==='tm1.surface-mesh/0'&&(f?d.source==='result'&&d.result_id===f.result_id&&
     d.job_id===f.job_id&&d.field===initial:d.source==='config')
 }
-type State={key:string;owner?:Field;mesh?:SurfaceData;error?:string}
+type State={key:string;owner?:Owner;mesh?:SurfaceData;error?:string}
 type Cached={mesh:SurfaceData;lastHash:string;geometryHash:string}
 export const testing='__TM1_SELF_CHECK__' in window
 export const transfers={described:0,opened:0,consumed:0,discarded:0,pending:0,errors:0,
@@ -87,12 +88,12 @@ export async function digest(data:ArrayBuffer|Uint8Array<ArrayBuffer>){
 let flight=Promise.resolve()
 export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabled:boolean,persistent=true){
   const {f,input,field,grid,study}=source
-  const owner=f??input??study
+  const owner=study??f??input
   const phase=phaseCodes[phaseIndex],detail=levels[detailIndex]
   const request=meshRequest(source)
   const key=enabled?JSON.stringify({generation:study?source.generation:connection(),request:input?[input.geometry,input.zones]:request,
-    phase,detail,policy:grid.mesh_risk?.[detail]}):''
-  const currentField=useEffectEvent(()=>f?fieldCodes[field]:undefined)
+    phase,detail,phasePlan:study?source.phasePlan:undefined,policy:grid.mesh_risk?.[detail]}):''
+  const currentField=useEffectEvent(()=>!study&&f?fieldCodes[field]:undefined)
   const [state,set]=useState<State>({key:''})
   const [retry,again]=useState(0)
   // Ephemeral views (such as report figure staging/inspection) release their cached meshes on unmount.
@@ -102,7 +103,7 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
     let active=true
     if(!enabled){
       clearMeshCache(owner)
-      set({key:'',owner:f})
+      set({key:'',owner})
       return
     }
     if(study&&source.generation!==generation){set({key,error:'研究构型已失效，请重新载入'});return}
@@ -114,22 +115,23 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
         transfers.geometryHash=entry.geometryHash
         transfers.descriptor=entry.mesh.descriptor
       }
-      set({key,owner:f,mesh:entry.mesh})
+      set({key,owner,mesh:entry.mesh})
     }
     const hit=meshStore.entries.get(key)
     if(hit){show(hit);return}
-    set({key,owner:f})
+    set({key,owner})
     if(!key)return
     const error=meshFailure(key)
-    if(error){set({key,owner:f,error});return}
+    if(error){set({key,owner,error});return}
     async function load(){
       if(!active)return
       transfers.pending++
       try{
+        const result=!!f&&!study
         // Only the first field travels with a new result geometry.
         const initial=currentField()
         transfers.described++
-        const d=await invoke<Descriptor>('describe_mesh',{request:f?{...request,field:initial}:request,phase,detail},generation)
+        const d=await invoke<Descriptor>('describe_mesh',{viewId:study?'study':persistent?'workbench':'report',request:result?{...request,field:initial}:request,phase,detail},generation)
         const match=matchesMesh(d,source,phase,detail,initial)
         let bytes=new ArrayBuffer(0)
         if(d.resource_id!==null){
@@ -143,17 +145,17 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
         if(!match||!(bytes instanceof ArrayBuffer)||bytes.byteLength!==d.byte_length)throw Error('晶格网格与当前算例或结果不匹配')
         const v=d.vertex_count,t=d.triangle_count
         const lastHash=testing?await digest(bytes):''
-        const geometryHash=testing&&f?await digest(new Uint8Array(bytes,0,24*v+12*t)):lastHash
+        const geometryHash=testing&&result?await digest(new Uint8Array(bytes,0,24*v+12*t)):lastHash
         if(!active)return
         const mesh={descriptor:d,positions:new Float32Array(bytes,0,3*v),normals:new Float32Array(bytes,12*v,3*v),
-          indices:new Uint32Array(bytes,24*v,3*t),scalars:f?new Float32Array(bytes,24*v+12*t,v):undefined}
+          indices:new Uint32Array(bytes,24*v,3*t),scalars:result?new Float32Array(bytes,24*v+12*t,v):undefined}
         const entry={mesh,lastHash,geometryHash}
         alignStore(generation,owner)
         // A rejected detail must not evict the last usable level.
         for(const [name,item] of meshStore.entries){
-          if(!f||item.mesh.descriptor.detail!==detail)meshStore.entries.delete(name)
+          if(input||item.mesh.descriptor.detail!==detail)meshStore.entries.delete(name)
         }
-        if(f){
+        if(!input){
           let total=d.byte_length
           for(const item of meshStore.entries.values())total+=item.mesh.descriptor.byte_length
           for(const [name,item] of meshStore.entries){
@@ -166,7 +168,7 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
         show(entry)
       }catch(e){transfers.errors++;if(active){
         meshFailure(key,String(e))
-        set({key,owner:f,error:String(e)})
+        set({key,owner,error:String(e)})
       }}
       finally{transfers.pending--}
     }
@@ -176,8 +178,8 @@ export function useMesh(source:Source,phaseIndex:number,detailIndex:number,enabl
     }
     const timer=setTimeout(()=>{flight=flight.then(load)},180)
     return ()=>{active=false;clearTimeout(timer)}
-  },[key,f,owner,enabled,retry])
-  const result:State=state.key===key&&state.owner===f?state:{key}
+  },[key,owner,enabled,retry])
+  const result:State=state.key===key&&state.owner===owner?state:{key}
   return {...result,retry:()=>{meshFailure(key,null);again(n=>n+1)}}
 }
 

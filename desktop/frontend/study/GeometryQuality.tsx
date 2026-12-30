@@ -1,5 +1,6 @@
 import {format} from './projection'
-import type {Preview, Quality} from './types'
+import type {Preview, Quality, Vec} from './types'
+import type {CachedQuality,QualityMark} from './qualityMarks'
 
 const labels:Record<string,string>={
   full_voxel:'全域体素检查',screening:'抽样筛查',pass:'通过',warn:'有警告',fail:'未通过',unresolved:'未决',
@@ -63,13 +64,17 @@ function Fragments({audit:a}:{audit:NonNullable<Quality['fragment_audit']>}){
   </details>
 }
 
-export function GeometryQuality({plan:p}:{plan:Preview}){
-  const {qc:q,implicit:i}=p
+export function GeometryQuality({plan:p,marks,onLocate}:{plan:Preview|CachedQuality;marks?:QualityMark[];onLocate?:(v:Vec)=>void}){
+  const q=p.qc,i='implicit' in p?p.implicit:undefined
+  function coordinate(id:string,xyz?:Vec){
+    const m=marks?.find(item=>item.id===id)
+    return m&&onLocate?<button type="button" data-locate={id} title={'剖切定位 · '+m.label} onClick={()=>onLocate(m.xyz_mm)}>{mm(m.xyz_mm)}</button>:mm(xyz)
+  }
   const {wall:w,refinement:r}=q
   return <section className="st-quality" data-testid="geometry-quality" aria-label="芯体几何质检">
     <h3>芯体几何质检 · {label(q.state)}</h3>
     <p>芯体 {label(q.core)} · {label(q.coverage)} · 边界 {label(q.boundary)} · 集流腔密封 {label(q.manifold_seal)}</p>
-    <p>原始 {p.source_dimension}D · 控制场 {p.control_dimension}D · 建模 {p.geometry_dimension}D · 法向偏置双壁 normal_offset_v2</p>
+    {'source_dimension' in p&&<p>原始 {p.source_dimension}D · 控制场 {p.control_dimension}D · 建模 {p.geometry_dimension}D · 法向偏置双壁 normal_offset_v2</p>}
     <p>相位 SHA-256　<code className="st-hash">{p.phase_plan_sha256}</code></p>
     {q.coverage==='screening'&&<p className="st-warn">仅用于进一步建模，抽样不能证明全域无缺陷。</p>}
     <p>本次质检只覆盖芯体。加壳后仍须复核密封、流道隔离和制造要求。</p>
@@ -80,14 +85,16 @@ export function GeometryQuality({plan:p}:{plan:Preview}){
         {w.tube?' · '+label(w.tube.method)+'（'+w.tube.method+'） · 最差切球余量下界 '+mm(w.tube.min_margin_lower_mm):' · 旧版统一下界'}</p>
       <p>实测最小法向厚度 {mm(w.min_normal_mm)} · 工艺门槛 {mm(w.min_required_mm)} · 最小对壁间隙 {mm(w.min_clearance_mm)}</p>
       <p>净距下界 {mm(w.clearance_lower_mm)} · 可达半径下界 {mm(w.reach_lower_mm)}</p>
-      <p>最薄处 {mm(w.min_normal_xyz_mm)} · 最差坐标 {mm(w.worst_xyz_mm)}</p><p>{w.reason_zh}</p>
+      <p>最薄处 {coordinate('thin',w.min_normal_xyz_mm)} · 最差坐标 {coordinate('worst',w.worst_xyz_mm)}</p><p>{w.reason_zh}</p>
     </details>}
+    {marks?.filter(m=>m.pair||m.id.startsWith('opening-')||m.id.endsWith('-first')||m.id.endsWith('-box'))
+      .map(m=><p key={m.id}>{m.label}　{coordinate(m.id)}</p>)}
     {q.continuous_topology&&<Topology graph={q.continuous_topology} ports={p.ports}/>}
     {q.fragment_audit&&<Fragments audit={q.fragment_audit}/>}
     {q.ports?.some(port=>port.opposite_mm2>0)&&<p className="st-warn">开口暴露对侧流道，需选择性封堵。</p>}
     {q.distortion&&<details><summary>周期、雅可比与畸变</summary>
       {Object.entries(q.distortion.checks??{}).map(([k,c])=><p key={k}>{label(k)} · {label(c.state)} · 观测 {JSON.stringify(c.observed)}
-        {' · 限值 '}{JSON.stringify(c.limit)} · 最差坐标 {value(c.worst_xyz_mm)} mm · {c.reason_zh}</p>)}
+        {' · 限值 '}{JSON.stringify(c.limit)} · 最差坐标 {coordinate('distortion-'+k,c.worst_xyz_mm)} · {c.reason_zh}</p>)}
     </details>}
     {q.components&&<details><summary>三相连通、孤岛与串流 · {value(q.checked_counts)} 体素</summary>
       <div className="st-table-wrap"><table><thead><tr><th>邻域 / 相</th><th>连通块</th><th>内部孤岛</th><th>边角残片</th><th>混合根（串流检查）</th></tr></thead>
@@ -100,13 +107,13 @@ export function GeometryQuality({plan:p}:{plan:Preview}){
         开口 {j+1} · {port.side} {port.role==='inlet'?'入口':'出口'} · {label(port.face)} · 本侧 {value(port.own_mm2)} mm² · 连通 {value(port.connected_mm2)} mm² · 对侧暴露 {value(port.opposite_mm2)} mm²</p>)}
     </details>}
     {r&&<p>加密复核 · {r.passed?'通过':'未通过'} · {r.direction} · 最大相位差 {r.max_phase_rad} rad · 雅可比相对误差 {r.relative_J} · 壁厚相对误差 {r.relative_t}</p>}
-    <h3>隐式场 · {i.requested?i.eligible?'允许附带':'禁止附带':'未请求'}</h3>
+    {i&&'implicit' in p&&<><h3>隐式场 · {i.requested?i.eligible?'允许附带':'禁止附带':'未请求'}</h3>
     <p>至少 {value(i.required_counts)} 点，共 {value(i.required_points)} 点{i.over_limit&&'（超限）'}。允许步长 {value(i.allowed_step_mm)} mm · 实际 {value(i.actual_step_mm)} mm</p>
     {i.qc&&<p>隐式场复核 · {label(i.qc.state)} {i.qc.reason_zh}</p>}
     {i.reasons_zh.map((reason,j)=><p className="st-warn" key={j}>{reason}</p>)}
     {i.requested&&!i.eligible&&<p role="alert">15 件方案未通过。若只需 14 件相位公式包，请取消勾选隐式场后重新预览。</p>}
     <details><summary>{p.export_allowed?'拟发布':'已阻断'} · {p.ordered_names.length} 件 · 预计 {p.estimated_bytes.toLocaleString('zh-CN')} 字节</summary>
-      <ol>{p.ordered_names.map(name=><li key={name}>{name}</li>)}</ol></details>
+      <ol>{p.ordered_names.map(name=><li key={name}>{name}</li>)}</ol></details></>}
     <details><summary>完整质检数据</summary><pre>{JSON.stringify({qc:q,implicit:i},null,2)}</pre></details>
   </section>
 }

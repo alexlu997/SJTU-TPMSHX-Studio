@@ -16,7 +16,7 @@ type Props = {
   selected?: string
   paused?:string
   busy: boolean
-  readingBlocked: boolean
+  readingBusy: boolean
   editing: boolean
   setup: () => void
   select: (item:Entry) => void
@@ -58,10 +58,10 @@ function Summary({row}:{row:Entry}){
   </>
 }
 
-export function HistoryRail({version,state,selected,paused,busy,readingBlocked,editing,setup,select,toggle,close,rebuild}:Props){
+export function HistoryRail({version,state,selected,paused,busy,readingBusy,editing,setup,select,toggle,close,rebuild}:Props){
   const {list,loading,error,refresh,undo}=state
   const hidden=list.visibility==='hidden', disabled=busy||editing||!version
-  const noRead=readingBlocked||editing||!version
+  const noRead=readingBusy||editing||!version
   const [pick,setPick]=useState<Entry[]>()
   const [notice,note]=useState('')
   const [saving,save]=useState(false)
@@ -86,15 +86,15 @@ export function HistoryRail({version,state,selected,paused,busy,readingBlocked,e
       onClick={()=>refresh(hidden?'visible':'hidden')}>{hidden?<Eye/>:<EyeOff/>}{hidden?'返回运行历史':'显示已隐藏'} <small>{list.other}</small></button>
     {list.total>1&&<div className="history-export">
       {pick?<><button disabled={saving} onClick={()=>{setPick(undefined);note('')}}>取消</button>
-        <button data-csv-save disabled={disabled||saving||pick.length<2} onClick={download}>导出 CSV ({pick.length})</button></>:
-        <button data-csv-pick disabled={disabled||loading} onClick={()=>{setPick([]);note('')}}>对比导出 CSV</button>}
+        <button data-csv-save disabled={noRead||saving||pick.length<2} onClick={download}>导出 CSV ({pick.length})</button></>:
+        <button data-csv-pick disabled={noRead||loading} onClick={()=>{setPick([]);note('')}}>对比导出 CSV</button>}
     </div>}
     {pick&&<small className="export-pick">{pick.length?'基准 #'+pick[0].number:'按顺序选 2–4 项，首项为基准'}</small>}
     {notice&&<small role="status">{notice}</small>}
     {undo && <div className="history-undo" role="status"><span>#{undo.number} {undo.hidden?'已隐藏':'已恢复'}</span>
       <button disabled={disabled} onClick={()=>toggle(undo)}>撤销</button></div>}
     <div className="history" aria-busy={loading}>
-      {!!error && <div role="alert"><p>{error}</p><button disabled={disabled} onClick={()=>refresh(list.visibility)}>重试</button>
+      {!!error && <div role="alert"><p>{error}</p><button disabled={noRead} onClick={()=>refresh(list.visibility)}>重试</button>
         {error.includes('history.corrupt') && <button disabled={disabled} onClick={rebuild}>重建历史索引</button>}</div>}
       {!error&&!list.items.length && <p>{loading?'正在读取…':hidden?'没有已隐藏的记录。':'计算完成后，可在这里切换结果。'}</p>}
       {list.items.map(row=>{
@@ -106,7 +106,7 @@ export function HistoryRail({version,state,selected,paused,busy,readingBlocked,e
             <Summary row={row}/>
           </button>
           {pick?completed&&<input className="pick-run" type="checkbox" aria-label={'对比 #'+row.number}
-            checked={pick.includes(row)} disabled={disabled||saving||!pick.includes(row)&&pick.length>=4}
+            checked={pick.includes(row)} disabled={noRead||saving||!pick.includes(row)&&pick.length>=4}
             onChange={e=>setPick(e.target.checked?[...pick,row]:pick.filter(x=>x!==row))}/>:
           <button className="visibility"  disabled={disabled||paused===row.job_id} aria-label={action+' #'+row.number}
             title={action+' · 不删除结果文件'} onClick={()=>toggle(row)}>{hidden?<Eye/>:<EyeOff/>}</button>}
@@ -114,7 +114,7 @@ export function HistoryRail({version,state,selected,paused,busy,readingBlocked,e
       })}
       {list.next_cursor&&<button className="more" disabled={noRead||loading} onClick={()=>refresh(list.visibility,true)}>加载更多</button>}
     </div>
-    <small>{editing?'应用或取消编辑后可切换历史':busy?'任务处理中，暂不可切换':'历史保存在本机。恢复暂停任务需要相同构建。'}</small>
+    <small>{editing?'应用或取消编辑后可切换历史':busy?'任务进行中，可查看历史结果':'历史保存在本机。恢复暂停任务需要相同构建。'}</small>
     <strong className={version?'green':'warn'}><Cpu/>{version?`本机已连接 · v${version}`:'本机未连接'}</strong>
   </nav>
 }

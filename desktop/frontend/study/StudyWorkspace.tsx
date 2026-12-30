@@ -14,6 +14,8 @@ import {QuickDesign, templateNames, type SeedDraft} from './QuickDesign'
 import {Optimization} from './Optimization'
 import {ParetoChart, pointLabel} from './ParetoChart'
 import {StudyLattice} from './StudyLattice'
+import {Paraview} from './Paraview'
+import {designIdentity} from './designFields'
 import {PortTable, SavedPackage, type ExportTarget} from './NtopDialog'
 import type {Base, Detail, Evidence, Load, Metric, Pick, Progress, Row, View} from './types'
 
@@ -314,8 +316,8 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
   </>
 }
 
-export function LockedDesign({load,detail,change,exit,ntop,reason,generation,mesh,build}:{
-  generation:number;mesh:boolean;build:boolean;load:Load&{mode:'locked'};detail:Detail;change:Change;exit:()=>void;ntop:Export;reason?:string
+export function LockedDesign({load,detail,change,exit,ntop,reason,generation,mesh,build,fields,qcRevision}:{
+  generation:number;mesh:boolean;fields:boolean;qcRevision?:string;build:boolean;load:Load&{mode:'locked'};detail:Detail;change:Change;exit:()=>void;ntop:Export;reason?:string
 }){
   const {pick,label}=load.source
   const availability=detail.choices.find(c=>samePick(c.pick,pick))?.export
@@ -333,7 +335,10 @@ export function LockedDesign({load,detail,change,exit,ntop,reason,generation,mes
         dimension:load.shape[2]===1?2:3,shape:load.shape
       })}>{build&&pick.grid!=='screening'?'导出与 nTop 建模':'导出 nTop 逆向包'}</button>
       <p>{reason??availability?.reason_zh}</p>
-      {mesh&&load.shape[2]>1&&<StudyLattice key={generation+load.study_token} load={load} generation={generation}
+      {fields&&load.result_id&&<Paraview key={load.study_token} generation={generation} is3D={load.shape[2]>1}
+        source={{kind:'study',...designIdentity(load),expected_result_id:load.result_id}}/>}
+      {pick.grid==='screening'&&(!mesh||load.shape[2]<=1)&&<p>筛选结果没有三维求解场</p>}
+      {mesh&&load.shape[2]>1&&<StudyLattice fields={fields} qcRevision={qcRevision} key={generation+load.study_token} load={load} generation={generation}
         reload={()=>{exit();change('study')}}/>}
       <PortTable ports={load.ports}/><EvidenceList items={detail.metrics}/>
     </div>
