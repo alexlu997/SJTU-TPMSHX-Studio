@@ -79,3 +79,48 @@ def test_displayed_pressure_is_absolute_matches_inlet():
         f"<< P_inB={P_inB:.0f}")
     assert abs(P_B.max() - P_inB) < 0.03 * P_inB, (
         f"P_B inlet abs {P_B.max():.0f} Pa != input P_inB {P_inB:.0f} Pa")
+
+
+def test_graded_reverse_y_preserves_pressure_drop_symmetry():
+    """Graded Y-axis L/t field mirrored with reversed B flow must yield matching dP_A and dP_B."""
+    from tm1.data_types.compute_config import ZoneInputConfig
+    from tm1.postprocess.api import evaluate
+
+    def _run(dir_b: int, l_vals: list[float], t_vals: list[float]):
+        cc = ComputeConfig(
+            fluid_A=FluidConfig(type='air', u_mps=4.0, T_in_K=400.0, P_in_Pa=150000.0),
+            fluid_B=FluidConfig(type='water', u_mps=0.25, T_in_K=300.0, P_in_Pa=120000.0),
+            geometry=GeometryConfig(
+                tpms='Gyroid', L_cell_mm=7.0, t_wall_mm=0.5,
+                k_s_W_mK=16.0, L_dom_m=0.06, H_dom_m=0.04, Lz_m=0.02,
+            ),
+            solver=SolverConfig(Nx=8, Ny=8, Nz=4),
+            bc_A=PartialBCConfig(dir=0, in_ctr=0.02, in_w=0.04, out_ctr=0.02, out_w=0.04),
+            bc_B=PartialBCConfig(dir=dir_b, in_ctr=0.03, in_w=0.06, out_ctr=0.03, out_w=0.06),
+            zones=ZoneInputConfig(
+                enabled=True,
+                axis='continuous',
+                config={
+                    'n_ctrl_x': 2,
+                    'n_ctrl_y': 2,
+                    'symmetric_y': False,
+                    'spline_order': 1,
+                    'L_bounds': [4.0, 8.0],
+                    't_bounds': [0.3, 0.6],
+                    'x_decision': l_vals + t_vals,
+                },
+            ),
+            extrap=ExtrapPolicy(allow=True),
+        )
+        case = prepare_case(cc, case_id=f'graded-rev-{dir_b}')
+        res = run_case(case)
+        assert res.run_status['converged']
+        perf = evaluate(res)
+        return perf.metrics['dP_A'].value, perf.metrics['dP_B'].value, perf.metrics['Q'].value
+
+    # x_decision layout for 2x2 XY is C-order (ix, iy): [L(0,0), L(0,1), L(1,0), L(1,1)].
+    dp_a_fwd, dp_b_fwd, q_fwd = _run(2, [5.2, 7.6, 5.2, 7.6], [0.35, 0.55, 0.35, 0.55])
+    dp_a_rev, dp_b_rev, q_rev = _run(3, [7.6, 5.2, 7.6, 5.2], [0.55, 0.35, 0.55, 0.35])
+    assert abs(dp_a_fwd - dp_a_rev) / max(abs(dp_a_fwd), 1.0) < 1e-4
+    assert abs(dp_b_fwd - dp_b_rev) / max(abs(dp_b_fwd), 1.0) < 1e-4
+    assert abs(q_fwd - q_rev) / max(abs(q_fwd), 1.0) < 1e-4

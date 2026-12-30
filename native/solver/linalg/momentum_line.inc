@@ -99,8 +99,8 @@ int momentum_cells(const MomentumLine& line, int k, bool consistent, double alph
         const Four low = cross[Axis == 0 ? 1 : 0], high = cross[Axis == 2 ? 1 : 2];
         const Four speed = _mm256_sqrt_pd(fused(high, high, fused(center, center, low * low)).v);
         auto mean = [&](const double* values) { return .5 * (cell(values, -normal) + cell(values)); };
-        const Four permeability = Axis == 0 ? mean(line.permeability) : cell(line.permeability);
-        const Four cf = Axis == 0 ? mean(line.forchheimer) : cell(line.forchheimer);
+        const Four permeability = mean(line.permeability);
+        const Four cf = mean(line.forchheimer);
         const Four mean_width = .5 * (width(Axis, -1) + width(Axis));
         const Four volume = (Axis == 0 ? mean_width : dx) * (Axis == 1 ? mean_width : dy) * (Axis == 2 ? mean_width : dz);
         const Four linear = mean(line.viscosity) / permeability;

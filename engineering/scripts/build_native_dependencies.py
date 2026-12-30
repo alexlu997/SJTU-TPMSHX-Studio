@@ -676,9 +676,9 @@ def verify(cache: Path, host: str, component: str = "all") -> None:
             return
     verify_model_exports(build_dir, host, 'solver', log)
     extension_build_record(cache, host, 'solver')
-    for caller in ("conservative_energy_smoke", "simple_2d_smoke", "simple_3d_unit", "coupled_thermal_3d_unit"):
-        run([build_dir / f"{caller}{suffix}"], log)
-    print(f"PASS: {host} locked sources and core native smoke callers", flush=True)
+    ctest = cmake_path(cache, host).with_name("ctest.exe" if host == "windows-x64" else "ctest")
+    run([ctest, "--test-dir", build_dir, "-C", "Release", "--no-tests=error", "--output-on-failure"], log)
+    print(f"PASS: {host} locked sources and core native CTest suite", flush=True)
 
 def _recorded_image(record: Path, host: str, component: str) -> Path:
     data = json.loads(record.read_text(encoding="utf-8"))

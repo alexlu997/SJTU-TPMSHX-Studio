@@ -246,15 +246,115 @@ void test_lazy_pressure_csr_pattern() {
     }
 }
 
+void test_heterogeneous_3d_face_drag_all_axes() {
+    constexpr std::size_t nx = 2, ny = 2, nz = 2;
+    const std::vector<double> dx = {0.011, 0.017};
+    const std::vector<double> dy = {0.012, 0.019};
+    const std::vector<double> dz = {0.013, 0.023};
+    const tpmshx::GridView grid{nx, ny, nz, cview(dx), cview(dy), cview(dz)};
+    std::vector<unsigned char> outlet(nx * nz, 1);
+    const std::size_t n = nx * ny * nz;
+    const auto cell = [&](std::size_t i, std::size_t j, std::size_t k) { return (i * ny + j) * nz + k; };
+    const auto vidx = [&](std::size_t i, std::size_t j, std::size_t k) { return (i * (ny + 1) + j) * nz + k; };
+    const auto widx = [&](std::size_t i, std::size_t j, std::size_t k) { return (i * ny + j) * (nz + 1) + k; };
+
+    auto run_axis = [&](int axis, double k_m, double k_p, double cf_m, double cf_p,
+                        double vel, tpmshx::Simple3DOrdering order) -> std::pair<double, double> {
+        std::vector<double> eps(n, 0.72), mu(n, 1.0), eff(n, 1.0e-12);
+        std::vector<double> k(n, 2.0), cf(n, 5.0), temp(n, 300.0);
+        std::vector<double> rho(n, 2.5), p(n, 0.0), pp(n, 0.0);
+        const std::size_t p_m = cell(0, 0, 0);
+        const std::size_t p_p = axis == 0 ? cell(1, 0, 0) : (axis == 1 ? cell(0, 1, 0) : cell(0, 0, 1));
+        k[p_m] = k_m;
+        k[p_p] = k_p;
+        cf[p_m] = cf_m;
+        cf[p_p] = cf_p;
+
+        std::vector<double> u((nx + 1) * ny * nz, 0.0);
+        std::vector<double> v(nx * (ny + 1) * nz, 0.0);
+        std::vector<double> w(nx * ny * (nz + 1), 0.0);
+        std::vector<double> du(u.size(), 0.0), dv(v.size(), 0.0), dw(w.size(), 0.0);
+        std::vector<double> inlet(nx * nz, 0.0);
+        std::vector<double> outlet_u((nx + 1) * nz, 1.0), outlet_w(nx * (nz + 1), 1.0);
+        if (axis == 0) u[cell(1, 0, 0)] = vel;
+        if (axis == 1) v[vidx(0, 1, 0)] = vel;
+        if (axis == 2) w[widx(0, 0, 1)] = vel;
+
+        const tpmshx::Simple3DMaterialView mat{cview(eps), cview(mu), cview(eff), cview(k), cview(cf), cview(temp)};
+        const tpmshx::Simple3DBoundaryView bc{cview(outlet_u), cview(outlet_w)};
+
+        std::vector<double> u_r = u, v_r = v, w_r = w;
+        tpmshx::Simple3DStateView st_r{mview(u_r), mview(v_r), mview(w_r), mview(p), mview(pp),
+                                       mview(du), mview(dv), mview(dw), mview(rho), mview(inlet)};
+        const auto res = tpmshx::simple_3d_momentum_residual(grid, mat, bc, st_r, false);
+
+        tpmshx::Simple3DStateView st_p{mview(u), mview(v), mview(w), mview(p), mview(pp),
+                                       mview(du), mview(dv), mview(dw), mview(rho), mview(inlet)};
+        tpmshx::simple_3d_predictor(grid, {outlet.data(), outlet.size()}, mat, bc, st_p, 1.0, 1, false, order);
+        const double ap = axis == 0 ? (dy[0] * dz[0] / du[cell(1, 0, 0)])
+                        : (axis == 1 ? (dx[0] * dz[0] / dv[vidx(0, 1, 0)])
+                                     : (dx[0] * dy[0] / dw[widx(0, 0, 1)]));
+        return {ap, res.numerator[static_cast<std::size_t>(axis)]};
+    };
+
+    const double vols[3] = {
+        0.5 * (dx[0] + dx[1]) * dy[0] * dz[0],
+        dx[0] * 0.5 * (dy[0] + dy[1]) * dz[0],
+        dx[0] * dy[0] * 0.5 * (dz[0] + dz[1]),
+    };
+    for (int axis = 0; axis < 3; ++axis) {
+        const double vol = vols[axis];
+        for (auto order : {tpmshx::Simple3DOrdering::natural, tpmshx::Simple3DOrdering::red_black}) {
+            // Low-speed Darcy-only branch: speed = 0 and 5e-11 (< 1e-10).
+            for (double spd : {0.0, 5.0e-11}) {
+                const auto [ap_14, num_14] = run_axis(axis, 1.0, 4.0, 10.0, 80.0, spd, order);
+                const auto [ap_41, num_41] = run_axis(axis, 4.0, 1.0, 80.0, 10.0, spd, order);
+                const auto [ap_24, _] = run_axis(axis, 2.0, 4.0, 10.0, 80.0, spd, order);
+                const double exp_14 = (1.0 / 2.5) * vol;
+                const double exp_24 = (1.0 / 3.0) * vol;
+                if (std::abs(ap_14 - exp_14) > 1e-9 || std::abs(ap_41 - ap_14) > 1e-12) {
+                    throw std::runtime_error("3D low-speed K face mean or swap symmetry failed");
+                }
+                if (std::abs((ap_24 - ap_14) - (exp_24 - exp_14)) > 1e-9) {
+                    throw std::runtime_error("3D negative-side K perturbation disagreed with face mean");
+                }
+                if (spd > 0.0 && (std::abs(num_14 - exp_14 * spd) > 1e-18 || std::abs(num_14 - num_41) > 1e-22)) {
+                    throw std::runtime_error("3D low-speed residual disagreed with Darcy-only K face mean");
+                }
+            }
+            // Exact threshold 1e-10 enters full Darcy-Forchheimer branch.
+            const auto [ap_thr, _t] = run_axis(axis, 2.0, 2.0, 1e10, 3e10, 1e-10, order);
+            const double exp_thr = (1.0 / 2.0 + 2.5 * 2e10 * 1e-10) * vol;
+            if (std::abs(ap_thr - exp_thr) > 1e-8) {
+                throw std::runtime_error("3D exact 1e-10 threshold did not enter full branch");
+            }
+            // Positive and negative velocities: verify cF negative-side shift and swap invariance.
+            for (double vel : {0.35, -0.35}) {
+                const auto [ap_a, num_a] = run_axis(axis, 2.0, 2.0, 4.0, 20.0, vel, order);
+                const auto [ap_b, num_b] = run_axis(axis, 2.0, 2.0, 20.0, 4.0, vel, order);
+                const auto [ap_c, num_c] = run_axis(axis, 2.0, 2.0, 8.0, 20.0, vel, order);
+                const double exp_delta = (2.5 * 2.0 * std::abs(vel)) * vol;
+                if (std::abs(ap_a - ap_b) > 1e-12 || std::abs(num_a - num_b) > 1e-12) {
+                    throw std::runtime_error("3D nonzero-velocity cF swap symmetry failed");
+                }
+                if (std::abs((ap_c - ap_a) - exp_delta) > 1e-9 || std::abs((num_c - num_a) - exp_delta * std::abs(vel)) > 1e-9) {
+                    throw std::runtime_error("3D negative-side cF perturbation disagreed with face mean");
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     try {
         test_logical_partitions();
         test_lazy_pressure_csr_pattern();
+        test_heterogeneous_3d_face_drag_all_axes();
         test_analytic_3d_darcy_brinkman_channel();
         test_multicell_3d_forchheimer_mass_and_symmetry();
-        std::cout << "SIMPLE 3D unit: partitions, lazy CSR, analytic Darcy-Brinkman, warm restart, mass conservation and symmetry passed\n";
+        std::cout << "SIMPLE 3D unit: partitions, lazy CSR, heterogeneous face drag, analytic Darcy-Brinkman, warm restart, mass conservation and symmetry passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
