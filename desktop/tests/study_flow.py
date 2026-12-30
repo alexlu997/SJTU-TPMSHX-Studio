@@ -136,6 +136,8 @@ def check_locked(c, v1, sid, locked, capture):
         if count == 15:
             sample["implicit_counts"] = [97] * 3
         p = capture(f"preview_{count}", wait(c, submit(c, task)))["result"]["value"]
+        assert p["qc"]["continuous_topology"]["certified"] is True
+        assert p["sample"]["route"] == "phase_v2" and len(p["ordered_names"]) == count
         assert p["phase_plan_sha256"] == mesh["phase_plan_sha256"] and p["warning_sha256"]
         export = dict(kind="export", preview_token=p["preview_token"], plan_sha256=p["plan_sha256"])
         assert rejected(c, "submit", request_id=str(uuid4()), task=export) == "invalid"
@@ -175,6 +177,7 @@ def exercise(app, output):
 def test_seven_file_archive(tmp_path):
     sid = f"{uuid4()}-1"
     with desktop_worker(tmp_path, sid) as (c, _):
+        assert "ntop_build_v1" not in call(c, "caps")
         opened = view(c, wait(c, submit(c, quick())))
         detail = call(c, "detail", key=opened["rows"]["items"][1]["key"])
         task = dict(kind="preview", source=dict(kind="candidate", pick=detail["choices"][0]["pick"]),
@@ -199,6 +202,10 @@ def test_study_workflow(tmp_path):
 
 def run_study(c, v1, sid, bo, capture):
     caps = capture("caps", call(c, "caps"))
+    ntop = caps["ntop_build_v1"]
+    assert set(ntop["modes"]) == {"local", "remote"}
+    assert set(ntop["stages"]) == {"phase_ntop", "shell_ntop"}
+    assert ntop["check_ttl_s"] == 300 and ntop["pending_request_ids"] == []
     assert caps["features"]["bo"]["enabled"] == bo
     print("Capabilities", caps["features"], flush=True)
     capture("seed", wait(c, submit(c, dict(kind="seed", base=hx_base()))))

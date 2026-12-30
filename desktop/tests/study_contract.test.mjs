@@ -186,3 +186,71 @@ test('shared study schema stays synchronized and validates the new optional fiel
   await api.study(31,intent(full))
   assert.equal(sent.length,3)
 })
+
+test('audit failures carry closed scalar evidence and no publishable result',async()=>{
+  const {default:schema}=await import('./fixtures/study_v1/contract.json',{with:{type:'json'}})
+  const {default:examples}=await import('./fixtures/study_v1/examples.json',{with:{type:'json'}})
+  const {createElement}=await import('react')
+  const {renderToStaticMarkup}=await import('react-dom/server')
+  const {BuildFailure}=await load('study/NtopBuild.tsx')
+  let error
+  await connect(()=>ok({...snap,kind:'ntop_build',state:'failed',settled:true,original_request_id:job.request_id,actions:[],result:null,error}))
+  const read=()=>api.study(31,{op:'status',job})
+  for(const failure of examples.ntop_failures){
+    error={...failure,message_zh:'private'}
+    const d=error.details
+    assert.ok(d.metric?schema.NtopProbeMetric.split('|').includes(d.metric):schema.NtopVolumeCondition.split('|').includes(d.condition))
+    const frame=await read()
+    assert.equal(frame.result,null)
+    const html=renderToStaticMarkup(createElement(BuildFailure,{error:new api.StudyError(frame.error)}))
+    assert.ok(html.includes(d.metric?'第 '+d.row_index+' 行（0 起）':d.condition==='count'?'应有 3 个，实有 2 个':'体积闭合相对误差'))
+    assert.doesNotMatch(html,/private|打开所在文件夹/)
+    if(d.metric)assert.match(html,/相位偏差 .*实测 0.02，须小于 0.01/)
+    for(const extra of [{path:'private'}, {observed:Infinity}, {row_index:-1}, {raw:'CSV'}, {metric:'unrecognized'}]){
+      error={...failure,details:{...d,...extra}}
+      await assert.rejects(read())
+    }
+  }
+  assert.ok(schema.NtopError.split('|').includes('io'))
+  for(const staging of ['.tm1-wrong','path/name','..','unverified/dir']){
+    error={code:'io',staging}
+    await assert.rejects(read())
+  }
+})
+
+test('notebook IPC shapes, forbidden generic tasks and the ordered receipt vector',async()=>{
+  const {readFile}=await import('node:fs/promises')
+  const {createHash}=await import('node:crypto')
+  const read=async path=>JSON.parse(await readFile(new URL(path,import.meta.url),'utf8'))
+  const schema=await read('./fixtures/study_v1/contract.json')
+  const examples=await read('./fixtures/study_v1/examples.json')
+  const fixture=name=>read('../../tests/python/worker/fixtures/study_v1/'+name+'.json')
+  for(const name of ['ntop_check','ntop_build','ntop_build_receipt','ntop_build_ack'])
+    assert.deepEqual(examples[name],await fixture(name))
+  for(const name of ['caps','caps_no_bo'])assert.deepEqual((await fixture(name)).data.ntop_build_v1,examples.caps.ntop_build_v1)
+  let calls=0
+  await connect(()=>{calls++})
+  for(const [kind,spec] of [['ntop_check','NtopCheck'],['ntop_build','NtopBuild']]){
+    const {v,request_id,...task}=examples[kind].request
+    assert.equal(v,1)
+    const fields={...schema[spec]}
+    delete fields.v
+    delete fields.request_id
+    assert.deepEqual(schema.Task['@kind'][kind],fields)
+    await assert.rejects(api.study(31,{op:'submit',request_id,task:{kind,...task}}))
+  }
+  for(const op of ['ntop_bind','ntop_publish_ack','ntop_recover'])await assert.rejects(api.study(31,{op}))
+  assert.equal(calls,0)
+  const {rows,content_sha256,receipt_bytes}=examples.ntop_tree_vector
+  const hash=bytes=>createHash('sha256').update(bytes).digest('hex')
+  const receipt=examples.ntop_build_receipt.value
+  const ack=examples.ntop_build_ack.request
+  assert.deepEqual(rows.slice(-6).map(r=>r[1]),['model.ntop','probe_values.csv','output.json','inputs.json','job_probes.csv','build_receipt.json'])
+  assert.equal(hash(JSON.stringify(rows.slice(0,-1))),content_sha256)
+  assert.equal(hash(receipt_bytes),receipt.receipt_sha256)
+  assert.equal(hash(JSON.stringify(rows)),receipt.tree_sha256)
+  assert.notEqual(hash(JSON.stringify(rows.toReversed())),receipt.tree_sha256)
+  for(const k of ['tree_sha256','receipt_sha256','provenance_sha256','execution_sha256','plan_sha256'])
+    assert.equal(receipt[k],ack[k])
+  assert.equal(ack.job.request_id,receipt.request_id)
+})

@@ -21,8 +21,9 @@ PYTHON_SHA256 = '76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d
 
 # Pin the published builds independently of the checkout that supplies the Worker.
 BASE_NATIVE = 'db7d30eebb6c19903cc8ba8f190cfac9370ff010'
+GEOMETRY_NATIVE = '2220d265f30bcfc31daa2f760ba2b8fc4cf0e93c'
 BUILDS = {
-    'geometry': (BASE_NATIVE, 5),
+    'geometry': (GEOMETRY_NATIVE, 5),
     'preparation': (BASE_NATIVE, 5),
     'solver': (BASE_NATIVE, 3),
     'result': (BASE_NATIVE, 3),
@@ -187,9 +188,9 @@ modules = {name: importlib.import_module('_tm1_' + name) for name in sys.argv[1:
 geom = modules['geometry']
 if not callable(geom.lattice_surface):
     raise ValueError('Missing lattice_surface')
-if getattr(geom, 'PHASE_INTERFACE_VERSION', None) != 2:
+if getattr(geom, 'PHASE_INTERFACE_VERSION', None) != 3:
     raise ValueError(f'Unexpected PHASE_INTERFACE_VERSION: {getattr(geom, "PHASE_INTERFACE_VERSION", None)!r}')
-for sym in ('phase_sample', 'phase_surface', 'PhaseCancel', 'Connectivity', 'xy_coefficients', 'tensor_knots', 'axis_coefficients'):
+for sym in ('phase_sample', 'phase_surface', 'lattice_cover', 'PhaseCancel', 'Connectivity', 'xy_coefficients', 'tensor_knots', 'axis_coefficients'):
     if not callable(getattr(geom, sym, None)):
         raise ValueError(f'Missing geometry symbol {sym}')
 for stage in ('preparation', 'solver', 'result'):
@@ -238,6 +239,29 @@ def stage_notices(kit):
                 archive.write(path, f'web/{package}/{path.name}')
 
 
+def stage_ntop_resources(engine):
+    apps = engine / 'src/tm1/applications'
+    names = {'__init__.py', 'bridge.py', 'probes.py', 'build.py', 'exe_trust.py', 'policy.json'}
+    if {p.name for p in (apps / 'ntop').iterdir()} != names:
+        raise ValueError('Unexpected notebook payload')
+    members = [apps / 'ntop' / name for name in sorted(names)] + [apps / 'worker/study_v1.json']
+    hashes = {}
+    for path in members:
+        rel = path.relative_to(engine)
+        hashes[rel.as_posix()] = sha(path)
+        if hashes[rel.as_posix()] != sha(ROOT / rel):
+            raise ValueError('Staged resource differs from source')
+    policy = (apps / 'ntop/policy.json').read_text(encoding='utf-8')
+    if re.search(r'(?i)https?://|\.ts\.net|(?:\d{1,3}\.){3}\d{1,3}|token|bearer|endpoint|[a-z]:\\', policy):
+        raise ValueError('Do not ship credentials, endpoints or local paths')
+    for path in (engine / 'src').rglob('*'):
+        if (path.suffix.lower() in {'.ntop', '.token'} or path.name.lower() in
+                {'ntop_remote.py', 'ntop_audit.py', 'generate_ntop_remote.py', 'token.json', 'token.txt'}
+                or 'engineering' in path.relative_to(engine).parts):
+            raise ValueError('Unexpected workstation file')
+    (engine / 'ntop-hashes.json').write_text(json.dumps(hashes, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+
+
 def stage(*, stage_only=False):
     tag = os.environ.get('TM1_DESKTOP_TAG', 'local')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', tag):
@@ -266,6 +290,7 @@ def stage(*, stage_only=False):
     for name in ('postprocess/lattice_mesh.py', 'applications/worker/surface_mesh.py'):
         if not (engine / 'src/tm1' / name).is_file():
             raise FileNotFoundError(name)
+    stage_ntop_resources(engine)
     place(ROOT / 'LICENSE', kit / 'LICENSE.txt')
     records = stage_native(engine)
     place(DESKTOP / 'src-tauri/target/release/tm1-next.exe', kit / 'TM1.exe')

@@ -1619,6 +1619,7 @@ def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tm
         'if "-V" in args:\n'
         '    print("nTop 6.6.2"); sys.exit(0)\n'
         'out_j = Path(args[args.index("-o") + 1])\n'
+        'if "-s" in args: Path(args[-1]).write_bytes(b"rebuilt")\n'
         'out_j.parent.mkdir(parents=True, exist_ok=True)\n'
         'out_j.write_text(json.dumps([{"name":"Volumes_mm3","type":"list<real>","value":{"dim":{},"version":[1,0,0],"value":[{"isFinite":True,"units":{},"val":100.0}]}}]), encoding="utf-8")\n'
         '(out_j.parent / "probe_values.csv").write_text("1,2,3\\n", encoding="utf-8")\n',
@@ -1707,3 +1708,56 @@ def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tm
             'submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456',
             '--receipt', str(tmp_path / 'run_shell_025' / 'build_receipt.json'),
         ]) == 0
+
+
+def test_ignore_proxy_deny_redirect_and_bound_reply(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests = []
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append(self.path)
+            code = {'/redirect': 307, '/denied': 403, '/revoked': 401}.get(self.path, 200)
+            self.send_response(code)
+            self.send_header('Location', '/unexpected')
+            self.end_headers()
+            self.wfile.write(self.headers.get('Authorization', '').encode() + b' ' * 1000)
+
+    monkeypatch.setenv('HTTP_PROXY', 'http://127.0.0.1:1')
+    monkeypatch.setenv('NO_PROXY', '')
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Endpoint)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f'http://127.0.0.1:{server.server_port}'
+        token = 'test-redirect-sentinel'
+        with pytest.raises(ValueError, match='untrusted_transport'):
+            _http_request(url + '/redirect', token=token)
+        assert requests == ['/redirect']
+        for path, code in [('/revoked', 401), ('/denied', 403)]:
+            assert _http_request(url + path, token=token) == (code, b'')
+        with pytest.raises(ValueError, match='Oversized'):
+            _http_request(url + '/large', token=token, limit=512)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+def test_bad_zip_members(tmp_path):
+    from engineering.scripts.ntop_remote import _extract_zip_safely
+
+    for idx, name in enumerate(('CON.txt', 'a:stream', '/abs', 'a\\foo', 'a/foo', 'name.', 'extra ', 'A.CSV', 'link')):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as archive:
+            archive.writestr('a.csv', b'a')
+            info = zipfile.ZipInfo(name)
+            if name == 'link':
+                info.external_attr = 0o120777 << 16
+            archive.writestr(info, b'x')
+        with pytest.raises(ValueError):
+            _extract_zip_safely(buf.getvalue(), tmp_path / str(idx), max_uncompressed_bytes=100)

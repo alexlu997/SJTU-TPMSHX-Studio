@@ -608,6 +608,7 @@ impl Turn<'_> {
             let auto = msg.direct
                 && prior.is_none()
                 && !self.session.sweep.recover_lock().occupied()
+                && !self.session.exports.recover_lock().deferred_recovery
                 && sweep::allow_single_auto(&proposal, &msg.text, loaded_memory.snapshot.is_some());
             step.case(&proposal);
             let mut view = offer(self.root, row, gate, self.generation, proposal)?;
@@ -787,6 +788,30 @@ pub async fn report_edit(
     let card = prior.edit(&mut w, &changes).await?;
     offer(&root, &mut row, &mut gate, generation, card)
 }
+pub(crate) async fn approve_single(
+    session: &Session,
+    gate: &mut policy::Gate,
+    generation: u32,
+    root: &Path,
+    id: &str,
+    hash: &str,
+    proposal_hash: &str,
+    token: &str,
+) -> Reply<Value> {
+    {
+        let mut w = session.current(generation).await?;
+        if !crate::study::try_complete_deferred_recovery(session, &mut w).await? {
+            return Err("工作区正在恢复记录，请稍后刷新状态。".into());
+        }
+    }
+    if session.sweep.recover_lock().occupied() {
+        return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
+    }
+    let mut row = current(root, id, hash)?;
+    let intent = gate.consume(&row, generation, proposal_hash, token, false)?;
+    submission::submit(session, generation, root, &mut row, intent, None).await
+}
+
 #[tauri::command]
 pub async fn report_approve(
     session: State<'_, Session>,
@@ -798,13 +823,102 @@ pub async fn report_approve(
     token: String,
 ) -> Reply<Value> {
     let (_slot, mut gate) = actor.command().await?;
-    if session.sweep.recover_lock().occupied() {
-        return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
-    }
     let root = paths().v1.join("threads");
-    let mut row = current(&root, &id, &hash)?;
-    let intent = gate.consume(&row, generation, &proposal_hash, &token, false)?;
-    submission::submit(&session, generation, &root, &mut row, intent, None).await
+    approve_single(
+        &session,
+        &mut gate,
+        generation,
+        &root,
+        &id,
+        &hash,
+        &proposal_hash,
+        &token,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_deferred_approval_preserves_proposal(
+    session: &Session,
+    generation: u32,
+    threads_root: &Path,
+    held_ledger: std::fs::File,
+    old_lease: Option<&crate::study::Lease>,
+) {
+    let card = {
+        let mut w = session.current(generation).await.unwrap();
+        super::proposal::Proposal::create(
+            &mut w,
+            super::proposal::Proposed {
+                preset: "air-2d".into(),
+                changes: vec![],
+            },
+            "空气 2D",
+        )
+        .await
+        .unwrap()
+    };
+    let row = journal::create(threads_root).unwrap();
+    let mut gate = policy::Gate::default();
+    let offer = gate.offer(&row, generation, card.clone()).unwrap();
+    let token = offer["token"].as_str().unwrap().to_string();
+
+    // While locked: approve_single rejects BEFORE consuming proposal and BEFORE occupied().
+    let err = approve_single(
+        session,
+        &mut gate,
+        generation,
+        threads_root,
+        &row.id,
+        &row.hash,
+        &card.proposal_hash,
+        &token,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("工作区正在恢复记录"), "{err}");
+    assert!(gate.peek(&row, generation).is_some());
+    assert_eq!(
+        journal::access(threads_root, &row.id, &row.hash, None)
+            .unwrap()
+            .hash,
+        row.hash
+    );
+    if let Some(l) = old_lease {
+        assert_eq!(session.sweep.recover_lock().study.as_ref(), Some(l));
+    }
+
+    // Unlock: SAME generation completes recovery, clears old lease, consumes once, submits.
+    drop(held_ledger);
+    let ok_submit = approve_single(
+        session,
+        &mut gate,
+        generation,
+        threads_root,
+        &row.id,
+        &row.hash,
+        &card.proposal_hash,
+        &token,
+    )
+    .await
+    .unwrap();
+    assert!(!session.exports.recover_lock().deferred_recovery);
+    assert!(session.sweep.recover_lock().study.is_none());
+    assert!(gate.peek(&row, generation).is_none());
+    assert!(ok_submit["job"]["id"].as_str().is_some(), "{ok_submit}");
+    // One-shot consumption: replaying the same token must fail.
+    assert!(approve_single(
+        session,
+        &mut gate,
+        generation,
+        threads_root,
+        &row.id,
+        &row.hash,
+        &card.proposal_hash,
+        &token,
+    )
+    .await
+    .is_err());
 }
 
 fn emit_sweep_progress(app: &tauri::AppHandle, snap: &sweep::SweepRuntimeSnapshot) {
@@ -1574,6 +1688,9 @@ pub async fn report_sweep_approve(
     // concurrent simulate / history_resume / single-case auto-solve can enter the gap.
     let (approved, snap, frozen_compute) = {
         let mut w = session.current(generation).await?;
+        if !crate::study::try_complete_deferred_recovery(&session, &mut w).await? {
+            return Err("工作区正在恢复记录，请稍后刷新状态。".into());
+        }
         if w.close_prompt().is_some() {
             return Err("请先处理当前计算任务".into());
         }

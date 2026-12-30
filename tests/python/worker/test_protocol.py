@@ -92,3 +92,62 @@ def test_catalog_handlers_and_validation():
         catalog.validate('case.preflight', 'params', {})
     with pytest.raises(ProtocolError):
         catalog.validate('case.preflight', 'params', {'config': {'x': float('nan')}})
+
+
+def test_notebook_contract_is_closed_and_desktop_only():
+    import json
+    from pathlib import Path
+    from tm1.applications.worker.study_protocol import SCHEMA, MESSAGES, validate, validate_request
+
+    fixtures = Path(__file__).parent / "fixtures" / "study_v1"
+    desktop = Catalog(desktop_history=True, desktop_hx=True)
+    private = {"study.ntop_" + method for method in ("bind", "publish_ack", "recover")}
+    assert private.issubset(desktop.operations)
+    assert "job.submit" not in desktop.operations
+    assert set(SCHEMA["NtopError"].split("|")).issubset(MESSAGES)
+    for method in private:
+        assert callable(desktop.handler(method))
+        with pytest.raises(ProtocolError):
+            desktop.validate(method, "params", {"request": None})
+    for kind, name in (("ntop_check", "NtopCheck"), ("ntop_build", "NtopBuild")):
+        fixture = json.loads((fixtures / f"{kind}.json").read_bytes())["request"]
+        validate(fixture, name, "request")
+        expected = dict(SCHEMA[name])
+        task = dict(fixture)
+        for field in ("v", "request_id"):
+            expected.pop(field)
+            task.pop(field)
+        assert SCHEMA["Task"]["@kind"][kind] == expected
+        task.update(kind=kind)
+        req = dict(v=1, op="submit", request_id=fixture["request_id"], task=task)
+        desktop.validate("study.submit", "params", dict(request=req))
+        for cat in [Catalog(), Catalog(desktop_history=True), Catalog(desktop_hx=True)]:
+            assert private.isdisjoint(cat.operations)
+            with pytest.raises(ProtocolError):
+                cat.validate("study.submit", "params", dict(request=req))
+        wrong = [dict(task, target={"stage": "phase_ntop", "t_shell_mm": 1}),
+                 dict(task, target={"stage": "shell_ntop", "t_shell_mm": 0.2}),
+                 dict(task, target={"stage": "shell_ntop", "t_shell_mm": True}),
+                 dict(task, origin="hidden"), dict(task, token="hidden"), dict(task, profile_revision=1)]
+        if kind == "ntop_build":
+            wrong.extend([dict(task, mode="local"), {k: v for k, v in task.items() if k != "confirmed_transfer_sha256"}])
+        for bad in wrong:
+            with pytest.raises(ProtocolError):
+                validate_request("study.submit", dict(req, task=bad))
+    ack = json.loads((fixtures / "ntop_build_ack.json").read_bytes())["request"]
+    validate_request("study.ntop_publish_ack", ack)
+    for bad in (dict(ack, outcome="unknown"), dict(ack, receipt_sha256=None), dict(ack, tree_sha256="A"*64)):
+        with pytest.raises(ProtocolError):
+            validate_request("study.ntop_publish_ack", bad)
+    for op in ("publish_ack", "ntop_bind", "ntop_recover"):
+        with pytest.raises(ProtocolError):
+            validate_request("study." + op, ack)
+
+    binding = dict(v=1, session_id="desktop", generation=1, request_id=req["request_id"], mode="remote",
+                   profile_id=fixture["profile_id"], profile_revision=1, origin="https://workstation.invalid",
+                   token="sample-test-only", allow_tailscale_http=False)
+    validate_request("study.ntop_bind", binding)
+    for bad in (dict(binding, token="invalid\r\n"), dict(binding, token=7), dict(binding, origin="http://127.0.0.1"),
+                dict(binding, path="x"), dict(binding, profile_revision=True), dict(binding, origin="https://w/p")):
+        with pytest.raises(ProtocolError):
+            validate_request("study.ntop_bind", bad)

@@ -1248,3 +1248,36 @@ def test_r8_01_solid_boss_area_threshold_flip_and_engineering_scale(tmp_path: Pa
             assert abs(r10['port_open_areas_mm2'][0] - 3.12) < 1e-4
             assert r10['exterior_faces_2d']['unauthorized_open_areas_mm2']['x_min'] == 0.0
             assert r10['exterior_faces_2d']['unauthorized_rim_edges']['x_min'] == 0
+
+
+@pytest.mark.parametrize('count', [15, 16])
+def test_dynamic_exact_probe_thresholds(tmp_path, count):
+    from tm1.applications.ntop import probes
+
+    assert verify_probe_csv is probes.verify_probe_csv
+    truth = [dict(xyz_mm=[i, 0, 0], P=[0.] * 3, J=[[0.] * 3 for _ in range(3)], F=0., T=1.) for i in range(count)]
+    path = tmp_path / 'probes.csv'
+
+    def check(*, phase=0., gradient=.01, surface=.02, xyz=.0001, rows=count, reverse=False):
+        lines = [','.join(probes._MANDATORY_PROBE_COLS)]
+        for i in range(rows):
+            values = [i, 0, xyz, phase, 0, 0, gradient, *([0] * 8), surface]
+            lines.append(','.join(map(str, values)))
+        if reverse:
+            lines[1:] = lines[:0:-1]
+        path.write_bytes(('\n'.join(lines) + '\n').encode('ascii'))
+        return verify_probe_csv(truth, path, L_ref_mm=2 * np.pi, t_min_mm=.3)
+
+    assert check()['passed'] and check()['count'] == count
+    assert not check(phase=.01)['passed']
+    assert not check(gradient=float(np.nextafter(.01, 1)))['passed']
+    assert not check(surface=float(np.nextafter(.02, 1)))['passed']
+    assert not check(xyz=float(np.nextafter(.0001, 1)))['passed']
+    assert not check(reverse=True)['passed']
+    with pytest.raises(ValueError, match='row count'):
+        check(rows=count - 1)
+    with pytest.raises(ValueError, match='row count'):
+        check(rows=count + 1)
+    truth[-1]['P'][0] = True
+    with pytest.raises(ValueError, match='Boolean'):
+        check()

@@ -141,5 +141,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 tm1 = [
     "model_configs/*.json",
+    "applications/worker/study_v1.json",
+    "applications/ntop/policy.json",
     "physical_models/df_surrogate/_prebuilt/*.csv",
 ]

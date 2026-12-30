@@ -35,6 +35,7 @@ import './theme.css'
 import {checkLoad, useStudy, type LoadGuard} from './study/state'
 import {Modal} from './study/StudyHistory'
 import type {ExportTarget} from './study/NtopDialog'
+import {supportsBuild} from './study/projection'
 import type {Base, Detail as StudyDetail, Load, Pick as StudyPick} from './study/types'
 import './study/study.css'
 
@@ -42,6 +43,7 @@ const StudyWorkspace=lazy(()=>import('./study/StudyWorkspace').then(m=>({default
 const StudyBar=lazy(()=>import('./study/StudyWorkspace').then(m=>({default:m.StudyBar})))
 const LockedDesign=lazy(()=>import('./study/StudyWorkspace').then(m=>({default:m.LockedDesign})))
 const NtopDialog=lazy(()=>import('./study/NtopDialog').then(m=>({default:m.NtopDialog})))
+const NtopRecovery=lazy(()=>import('./study/NtopBuild').then(m=>({default:m.NtopRecovery})))
 
 function Metrics({metrics,config}: Pick<Field,'metrics'>&{config:Case}) {
   const {Q} = metrics
@@ -687,7 +689,7 @@ function App() {
     }catch(e){if(ticket===read.current)showIssue(String(e))}
     finally{if(current===epoch.current)setChoosing(false)}
   }
-  const workbenchKeyActive=mode==='workbench'&&!tab&&!studyLock&&!ntop
+  const workbenchKeyActive=mode==='workbench'&&!tab&&!studyLock&&!ntop&&!study.state.recoveryId
   const onWorkbenchKey=useEffectEvent((e:KeyboardEvent)=>{
     const keys=workbenchKeys(!!session&&!selection&&!detail&&!loadingResult&&!locked&&ready&&!rail.error.includes('history.corrupt'),
       ()=>void execute(),()=>guard(()=>void file(true)))
@@ -757,7 +759,7 @@ function App() {
     <div className="tools"><PanelRight/><strong>检查器</strong><div className="grow"/>
       <button aria-label="收起面板" onClick={narrow ? close : () => guard(()=>setPanel(''))}><X/></button>
     </div>
-    <div className="scroll" onBlur={draft.flush}>{selection ? <RunInspector ntop={{open:exportRun,reason:ntopReason}} receipt={receipt} updating={updating||groups?.wanted!==groups?.quantity} timing={timing} frame={frame} save={occupied||groups?.quantity!==groups?.wanted?undefined:saveResult} selection={selection} groups={groups!} probe={probe} onClear={() => setProbe(null)} load={load}/> :
+    <div className="scroll" onBlur={draft.flush}>{selection ? <RunInspector ntop={{open:exportRun,reason:ntopReason,build:supportsBuild(study.state.caps?.ntop_build_v1)}} receipt={receipt} updating={updating||groups?.wanted!==groups?.quantity} timing={timing} frame={frame} save={occupied||groups?.quantity!==groups?.wanted?undefined:saveResult} selection={selection} groups={groups!} probe={probe} onClear={() => setProbe(null)} load={load}/> :
       detail?<section className="history-detail" tabIndex={-1}>
         <h3>历史 #{detail.row.number} · {detail.row.label}</h3>
         <p role={detail.error||detail.resume?.allowed===false?'alert':undefined}>{reason}</p>
@@ -816,13 +818,15 @@ function App() {
   const activity=activeJob(job)?'running':paused?'paused':busy?'reading':undefined
   return <>{settings}{banner}
     {ntop&&session&&<Suspense fallback={null}><NtopDialog key={session.generation+JSON.stringify(ntop)} study={study} target={ntop} close={()=>setNtop(undefined)}/></Suspense>}
+    {session&&study.state.recoveryId&&study.state.generation===session.generation&&study.state.caps?.ntop_build_v1&&
+      <Suspense fallback={null}><NtopRecovery key={session.generation+study.state.recoveryId} study={study} id={study.state.recoveryId}/></Suspense>}
     {replacement&&<Modal label="确认替换草稿" close={()=>{if(!applying)replaceStudy(undefined)}}>
       <p>工作台还有未保存的改动。用「{replacement.load.source.label}」替换当前草稿？载入后需手动开始计算。</p>
       <div className="st-actions"><button disabled={applying} onClick={()=>replaceStudy(undefined)}>取消</button>
         <button className="primary" disabled={applying} onClick={()=>void applyStudy(replacement.load,replacement.guard)
           .catch(e=>{replaceStudy(undefined);study.fail(e)})}>替换草稿</button></div>
     </Modal>}
-    {mode!=='study'&&study.busy&&<Suspense fallback={null}><StudyBar study={study} back={()=>{study.returnToTask();change('study')}}/></Suspense>}
+    {mode!=='study'&&(study.busy||study.pendingBuilds.length>0)&&<Suspense fallback={null}><StudyBar study={study} back={()=>{study.returnToTask();change('study')}}/></Suspense>}
     {(mode==='study'||visitedStudy)&&<Suspense fallback={<p role="status">正在载入研究页…</p>}><Activity mode={mode==='study'?'visible':'hidden'}>
       <StudyWorkspace study={study} change={change} activity={activity} seed={seed} base={base} load={loadStudy}
         ntop={setNtop} reconnect={connect} offline={offline} job={job} control={control} applying={applying}/>
@@ -835,7 +839,7 @@ function App() {
     openCase={locked||editor.saving?undefined:openExample} activity={activity}/>
     </Activity>}
     {mode==='workbench'&&studyLock&&<Suspense fallback={null}><LockedDesign {...studyLock} mesh={!!features?.study_mesh.enabled&&studyLock.generation===session?.generation} change={change} exit={()=>setStudyLock(undefined)}
-      ntop={setNtop} reason={ntopReason}/></Suspense>}
+      ntop={setNtop} build={supportsBuild(study.state.caps?.ntop_build_v1)} reason={ntopReason}/></Suspense>}
     {(mode==='workbench'||visitedWorkbench)&&<Activity mode={mode==='workbench'&&!studyLock?'visible':'hidden'}>
     <div className="app" onClick={() => setProject(false)}>
     {mode==='workbench'&&!studyLock&&<Header settings={()=>setTab('compute')} timing={timing} change={change} session={session} source={source} config={shown} dirty={draft.dirty||editor.dirty} file={save=>guard(()=>file(save))} project={project} setProject={setProject} reset={t=>guard(()=>{draft.switchTemplate(t);setErr('');setup()})}

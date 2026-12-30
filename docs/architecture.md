@@ -1,6 +1,6 @@
 # SJTU-TPMSHX-Studio architecture
 
-Version 0.3 uses C++ as the only numerical backend and Tauri (Rust + React/WebGL2) under `desktop/` as the desktop studio. Full 2D, full 3D, Quick Design, Bayesian optimization, and the desktop studio target Windows x64; Linux x86_64 supports independent result evaluation; macOS arm64 remains an opt-in native build target.
+Version 0.4 uses C++ as the only numerical backend and Tauri (Rust + React/WebGL2) under `desktop/` as the desktop studio. Full 2D, full 3D, Quick Design, Bayesian optimization, and the desktop studio target Windows x64; Linux x86_64 supports independent result evaluation; macOS arm64 remains an opt-in native build target.
 
 ## Layering and dependency rules
 
@@ -24,7 +24,7 @@ See [native stage interfaces](native-stages.md) for the authoritative active `IN
 
 | Image | Core units | Role |
 | --- | --- | --- |
-| `_tm1_geometry` | `native/geometry/`, `native/bindings/` | TPMS cell geometry, `chi/Kss`, LUT material fields, grids, ports, splines, sigmoid fields, zones, Poisson 3D phase unwrapping, `normal_offset_v2` surface extraction, and chunked lattice QC. |
+| `_tm1_geometry` | `native/geometry/`, `native/bindings/` | TPMS cell geometry, `chi/Kss`, LUT material fields, grids, ports, splines, sigmoid fields, zones, Poisson 3D phase unwrapping, `normal_offset_v2` surface extraction, and C++17 `/fp:strict` full-box + 6-face continuous topological lattice certification (`lattice_cover.cpp`). |
 | `_tm1_preparation` | `native/preprocess/` (`preparation_case_{common,zoned_2d,3d}.cpp`, `preparation_case.cpp`), `native/bindings/preparation_*.cpp` | Fluid properties, Nu, D-F, desktop `desktop_hx_v1` experimental calibration, unified 2D/3D (`prepare_2d`/`prepare_3d`) and Quick preparation, inlet queries, shared EOS/sigmoid caches. |
 | `_tm1_solver` | `native/solver/{drivers,flow,thermal,linalg,quick_design,stage}/`, `native/bindings/solver_*.cpp` | SIMPLE flow, unified coupled Newton-GMRES + Block-GMG thermal solver, true-enthalpy EOS with sCO₂ P-T acceleration tables, Quick Design, up to 64 CPU threads. |
 | `_tm1_result` | `native/postprocess/` (`result_stage_metrics.cpp`, `result_stage.cpp`, `result_{core,arithmetic,metrics,balance,checks}.cpp`), `native/bindings/result_*.cpp` | Engineering metrics (`Q`, `dP`, `T_out`, H30 `h_A`/`h_v`/`Nu`/`Re`/`f_D`/`f_F`/`LMTD`/`UA`/`U`/`NTU`/`effectiveness`), physical balances, applicability checks, zone stats, qualification. |
@@ -33,7 +33,7 @@ See [native stage interfaces](native-stages.md) for the authoritative active `IN
 
 - `main.py` — unified CLI and worker entry point (`worker`, `prepare`/`solve`/`postprocess`/`run`/`resume`, `summary`, `design`, `optimize`).
 - `desktop/` — Windows x64 Tauri desktop studio (`src-tauri/` Rust host & AI report harness, `frontend/` React + WebGL2 workbench/report/study views, `packaging/`, `tests/`).
-- `src/tm1/` — standard `src/` Python package (`tm1`); includes `api.py` (stateless JSON API + JSON Schema export), `compute.py`, stage APIs (`preprocess/`, `solvers/`, `postprocess/`), `cpp_interface/` (with `.pyi` stubs), `applications/` (`design/`, `optimization/`, `worker/`, `protocol/`, `cli/`, `recovery.py`), and `dev_tools/`.
+- `src/tm1/` — standard `src/` Python package (`tm1`); includes `api.py` (stateless JSON API + JSON Schema export), `compute.py`, stage APIs (`preprocess/`, `solvers/`, `postprocess/`), `cpp_interface/` (with `.pyi` stubs), `applications/` (`design/`, `ntop/`, `optimization/`, `worker/`, `protocol/`, `cli/`, `recovery.py`), and `dev_tools/`.
 - `native/` — C++ geometry, preprocess, solver, postprocess, numerics, headers, and nanobind bindings.
 - `tests/` — Python regression suite (`tests/python/`, organized by subsystem + `support/`) and standalone C++ unit/smoke tests (`tests/cpp/`).
 - `examples/` — sample JSON cases (`examples/cases/`) and runnable scripts (`examples/scripts/`).

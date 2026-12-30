@@ -20,10 +20,11 @@ if TYPE_CHECKING:
 _ModT = TypeVar('_ModT', bound=ModuleType)
 _VERSIONS = {'result': 3, 'geometry': 5, 'preparation': 5, 'solver': 3}
 A1_INTERFACE_VERSION = 1
-PHASE_INTERFACE_VERSION = 2
+PHASE_INTERFACE_VERSION = 3
 _PHASE_REQUIRED_SYMBOLS = (
     'phase_sample',
     'phase_surface',
+    'lattice_cover',
     'PhaseCancel',
     'Connectivity',
     'xy_coefficients',

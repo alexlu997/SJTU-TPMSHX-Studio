@@ -219,3 +219,20 @@ def copy_members(src, dst, members, copy_function, ignore):
         ):
             reject("evidence_invalid")
     return os.fspath(dst)
+
+
+def private_folder(stack, root, path):
+    """Create a new task folder below a pinned private parent."""
+    final = _resolve_root_final_path(root)
+    _ensure_local_subtree(root, path.parent, allow_missing_tail=True)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    _pin_members(stack, root, final, path.parent, ())
+    path.mkdir(mode=0o700)
+    _pin_members(stack, root, final, path, ())
+
+
+def write_once(path, data):
+    with path.open("xb") as stream:
+        stream.write((compact(data) + "\n").encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())

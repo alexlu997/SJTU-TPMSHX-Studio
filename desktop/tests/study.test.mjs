@@ -283,8 +283,8 @@ test('useStudy merges detail on current reading without reverting pages, blocks 
   await connect((method,args)=>handler(method,args),31)
 
   let apiRef
-  function Harness({visible,externalBusy}){
-    apiRef=S.useStudy({workspace_id:'study-test',generation:31},visible,externalBusy)
+  function Harness({visible,externalBusy,generation=31}){
+    apiRef=S.useStudy({workspace_id:'study-test',generation},visible,externalBusy)
     return null
   }
   const container=doc.createElement('div')
@@ -490,6 +490,79 @@ test('useStudy merges detail on current reading without reverting pages, blocks 
     assert.equal(capsCalls,beforeCaps+1,'hidden non-idle study must refresh caps when workbench becomes idle')
     assert.equal(apiRef.state.caps.owner,'idle')
     assert.equal(apiRef.blocked,false)
+
+    const held=deferred(),lookups=[],requests=[]
+    const context={preview:fx.preview,mode:'remote',target:fx.check.target,profile_id:fx.checking.profile_id}
+    const build={...context,kind:'ntop_build',check:fx.check,transfer:fx.check.transfer_sha256}
+    for(const [phase,releaseAt] of [['failed',3],['cancelled',3],['completed',3],['failed',6]]){
+      let refresh=0,posts=0,frame
+      const checked=deferred()
+      handler=async(method,{request:r})=>{
+        if(method==='ntop_build'){
+          posts++
+          frame={...fx.snap,actions:['cancel'],kind:'ntop_build',job:{...fx.job,request_id:r.request_id},original_request_id:r.request_id,seq:1}
+          return ok(frame)
+        }
+        if(r.op==='status')return ok({...frame,actions:[],seq:2,state:phase,settled:true,
+          error:phase==='failed'?{code:'submit_unknown',message_zh:'待核对'}:null,
+          result:phase==='completed'?{type:'ntop_build',value:{...fx.build,request_id:frame.original_request_id}}:null})
+        if(r.op==='caps'){
+          if(++refresh===Math.min(releaseAt,5))checked.resolve()
+          return ok({...fx.caps,active:null,owner:refresh<releaseAt?'study':'idle',ntop_build_v1:{
+            ...fx.caps.ntop_build_v1,pending:phase==='failed',pending_request_ids:phase==='failed'?[frame.original_request_id]:[]}})
+        }
+        throw Error('unexpected recovery call '+method+' '+r.op+' '+posts)
+      }
+      await React.act(async()=>{
+        if(phase==='completed')assert.equal((await apiRef.run(build)).type,'ntop_build')
+        else await assert.rejects(apiRef.run(build),e=>e.issue?.code===(phase==='failed'?'submit_unknown':'cancelled'))
+      })
+      assert.equal(apiRef.blocked,true)
+      await React.act(async()=>{
+        let timer
+        try{await Promise.race([checked.promise,new Promise(resolve=>{timer=setTimeout(resolve,3000)})])}
+        finally{clearTimeout(timer)}
+      })
+      if(releaseAt>5){
+        assert.equal(refresh,5)
+        assert.equal(apiRef.blocked,true)
+        await React.act(async()=>{await apiRef.refreshCaps()})
+      }
+      assert.equal(apiRef.blocked,false)
+      assert.equal(refresh,releaseAt)
+      assert.equal(posts,1)
+      if(phase==='failed')assert.deepEqual(apiRef.pendingBuilds,[frame.original_request_id])
+      await React.act(async()=>{apiRef.recovery(frame.original_request_id)})
+    }
+    // Hold a privileged submit across reconnect. Only the new generation may report its outcome.
+    handler=async(method,{request:r})=>{
+      if(method==='ntop_build'){requests.push(r);return held.promise}
+      if(r.op==='lookup'){lookups.push(r.request_id);return ok(null)}
+      if(r.op==='caps')return ok({...fx.caps,owner:'idle',active:null,ntop_build_v1:{
+        ...fx.caps.ntop_build_v1,pending:true,pending_request_ids:[requests[0].request_id]}})
+      throw Error('Unexpected operation '+method)
+    }
+    let oldBuild
+    await React.act(async()=>{
+      await assert.rejects(apiRef.run({...build,transfer:undefined}))
+      oldBuild=apiRef.run(build)
+      await assert.rejects(apiRef.run(build))
+    })
+    assert.equal(requests.length,1)
+    const id=requests[0].request_id
+    await connect((method,args)=>handler(method,args),32)
+    await React.act(async()=>{root.render(React.createElement(Harness,{visible:false,externalBusy:false,generation:32}))})
+    assert.deepEqual(lookups,[id])
+    assert.deepEqual(apiRef.pendingBuilds,[id])
+    await React.act(async()=>{
+      held.resolve(ok({...fx.snap,kind:'ntop_build',job:{...fx.job,request_id:id},original_request_id:id,actions:[],
+        state:'completed',settled:true,result:{type:'ntop_build',value:{...fx.build,request_id:id}}}))
+      await assert.rejects(oldBuild,/会话已失效/)
+    })
+    assert.equal(apiRef.state.generation,32)
+    assert.equal(apiRef.state.snap,undefined)
+    assert.deepEqual(apiRef.pendingBuilds,[id])
+    assert.equal(apiRef.busy,false)
   }finally{
     await React.act(async()=>{root.unmount()})
     globalThis.document=prevDoc
@@ -561,4 +634,47 @@ test('StudyLattice keeps only tangential port ranges and binds the locked source
   const html=renderToStaticMarkup(createElement(StudyLattice,{load:study,generation:31}))
   assert.match(html,/查看三维晶格.*仅几何预览（无热场）/s)
   assert.equal(renderToStaticMarkup(createElement(StudyLattice,{load:{...study,shape:[4,4,1]}})),'')
+})
+
+test('recovery snapshots require the same generation, original request, polling job, kind and increasing seq',()=>{
+  const original=crypto.randomUUID()
+  const frame=(patch={},generation=3)=>({type:'frame',generation,job,value:{...snap,kind:'ntop_build',original_request_id:original,
+    actions:['cancel'],state:'running',seq:7,progress:{phase:'downloading'},...patch}})
+  const initial=S.reducer({...S.initial,generation:3},frame())
+  for(const event of [frame({seq:6}),frame({seq:7,settled:true}),frame({seq:8},2),
+    frame({seq:8,original_request_id:job.request_id}),frame({seq:8,kind:'ntop_check'}),
+    frame({seq:8,job:{...job,request_id:original}}),frame({seq:8,job:{...job,job_id:crypto.randomUUID()}})]){
+    assert.equal(S.reducer(initial,event),initial)
+  }
+  assert.equal(P.ntopProgress(initial.snap),'正在下载结果')
+  assert.ok(P.canCancel(initial.snap))
+  for(const change of [{state:'settling'},{state:'publishing'},{actions:[]},{cancel_requested:true},{progress:{phase:'publishing'}}])
+    assert.equal(P.canCancel({...initial.snap,...change}),false)
+  const done=S.reducer(initial,frame({seq:8,state:'completed',settled:true}))
+  assert.equal(P.ntopProgress(done.snap),'已完成')
+  assert.equal(S.reducer(done,frame({seq:9})),done)
+  for(const kind of ['ntop_check','ntop_build'])assert.equal(S.pollDelayMs(kind,true,0),40)
+})
+
+test('cold pending IDs merge with live unknown outcomes and clear on a generation change',async()=>{
+  const api=await load('study/api.ts')
+  const {default:contract}=await import('./fixtures/study_v1/contract.json',{with:{type:'json'}})
+  for(const code of [...contract.NtopError.split('|'),'stale_generation','destination_exists','delivery_unverified']){
+    const msg=api.ntopMessage(new api.StudyError({code,message_zh:'raw-engine-response'}))
+    assert.match(msg,/[\u4e00-\u9fff]/)
+    assert.ok(msg.includes(code)&&!msg.includes('raw-engine-response'))
+  }
+  assert.deepEqual(Object.keys(P.ntopPhases).sort(),contract.NtopPhase.split('|').sort())
+  const current=crypto.randomUUID(),cold=crypto.randomUUID()
+  const base={...S.initial,generation:3,caps:{...caps,ntop_build_v1:{...caps.ntop_build_v1,pending:true,pending_request_ids:[cold,current]}}}
+  for(const code of ['submit_unknown','cancel_unknown','download_pending','save_cancelled','publish_unknown','delivery_unverified']){
+    assert.ok(api.recoverable(code))
+    const event={type:'recovery',generation:3,id:current,value:{code}}
+    const state=S.reducer(base,event)
+    assert.deepEqual(S.pendingBuildIds(state),[current,cold])
+    assert.deepEqual(S.pendingBuildIds({...state,caps}),[current])
+    const reset=S.reducer(state,{type:'reset',generation:4})
+    assert.deepEqual(S.pendingBuildIds(S.reducer(reset,event)),[])
+    assert.deepEqual(S.pendingBuildIds({...reset,caps:base.caps}),[cold,current])
+  }
 })

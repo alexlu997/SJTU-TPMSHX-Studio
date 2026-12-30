@@ -3,9 +3,10 @@
 Run checks from the repository root with the interpreter on line 1 of `.venv-path`, setting worktree-local caches:
 
 ```bash
-# Lint, generated header check, and CI test isolation checks
+# Lint, generated header/bridge check, and CI test isolation checks
 python -m ruff check .
 python -m engineering.scripts.generate_diagnostic_codes --check
+python engineering/scripts/generate_ntop_remote.py --check
 python engineering/scripts/ci_classify.py check-hygiene
 python engineering/scripts/ci_classify.py check-postprocess
 
@@ -37,7 +38,7 @@ pnpm --dir desktop run build
 node --experimental-strip-types --test desktop/tests/*.test.mjs
 node desktop/tests/fixtures/study_v1/browser.mjs
 $python = Get-Content .venv-path -TotalCount 1
-& $python -X utf8 -B -m pytest -q desktop/tests/test_engine.py desktop/tests/study_flow.py
+& $python -X utf8 -B -m pytest -q desktop/tests/test_engine.py desktop/tests/study_flow.py desktop/tests/ntop_build.py
 & $python -X utf8 -B -m ruff check .
 git diff --check
 ```

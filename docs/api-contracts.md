@@ -41,6 +41,15 @@ canceled folder selection. For `publish_unknown`, check the original request and
 destination before another save. Verify the receipt and use its `reveal_token` with
 `ntop_reveal` in the same generation.
 
+For dual-mode one-click `.ntop` modeling (`tm1.ntop-build/1`), configure a local
+`ntopcl.exe` + templates directory or a remote HTTPS (or explicit Tailscale HTTP)
+workstation via `ntop_configure`, check policy/template/schema bindings with
+`ntop_check`, build and atomically publish `model.ntop` + audited evidence via
+`ntop_build`, reveal verified deliverables with `ntop_build_reveal`, and inspect,
+fetch, cancel, or reconcile interrupted jobs with `ntop_recover`. See
+[05-ntop-build.md](desktop-contracts/05-ntop-build.md) for the complete IPC,
+audit, and recovery contract.
+
 ## Public Python functions
 
 | Function | Input | Output | Purpose |

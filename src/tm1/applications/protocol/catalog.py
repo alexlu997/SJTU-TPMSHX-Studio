@@ -117,6 +117,9 @@ class Catalog:
             keys = ('study_token', 'pick', 'config_sha256', 'phase', 'detail')
             ops[mesh] = ('tm1.applications.worker.surface_mesh.export_study_mesh', keys)
             strict[mesh] = set(keys)
+            for op in ('ntop_bind', 'ntop_publish_ack', 'ntop_recover'):
+                ops['study.' + op] = ('tm1.applications.worker.study_api.' + op, ('request',))
+                strict['study.' + op] = {'request'}
         if desktop_history:
             ops.pop('job.submit', None)
             ops.pop('optimization.load_design')
@@ -139,6 +142,14 @@ class Catalog:
             return
         if not isinstance(value, dict):
             raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}: expected object', path=part)
+        if part == 'args' or (part == 'params' and name == 'job.submit'):
+            args = value if part == 'args' else value.get('args')
+            kinds = ('ntop_check', 'ntop_build')
+            if isinstance(args, dict) and (
+                    args.keys() & {'desktop_study', 'ntop_action', 'ntop_private', 'desktop_plan'}
+                    or args.get('kind') in kinds
+                    or isinstance(args.get('task'), dict) and args['task'].get('kind') in kinds):
+                raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Private desktop operation', path='params.args')
         if part == 'params':
             for key in self._required.get(name, ()):
                 if key not in value:
@@ -150,6 +161,10 @@ class Catalog:
             if name.startswith('study.'):
                 from tm1.applications.worker.study_protocol import validate_request
                 validate_request(name, value['request'])
+                if (name == 'study.submit' and value['request']['task']['kind'] in ('ntop_check', 'ntop_build')
+                        and 'study.ntop_bind' not in self.operations):
+                    from tm1.applications.worker.study_protocol import reject
+                    reject('unsupported')
             if name == 'history.submit':
                 fields = {'cpu_limit', 'compute_meta'} & value.keys()
                 meta = value.get('compute_meta')

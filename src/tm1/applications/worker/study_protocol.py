@@ -41,6 +41,23 @@ MESSAGES = dict(
     disk_full="磁盘可用空间不足。",
     io="读写研究文件失败。",
     publish_unknown="发布结果待核对，请勿重复导出。",
+    engine_untrusted="无法验证 nTop 程序或版本，请检查安装来源。",
+    engine_unavailable="找不到可用的 nTop 程序，请检查安装和许可证。",
+    template_missing="未找到所选构型的模板，请检查模板目录。",
+    template_mismatch="模板与批准的版本不符，请重新检查。",
+    schema_mismatch="模板输入或输出与批准的格式不符。",
+    credential_required="请在本机凭据窗口重新输入工位凭据。",
+    untrusted_transport="工位连接不符合安全要求，请核对地址和证书。",
+    remote_unreachable="无法连接原工位，请先核对上次结果。",
+    submit_unknown="提交结果待工位核对，请勿再次提交。",
+    cancel_unknown="工位尚未确认停止，请核对原作业。",
+    cancelled="已取消建模。",
+    save_cancelled="工位已完成，本机已取消保存。",
+    download_pending="工位已完成，尚未保存。请继续下载原作业。",
+    build_timeout="建模超时，请核对许可证和原作业。",
+    output_invalid="建模输出未通过完整性校验。",
+    volume_failed="体积或闭合误差未通过检查，未发布模型。",
+    probe_failed="探针结果未通过检查，未发布模型。",
     internal="研究任务失败，请检查输入和研究记录。",
 )
 
@@ -171,6 +188,7 @@ def desktop_frames(reader):
     buffer = bytearray()
     while chunk := reader.read(65536):
         buffer.extend(chunk)
+        del chunk
         while len(buffer) >= 4:
             (size,) = struct.unpack_from(">I", buffer)
             if size > MAX_FRAME or not size:
@@ -180,25 +198,29 @@ def desktop_frames(reader):
             raw = bytes(buffer[4 : 4 + size])
             del buffer[: 4 + size]
             try:
-                yield json.loads(
+                message = json.loads(
                     raw.decode("utf-8"),
                     object_pairs_hook=unique,
                     parse_int=_integer,
                     parse_float=_finite,
                     parse_constant=_finite,
                 )
+                del raw
+                yield message
             except (ValueError, RecursionError):
                 try:
                     envelope = json.loads(raw.decode("utf-8"))
                     if isinstance(envelope, dict) and str(
                         envelope.get("method")
                     ).startswith("study."):
-                        yield dict(
+                        message = dict(
                             jsonrpc="2.0",
                             id=envelope.get("id"),
                             method=envelope["method"],
                             params=dict(request=None),
                         )
+                        del envelope, raw
+                        yield message
                         continue
                 except (ValueError, RecursionError):
                     pass
@@ -210,6 +232,8 @@ def desktop_frames(reader):
 
 
 def validate_request(method, req):
+    if not isinstance(req, dict):
+        reject()
     try:
         if (
             len(
@@ -220,6 +244,23 @@ def validate_request(method, req):
             > 256 * 1024
         ):
             reject("capacity")
+        if method == "study.ntop_bind":
+            from .ntop_build import validate_binding
+
+            validate_binding(req)
+            return
+        if method == "study.ntop_recover":
+            if req.get("action") in ("fetch", "cancel") and "recovery_id" in req:
+                validate(req, dict(SCHEMA["NtopRecover"], recovery_id="ID"), "request")
+            else:
+                validate(req, "NtopRecover", "request")
+            return
+        if method == "study.ntop_publish_ack":
+            validate(req, "BuildAck", "request")
+            for key in ("provenance_sha256", "receipt_sha256", "tree_sha256"):
+                if (req[key] is not None) != (req["outcome"] == "published"):
+                    reject(field="request." + key)
+            return
         if method == "study.publish_ack":
             validate(req, "Ack", "request")
             return
@@ -239,6 +280,11 @@ def validate_request(method, req):
 
 def _task(t):
     kind = t["kind"]
+    if kind in ("ntop_check", "ntop_build"):
+        if t["target"].get("t_shell_mm", 1) <= 0.2:
+            reject(field="task.target.t_shell_mm")
+        if kind == "ntop_build" and ("confirmed_transfer_sha256" in t) != (t["mode"] == "remote"):
+            reject(field="task.confirmed_transfer_sha256")
     if "base" in t and t["base"]["revision"] >= 2**32:
         reject(field="task.base.revision")
     for key in ("coarse_grid", "fine_grid"):

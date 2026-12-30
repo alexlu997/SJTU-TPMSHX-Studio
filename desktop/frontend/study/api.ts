@@ -1,16 +1,87 @@
 import {call} from '../bridge'
-import {sameKey, sameRef, sampleCount} from './projection'
+import {isId, ntopPhases, phases, sameKey, sameRef, sampleCount, sha, validTarget} from './projection'
+import type {Code, NtopBuild, NtopCheck, NtopConfigure, NtopProfile, NtopRecover, NtopRecoverView, ProbeMetric, StagingHint, VolumeCondition} from './types'
 import type {Err, JobKey, Key, Pick, Ref, Reply, Request, Responses, Save, Snap, Task, Template, Tiny, View} from './types'
 
+export const ntopErrors:Record<Code,string>={
+  invalid:'请核对建模选项。',unsupported:'当前计算服务不支持此操作。',missing_dependency:'缺少所需组件，请检查安装。',
+  busy:'已有任务进行中，请稍后再试。',closing:'工作台正在关闭。',stale_generation:'会话已更换，请重新核对任务。',
+  stale_revision:'研究版本已更新，请重新选择。',stale_source:'来源或预览已失效，请重新预览。',request_conflict:'请求编号已被占用，请核对原任务。',
+  action_unsupported:'当前阶段不支持此操作，请核对状态。',not_found:'未找到原任务，请核对研究记录。',not_ready:'任务尚未就绪。',
+  build_changed:'建模环境或检查票据已变化，请重新检查。',capacity:'已超出资源上限，请检查采样和文件大小。',
+  evidence_invalid:'原始证据不完整，请核对来源。',point_limit:'采样点数超过上限。',depth_required:'请填写建模拉伸深度。',
+  path_denied:'请选择可用的本地普通目录，避开安装目录、工作区和链接。',destination_exists:'目标目录已存在，未覆盖。',
+  disk_full:'磁盘空间不足，请检查保存位置。',io:'无法读写或核对文件。',internal:'计算服务异常，请核对任务状态。',
+  engine_untrusted:'无法验证程序或版本，请选择受信的 ntopcl.exe。',engine_unavailable:'未找到可用引擎，请检查本机 nTop 安装。',
+  template_missing:'未找到所需模板，请核对模板目录。',template_mismatch:'模板与批准版本不符，请更换模板后重新检查。',
+  schema_mismatch:'模板输入输出定义不匹配，请检查模板及引擎版本。',credential_required:'请在原生窗口重新输入工位访问令牌。',
+  untrusted_transport:'连接方式未获信任，请核对工位地址与传输设置。',remote_unreachable:'无法连接工位，请检查原工位连接并核对已有作业。',
+  submit_unknown:'工位可能已受理，请核对原请求，切勿重复提交。',cancel_unknown:'尚未确认工位已停止，请核对原作业。',
+  cancelled:'任务已取消，未发布文件。',save_cancelled:'工位已完成，本机已取消保存。可继续下载。',
+  download_pending:'工位已完成，待继续下载保存。',build_timeout:'建模超时，请核对执行端状态。',output_invalid:'引擎输出无效，未发布文件。',
+  volume_failed:'体积或闭合误差未通过审计，未发布文件。',probe_failed:'探针审计未通过，未发布文件。',
+  publish_unknown:'保存结果未知，请复核原交付，切勿再次生成。',delivery_unverified:'当前副本未通过核验，请检查原保存位置并复核。'
+}
+export const recoverable=(code:Code)=>['submit_unknown','cancel_unknown','download_pending','save_cancelled','publish_unknown','delivery_unverified'].includes(code)
 export class StudyError extends Error {
-  constructor(readonly issue:Err,requestId?:string){
+  constructor(readonly issue:Err,readonly requestId?:string,readonly accepted=false){
     super((issue.field?issue.field+' · ':'')+issue.message_zh+(issue.code==='publish_unknown'?
       ` 请先核验原请求${requestId?' '+requestId:''}和目标文件夹，切勿重复发布。`:''))
   }
 }
 export const message = (e:unknown) => e instanceof Error?e.message:String(e)
-const id=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-const digest=/^[a-f0-9]{64}$/
+const metrics:Record<ProbeMetric,string>={
+  xyz:'坐标偏差 / mm',phase:'相位偏差 / rad',gradient:'梯度相对误差',surface:'表面误差与壁厚之比',
+  foot_points:'足点一致性',diagnostics:'投影诊断',schema:'探针表格式'
+}
+const conditions:Record<VolumeCondition,string>={
+  count:'体积个数不符',shape:'体积输出格式不符',outer_box:'外包盒相对误差',closure:'体积闭合相对误差',
+  ordering:'体积大小关系不符（芯体不得超过芯体盒，成品不得小于芯体）',non_positive:'体积必须大于零'
+}
+function checkDetails({code,details:d}:Err){
+  if(d===undefined)return
+  requireValue(d&&typeof d==='object'&&!Array.isArray(d),'审计诊断')
+  let keys:string
+  if('metric' in d){
+    requireValue(code==='probe_failed'&&typeof d.metric==='string'&&Object.hasOwn(metrics,d.metric)&&
+      (d.row_index===undefined?d.metric==='schema':count(d.row_index,0)),'探针诊断')
+    keys=d.row_index===undefined?'metric':'metric row_index'
+  }else{
+    requireValue(code==='volume_failed'&&typeof d.condition==='string'&&Object.hasOwn(conditions,d.condition),'体积诊断')
+    if(d.condition==='count'){
+      exact(d,'condition actual_count expected_count')
+      requireValue((d.expected_count===3||d.expected_count===5)&&count(d.actual_count!,0),'体积个数')
+      return
+    }
+    keys='condition'
+  }
+  if('observed' in d||'limit' in d){
+    requireValue(Number.isFinite(d.observed)&&Number.isFinite(d.limit),'审计数值')
+    keys+=' observed limit'
+  }
+  exact(d,keys)
+}
+function diagnostic(issue:Err){
+  const d=issue.details
+  if(!d)return ''
+  try{checkDetails(issue)}catch{return ''}
+  const label='metric' in d?(d.row_index==null?'':'数据第 '+d.row_index+' 行（0 起）· ')+metrics[d.metric]:conditions[d.condition]
+  if('condition' in d&&d.condition==='count')return ' '+label+'，应有 '+d.expected_count+' 个，实有 '+d.actual_count+' 个。'
+  const comparison='metric' in d&&d.metric==='phase'?'须小于':'限值'
+  return ' '+label+(d.observed==null?'。':'，实测 '+Number(d.observed.toPrecision(8))+'，'+comparison+' '+d.limit+'。')
+}
+const staging=(s:unknown)=>s==='none'||s==='unverified'||typeof s==='string'&&s.startsWith('.tm1-')&&isId(s.slice(5))
+export function stagingMessage(s?:StagingHint){
+  if(!s||!staging(s))return ''
+  if(s==='unverified')return ' 无法核实暂存目录的身份，请勿处理同名目录。'
+  if(s==='none')return ' 未发现本次暂存目录。'
+  return ' 已核实上次保存位置留有暂存目录 '+s+'。如需继续保存，请先完成保存。核对本次目录并确认无用后，可将其移入回收站。'
+}
+export function ntopMessage(error:unknown){
+  if(error instanceof StudyError&&Object.hasOwn(ntopErrors,error.issue.code))
+    return ntopErrors[error.issue.code]+'（'+error.issue.code+'）'+diagnostic(error.issue)+stagingMessage(error.issue.staging)
+  return '未取得有效的建模答复，请核对原任务状态。'
+}
 function requireValue(valid:unknown,field:string):asserts valid {
   if(!valid)throw Error(field+'无效，请检查输入或刷新记录。')
 }
@@ -42,12 +113,12 @@ function textKey(s:string){
 }
 function ref(r:Ref){
   exact(r,'study_id attempt_id revision evidence_sha256')
-  requireValue(id.test(r.study_id)&&id.test(r.attempt_id)&&count(r.revision)&&digest.test(r.evidence_sha256),'研究版本')
+  requireValue(isId(r.study_id)&&isId(r.attempt_id)&&count(r.revision)&&sha(r.evidence_sha256),'研究版本')
 }
 function key(k:Key){
   exact(k,'ref index row_sha256')
   ref(k.ref)
-  requireValue(count(k.index,0)&&digest.test(k.row_sha256),'候选行')
+  requireValue(count(k.index,0)&&sha(k.row_sha256),'候选行')
 }
 function pick(p:Pick){
   exact(p,'key condition_id grid variant')
@@ -57,7 +128,7 @@ function pick(p:Pick){
 }
 function job(j:JobKey){
   exact(j,'request_id job_id')
-  requireValue(id.test(j.request_id)&&id.test(j.job_id),'任务身份')
+  requireValue(isId(j.request_id)&&isId(j.job_id),'任务身份')
 }
 function validGrid(g:number[]){
   return g.length===3&&g.every(v=>count(v,2))&&g.reduce((p,n)=>p*n,1)<=10_000_000
@@ -86,7 +157,7 @@ function validateTask(t:Task) {
       const s=t.source
       if(s.kind==='run'){
         exact(s,'kind job_id row_version result_id')
-        requireValue(id.test(s.job_id)&&count(s.row_version)&&typeof s.result_id==='string'&&s.result_id.length>0&&[...s.result_id].length<=240,'归档结果')
+        requireValue(isId(s.job_id)&&count(s.row_version)&&typeof s.result_id==='string'&&s.result_id.length>0&&[...s.result_id].length<=240,'归档结果')
       }else{
         exact(s,'kind pick')
         requireValue(s.kind==='candidate','构型来源')
@@ -103,8 +174,8 @@ function validateTask(t:Task) {
     case 'quick':{
       exact(t,'kind cases arrangement rho_s_kg_m3 k_s_W_mK prop_model height_m max_span_m max_length_m port_template based_on_sha256 mode refine desktop_hx_v1 parameter_version resources_sha256 '+
         (t.mode==='full_3d'?'evaluation template_config envelopes_m'+optionalKeys(t,'coarse_grid fine_grid'):t.mode==='fixed'?'cell':'nodes'))
-      requireValue(t.desktop_hx_v1===true&&digest.test(t.resources_sha256)&&!!t.parameter_version,'实验标定版本')
-      requireValue(t.based_on_sha256===null||digest.test(t.based_on_sha256),'基准摘要')
+      requireValue(t.desktop_hx_v1===true&&sha(t.resources_sha256)&&!!t.parameter_version,'实验标定版本')
+      requireValue(t.based_on_sha256===null||sha(t.based_on_sha256),'基准摘要')
       template(t.port_template)
       requireValue(['cross','counter'].includes(t.arrangement)&&['const','mean'].includes(t.prop_model)&&
         positive(t.rho_s_kg_m3)&&positive(t.k_s_W_mK)&&[t.height_m,t.max_span_m,t.max_length_m].every(v=>v===null||positive(v)),'材料或外域参数')
@@ -196,14 +267,14 @@ function validateTask(t:Task) {
   }
 }
 function validate(request:Request){
-  if('request_id' in request)requireValue(id.test(request.request_id),'请求编号')
-  if('cursor' in request)requireValue((request.cursor===null||digest.test(request.cursor))&&count(request.limit,1,request.op==='list'?50:100),'分页参数')
+  if('request_id' in request)requireValue(isId(request.request_id),'请求编号')
+  if('cursor' in request)requireValue((request.cursor===null||sha(request.cursor))&&count(request.limit,1,request.op==='list'?50:100),'分页参数')
   switch(request.op){
     case 'caps':return exact(request,'op')
     case 'list':return exact(request,'op limit cursor')
     case 'open':
       exact(request,'op study_id revision attempt_id limit cursor')
-      return requireValue(id.test(request.study_id)&&count(request.revision)&&(request.attempt_id===null||id.test(request.attempt_id)),'研究身份')
+      return requireValue(isId(request.study_id)&&count(request.revision)&&(request.attempt_id===null||isId(request.attempt_id)),'研究身份')
     case 'detail':exact(request,'op key');return key(request.key)
     case 'lookup':return exact(request,'op request_id')
     case 'status':exact(request,'op job');return job(request.job)
@@ -221,7 +292,7 @@ function finite(value:unknown,path:string){
   }else requireValue(value===null||typeof value==='boolean'||typeof value==='string'||Number.isFinite(value),path)
 }
 const bytes=(value:unknown)=>new TextEncoder().encode(JSON.stringify(value)).length
-async function send<T>(name:'study'|'ntop_save'|'ntop_reveal',intent:object,generation:number) {
+async function send<T>(name:'study'|'ntop_save'|'ntop_reveal'|'ntop_configure'|'ntop_check'|'ntop_build'|'ntop_recover',intent:object,generation:number) {
   const request={v:1,...intent}
   finite(request,'请求')
   requireValue(bytes(request)<=256*1024,'请求长度')
@@ -234,13 +305,20 @@ async function send<T>(name:'study'|'ntop_save'|'ntop_reveal',intent:object,gene
 export async function study<R extends Request>(generation:number,request:R):Promise<Responses[R['op']]> {
   validate(request)
   const value=await send<Responses[R['op']]>('study',request,generation)
-  if(request.op==='caps')requireValue(value&&'contract' in value&&value.contract==='tm1.desktop-study/1','研究协议')
+  if(request.op==='caps'){
+    requireValue(value&&'contract' in value&&value.contract==='tm1.desktop-study/1','研究协议')
+    const caps=value.ntop_build_v1
+    if(caps)requireValue(Array.isArray(caps.modes)&&Array.isArray(caps.stages)&&sha(caps.policy_sha256)&&
+      count(caps.check_ttl_s)&&Array.isArray(caps.pending_request_ids)&&caps.pending_request_ids.length<=100&&
+      caps.pending_request_ids.every(isId),'建模能力')
+  }
   if(value&&'job' in value){
     job(value.job)
     requireValue(count(value.seq,0)&&typeof value.settled==='boolean'&&
       (!('request_id' in request)||value.job.request_id===request.request_id)&&
       (!('job' in request)||value.job.request_id===request.job.request_id&&value.job.job_id===request.job.job_id)&&
       (request.op!=='submit'||value.kind===request.task.kind),'研究作业身份')
+    if(value.kind==='ntop_check'||value.kind==='ntop_build')ntopSnap(value,value.kind)
   }
   if(request.op==='detail')requireValue(value&&'row' in value&&sameKey(value.row.key,request.key)&&
     value.choices.every(c=>sameKey(c.pick.key,request.key)),'候选证据')
@@ -248,8 +326,8 @@ export async function study<R extends Request>(generation:number,request:R):Prom
 }
 export async function save(generation:number,request:Save) {
   exact(request,'request_id plan_sha256 preview_token'+optionalKeys(request,'confirmed_warning_sha256'))
-  if('confirmed_warning_sha256' in request)requireValue(digest.test(request.confirmed_warning_sha256!),'警告确认')
-  requireValue(id.test(request.request_id)&&digest.test(request.preview_token)&&digest.test(request.plan_sha256),'预览凭据')
+  if('confirmed_warning_sha256' in request)requireValue(sha(request.confirmed_warning_sha256!),'警告确认')
+  requireValue(isId(request.request_id)&&sha(request.preview_token)&&sha(request.plan_sha256),'预览凭据')
   const result=await send<Snap|null>('ntop_save',request,generation)
   if(result){
     job(result.job)
@@ -258,9 +336,77 @@ export async function save(generation:number,request:Save) {
   return result
 }
 export async function reveal(generation:number,reveal_token:string) {
-  requireValue(digest.test(reveal_token),'显示凭据')
+  requireValue(sha(reveal_token),'显示凭据')
   const r=await send<{shown:true}>('ntop_reveal',{reveal_token},generation)
   requireValue(r.shown===true,'显示结果')
+}
+
+export async function ntopConfigure(generation:number,r:NtopConfigure){
+  exact(r,'mode action'+optionalKeys(r,'profile_id'))
+  requireValue((r.mode==='remote'||r.mode==='local')&&(!('profile_id' in r)||isId(r.profile_id))&&
+    (['inspect','forget'].includes(r.action)||(r.mode==='remote'?['set_endpoint','credential']:['choose_exe','choose_templates']).includes(r.action)),'原生配置')
+  const p=await send<NtopProfile|null>('ntop_configure',r,generation)
+  if(p===null)return null
+  exact(p,'mode profile_id label configured credential_present revision')
+  requireValue(p.mode===r.mode&&isId(p.profile_id)&&(!r.profile_id||r.action==='forget'||r.profile_id===p.profile_id)&&
+    textKey(p.label)&&typeof p.configured==='boolean'&&typeof p.credential_present==='boolean'&&count(p.revision,0),'执行端配置')
+  return p
+}
+function ntopSnap(s:Snap,kind:'ntop_build'|'ntop_check',original?:string){
+  job(s.job)
+  if(s.error){
+    checkDetails(s.error)
+    if(s.error.staging!==undefined)requireValue(staging(s.error.staging),'暂存标识')
+    if(s.error.recovery_code!==undefined)requireValue(recoverable(s.error.recovery_code)||
+      ['remote_unreachable','credential_required'].includes(s.error.recovery_code),'恢复状态')
+  }
+  requireValue(s.kind===kind&&count(s.seq,0)&&typeof s.settled==='boolean'&&Object.hasOwn(phases,s.state)&&
+    (kind==='ntop_check'?s.original_request_id===undefined:isId(s.original_request_id)&&(!original||s.original_request_id===original))&&
+    Array.isArray(s.actions)&&s.actions.every(a=>a==='cancel')&&(!s.progress||!s.progress.phase||Object.hasOwn(ntopPhases,s.progress.phase)),'建模任务')
+}
+function ntopRequest(r:NtopCheck|NtopBuild,extra=''){
+  exact(r,'request_id preview_token plan_sha256 mode profile_id target'+extra)
+  requireValue(isId(r.request_id)&&isId(r.profile_id)&&sha(r.preview_token)&&sha(r.plan_sha256)&&
+    (r.mode==='local'||r.mode==='remote')&&validTarget(r.target),'建模请求')
+}
+export async function ntopCheck(generation:number,r:NtopCheck){
+  ntopRequest(r)
+  const s=await send<Snap>('ntop_check',r,generation)
+  ntopSnap(s,'ntop_check')
+  requireValue(s.job.request_id===r.request_id,'检查请求')
+  return s
+}
+export async function ntopBuild(generation:number,r:NtopBuild){
+  ntopRequest(r,' check_id execution_sha256'+optionalKeys(r,'confirmed_warning_sha256')+(r.mode==='remote'?' confirmed_transfer_sha256':''))
+  requireValue(isId(r.check_id)&&sha(r.execution_sha256)&&
+    (!('confirmed_warning_sha256' in r)||sha(r.confirmed_warning_sha256!))&&
+    (r.mode==='local'||sha(r.confirmed_transfer_sha256!)),'建模确认')
+  const s=await send<Snap|null>('ntop_build',r,generation)
+  if(s===null)return null
+  ntopSnap(s,'ntop_build',r.request_id)
+  requireValue(s.job.request_id===r.request_id,'建模作业')
+  return s
+}
+export function ntopRecover(generation:number,r:NtopRecover&{action:'inspect'}):Promise<NtopRecoverView>
+export function ntopRecover(generation:number,r:NtopRecover&{action:'fetch'|'cancel'|'reconcile'}):Promise<Snap|null>
+export async function ntopRecover(generation:number,r:NtopRecover){
+  exact(r,'request_id action')
+  requireValue(isId(r.request_id)&&['inspect','cancel','fetch','reconcile'].includes(r.action),'恢复请求')
+  if(r.action==='inspect'){
+    const info=await send<NtopRecoverView>('ntop_recover',r,generation)
+    exact(info,'request_id profile_id mode pending state code job'+optionalKeys(info,'staging'))
+    if(info.staging!==undefined)requireValue(staging(info.staging),'暂存标识')
+    job(info.job)
+    requireValue(info.request_id===r.request_id&&isId(info.profile_id)&&(info.mode==='local'||info.mode==='remote')&&
+      typeof info.pending==='boolean'&&Object.hasOwn(phases,info.state)&&(info.code===null||Object.hasOwn(ntopErrors,info.code)),'恢复任务身份')
+    return info
+  }
+  const s=await send<Snap|null>('ntop_recover',r,generation)
+  if(r.action==='fetch'&&s===null)return null
+  requireValue(s,'恢复结果')
+  ntopSnap(s,'ntop_build',r.request_id)
+  requireValue(r.action==='reconcile'||s.job.request_id!==r.request_id,'恢复作业')
+  return s
 }
 
 export async function readView(

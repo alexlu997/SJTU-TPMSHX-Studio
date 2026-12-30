@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
+import copy
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
@@ -14,7 +15,9 @@ import traceback
 from uuid import uuid4
 
 from tm1._version import __version__
+from tm1.applications.protocol.framing import ProtocolError
 from tm1.file_io.output_lock import hold_lock, LockBusy
+from . import ntop_build as notebooks
 from .compute_settings import available_threads, freeze_compute, require_capacity
 from .history_store import (
     _ensure_local_subtree,
@@ -34,10 +37,37 @@ ROUTES = dict(
     resume="optimization.resume",
     fine="optimization.fine_check",
     export="optimization.export_ntop",
+    ntop_check="optimization.export_ntop",
+    ntop_build="optimization.export_ntop",
 )
 LABELS = dict(quick="快速选型", parametric="参数化优化", continuous="连续场优化")
 META = ("accepted", "evidence", "view")
 RESULT_CACHE_BYTES = 8 * 1024**2
+
+
+def _is_transient_io(error):
+    if getattr(error, "_tm1_persist", False):
+        return True
+    if isinstance(error, ProtocolError):
+        return (
+            error.data.get("code") == "history.path_invalid"
+            and (error.data.get("details") or {}).get("transient") is True
+        )
+    if isinstance(error, notebooks.build.BuildError):
+        return error.code in ("io", "disk_full")
+    if isinstance(error, OSError):
+        if isinstance(error, (FileNotFoundError, IsADirectoryError, NotADirectoryError)):
+            return False
+        return error.errno in (5, 11, 16, 28) or getattr(error, "winerror", None) in (21, 23, 32, 33, 1117)
+    return False
+
+
+def _transient_io_code(error):
+    if isinstance(error, notebooks.build.BuildError) and error.code in ("io", "disk_full"):
+        return error.code
+    if isinstance(error, OSError) and error.errno == 28:
+        return "disk_full"
+    return "io"
 
 
 class ProjectionCache:
@@ -151,6 +181,9 @@ def progress(snap):
     if not event:
         return None
     data = (latest.get("update") or {}).get("data", {})
+    phase = event["data"].get("phase")
+    if phase in notebooks.PHASES:
+        return dict(phase=phase)
     pct = (latest.get("progress") or {}).get("data", {}).get("percent")
     done, budget = data.get("n_evaluated"), data.get("design_budget")
     if pct is None and done is not None and budget:
@@ -226,6 +259,14 @@ class StudyStore:
         self.jobs = {}
         self.cursors = {}
         self.previews = {}
+        self.bindings = {}
+        self.checks = {}
+        self.ntop_pending = set()
+        self.ntop_index_pending = set()
+        self.auditing = set()
+        self.deferred_audits = {}
+        self.deferred_settles = {}
+        self._draining = False
         self.locked = None
         self.hx = history.hx
         self.seeds = set()
@@ -240,6 +281,8 @@ class StudyStore:
         self.reconcile()
 
     def close(self):
+        self.bindings.clear()
+        self.checks.clear()
         self.locked = None
         self.helpers.shutdown(wait=True)
         self.pool.shutdown(wait=True)
@@ -255,22 +298,128 @@ class StudyStore:
             _pin_members(pins, self.root, self.final, path.parent, (path.name,))
             return read(path)
 
+    def has_deferred(self):
+        return bool(self.deferred_audits or self.deferred_settles)
+
+    def is_in_flight_active(self):
+        if not self.active:
+            return False
+        jid = self.active["job_id"]
+        return (
+            jid in getattr(self.service, "children", ())
+            or getattr(self.service, "helper", None) == jid
+            or jid in self.auditing
+            or jid in self.deferred_settles
+            or jid in self.deferred_audits
+        )
+
+    def refresh_ntop_index(self):
+        for rid in tuple(self.ntop_index_pending):
+            if rid in self.invalid_requests or rid in self.pending:
+                self.ntop_index_pending.discard(rid)
+                continue
+            try:
+                r = self.request(rid)
+                if r and r["kind"] == "ntop_build" and (r["settled"] or r["state"] == "publishing"):
+                    notebooks.track(self, r)
+            except Exception as error:
+                if _is_transient_io(error):
+                    continue
+                self.invalid_requests.add(rid)
+                self.ntop_index_pending.discard(rid)
+                traceback.print_exc()
+            else:
+                self.ntop_index_pending.discard(rid)
+
+    def retry_deferred(self):
+        if self._draining:
+            return
+        self._draining = True
+        try:
+            for jid, job in list(self.deferred_settles.items()):
+                if self.active and self.active["job_id"] != jid:
+                    self.deferred_settles.pop(jid, None)
+                    continue
+                self.settle(job, defer_persist=True)
+            for jid, item in list(self.deferred_audits.items()):
+                job, snap, future = item
+                if self.active != job:
+                    self.deferred_audits.pop(jid, None)
+                    continue
+                self.ntop_audited(job, snap, future, defer_persist=True)
+            self.refresh_ntop_index()
+        finally:
+            self._draining = False
+
     def put(self, path, data, *, exclusive=False):
         with ExitStack() as pins:
             _pin_members(pins, self.root, self.final, path.parent, ())
             temp = path.with_name(f".{path.name}-{uuid4()}.tmp")
-            with temp.open("xb") as stream:
-                stream.write((compact(data) + "\n").encode())
-                stream.flush()
-                os.fsync(stream.fileno())
-            if exclusive:
-                if os.name == "nt":
-                    os.rename(temp, path)
+            try:
+                with temp.open("xb") as stream:
+                    stream.write((compact(data) + "\n").encode())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if exclusive:
+                    if os.name == "nt":
+                        os.rename(temp, path)
+                    else:
+                        os.link(temp, path)
+                        temp.unlink()
                 else:
-                    os.link(temp, path)
-                    temp.unlink()
-            else:
-                os.replace(temp, path)
+                    os.replace(temp, path)
+            except OSError as exc:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                exc._tm1_persist = True
+                raise
+            except BaseException:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
+    def _save_retry(self, r):
+        try:
+            self.save(r)
+        except OSError:
+            self.save(r)
+
+    def _not_handed_off_snapshot(self, jobdir):
+        events = jobdir / "events.jsonl"
+        if not (jobdir / "job.json").exists() or not events.exists():
+            return None
+        state = None
+        child_pid = None
+        summary = {}
+        error = None
+        with ExitStack() as pins:
+            _pin_members(pins, self.root, self.final, jobdir, ("job.json", "events.jsonl"))
+            with events.open("rb") as stream:
+                for line in stream:
+                    if not line.endswith(b"\n"):
+                        break
+                    ev = json.loads(line)
+                    data = ev.get("data") or {}
+                    if ev.get("type") == "state":
+                        state = data.get("state", state)
+                        if "summary" in data:
+                            summary = data["summary"]
+                        if "error" in data:
+                            error = data["error"]
+                    elif ev.get("type") == "control" and data.get("action") == "spawned":
+                        child_pid = data.get("child_pid")
+        if (
+            state == "failed"
+            and child_pid is None
+            and isinstance(summary, dict)
+            and summary.get("not_handed_off") is True
+        ):
+            return dict(state="failed", outputs={}, summary=summary, error=error)
+        return None
 
     def request(self, rid):
         if rid in self.invalid_requests:
@@ -505,6 +654,37 @@ class StudyStore:
             item["diagnostic_zh"] = "尝试记录、请求账本或原件核验失败，已隔离。"
         return item
 
+    def _rebuild_ntop_pending(self):
+        self.ntop_pending.clear()
+        self.ntop_index_pending.clear()
+        blocked = self.invalid_requests | set(self.pending)
+        for rid in sorted(set(self.jobs.values())):
+            if rid in blocked:
+                continue
+            try:
+                r = self.request(rid)
+            except Exception as error:
+                if _is_transient_io(error):
+                    if rid not in self.pending:
+                        self.pending.append(rid)
+                else:
+                    self.invalid_requests.add(rid)
+                    traceback.print_exc()
+                continue
+            if not (r and r["kind"] == "ntop_build" and (r["settled"] or r["state"] == "publishing")):
+                continue
+            try:
+                notebooks.track(self, r)
+            except Exception as error:
+                if _is_transient_io(error):
+                    if r["settled"] and r["state"] != "publishing":
+                        self.ntop_index_pending.add(rid)
+                    elif rid not in self.pending:
+                        self.pending.append(rid)
+                else:
+                    self.invalid_requests.add(rid)
+                    traceback.print_exc()
+
     def reconcile(self):
         self.pending = []
         for path in self.requests.glob("*.json"):
@@ -520,6 +700,10 @@ class StudyStore:
                     self.active = r["job"]
                     continue
                 folder = self.folder(r)
+                if r["kind"] == "ntop_build" and not (folder / "accepted.json").exists():
+                    updated = notebooks.prepare_interrupt(self, r)
+                    self._persist_notebook(r, updated, "previous_request_id" in r)
+                    continue
                 if not (folder / "accepted.json").exists() or (
                     r["study_id"]
                     and not (self.base / r["study_id"] / "manifest.json").exists()
@@ -537,20 +721,29 @@ class StudyStore:
                     _ensure_local_subtree(self.root, jobdir)
                     with hold_lock(jobdir / "child.lock"):
                         terminal = jobdir / "terminal.json"
-                        data = (
-                            self.get(terminal)
-                            if terminal.exists()
-                            else dict(state="interrupted")
-                        )
+                        if terminal.exists():
+                            data = self.get(terminal)
+                        elif r["kind"] == "ntop_build":
+                            data = self._not_handed_off_snapshot(jobdir) or dict(state="interrupted")
+                        else:
+                            data = dict(state="interrupted")
                 else:
-                    data = dict(state="interrupted")
+                    data = (
+                        dict(state="interrupted", summary=dict(not_handed_off=True))
+                        if r["kind"] == "ntop_build"
+                        else dict(state="interrupted")
+                    )
                 self.finish(r, data, recovered=True)
             except LockBusy:
                 self.pending.append(path.stem)
-            except Exception:
-                # Keep the failed request intact and do not poll it as an active job.
-                self.invalid_requests.add(path.stem)
-                traceback.print_exc()
+            except Exception as error:
+                if _is_transient_io(error):
+                    self.pending.append(path.stem)
+                else:
+                    # Keep the failed request intact and do not poll it as an active job.
+                    self.invalid_requests.add(path.stem)
+                    traceback.print_exc()
+        self._rebuild_ntop_pending()
         # A damaged or missing request must not hide a committed attempt.
         for folder in self.base.iterdir():
             if is_id(folder.name):
@@ -746,7 +939,15 @@ class StudyStore:
         for token, (expires, *_) in list(self.previews.items()):
             if expires <= current:
                 del self.previews[token]
+        for key, binding in list(self.bindings.items()):
+            if binding.expires <= current:
+                del self.bindings[key]
+        for key, ticket in list(self.checks.items()):
+            if ticket["expires"] <= current or ticket["preview_token"] not in self.previews:
+                del self.checks[key]
         deadlines = [p[0] for p in self.previews.values()]
+        deadlines.extend(b.expires for b in self.bindings.values())
+        deadlines.extend(t["expires"] for t in self.checks.values())
         if self.locked:
             deadlines.append(self.locked[1])
         if deadlines:
@@ -770,9 +971,11 @@ class StudyStore:
         self.results.put(rid, result)
         return result
 
-    def submit(self, q):
+    def submit(self, q, *, recovery=None):
         rid = q["request_id"]
         intent = digest(dict(workspace=str(self.root), request=q))
+        if recovery:
+            intent = digest([intent, recovery["request_id"], recovery["action"]])
         existing = self.request(rid)
         if existing:
             if existing["intent"] != intent:
@@ -781,7 +984,9 @@ class StudyStore:
         self.service.ensure_idle()
         task = q["task"]
         kind = task["kind"]
-        persistent = kind in ROUTES and kind != "export"
+        ntop = kind in notebooks.KINDS
+        uses_preview = (kind == "export" or ntop) and not recovery
+        persistent = kind in ROUTES and not ntop and kind != "export"
         if kind in ("quick", "seed", "continuous", "parametric", "load") and self.hx != self._desktop_task(task):
             reject("invalid", "task.desktop_hx_v1")
         if kind == "quick":
@@ -796,13 +1001,16 @@ class StudyStore:
             reject("stale_source", "task.based_on_sha256")
         self.expire_previews()
         effective = task
-        if kind == "export":
+        preview = None
+        if uses_preview:
             preview = self.previews.get(task["preview_token"])
             if not preview or preview[1] != task["plan_sha256"]:
                 reject("stale_source")
-            if task.get("confirmed_warning_sha256") != preview[3]:
+            if kind != "ntop_check" and task.get("confirmed_warning_sha256") != preview[3]:
                 reject("invalid", "task.confirmed_warning_sha256")
             effective = preview[2]
+        if ntop:
+            private_info = notebooks.admission(self, rid, task, preview, recovery)
         source = effective.get("source", {})
         pick = effective.get("pick") or source.get("pick")
         key = task.get("key") or (pick and pick["key"])
@@ -902,14 +1110,23 @@ class StudyStore:
             original=original,
             parent=ref,
             archive=archive,
-            preview=effective if kind == "export" else None,
-            **(dict(preview_expires_utc=preview[0].isoformat()) if kind == "export" else {}),
+            preview=effective if uses_preview else None,
+            **(dict(preview_expires_utc=preview[0].isoformat()) if uses_preview else {}),
+            **(dict(ntop=private_info) if ntop else {}),
             software=self.software,
             compute_meta=meta,
             capacity=available_threads(),
             input_sha256=digest(task),
             created_utc=now(),
         )
+        if ntop:
+            r.update(mode=task["mode"], profile_id=task["profile_id"], accepted_sha256=digest(a),
+                     ticket_sha256=digest(dict(task=task, ntop=private_info)),
+                     original_request_id=private_info.get("original_request_id", rid))
+            if recovery:
+                r["recovery_action"] = recovery["action"]
+                r["previous_request_id"] = recovery["previous_request_id"]
+                r["remote_job_id"] = recovery["remote_job_id"]
         folder = self.folder(r)
         if persistent:
             if ref:
@@ -947,11 +1164,15 @@ class StudyStore:
             self.put(folder / "accepted.json", a, exclusive=True)
             if persistent:
                 self.put(self.base / sid / "manifest.json", m)
-            if kind == "export":
+            if uses_preview and kind in ("export", "ntop_build"):
                 del self.previews[task["preview_token"]]
+                if ntop:
+                    del self.checks[task["check_id"]]
             args = dict(
                 desktop_study=True,
                 **(dict(phase_preview=True) if phase_preview else {}),
+                **(dict(ntop_action=kind[5:], profile_id=task["profile_id"],
+                        profile_revision=private_info["profile_revision"]) if ntop else {}),
                 accepted_sha256=_sha256_file_raw(folder / "accepted.json"),
                 request_id=rid,
                 study_id=sid,
@@ -964,6 +1185,14 @@ class StudyStore:
                 limit,
                 job_id=job["job_id"],
             )
+            if ntop and not created:
+                reject("request_conflict")
+            if recovery:
+                origin = self.request(recovery["request_id"])
+                if origin.get("recovery_id", origin["job"]["request_id"]) != r["previous_request_id"]:
+                    reject("stale_source")
+                origin["recovery_id"] = rid
+                self.save(origin)
             if created:
                 if kind in ("seed", "load", "preview"):
                     self.service.start_helper(child)
@@ -973,9 +1202,20 @@ class StudyStore:
                         self._warm_water(task)
         except Exception:
             if job["job_id"] not in self.service.children and self.service.helper != job["job_id"]:
-                r.update(state="interrupted", settled=True, error=problem("io"))
-                self.save(r)
-                self.active = None
+                try:
+                    if ntop:
+                        notebooks.release_binding(self, rid)
+                    existing = self.service.store.jobs.get(job["job_id"])
+                    if ntop and existing is not None and existing.state in TERMINAL:
+                        # A terminal pre-handoff record is already durable in job events; leave r for reconcile.
+                        pass
+                    else:
+                        if recovery:
+                            notebooks.withdraw(self, r)
+                        r.update(state="interrupted", settled=True, error=problem("io"))
+                        self.save(r)
+                finally:
+                    self.active = None
             raise
         return self.snapshot(self.request(rid))
 
@@ -992,8 +1232,24 @@ class StudyStore:
                     self.helpers.submit(check_water_state, fluid, case[f"T_in_{side}_K"], case[f"P_in_{side}_Pa"])
                     return
 
-    def settle(self, job):
-        r = self.request(self.jobs[job.job_id])
+    def _read_request_retry(self, rid):
+        try:
+            return self.request(rid)
+        except Exception as error:
+            if _is_transient_io(error):
+                return self.request(rid)
+            raise
+
+    def settle(self, job, *, defer_persist=False):
+        rid = self.jobs[job.job_id]
+        try:
+            r = self._read_request_retry(rid)
+        except Exception as error:
+            if _is_transient_io(error):
+                self.deferred_settles[job.job_id] = job
+                return
+            raise
+        self.deferred_settles.pop(job.job_id, None)
         if r["settled"]:
             return
         snap = job.snapshot()
@@ -1003,8 +1259,130 @@ class StudyStore:
             cancel_requested=snap["cancel_requested"],
             progress=progress(snap),
         )
+        if r["kind"] == "ntop_build" and snap["state"] == "completed" and not r["cancel_requested"]:
+            settling = copy.deepcopy(r)
+            settling.update(state="settling", actions=[], progress=dict(phase="auditing"), seq=r["seq"] + 1)
+            try:
+                self._save_retry(settling)
+            except Exception as error:
+                if defer_persist and _is_transient_io(error):
+                    self.deferred_settles[job.job_id] = job
+                    return
+                raise
+            r.clear()
+            r.update(settling)
+            self.auditing.add(job.job_id)
+            future = self.helpers.submit(notebooks.verified_result, self, copy.deepcopy(r), snap)
+            future.add_done_callback(lambda f: self.service.incoming.put(("ntop_audited", (r["job"], snap, f))))
+            return
         try:
-            self.finish(r, snap)
+            self._finish_checked(r, snap)
+        except Exception as error:
+            if defer_persist and _is_transient_io(error):
+                self.deferred_settles[job.job_id] = job
+                return
+            raise
+
+    def ntop_audited(self, job, snap, future, *, defer_persist=False):
+        # Only the service thread can close admission or enter publication.
+        if self.active != job:
+            self.auditing.discard(job["job_id"])
+            self.deferred_audits.pop(job["job_id"], None)
+            return
+        try:
+            r = self._read_request_retry(job["request_id"])
+            if not r or r["job"] != job:
+                reject("not_found")
+        except Exception as error:
+            if _is_transient_io(error):
+                self.deferred_audits[job["job_id"]] = (job, snap, future)
+                return
+            self.auditing.discard(job["job_id"])
+            raise
+        self.deferred_audits.pop(job["job_id"], None)
+        if self.active == job and r["state"] == "settling" and not r["settled"]:
+            try:
+                self._finish_checked(r, snap, future)
+            except Exception as error:
+                if defer_persist and _is_transient_io(error) and self.active == job:
+                    self.deferred_audits[job["job_id"]] = (job, snap, future)
+                    return
+                self.auditing.discard(job["job_id"])
+                raise
+        self.auditing.discard(job["job_id"])
+
+    def _persist_notebook(self, r, updated, should_withdraw):
+        # Persist validated state before syncing in-memory indexes or lease.
+        try:
+            if should_withdraw:
+                prior = notebooks.withdraw_record(self, updated, save=self._save_retry)
+                if prior is not None:
+                    try:
+                        notebooks.track(self, prior)
+                    except Exception as error:
+                        if not _is_transient_io(error):
+                            raise
+                        self.ntop_index_pending.add(prior["job"]["request_id"])
+            self._save_retry(updated)
+        except BaseException:
+            if updated["kind"] == "ntop_check" and isinstance(updated.get("result"), dict):
+                check_id = (updated["result"].get("value") or {}).get("check_id")
+                if check_id:
+                    self.checks.pop(check_id, None)
+            raise
+        r.clear()
+        r.update(updated)
+        notebooks.release_binding(self, r["job"]["request_id"])
+        if not r["settled"]:
+            self.active = r["job"]
+        elif self.active == r["job"]:
+            self.active = None
+        if r["kind"] == "ntop_build":
+            try:
+                notebooks.track(self, r)
+            except Exception as error:
+                if not _is_transient_io(error):
+                    raise
+                self.ntop_index_pending.add(r["job"]["request_id"])
+
+    def _finish_checked(self, r, snap, verified=None):
+        if r["kind"] in notebooks.KINDS:
+            try:
+                updated, should_withdraw = notebooks.prepare_finish(self, r, snap, False, verified)
+            except Exception as error:
+                if r["kind"] == "ntop_build" and verified is not None and _is_transient_io(error):
+                    try:
+                        updated, should_withdraw = notebooks.prepare_finish(self, r, snap, False, None)
+                    except Exception as retry_error:
+                        error = retry_error
+                    else:
+                        self._persist_notebook(r, updated, should_withdraw)
+                        return
+                if r["kind"] == "ntop_build" and isinstance(error, notebooks.build.BuildError):
+                    updated, should_withdraw = notebooks.prepare_finish(
+                        self, r, notebooks.failure(error, None), False
+                    )
+                elif r["kind"] == "ntop_build" and _is_transient_io(error):
+                    updated, should_withdraw = notebooks.prepare_finish(
+                        self,
+                        r,
+                        notebooks.failure(notebooks.build.BuildError(_transient_io_code(error)), None),
+                        False,
+                    )
+                else:
+                    updated = copy.deepcopy(r)
+                    updated.update(
+                        state="failed",
+                        settled=True,
+                        actions=[],
+                        error=problem("evidence_invalid"),
+                        seq=updated["seq"] + 1,
+                    )
+                    should_withdraw = False
+            self._persist_notebook(r, updated, should_withdraw)
+            return
+        try:
+            self.finish(r, snap, verified=verified)
         except Exception:
             traceback.print_exc()
             r.update(
@@ -1016,12 +1394,16 @@ class StudyStore:
             self.save(r)
             self.active = None
 
-    def finish(self, r, data, recovered=False):
+    def finish(self, r, data, recovered=False, verified=None):
         folder = self.folder(r)
         rid = r["job"]["request_id"]
         state = data["state"]
         if state not in TERMINAL:
             state = "interrupted"
+        if r["kind"] in notebooks.KINDS:
+            updated, should_withdraw = notebooks.prepare_finish(self, r, data, recovered, verified)
+            self._persist_notebook(r, updated, should_withdraw)
+            return
         error = (data.get("error") or {}).get("code", "")
         if state in ("failed", "interrupted"):
             code = error.removeprefix("study.")
@@ -1070,6 +1452,7 @@ class StudyStore:
                     self.previews[value["preview_token"]] = (
                         utc(value["expires_utc"]), value["plan_sha256"],
                         self.get(folder / "accepted.json")["task"], value.get("warning_sha256"),
+                        notebooks.preview_info(value, data["summary"].get("plan_k")),
                     )
                 elif r["kind"] == "seed":
                     self.seeds.add(value["base_sha256"])
@@ -1204,6 +1587,8 @@ class StudyStore:
 
     def ack(self, q):
         r = self.by_job(q["job"])
+        if r["kind"] != "export":
+            reject("invalid")
         if r.get("ack") == q:
             return self.snapshot(r)
         if (
@@ -1241,7 +1626,20 @@ class StudyStore:
     def snapshot(self, r):
         if not r:
             return None
-        job = self.service.store.jobs.get(r["job"]["job_id"])
+        jid = r["job"]["job_id"]
+        if (
+            jid in getattr(self, "deferred_audits", ())
+            or jid in getattr(self, "deferred_settles", ())
+            or r["job"]["request_id"] in getattr(self, "ntop_index_pending", ())
+            or r.get("original_request_id") in getattr(self, "ntop_index_pending", ())
+        ):
+            self.retry_deferred()
+            try:
+                r = self.request(r["job"]["request_id"]) or r
+            except Exception as error:
+                if not _is_transient_io(error):
+                    raise
+        job = self.service.store.jobs.get(jid)
         if job and not r["settled"] and r["state"] != "publishing":
             snap = job.snapshot()
             state = snap["state"]
@@ -1263,7 +1661,10 @@ class StudyStore:
                     else [],
                 )
                 self.save(r)
-            r["progress"] = progress(snap)
+            if r["kind"] == "ntop_build" and state == "settling":
+                r["progress"] = dict(phase="auditing")
+            else:
+                r["progress"] = progress(snap)
         dto = {
             k: r[k]
             for k in (
@@ -1283,10 +1684,26 @@ class StudyStore:
                 "error",
             )
         }
+        if r["kind"] == "ntop_build":
+            dto["original_request_id"] = r["original_request_id"]
+            if r["settled"] and r.get("error") and r["original_request_id"] in self.ntop_pending:
+                try:
+                    resume = notebooks.resume_code(self, r)
+                except Exception as error:
+                    if not _is_transient_io(error):
+                        raise
+                    resume = None
+                if resume:
+                    dto["error"] = dict(r["error"], recovery_code=resume)
+            if "ack" in r:
+                dto["build_ack"] = r["ack"]
+                dto["build_proof"] = r["build_proof"]
+                if r.get("resolution"):
+                    dto["resolved"] = True
         if "staged" in r:
             dto["staged"] = r["staged"]
         dto.update(
-            actions=[] if r["settled"] else r["actions"],
+            actions=[] if r["settled"] or r["state"] == "publishing" else r["actions"],
             warnings_zh=[],
             effective_threads=r["cpu_limit"] if r["state"] != "submitted" else None,
             result=self._result(r),

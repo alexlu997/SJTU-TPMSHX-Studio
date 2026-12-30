@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import math
 from pathlib import Path
@@ -15,19 +14,14 @@ from scipy import ndimage as ndi
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+if __name__ == '__main__' and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
+
+from tm1.applications.ntop.bridge import compute_port_boxes_mm, verify_sealed_v2_bundle
+from tm1.applications.ntop.probes import _finite_float, verify_probe_csv
+
 _AXIS_INDEX = {'x': 0, 'y': 1, 'z': 2}
 _CANONICAL_PORTS = (('A', 'inlet'), ('A', 'outlet'), ('B', 'inlet'), ('B', 'outlet'))
-_MANDATORY_PROBE_COLS = (
-    'x_mm', 'y_mm', 'z_mm',
-    'Px', 'Py', 'Pz',
-    'Jxx', 'Jxy', 'Jxz',
-    'Jyx', 'Jyy', 'Jyz',
-    'Jzx', 'Jzy', 'Jzz',
-    'Fsolid',
-)
-_OPTIONAL_DIAG_COLS = ('residual', 'tangent', 'regular')
-_OPTIONAL_FOOT_COLS = ('d_mm', 'T_foot_mm')
-_ALLOWED_PROBE_COLS = frozenset((*_MANDATORY_PROBE_COLS, *_OPTIONAL_DIAG_COLS, *_OPTIONAL_FOOT_COLS))
 
 
 def _count_non_manifold_vertices(faces: np.ndarray, num_verts: int) -> int:
@@ -512,15 +506,6 @@ def inspect_partition(
     }
 
 
-def _finite_float(val: Any, label: str) -> float:
-    if isinstance(val, bool):
-        raise ValueError(f'{label}: boolean is not a valid float')
-    out = float(val)
-    if not math.isfinite(out):
-        raise ValueError(f'{label}: non-finite value {val!r}')
-    return out
-
-
 def compute_port_boxes(
     ports: list[dict[str, Any]],
     domain_mm: list[float],
@@ -528,89 +513,12 @@ def compute_port_boxes(
     t_shell_mm: float,
     eta_mm: float,
 ) -> dict[str, tuple[list[float], list[float]]]:
-    """Compute the eight exact 3A extruded port-cutter corners (Ai/Ao/Bi/Bo lo/hi) in mm."""
-    if len(domain_mm) != 3:
-        raise ValueError(f'domain_mm must have 3 entries, got {domain_mm!r}')
-    dom = [_finite_float(v, f'domain_mm[{i}]') for i, v in enumerate(domain_mm)]
-    if any(v <= 0.0 for v in dom):
-        raise ValueError(f'domain_mm must be positive finite, got {dom!r}')
-    if not (math.isfinite(t_shell_mm) and t_shell_mm > 0):
-        raise ValueError(f't_shell_mm must be positive finite, got {t_shell_mm!r}')
-    if not (math.isfinite(eta_mm) and 0.0 < eta_mm < 0.5 * t_shell_mm):
-        raise ValueError(f'eta_mm={eta_mm!r} must satisfy 0 < eta_mm < t_shell_mm / 2 ({0.5 * t_shell_mm})')
-
-    key_map = {
-        ('A', 'inlet'): ('Ai_lo', 'Ai_hi'),
-        ('A', 'outlet'): ('Ao_lo', 'Ao_hi'),
-        ('B', 'inlet'): ('Bi_lo', 'Bi_hi'),
-        ('B', 'outlet'): ('Bo_lo', 'Bo_hi'),
+    """Map the bridge corner names to the audit port names."""
+    corners = compute_port_boxes_mm(list(ports), list(domain_mm), t_shell_mm=t_shell_mm, eta_mm=eta_mm)
+    return {
+        f'{side}_{role}': (corners[f'{key}_lo'], corners[f'{key}_hi'])
+        for (side, role), key in zip(_CANONICAL_PORTS, ('Ai', 'Ao', 'Bi', 'Bo'), strict=True)
     }
-    if len(ports) != 4:
-        raise ValueError(f'Expected 4 ports, found {len(ports)}')
-
-    boxes: dict[str, tuple[list[float], list[float]]] = {}
-    parsed: list[tuple[tuple[str, str], str, int, list[float], list[float]]] = []
-    seen_pairs: set[tuple[str, str]] = set()
-    for port in ports:
-        pair_key = (port['side'], port['role'])
-        if pair_key not in key_map or pair_key in seen_pairs:
-            raise ValueError(f'Unexpected or duplicate port identity: {pair_key!r}')
-        seen_pairs.add(pair_key)
-        face = str(port['face'])
-        if len(face) < 5 or face[0] not in _AXIS_INDEX or face[1:] not in ('_min', '_max'):
-            raise ValueError(f'Invalid port face: {face!r}')
-        axis = _AXIS_INDEX[face[0]]
-        is_max = face.endswith('_max')
-        sgn = 1.0 if is_max else -1.0
-        nu = [0, 0, 0]
-        nu[axis] = int(sgn)
-        expected_flow = [-v for v in nu] if port['role'] == 'inlet' else nu
-        if list(port['flow']) != expected_flow:
-            raise ValueError(
-                f'Port {pair_key} on {face} has flow {port["flow"]!r}, expected {expected_flow!r}'
-            )
-
-        lo = [_finite_float(port['ranges_mm'][d][0], f'port {pair_key} lo[{d}]') for d in range(3)]
-        hi = [_finite_float(port['ranges_mm'][d][1], f'port {pair_key} hi[{d}]') for d in range(3)]
-        for d in range(3):
-            if d == axis:
-                continue
-            if not (-1e-6 <= lo[d] < hi[d] <= dom[d] + 1e-6):
-                raise ValueError(f'Port {pair_key} has invalid tangential range on axis {d}: [{lo[d]}, {hi[d]}]')
-        face_coord = dom[axis] if is_max else 0.0
-        if abs(lo[axis] - face_coord) > 1e-6 or abs(hi[axis] - face_coord) > 1e-6:
-            raise ValueError(f'Port {pair_key} normal range [{lo[axis]}, {hi[axis]}] does not lie on {face}')
-        parsed.append((pair_key, face, axis, list(lo), list(hi)))
-
-        a = face_coord - sgn * eta_mm
-        b = face_coord + sgn * (t_shell_mm + eta_mm)
-        box_lo, box_hi = list(lo), list(hi)
-        box_lo[axis], box_hi[axis] = (a, b) if a <= b else (b, a)
-        boxes[f'{port["side"]}_{port["role"]}'] = (box_lo, box_hi)
-
-    # Reject ANY two ports on the same face that overlap or touch (both opposite-side and same-side).
-    for i in range(4):
-        pair_i, face_i, axis_i, lo_i, hi_i = parsed[i]
-        for j in range(i + 1, 4):
-            pair_j, face_j, _, lo_j, hi_j = parsed[j]
-            if face_i != face_j:
-                continue
-            overlap = True
-            for d in range(3):
-                if d == axis_i:
-                    continue
-                if hi_i[d] < lo_j[d] - 1e-6 or hi_j[d] < lo_i[d] - 1e-6:
-                    overlap = False
-                    break
-            if overlap:
-                raise ValueError(
-                    f'Same-face ports ({pair_i[0]} {pair_i[1]} and {pair_j[0]} {pair_j[1]} on {face_i}) '
-                    'overlap or touch; separate windows or a custom manifold is required'
-                )
-
-    if len(boxes) != 4:
-        raise ValueError(f'Expected 4 distinct ports, computed {len(boxes)}')
-    return boxes
 
 
 def audit_shelled_field(
@@ -3293,173 +3201,6 @@ def audit_shelled_stl(
     }
 
 
-def verify_probe_csv(
-    expected_probes: list[dict[str, Any]],
-    actual_csv_path: Path,
-    *,
-    L_ref_mm: float,
-    t_min_mm: float,
-    max_phase_rad: float = 0.01,
-    max_grad_rel: float = 0.01,
-    max_surface_frac: float = 0.02,
-) -> dict[str, Any]:
-    """Compare workstation nTop probe_values.csv against C++ PhasePlan truth probes."""
-    L_ref = _finite_float(L_ref_mm, 'L_ref_mm')
-    t_min = _finite_float(t_min_mm, 't_min_mm')
-    lim_p = _finite_float(max_phase_rad, 'max_phase_rad')
-    lim_j = _finite_float(max_grad_rel, 'max_grad_rel')
-    lim_f = _finite_float(max_surface_frac, 'max_surface_frac')
-    if L_ref <= 0.0 or t_min <= 0.0 or lim_p <= 0.0 or lim_j <= 0.0 or lim_f <= 0.0:
-        raise ValueError('Probe tolerance and scale parameters must be strictly positive finite numbers')
-    if not expected_probes:
-        raise ValueError('expected_probes must be non-empty')
-
-    with actual_csv_path.open('r', encoding='utf-8', newline='') as stream:
-        reader = csv.DictReader(stream)
-        if not reader.fieldnames:
-            raise ValueError(f'{actual_csv_path}: missing CSV header')
-        clean_header = [name.strip() for name in reader.fieldnames]
-        if len(set(clean_header)) != len(clean_header):
-            raise ValueError(f'{actual_csv_path}: duplicate column names in header {clean_header!r}')
-        missing_cols = [col for col in _MANDATORY_PROBE_COLS if col not in clean_header]
-        if missing_cols:
-            raise ValueError(f'{actual_csv_path}: missing mandatory probe columns {missing_cols!r}')
-        unknown_cols = [col for col in clean_header if col not in _ALLOWED_PROBE_COLS]
-        if unknown_cols:
-            raise ValueError(f'{actual_csv_path}: unknown probe columns {unknown_cols!r}')
-        diag_present = [col for col in _OPTIONAL_DIAG_COLS if col in clean_header]
-        if diag_present and len(diag_present) != len(_OPTIONAL_DIAG_COLS):
-            raise ValueError(
-                f'{actual_csv_path}: partial projection diagnostics {diag_present!r}; '
-                f'must supply all of {list(_OPTIONAL_DIAG_COLS)} or none'
-            )
-        foot_present = [col for col in _OPTIONAL_FOOT_COLS if col in clean_header]
-        if foot_present and len(foot_present) != len(_OPTIONAL_FOOT_COLS):
-            raise ValueError(
-                f'{actual_csv_path}: partial foot-point columns {foot_present!r}; '
-                f'must supply both {list(_OPTIONAL_FOOT_COLS)} or neither'
-            )
-        rows: list[dict[str, float]] = []
-        for idx, raw_row in enumerate(reader):
-            if None in raw_row or any(v is None for v in raw_row.values()):
-                raise ValueError(f'{actual_csv_path}: row {idx} has missing or extra columns')
-            rows.append({k.strip(): float(v) for k, v in raw_row.items()})
-
-    if len(rows) != len(expected_probes):
-        raise ValueError(f'Probe row count mismatch: actual {len(rows)} vs expected {len(expected_probes)}')
-
-    diag_checked = len(diag_present) == len(_OPTIONAL_DIAG_COLS)
-    foot_checked = len(foot_present) == len(_OPTIONAL_FOOT_COLS)
-
-    max_dp = 0.0
-    max_dj_spec = 0.0
-    max_dj_fro = 0.0
-    max_df_frac = 0.0
-    scale_j = L_ref / (2.0 * math.pi)
-    violations: list[str] = []
-
-    for i, (exp, act) in enumerate(zip(expected_probes, rows, strict=True)):
-        # Validate reference probe shapes and finiteness so corrupt references cannot silently pass.
-        exp_xyz = np.asarray(exp.get('xyz_mm'), dtype=np.float64)
-        exp_p = np.asarray(exp.get('P'), dtype=np.float64)
-        exp_j = np.asarray(exp.get('J'), dtype=np.float64)
-        exp_f = _finite_float(exp.get('F'), f'expected_probes[{i}].F')
-        t_loc = _finite_float(exp['T'] if 'T' in exp else t_min, f'expected_probes[{i}].T')
-        if exp_xyz.shape != (3,) or exp_p.shape != (3,) or exp_j.shape != (3, 3):
-            raise ValueError(f'expected_probes[{i}] has invalid xyz/P/J shape')
-        if not (np.isfinite(exp_xyz).all() and np.isfinite(exp_p).all() and np.isfinite(exp_j).all() and t_loc > 0.0):
-            raise ValueError(f'expected_probes[{i}] contains non-finite or non-positive reference values')
-
-        act_xyz = np.array([act['x_mm'], act['y_mm'], act['z_mm']], dtype=np.float64)
-        act_p = np.array([act['Px'], act['Py'], act['Pz']], dtype=np.float64)
-        act_j = np.array(
-            [
-                [act['Jxx'], act['Jxy'], act['Jxz']],
-                [act['Jyx'], act['Jyy'], act['Jyz']],
-                [act['Jzx'], act['Jzy'], act['Jzz']],
-            ],
-            dtype=np.float64,
-        )
-        f_act = float(act['Fsolid'])
-        if not (np.isfinite(act_xyz).all() and np.isfinite(act_p).all() and np.isfinite(act_j).all() and math.isfinite(f_act)):
-            violations.append(f'row {i}: non-finite probe output')
-            continue
-
-        if float(np.max(np.abs(act_xyz - exp_xyz))) > 1e-4:
-            violations.append(f'row {i}: probe xyz mismatch {act_xyz.tolist()} vs {exp_xyz.tolist()}')
-
-        dp = float(np.max(np.abs(act_p - exp_p)))
-        max_dp = max(max_dp, dp)
-
-        diff_j = act_j - exp_j
-        dj_spec = float(np.linalg.norm(diff_j, ord=2) * scale_j)
-        dj_fro = float(np.linalg.norm(diff_j, ord='fro') * scale_j)
-        max_dj_spec = max(max_dj_spec, dj_spec)
-        max_dj_fro = max(max_dj_fro, dj_fro)
-
-        df_frac = abs(f_act - exp_f) / t_loc
-        max_df_frac = max(max_df_frac, df_frac)
-
-        # Strict < max_phase_rad per Section 5.4 gate; <= for J and F ratios.
-        if dp >= lim_p:
-            violations.append(f'row {i}: |dP|={dp:.6g} rad >= {lim_p}')
-        if dj_spec > lim_j:
-            violations.append(f'row {i}: spectral |dJ|={dj_spec:.6g} > {lim_j}')
-        if df_frac > lim_f:
-            violations.append(f'row {i}: |dF|/T={df_frac:.6g} > {lim_f}')
-
-        foot_near = False
-        if foot_checked:
-            d_val = act['d_mm']
-            tf_val = act['T_foot_mm']
-            if not (math.isfinite(d_val) and math.isfinite(tf_val) and tf_val > 0.0):
-                violations.append(f'row {i}: invalid d_mm={d_val!r} or T_foot_mm={tf_val!r}')
-                continue
-            expected_f_from_foot = abs(d_val) - 0.5 * tf_val
-            if abs(f_act - expected_f_from_foot) > 1e-5 * max(1.0, tf_val):
-                violations.append(
-                    f'row {i}: Fsolid={f_act:.6g} disagrees with |d_mm|-T_foot_mm/2={expected_f_from_foot:.6g}'
-                )
-            foot_near = abs(d_val) <= 0.55 * tf_val + 1e-9
-
-        if diag_checked:
-            res_val = act['residual']
-            tan_val = act['tangent']
-            reg_val = act['regular']
-            # Native wall_at() enforces near-wall bounds iff |d| <= 0.55*T (F <= 0.05*T); optional foot columns cannot cancel it.
-            near_wall = (exp_f <= 0.05 * t_loc + 1e-9) or (f_act <= 0.05 * t_loc + 1e-9) or foot_near
-            if not math.isfinite(res_val) or res_val < 0.0:
-                violations.append(f'row {i}: invalid residual={res_val!r} (must be finite >= 0)')
-            elif near_wall and res_val > 1e-4 * t_min:
-                violations.append(f'row {i}: near-wall residual={res_val:.6g} > {1e-4 * t_min:.6g}')
-            if not math.isfinite(tan_val) or tan_val < 0.0:
-                violations.append(f'row {i}: invalid tangent={tan_val!r} (must be finite >= 0)')
-            elif near_wall and tan_val > 1e-3 * t_min:
-                violations.append(f'row {i}: near-wall tangent={tan_val:.6g} > {1e-3 * t_min:.6g}')
-            if not math.isfinite(reg_val) or reg_val not in (0.0, 1.0) or reg_val != 1.0:
-                violations.append(f'row {i}: invalid regular={reg_val!r} (must be 1)')
-
-    return {
-        'passed': len(violations) == 0,
-        'count': len(rows),
-        'projection_diagnostics_checked': diag_checked,
-        'max_phase_err_rad': max_dp,
-        'max_grad_spectral_err_rel': max_dj_spec,
-        'max_grad_fro_err_rel': max_dj_fro,
-        'max_surface_err_frac': max_df_frac,
-        'violations': violations[:20],
-    }
-
-
-def _import_verify_bundle():
-    try:
-        from engineering.scripts.ntop_remote import verify_sealed_v2_bundle
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from ntop_remote import verify_sealed_v2_bundle
-    return verify_sealed_v2_bundle
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Audit Route 2 STL meshes, shelled fluid partitions, and nTop probe outputs.')
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -3483,6 +3224,14 @@ def main(argv: list[str] | None = None) -> int:
     p_prb.add_argument('--provenance-sha256', default='')
     p_prb.add_argument('--probes-csv', type=Path, required=True)
 
+    p_build = sub.add_parser('audit-build', help='Check the notebook volumes and probes against a sealed bundle')
+    p_build.add_argument('--bundle-dir', type=Path, required=True)
+    p_build.add_argument('--provenance-sha256', required=True)
+    p_build.add_argument('--stage', choices=('phase_ntop', 'shell_ntop'), required=True)
+    p_build.add_argument('--shell-mm', type=float)
+    p_build.add_argument('--output-json', type=Path, required=True)
+    p_build.add_argument('--probes-csv', type=Path, required=True)
+
     args = parser.parse_args(argv)
     if args.cmd == 'audit-stl':
         report = inspect_binary_stl(args.stl_path, max_self_intersection_tris=args.max_si_tris)
@@ -3491,7 +3240,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     if args.cmd == 'audit-shelled-stl':
-        verify_sealed_v2_bundle = _import_verify_bundle()
         verified = verify_sealed_v2_bundle(args.bundle_dir, expected_provenance_sha256=args.provenance_sha256)
         mapping = verified['mapping']
         report = audit_shelled_stl(
@@ -3508,12 +3256,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report['passed'] else 1
 
     if args.bundle_dir is not None:
-        verify_sealed_v2_bundle = _import_verify_bundle()
         mapping = verify_sealed_v2_bundle(args.bundle_dir, expected_provenance_sha256=args.provenance_sha256)['mapping']
     elif args.mapping is not None:
         mapping = json.loads(args.mapping.read_text(encoding='utf-8'))
     else:
         raise SystemExit('audit-probes requires either --bundle-dir or --mapping')
+
+    if args.cmd == 'audit-build':
+        from tm1.applications.ntop.build import BuildError, audit_build
+
+        try:
+            report = audit_build(mapping, args.stage, args.output_json, args.probes_csv, t_shell_mm=args.shell_mm)
+        except BuildError as exc:
+            print(json.dumps({'passed': False, 'error': exc.code}))
+            return 1
+        print(json.dumps({'passed': True, **report}, indent=2))
+        return 0
 
     formula = mapping['formula']
     report = verify_probe_csv(

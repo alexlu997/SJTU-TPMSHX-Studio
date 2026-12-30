@@ -8,7 +8,6 @@ import shutil
 import subprocess
 from time import perf_counter
 
-from test_engine import DIGESTS, HX, check_webview, reference_hx_v1, _shanghai_config
 from workspace_lab import Lab
 
 HERE = Path(__file__).resolve().parent
@@ -37,7 +36,39 @@ def copy_stage(label):
     return dest
 
 
+def verify_ntop_resources(dest, env):
+    engine = dest / 'engine'
+    hashes = json.loads((engine / 'ntop-hashes.json').read_text(encoding='utf-8'))
+    prefix = 'src/tm1/applications/'
+    names = {'__init__.py', 'bridge.py', 'probes.py', 'build.py', 'exe_trust.py', 'policy.json'}
+    assert set(hashes) == {prefix + 'ntop/' + name for name in names} | {prefix + 'worker/study_v1.json'}
+    assert all(sha(engine / name) == digest for name, digest in hashes.items())
+    for path in dest.rglob('*'):
+        assert path.suffix.lower() not in {'.ntop', '.token'}, path
+        assert path.name.lower() not in {'ntop_remote.py', 'ntop_audit.py', 'generate_ntop_remote.py',
+                                         'token.json', 'token.txt'}, path
+        assert 'engineering' not in path.relative_to(dest).parts, path
+    probe = """
+import json, re, sys
+from pathlib import Path
+from tm1.applications.ntop import bridge, build, probes
+policy = build.load_policy()
+assert len(policy['templates']) == 4 and policy['format'] == 'tm1.ntop-policy/1'
+assert not re.search(r'(?i)https?://|[.]ts[.]net|(?:[0-9]{1,3}[.]){3}[0-9]{1,3}|token|bearer|endpoint', json.dumps(policy))
+assert Path(bridge.__file__).resolve().is_relative_to(Path('engine/src').resolve())
+assert not any(k in sys.modules for k in ('scipy', 'torch', 'tm1.applications.worker'))
+assert bridge.PROTOCOL_VERSION == 'tm1.ntop-remote/1' and probes.MAX_PHASE == 0.01
+values = [{'val': n, 'isFinite': True, 'units': {}} for n in (2, 3, 3)]
+data = [{'name': 'Volumes_mm3', 'type': 'list<real>', 'value': {'dim': {}, 'version': [1,0,0], 'value': values}}]
+assert bridge.validate_volumes(data, strict=True, stage='phase_ntop', domain_mm=[2,2,2])['closure_rel'] == 0
+"""
+    subprocess.run([engine / 'python/python.exe', '-I', '-B', '-c', probe], cwd=dest, env=env,
+                   check=True, timeout=60)
+
+
 def main():
+    from test_engine import DIGESTS, HX, check_webview, reference_hx_v1, _shanghai_config
+
     parser = argparse.ArgumentParser()
     parser.add_argument('--stage-only', action='store_true')
     portable = parser.parse_args().stage_only
@@ -57,6 +88,7 @@ def main():
             assert not any(p.lower().startswith('native-deps') or p in {'pack.py', 'tables', 'runs', 'webview'}
                            for p in parts), member
         assert '__pycache__' not in parts, member
+    verify_ntop_resources(dest, env)
     deps = json.loads((dest / 'engine/python-packages.json').read_text(encoding='utf-8'))
     assert deps['scipy'] == '1.18.1'
     hashes = json.loads((dest / 'engine/wheel-hashes.json').read_text(encoding='utf-8'))

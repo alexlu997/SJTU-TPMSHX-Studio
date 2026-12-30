@@ -179,7 +179,8 @@ def export_ntop(args, context):
     if context is None and 'desktop_plan' in args:
         from .ntop_mapping import write_package
         return write_package(args['desktop_plan'], args['output_dir'],
-                             confirmed_warning_sha256=args.get('confirmed_warning_sha256'))
+                             confirmed_warning_sha256=args.get('confirmed_warning_sha256'),
+                             cancel=args.get('cancel'))
     index = args['design_index']
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     directory = Path(args['out_parent']).resolve() / f'ntop-design{index}-{stamp}-{uuid4().hex[:6]}'

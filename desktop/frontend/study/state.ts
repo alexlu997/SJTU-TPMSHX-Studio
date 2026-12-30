@@ -1,20 +1,25 @@
 import {useEffect, useLayoutEffect, useReducer, useRef} from 'react'
-import {message, readView, save, study, StudyError} from './api'
-import {sameKey, samePick, sameRef, saveRequest, validReceipt, type Layer} from './projection'
+import {message, ntopBuild, ntopCheck, ntopMessage, ntopRecover, readView, recoverable, save, study, StudyError} from './api'
+import {buildEvidence, canBuild, canCancel, sameKey, samePick, sameRef, saveRequest, validBuildReceipt, validCheckResult, validReceipt, type BuildEvidence, type Layer} from './projection'
+import type {Code, NtopBuildReceipt, NtopCheck, NtopCheckResult, NtopMode, NtopRecoverView, NtopTarget, StagingHint} from './types'
 import type {Action, Caps, Detail, JobKey, Key, Kind, Load, Page, Pick, Preview, Receipt, Ref, Result, Snap, Task, Tiny, View} from './types'
 
 export type Tab='quick'|'optimization'
 export const tabFor=(t:Tiny):Tab=>t.family==='quick'?'quick':'optimization'
 export const sameJob=(a:JobKey,b:JobKey)=>a.request_id===b.request_id&&a.job_id===b.job_id
 export const newer=(job:JobKey,old:Snap|undefined,next:Snap)=>sameJob(job,next.job)&&
-  Number.isSafeInteger(next.seq)&&next.seq>=0&&(!old||sameJob(job,old.job)&&!old.settled&&next.seq>old.seq)
+  Number.isSafeInteger(next.seq)&&next.seq>=0&&(!old||sameJob(job,old.job)&&!old.settled&&next.seq>old.seq&&
+    next.kind===old.kind&&next.original_request_id===old.original_request_id)
+type Recovery={code?:Code;receipt?:NtopBuildReceipt;expected?:BuildEvidence;staging?:StagingHint}
 type Reading={view?:View;openSeq?:number;selected?:Key;detail?:Detail;layer?:Layer;loadingRows?:boolean}
 type Model={
   generation:number;tab:Tab;caps?:Caps;list:Page<Tiny>;snap?:Snap;pending?:Kind;control?:Action
   quick:Reading;optimization:Reading;error:string;opening:boolean;listing:boolean;live:boolean;recovered?:Receipt
+  recoveries:Record<string,Recovery>;recoveryId?:string
 }
 type Event = {type:'reset';generation:number}|{type:'patch';generation:number;value:Partial<Model>}|
   {type:'frame';generation:number;job:JobKey;value:Snap}|
+  {type:'recovery';generation:number;id:string;value?:Recovery}|
   {type:'start_open';generation:number;tab:Tab}|
   {type:'view';generation:number;tab:Tab;openSeq:number;view:View;loadingRows:boolean;continuation:boolean}|
   {type:'clear_view';generation:number;tab:Tab;openSeq?:number;error?:string}|
@@ -23,11 +28,21 @@ type Event = {type:'reset';generation:number}|{type:'patch';generation:number;va
   {type:'detail_error';generation:number;tab:Tab;openSeq:number;key:Key;error:string}|
   {type:'switch_tab';generation:number;tab:Tab}|
   {type:'return_to_task';generation:number;tab:Tab}
-export const initial:Model={generation:0,tab:'quick',list:{items:[],next_cursor:null},quick:{},optimization:{},error:'',opening:false,listing:false,live:false}
+export const initial:Model={generation:0,tab:'quick',list:{items:[],next_cursor:null},quick:{},optimization:{},error:'',opening:false,listing:false,live:false,recoveries:{}}
+export function pendingBuildIds(state:Model){
+  const caps=state.caps?.ntop_build_v1
+  return caps?[...new Set([...Object.keys(state.recoveries),...caps.pending_request_ids])]:[]
+}
 export function reducer(state:Model,e:Event):Model{
   if(e.type==='reset')return {...initial,tab:state.tab,generation:e.generation}
   if(e.generation!==state.generation)return state
   if(e.type==='patch')return {...state,...e.value}
+  if(e.type==='recovery'){
+    const recoveries={...state.recoveries}
+    if(e.value)recoveries[e.id]={expected:recoveries[e.id]?.expected,...e.value}
+    else delete recoveries[e.id]
+    return {...state,recoveries}
+  }
   if(e.type==='start_open'){
     const other:Tab=e.tab==='quick'?'optimization':'quick'
     return {
@@ -95,7 +110,7 @@ export function checkLoad(before:LoadGuard,after:LoadGuard,pick:Pick,loaded?:Loa
     before.revision!==after.revision||loaded&&(loaded.base_revision!==before.revision||!samePick(pick,loaded.source.pick)))
     throw Error('工作台、会话或候选已改变。已保留草稿，请重新选择构型。')
 }
-const ephemeral=(kind:Kind)=>['seed','load','preview','export'].includes(kind)
+const ephemeral=(kind:Kind)=>['seed','load','preview','export','ntop_check','ntop_build'].includes(kind)
 const EPHEMERAL_POLL_MS=[40,80,150,300] as const
 
 export function pollDelayMs(kind:Kind,visible:boolean,attempt:number){
@@ -138,7 +153,11 @@ export function createCapsCoalescer<T>(){
   }
 }
 
-type Flight={generation:number;request:string;job?:JobKey;snap?:Snap;kind?:Kind;ticket:number;preview?:Preview}
+type Execution={preview:Preview;mode:NtopMode;profile_id:string;target:NtopTarget}
+type NotebookTask=Execution&({kind:'ntop_check'}|{kind:'ntop_build';check:NtopCheckResult;confirmed?:string;transfer?:string})
+type RecoveryTask={kind:'ntop_recover';view:NtopRecoverView;action:'fetch'|'cancel'|'reconcile'}
+type Flight={generation:number;request:string;job?:JobKey;snap?:Snap;kind?:Kind;ticket:number;preview?:Preview
+  original?:string;expected?:BuildEvidence;checking?:NtopCheck}
 type Session={workspace_id:string;generation:number}
 export function useStudy(session:Session|undefined,visible:boolean,externalBusy:boolean) {
   const gen=session?.generation??0
@@ -153,6 +172,17 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
   const storage='tm1.study.request.'+session?.workspace_id
   const alive=()=>gen!==0&&current.current===gen
   const patch=(value:Partial<Model>)=>dispatch({type:'patch',generation:gen,value})
+  const recovery=(id:string,value?:Recovery)=>dispatch({type:'recovery',generation:gen,id,value})
+  function recheckDelivery(r:NtopBuildReceipt,error?:unknown){
+    const {stage,mode,execution_sha256,template_sha256,engine_version,topology,plan_sha256,bundle_count,warnings_zh,
+      receipt_sha256,tree_sha256,provenance_sha256}=r
+    const target:NtopTarget=stage==='shell_ntop'?{stage,t_shell_mm:r.t_shell_mm}:{stage}
+    recovery(r.request_id,{code:error?'delivery_unverified':undefined,expected:{
+      target,mode,execution_sha256,template_sha256,engine_version,topology,plan_sha256,bundle_count,warnings_zh,
+      delivery:{receipt_sha256,tree_sha256,provenance_sha256}
+    }})
+    patch({recoveryId:r.request_id})
+  }
   const fail=(error:unknown)=>patch({error:message(error)})
   function switchTab(tab:Tab){
     if(tab===state.tab)return
@@ -254,7 +284,8 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
   }
   function accept(f:Flight,next:Snap){
     if(f!==flight.current||!alive()||f.generation!==gen)return
-    if(next.job.request_id!==f.request||f.kind&&next.kind!==f.kind||f.job&&!sameJob(f.job,next.job))
+    if(next.job.request_id!==f.request||f.kind&&next.kind!==f.kind||f.job&&!sameJob(f.job,next.job)||
+      f.original&&next.original_request_id!==f.original)
       throw Error('任务身份已改变，请重新核对研究记录。')
     f.job=next.job
     if(!newer(f.job,f.snap,next))return
@@ -267,7 +298,7 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     controlling.current=false
     sessionStorage.removeItem(storage)
     patch({pending:undefined,control:undefined,live:false})
-    void refreshCaps(false,true)
+    void refreshCaps(false,true,!!f.snap?.settled)
   }
   async function follow(f:Flight,first:Snap):Promise<Result|null>{
     accept(f,first)
@@ -281,18 +312,46 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
         accept(f,frame)
       }catch(e){
         if(!alive())break
+        if(f.original&&e instanceof StudyError&&recoverable(e.issue.code)){
+          release(f)
+          patch({snap:undefined})
+          recovery(f.original,{code:e.issue.code,expected:f.expected})
+          throw new StudyError(e.issue,f.original)
+        }
         if(e instanceof StudyError&&e.issue.code==='publish_unknown'){
           release(f)
           sessionStorage.setItem(storage,f.request)
           throw new StudyError(e.issue,f.request)
         }
-        fail(e)
+        fail(f.kind==='ntop_check'||f.kind==='ntop_build'?ntopMessage(e):e)
         await new Promise(resolve=>setTimeout(resolve,1000))
       }
     }
     if(!alive()||flight.current!==f||!f.snap?.settled)throw Error('会话已改变，请重新核对任务。')
     const {result,error,state:phase,attempt_id,kind}=f.snap
     release(f)
+    if(kind==='ntop_check'||kind==='ntop_build'){
+      const id=f.original
+      if(error||phase==='cancelled'){
+        const issue=error??{code:'cancelled' as const,message_zh:'任务已取消。',field:null,current_revision:null,retryable:false}
+        if(id&&(issue.recovery_code||recoverable(issue.code)))recovery(id,{code:issue.code,expected:f.expected,staging:issue.staging})
+        if(id&&issue.code==='cancelled')recovery(id)
+        throw new StudyError(issue,id,true)
+      }
+      if(kind==='ntop_build'){
+        if(!id||phase!=='completed'||result?.type!=='ntop_build'||
+          !validBuildReceipt(result.value,id,f.preview?.plan_sha256,f.expected)){
+          patch({snap:undefined})
+          if(id)recovery(id,{code:'delivery_unverified',expected:f.expected})
+          throw new StudyError({code:'delivery_unverified',message_zh:'未取得可核验的建模回执。',field:null,current_revision:null,retryable:false},id)
+        }
+        recovery(id,result.value.reveal_token?undefined:{receipt:result.value,expected:f.expected})
+      }else if(phase!=='completed'||result?.type!=='ntop_check'||!f.preview||!f.checking||!state.caps?.ntop_build_v1||
+        !validCheckResult(result.value,f.checking,f.preview,state.caps.ntop_build_v1)){
+        throw new StudyError({code:'build_changed',message_zh:'检查结果已失效。',field:null,current_revision:null,retryable:false})
+      }
+      return result
+    }
     if(error?.code==='publish_unknown'){
       sessionStorage.setItem(storage,f.request)
       throw new StudyError(error,f.request)
@@ -308,14 +367,21 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
       throw Error('导出回执不完整，请核对发布状态。')
     return result
   }
-  function refreshCaps(recover=true,force=false):Promise<void>{
+  function refreshCaps(recover=true,force=false,settled=false):Promise<void>{
     if(!alive())return Promise.resolve()
     return capsCoalescer.current.run(gen,recover,force,async(query,shouldRecover)=>{
       try{
-        const caps=await study(gen,{op:'caps'})
-        if(!alive()||capsCoalescer.current.current()!==query)return
-        ownerRef.current=caps.owner
-        patch({caps})
+        let caps:Caps|undefined
+        for(const wait of settled?[0,60,120,240,480]:[0]){
+          if(wait)await new Promise(resolve=>setTimeout(resolve,wait))
+          if(!alive()||capsCoalescer.current.current()!==query||settled&&flight.current)return
+          caps=await study(gen,{op:'caps'})
+          if(!alive()||capsCoalescer.current.current()!==query||settled&&flight.current)return
+          ownerRef.current=caps.owner
+          patch({caps})
+          if(caps.owner!=='study'||caps.active!=null)break
+        }
+        if(!caps)return
         if(!shouldRecover()||flight.current)return
         const request=sessionStorage.getItem(storage)
         const previous=request?await study(gen,{op:'lookup',request_id:request}):null
@@ -323,49 +389,90 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
         if(request&&!previous)sessionStorage.removeItem(storage)
         const frame=previous&&!previous.settled?previous:caps.active?await study(gen,{op:'status',job:caps.active}):previous
         if(!alive()||capsCoalescer.current.current()!==query||flight.current||!frame)return
-        const f:Flight={generation:gen,job:frame.job,request:frame.job.request_id,ticket:ticket.current}
+        const original=frame.original_request_id
+        const f:Flight={generation:gen,job:frame.job,kind:frame.kind,request:frame.job.request_id,ticket:ticket.current,original,
+          expected:original?state.recoveries[original]?.expected:undefined}
         flight.current=f
         patch({snap:undefined})
         const result=await follow(f,frame)
         if(result?.type==='export')patch({recovered:result.value})
+        if(result?.type==='ntop_build')recovery(result.value.request_id,{receipt:result.value,expected:f.expected})
       }catch(e){if(alive()&&capsCoalescer.current.current()===query)fail(e)}
     })
   }
-  async function run(task:Task|{kind:'export';preview:Preview;confirmed?:string}){
+  async function run(task:Task|{kind:'export';preview:Preview;confirmed?:string}|NotebookTask|RecoveryTask){
     if(!alive()||flight.current||externalBusy)throw Error('当前任务尚未结束，请稍后重试。')
     if(task.kind==='fine'||task.kind==='quick_verify'||task.kind==='resume'){
       const view=state[state.tab].view
       if(view?.read_only||view?.item.read_only||state[state.tab].detail?.read_only)throw Error('旧研究只读，不能跨口径续算或复核。')
     }
-    const request=crypto.randomUUID()
+    const request=task.kind==='ntop_recover'?task.view.request_id:crypto.randomUUID()
     const publication=task.kind==='export'?saveRequest(task.preview,request,task.confirmed):undefined
-    const f:Flight={generation:gen,kind:task.kind,request,ticket:ticket.current,preview:task.kind==='export'?task.preview:undefined}
-    const record=!ephemeral(task.kind)
+    const kind=task.kind==='ntop_recover'?'ntop_build':task.kind
+    const f:Flight={generation:gen,kind,request,ticket:ticket.current,preview:'preview' in task?task.preview:undefined,
+      original:kind==='ntop_build'?request:undefined,expected:state.recoveries[request]?.expected}
+    const caps=state.caps?.ntop_build_v1
+    if((kind==='ntop_build'||kind==='ntop_check')&&!caps)throw Error('当前服务不支持建模。')
+    if(task.kind==='ntop_build'||task.kind==='ntop_check'){
+      const {preview,mode,profile_id,target}=task
+      if(!caps||!canBuild(preview)||!caps.stages.includes(target.stage)||!caps.modes.includes(mode))
+        throw Error('请重新核对预览和建模能力。')
+      f.checking={request_id:request,preview_token:preview.preview_token,plan_sha256:preview.plan_sha256,mode,profile_id,target}
+      if(task.kind==='ntop_build'){
+        if(!validCheckResult(task.check,f.checking,preview,caps)||task.transfer!==task.check.transfer_sha256||
+          preview.warning_sha256!==(task.confirmed??null))throw Error('请重新检查环境和确认当前方案。')
+        f.expected=buildEvidence(task.check,preview)
+      }
+    }
+    const record=!ephemeral(kind)
     if(record){
       f.ticket=++ticket.current
       openId.current++
       openingOpenId.current=null
     }
     flight.current=f
+    capsCoalescer.current.reset()
     sessionStorage.setItem(storage,request)
     patch({
-      snap:undefined,pending:task.kind,error:'',live:record,opening:false,recovered:undefined,
+      snap:undefined,pending:kind,error:'',live:record,opening:false,recovered:undefined,
       ...(record&&state.quick.loadingRows?{quick:{}}:{}) ,
       ...(record&&state.optimization.loadingRows?{optimization:{}}:{}) ,
     })
     let first:Snap|null
     try{
-      first=task.kind==='export'?
-        await save(gen,publication!):
-        await study(gen,{op:'submit',request_id:request,task})
+      if(task.kind==='ntop_recover'){
+        first=await ntopRecover(gen,{request_id:request,action:task.action})
+        if(!alive()||flight.current!==f)throw Error('会话已失效。')
+        if(first){
+          if(task.action==='reconcile'?!sameJob(first.job,task.view.job):first.job.request_id===task.view.job.request_id)
+            throw Error('恢复任务身份不符。')
+          f.request=first.job.request_id
+          sessionStorage.setItem(storage,f.request)
+        }
+      }else if(task.kind==='ntop_check')first=await ntopCheck(gen,f.checking!)
+      else if(task.kind==='ntop_build')first=await ntopBuild(gen,{
+        ...f.checking!,check_id:task.check.check_id,execution_sha256:task.check.execution_sha256,
+        ...(task.confirmed?{confirmed_warning_sha256:task.confirmed}:{}),
+        ...(task.transfer?{confirmed_transfer_sha256:task.transfer}:{})
+      })
+      else first=task.kind==='export'?await save(gen,publication!):await study(gen,{op:'submit',request_id:request,task})
     }catch(e){
       if(!alive())throw e
       if(e instanceof StudyError){
         release(f)
+        if(f.original){
+          if(recoverable(e.issue.code))recovery(f.original,{code:e.issue.code,expected:f.expected})
+          throw new StudyError(e.issue,f.original)
+        }
         if(e.issue.code==='publish_unknown'){
           sessionStorage.setItem(storage,request)
           throw new StudyError(e.issue,request)
         }
+        throw e
+      }
+      if(task.kind==='ntop_recover'){
+        release(f)
+        void refreshCaps(true,true)
         throw e
       }
       // Resolve an ambiguous transport failure with the same request ID.
@@ -374,7 +481,7 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
         if(alive()){flight.current=undefined;patch({pending:undefined,live:false});void refreshCaps(true,true)}
         throw lookupError
       }
-      if(!first){release(f);throw e}
+      if(!first||first.kind!==kind||f.original&&first.original_request_id!==f.original){release(f);throw e}
     }
     if(!first){release(f);return null}
     return follow(f,first)
@@ -385,10 +492,11 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
   async function control(action:Action){
     const f=flight.current
     if(!f?.job||!f.snap?.actions.includes(action)||controlling.current||f.snap.settled)return
+    if((f.kind==='ntop_check'||f.kind==='ntop_build')&&(action!=='cancel'||!canCancel(f.snap)))return
     controlling.current=true
     patch({control:action,error:''})
     try{accept(f,await study(gen,{op:'control',job:f.job,action}))}
-    catch(e){if(flight.current===f)fail(e)}
+    catch(e){if(flight.current===f)fail(f.kind==='ntop_check'||f.kind==='ntop_build'?ntopMessage(e):e)}
     finally{if(flight.current===f){controlling.current=false;patch({control:undefined})}}
   }
   function returnToTask(){
@@ -428,7 +536,7 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
   const busy=!!state.pending||!!state.snap&&!state.snap.settled
   const owner=state.caps?.owner
   const blocked=busy||!gen||externalBusy||!state.caps||owner!=='idle'
-  return {state,patch,fail,select,switchTab,open,history,control,run,submit,visible,busy,blocked,
+  return {state,patch,fail,recovery,recheckDelivery,pendingBuilds:pendingBuildIds(state),select,switchTab,open,history,control,run,submit,visible,busy,blocked,
     reading:state[state.tab],returnToTask,refreshCaps:()=>refreshCaps(true,true),selectionTicket:()=>ticket.current}
 }
 export type Study=ReturnType<typeof useStudy>

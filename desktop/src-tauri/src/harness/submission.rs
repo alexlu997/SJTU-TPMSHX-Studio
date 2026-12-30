@@ -39,6 +39,9 @@ pub async fn submit(
     abort: Option<&Abort>,
 ) -> Reply<Value> {
     let mut w = session.current(generation).await?;
+    if !crate::study::try_complete_deferred_recovery(session, &mut w).await? {
+        return Err("工作区正在恢复记录，请稍后刷新状态。".into());
+    }
     if w.close_prompt().is_some() {
         return Err("请先处理当前计算任务".into());
     }

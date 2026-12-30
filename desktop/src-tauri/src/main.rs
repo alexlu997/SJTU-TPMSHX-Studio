@@ -5,6 +5,8 @@ mod case_file;
 mod engine;
 mod harness;
 mod mesh;
+mod ntop_build;
+mod ntop_config;
 mod ntop_save;
 mod result_export;
 mod save;
@@ -42,6 +44,7 @@ struct Session {
     dialog: Mutex<()>,
     publication: Mutex<()>,
     exports: std::sync::Mutex<ntop_save::Publications>,
+    builds: std::sync::Mutex<ntop_build::Publications>,
     watch: tree::Watch,
     // Keep (generation, prompt) under one mutex so stale-generation cleanup never clears a newer prompt.
     prompt: std::sync::Mutex<(u32, Option<&'static str>)>,
@@ -242,6 +245,9 @@ async fn simulate(
     session: State<'_, Session>,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
+    if !study::try_complete_deferred_recovery(&session, &mut worker).await? {
+        return Err("工作区正在恢复记录，请稍后刷新状态。".into());
+    }
     session.reserve_run(generation, engine::RUNNING_CLOSE)?;
     let result = worker.start_run_from(revision, config, source).await;
     session.set_prompt(generation, worker.close_prompt());
@@ -259,6 +265,9 @@ async fn job(
     }
     let mut worker = session.current(generation).await?;
     if action == "resume" {
+        if !study::try_complete_deferred_recovery(&session, &mut worker).await? {
+            return Err("工作区正在恢复记录，请稍后刷新状态。".into());
+        }
         session.reserve_run(generation, engine::RUNNING_CLOSE)?;
     }
     let result = worker.control(&action, expected_job_id).await;
@@ -497,6 +506,9 @@ async fn history_resume(
     row_version: u64,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
+    if !study::try_complete_deferred_recovery(&session, &mut worker).await? {
+        return Err("工作区正在恢复记录，请稍后刷新状态。".into());
+    }
     session.reserve_run(generation, engine::RUNNING_CLOSE)?;
     let result = worker.history_resume(job_id, row_version).await;
     session.set_prompt(generation, worker.close_prompt());
@@ -612,6 +624,10 @@ fn main() {
             study::study,
             ntop_save::ntop_save,
             ntop_save::ntop_reveal,
+            ntop_config::ntop_configure,
+            ntop_build::ntop_check,
+            ntop_build::ntop_build,
+            ntop_build::ntop_recover,
             connect,
             harness::actor::report_threads,
             harness::actor::report_profiles,
@@ -726,7 +742,7 @@ fn main() {
                 };
                 let prompt = study
                     .as_ref()
-                    .map(|lease| if lease.cancellable { engine::RUNNING_CLOSE } else {
+                    .map(|lease| if lease.can_cancel() { engine::RUNNING_CLOSE } else {
                         "研究任务正在收尾。关闭后请重新核对任务和导出结果，避免重复发布。确定关闭？"
                     })
                     .or(sweep_prompt)

@@ -11,6 +11,8 @@ import numpy as np
 
 from tm1.physical_models._native_gateway import _native_geometry
 from tm1.physical_models.tpms_phase import TAU, point_blocks, grid_axes
+from tm1.postprocess import lattice_cover, lattice_fragments
+from tm1.postprocess.lattice_tube import tube_bound as _tube_bound
 
 MAX_VOXELS = 64_000_000
 OFFLINE_MAX_VOXELS = 512_000_000
@@ -378,63 +380,21 @@ def voxel_scan(
     return stats, results
 
 
-def _refine_fragments(plan, components, shape, remaining, cancel, deadline, *, tile_limit=1 << 20):
-    """Track each clipped component on global half- and quarter-step grids.
-
-    A two-voxel halo separates actual box faces from the artificial tile faces.
-    If a fine component escapes the tile, the local evidence is inconclusive.
-    """
-    h = np.array(plan.domain_mm) / shape
-    used = 0
-    for name in "ABS":
-        summary = components["6"][name]
-        parts = [p for p in summary["fragments"] if p["touches_box"]]
-        if len(parts) != summary["boundary_fragments"]:
-            return used, False
-        for part in parts:
-            lo, hi = np.rint(np.array(part["bbox_mm"]) / h).astype(int)
-            start, end = np.maximum(0, lo - 2), np.minimum(shape, hi + 2)
-            checks = part["refinements"] = []
-            for scale in (2, 4):
-                dims = tuple(map(int, (end - start) * scale))
-                size = math.prod(dims)
-                if used + size > remaining or size > tile_limit:
-                    return used, False
-                used += size
-                axes = [(a + (np.arange(n) + 0.5) / scale) * step for a, n, step in zip(start, dims, h)]
-                labels = np.empty(size, dtype=np.uint8)
-                for sl, points in point_blocks(axes):
-                    _check(cancel, deadline)
-                    labels[sl] = _labels(plan, points, None, cancel)
-                stats = connectivity(labels.reshape(dims), cancel=cancel)
-                for adjacency in ("6", "26"):
-                    local = stats[adjacency][name]
-                    if not local["main"] or len(local["fragments"]) + 1 != local["count"]:
-                        return used, False
-                    matches = []
-                    for item in (local["main"], *local["fragments"]):
-                        left, right = np.array(item["bbox_mm"]) / scale + start
-                        if np.all(left < hi) and np.all(right > lo):
-                            matches.append((item, left, right))
-                    if len(matches) != 1:
-                        return used, False
-                    item, left, right = matches[0]
-                    clipped = np.any((left == 0) | (right == shape))
-                    escapes = np.any(((left == start) & (start > 0)) | ((right == end) & (end < shape)))
-                    if not clipped or escapes:
-                        return used, False
-                    if adjacency == "6":
-                        checks.append(
-                            dict(
-                                scale=scale,
-                                voxels=item["voxels"],
-                                volume_mm3=float(item["voxels"] * np.prod(h / scale)),
-                                bbox_mm=[(left * h).tolist(), (right * h).tolist()],
-                            )
-                        )
-                    elif item["voxels"] != checks[-1]["voxels"]:
-                        return used, False
-    return used, True
+def _refine_fragments(plan, components, shape, remaining, cancel, deadline, *, tile_limit=1 << 20, report=None,
+                      byte_limit=MAX_BYTES):
+    details = lattice_fragments.audit() if report is None else report
+    used, ready = lattice_fragments.trace(plan, components, shape, remaining, cancel, deadline, details,
+                        tile_limit=tile_limit, byte_limit=byte_limit)
+    if not ready or details["failures"]:
+        return used, False
+    if not details["records"]:
+        return used, True
+    proof = _tube_bound(plan, cancel, deadline, byte_limit=byte_limit)
+    graph, sites = lattice_cover.continuous_topology(
+        plan, proof, components, shape, records=details["records"], cancel=cancel, deadline=deadline,
+        byte_limit=byte_limit,
+    )
+    return used, lattice_fragments.bind(details, components, shape, plan, graph, sites)
 
 
 def _check(cancel, deadline):
@@ -675,7 +635,7 @@ def distortion(plan, *, cancel=None, deadline=math.inf):
     )
 
 
-def _tube_bound(plan, cancel, deadline):
+def _implicit_tube_bound(plan, cancel, deadline):
     """Prove separation with tangent balls. Taylor bounds apply to any second foot.
 
     At q=0 both carriers have |p|² >= 2-3*delta². For a Hessian bound H,
@@ -979,12 +939,13 @@ def _clearance(plan, a, b, implicit, cancel):
     return math.sqrt(distance(start)), start.reshape(2, 3).tolist()
 
 
-def thickness(plan, *, implicit=None, min_wall_mm=None, cancel=None, deadline=math.inf):
+def thickness(plan, *, implicit=None, min_wall_mm=None, cancel=None, deadline=math.inf, _proof=None):
     if min_wall_mm is not None and (
         type(min_wall_mm) not in (int, float) or not math.isfinite(min_wall_mm) or min_wall_mm <= 0
     ):
         raise ValueError("invalid process limit")
-    proof = _tube_bound(plan, cancel, deadline)
+    _check(cancel, deadline)
+    proof = _tube_bound(plan, cancel, deadline) if _proof is None else _proof
     required = max(0.98 * plan.t_min, min_wall_mm or 0.0)
     y, groups, total, middle = _middle_points(plan, cancel, deadline, required=required)
     clipped = missing = multiple = 0
@@ -1174,6 +1135,8 @@ def quality_check(
     result = dict(
         version=2,
         scope="core_before_shell",
+        continuous_topology=lattice_cover.unresolved("not_checked"),
+        fragment_audit=lattice_fragments.audit(),
         port_scope="openings" if ports else "not_supplied",
         manifold_seal="not_modelled",
         sampling=sample,
@@ -1186,8 +1149,12 @@ def quality_check(
         warnings=[],
         unresolved=[],
     )
-    capacity = sum(v.nbytes for v in (plan.L, plan.t, plan.P, plan.J)) + (320 << 20)
+    plan_bytes = sum(v.nbytes for v in (plan.L, plan.t, plan.P, plan.J))
+    capacity = plan_bytes + (320 << 20)
+    work_bytes = byte_limit - plan_bytes - (64 << 20)
     available = _available_bytes()
+    if available is not None:
+        work_bytes = min(work_bytes, available - plan_bytes - (64 << 20))
     if (
         not 0 < byte_limit <= MAX_BYTES
         or capacity > byte_limit
@@ -1195,6 +1162,7 @@ def quality_check(
         or not _LOCK.acquire(False)
     ):
         result["unresolved"].append("qc_capacity")
+        result["continuous_topology"] = lattice_cover.unresolved("qc_capacity")
         result["coverage"] = "unresolved"
         return result
     deadline = time.monotonic() + min(max_seconds, resolved_seconds)
@@ -1226,6 +1194,7 @@ def quality_check(
             result.update(state="fail" if failures else "unresolved", coverage="unresolved")
             result["core"] = result["state"]
             return result
+        proof = _tube_bound(plan, cancel, deadline, byte_limit=work_bytes)
         shape = sample["counts"]
         stats, openings = voxel_scan(
             plan,
@@ -1242,12 +1211,18 @@ def quality_check(
         refined = 0
         extra_budget = OFFLINE_MAX_EXTRA if offline else MAX_EXTRA
         tile_limit = (16 << 20) if offline else (1 << 20)
+        audit = result["fragment_audit"]
         if sample["coverage"] == "full_voxel":
+            failures.extend(bad)
             while (
                 uncertain
                 and refined + 8 * math.prod(shape) <= extra_budget
                 and shape[0] < 4 * sample["counts"][0]
             ):
+                for i, opening in enumerate(openings):
+                    code = "port_blocked_" + str(i)
+                    if min(opening["own_mm2"], opening["connected_mm2"]) <= 0 and code not in failures:
+                        failures.append(code)
                 shape = [2 * n for n in shape]
                 refined += math.prod(shape)
                 stats, openings = voxel_scan(
@@ -1262,17 +1237,10 @@ def quality_check(
                     offline=offline,
                 )
                 bad, cut, uncertain = _states(stats, standalone)
-            if cut and not (bad or uncertain):
-                added, confirmed = _refine_fragments(
-                    plan, stats, shape, extra_budget - refined, cancel, deadline, tile_limit=tile_limit
-                )
-                refined += added
-                if not confirmed:
-                    uncertain.append("boundary_fragment_extent")
-            failures.extend(bad)
+                failures.extend(code for code in bad if code not in failures)
         else:
             warnings.append("screening")
-            # Face contact on a coarse grid does not prove a perforation.
+            result["continuous_topology"] = lattice_cover.unresolved("screening")
             uncertain.extend(bad)
         result.update(
             components=stats,
@@ -1284,10 +1252,56 @@ def quality_check(
         doubts.extend(uncertain)
         warnings.extend(cut)
         for i, p in enumerate(openings):
-            if p["own_mm2"] <= 0.0 or p["connected_mm2"] <= 0.0:
-                failures.append("port_blocked_" + str(i))
+            blocked = "port_blocked_" + str(i)
+            if min(p["own_mm2"], p["connected_mm2"]) <= 0 and blocked not in failures:
+                failures.append(blocked)
             if p["opposite_mm2"] > 0.0:
                 warnings.append("port_exposed_" + str(i))
+        valid = sample["coverage"] == "full_voxel" and not (failures or doubts)
+        if valid and cut:
+            added, ready = lattice_fragments.trace(
+                plan, stats, shape, extra_budget - refined, cancel, deadline,
+                tile_limit=tile_limit, report=audit, byte_limit=work_bytes,
+            )
+            result["refinement_voxels"] += added
+            failures.extend(dict.fromkeys(audit["failures"]))
+            if not ready and not failures:
+                doubts.append("boundary_fragment_extent")
+        wall = result["wall"] = thickness(
+            plan, min_wall_mm=min_wall_mm, cancel=cancel, deadline=deadline, _proof=proof
+        )
+        if wall["state"] == "fail":
+            failures.append("wall_thickness")
+        elif wall["state"] == "unresolved":
+            doubts.append("wall_thickness")
+        elif wall["state"] == "warn":
+            warnings.append("wall_thickness")
+        if valid and not failures:
+            graph, sites = lattice_cover.continuous_topology(
+                plan, proof, stats, shape, ports=ports, records=audit["records"],
+                cancel=cancel, deadline=deadline, byte_limit=work_bytes,
+                box_limit=min(MAX_VOXELS, resolved_voxel_limit - sample["voxels"]),
+            )
+            result["continuous_topology"] = graph
+            failures.extend(graph.get("failures", []))
+            if not graph["certified"]:
+                doubts.append("continuous_topology_unresolved")
+                if graph["reason"] == "qc_timeout":
+                    doubts.append("qc_timeout")
+            if cut and not lattice_fragments.bind(audit, stats, shape, plan, graph, sites):
+                if "boundary_fragment_extent" not in doubts and not failures:
+                    doubts.append("boundary_fragment_extent")
+            if graph["certified"]:
+                for phase in "ABS":
+                    if graph["components_continuous"][phase] > 1:
+                        code = phase + "_cut_fragments"
+                        if standalone:
+                            failures.append(code)
+                        elif code not in warnings:
+                            warnings.append(code)
+                            cut.append(code)
+            if any(r["outcome"] == "rejoined_main" for r in audit["records"]):
+                warnings.append("fragment_rejoined_main")
         result["boundary"] = (
             "fail"
             if any(k.startswith("port_blocked") or k.endswith("_cut_fragments") for k in failures)
@@ -1295,13 +1309,6 @@ def quality_check(
             if cut or any(k.startswith("port_exposed") for k in warnings)
             else "pass"
         )
-        wall = result["wall"] = thickness(plan, min_wall_mm=min_wall_mm, cancel=cancel, deadline=deadline)
-        if wall["state"] == "fail":
-            failures.append("wall_thickness")
-        elif wall["state"] == "unresolved":
-            doubts.append("wall_thickness")
-        elif wall["state"] == "warn":
-            warnings.append("wall_thickness")
         if calibrated:
             result["threshold_comparison"] = _reference(plan, wall, sample, cancel)
         _check(cancel, deadline)
@@ -1312,13 +1319,17 @@ def quality_check(
         result["state"] = "fail" if failures else "unresolved" if doubts else "warn" if warnings else "pass"
         if doubts:
             result["coverage"] = "unresolved"
-        result["export_allowed"] = not (failures or doubts)
+        result["export_allowed"] = not (failures or doubts) and result["continuous_topology"]["certified"]
         return result
     except (ValueError, MemoryError, OverflowError) as exc:
         result.update(state="unresolved", core="unresolved", coverage="unresolved", export_allowed=False)
-        result["unresolved"].append(
-            "qc_capacity" if isinstance(exc, (MemoryError, OverflowError)) else str(exc)
-        )
+        code = "qc_capacity" if isinstance(exc, (MemoryError, OverflowError)) else str(exc)
+        if result["continuous_topology"]["reason"] == "not_checked":
+            result["continuous_topology"] = lattice_cover.unresolved(code)
+        if code in ("nonfinite_tube", "invalid_tube_grid", "invalid_constant_phase"):
+            result["unresolved"].append("continuous_topology_unresolved")
+        if code not in result["unresolved"]:
+            result["unresolved"].append(code)
         return result
     finally:
         _LOCK.release()
@@ -1432,7 +1443,13 @@ def _implicit_clearance(plan, grid, qc, cancel, deadline):
     squared distances to the ball center, then subtract r. This also
     bounds nonlocal pairs because the segment between sides crosses q=0.
     """
-    reach = qc["wall"]["reach_lower_mm"]
+    # The interpolation correction needs a uniform radius at every active corner.
+    uniform = _implicit_tube_bound(plan, cancel, deadline)
+    if not uniform["certified"]:
+        return None
+    reach = min(uniform["reach_lower_mm"], qc["wall"]["tube"]["global_reach_lower_mm"])
+    if not reach > plan.radius / 2:
+        return None
     radius = min(reach, plan.radius)
     values = grid.values
     corners = [
@@ -1577,7 +1594,7 @@ def _check_implicit(plan, grid, qc, ports, *, cancel, min_wall_mm, deadline):
         shifted_samples=tested,
         edge_roots=intersections,
         ports=ports_csv,
-        reason_zh="仅供未加壳建模。" if ok else "隐式重建的壁厚或零面偏差超限。",
+        reason_zh="仅供未加壳建模。" if ok else "隐式重建未通过统一净距、壁厚或零面检查，可重新预览 14 件包。",
     )
 
 

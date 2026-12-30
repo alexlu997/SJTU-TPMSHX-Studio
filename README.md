@@ -1,6 +1,6 @@
 # SJTU-TPMSHX-Studio
 
-SJTU-TPMSHX-Studio combines the TM1 C++17/Python TPMS heat exchanger solver with a Windows x64 Tauri desktop studio (Rust + React/WebGL2), a multi-objective study/optimization suite, and a deterministic AI report Agent harness (`desktop/src-tauri/src/harness/`). C++17 runs the numerical core (coupled 2D/3D flow-thermal solver with AVX2 SIMD and Block-GMG multigrid, experimental resistance calibration `desktop_hx_v1`, H30 engineering metrics, and Route 2 3D graded `L`/`t` Poisson phase & lattice QC); Python runs the worker, CLI, stateless JSON API (`tm1.api`), Bayesian optimization, and nTop reverse-modeling workflows; Rust and React run the desktop workbench and AI report harness.
+SJTU-TPMSHX-Studio combines the TM1 C++17/Python TPMS heat exchanger solver with a Windows x64 Tauri desktop studio (Rust + React/WebGL2), a multi-objective study/optimization suite, and a deterministic AI report Agent harness (`desktop/src-tauri/src/harness/`). C++17 runs the numerical core (coupled 2D/3D flow-thermal solver with AVX2 SIMD and Block-GMG multigrid, experimental resistance calibration `desktop_hx_v1`, H30 engineering metrics, and Route 2 3D graded `L`/`t` Poisson phase with continuous full-box/6-face topological certification); Python runs the worker, CLI, stateless JSON API (`tm1.api`), Bayesian optimization, and dual-mode nTop reverse-modeling workflows (`tm1.ntop-build/1`); Rust and React run the desktop workbench and AI report harness.
 
 ## Deterministic AI report harness
 
@@ -40,7 +40,7 @@ Start with `src/tm1/compute.py` to trace the three-stage call order, or `src/tm1
 │   ├── physical_models/         # Fluid/TPMS/Nu/D-F models & surrogates
 │   ├── model_configs/           # Single-source JSON parameters & units
 │   ├── data_types/, file_io/, run_control/
-│   ├── applications/            # cli/, design/, optimization/, worker/, protocol/
+│   ├── applications/            # cli/, design/, ntop/, optimization/, worker/, protocol/
 │   └── dev_tools/               # Environment lock checker
 ├── native/                      # C++17 computational core & nanobind bindings
 │   ├── geometry/, preprocess/, postprocess/, numerics/

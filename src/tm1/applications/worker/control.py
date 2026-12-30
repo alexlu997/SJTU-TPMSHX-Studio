@@ -53,6 +53,8 @@ def _read(reader, catalog, events):
                         raise ProtocolError(-32601, 'protocol.invalid_arguments', 'Unknown method', path='method')
                     catalog.validate(method, 'params', params)
                 except ProtocolError as exc:
+                    if method == 'study.ntop_bind' and isinstance(params, dict):
+                        params.clear()
                     frame = encode(exc.reply(identifier))
                     if method in ('history.open', 'history.report_facts'):
                         jid = params.get('job_id') if isinstance(params, dict) and isinstance(params.get('job_id'), str) else None
@@ -156,7 +158,7 @@ JOB_OBJECT_VARIABLE = 'TM1_JOB_OBJECT'
 
 def desktop_child_env(env, job, *, study):
     # The desktop host clears the environment before it sets the parent limits.
-    child = env.copy()
+    child = {k: v for k, v in env.items() if k.upper() != 'TM1_NTOP_TOKEN'}
     for key in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'OMP_NUM_THREADS'):
         child.pop(key, None)
     if study:
@@ -309,6 +311,8 @@ class Service:
 
     def close(self):
         self.closing = True
+        if self.studies:
+            self.studies.bindings.clear()
         if self.mesh_cancel is not None:
             self.mesh_cancel.cancel()
         if self.helper_cancel is not None:
@@ -327,10 +331,13 @@ class Service:
             raise ProtocolError(-32000, 'job.not_found', 'Reopen the archive before reading fields.', job_id=job_id)
         return job.snapshot()
 
-    def _record_settled(self, job):
+    def _record_settled(self, job, *, defer_persist=False):
         if self.studies and job.job_id in self.studies.jobs:
             if job.job_id not in self.children:
-                self.studies.settle(job)
+                if defer_persist:
+                    self.studies.settle(job, defer_persist=True)
+                else:
+                    self.studies.settle(job)
         elif self.history is not None:
             self.history.on_job_settled(job)
         self.store.trim()
@@ -363,7 +370,7 @@ class Service:
             job.event('state', dict(failed('failed', code, '研究任务未通过校验。'), ended_utc=utc_now()))
         else:
             job.settle(0)
-        self._record_settled(job)
+        self._record_settled(job, defer_persist=True)
 
     def spawn(self, job):
         from .job_store import failed, utc_now
@@ -394,6 +401,7 @@ class Service:
                 group.close()
             code = error.data['code'] if isinstance(error, ProtocolError) else 'worker.child_start_failed'
             outcome = failed('failed', code, str(error))
+            outcome['summary']['not_handed_off'] = True
             job.event('state', dict(outcome, ended_utc=utc_now(), exit_code=None))
             self._record_settled(job)
             return
@@ -434,6 +442,13 @@ class Service:
                 from .history_store import desktop_job_digest
                 host = dict(host, desktop_digest=desktop_job_digest(job.record))
                 if self.studies and job_id in self.studies.jobs:
+                    if job.record['args'].get('ntop_action'):
+                        from .ntop_build import take_binding
+                        private = take_binding(self.studies, job)
+                        if not private:
+                            child.close_input()
+                            return
+                        host['ntop_private'] = private
                     host['study'] = True
                     host['resume_build'] = self.build_fingerprint
                 if self.history.hx or job.record['route'] == 'run.resume':
@@ -443,6 +458,12 @@ class Service:
         elif method == 'child.event':
             if job.state != 'running' or params['type'] in ('state', 'control'):
                 child.close_input()
+                return
+            if job.record['args'].get('ntop_action'):
+                from .ntop_build import PHASES
+                phase = params['data'].get('phase')
+                if params['type'] == 'progress' and phase in PHASES:
+                    job.event('progress', dict(phase=phase))
                 return
             if params['type'] == 'runtime':
                 job.runtime_update(params['data'])
@@ -481,7 +502,7 @@ class Service:
         job = self.store.get(job_id)
         event = job.settle(child.exit_code)
         if event is not None or self.studies and job_id in self.studies.jobs:
-            self._record_settled(job)
+            self._record_settled(job, defer_persist=True)
         self.notify(event)
 
     def tick(self):
@@ -496,7 +517,7 @@ class Service:
             self.notify(job.event('control', dict(action='start_revoked')))
             event = job.settle()
             if event is not None:
-                self._record_settled(job)
+                self._record_settled(job, defer_persist=True)
             self.notify(event)
             child.process.kill()
             if child.group:
@@ -504,9 +525,11 @@ class Service:
             child.close_input()
         if self.store.recovering and now >= self.next_recovery:
             for event in self.store.recover():
-                self._record_settled(self.store.get(event['job_id']))
+                self._record_settled(self.store.get(event['job_id']), defer_persist=True)
                 self.notify(event)
             self.next_recovery = now + 1.
+        if self.studies is not None:
+            self.studies.retry_deferred()
 
     def action(self, job_id, action):
         from .job_store import TERMINAL
@@ -581,7 +604,13 @@ def serve(reader, writer, args):
             if service.closing and not service.children and not service.helper and not service.store.recovering:
                 break
             try:
-                deadlines = [0.1] if service.children or service.store.recovering else []
+                deadlines = (
+                    [0.1]
+                    if service.children
+                    or service.store.recovering
+                    or (service.studies and service.studies.has_deferred())
+                    else []
+                )
                 if service.history:
                     deadlines.extend((service.history.field_pin_timeout(), service.studies.expire_previews()))
                 kind, value = events.get(timeout=min((d for d in deadlines if d is not None), default=None))
@@ -595,6 +624,8 @@ def serve(reader, writer, args):
                 service.close()
             elif kind == 'exited':
                 service.child_exited(*value)
+            elif kind == 'ntop_audited':
+                service.studies.ntop_audited(*value, defer_persist=True)
             elif kind == 'audit_done':
                 service.studies._complete_audit(*value)
             elif kind == 'helper_done':
@@ -703,6 +734,8 @@ def serve(reader, writer, args):
                         jid = params.get('job_id')
                         if isinstance(jid, str):
                             service.history.revoke_authorization(jid)
+                    if method.startswith('study.ntop_') and not isinstance(error, ProtocolError):
+                        error = ProtocolError(-32603, 'study.internal', '建模请求失败。')
                     frame = _reply_frame(identifier, _exception_reply(identifier, error))
                 service.client(frame)
         return service.final_status

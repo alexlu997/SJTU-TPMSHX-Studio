@@ -91,3 +91,19 @@ def test_worker_fields_metrics_warnings_and_verdict_equal_direct(tmp_path, dimen
         failure = client.wait_state(again['job_id'], TERMINAL)
         assert failure['state'] == 'failed' and failure['error']['code'] == 'job.output_exists'
         assert failure['outputs'] == {}
+
+
+def test_private_study_routes_cannot_enter_job_submit(tmp_path):
+    from tm1.applications.worker.job_store import supported_actions
+
+    route = "optimization.export_ntop"
+    assert not supported_actions(route, {})
+    assert not supported_actions(route, {"ntop_action": "build"})
+    with worker(tmp_path / "store") as client:
+        for action in ("check", "build"):
+            args = dict(desktop_study=True, ntop_action=action)
+            assert supported_actions(route, args) == ["cancel"]
+            for bad in (args, dict(task={"kind": "ntop_" + action}), dict(ntop_private={})):
+                msg = client.send("job.submit", dict(route=route, cpu_limit=1, idempotency_key="private", args=bad))
+                assert "error" in client.response(msg)
+    assert not list(tmp_path.rglob("job.json"))

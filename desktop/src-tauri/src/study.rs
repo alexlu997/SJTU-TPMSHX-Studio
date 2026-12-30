@@ -23,6 +23,8 @@ pub struct Lease {
     helper: bool,
     serial: u64,
     deadline: std::sync::Arc<OnceLock<tokio::time::Instant>>,
+    watchdog: std::sync::Arc<OnceLock<()>>,
+    publishing: std::sync::Arc<OnceLock<()>>,
 }
 
 impl Lease {
@@ -38,12 +40,26 @@ impl Lease {
             job: None,
             cancellable: matches!(
                 req["task"]["kind"].as_str(),
-                Some("quick" | "quick_verify" | "parametric" | "continuous" | "resume" | "fine")
+                Some(
+                    "quick"
+                        | "quick_verify"
+                        | "parametric"
+                        | "continuous"
+                        | "resume"
+                        | "fine"
+                        | "ntop_check"
+                        | "ntop_build"
+                )
             ) || (req["task"]["kind"] == "preview"
                 && req["task"]["sample"]["route"] == "phase_v2"),
             serial: NEXT.fetch_add(1, Ordering::Relaxed),
             deadline: Default::default(),
+            watchdog: Default::default(),
+            publishing: Default::default(),
         })
+    }
+    pub fn can_cancel(&self) -> bool {
+        self.cancellable && self.publishing.get().is_none()
     }
     fn stop_deadline(&self) -> tokio::time::Instant {
         *self
@@ -70,6 +86,13 @@ pub fn error(code: &str) -> Value {
         "destination_exists" => "目标文件夹已存在，未覆盖。",
         "disk_full" => "磁盘空间不足。",
         "publish_unknown" => "发布结果待核对，请勿重复导出。",
+        "engine_untrusted" => "无法验证程序，请选择受信的 ntopcl.exe。",
+        "engine_unavailable" => "请先选择本机 nTop 程序。",
+        "template_missing" => "请先选择模板目录。",
+        "credential_required" => "请在原生凭据窗口输入工位凭据。",
+        "untrusted_transport" => "请输入 HTTPS 地址，或明确选择受信的尾网直连。",
+        "build_changed" => "建模环境已变化，请重新检查。",
+        "delivery_unverified" => "曾确认交付，当前副本未通过复核。请核对原保存位置。",
         "io" => "无法写入或核对导出文件。",
         "capacity" => "请求超过桌面资源上限。",
         "point_limit" => "采样点数超过一百万。",
@@ -242,12 +265,28 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
     if !valid(req, ty) {
         return Err("invalid");
     }
+    if matches!(ty, "NtopCheck" | "NtopBuild")
+        && (req["target"]["t_shell_mm"]
+            .as_f64()
+            .is_some_and(|s| s <= 0.2)
+            || ty == "NtopBuild"
+                && (req["mode"] == "remote") != req.get("confirmed_transfer_sha256").is_some())
+    {
+        return Err("invalid");
+    }
+    if ty == "BuildAck"
+        && ["provenance_sha256", "receipt_sha256", "tree_sha256"]
+            .iter()
+            .any(|k| (req["outcome"] == "published") == req[*k].is_null())
+    {
+        return Err("invalid");
+    }
     if ty != "Request" {
         return Ok(());
     }
     let task = &req["task"];
     let kind = task["kind"].as_str().unwrap_or("");
-    if kind == "export"
+    if matches!(kind, "export" | "ntop_check" | "ntop_build")
         || req["limit"].as_u64().unwrap_or(1) > if req["op"] == "list" { 50 } else { 100 }
         || task["base"]["revision"].as_u64().unwrap_or(0) > u32::MAX as u64
     {
@@ -424,9 +463,30 @@ fn release(session: &Session, lease: &Lease) {
         gate.study = None
     }
 }
-fn public(mut value: Value) -> Value {
+fn release_settled(session: &Session, generation: u32, observed: Option<&Lease>, snap: &Value) {
+    let Some(owner) = observed else { return };
+    if owner.generation == generation
+        && owner.publishing.get().is_none()
+        && snap["settled"] == true
+        && snap["kind"] != "export"
+        && snap["state"] != "publishing"
+        && snap["build_ack"].is_null()
+        && snap["job"]["request_id"] == owner.request
+        && owner
+            .job
+            .as_deref()
+            .is_some_and(|id| snap["job"]["job_id"] == id)
+    {
+        // release checks the serial and retirement under the same lock.
+        release(session, owner);
+    }
+}
+pub(crate) fn public(mut value: Value) -> Value {
     if let Some(obj) = value["data"].as_object_mut() {
         obj.remove("staged");
+        obj.remove("build_ack");
+        obj.remove("build_proof");
+        obj.remove("resolved");
     }
     value
 }
@@ -452,11 +512,24 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
         _ => return Ok(fail("invalid")),
     };
     let mut w = session.current(generation).await?;
+    let recovered = try_complete_deferred_recovery(&session, &mut w).await?;
+    if !recovered && op == "study.control" {
+        return Ok(fail("busy"));
+    }
+    let observed = session.sweep.recover_lock().study.clone();
     let mut result = rpc(&mut w, op, &request).await?;
     if op == "study.caps" && result["ok"] == true {
+        if !w.supports_ntop() {
+            if let Some(caps) = result["data"].as_object_mut() {
+                caps.remove("ntop_build_v1");
+            }
+        }
+        let deferred = session.exports.recover_lock().deferred_recovery;
         let gate = session.sweep.recover_lock();
         let owner = if gate.closing {
             "closing"
+        } else if deferred || result["data"]["owner"] == "recovering" {
+            "recovering"
         } else if gate.is_active() {
             "sweep"
         } else if gate.study.is_some() && result["data"]["owner"] != "publishing" {
@@ -468,21 +541,8 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
             result["data"]["owner"] = json!(owner);
         }
     }
-    if result["ok"] == true
-        && result["data"]["settled"] == true
-        && result["data"]["kind"] != "export"
-    {
-        let job = &result["data"]["job"];
-        let mut gate = session.sweep.recover_lock();
-        if !gate.retiring_study
-            && gate.study.as_ref().is_some_and(|a| {
-                a.generation == generation
-                    && job["request_id"] == a.request
-                    && a.job.as_deref().is_some_and(|id| job["job_id"] == id)
-            })
-        {
-            gate.study = None;
-        }
+    if result["ok"] == true {
+        release_settled(&session, generation, observed.as_ref(), &result["data"]);
     }
     if op == "study.control"
         && request["action"] == "cancel"
@@ -490,7 +550,7 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
     {
         let active = session.sweep.recover_lock().study.clone();
         if let Some(owner) = active.filter(|a| {
-            a.cancellable
+            a.can_cancel()
                 && a.generation == generation
                 && request["job"]["request_id"] == a.request
                 && a.job
@@ -498,6 +558,9 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
                     .is_some_and(|j| request["job"]["job_id"] == j)
         }) {
             let deadline = owner.stop_deadline();
+            if owner.watchdog.set(()).is_err() {
+                return Ok(public(result));
+            }
             let host = app.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
@@ -507,6 +570,7 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
     }
     drop(w);
     ntop_save::merge(&session, generation, &mut result);
+    crate::ntop_build::merge(&session, generation, &mut result, false).await;
     Ok(public(result))
 }
 
@@ -533,6 +597,7 @@ pub async fn start(
         };
         let owned = session.sweep.recover_lock().study.as_ref() == Some(&lease);
         ntop_save::merge(&session, generation, &mut first);
+        crate::ntop_build::merge(&session, generation, &mut first, false).await;
         if !owned || first["ok"] != true || first["data"]["settled"] != false {
             if owned {
                 release(&session, &lease);
@@ -575,12 +640,18 @@ pub async fn start(
 
 async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value> {
     let mut w = session.current(lease.generation).await?;
+    if !try_complete_deferred_recovery(session, &mut w).await? {
+        return Ok(fail("busy"));
+    }
     let key = json!({"v":1,"op":"lookup","request_id":lease.request});
     let prior = rpc(&mut w, "study.lookup", &key).await?;
     if prior["ok"] != true {
         return Ok(prior);
     }
     if !prior["data"].is_null() {
+        if req.get("recovery").is_some() {
+            return Ok(fail("request_conflict"));
+        }
         return rpc(&mut w, "study.submit", req).await;
     }
     if session
@@ -616,7 +687,29 @@ async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value
     if session.sweep.recover_lock().closing {
         return Ok(fail("closing"));
     }
-    let result = rpc(&mut w, "study.submit", req).await?;
+    let result = if matches!(
+        req["task"]["kind"].as_str(),
+        Some("ntop_check" | "ntop_build")
+    ) {
+        if !w.supports_ntop() {
+            return Ok(fail("unsupported"));
+        }
+        let binding = match w.ntop.binding(&w, req) {
+            Ok(b) => b,
+            Err(code) => return Ok(fail(code)),
+        };
+        let bound = rpc(&mut w, "study.ntop_bind", &binding).await?;
+        if bound["ok"] != true || bound["data"]["bound"] != true {
+            return Ok(bound);
+        }
+        if let Some(recovery) = req.get("recovery") {
+            rpc(&mut w, "study.ntop_recover", recovery).await?
+        } else {
+            rpc(&mut w, "study.submit", req).await?
+        }
+    } else {
+        rpc(&mut w, "study.submit", req).await?
+    };
     if result["ok"] == true {
         let job = &result["data"]["job"];
         if job["request_id"] != lease.request || !job["job_id"].as_str().is_some_and(id) {
@@ -640,11 +733,14 @@ async fn drive(
 ) -> Reply<Option<Value>> {
     let request = json!({"v":1,"op":"status","job":job});
     let mut errors = 0;
+    let mut io_started: Option<tokio::time::Instant> = None;
     let started = tokio::time::Instant::now();
     let mut delay = if lease.helper { 16 } else { 350 };
     loop {
         tokio::time::sleep(Duration::from_millis(delay)).await;
-        let ceiling = if lease.helper && started.elapsed() < Duration::from_millis(300) {
+        let ceiling = if io_started.is_some() {
+            500
+        } else if lease.helper && started.elapsed() < Duration::from_millis(300) {
             48
         } else {
             350
@@ -655,6 +751,16 @@ async fn drive(
             return Ok(None);
         }
         let status = rpc(&mut w, "study.status", &request).await?;
+        if status["ok"] == false && status["error"]["code"] == "io" && w.alive() {
+            let first = *io_started.get_or_insert_with(tokio::time::Instant::now);
+            if first.elapsed() >= Duration::from_secs(60) {
+                return Err(OFFLINE.into());
+            }
+            continue;
+        }
+        if io_started.take().is_some() {
+            delay = if lease.helper { 48 } else { 350 };
+        }
         let snap = &status["data"];
         if status["ok"] != true || snap["job"] != job || !snap["settled"].is_boolean() {
             errors += 1;
@@ -675,8 +781,23 @@ async fn drive(
                 if gate.retiring_study || gate.study.as_ref() != Some(lease) {
                     return Ok(None);
                 }
+                if snap["kind"] == "ntop_build" {
+                    let _ = lease.publishing.set(());
+                }
             }
             drop(w);
+            if snap["kind"] == "ntop_build" {
+                return crate::ntop_build::publish(
+                    session,
+                    lease,
+                    sid,
+                    snap.clone(),
+                    parent,
+                    permit,
+                )
+                .await
+                .map(|_| None);
+            }
             return ntop_save::publish(session, lease, sid, snap.clone(), parent, permit)
                 .await
                 .map(|_| None);
@@ -705,6 +826,16 @@ pub async fn recover(session: &Session, worker: &mut Worker) -> Reply<()> {
     let old = session.sweep.recover_lock().study.clone();
     let _permit = session.publication.lock().await;
     ntop_save::recover(session, worker).await?;
+    if session.exports.recover_lock().deferred_recovery {
+        return Ok(());
+    }
+    if let Err(err) = crate::ntop_build::recover_pending(session, worker).await {
+        session.exports.recover_lock().deferred_recovery = true;
+        return Err(err);
+    }
+    if session.exports.recover_lock().deferred_recovery {
+        return Ok(());
+    }
     if let Some(owner) = old {
         if owner.generation == worker.generation {
             return Err(OFFLINE.into());
@@ -714,10 +845,36 @@ pub async fn recover(session: &Session, worker: &mut Worker) -> Reply<()> {
     Ok(())
 }
 
+pub async fn try_complete_deferred_recovery(session: &Session, worker: &mut Worker) -> Reply<bool> {
+    if !session.exports.recover_lock().deferred_recovery {
+        return Ok(true);
+    }
+    let _permit = session.publication.lock().await;
+    let old = session.sweep.recover_lock().study.clone();
+    ntop_save::recover(session, worker).await?;
+    if session.exports.recover_lock().deferred_recovery {
+        return Ok(false);
+    }
+    if let Err(err) = crate::ntop_build::recover_pending(session, worker).await {
+        session.exports.recover_lock().deferred_recovery = true;
+        return Err(err);
+    }
+    if session.exports.recover_lock().deferred_recovery {
+        return Ok(false);
+    }
+    if let Some(owner) = old {
+        if owner.generation != worker.generation {
+            release(session, &owner);
+        }
+    }
+    Ok(true)
+}
+
 async fn retire(session: &Session, owner: &Lease) {
     {
         let mut gate = session.sweep.recover_lock();
         if gate.retiring_study
+            || owner.publishing.get().is_some()
             || !gate
                 .study
                 .as_ref()
@@ -755,7 +912,7 @@ pub fn close(app: tauri::AppHandle, owner: Lease) {
                 let Some(active) = current.filter(|s| owner.owns(s)) else {
                     return;
                 };
-                if active.cancellable && !sent && active.job.is_some() {
+                if active.can_cancel() && !sent && active.job.is_some() {
                     let Ok(mut w) = session.current(active.generation).await else {
                         return;
                     };
@@ -773,9 +930,9 @@ pub fn close(app: tauri::AppHandle, owner: Lease) {
             .await
             .is_err()
         {
-            if owner.cancellable {
+            if owner.can_cancel() {
                 retire(&session, &owner).await;
-            } else {
+            } else if owner.publishing.get().is_none() {
                 disconnect_for_recovery(&session, &owner).await;
             }
         }
@@ -1017,6 +1174,452 @@ mod tests {
         *s.worker.lock().await = Some(worker);
     }
 
+    async fn notebook_run(
+        s: &Session,
+        req: Value,
+        folder: Option<&std::path::Path>,
+        fault: &'static str,
+    ) -> Value {
+        use crate::ntop_build as nb;
+        let g = s.active_generation.load(Ordering::Acquire);
+        let mut lease = Lease::new(g, &req).unwrap();
+        assert!(lease.cancellable && !lease.helper);
+        let first = admit(s, &mut lease, &req).await.unwrap();
+        assert_eq!(first["ok"], true, "{first}");
+        let job = first["data"]["job"].clone();
+        let dest = folder.map(|p| ntop_save::destination(p.into()).unwrap());
+        *nb::FAULT.recover_lock() = fault;
+        let result = tokio::time::timeout(
+            Duration::from_secs(240),
+            drive(s, &lease, job.clone(), dest),
+        )
+        .await
+        .unwrap();
+        if !fault.is_empty() && !matches!(fault, "unknown" | "collision" | "second_layer" | "copy")
+        {
+            assert!(result.is_err(), "missing fault {fault}: {result:?}");
+            s.current(g).await.unwrap().confirm_exit().await.unwrap();
+            s.worker.lock().await.take();
+            let mut w = Worker::start(&s.watch).await.unwrap();
+            recover(s, &mut w).await.unwrap();
+            s.active_generation.store(w.generation, Ordering::Release);
+            *s.worker.lock().await = Some(w);
+        } else {
+            result.unwrap();
+            release(s, &lease);
+        }
+        let g = s.active_generation.load(Ordering::Acquire);
+        let mut w = s.current(g).await.unwrap();
+        let mut result = rpc(
+            &mut w,
+            "study.status",
+            &json!({"v":1,"op":"status","job":job}),
+        )
+        .await
+        .unwrap();
+        drop(w);
+        nb::merge(s, g, &mut result, false).await;
+        public(result)["data"].take()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the repository Python and native libraries"]
+    async fn ntop_real_worker_round_trip() {
+        use crate::{
+            ntop_build as nb,
+            workspace::{paths, uuid},
+        };
+        use std::{
+            fs,
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+        };
+        let lab = paths().root.parent().unwrap();
+        let dir = lab.join("ntop-fixture");
+        let target = lab.join("生成目录");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&target).unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("TM1_ROOT").unwrap());
+        let mut server = Command::new(std::env::var_os("TM1_PYTHON").unwrap())
+            .arg("-B")
+            .arg(root.join("tests/python/worker/test_ntop_build.py"))
+            .arg(&dir)
+            .env(
+                "PYTHONPATH",
+                std::env::join_paths([root.clone(), root.join("src")]).unwrap(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut origin = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut origin)
+            .unwrap();
+        let origin = origin.trim();
+        assert!(origin.starts_with("http://127.0.0.1:"));
+        let s = Session::default();
+        let mut w = Worker::start(&s.watch).await.unwrap();
+        assert!(w.supports_ntop());
+        let g = w.generation;
+        let mut req: Value = serde_json::from_str(include_str!(
+            "../../../tests/python/worker/fixtures/study_v1/continuous_hx_request.json"
+        ))
+        .unwrap();
+        w.preview_revision(
+            req["request"]["task"]["base"]["config"].clone(),
+            false,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        s.active_generation.store(g, Ordering::Release);
+        *s.worker.lock().await = Some(w);
+        let snap = run(&s, g, req["request"]["task"].take(), None).await;
+        let pick = {
+            let mut w = s.current(g).await.unwrap();
+            let view=rpc(&mut w,"study.open",&json!({"v":1,"op":"open","study_id":snap["study_id"],"revision":snap["revision"],"limit":2,"attempt_id":null,"cursor":null})).await.unwrap();
+            let detail = rpc(
+                &mut w,
+                "study.detail",
+                &json!({"v":1,"op":"detail","key":view["data"]["rows"]["items"][0]["key"]}),
+            )
+            .await
+            .unwrap();
+            detail["data"]["choices"][0]["pick"].clone()
+        };
+        let mut count = 0;
+        for (mode, fault) in [
+            ("local", ""),
+            ("remote", ""),
+            ("remote", "drop"),
+            ("remote", "partial"),
+            ("remote", "second_layer"),
+            ("remote", "copy"),
+            ("remote", "collision"),
+            ("remote", "before_rename"),
+            ("remote", "after_rename"),
+            ("local", "before_rename"),
+            ("local", "after_rename"),
+            ("local", "after_receipt"),
+            ("local", "unknown"),
+            ("local", "lost_ack"),
+            ("local", "collision"),
+        ] {
+            let g = s.active_generation.load(Ordering::Acquire);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let detail = rpc(
+                        &mut *s.current(g).await.unwrap(),
+                        "study.detail",
+                        &json!({"v":1,"op":"detail","key":pick["key"]}),
+                    )
+                    .await
+                    .unwrap();
+                    if detail["ok"] == true {
+                        break;
+                    }
+                    assert_eq!(detail["error"]["code"], "not_ready", "{detail}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let remote = mode == "remote";
+            let profile = s
+                .current(g)
+                .await
+                .unwrap()
+                .ntop
+                .mock_profile(&dir, remote.then(|| origin.into()));
+            let implicit = !remote && fault.is_empty();
+            let mut sample = json!({"counts":[2,2,2],"route":"phase_v2","sampling":"boundaries"});
+            if implicit {
+                sample["implicit_counts"] = json!([97, 97, 97]);
+            }
+            let preview = run(
+                &s,
+                g,
+                json!({"kind":"preview","source":{"kind":"candidate","pick":pick},"sample":sample}),
+                None,
+            )
+            .await;
+            let p = &preview["result"]["value"];
+            let target_spec = if remote {
+                json!({"stage":"shell_ntop","t_shell_mm":1.5})
+            } else {
+                json!({"stage":"phase_ntop"})
+            };
+            let check = json!({"v":1,"request_id":uuid().unwrap(),"mode":mode,"profile_id":profile,
+                "target":target_spec,"preview_token":p["preview_token"],"plan_sha256":p["plan_sha256"]});
+            validate(&check, "NtopCheck").unwrap();
+            if remote && fault.is_empty() {
+                s.current(g).await.unwrap().ntop.expire_test_token();
+                let mut denied = check.clone();
+                denied["request_id"] = json!(uuid().unwrap());
+                let result = notebook_run(&s, nb::submit(denied, "ntop_check"), None, "").await;
+                assert_eq!(result["error"]["code"], "credential_required", "{result}");
+                let mut w = s.current(g).await.unwrap();
+                assert_eq!(
+                    w.ntop.test_summary(false)["data"]["credential_present"],
+                    false
+                );
+                assert_eq!(w.ntop.mock_profile(&dir, Some(origin.into())), profile);
+            }
+            let checked = notebook_run(&s, nb::submit(check.clone(), "ntop_check"), None, "").await;
+            assert_eq!(checked["state"], "completed", "{checked}");
+            let ticket = &checked["result"]["value"];
+            let mut request = check.clone();
+            let rid = uuid().unwrap();
+            request["request_id"] = json!(rid);
+            request["check_id"] = ticket["check_id"].clone();
+            request["execution_sha256"] = ticket["execution_sha256"].clone();
+            request["confirmed_warning_sha256"] = p["warning_sha256"].clone();
+            if remote {
+                request["confirmed_transfer_sha256"] = ticket["transfer_sha256"].clone();
+            }
+            validate(&request, "NtopBuild").unwrap();
+            let network = matches!(fault, "drop" | "partial");
+            if network {
+                fs::write(dir.join(fault), []).unwrap();
+            }
+            let mut built = notebook_run(
+                &s,
+                nb::submit(request.clone(), "ntop_build"),
+                Some(&target),
+                if network { "" } else { fault },
+            )
+            .await;
+            let aborted = matches!(
+                fault,
+                "second_layer" | "copy" | "collision" | "before_rename"
+            );
+            if aborted {
+                assert_eq!(built["state"], "failed");
+                let label = built["error"]["staging"].as_str().unwrap();
+                assert!(label.strip_prefix(".tm1-").is_some_and(id), "{built}");
+                let path = target.join(label);
+                assert!(path.is_dir());
+                assert_eq!(path.join("bundle").exists(), fault != "second_layer");
+                if fault == "copy" {
+                    assert_eq!(built["error"]["code"], "disk_full");
+                }
+                if fault == "collision" {
+                    assert_eq!(built["error"]["code"], "destination_exists");
+                }
+            }
+            let retry = remote && aborted;
+            if network || retry {
+                let expected = if fault == "drop" {
+                    "submit_unknown"
+                } else {
+                    "download_pending"
+                };
+                if network {
+                    assert_eq!(built["error"]["code"], expected, "{built}");
+                    fs::rename(dir.join(fault), dir.join(format!("{fault}.done"))).unwrap();
+                }
+                let g = s.active_generation.load(Ordering::Acquire);
+                s.current(g).await.unwrap().confirm_exit().await.unwrap();
+                s.worker.lock().await.take();
+                let mut fresh = Worker::start(&s.watch).await.unwrap();
+                recover(&s, &mut fresh).await.unwrap();
+                let g = fresh.generation;
+                fresh.ntop.mock_profile(&dir, Some(origin.into()));
+                s.active_generation.store(g, Ordering::Release);
+                *s.worker.lock().await = Some(fresh);
+                let info = rpc(
+                    &mut *s.current(g).await.unwrap(),
+                    "study.ntop_recover",
+                    &json!({"v":1,"action":"inspect","request_id":rid}),
+                )
+                .await
+                .unwrap();
+                let mut summary = info.clone();
+                summary["data"].as_object_mut().unwrap().remove("ack");
+                assert_eq!(summary["data"]["pending"], true);
+                assert_eq!(summary["data"]["code"], expected);
+                if retry {
+                    assert_eq!(info["data"]["ack"]["outcome"], "aborted");
+                    let status = rpc(
+                        &mut *s.current(g).await.unwrap(),
+                        "study.status",
+                        &json!({"v":1,"op":"status","job":built["job"]}),
+                    )
+                    .await
+                    .unwrap();
+                    let snap = status["data"].clone();
+                    let label = nb::residue(snap.clone()).await;
+                    assert_eq!(label, built["error"]["staging"]);
+                    let path = target.join(label.as_str().unwrap());
+                    let backup = target.join(uuid().unwrap());
+                    fs::rename(&path, &backup).unwrap();
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("other.txt"), b"keep").unwrap();
+                    assert_eq!(nb::residue(snap).await, "unverified");
+                    assert_eq!(fs::read(path.join("other.txt")).unwrap(), b"keep");
+                    fs::rename(&path, target.join(uuid().unwrap())).unwrap();
+                    fs::rename(backup, path).unwrap();
+                }
+                eprintln!("P2A_inspect_{fault} {summary}");
+                let fetch = nb::recovery_request(
+                    &info["data"],
+                    json!({"v":1,"action":"fetch","request_id":rid}),
+                )
+                .unwrap();
+                let new_target = lab.join(uuid().unwrap());
+                fs::create_dir(&new_target).unwrap();
+                let saved = notebook_run(
+                    &s,
+                    fetch,
+                    Some(if retry { &new_target } else { &target }),
+                    "",
+                )
+                .await;
+                if retry {
+                    assert_eq!(saved["state"], "completed", "{saved}");
+                    assert_eq!(saved["result"]["value"]["request_id"], rid);
+                    assert!(new_target
+                        .join(saved["result"]["value"]["folder_label"].as_str().unwrap())
+                        .join("model.ntop")
+                        .is_file());
+                    let old = rpc(
+                        &mut *s.current(g).await.unwrap(),
+                        "study.status",
+                        &json!({"v":1,"op":"status","job":built["job"]}),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(old["data"]["build_ack"], info["data"]["ack"]);
+                    continue;
+                }
+                built = saved;
+                eprintln!("P2A_fetch_{fault} {built}");
+            }
+            if fault == "unknown" {
+                assert_eq!(built["error"]["code"], "publish_unknown");
+                let mut response = rpc(
+                    &mut *s.current(g).await.unwrap(),
+                    "study.status",
+                    &json!({"v":1,"op":"status","job":built["job"]}),
+                )
+                .await
+                .unwrap();
+                nb::merge(&s, g, &mut response, true).await;
+                assert_eq!(response["data"]["build_ack"]["outcome"], "unknown");
+                let resolved = rpc(
+                    &mut *s.current(g).await.unwrap(),
+                    "study.ntop_recover",
+                    &json!({"v":1,"request_id":rid,"action":"reconcile"}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(resolved["data"]["pending"], false, "{resolved}");
+                assert_eq!(response["data"]["state"], "completed");
+                built = public(response)["data"].take();
+            }
+            if fault == "collision" {
+                assert_eq!(built["state"], "failed");
+                assert_eq!(built["error"]["code"], "destination_exists");
+                let prior = fs::read_dir(&target)
+                    .unwrap()
+                    .flatten()
+                    .find(|d| d.path().join("prior.txt").exists())
+                    .unwrap()
+                    .path();
+                assert_eq!(fs::read(prior.join("prior.txt")).unwrap(), b"keep");
+                assert_eq!(fs::read_dir(prior).unwrap().count(), 1);
+            } else if fault == "before_rename" {
+                assert_eq!(built["state"], "failed", "{built}");
+                assert_eq!(built["error"]["code"], "io");
+            } else {
+                count += 1;
+                assert_eq!(built["state"], "completed", "{mode} {fault}: {built}");
+                assert_eq!(built["result"]["type"], "ntop_build");
+                assert_eq!(built["result"]["value"]["request_id"], rid);
+                let expected = if implicit { 15 } else { 14 };
+                assert_eq!(built["result"]["value"]["bundle_count"], expected);
+                let folder =
+                    target.join(built["result"]["value"]["folder_label"].as_str().unwrap());
+                assert_eq!(fs::read_dir(&folder).unwrap().count(), 7);
+                assert_eq!(
+                    fs::read_dir(folder.join("bundle")).unwrap().count(),
+                    expected
+                );
+                if !network && !fault.is_empty() {
+                    let g = s.active_generation.load(Ordering::Acquire);
+                    assert_eq!(
+                        built["result"]["value"]["reveal_token"].is_null(),
+                        fault != "unknown"
+                    );
+                    let mut data = rpc(
+                        &mut *s.current(g).await.unwrap(),
+                        "study.status",
+                        &json!({"v":1,"op":"status","job":built["job"]}),
+                    )
+                    .await
+                    .unwrap();
+                    nb::merge(&s, g, &mut data, true).await;
+                    assert!(data["data"]["result"]["value"]["reveal_token"]
+                        .as_str()
+                        .is_some_and(hash));
+                    let model = folder.join("model.ntop");
+                    if fault == "after_rename" {
+                        let old = target.join(format!("{rid}-old.ntop"));
+                        fs::rename(&model, &old).unwrap();
+                        fs::copy(&old, &model).unwrap();
+                    } else {
+                        fs::write(model, b"changed").unwrap();
+                    }
+                    let mut status = rpc(
+                        &mut *s.current(g).await.unwrap(),
+                        "study.status",
+                        &json!({"v":1,"op":"status","job":built["job"]}),
+                    )
+                    .await
+                    .unwrap();
+                    nb::merge(&s, g, &mut status, false).await;
+                    assert_eq!(status["data"]["error"]["code"], "delivery_unverified");
+                    assert!(status["data"]["result"].is_null());
+                } else {
+                    assert!(built["result"]["value"]["reveal_token"]
+                        .as_str()
+                        .is_some_and(hash));
+                    if fault.is_empty() {
+                        eprintln!(
+                            "P2A_{mode} {}",
+                            json!({"generation":g,"profile":s.current(g).await.unwrap().ntop.test_summary(!remote),
+                                "check":check,"checked":checked,"build":request,"built":built})
+                        );
+                    }
+                }
+            }
+            let delivered = fs::read_dir(&target)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name().to_string_lossy().starts_with("nTop-")
+                        && !e.path().join("prior.txt").exists()
+                })
+                .count();
+            assert_eq!(delivered, count);
+            eprintln!("P2A {mode} {fault}: {delivered} delivered");
+        }
+        s.stop(Duration::from_secs(8)).await;
+        server.stdin.take();
+        assert!(server.wait().unwrap().success());
+        let jobs = fs::read_dir(dir.join("bridge"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().join("input.json").is_file())
+            .count();
+        assert_eq!(jobs, 8);
+        let scan=Command::new(std::env::var_os("TM1_PYTHON").unwrap()).args(["-B","-c","import runpy,sys,pathlib;scan=runpy.run_path(sys.argv[1])['check_private'];scan(pathlib.Path(sys.argv[2]));scan(pathlib.Path(sys.argv[3]))"])
+            .arg(root.join("tests/python/worker/test_ntop_build.py")).arg(&paths().root).arg(&target).status().unwrap();
+        assert!(scan.success());
+    }
+
     #[tokio::test]
     #[ignore = "requires a configured Python interpreter and published native libraries"]
     async fn study_real_worker_phase_publication() {
@@ -1240,6 +1843,43 @@ mod tests {
         s.stop(Duration::from_secs(4)).await;
     }
 
+    #[test]
+    fn settled_status_releases_only_the_observed_non_publisher() {
+        let s = Session::default();
+        for (kind, state) in [
+            ("ntop_check", "completed"),
+            ("ntop_build", "failed"),
+            ("ntop_build", "cancelled"),
+        ] {
+            let req = json!({"request_id":crate::workspace::uuid().unwrap(),"task":{"kind":kind}});
+            let mut lease = Lease::new(7, &req).unwrap();
+            lease.job = Some(crate::workspace::uuid().unwrap());
+            let snap = json!({"job":{"request_id":lease.request,"job_id":lease.job},"kind":kind,"settled":true,"state":state});
+            reserve(&s, &lease).unwrap();
+            s.sweep.recover_lock().retiring_study = true;
+            release_settled(&s, 7, Some(&lease), &snap);
+            s.sweep.recover_lock().retiring_study = false;
+            release_settled(&s, 8, Some(&lease), &snap);
+            let mut stale = snap.clone();
+            stale["job"]["job_id"] = json!(crate::workspace::uuid().unwrap());
+            release_settled(&s, 7, Some(&lease), &stale);
+            assert_eq!(s.sweep.recover_lock().study.as_ref(), Some(&lease));
+            release_settled(&s, 7, Some(&lease), &snap);
+            for generation in [7, 8] {
+                let mut next = Lease::new(generation, &req).unwrap();
+                next.job = lease.job.clone();
+                reserve(&s, &next).unwrap();
+                release_settled(&s, 7, Some(&lease), &snap);
+                next.publishing.set(()).unwrap();
+                let mut published = snap.clone();
+                published["state"] = json!("completed");
+                release_settled(&s, generation, Some(&next), &published);
+                assert_eq!(s.sweep.recover_lock().study.as_ref(), Some(&next));
+                release(&s, &next);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn expired_control_does_not_stop_a_replacement() {
         let session = Session::default();
@@ -1256,6 +1896,35 @@ mod tests {
         reserve(&session, &next).unwrap();
         retire(&session, &first).await;
         assert_eq!(session.sweep.lock().unwrap().study.as_ref(), Some(&next));
+    }
+
+    #[tokio::test]
+    async fn ntop_watchdog_owns_one_serial_and_one_deadline() {
+        let s = Session::default();
+        for step in 0..128 {
+            let request = json!({"request_id":crate::workspace::uuid().unwrap(),
+                "task":{"kind": if step % 2 == 0 {"ntop_check"} else {"ntop_build"}}});
+            let mut first = Lease::new(7, &request).unwrap();
+            first.job = Some(crate::workspace::uuid().unwrap());
+            let watchdog = first.clone();
+            reserve(&s, &first).unwrap();
+            let now = tokio::time::Instant::now();
+            let deadline = first.stop_deadline();
+            assert!(deadline >= now + Duration::from_secs(10));
+            assert!(watchdog.watchdog.set(()).is_ok());
+            assert!(first.watchdog.set(()).is_err());
+            assert_eq!(watchdog.stop_deadline(), deadline);
+            assert!(watchdog.can_cancel());
+            first.publishing.set(()).unwrap();
+            assert!(!watchdog.can_cancel());
+            release(&s, &first);
+            let replacement = Lease::new(7 + step % 2, &request).unwrap();
+            assert!(!watchdog.owns(&replacement));
+            reserve(&s, &replacement).unwrap();
+            retire(&s, &watchdog).await;
+            assert_eq!(s.sweep.recover_lock().study.as_ref(), Some(&replacement));
+            release(&s, &replacement);
+        }
     }
 
     #[test]
@@ -1291,5 +1960,1257 @@ mod tests {
         release(&session, &b);
         session.sweep.lock().unwrap().freeze_for_close();
         assert_eq!(reserve(&session, &a), Err("closing"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the repository Python and native libraries"]
+    async fn deferred_recovery_recovers_in_place_on_same_generation() {
+        use crate::workspace::{paths, uuid};
+        use std::fs;
+
+        let s = Session::default();
+        let req_dir = paths().v1.join("studies/_requests");
+        fs::create_dir_all(&req_dir).unwrap();
+        let rid = uuid().unwrap();
+        let jid = uuid().unwrap();
+        let ledger = req_dir.join(format!("{rid}.json"));
+        let raw = json!({
+            "format": "tm1.desktop-study/1",
+            "session_id": format!("{}-1", uuid().unwrap()),
+            "job": {"request_id": rid, "job_id": jid},
+            "kind": "preview",
+            "study_id": Value::Null,
+            "attempt_id": Value::Null,
+            "revision": Value::Null,
+            "intent": "0".repeat(64),
+            "state": "submitted",
+            "settled": false,
+            "seq": 1,
+            "last_seq": 1,
+            "cpu_limit": 1,
+            "actions": [],
+            "pause_requested": false,
+            "cancel_requested": false,
+            "error": Value::Null,
+            "progress": Value::Null,
+        });
+        fs::write(&ledger, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        // Hold an open read handle on Windows so Python can read the ledger while os.replace fails.
+        let held = fs::File::open(&ledger).unwrap();
+        let mut worker = Worker::start(&s.watch).await.unwrap();
+        let g = worker.generation;
+        recover(&s, &mut worker).await.unwrap();
+        assert!(worker.alive());
+        assert!(s.exports.recover_lock().deferred_recovery);
+        s.active_generation.store(g, Ordering::Release);
+        *s.worker.lock().await = Some(worker);
+
+        // While still locked: deferred recovery remains pending, caps reports recovering, admit is blocked.
+        {
+            let mut w = s.current(g).await.unwrap();
+            assert!(!try_complete_deferred_recovery(&s, &mut w).await.unwrap());
+            let caps = rpc(&mut w, "study.caps", &json!({"v":1,"op":"caps"}))
+                .await
+                .unwrap();
+            assert_eq!(caps["ok"], true, "{caps}");
+            assert_eq!(caps["data"]["owner"], "recovering", "{caps}");
+        }
+        let probe_req =
+            json!({"v":1,"op":"submit","request_id":uuid().unwrap(),"task":{"kind":"quick"}});
+        let mut probe_lease = Lease::new(g, &probe_req).unwrap();
+        let blocked = admit(&s, &mut probe_lease, &probe_req).await.unwrap();
+        assert_eq!(blocked["ok"], false);
+        assert_eq!(blocked["error"]["code"], "busy");
+
+        // Release the handle: in-place recovery completes on the SAME generation without restarting Worker.
+        drop(held);
+        {
+            let mut w = s.current(g).await.unwrap();
+            assert!(try_complete_deferred_recovery(&s, &mut w).await.unwrap());
+            assert_eq!(w.generation, g);
+            assert!(w.alive());
+            assert!(!s.exports.recover_lock().deferred_recovery);
+            let caps = rpc(&mut w, "study.caps", &json!({"v":1,"op":"caps"}))
+                .await
+                .unwrap();
+            assert_eq!(caps["ok"], true, "{caps}");
+            assert_eq!(caps["data"]["owner"], "idle", "{caps}");
+        }
+        s.stop(Duration::from_secs(6)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the repository Python and native libraries"]
+    async fn round5_drive_io_backoff_and_post_start_takeover() {
+        use crate::{
+            harness::actor::verify_deferred_approval_preserves_proposal,
+            ntop_build as nb,
+            workspace::{paths, uuid},
+        };
+        use std::{
+            fs,
+            io::{BufRead, BufReader},
+            os::windows::fs::OpenOptionsExt,
+            process::{Command, Stdio},
+        };
+
+        let lab = paths().root.parent().unwrap();
+        let dir = lab.join("ntop-fixture");
+        let target = lab.join("r5-target");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&target).unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("TM1_ROOT").unwrap());
+        let mut server = Command::new(std::env::var_os("TM1_PYTHON").unwrap())
+            .arg("-B")
+            .arg(root.join("tests/python/worker/test_ntop_build.py"))
+            .arg(&dir)
+            .env(
+                "PYTHONPATH",
+                std::env::join_paths([root.clone(), root.join("src")]).unwrap(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut origin = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut origin)
+            .unwrap();
+        let origin = origin.trim().to_string();
+        assert!(origin.starts_with("http://127.0.0.1:"));
+
+        let s = Session::default();
+        let mut w = Worker::start(&s.watch).await.unwrap();
+        let g1 = w.generation;
+        let mut req: Value = serde_json::from_str(include_str!(
+            "../../../tests/python/worker/fixtures/study_v1/continuous_hx_request.json"
+        ))
+        .unwrap();
+        w.preview_revision(
+            req["request"]["task"]["base"]["config"].clone(),
+            false,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        s.active_generation.store(g1, Ordering::Release);
+        *s.worker.lock().await = Some(w);
+        let snap = run(&s, g1, req["request"]["task"].take(), None).await;
+        let pick = {
+            let mut w = s.current(g1).await.unwrap();
+            let view = rpc(
+                &mut w,
+                "study.open",
+                &json!({"v":1,"op":"open","study_id":snap["study_id"],"revision":snap["revision"],"limit":2,"attempt_id":null,"cursor":null}),
+            )
+            .await
+            .unwrap();
+            let detail = rpc(
+                &mut w,
+                "study.detail",
+                &json!({"v":1,"op":"detail","key":view["data"]["rows"]["items"][0]["key"]}),
+            )
+            .await
+            .unwrap();
+            detail["data"]["choices"][0]["pick"].clone()
+        };
+        let profile = s
+            .current(g1)
+            .await
+            .unwrap()
+            .ntop
+            .mock_profile(&dir, Some(origin.clone()));
+
+        // Helper to prepare a checked remote phase_ntop request.
+        async fn make_build_req(
+            s: &Session,
+            g: u32,
+            pick: &Value,
+            profile: &str,
+        ) -> (String, Value) {
+            let preview = run(
+                s,
+                g,
+                json!({"kind":"preview","source":{"kind":"candidate","pick":pick},
+                    "sample":{"counts":[2,2,2],"route":"phase_v2","sampling":"boundaries"}}),
+                None,
+            )
+            .await;
+            let p = &preview["result"]["value"];
+            let check = json!({"v":1,"request_id":uuid().unwrap(),"mode":"remote","profile_id":profile,
+                "target":{"stage":"phase_ntop"},"preview_token":p["preview_token"],"plan_sha256":p["plan_sha256"]});
+            let checked = notebook_run(s, nb::submit(check.clone(), "ntop_check"), None, "").await;
+            assert_eq!(checked["state"], "completed", "{checked}");
+            let ticket = &checked["result"]["value"];
+            let rid = uuid().unwrap();
+            let mut build_req = check;
+            build_req["request_id"] = json!(rid);
+            build_req["check_id"] = ticket["check_id"].clone();
+            build_req["execution_sha256"] = ticket["execution_sha256"].clone();
+            build_req["confirmed_warning_sha256"] = p["warning_sha256"].clone();
+            build_req["confirmed_transfer_sha256"] = ticket["transfer_sha256"].clone();
+            (rid, nb::submit(build_req, "ntop_build"))
+        }
+
+        // --- Part 1 (V4-01-R5): concurrent drive() survives >= 5 consecutive study.io polls ---
+        let (rid1, submit_req1) = make_build_req(&s, g1, &pick, &profile).await;
+        fs::write(dir.join("pause-audit"), []).unwrap();
+        let mut lease1 = Lease::new(g1, &submit_req1).unwrap();
+        let accepted1 = admit(&s, &mut lease1, &submit_req1).await.unwrap();
+        assert_eq!(accepted1["ok"], true, "{accepted1}");
+        let job1 = accepted1["data"]["job"].clone();
+        let dest1 = ntop_save::destination(target.clone()).unwrap();
+        let ledger1 = paths().v1.join(format!("studies/_requests/{rid1}.json"));
+        let hold_and_release = async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while !dir.join("audit-ready").exists() {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&ledger1)
+                .unwrap();
+            fs::write(dir.join("audit-release"), []).unwrap();
+            // Hold across >= 5 real Rust drive() status polls (350ms + 5*500ms > 2.8s).
+            let mut io_seen = 0;
+            let hold_until = tokio::time::Instant::now() + Duration::from_millis(2900);
+            while tokio::time::Instant::now() < hold_until {
+                {
+                    let mut w = s.current(g1).await.unwrap();
+                    let st = rpc(
+                        &mut w,
+                        "study.status",
+                        &json!({"v":1,"op":"status","job":job1}),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(st["ok"], false, "{st}");
+                    assert_eq!(st["error"]["code"], "io", "{st}");
+                    io_seen += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            }
+            assert!(io_seen >= 5, "expected >= 5 io observations, got {io_seen}");
+            drop(held);
+        };
+        let (drive_res, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                drive(&s, &lease1, job1.clone(), Some(dest1))
+            ),
+            hold_and_release
+        );
+        drive_res.unwrap().unwrap();
+        release(&s, &lease1);
+        for m in ["pause-audit", "audit-ready", "audit-release"] {
+            let _ = fs::remove_file(dir.join(m));
+        }
+        {
+            let mut w = s.current(g1).await.unwrap();
+            assert_eq!(w.generation, g1);
+            assert!(w.alive());
+            let st = rpc(
+                &mut w,
+                "study.status",
+                &json!({"v":1,"op":"status","job":job1}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(st["data"]["state"], "completed", "{st}");
+            assert_eq!(st["data"]["build_ack"]["outcome"], "published", "{st}");
+            let caps = rpc(&mut w, "study.caps", &json!({"v":1,"op":"caps"}))
+                .await
+                .unwrap();
+            assert_eq!(caps["data"]["owner"], "idle", "{caps}");
+        }
+        let delivered = fs::read_dir(&target).unwrap().count();
+        assert_eq!(delivered, 1);
+        let bridge_jobs = fs::read_dir(dir.join("bridge"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().join("input.json").is_file())
+            .count();
+        assert_eq!(bridge_jobs, 1);
+
+        // --- Part 2 (V4-09-R5): post-Worker::start ledger lock with & without old lease + open('rb') ---
+        for (with_old_lease, readable_only) in [(true, false), (false, false), (true, true)] {
+            let g_cur = s.active_generation.load(Ordering::Acquire);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let detail = rpc(
+                        &mut *s.current(g_cur).await.unwrap(),
+                        "study.detail",
+                        &json!({"v":1,"op":"detail","key":pick["key"]}),
+                    )
+                    .await
+                    .unwrap();
+                    if detail["ok"] == true {
+                        break;
+                    }
+                    assert_eq!(detail["error"]["code"], "not_ready", "{detail}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let profile_cur = s
+                .current(g_cur)
+                .await
+                .unwrap()
+                .ntop
+                .mock_profile(&dir, Some(origin.clone()));
+            let (rid_p, submit_p) = make_build_req(&s, g_cur, &pick, &profile_cur).await;
+            let mut lease_p = Lease::new(g_cur, &submit_p).unwrap();
+            let acc_p = admit(&s, &mut lease_p, &submit_p).await.unwrap();
+            let job_p = acc_p["data"]["job"].clone();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let mut w = s.current(g_cur).await.unwrap();
+                let st = rpc(
+                    &mut w,
+                    "study.status",
+                    &json!({"v":1,"op":"status","job":job_p}),
+                )
+                .await
+                .unwrap();
+                if st["data"]["state"] == "publishing" {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{st}");
+                drop(w);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            // Simulate disconnect before publication started (no target written).
+            s.current(g_cur)
+                .await
+                .unwrap()
+                .confirm_exit()
+                .await
+                .unwrap();
+            s.worker.lock().await.take();
+            if !with_old_lease {
+                release(&s, &lease_p);
+            }
+            // Start next Worker FIRST so initial reconcile() succeeds and sees active publishing.
+            let mut next = Worker::start(&s.watch).await.unwrap();
+            let g_next = next.generation;
+            let ledger_p = paths().v1.join(format!("studies/_requests/{rid_p}.json"));
+            // Lock AFTER Worker::start completes, BEFORE study::recover calls caps/ack.
+            let held = if readable_only {
+                fs::File::open(&ledger_p).unwrap()
+            } else {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&ledger_p)
+                    .unwrap()
+            };
+            recover(&s, &mut next).await.unwrap();
+            assert!(next.alive());
+            assert!(s.exports.recover_lock().deferred_recovery);
+            if with_old_lease {
+                assert_eq!(s.sweep.recover_lock().study.as_ref(), Some(&lease_p));
+            }
+            s.active_generation.store(g_next, Ordering::Release);
+            *s.worker.lock().await = Some(next);
+
+            // While locked: deferred recovery stays pending, admit is rejected with busy.
+            {
+                let mut w = s.current(g_next).await.unwrap();
+                assert!(!try_complete_deferred_recovery(&s, &mut w).await.unwrap());
+            }
+            let probe =
+                json!({"v":1,"op":"submit","request_id":uuid().unwrap(),"task":{"kind":"quick"}});
+            let mut probe_lease = Lease::new(g_next, &probe).unwrap();
+            assert_eq!(
+                admit(&s, &mut probe_lease, &probe).await.unwrap()["error"]["code"],
+                "busy"
+            );
+
+            // Release lock: SAME generation reconciles publishing, persists ack, and clears old lease.
+            drop(held);
+            {
+                let mut w = s.current(g_next).await.unwrap();
+                assert!(try_complete_deferred_recovery(&s, &mut w).await.unwrap());
+                assert_eq!(w.generation, g_next);
+                assert!(!s.exports.recover_lock().deferred_recovery);
+                assert!(s.sweep.recover_lock().study.is_none());
+                let caps = rpc(&mut w, "study.caps", &json!({"v":1,"op":"caps"}))
+                    .await
+                    .unwrap();
+                assert_eq!(caps["data"]["owner"], "idle", "{caps}");
+                let st = rpc(
+                    &mut w,
+                    "study.status",
+                    &json!({"v":1,"op":"status","job":job_p}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(st["data"]["settled"], true, "{st}");
+                assert_eq!(st["data"]["build_ack"]["outcome"], "unknown", "{st}");
+            }
+        }
+
+        // --- Part 3 (V4-11): approve_single preserves unconsumed proposal during deferred recovery ---
+        for with_old_lease in [false, true] {
+            let g_cur = s.active_generation.load(Ordering::Acquire);
+            s.current(g_cur)
+                .await
+                .unwrap()
+                .confirm_exit()
+                .await
+                .unwrap();
+            s.worker.lock().await.take();
+            let req_dir = paths().v1.join("studies/_requests");
+            let prev_rid = uuid().unwrap();
+            let prev_jid = uuid().unwrap();
+            let prev_ledger = req_dir.join(format!("{prev_rid}.json"));
+            fs::write(
+                &prev_ledger,
+                serde_json::to_vec(&json!({
+                    "format": "tm1.desktop-study/1",
+                    "session_id": format!("{}-1", uuid().unwrap()),
+                    "job": {"request_id": prev_rid, "job_id": prev_jid},
+                    "kind": "preview",
+                    "study_id": Value::Null, "attempt_id": Value::Null, "revision": Value::Null,
+                    "intent": "0".repeat(64), "state": "submitted", "settled": false,
+                    "seq": 1, "last_seq": 1, "cpu_limit": 1, "actions": [],
+                    "pause_requested": false, "cancel_requested": false,
+                    "error": Value::Null, "progress": Value::Null,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let old_lease = if with_old_lease {
+                let q = json!({"request_id":uuid().unwrap(),"task":{"kind":"quick"}});
+                let l = Lease::new(g_cur, &q).unwrap();
+                reserve(&s, &l).unwrap();
+                Some(l)
+            } else {
+                None
+            };
+            let held = fs::File::open(&prev_ledger).unwrap();
+            let mut next = Worker::start(&s.watch).await.unwrap();
+            let g_next = next.generation;
+            recover(&s, &mut next).await.unwrap();
+            assert!(s.exports.recover_lock().deferred_recovery);
+            s.active_generation.store(g_next, Ordering::Release);
+            *s.worker.lock().await = Some(next);
+
+            let threads_root = paths().v1.join(format!("r5-threads-{with_old_lease}"));
+            verify_deferred_approval_preserves_proposal(
+                &s,
+                g_next,
+                &threads_root,
+                held,
+                old_lease.as_ref(),
+            )
+            .await;
+            // Wait for the submitted air-2d run to settle before next iteration.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let mut w = s.current(g_next).await.unwrap();
+                let st = w.control("status", None).await.unwrap();
+                if st["state"] == "completed" || st["state"] == "failed" {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{st}");
+                drop(w);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
+
+        s.stop(Duration::from_secs(8)).await;
+        server.stdin.take();
+        assert!(server.wait().unwrap().success());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the repository Python and native libraries"]
+    async fn round6_confirm_io_pending_and_export_recovery() {
+        use crate::{
+            ntop_build as nb,
+            workspace::{paths, uuid},
+        };
+        use std::{
+            fs,
+            io::{BufRead, BufReader},
+            os::windows::fs::OpenOptionsExt,
+            process::{Command, Stdio},
+        };
+
+        let lab = paths().root.parent().unwrap();
+        let dir = lab.join("ntop-fixture");
+        let target_a = lab.join("r6-target-a");
+        let target_a2 = lab.join("r6-target-a2");
+        let target_b = lab.join("r6-target-b");
+        let target_c = lab.join("r6-target-c");
+        let target_e2 = lab.join("r6-export-2");
+        for d in [
+            &dir, &target_a, &target_a2, &target_b, &target_c, &target_e2,
+        ] {
+            fs::create_dir(d).unwrap();
+        }
+        let root = std::path::PathBuf::from(std::env::var_os("TM1_ROOT").unwrap());
+        let mut server = Command::new(std::env::var_os("TM1_PYTHON").unwrap())
+            .arg("-B")
+            .arg(root.join("tests/python/worker/test_ntop_build.py"))
+            .arg(&dir)
+            .env(
+                "PYTHONPATH",
+                std::env::join_paths([root.clone(), root.join("src")]).unwrap(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut origin = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut origin)
+            .unwrap();
+        let origin = origin.trim().to_string();
+        assert!(origin.starts_with("http://127.0.0.1:"));
+
+        let s = Session::default();
+        let mut w = Worker::start(&s.watch).await.unwrap();
+        let g1 = w.generation;
+        let mut req: Value = serde_json::from_str(include_str!(
+            "../../../tests/python/worker/fixtures/study_v1/continuous_hx_request.json"
+        ))
+        .unwrap();
+        w.preview_revision(
+            req["request"]["task"]["base"]["config"].clone(),
+            false,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        s.active_generation.store(g1, Ordering::Release);
+        *s.worker.lock().await = Some(w);
+        let snap = run(&s, g1, req["request"]["task"].take(), None).await;
+        let pick = {
+            let mut w = s.current(g1).await.unwrap();
+            let view = rpc(
+                &mut w,
+                "study.open",
+                &json!({"v":1,"op":"open","study_id":snap["study_id"],"revision":snap["revision"],"limit":2,"attempt_id":null,"cursor":null}),
+            )
+            .await
+            .unwrap();
+            let detail = rpc(
+                &mut w,
+                "study.detail",
+                &json!({"v":1,"op":"detail","key":view["data"]["rows"]["items"][0]["key"]}),
+            )
+            .await
+            .unwrap();
+            detail["data"]["choices"][0]["pick"].clone()
+        };
+
+        async fn wait_detail(s: &Session, g: u32, pick: &Value) {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let detail = rpc(
+                        &mut *s.current(g).await.unwrap(),
+                        "study.detail",
+                        &json!({"v":1,"op":"detail","key":pick["key"]}),
+                    )
+                    .await
+                    .unwrap();
+                    if detail["ok"] == true {
+                        break;
+                    }
+                    assert_eq!(detail["error"]["code"], "not_ready", "{detail}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        async fn make_build_req(
+            s: &Session,
+            g: u32,
+            pick: &Value,
+            dir: &std::path::Path,
+            origin: &str,
+        ) -> (String, Value) {
+            let profile = s
+                .current(g)
+                .await
+                .unwrap()
+                .ntop
+                .mock_profile(dir, Some(origin.into()));
+            let preview = run(
+                s,
+                g,
+                json!({"kind":"preview","source":{"kind":"candidate","pick":pick},
+                    "sample":{"counts":[2,2,2],"route":"phase_v2","sampling":"boundaries"}}),
+                None,
+            )
+            .await;
+            let p = &preview["result"]["value"];
+            let check = json!({"v":1,"request_id":uuid().unwrap(),"mode":"remote","profile_id":profile,
+                "target":{"stage":"phase_ntop"},"preview_token":p["preview_token"],"plan_sha256":p["plan_sha256"]});
+            let checked = notebook_run(s, nb::submit(check.clone(), "ntop_check"), None, "").await;
+            assert_eq!(checked["state"], "completed", "{checked}");
+            let ticket = &checked["result"]["value"];
+            let rid = uuid().unwrap();
+            let mut build_req = check;
+            build_req["request_id"] = json!(rid);
+            build_req["check_id"] = ticket["check_id"].clone();
+            build_req["execution_sha256"] = ticket["execution_sha256"].clone();
+            build_req["confirmed_warning_sha256"] = p["warning_sha256"].clone();
+            build_req["confirmed_transfer_sha256"] = ticket["transfer_sha256"].clone();
+            (rid, nb::submit(build_req, "ntop_build"))
+        }
+
+        let bridge_count = || {
+            fs::read_dir(dir.join("bridge"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().join("input.json").is_file())
+                .count()
+        };
+
+        // --- Case A (V4-01-R6): dual lock (model.ntop share=0 + ledger share=3) during live publish ---
+        let (rid_a, req_a) = make_build_req(&s, g1, &pick, &dir, &origin).await;
+        let mut lease_a = Lease::new(g1, &req_a).unwrap();
+        let acc_a = admit(&s, &mut lease_a, &req_a).await.unwrap();
+        let job_a = acc_a["data"]["job"].clone();
+        let sid_a = s.current(g1).await.unwrap().study_session().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut w = s.current(g1).await.unwrap();
+            let st = rpc(
+                &mut w,
+                "study.status",
+                &json!({"v":1,"op":"status","job":job_a}),
+            )
+            .await
+            .unwrap();
+            if st["data"]["state"] == "publishing" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{st}");
+            drop(w);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let src_model = paths()
+            .v1
+            .join(format!("tmp/{sid_a}/{rid_a}/out/model.ntop"));
+        let ledger_a = paths().v1.join(format!("studies/_requests/{rid_a}.json"));
+        let held_src = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&src_model)
+            .unwrap();
+        let held_ledger = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&ledger_a)
+            .unwrap();
+        let dest_a = ntop_save::destination(target_a.clone()).unwrap();
+        let (drive_a, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                drive(&s, &lease_a, job_a.clone(), Some(dest_a))
+            ),
+            async move {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                drop(held_src);
+                drop(held_ledger);
+            }
+        );
+        drive_a.unwrap().unwrap();
+        release(&s, &lease_a);
+        assert_eq!(fs::read_dir(&target_a).unwrap().count(), 0);
+        {
+            let mut w = s.current(g1).await.unwrap();
+            assert_eq!(w.generation, g1);
+            let st = rpc(
+                &mut w,
+                "study.status",
+                &json!({"v":1,"op":"status","job":job_a}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(st["data"]["state"], "failed", "{st}");
+            assert_eq!(st["data"]["build_ack"]["outcome"], "aborted", "{st}");
+            let info = rpc(
+                &mut w,
+                "study.ntop_recover",
+                &json!({"v":1,"action":"inspect","request_id":rid_a}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(info["data"]["pending"], true, "{info}");
+            assert_eq!(info["data"]["code"], "download_pending", "{info}");
+            drop(w);
+            let fetch = nb::recovery_request(
+                &info["data"],
+                json!({"v":1,"action":"fetch","request_id":rid_a}),
+            )
+            .unwrap();
+            let saved = notebook_run(&s, fetch, Some(&target_a2), "").await;
+            assert_eq!(saved["state"], "completed", "{saved}");
+        }
+        assert_eq!(fs::read_dir(&target_a2).unwrap().count(), 1);
+        assert_eq!(bridge_count(), 1);
+
+        // --- Case B (V4-01-R6): ledger-only share=3 during live publish -> same gen single delivery ---
+        let (rid_b, req_b) = make_build_req(&s, g1, &pick, &dir, &origin).await;
+        let mut lease_b = Lease::new(g1, &req_b).unwrap();
+        let acc_b = admit(&s, &mut lease_b, &req_b).await.unwrap();
+        let job_b = acc_b["data"]["job"].clone();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut w = s.current(g1).await.unwrap();
+            let st = rpc(
+                &mut w,
+                "study.status",
+                &json!({"v":1,"op":"status","job":job_b}),
+            )
+            .await
+            .unwrap();
+            if st["data"]["state"] == "publishing" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{st}");
+            drop(w);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let ledger_b = paths().v1.join(format!("studies/_requests/{rid_b}.json"));
+        let held_b = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&ledger_b)
+            .unwrap();
+        let dest_b = ntop_save::destination(target_b.clone()).unwrap();
+        let (drive_b, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                drive(&s, &lease_b, job_b.clone(), Some(dest_b))
+            ),
+            async move {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                drop(held_b);
+            }
+        );
+        drive_b.unwrap().unwrap();
+        release(&s, &lease_b);
+        assert_eq!(fs::read_dir(&target_b).unwrap().count(), 1);
+        {
+            let mut w = s.current(g1).await.unwrap();
+            assert_eq!(w.generation, g1);
+            let st = rpc(
+                &mut w,
+                "study.status",
+                &json!({"v":1,"op":"status","job":job_b}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(st["data"]["state"], "completed", "{st}");
+            assert_eq!(st["data"]["build_ack"]["outcome"], "published", "{st}");
+        }
+        assert_eq!(bridge_count(), 2);
+
+        // --- Case C (V4-01-R6): cross-gen reconnect with valid pending=aborted & conflict hard-reject ---
+        let (rid_c, req_c) = make_build_req(&s, g1, &pick, &dir, &origin).await;
+        let mut lease_c = Lease::new(g1, &req_c).unwrap();
+        let acc_c = admit(&s, &mut lease_c, &req_c).await.unwrap();
+        let job_c = acc_c["data"]["job"].clone();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let pub_c = loop {
+            let mut w = s.current(g1).await.unwrap();
+            let st = rpc(
+                &mut w,
+                "study.status",
+                &json!({"v":1,"op":"status","job":job_c}),
+            )
+            .await
+            .unwrap();
+            if st["data"]["state"] == "publishing" {
+                break st["data"].clone();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{st}");
+            drop(w);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        };
+        let jdir_c = paths().v1.join(format!("studies/_exports/{rid_c}"));
+        fs::create_dir_all(&jdir_c).unwrap();
+        nb::test_set_pending_aborted(&s, lease_c.clone(), pub_c);
+        s.current(g1).await.unwrap().confirm_exit().await.unwrap();
+        s.worker.lock().await.take();
+
+        // Conflicting evidence control: renaming.json present -> recover MUST fail closed.
+        let conflict_file = jdir_c.join("renaming.json");
+        fs::write(&conflict_file, b"[1,2,3]").unwrap();
+        let mut next_bad = Worker::start(&s.watch).await.unwrap();
+        assert!(recover(&s, &mut next_bad).await.is_err());
+        next_bad.confirm_exit().await.unwrap();
+        fs::remove_file(&conflict_file).unwrap();
+
+        // Clean empty journal with matching pending=aborted -> preserves aborted & allows fetch!
+        let mut next_c = Worker::start(&s.watch).await.unwrap();
+        let g2 = next_c.generation;
+        recover(&s, &mut next_c).await.unwrap();
+        assert!(!s.exports.recover_lock().deferred_recovery);
+        assert!(s.sweep.recover_lock().study.is_none());
+        next_c.ntop.mock_profile(&dir, Some(origin.clone()));
+        s.active_generation.store(g2, Ordering::Release);
+        *s.worker.lock().await = Some(next_c);
+        {
+            let mut w = s.current(g2).await.unwrap();
+            let info = rpc(
+                &mut w,
+                "study.ntop_recover",
+                &json!({"v":1,"action":"inspect","request_id":rid_c}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(info["data"]["pending"], true, "{info}");
+            assert_eq!(info["data"]["code"], "download_pending", "{info}");
+            assert_eq!(info["data"]["ack"]["outcome"], "aborted", "{info}");
+            drop(w);
+            let fetch = nb::recovery_request(
+                &info["data"],
+                json!({"v":1,"action":"fetch","request_id":rid_c}),
+            )
+            .unwrap();
+            let saved = notebook_run(&s, fetch, Some(&target_c), "").await;
+            assert_eq!(saved["state"], "completed", "{saved}");
+        }
+        assert_eq!(fs::read_dir(&target_c).unwrap().count(), 1);
+        assert_eq!(bridge_count(), 3);
+
+        // --- Case D (V4-12): regular 14-file export recovery with & without pending under share=3 ---
+        for with_pending in [false, true] {
+            let g_cur = s.active_generation.load(Ordering::Acquire);
+            wait_detail(&s, g_cur, &pick).await;
+            let preview = run(
+                &s,
+                g_cur,
+                json!({"kind":"preview","source":{"kind":"candidate","pick":pick},
+                    "sample":{"counts":[2,2,2],"route":"phase_v2","sampling":"boundaries"}}),
+                None,
+            )
+            .await;
+            let p = &preview["result"]["value"];
+            let exp_rid = uuid().unwrap();
+            let exp_req = json!({"v":1,"op":"submit","request_id":exp_rid,
+                "task":{"kind":"export","plan_sha256":p["plan_sha256"],"preview_token":p["preview_token"],
+                    "confirmed_warning_sha256":p["warning_sha256"]}});
+            let mut lease_e = Lease::new(g_cur, &exp_req).unwrap();
+            let acc_e = admit(&s, &mut lease_e, &exp_req).await.unwrap();
+            let job_e = acc_e["data"]["job"].clone();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let mut w = s.current(g_cur).await.unwrap();
+                let st = rpc(
+                    &mut w,
+                    "study.status",
+                    &json!({"v":1,"op":"status","job":job_e}),
+                )
+                .await
+                .unwrap();
+                if st["data"]["state"] == "publishing" {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{st}");
+                drop(w);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            let ledger_e = paths().v1.join(format!("studies/_requests/{exp_rid}.json"));
+            let held_e = if with_pending {
+                let h = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(3)
+                    .open(&ledger_e)
+                    .unwrap();
+                let dest_e = ntop_save::destination(target_e2.clone()).unwrap();
+                let dr = drive(&s, &lease_e, job_e.clone(), Some(dest_e)).await;
+                assert!(dr.is_err());
+                assert_eq!(fs::read_dir(&target_e2).unwrap().count(), 1);
+                h
+            } else {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(3)
+                    .open(&ledger_e)
+                    .unwrap()
+            };
+            s.current(g_cur)
+                .await
+                .unwrap()
+                .confirm_exit()
+                .await
+                .unwrap();
+            s.worker.lock().await.take();
+
+            let mut next_e = Worker::start(&s.watch).await.unwrap();
+            let g_next = next_e.generation;
+            // Must NOT kill Worker when export confirm hits study.io during recover!
+            recover(&s, &mut next_e).await.unwrap();
+            assert!(next_e.alive());
+            assert!(s.exports.recover_lock().deferred_recovery);
+            assert_eq!(s.sweep.recover_lock().study.as_ref(), Some(&lease_e));
+            s.active_generation.store(g_next, Ordering::Release);
+            *s.worker.lock().await = Some(next_e);
+
+            // Survive > 4 deferred recovery polls while locked; admit stays busy.
+            for _ in 0..5 {
+                let mut w = s.current(g_next).await.unwrap();
+                assert!(!try_complete_deferred_recovery(&s, &mut w).await.unwrap());
+                assert!(w.alive());
+            }
+            let probe =
+                json!({"v":1,"op":"submit","request_id":uuid().unwrap(),"task":{"kind":"quick"}});
+            let mut probe_lease = Lease::new(g_next, &probe).unwrap();
+            assert_eq!(
+                admit(&s, &mut probe_lease, &probe).await.unwrap()["error"]["code"],
+                "busy"
+            );
+
+            // Unlock: SAME generation verifies & confirms once, releases old lease, no duplicate folder.
+            drop(held_e);
+            {
+                let mut w = s.current(g_next).await.unwrap();
+                assert!(try_complete_deferred_recovery(&s, &mut w).await.unwrap());
+                assert_eq!(w.generation, g_next);
+                assert!(w.alive());
+                assert!(!s.exports.recover_lock().deferred_recovery);
+                assert!(s.sweep.recover_lock().study.is_none());
+                let st = rpc(
+                    &mut w,
+                    "study.status",
+                    &json!({"v":1,"op":"status","job":job_e}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(st["data"]["settled"], true, "{st}");
+                assert_eq!(
+                    st["data"]["state"],
+                    if with_pending { "completed" } else { "failed" },
+                    "{st}"
+                );
+            }
+            if with_pending {
+                assert_eq!(fs::read_dir(&target_e2).unwrap().count(), 1);
+            }
+        }
+
+        s.stop(Duration::from_secs(8)).await;
+        server.stdin.take();
+        assert!(server.wait().unwrap().success());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the repository Python and native libraries"]
+    async fn round7_pending_unknown_upgraded_to_published_lost_reply() {
+        use crate::{
+            ntop_build as nb,
+            workspace::{paths, uuid},
+        };
+        use std::{
+            fs,
+            io::{BufRead, BufReader},
+            os::windows::fs::OpenOptionsExt,
+            process::{Command, Stdio},
+        };
+
+        let lab = paths().root.parent().unwrap();
+        let dir = lab.join("ntop-fixture");
+        let target1 = lab.join("r7-target-1");
+        let target2 = lab.join("r7-target-2");
+        let target3 = lab.join("r7-target-3");
+        for d in [&dir, &target1, &target2, &target3] {
+            fs::create_dir(d).unwrap();
+        }
+        let root = std::path::PathBuf::from(std::env::var_os("TM1_ROOT").unwrap());
+        let mut server = Command::new(std::env::var_os("TM1_PYTHON").unwrap())
+            .arg("-B")
+            .arg(root.join("tests/python/worker/test_ntop_build.py"))
+            .arg(&dir)
+            .env(
+                "PYTHONPATH",
+                std::env::join_paths([root.clone(), root.join("src")]).unwrap(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut origin = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut origin)
+            .unwrap();
+        let origin = origin.trim().to_string();
+        assert!(origin.starts_with("http://127.0.0.1:"));
+
+        let s = Session::default();
+        let mut w = Worker::start(&s.watch).await.unwrap();
+        let g0 = w.generation;
+        let mut req: Value = serde_json::from_str(include_str!(
+            "../../../tests/python/worker/fixtures/study_v1/continuous_hx_request.json"
+        ))
+        .unwrap();
+        w.preview_revision(
+            req["request"]["task"]["base"]["config"].clone(),
+            false,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        s.active_generation.store(g0, Ordering::Release);
+        *s.worker.lock().await = Some(w);
+        let snap = run(&s, g0, req["request"]["task"].take(), None).await;
+        let pick = {
+            let mut w = s.current(g0).await.unwrap();
+            let view = rpc(
+                &mut w,
+                "study.open",
+                &json!({"v":1,"op":"open","study_id":snap["study_id"],"revision":snap["revision"],"limit":2,"attempt_id":null,"cursor":null}),
+            )
+            .await
+            .unwrap();
+            let detail = rpc(
+                &mut w,
+                "study.detail",
+                &json!({"v":1,"op":"detail","key":view["data"]["rows"]["items"][0]["key"]}),
+            )
+            .await
+            .unwrap();
+            detail["data"]["choices"][0]["pick"].clone()
+        };
+
+        let bridge_count = || {
+            fs::read_dir(dir.join("bridge"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().join("input.json").is_file())
+                .count()
+        };
+
+        // Helper: trigger real post-rename unknown + ledger share=3 lock + Gen1 disconnect -> pending=unknown on Gen1.
+        async fn stage_real_pending_unknown(
+            s: &Session,
+            pick: &Value,
+            dir: &std::path::Path,
+            origin: &str,
+            target: &std::path::Path,
+        ) -> (String, Value, Lease) {
+            let g = s.active_generation.load(Ordering::Acquire);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let detail = rpc(
+                        &mut *s.current(g).await.unwrap(),
+                        "study.detail",
+                        &json!({"v":1,"op":"detail","key":pick["key"]}),
+                    )
+                    .await
+                    .unwrap();
+                    if detail["ok"] == true {
+                        break;
+                    }
+                    assert_eq!(detail["error"]["code"], "not_ready", "{detail}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let profile = s
+                .current(g)
+                .await
+                .unwrap()
+                .ntop
+                .mock_profile(dir, Some(origin.into()));
+            let preview = run(
+                s,
+                g,
+                json!({"kind":"preview","source":{"kind":"candidate","pick":pick},
+                    "sample":{"counts":[2,2,2],"route":"phase_v2","sampling":"boundaries"}}),
+                None,
+            )
+            .await;
+            let p = &preview["result"]["value"];
+            let check = json!({"v":1,"request_id":uuid().unwrap(),"mode":"remote","profile_id":profile,
+                "target":{"stage":"phase_ntop"},"preview_token":p["preview_token"],"plan_sha256":p["plan_sha256"]});
+            let checked = notebook_run(s, nb::submit(check.clone(), "ntop_check"), None, "").await;
+            assert_eq!(checked["state"], "completed", "{checked}");
+            let ticket = &checked["result"]["value"];
+            let rid = uuid().unwrap();
+            let mut build_req = check;
+            build_req["request_id"] = json!(rid);
+            build_req["check_id"] = ticket["check_id"].clone();
+            build_req["execution_sha256"] = ticket["execution_sha256"].clone();
+            build_req["confirmed_warning_sha256"] = p["warning_sha256"].clone();
+            build_req["confirmed_transfer_sha256"] = ticket["transfer_sha256"].clone();
+            let submit_req = nb::submit(build_req, "ntop_build");
+            let mut lease = Lease::new(g, &submit_req).unwrap();
+            let acc = admit(s, &mut lease, &submit_req).await.unwrap();
+            let job = acc["data"]["job"].clone();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let mut w = s.current(g).await.unwrap();
+                let st = rpc(
+                    &mut w,
+                    "study.status",
+                    &json!({"v":1,"op":"status","job":job}),
+                )
+                .await
+                .unwrap();
+                if st["data"]["state"] == "publishing" {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{st}");
+                drop(w);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            let ledger = paths().v1.join(format!("studies/_requests/{rid}.json"));
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(&ledger)
+                .unwrap();
+            let dest = ntop_save::destination(target.to_path_buf()).unwrap();
+            *nb::FAULT.recover_lock() = "unknown";
+            let (dr, ()) = tokio::join!(drive(s, &lease, job.clone(), Some(dest)), async {
+                let wait_dl = tokio::time::Instant::now() + Duration::from_secs(20);
+                while fs::read_dir(target).unwrap().count() == 0 {
+                    assert!(tokio::time::Instant::now() < wait_dl);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                s.current(g).await.unwrap().confirm_exit().await.unwrap();
+            });
+            assert!(dr.is_err());
+            s.worker.lock().await.take();
+            drop(held);
+            (rid, job, lease)
+        }
+
+        // Case 1: pending=unknown -> Gen2 upgrades to published + lost_ack -> Gen3 recovers cleanly!
+        let (_rid1, job1, lease1) =
+            stage_real_pending_unknown(&s, &pick, &dir, &origin, &target1).await;
+        *nb::FAULT.recover_lock() = "lost_ack";
+        let mut w2 = Worker::start(&s.watch).await.unwrap();
+        assert!(recover(&s, &mut w2).await.is_err());
+        w2.confirm_exit().await.unwrap();
+        assert_eq!(s.sweep.recover_lock().study.as_ref(), Some(&lease1));
+        // Gen3 starts on the SAME Session: must immediately confirm published and clear pending & lease!
+        let mut w3 = Worker::start(&s.watch).await.unwrap();
+        let g3 = w3.generation;
+        recover(&s, &mut w3).await.unwrap();
+        assert!(!s.exports.recover_lock().deferred_recovery);
+        assert!(s.sweep.recover_lock().study.is_none());
+        let st1 = rpc(
+            &mut w3,
+            "study.status",
+            &json!({"v":1,"op":"status","job":job1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st1["data"]["state"], "completed", "{st1}");
+        assert_eq!(st1["data"]["build_ack"]["outcome"], "published", "{st1}");
+        assert_eq!(fs::read_dir(&target1).unwrap().count(), 1);
+        assert_eq!(bridge_count(), 1);
+        s.active_generation.store(g3, Ordering::Release);
+        *s.worker.lock().await = Some(w3);
+
+        // Case 2: pending=unknown -> Gen2 hits io FIRST, then unlock + lost_ack -> Gen3 recovers cleanly!
+        let (rid2, job2, lease2) =
+            stage_real_pending_unknown(&s, &pick, &dir, &origin, &target2).await;
+        let ledger2 = paths().v1.join(format!("studies/_requests/{rid2}.json"));
+        let held2 = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&ledger2)
+            .unwrap();
+        let mut w4 = Worker::start(&s.watch).await.unwrap();
+        let g4 = w4.generation;
+        recover(&s, &mut w4).await.unwrap();
+        assert!(w4.alive());
+        assert!(s.exports.recover_lock().deferred_recovery);
+        assert_eq!(s.sweep.recover_lock().study.as_ref(), Some(&lease2));
+        s.active_generation.store(g4, Ordering::Release);
+        *s.worker.lock().await = Some(w4);
+        drop(held2);
+        // Now trigger lost_ack during deferred recovery completion on Gen4.
+        *nb::FAULT.recover_lock() = "lost_ack";
+        {
+            let mut w = s.current(g4).await.unwrap();
+            assert!(try_complete_deferred_recovery(&s, &mut w).await.is_err());
+            w.confirm_exit().await.unwrap();
+        }
+        s.worker.lock().await.take();
+        // Gen5 connects on the SAME Session: must immediately succeed!
+        let mut w5 = Worker::start(&s.watch).await.unwrap();
+        let g5 = w5.generation;
+        recover(&s, &mut w5).await.unwrap();
+        assert!(!s.exports.recover_lock().deferred_recovery);
+        assert!(s.sweep.recover_lock().study.is_none());
+        let st2 = rpc(
+            &mut w5,
+            "study.status",
+            &json!({"v":1,"op":"status","job":job2}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st2["data"]["state"], "completed", "{st2}");
+        assert_eq!(st2["data"]["build_ack"]["outcome"], "published", "{st2}");
+        assert_eq!(fs::read_dir(&target2).unwrap().count(), 1);
+        assert_eq!(bridge_count(), 2);
+        s.active_generation.store(g5, Ordering::Release);
+        *s.worker.lock().await = Some(w5);
+
+        // Case 3 (negative tamper control): upgraded pending=published + io -> target tampered -> HARD REJECT!
+        let (rid3, _job3, _lease3) =
+            stage_real_pending_unknown(&s, &pick, &dir, &origin, &target3).await;
+        let ledger3 = paths().v1.join(format!("studies/_requests/{rid3}.json"));
+        let held3 = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&ledger3)
+            .unwrap();
+        let mut w6 = Worker::start(&s.watch).await.unwrap();
+        let g6 = w6.generation;
+        recover(&s, &mut w6).await.unwrap();
+        assert!(s.exports.recover_lock().deferred_recovery);
+        s.active_generation.store(g6, Ordering::Release);
+        *s.worker.lock().await = Some(w6);
+        // Tamper the delivered model.ntop while ack is deferred.
+        let delivered_dir = fs::read_dir(&target3)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let model_path = delivered_dir.join("model.ntop");
+        let backup = fs::read(&model_path).unwrap();
+        fs::write(&model_path, b"tampered-bytes").unwrap();
+        drop(held3);
+        {
+            let mut w = s.current(g6).await.unwrap();
+            assert!(try_complete_deferred_recovery(&s, &mut w).await.is_err());
+        }
+        // Restore genuine model bytes -> recovery succeeds cleanly!
+        fs::write(&model_path, &backup).unwrap();
+        {
+            let mut w = s.current(g6).await.unwrap();
+            assert!(try_complete_deferred_recovery(&s, &mut w).await.unwrap());
+            assert!(s.sweep.recover_lock().study.is_none());
+        }
+        assert_eq!(fs::read_dir(&target3).unwrap().count(), 1);
+        assert_eq!(bridge_count(), 3);
+
+        s.stop(Duration::from_secs(8)).await;
+        server.stdin.take();
+        assert!(server.wait().unwrap().success());
     }
 }

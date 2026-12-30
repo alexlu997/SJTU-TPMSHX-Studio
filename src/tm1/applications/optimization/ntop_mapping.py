@@ -577,10 +577,10 @@ def verify_package(plan, folder, *, expected_files=None):
     return files
 
 
-def write_package(plan, folder, *, confirmed_warning_sha256=None):
+def write_package(plan, folder, *, confirmed_warning_sha256=None, cancel=None):
     folder = Path(folder)
     if plan.phase is not None:
-        return _write_v2(plan, folder, confirmed_warning_sha256)
+        return _write_v2(plan, folder, confirmed_warning_sha256, cancel)
     if shutil.disk_usage(folder.parent).free < plan.preview["estimated_bytes"]:
         reject("disk_full")
     folder.mkdir()
@@ -698,6 +698,7 @@ def _phase_plan(cfg, fc, dim, D, depth, sample, stamp, fmt, accepted, hashes, re
         depth_mm=D[2] if fc.ctrl_z is None else None,
         delta=model["delta_levelset"],
         workers=workers,
+        cancel=cancel,
     )
     comparison = check_refinement(phase, fc, cancel=cancel)
     qc = quality_check(
@@ -710,11 +711,20 @@ def _phase_plan(cfg, fc, dim, D, depth, sample, stamp, fmt, accepted, hashes, re
     )
     for code in qc["warnings"]:
         if code.endswith("_cut_fragments"):
-            warnings.append(f"{code[0]} 相有裁切边角残片，按包围盒检查并连接壳体。")
+            side = code[0]
+            graph = qc["continuous_topology"]
+            if graph["certified"]:
+                count = graph["components_continuous"][side] - 1
+                if count:
+                    warnings.append(f"{side} 相有 {count} 个独立裁切分量，需检查实际裁切面并连接壳体。")
+            else:
+                warnings.append(f"{side} 相有边角残片，连续归属尚未确认。")
+        elif code == "fragment_rejoined_main":
+            warnings.append("部分体素残片在理想法向实体内与主相重新连通，重建后仍需核实通路。")
         elif code.startswith("port_exposed"):
             warnings.append(f"开口 {int(code.split('_')[-1]) + 1} 暴露对侧流道，需选择性封堵。")
         elif code == "screening":
-            warnings.append("超出全域体素预算，只能用于进一步建模。")
+            warnings.append("超出全域体素预算，仅供筛查，不能导出。")
         else:
             warnings.append(f"几何检查 {code} 需复核最差点并加密。")
     implicit, grid = prepare_implicit(
@@ -725,7 +735,7 @@ def _phase_plan(cfg, fc, dim, D, depth, sample, stamp, fmt, accepted, hashes, re
         min_wall_mm=sample.get("min_wall_mm"),
         cancel=cancel,
     )
-    allowed = qc["export_allowed"] and (not implicit["requested"] or implicit["eligible"])
+    allowed = _certified(qc) and (not implicit["requested"] or implicit["eligible"])
     formula = parameters(phase, qc, implicit)
     controls = _controls(fc)
     for a in (*controls[0], *controls[1:]):
@@ -848,10 +858,16 @@ def _phase_plan(cfg, fc, dim, D, depth, sample, stamp, fmt, accepted, hashes, re
     )
     if not allowed:
         preview["preview_token"] = None
+        issues = qc["failures"] + qc["unresolved"]
+        if not qc["continuous_topology"]["certified"] and not issues:
+            issues = ["continuous_topology_unresolved"]
         preview["reason_zh"] = (
             "；".join(implicit["reasons_zh"])
             if qc["export_allowed"]
-            else ("芯体存在未通过或未决项目，请检查 " + "、".join(qc["failures"] + qc["unresolved"]))
+            else "芯体检查未通过。" + "、".join(
+                "未能证明整盒及六个裁切面的连续拓扑" if v == "continuous_topology_unresolved" else v
+                for v in issues
+            )
         )
     obj = Plan(
         deepcopy(preview),
@@ -865,6 +881,25 @@ def _phase_plan(cfg, fc, dim, D, depth, sample, stamp, fmt, accepted, hashes, re
     )
     _seal(obj, cancel)
     return obj
+
+
+def _certified(qc):
+    graph = qc.get("continuous_topology", {})
+    return (
+        qc.get("export_allowed") is True
+        and qc["coverage"] == "full_voxel"
+        and not qc["failures"]
+        and not qc["unresolved"]
+        and qc["wall"]["certified"] is True
+        and graph.get("certified") is True
+        and graph.get("scope") == "full_box_continuous_v1"
+        and graph["unresolved_boxes"] == 0
+        and len(graph["openings"]) == len(qc["ports"]) == 4
+        and all(
+            witness["port_index"] == i and witness["side"] == qc["ports"][i]["side"]
+            for i, witness in enumerate(graph["openings"])
+        )
+    )
 
 
 def _members(plan):
@@ -901,12 +936,16 @@ def _json_bytes(doc):
     return (compact(doc) + "\n").encode("utf-8")
 
 
+def _check_cancel(cancel):
+    if cancel is not None and cancel.cancelled():
+        raise RuntimeError("nTop export cancelled")
+
+
 def _record(name, blocks, cancel=None):
     sha = hashlib.sha256()
     n = 0
     for block in blocks:
-        if cancel is not None and cancel.cancelled():
-            raise RuntimeError("nTop export cancelled")
+        _check_cancel(cancel)
         sha.update(block)
         n += len(block)
     return dict(name=name, bytes=n, sha256=sha.hexdigest())
@@ -964,7 +1003,7 @@ def _validate_seal(obj):
         or sha != obj.preview["plan_sha256"]
         or list(_members(obj)) != m["ordered_names"]
         or m["phase"]["phase_plan_sha256"] != obj.phase.phase_plan_sha256
-        or not m["qc"]["export_allowed"]
+        or not _certified(m["qc"])
         or m["implicit"]["requested"] != (obj.implicit_grid is not None)
         or (obj.implicit_grid is not None and not m["implicit"]["eligible"])
         or not obj.preview["export_allowed"]
@@ -974,7 +1013,7 @@ def _validate_seal(obj):
     verify_ports(m["ports"], m["domain_mm"])
 
 
-def _verify_v2(obj, folder, *, expected_files=None, expected_created=None):
+def _verify_v2(obj, folder, *, expected_files=None, expected_created=None, cancel=None):
     _validate_seal(obj)
     names = _members(obj)
     if (
@@ -996,6 +1035,7 @@ def _verify_v2(obj, folder, *, expected_files=None, expected_created=None):
     for name in names[:-2]:
         with (folder / name).open("rb") as stream:
             for expected in _blocks(obj, name):
+                _check_cancel(cancel)
                 if stream.read(len(expected)) != expected:
                     reject("evidence_invalid")
             if stream.read(1):
@@ -1024,7 +1064,7 @@ def _verify_v2(obj, folder, *, expected_files=None, expected_created=None):
     return files
 
 
-def _write_v2(obj, folder, confirmation):
+def _write_v2(obj, folder, confirmation, cancel):
     _validate_seal(obj)
     warnings = obj.mapping["warnings_zh"]
     expected = digest([obj.mapping["plan_sha256"], warnings]) if warnings else None
@@ -1041,11 +1081,14 @@ def _write_v2(obj, folder, confirmation):
         names = _members(obj)
         for name in names[:-2]:
             with (stage / name).open("xb") as out:
-                out.writelines(_blocks(obj, name))
+                for block in _blocks(obj, name):
+                    _check_cancel(cancel)
+                    out.write(block)
             records.append(file_info(stage / name))
         created = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
         for name, content in zip(names[-2:], _documents(obj, records, created)):
             (stage / name).write_bytes(content)
-        files = _verify_v2(obj, stage, expected_created=created)
+        files = _verify_v2(obj, stage, expected_created=created, cancel=cancel)
+        _check_cancel(cancel)
         stage.rename(folder)
     return dict(plan_sha256=obj.preview["plan_sha256"], files=files)

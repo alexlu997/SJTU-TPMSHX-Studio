@@ -124,10 +124,11 @@ def _win_pin_directory(path: Path, job_id: str | None = None) -> tuple[Any, str]
         err = ctypes.get_last_error()
         if err in (2, 3):
             raise ProtocolError(-32000, 'history.missing', f'Workspace directory is missing: {path.name}.', **details)
+        extra = dict(details, transient=True, winerr=err) if err in (32, 33) else details
         raise ProtocolError(
             -32000, 'history.path_invalid',
             f'Cannot pin workspace directory {path.name} (winerr={err}).',
-            **details,
+            **extra,
         )
     try:
         info = _BY_HANDLE_FILE_INFORMATION()
@@ -160,10 +161,11 @@ def _win_pin_file(path: Path, job_id: str | None = None) -> tuple[Any, str]:
         err = ctypes.get_last_error()
         if err in (2, 3):
             raise ProtocolError(-32000, 'history.missing', f'Archive file is missing: {path.name}.', **details)
+        extra = dict(details, transient=True, winerr=err) if err in (32, 33) else details
         raise ProtocolError(
             -32000, 'history.path_invalid',
             f'Cannot pin archive file {path.name} (winerr={err}).',
-            **details,
+            **extra,
         )
     try:
         info = _BY_HANDLE_FILE_INFORMATION()

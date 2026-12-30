@@ -61,7 +61,7 @@ else:
     assert all(importlib.util.find_spec(pkg) is None for pkg in ('torch', 'botorch', 'gpytorch'))
 packages = sorted(f'{d.name}=={d.version}' for d in importlib.metadata.distributions())
 abi = extensions.load('geometry').module.INTERFACE_VERSION
-assert abi == 5 and extensions.load('geometry').module.PHASE_INTERFACE_VERSION == 2
+assert abi == 5 and extensions.load('geometry').module.PHASE_INTERFACE_VERSION == 3
 fixed = []
 for item in json.load(sys.stdin):
     control = RunControl(cpu_threads=1, native_table_directory=str(v1 / 'tmp'))

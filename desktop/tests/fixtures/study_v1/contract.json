@@ -258,6 +258,24 @@
         "preview_token": "H",
         "plan_sha256": "H",
         "confirmed_warning_sha256?": "H"
+      },
+      "ntop_check": {
+        "preview_token": "H",
+        "plan_sha256": "H",
+        "mode": "local|remote",
+        "profile_id": "ID",
+        "target": "NtopTarget"
+      },
+      "ntop_build": {
+        "preview_token": "H",
+        "plan_sha256": "H",
+        "mode": "local|remote",
+        "profile_id": "ID",
+        "target": "NtopTarget",
+        "confirmed_warning_sha256?": "H",
+        "check_id": "ID",
+        "execution_sha256": "H",
+        "confirmed_transfer_sha256?": "H"
       }
     }
   },
@@ -312,5 +330,60 @@
   "Reveal": {
     "v": "Version",
     "reveal_token": "H"
-  }
+  },
+  "NtopTarget": {
+    "@stage": {
+      "phase_ntop": {},
+      "shell_ntop": {
+        "t_shell_mm": "P"
+      }
+    }
+  },
+  "NtopCheck": {
+    "v": "Version",
+    "request_id": "ID",
+    "preview_token": "H",
+    "plan_sha256": "H",
+    "mode": "local|remote",
+    "profile_id": "ID",
+    "target": "NtopTarget"
+  },
+  "NtopBuild": {
+    "v": "Version",
+    "request_id": "ID",
+    "preview_token": "H",
+    "plan_sha256": "H",
+    "mode": "local|remote",
+    "profile_id": "ID",
+    "target": "NtopTarget",
+    "confirmed_warning_sha256?": "H",
+    "check_id": "ID",
+    "execution_sha256": "H",
+    "confirmed_transfer_sha256?": "H"
+  },
+  "BuildAck": {
+    "v": "Version",
+    "job": "Job",
+    "plan_sha256": "H",
+    "execution_sha256": "H",
+    "outcome": "published|aborted|unknown",
+    "provenance_sha256": "H?",
+    "receipt_sha256": "H?",
+    "tree_sha256": "H?"
+  },
+  "NtopRecover": {
+    "v": "Version",
+    "request_id": "ID",
+    "action": "inspect|cancel|fetch|reconcile"
+  },
+  "NtopConfigure": {
+    "v": "Version",
+    "mode": "local|remote",
+    "action": "choose_exe|choose_templates|set_endpoint|credential|forget|inspect",
+    "profile_id?": "ID"
+  },
+  "NtopPhase": "checking|revalidating|packing|uploading|queued|modeling|downloading|auditing|publishing|reconciling",
+  "NtopError": "invalid|stale_source|build_changed|engine_untrusted|engine_unavailable|template_missing|template_mismatch|schema_mismatch|credential_required|untrusted_transport|remote_unreachable|submit_unknown|cancel_unknown|cancelled|save_cancelled|download_pending|build_timeout|output_invalid|volume_failed|probe_failed|request_conflict|capacity|path_denied|disk_full|io|publish_unknown",
+  "NtopProbeMetric": "xyz|phase|gradient|surface|foot_points|diagnostics|schema",
+  "NtopVolumeCondition": "count|shape|outer_box|closure|ordering|non_positive"
 }

@@ -1,0 +1,162 @@
+{
+  "format": "tm1.ntop-policy/1",
+  "id": "ntop-6.6.2-v1",
+  "audit_version": "tm1.ntop-audit/1",
+  "ntop_versions": [
+    "6.6.2"
+  ],
+  "publishers": [
+    "nTopology, Inc.",
+    "nTopology Inc.",
+    "nTopology, Inc",
+    "nTopology Inc",
+    "nTop, Inc.",
+    "nTop Inc.",
+    "nTop, Inc",
+    "nTop Inc"
+  ],
+  "allowed_exe_sha256": [],
+  "transport": {
+    "default": "https",
+    "allow_explicit_tailscale_http": true
+  },
+  "limits": {
+    "bundle_bytes": 536870912,
+    "model_bytes": 67108864,
+    "evidence_bytes": 16777216,
+    "total_bytes": 620756992,
+    "output_json_bytes": 1048576,
+    "upload_bytes": 536870912,
+    "timeout_s": 1800
+  },
+  "templates": [
+    {
+      "id": "tpms_phase_gyroid_ntop",
+      "stage": "phase_ntop",
+      "topology": "Gyroid",
+      "filename": "tpms_phase_gyroid_ntop.ntop",
+      "bytes": 8871536,
+      "sha256": "da57a6655d98c8d53eb32de2bac718ba2cb086924daa9bd8f67b8ab56ce56a77",
+      "input_schema_sha256": "915b122e32b647a6d44ebf69ad07eacc29f5b26420c616352d0ed27e35336581",
+      "output_contract": {
+        "name": "Volumes_mm3",
+        "type": "list<real>",
+        "version": [
+          1,
+          0,
+          0
+        ],
+        "order": [
+          "Core",
+          "CoreFluidA",
+          "CoreFluidB"
+        ]
+      },
+      "template_K": 4,
+      "accepted_plan_K": [
+        4,
+        8,
+        12
+      ],
+      "phase_rule": "neumann_dct1_hermite_v2",
+      "wall_rule": "normal_offset_v2"
+    },
+    {
+      "id": "tpms_phase_diamond_ntop",
+      "stage": "phase_ntop",
+      "topology": "Diamond",
+      "filename": "tpms_phase_diamond_ntop.ntop",
+      "bytes": 8875172,
+      "sha256": "21c22c95fc202cef4e32cc88081bba404eb0a05af6dbd871f9bc8f12be1f7d2d",
+      "input_schema_sha256": "915b122e32b647a6d44ebf69ad07eacc29f5b26420c616352d0ed27e35336581",
+      "output_contract": {
+        "name": "Volumes_mm3",
+        "type": "list<real>",
+        "version": [
+          1,
+          0,
+          0
+        ],
+        "order": [
+          "Core",
+          "CoreFluidA",
+          "CoreFluidB"
+        ]
+      },
+      "template_K": 4,
+      "accepted_plan_K": [
+        4,
+        8,
+        12
+      ],
+      "phase_rule": "neumann_dct1_hermite_v2",
+      "wall_rule": "normal_offset_v2"
+    },
+    {
+      "id": "tpms_shelled_gyroid_ntop",
+      "stage": "shell_ntop",
+      "topology": "Gyroid",
+      "filename": "tpms_shelled_gyroid_ntop.ntop",
+      "bytes": 8924975,
+      "sha256": "8f996b8f896d96a04ed7deea01cdf5a6c2dfd10806c528c3b98091a958556d83",
+      "input_schema_sha256": "6b245a0474bbbe658ef2c51ac31de56b415f6234e92b72110e3b1103d946c1c4",
+      "output_contract": {
+        "name": "Volumes_mm3",
+        "type": "list<real>",
+        "version": [
+          1,
+          0,
+          0
+        ],
+        "order": [
+          "Core",
+          "Final",
+          "FluidA",
+          "FluidB",
+          "Outer"
+        ]
+      },
+      "template_K": 4,
+      "accepted_plan_K": [
+        4,
+        8,
+        12
+      ],
+      "phase_rule": "neumann_dct1_hermite_v2",
+      "wall_rule": "normal_offset_v2"
+    },
+    {
+      "id": "tpms_shelled_diamond_ntop",
+      "stage": "shell_ntop",
+      "topology": "Diamond",
+      "filename": "tpms_shelled_diamond_ntop.ntop",
+      "bytes": 8928615,
+      "sha256": "e821728039a5979a68731e8d18cbee6355ef8641d35ba1053a94dc796d947cfd",
+      "input_schema_sha256": "6b245a0474bbbe658ef2c51ac31de56b415f6234e92b72110e3b1103d946c1c4",
+      "output_contract": {
+        "name": "Volumes_mm3",
+        "type": "list<real>",
+        "version": [
+          1,
+          0,
+          0
+        ],
+        "order": [
+          "Core",
+          "Final",
+          "FluidA",
+          "FluidB",
+          "Outer"
+        ]
+      },
+      "template_K": 4,
+      "accepted_plan_K": [
+        4,
+        8,
+        12
+      ],
+      "phase_rule": "neumann_dct1_hermite_v2",
+      "wall_rule": "normal_offset_v2"
+    }
+  ]
+}
