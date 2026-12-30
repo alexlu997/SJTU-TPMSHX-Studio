@@ -379,7 +379,9 @@ def stage_runtime_licenses(kit, archive):
 def stage_notices(kit):
     place(DESKTOP / 'THIRD_PARTY_NOTICES.md', kit / 'THIRD_PARTY_NOTICES.md')
     manifest = ROOT / 'engineering/native_build/notice-files.tsv'
-    with zipfile.ZipFile(kit / 'third-party-licenses.zip', 'x', zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(
+        kit / 'third-party-licenses.zip', 'x', zipfile.ZIP_DEFLATED, strict_timestamps=False
+    ) as archive:
         for entry in manifest.read_text(encoding='utf-8').splitlines():
             source, _ = entry.split('\t')
             archive.write(ROOT / source, source)
