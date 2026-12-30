@@ -55,6 +55,11 @@ pub struct Publications {
     pending: Option<(study::Lease, Value, Value)>,
     failures: HashMap<String, String>,
 }
+impl Publications {
+    pub(crate) fn revoke_generation(&mut self, generation: u32) {
+        self.live.retain(|_, (g, _, _)| *g != generation);
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn test_set_pending_aborted(s: &Session, owner: study::Lease, snap: Value) {
@@ -373,7 +378,13 @@ impl Intent {
     }
 }
 
+#[cfg(test)]
+pub(crate) static COMMIT_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn commit(source: &Path, selected: Destination, journal: &Path, snap: &Value) -> Reply<Intent> {
+    #[cfg(test)]
+    COMMIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let s = &snap["staged"];
     let all = files(s)?;
     let parent = &selected.path;
@@ -699,6 +710,7 @@ pub async fn recover_publication(s: &Session, w: &mut Worker, snap: &Value) -> R
     }
     let pending = s.builds.recover_lock().pending.clone();
     let task = snap.clone();
+    let mut expected = pending.clone();
     let ack = if let Some((owner, p_snap, p_ack)) = pending {
         if s.sweep.recover_lock().study.as_ref() != Some(&owner)
             || p_snap["job"] != snap["job"]
@@ -753,6 +765,7 @@ pub async fn recover_publication(s: &Session, w: &mut Worker, snap: &Value) -> R
                             if *cur_owner == owner && *cur_snap == p_snap && *cur_ack == p_ack =>
                         {
                             *cur_ack = resolved_ack.clone();
+                            expected = builds.pending.clone();
                         }
                         _ => return Err(OFFLINE.into()),
                     }
@@ -782,9 +795,18 @@ pub async fn recover_publication(s: &Session, w: &mut Worker, snap: &Value) -> R
         }
         return Err(err);
     }
-    s.builds.recover_lock().pending = None;
+    clear_pending(s, expected.as_ref())?;
     Ok(())
 }
+fn clear_pending(s: &Session, expected: Option<&(study::Lease, Value, Value)>) -> Reply<()> {
+    let mut builds = s.builds.recover_lock();
+    if builds.pending.as_ref() != expected {
+        return Err(OFFLINE.into());
+    }
+    builds.pending = None;
+    Ok(())
+}
+
 pub async fn recover_pending(s: &Session, w: &mut Worker) -> Reply<()> {
     let pending = s.builds.recover_lock().pending.clone();
     if let Some((owner, snap, ack)) = pending {
@@ -805,7 +827,7 @@ pub async fn recover_pending(s: &Session, w: &mut Worker) -> Reply<()> {
                 tauri::async_runtime::spawn_blocking(move || reconcile(&current["data"], false))
                     .await;
         }
-        s.builds.recover_lock().pending = None;
+        clear_pending(s, Some(&(owner, snap, ack)))?;
     }
     Ok(())
 }
@@ -869,8 +891,14 @@ pub async fn publish(
         _ => "unknown",
     };
     let ack = confirmation(&snap, outcome);
-    session.builds.recover_lock().pending = Some((owner.clone(), snap.clone(), ack.clone()));
-    // Reconnect holds the Worker first. Never take that lock under the publication permit.
+    let pending = (owner.clone(), snap.clone(), ack.clone());
+    {
+        let mut builds = session.builds.recover_lock();
+        if builds.pending.is_some() {
+            return Err(OFFLINE.into());
+        }
+        builds.pending = Some(pending.clone());
+    }
     drop(permit);
     let mut io_started: Option<tokio::time::Instant> = None;
     let mut delay = 150u64;
@@ -902,7 +930,7 @@ pub async fn publish(
             Err(err) => return Err(err),
         }
     }
-    session.builds.recover_lock().pending = None;
+    clear_pending(session, Some(&pending))?;
     Ok(())
 }
 
@@ -934,7 +962,14 @@ pub async fn merge(s: &Session, generation: u32, reply: &mut Value, authorize: b
     let task = reply["data"].clone();
     let result = tauri::async_runtime::spawn_blocking(move || reconcile(&task, authorize)).await;
     let Ok(Ok(intent)) = result else {
-        s.builds.recover_lock().live.remove(&rid);
+        let mut records = s.builds.recover_lock();
+        if records
+            .live
+            .get(&rid)
+            .is_some_and(|(g, _, _)| *g == generation)
+        {
+            records.live.remove(&rid);
+        }
         if !unknown || reply["data"]["resolved"] == true {
             reply["data"]["state"] = json!("failed");
             reply["data"]["error"] = study::error("delivery_unverified");
@@ -1176,6 +1211,9 @@ pub async fn ntop_recover(
     }
     let info = &inspect["data"];
     if request["action"] == "reconcile" {
+        let Ok(_owner) = s.begin(&mut w, crate::harness::sweep::Mutation::Notebook) else {
+            return Ok(fail("busy"));
+        };
         let mut result = status(&mut w, &info["job"]).await?;
         drop(w);
         merge(&s, generation, &mut result, true).await;
@@ -1183,7 +1221,7 @@ pub async fn ntop_recover(
             && result["data"]["build_ack"]["outcome"] == "unknown"
         {
             let resolved = rpc(
-                &mut *s.current(generation).await?,
+                &mut s.current(generation).await?,
                 "study.ntop_recover",
                 &request,
             )

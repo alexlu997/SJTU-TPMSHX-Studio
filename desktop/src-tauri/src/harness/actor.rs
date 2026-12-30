@@ -1438,7 +1438,9 @@ async fn run_sweep_background(
                 let status_fut = async {
                     match session.current(generation).await {
                         Ok(mut w) => {
-                            if w.job_id() != Some(job_id.as_str()) && w.close_prompt().is_none() {
+                            if w.job_id().as_deref() != Some(job_id.as_str())
+                                && w.close_prompt().is_none()
+                            {
                                 session.clear_prompt_generation(generation);
                                 return (false, Err("任务状态异常中断".to_string()));
                             }
@@ -1735,7 +1737,10 @@ pub async fn report_sweep_approve(
         }),
     );
     if let Err(err) = write_res {
-        session.sweep.recover_lock().active = None;
+        session
+            .sweep
+            .recover_lock()
+            .abort_sweep(generation, &sweep_id);
         return Err(err);
     }
     emit_sweep_progress(&app, &snap);

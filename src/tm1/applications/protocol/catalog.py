@@ -87,6 +87,13 @@ _ROUTES = {
     'run.resume': 'tm1.applications.recovery.resume',
 }
 
+MCP_ROUTES = {
+    'design.multi_fidelity': 'tm1.mcp.routes.multi_fidelity',
+    'geometry.lattice_qc': 'tm1.mcp.routes.lattice_qc',
+    'optimization.continuous_fine': 'tm1.mcp.routes.continuous_fine',
+    'geometry.phase_bundle': 'tm1.mcp.routes.phase_bundle',
+}
+
 _PRIVATE = {
     'child.cancel': (),
     'child.event': (),
@@ -109,7 +116,9 @@ def _check_finite(value, path):
             _check_finite(v, f'{path}.{i}')
 
 class Catalog:
-    def __init__(self, *, desktop_history: bool = False, desktop_hx: bool = False):
+    def __init__(self, *, desktop_history: bool = False, desktop_hx: bool = False, mcp_routes: bool = False):
+        self.mcp_routes = mcp_routes and not (desktop_history or desktop_hx)
+        routes = _ROUTES | MCP_ROUTES if self.mcp_routes else _ROUTES
         ops = dict(_OPERATIONS)
         strict = dict(_STRICT_ALLOWED)
         if desktop_history and desktop_hx:
@@ -128,15 +137,18 @@ class Catalog:
                 strict['study.' + op] = {'request'}
             ops.update(_DESKTOP_OPERATIONS)
             strict.update(_DESKTOP_STRICT_ALLOWED)
+        if desktop_history and desktop_hx:
+            for op in ('geometry.export_lattice_mesh', 'geometry.export_study_mesh', 'result.export_surface_mesh'):
+                strict[op] = strict[op] | {'view_id', 'epoch', 'generation'}
         self.operations = sorted(ops)
-        self.routes = sorted(_ROUTES)
-        self.handlers = {k: v[0] for k, v in ops.items()} | _ROUTES
+        self.routes = sorted(routes)
+        self.handlers = {k: v[0] for k, v in ops.items()} | routes
         self._required = {k: v[1] for k, v in ops.items()} | _PRIVATE
         self._strict_allowed = strict
         self._loaded = {}
 
     def validate(self, name, part, value):
-        if name not in self._required and name not in _ROUTES:
+        if name not in self._required and name not in self.routes:
             raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}: unknown operation {name}', path=part)
         if name == 'study.lookup' and part == 'result' and value is None:
             return
@@ -154,6 +166,12 @@ class Catalog:
             for key in self._required.get(name, ()):
                 if key not in value:
                     raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}.{key}: required', path=f'{part}.{key}')
+            if 'view_id' in self._strict_allowed.get(name, ()) and value.keys() & {'view_id', 'epoch', 'generation'}:
+                view = value.get('view_id')
+                if (not isinstance(view, str) or not 0 < len(view) <= 128
+                        or any(type(value.get(k)) is not int or not 0 < value[k] <= limit
+                               for k, limit in (('generation', 2**32 - 1), ('epoch', 2**53 - 1)))):
+                    raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Invalid mesh identity', path=part)
             if name == 'geometry.export_study_mesh':
                 from tm1.applications.worker.study_protocol import validate
                 for key, spec in zip(self._required[name], ('H', 'Pick', 'H', 'A|B|S', 'low|medium|high')):

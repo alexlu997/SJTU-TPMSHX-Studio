@@ -1,4 +1,5 @@
 import asyncio
+import os
 from collections import deque
 from contextlib import suppress
 from uuid import uuid4
@@ -17,22 +18,47 @@ class WorkerError(Exception):
         self.diagnostic = diagnostic
 
 class WorkerClient:
-    def __init__(self, process, *, on_event=None, max_events=256):
+    def __init__(self, process, *, on_event=None, max_events=256, group=None, mcp_routes=False):
+        self.group = group
         self.process = process
         self.pending = {}
         self.failure = None
+        self.closing = False
         self.on_event = on_event
         self.events = deque(maxlen=max_events)
-        self._catalog = Catalog()
+        self._catalog = Catalog(mcp_routes=mcp_routes)
         self.reader = asyncio.create_task(self._receive())
 
     @classmethod
-    async def start(cls, command, *, cwd, env, log, on_event=None, max_events=256):
-        with log.open('ab') as stderr:
-            process = await asyncio.create_subprocess_exec(
-                *command, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=stderr)
-        return cls(process, on_event=on_event, max_events=max_events)
+    async def start(cls, command, *, cwd, env, log, on_event=None, max_events=256,
+                    mcp_routes=False, kill_on_close=None):
+        from .control import WindowsJob, worker_env
+
+        clean = worker_env(env)
+        if 'TM1_FIELD_EXCHANGE_ROOT' in env:
+            clean['TM1_FIELD_EXCHANGE_ROOT'] = env['TM1_FIELD_EXCHANGE_ROOT']
+        if mcp_routes:
+            clean['TM1_MCP_ROUTES'] = '1'
+        if kill_on_close is None:
+            kill_on_close = mcp_routes
+        group = WindowsJob(kill_on_close=True) if os.name == 'nt' and kill_on_close else None
+        process = None
+        try:
+            with log.open('ab') as stderr:
+                process = await asyncio.create_subprocess_exec(
+                    *command, cwd=cwd, env=clean, stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE, stderr=stderr)
+            if group:
+                group.assign(process.pid)
+            return cls(process, on_event=on_event, max_events=max_events, group=group, mcp_routes=mcp_routes)
+        except BaseException:
+            if group:
+                group.close()
+            if process is not None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+            raise
 
     async def hello(self):
         return await self.call('protocol.hello', {'client': 'mcp', 'protocols': [VERSION]}, timeout=60)
@@ -89,11 +115,14 @@ class WorkerClient:
         if self.failure is None:
             self.failure = cause
             self.process.stdin.close()
+            if self.group and not self.closing:
+                self.group.close()
             for response in self.pending.values():
                 if not response.done():
                     response.set_exception(ConnectionError('Worker channel closed'))
 
     async def close(self):
+        self.closing = True
         try:
             async with asyncio.timeout(10):
                 if self.failure is None:
@@ -103,9 +132,13 @@ class WorkerClient:
                 await self.process.wait()
         except TimeoutError:
             self.process.stdin.close()
+            if self.group:
+                self.group.close()
             if self.process.returncode is None:
                 with suppress(ProcessLookupError):
                     self.process.kill()
             await self.process.wait()
         finally:
+            if self.group:
+                self.group.close()
             await self.reader

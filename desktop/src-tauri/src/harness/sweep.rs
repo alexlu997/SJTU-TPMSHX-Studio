@@ -1411,8 +1411,54 @@ pub struct SweepRuntimeSnapshot {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mutation {
+    Run,
+    Resume,
+    Approve,
+    Sweep,
+    Study,
+    Notebook,
+    Settings,
+    History,
+    Apply,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerPhase {
+    Reserved,
+    Submitting,
+    Running,
+    Publishing,
+    Stopping,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Owner {
+    pub generation: u32,
+    pub serial: u64,
+    pub kind: Mutation,
+    pub request_id: String,
+    pub job_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub phase: OwnerPhase,
+    pub stop_deadline: Option<tokio::time::Instant>,
+}
+
+impl Owner {
+    pub fn matches(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.serial == other.serial
+            && self.kind == other.kind
+            && self.request_id == other.request_id
+    }
+}
+
 #[derive(Default)]
 pub struct SweepLease {
+    pub(crate) owner: Option<Owner>,
+    next_owner: u64,
+    approval: Option<(std::thread::ThreadId, Owner)>,
     pub study: Option<crate::study::Lease>,
     pub retiring_study: bool,
     pub closing: bool,
@@ -1427,7 +1473,80 @@ pub struct SweepLease {
 }
 
 impl SweepLease {
+    pub(crate) fn reserve(
+        &mut self,
+        generation: u32,
+        kind: Mutation,
+        request_id: String,
+        thread_id: Option<String>,
+    ) -> Reply<Owner> {
+        if self.occupied() {
+            return Err("已有计算、研究或导出正在进行，或工作台正在关闭".into());
+        }
+        self.next_owner = self.next_owner.checked_add(1).ok_or("任务序号已耗尽")?;
+        let owner = Owner {
+            generation,
+            serial: self.next_owner,
+            kind,
+            request_id,
+            thread_id,
+            job_id: None,
+            phase: OwnerPhase::Reserved,
+            stop_deadline: None,
+        };
+        // The approval journal and request binding run in the same synchronous poll.
+        self.approval =
+            (kind == Mutation::Approve).then(|| (std::thread::current().id(), owner.clone()));
+        self.owner = Some(owner.clone());
+        Ok(owner)
+    }
+
+    pub(crate) fn pending_approval(&mut self, generation: u32) -> Option<Owner> {
+        let (thread, ticket) = self.approval.as_ref()?;
+        if *thread != std::thread::current().id()
+            || ticket.generation != generation
+            || !self.owner.as_ref()?.matches(ticket)
+        {
+            return None;
+        }
+        self.approval.take().map(|(_, owner)| owner)
+    }
+
+    pub(crate) fn release(&mut self, ticket: &Owner) -> bool {
+        if self.owner.as_ref().is_some_and(|o| o.matches(ticket)) {
+            self.owner = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn abort_sweep(&mut self, generation: u32, id: &str) {
+        if self.owner.as_ref().is_some_and(|o| {
+            o.kind == Mutation::Sweep && o.generation == generation && o.request_id == id
+        }) {
+            self.active = None;
+            self.owner = None;
+        }
+    }
+
     pub fn bump(&mut self) -> Option<SweepRuntimeSnapshot> {
+        if let (Some(owner), Some(s)) = (&mut self.owner, &self.active) {
+            if owner.kind == Mutation::Sweep
+                && owner.generation == s.generation
+                && owner.request_id == s.sweep_id
+            {
+                owner.job_id = s.active_job_id.clone();
+                owner.stop_deadline = self.stop_deadline;
+                owner.phase = if self.stop_requested {
+                    OwnerPhase::Stopping
+                } else {
+                    OwnerPhase::Running
+                };
+                if !matches!(s.state.as_str(), "running" | "stopping") {
+                    self.owner = None;
+                }
+            }
+        }
         self.next_seq = self.next_seq.saturating_add(1);
         if let Some(a) = self.active.as_mut() {
             a.seq = self.next_seq;
@@ -1444,7 +1563,7 @@ impl SweepLease {
     }
 
     pub fn occupied(&self) -> bool {
-        self.closing || self.is_active() || self.study.is_some()
+        self.closing || self.owner.is_some() || self.is_active() || self.study.is_some()
     }
 
     pub fn active_thread(&self) -> Option<&str> {
@@ -1486,6 +1605,12 @@ impl SweepLease {
             points,
             message: None,
         };
+        self.reserve(
+            approved.generation,
+            Mutation::Sweep,
+            snap.sweep_id.clone(),
+            Some(snap.thread_id.clone()),
+        )?;
         self.active = Some(snap.clone());
         self.frozen_for_close = false;
         self.stop_requested = false;

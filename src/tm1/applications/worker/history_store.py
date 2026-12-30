@@ -15,7 +15,8 @@ import re
 import sqlite3
 import stat
 import sys
-import threading
+from threading import Event
+from types import SimpleNamespace
 from time import monotonic
 from typing import Any
 from uuid import uuid4
@@ -921,8 +922,8 @@ class HistoryStore:
         self._conn: sqlite3.Connection | None = None
         self._resume_pins: dict[str, ExitStack] = {}
         self.job_store = None
-        self._auth_lock = threading.Lock()
-        self._field_pins = None
+        self._opening = {}
+        self._field_pins = {}
         self._authorized: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
         if _is_reparse_or_symlink(self.root):
@@ -1002,9 +1003,9 @@ class HistoryStore:
     def close(self) -> None:
         while self._resume_pins:
             self._resume_pins.popitem()[1].close()
-        with self._auth_lock:
-            self._release_field_pins()
-            self._authorized.clear()
+        self._opening.clear()
+        for jid in tuple(self._authorized):
+            self._drop_authorization(jid)
         if self._conn is not None:
             try:
                 self._conn.close()
@@ -1219,7 +1220,13 @@ class HistoryStore:
                 pass
         return info
 
-    def _settle_from_files(self, attempt_row: dict[str, Any], outcome: dict[str, Any]) -> str | None:
+    def prepare_settlement(self, job_id):
+        row = self._db().execute('SELECT * FROM attempts WHERE job_id = ?', (job_id,)).fetchone()
+        if row is None:
+            return None
+        return Settlement(self, row)
+
+    def _settle_from_files(self, attempt_row: dict[str, Any], outcome: dict[str, Any], prepared=None) -> str | None:
         job_id = attempt_row['job_id']
         session_id = attempt_row['session_id']
         request_id = attempt_row['request_id']
@@ -1227,7 +1234,10 @@ class HistoryStore:
         summary = outcome.get('summary') if isinstance(outcome.get('summary'), dict) else {}
         err = outcome.get('error') if isinstance(outcome.get('error'), dict) else None
         converged = summary.get('converged') if isinstance(summary.get('converged'), bool) else None
-        info = self._extract_run_summary(session_id, request_id, state, converged)
+        if prepared and prepared.matches(attempt_row, state, converged):
+            info = prepared.info
+        else:
+            info = self._extract_run_summary(session_id, request_id, state, converged)
         now = utc_now()
 
         sealed = False
@@ -1262,7 +1272,8 @@ class HistoryStore:
                     if state == 'completed' and rec.get('physics') is not None:
                         from tm1.file_io.result_io import load_result_header
                         path = self.run_output_dir(session_id, request_id) / 'results.h5'
-                        header = load_result_header(path, include_model_parameters=False)
+                        header = (prepared.header if prepared and info is prepared.info
+                                  else load_result_header(path, include_model_parameters=False))
                         rec['terminal_summary']['nu_only_applicability'] = False
                         rec['terminal_summary']['calibration_evidence'] = solved_evidence(
                             header, rec['resolved'], rec['physics'], info['result_id'])
@@ -1326,7 +1337,7 @@ class HistoryStore:
         conn.execute('COMMIT')
         return info['result_id'] if sealed else None
 
-    def on_job_settled(self, job: Any) -> None:
+    def on_job_settled(self, job: Any, prepared=None) -> None:
         pins = self._resume_pins.pop(job.job_id, None)
         if pins is not None:
             pins.close()
@@ -1339,7 +1350,7 @@ class HistoryStore:
             {'message': str(event['data']['message'])[:1024]} for event in job.log
             if event['type'] == 'warning' and event['data'].get('message')
         ][:256]
-        job.mark_ready(self._settle_from_files(dict(row), snap))
+        job.mark_ready(self._settle_from_files(dict(row), snap, prepared))
         if 'calibration_evidence' in snap:
             job.values['calibration_evidence'] = snap['calibration_evidence']
 
@@ -2056,37 +2067,45 @@ class HistoryStore:
             raise ProtocolError(-32000, 'history.invalid', 'Saved parameters response exceeds protocol frame limit.', job_id=jid)
         return response
 
-    def _release_field_pins(self):
-        if self._field_pins:
-            self._field_pins[1].close()
-            self._field_pins = None
-
     def field_pin_timeout(self):
-        with self._auth_lock:
-            if self._field_pins:
-                remaining = self._field_pins[2] - monotonic()
-                if remaining > 0:
-                    return remaining
-                self._release_field_pins()
+        now = monotonic()
+        for jid, (_, expiry) in tuple(self._field_pins.items()):
+            if expiry <= now:
+                self._release_pin(jid)
+        return min((end - now for _, end in self._field_pins.values()), default=None)
 
-    def _reuse_fields(self, snapshot):
-        with self._auth_lock:
-            pins = self._field_pins
-            return (pins is not None and pins[0] is snapshot and monotonic() < pins[2]
-                    and self._authorized.get(snapshot['job_id']) is snapshot)
+    def _release_pin(self, jid):
+        if pin := self._field_pins.pop(jid, None):
+            pin[0].close()
 
     def revoke_authorization(self, job_id: str) -> None:
-        # Only the service thread owns the job index.
         if self.job_store is not None and _UUID_RE.fullmatch(job_id):
             self.job_store.require_archive(job_id)
+        self._opening.pop(job_id, None)
         self._drop_authorization(job_id)
 
-    def _drop_authorization(self, job_id: str) -> None:
-        # Query threads can drop a snapshot. Its job already requires an archive.
-        with self._auth_lock:
-            if self._field_pins and self._field_pins[0]['job_id'] == job_id:
-                self._release_field_pins()
-            self._authorized.pop(job_id, None)
+    def _drop_authorization(self, jid, expected=None):
+        if expected is None or self._authorized.get(jid) is expected:
+            self._authorized.pop(jid, None)
+            self._release_pin(jid)
+
+    def _authorize(self, snapshot, pins):
+        jid = snapshot['job_id']
+        self._drop_authorization(jid)
+        self._authorized[jid] = snapshot
+        archive = snapshot['_archive']
+        archive['revoke'] = lambda: self._drop_authorization(jid, snapshot)
+        if pins is not None:
+            # Invalidate the overlap proof before closing the cached handles.
+            # Each reader already owns its own handles when it tests this proof.
+            live = Event()
+            live.set()
+            pins.callback(live.clear)
+            end = monotonic() + FIELD_PIN_SECONDS
+            archive['reuse_fields'] = lambda _: live.is_set() and monotonic() < end
+            self._field_pins[jid] = (pins.pop_all(), end)
+        while len(self._authorized) > MAX_AUTHORIZED_SNAPSHOTS:
+            self._drop_authorization(next(iter(self._authorized)))
 
     def open_result(self, *, job_id: str, row_version: int, study_result_id=None, pin_fields=False) -> dict[str, Any]:
         if not isinstance(pin_fields, bool):
@@ -2220,26 +2239,16 @@ class HistoryStore:
                 'result_id': result_id,
                 'result_sha256': actual_sha,
                 'metrics_sha256': metrics_sha,
-                'revoke': lambda j=jid: self._drop_authorization(j),
             },
         }
-        with self._auth_lock:
-            self._release_field_pins()
-            if pins is not None:
-                snapshot['_archive']['reuse_fields'] = self._reuse_fields
-                self._field_pins = (snapshot, pins.pop_all(), monotonic() + FIELD_PIN_SECONDS)
-            self._authorized[jid] = snapshot
-            self._authorized.move_to_end(jid)
-            while len(self._authorized) > MAX_AUTHORIZED_SNAPSHOTS:
-                self._authorized.popitem(last=False)
+        self._authorize(snapshot, pins)
         return response
 
     def authorized_snapshot(self, job_id: str) -> dict[str, Any] | None:
-        with self._auth_lock:
-            hit = self._authorized.get(job_id)
-            if hit is not None:
-                self._authorized.move_to_end(job_id)
-            return hit
+        hit = self._authorized.get(job_id)
+        if hit is not None:
+            self._authorized.move_to_end(job_id)
+        return hit
 
     def resume_check(self, job_id: str, row_version: int) -> dict[str, Any]:
         with ExitStack() as pins:
@@ -2537,9 +2546,9 @@ class HistoryStore:
         # Clear stale read-only authorizations and preserve prior DB before atomic swap.
         if self.job_store is not None:
             self.job_store.require_archive_all()
-        with self._auth_lock:
-            self._release_field_pins()
-            self._authorized.clear()
+        self._opening.clear()
+        for jid in tuple(self._authorized):
+            self._drop_authorization(jid)
         if self._conn is not None:
             self._conn.close()
             self._conn = None
@@ -2558,7 +2567,115 @@ class HistoryStore:
         return {'entries': len(by_num), 'attempts': len(records), 'skipped': skipped}
 
 
-# RPC handler entry points (called on Service thread).
+class Settlement(HistoryStore):
+    """Verify a finished child before the service exposes a terminal snapshot."""
+
+    def __init__(self, store, row):
+        self.root, self.runs_dir, self._root_final_path = store.root, store.runs_dir, store._root_final_path
+        self.row = dict(row)
+        self.hx = store.hx
+        self.pins = ExitStack()
+        self.info = self.header = None
+
+    def verify(self):
+        sid, rid = self.row['session_id'], self.row['request_id']
+        folder = self.job_dir(sid, self.row['job_id'])
+        if not (folder / 'terminal.json').exists():
+            return
+        _pin_members(self.pins, self.root, self._root_final_path, folder, ('terminal.json',))
+        terminal = _read_bounded_json(self.root, folder / 'terminal.json')
+        self.state = terminal['state']
+        self.converged = terminal.get('summary', {}).get('converged')
+        if self.state not in ('completed', 'paused'):
+            return
+        folder = self.run_output_dir(sid, rid)
+        members = ('results.h5', 'metrics.json') if self.state == 'completed' else _CHECKPOINT_FILES
+        _pin_members(self.pins, self.root, self._root_final_path, folder, members)
+        self.info = self._extract_run_summary(sid, rid, self.state, self.converged)
+        if self.hx and self.state == 'completed':
+            from tm1.file_io.result_io import load_result_header
+            self.header = load_result_header(folder / 'results.h5', include_model_parameters=False)
+
+    def matches(self, row, state, converged):
+        return (self.info is not None and self.row == row and state == self.state and converged == self.converged)
+
+
+class HistoryRead(HistoryStore):
+    """Run one query with a private read-only connection and no mutable service state."""
+
+    def __init__(self, store, method, params):
+        self.index = store._index_revision(store._db())
+        self.method = method
+        self.params = params
+        self.root, self._root_final_path = store.root, store._root_final_path
+        self.db_path, self.runs_dir = store.db_path, store.runs_dir
+        self.hx, self.session_id = store.hx, store.session_id
+        self.build_fingerprint = store.build_fingerprint
+        self._conn = None
+        self.pending = None
+        self.pins = None
+        self.jid = params.get('job_id')
+        self.prior = None
+        if self.jid is not None:
+            jid = _require_uuid(self.jid, 'params.job_id')
+            self.prior = store._authorized.get(jid)
+            if method == 'history.open':
+                store.revoke_authorization(jid)
+                store._opening[jid] = self
+
+    def revoke_authorization(self, job_id):
+        # The service handles failures after it checks the original identity.
+        pass
+
+    def _authorize(self, snapshot, pins):
+        self.pending = snapshot
+        if pins is not None:
+            self.pins = pins.pop_all()
+
+    def execute(self, handler):
+        _ensure_local_subtree(self.root, self.db_path)
+        for suffix in ('-journal', '-wal', '-shm'):
+            if _is_reparse_or_symlink(self.db_path.with_name(self.db_path.name + suffix)):
+                raise ProtocolError(-32000, 'history.path_invalid', 'Invalid database sidecar.')
+        self._conn = sqlite3.connect(self.db_path.as_uri() + '?mode=ro', uri=True, isolation_level=None)
+        try:
+            self._conn.execute('PRAGMA query_only=ON')
+            self._conn.row_factory = sqlite3.Row
+            return handler(SimpleNamespace(history=self), **self.params)
+        finally:
+            self._conn.close()
+            self._conn = None
+
+    def finish(self, store, success):
+        try:
+            if self.method == 'history.open':
+                if store._opening.get(self.jid) is self:
+                    del store._opening[self.jid]
+                else:
+                    # Reply to the verified read but never restore an invalidated authorization.
+                    self.pending = None
+            if not success:
+                if (self.method == 'history.report_facts' and self.jid not in store._opening
+                        and store._authorized.get(self.jid) is self.prior):
+                    store.revoke_authorization(self.jid)
+                return
+            conn = store._db()
+            if self.jid is not None:
+                row = conn.execute(
+                    'SELECT e.row_version FROM entries e JOIN attempts a ON a.number=e.number WHERE a.job_id=?',
+                    (self.jid,),
+                ).fetchone()
+                if not row or row[0] != self.params['row_version']:
+                    raise ProtocolError(-32000, 'history.conflict', 'The history row changed during verification.')
+            elif self.index != store._index_revision(conn):
+                raise ProtocolError(-32000, 'history.conflict', 'The history index changed during verification.')
+            if self.pending is not None:
+                store._authorize(self.pending, self.pins)
+        finally:
+            if self.pins is not None:
+                self.pins.close()
+
+
 def history_submit(service, **params):
     return service.history.submit(service, **params)
 

@@ -14,16 +14,14 @@ mod study;
 mod tree;
 mod workspace;
 use engine::{Reply, Worker};
+use harness::sweep::{Mutation, Owner};
 use serde_json::{json, Value};
 use tauri::{ipc::Response, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::Mutex;
 use workspace::paths;
 
 use std::time::Duration;
-use tokio::{
-    sync::{MappedMutexGuard, MutexGuard},
-    time::timeout,
-};
+use tokio::time::timeout;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
 };
@@ -41,6 +39,8 @@ impl<T> RecoverLock<T> for std::sync::Mutex<T> {
 #[derive(Default)]
 struct Session {
     worker: Mutex<Option<Worker>>,
+    supervisor: Mutex<()>,
+    recovery: Mutex<()>,
     dialog: Mutex<()>,
     publication: Mutex<()>,
     exports: std::sync::Mutex<ntop_save::Publications>,
@@ -53,21 +53,70 @@ struct Session {
     // Session-level active parameter sweep lease (forbids concurrent solves & freezes close gaps).
     sweep: std::sync::Arc<std::sync::Mutex<harness::sweep::SweepLease>>,
 }
+struct Permit {
+    gate: std::sync::Arc<std::sync::Mutex<harness::sweep::SweepLease>>,
+    ticket: Owner,
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut gate = self.gate.recover_lock();
+        if gate
+            .owner
+            .as_ref()
+            .is_some_and(|o| o.phase == self.ticket.phase)
+        {
+            gate.release(&self.ticket);
+        }
+    }
+}
 impl Session {
+    fn begin(&self, worker: &mut Worker, kind: Mutation) -> Reply<Permit> {
+        let key = workspace::uuid()?;
+        if !worker.alive() {
+            return Err(engine::OFFLINE.into());
+        }
+        if self.exports.recover_lock().deferred_recovery {
+            return Err("工作区正在恢复记录".into());
+        }
+        let mut gate = self.sweep.recover_lock();
+        if !study::generation_ok(self, worker.generation) {
+            return Err(engine::OFFLINE.into());
+        }
+        let ticket = gate.reserve(worker.generation, kind, key, None)?;
+        worker.ticket = Some(ticket.clone());
+        Ok(Permit {
+            gate: self.sweep.clone(),
+            ticket,
+        })
+    }
     fn reserve_run(&self, generation: u32, prompt: &'static str) -> Reply<()> {
-        let gate = self.sweep.recover_lock();
-        if gate.occupied() {
-            return Err("已有计算、研究或导出正在进行，或工作台正在关闭".into());
+        let key = workspace::uuid()?;
+        {
+            let mut gate = self.sweep.recover_lock();
+            if !study::generation_ok(self, generation) {
+                return Err(engine::OFFLINE.into());
+            }
+            gate.reserve(generation, Mutation::Approve, key, None)?;
         }
         self.set_prompt(generation, Some(prompt));
         Ok(())
     }
     fn set_prompt(&self, generation: u32, text: Option<&'static str>) {
+        // The approval journal can fail before report_submit binds the request.
+        if text.is_none() {
+            let mut gate = self.sweep.recover_lock();
+            if let Some(ticket) = gate.pending_approval(generation) {
+                gate.release(&ticket);
+            }
+        }
+        self.update_prompt(generation, text)
+    }
+    fn update_prompt(&self, generation: u32, text: Option<&'static str>) {
         let mut guard = self.prompt.recover_lock();
         let active = self
             .active_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        if generation == 0 || active == 0 || active == generation {
+        if generation == 0 || active == generation {
             *guard = (generation, text);
         }
     }
@@ -80,113 +129,148 @@ impl Session {
     fn prompt_text(&self) -> Option<&'static str> {
         self.prompt.recover_lock().1
     }
-    async fn current(&self, generation: u32) -> Reply<MappedMutexGuard<'_, Worker>> {
-        let guard = self.worker.lock().await;
-        MutexGuard::try_map(guard, |slot| {
-            slot.as_mut()
-                .and_then(|w| (w.generation == generation && w.alive()).then_some(w))
-        })
-        .map_err(|_| engine::OFFLINE.into())
+    async fn current(&self, generation: u32) -> Reply<Worker> {
+        let mut worker = self
+            .worker
+            .lock()
+            .await
+            .as_ref()
+            .filter(|w| w.generation == generation)
+            .cloned()
+            .ok_or(engine::OFFLINE)?;
+        if !worker.alive() {
+            return Err(engine::OFFLINE.into());
+        }
+        worker.gate = Some(self.sweep.clone());
+        Ok(worker)
+    }
+    fn retired(&self, generation: u32) {
+        use std::sync::atomic::Ordering;
+        let _ = self.active_generation.compare_exchange(
+            generation,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.clear_prompt_generation(generation);
+        self.exports.recover_lock().revoke_generation(generation);
+        self.builds.recover_lock().revoke_generation(generation);
+        let mut gate = self.sweep.recover_lock();
+        if gate.owner.as_ref().is_some_and(|o| {
+            o.generation == generation && !matches!(o.kind, Mutation::Sweep | Mutation::Study)
+        }) {
+            gate.owner = None;
+        }
+    }
+    async fn close_owner(&self, ticket: Owner) {
+        let deadline = {
+            let mut gate = self.sweep.recover_lock();
+            if !gate.closing {
+                return;
+            }
+            if ticket.kind == Mutation::Sweep {
+                gate.request_stop(Some((&ticket.request_id, ticket.generation)));
+            }
+            let Some(owner) = gate.owner.as_mut().filter(|o| o.matches(&ticket)) else {
+                return;
+            };
+            *owner
+                .stop_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(10))
+        };
+        let drain = async {
+            let mut sent = false;
+            loop {
+                let current = self.sweep.recover_lock().owner.clone();
+                let Some(owner) = current.filter(|o| o.matches(&ticket)) else {
+                    return;
+                };
+                if owner.kind != Mutation::Sweep {
+                    if let Some(job) = owner.job_id {
+                        let Ok(mut worker) = self.current(owner.generation).await else {
+                            return;
+                        };
+                        let action = if sent { "status" } else { "cancel" };
+                        let _ = worker.control(action, Some(job)).await;
+                        sent = true;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        if tokio::time::timeout_at(deadline, drain).await.is_err()
+            && self
+                .sweep
+                .recover_lock()
+                .owner
+                .as_ref()
+                .is_some_and(|o| o.matches(&ticket))
+        {
+            self.force_terminate_generation(ticket.generation).await;
+        }
     }
     async fn stop(&self, grace: Duration) {
         let result = timeout(grace, async {
-            let mut guard = self.worker.lock().await;
-            if let Some(mut worker) = guard.take() {
+            let _serial = self.supervisor.lock().await;
+            let slot = self.worker.lock().await.take();
+            if let Some(worker) = slot {
                 worker.shutdown().await;
+                self.retired(worker.generation);
             } else if let Ok(pin) = block::Pinned::new(paths().v1.join("exchange")) {
-                pin.reclaim()
+                pin.reclaim();
             }
         })
         .await;
         if result.is_err() {
             self.watch.stop();
-            let _ = timeout(Duration::from_secs(2), async {
-                let mut guard = self.worker.lock().await;
-                drop(guard.take());
-                if let Ok(pin) = block::Pinned::new(paths().v1.join("exchange")) {
-                    pin.reclaim()
-                }
-            })
-            .await;
         }
-        self.set_prompt(0, None);
+        self.update_prompt(0, None);
     }
     async fn force_terminate_generation(&self, generation: u32) {
-        use std::sync::atomic::Ordering;
-        let done = timeout(Duration::from_secs(1), async {
+        let _serial = self.supervisor.lock().await;
+        let worker = {
             let mut slot = self.worker.lock().await;
             if slot.as_ref().is_some_and(|w| w.generation == generation) {
-                if let Some(mut worker) = slot.take() {
-                    worker.shutdown().await;
-                }
-                let _ = self.active_generation.compare_exchange(
-                    generation,
-                    0,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                self.clear_prompt_generation(generation);
+                slot.take()
+            } else {
+                None
             }
-        })
-        .await;
-        if done.is_err() {
-            // Atomically check generation AND take the pinned Tree inside the single Watch lock,
-            // so even if a newer generation rebinds concurrently we never terminate its tree.
-            let _ = self.watch.stop_generation(generation);
-            let _ = timeout(Duration::from_secs(2), async {
-                let mut slot = self.worker.lock().await;
-                if slot.as_ref().is_some_and(|w| w.generation == generation) {
-                    drop(slot.take());
-                }
-            })
-            .await;
-            // Always clean up generation-matched metadata even if the worker's last Arc<Tree>
-            // was already dropped when shutdown() timed out.
-            let _ = self.active_generation.compare_exchange(
-                generation,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            self.clear_prompt_generation(generation);
+        };
+        if let Some(w) = worker {
+            if w.confirm_exit().await.is_err() {
+                self.watch.stop_generation(generation);
+            }
         }
+        self.retired(generation);
     }
 }
-// Check idle Workers even if WebView2 throttles background timers. An in-flight RPC handles EOF itself.
+
 async fn monitor(app: tauri::AppHandle, generation: u32) {
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let session = app.state::<Session>();
-        let Ok(mut slot) = session.worker.try_lock() else {
-            continue;
-        };
-        let Some(w) = slot.as_mut() else { return };
-        if w.generation != generation {
+        let current = session
+            .worker
+            .lock()
+            .await
+            .as_ref()
+            .filter(|w| w.generation == generation)
+            .cloned();
+        let Some(mut w) = current else {
             return;
-        }
+        };
         if !w.alive() {
-            if !session
-                .sweep
-                .recover_lock()
-                .study
-                .as_ref()
-                .is_some_and(|s| s.generation == generation)
-            {
-                slot.take();
-            }
-            let _ = session.active_generation.compare_exchange(
-                generation,
-                0,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            );
-            drop(slot);
+            session.force_terminate_generation(generation).await;
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.eval(format!(
                     "window.dispatchEvent(new CustomEvent('tm1-exited',{{detail:{generation}}}))"
                 ));
             }
             return;
+        }
+        let deferred = session.exports.recover_lock().deferred_recovery;
+        if deferred && !session.sweep.recover_lock().closing {
+            let _ = study::try_complete_deferred_recovery(&session, &mut w).await;
         }
     }
 }
@@ -201,19 +285,19 @@ async fn bench_replay(generation: u32, session: State<'_, Session>) -> Reply<Val
 
 #[tauri::command]
 async fn connect(app: tauri::AppHandle, session: State<'_, Session>) -> Reply<Value> {
-    let mut service = session.worker.lock().await;
-    if !service.as_mut().is_some_and(Worker::alive) {
-        if session.sweep.recover_lock().closing {
-            return Err("工作台正在关闭。".into());
-        }
-        if let Some(old) = service.as_mut() {
+    let _serial = session.supervisor.lock().await;
+    if session.sweep.recover_lock().closing {
+        return Err("工作台正在关闭。".into());
+    }
+    let old = session.worker.lock().await.clone();
+    let worker = if let Some(worker) = old.as_ref().filter(|w| w.alive()) {
+        worker.clone()
+    } else {
+        if let Some(old) = old {
+            session.retired(old.generation);
             old.confirm_exit().await?;
+            session.worker.lock().await.take();
         }
-        service.take();
-        session
-            .active_generation
-            .store(0, std::sync::atomic::Ordering::Release);
-        session.set_prompt(0, None);
         let mut worker = Worker::start(&session.watch).await?;
         if let Err(error) = study::recover(&session, &mut worker).await {
             worker.confirm_exit().await?;
@@ -224,14 +308,15 @@ async fn connect(app: tauri::AppHandle, session: State<'_, Session>) -> Reply<Va
             if gate.closing {
                 return Err("工作台正在关闭。".into());
             }
+            worker.online();
             session
                 .active_generation
                 .store(worker.generation, std::sync::atomic::Ordering::Release);
         }
+        *session.worker.lock().await = Some(worker.clone());
         tauri::async_runtime::spawn(monitor(app, worker.generation));
-        *service = Some(worker);
-    }
-    let worker = service.as_ref().ok_or(engine::OFFLINE)?;
+        worker
+    };
     Ok(
         json!({"workspace_mode":paths().mode,"workspace_id":paths().id,"generation":worker.generation,"hello":worker.hello,"cases":worker.cases}),
     )
@@ -248,9 +333,13 @@ async fn simulate(
     if !study::try_complete_deferred_recovery(&session, &mut worker).await? {
         return Err("工作区正在恢复记录，请稍后刷新状态。".into());
     }
-    session.reserve_run(generation, engine::RUNNING_CLOSE)?;
+    let _permit = session.begin(&mut worker, Mutation::Run)?;
+    session.update_prompt(generation, Some(engine::RUNNING_CLOSE));
     let result = worker.start_run_from(revision, config, source).await;
-    session.set_prompt(generation, worker.close_prompt());
+    if result.is_err() {
+        worker.abandon();
+    }
+    session.update_prompt(generation, worker.close_prompt());
     result
 }
 #[tauri::command]
@@ -264,14 +353,19 @@ async fn job(
         return Err("请选择当前暂停任务。".into());
     }
     let mut worker = session.current(generation).await?;
-    if action == "resume" {
+    let mut _permit = None;
+    if matches!(action.as_str(), "resume" | "detach") {
         if !study::try_complete_deferred_recovery(&session, &mut worker).await? {
             return Err("工作区正在恢复记录，请稍后刷新状态。".into());
         }
-        session.reserve_run(generation, engine::RUNNING_CLOSE)?;
+        _permit = Some(session.begin(&mut worker, Mutation::Resume)?);
+        session.update_prompt(generation, Some(engine::RUNNING_CLOSE));
     }
     let result = worker.control(&action, expected_job_id).await;
-    session.set_prompt(generation, worker.close_prompt());
+    if result.is_err() {
+        worker.abandon();
+    }
+    session.update_prompt(generation, worker.close_prompt());
     result
 }
 #[tauri::command]
@@ -291,9 +385,7 @@ async fn resolve_flow(
 #[tauri::command]
 async fn apply_preview(generation: u32, revision: u32, session: State<'_, Session>) -> Reply<()> {
     let mut worker = session.current(generation).await?;
-    if session.sweep.recover_lock().occupied() {
-        return Err("请等待当前任务完成".into());
-    }
+    let _permit = session.begin(&mut worker, Mutation::Apply)?;
     worker.apply_preview(revision)
 }
 #[tauri::command]
@@ -356,8 +448,18 @@ async fn export_case(
     Ok(json!({"label":path.file_name().ok_or("文件名无效")?.to_string_lossy(),"revision":revision}))
 }
 #[tauri::command]
-async fn describe(id: String, generation: u32, session: State<'_, Session>) -> Reply<Value> {
-    session.current(generation).await?.describe(&id).await
+async fn describe(
+    id: String,
+    view_id: Option<String>,
+    generation: u32,
+    session: State<'_, Session>,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .viewport(view_id)?
+        .describe(&id)
+        .await
 }
 async fn block_response(
     app: tauri::AppHandle,
@@ -381,6 +483,7 @@ async fn fields(
 }
 #[tauri::command]
 async fn describe_group(
+    view_id: Option<String>,
     id: String,
     result_id: String,
     group: block::Group,
@@ -390,6 +493,7 @@ async fn describe_group(
     session
         .current(generation)
         .await?
+        .viewport(view_id)?
         .describe_group(&id, &result_id, group)
         .await
 }
@@ -404,6 +508,7 @@ async fn field_group(
 }
 #[tauri::command]
 async fn describe_mesh(
+    view_id: Option<String>,
     request: engine::MeshRequest,
     phase: String,
     detail: String,
@@ -413,6 +518,7 @@ async fn describe_mesh(
     session
         .current(generation)
         .await?
+        .viewport(view_id)?
         .describe_mesh(request, phase, detail)
         .await
 }
@@ -432,9 +538,11 @@ async fn compute_settings(
     session: State<'_, Session>,
 ) -> Reply<Value> {
     let mut worker = session.current(generation).await?;
-    if request["action"] == "save" && session.sweep.recover_lock().occupied() {
-        return Err("任务期间不能更改计算设置".into());
-    }
+    let _permit = if request["action"] == "save" {
+        Some(session.begin(&mut worker, Mutation::Settings)?)
+    } else {
+        None
+    };
     worker.compute_settings(request).await
 }
 #[tauri::command]
@@ -509,9 +617,13 @@ async fn history_resume(
     if !study::try_complete_deferred_recovery(&session, &mut worker).await? {
         return Err("工作区正在恢复记录，请稍后刷新状态。".into());
     }
-    session.reserve_run(generation, engine::RUNNING_CLOSE)?;
+    let _permit = session.begin(&mut worker, Mutation::Resume)?;
+    session.update_prompt(generation, Some(engine::RUNNING_CLOSE));
     let result = worker.history_resume(job_id, row_version).await;
-    session.set_prompt(generation, worker.close_prompt());
+    if result.is_err() {
+        worker.abandon();
+    }
+    session.update_prompt(generation, worker.close_prompt());
     result
 }
 #[tauri::command]
@@ -548,15 +660,15 @@ async fn history_set_hidden(
     row_version: u64,
     hidden: bool,
 ) -> Reply<Value> {
-    session
-        .current(generation)
-        .await?
-        .history_set_hidden(job_id, row_version, hidden)
-        .await
+    let mut worker = session.current(generation).await?;
+    let _permit = session.begin(&mut worker, Mutation::History)?;
+    worker.history_set_hidden(job_id, row_version, hidden).await
 }
 #[tauri::command]
 async fn history_rebuild(generation: u32, session: State<'_, Session>) -> Reply<Value> {
-    session.current(generation).await?.history_rebuild().await
+    let mut worker = session.current(generation).await?;
+    let _permit = session.begin(&mut worker, Mutation::History)?;
+    worker.history_rebuild().await
 }
 #[tauri::command]
 async fn show_files(
@@ -568,6 +680,20 @@ async fn show_files(
         .current(generation)
         .await?
         .show_files(job_id.as_deref())
+}
+#[tauri::command(rename = "ntop_configure")]
+async fn configure_notebook(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    generation: u32,
+    request: Value,
+) -> Reply<Value> {
+    let session = app.state::<Session>();
+    let mut worker = session.current(generation).await?;
+    let Ok(_owner) = session.begin(&mut worker, Mutation::Notebook) else {
+        return Ok(study::fail("busy"));
+    };
+    ntop_config::ntop_configure(app.clone(), window, generation, request).await
 }
 fn self_check() -> bool {
     paths().check
@@ -624,7 +750,7 @@ fn main() {
             study::study,
             ntop_save::ntop_save,
             ntop_save::ntop_reveal,
-            ntop_config::ntop_configure,
+            configure_notebook,
             ntop_build::ntop_check,
             ntop_build::ntop_build,
             ntop_build::ntop_recover,
@@ -732,13 +858,13 @@ fn main() {
                 ..
             } => {
                 // Freeze sweep point dispatch BEFORE prompting so no next point can fire in the gap.
-                let (sweep_prompt, study) = {
+                let (sweep_prompt, study, ticket) = {
                     let mut gate = session.sweep.recover_lock();
-                    if gate.closing && gate.study.is_some() {
+                    if gate.closing {
                         api.prevent_close();
                         return;
                     }
-                    (gate.freeze_for_close(), gate.study.clone())
+                    (gate.freeze_for_close(), gate.study.clone(), gate.owner.clone())
                 };
                 let prompt = study
                     .as_ref()
@@ -746,10 +872,11 @@ fn main() {
                         "研究任务正在收尾。关闭后请重新核对任务和导出结果，避免重复发布。确定关闭？"
                     })
                     .or(sweep_prompt)
+                    .or_else(||ticket.as_ref().map(|_|engine::RUNNING_CLOSE))
                     .or_else(|| {
                         session.worker.try_lock().map_or_else(
                             |_| session.prompt_text(),
-                            |slot| slot.as_ref().and_then(Worker::close_prompt),
+                            |slot| slot.as_ref().and_then(Worker::close_prompt).or_else(||session.prompt_text()),
                         )
                     });
                 if let Some(text) = prompt.filter(|_| !self_check()) {
@@ -768,19 +895,29 @@ fn main() {
                     } != IDYES
                     {
                         session.sweep.recover_lock().unfreeze_after_cancel_close();
-                        api.prevent_close()
-                    } else if let Some(lease) = study {
                         api.prevent_close();
-                        study::close(app.clone(), lease);
-                    } else if sweep_prompt.is_some() {
-                        session.sweep.recover_lock().request_stop(None);
+                        return;
                     }
-                } else if sweep_prompt.is_some() {
-                    session.sweep.recover_lock().request_stop(None);
+                }
+                if let Some(lease) = study {
+                    api.prevent_close();
+                    study::close(app.clone(), lease);
+                } else if let Some(ticket) = ticket {
+                    api.prevent_close();
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let session = app.state::<Session>();
+                        session.close_owner(ticket).await;
+                        drop(session.publication.lock().await);
+                        app.exit(0);
+                    });
                 }
             }
             tauri::RunEvent::Exit => {
-                tauri::async_runtime::block_on(session.stop(Duration::from_secs(9)))
+                tauri::async_runtime::block_on(async {
+                    drop(session.publication.lock().await);
+                    session.stop(Duration::from_secs(12)).await;
+                })
             }
             _ => {}
         }
@@ -827,7 +964,7 @@ mod tests {
     }
     async fn run_case(worker: &mut Worker, config: Value) -> Reply<Value> {
         let snapshot = worker.preview(config.clone(), false).await?;
-        worker.validated = Some((1, snapshot));
+        worker.set_validated(1, snapshot);
         worker.start_run(1, config).await
     }
     fn exchange_file(id: &str) -> std::path::PathBuf {
@@ -916,7 +1053,7 @@ mod tests {
                 assert!(index < 199, "{status}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            assert_eq!(worker.job_id(), Some(parent.as_str()));
+            assert_eq!(worker.job_id().as_deref(), Some(parent.as_str()));
         }
         worker.control("detach", Some(parent)).await.unwrap();
         run_case(&mut worker, engine::fixture("air-2d"))
@@ -927,7 +1064,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a configured Python interpreter and published native libraries"]
     async fn real_engine() {
-        let mut service = Worker::start(&tree::Watch::default()).await.unwrap();
+        let (mut service, probe) = Worker::start_probe(&tree::Watch::default()).await.unwrap();
         let settings = service
             .compute_settings(json!({"action":"read"}))
             .await
@@ -1100,6 +1237,28 @@ mod tests {
         let mut invalid = engine::fixture("air-2d");
         invalid["geometry"]["t_wall_mm"] = json!(7);
         assert!(service.start_run(1, invalid).await.is_err());
+        let hold = probe.join("hold.mesh");
+        std::fs::write(&hold, []).unwrap();
+        let mut slow = service.clone();
+        let mesh = tokio::spawn(async move {
+            slow.describe_mesh(
+                engine::MeshRequest::Config {
+                    config: engine::fixture("air-3d"),
+                },
+                "S".into(),
+                "low".into(),
+            )
+            .await
+            .unwrap()
+        });
+        timeout(Duration::from_secs(15), async {
+            while !probe.join("entered.mesh").exists() {
+                assert!(!mesh.is_finished());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         run_case(&mut service, engine::fixture("air-2d"))
             .await
             .unwrap();
@@ -1107,7 +1266,40 @@ mod tests {
             .start_run(1, engine::fixture("air-3d"))
             .await
             .is_err());
-        service.control("cancel", None).await.unwrap();
+        let mut a = service.clone();
+        let mut b = service.clone();
+        let mut c = service.clone();
+        let mut d = service.clone();
+        let mut status = service.clone();
+        let job = service.job_id().unwrap();
+        let (page, choice, grid, budget, snapshot, stop) =
+            timeout(Duration::from_secs(20), async {
+                tokio::join!(
+                    a.history_list("visible".into(), Some(5), None),
+                    b.compute_settings(json!({"action":"read"})),
+                    c.preview(engine::fixture("air-2d"), false),
+                    d.compute_settings(
+                        json!({"action":"preview","cell_count":500000,"dimension":3})
+                    ),
+                    status.control("status", Some(job.clone())),
+                    service.control("cancel", Some(job.clone()))
+                )
+            })
+            .await
+            .unwrap();
+        assert!(page.unwrap()["items"].is_array());
+        assert_eq!(choice.unwrap()["choice"], settings["choice"]);
+        assert!(grid.unwrap()["grid"].is_object());
+        assert_eq!(budget.unwrap()["mode"], threads["mode"]);
+        assert_eq!(snapshot.unwrap()["id"], job);
+        assert_eq!(stop.unwrap()["id"], job);
+        assert!(!mesh.is_finished());
+        std::fs::remove_file(hold).unwrap();
+        let rid = mesh.await.unwrap();
+        service
+            .consume_mesh(rid["resource_id"].as_str().unwrap(), true)
+            .await
+            .unwrap();
         assert_eq!(terminal(&mut service).await["state"], "cancelled");
         for dir in [4, 5] {
             let mut z = engine::fixture("air-3d");
@@ -1218,8 +1410,8 @@ mod tests {
             .unwrap();
         assert_eq!(batch.as_object().unwrap().len(), 1);
         assert_eq!(&batch[id], row);
-        let validated = service.validated.clone();
-        let trial = service.trial.clone();
+        let validated = service.preview_slot(false);
+        let trial = service.preview_slot(true);
         let candidate = service.history_copy(id.clone(), version).await.unwrap();
         assert_eq!(candidate["gridChanged"], false);
         assert_eq!(candidate["flowChanged"], false);
@@ -1227,8 +1419,8 @@ mod tests {
         assert_eq!(opened["config"], candidate["config"]);
         assert_eq!(opened["inlets_k"], first["inletsK"]);
         assert!(opened.get("session_id").is_none() && opened.get("output_dir").is_none());
-        assert_eq!(service.validated, validated);
-        assert_eq!(service.trial, trial);
+        assert_eq!(service.preview_slot(false), validated);
+        assert_eq!(service.preview_slot(true), trial);
         let restored = service.describe(id).await.unwrap();
         assert_eq!(restored["metrics"], first["metrics"]);
         let resource = restored["descriptor"]["resource_id"].as_str().unwrap();

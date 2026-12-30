@@ -1,11 +1,15 @@
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
+from types import SimpleNamespace
 import os
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 import signal
 import subprocess
 import sys
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 import traceback
 
@@ -97,7 +101,6 @@ def _reply_frame(identifier, message):
 
 def _queries(catalog, args, queries, events, exchange=None, mesh_cache=None, build_fingerprint=None):
     from .query import warm_geometry
-    from .surface_mesh import export_lattice_mesh, export_surface_mesh
     while item := queries.get():
         identifier, method, params = item
         try:
@@ -106,24 +109,6 @@ def _queries(catalog, args, queries, events, exchange=None, mesh_cache=None, bui
                 result = handler(catalog, args, exchange=exchange, build_fingerprint=build_fingerprint, **params)
             elif method.startswith('case.') or method == 'model.tpms_point':
                 result = handler(**params, hx=getattr(args, 'desktop_physics', None) == 'hx-v1')
-            elif method == 'geometry.export_lattice_mesh':
-                result = export_lattice_mesh(exchange, mesh_cache, hx=getattr(args, 'desktop_physics', None) == 'hx-v1', **params)
-            elif method == 'geometry.export_study_mesh':
-                result = handler(exchange, mesh_cache, **params)
-            elif method == 'result.export_field_block':
-                if exchange is None:
-                    raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
-                result = exchange.export_job(**params)
-            elif method == 'result.export_field_group':
-                if exchange is None:
-                    raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
-                result = exchange.export_group(**params)
-            elif method == 'result.export_surface_mesh':
-                result = export_surface_mesh(exchange, mesh_cache, **params)
-            elif method == 'result.release_block':
-                if exchange is None:
-                    raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
-                result = exchange.release(**params)
             else:
                 result = handler(**params)
             message = dict(jsonrpc='2.0', id=identifier, result=result)
@@ -155,10 +140,32 @@ def _write(writer, data):
         remaining = remaining[writer.write(remaining):]
 
 JOB_OBJECT_VARIABLE = 'TM1_JOB_OBJECT'
+_WORKER_ENV = frozenset("""
+    SYSTEMROOT WINDIR COMSPEC PATH PATHEXT SYSTEMDRIVE TEMP TMP TMPDIR USERPROFILE HOMEDRIVE HOMEPATH
+    APPDATA LOCALAPPDATA PROGRAMDATA PROGRAMFILES PROGRAMFILES(X86) COMMONPROGRAMFILES NUMBER_OF_PROCESSORS
+    PROCESSOR_ARCHITECTURE LANG LC_ALL PYTHONPATH PYTHONHOME PYTHONUTF8 PYTHONDONTWRITEBYTECODE PYTHONIOENCODING
+    PYTHONNOUSERSITE VIRTUAL_ENV OPENBLAS_NUM_THREADS MKL_NUM_THREADS OMP_NUM_THREADS NUMEXPR_NUM_THREADS
+    TPMSHX_GEOMETRY_EXTENSION TPMSHX_PREPARATION_EXTENSION TPMSHX_RESULT_EXTENSION TPMSHX_NATIVE_SOLVER_EXTENSION
+    TPMSHX_SOLVER_EXTENSION TM1_NATIVE_DIR
+""".split())
+
+
+def worker_env(env):
+    """Copy only runtime inputs. The host must pass capabilities separately."""
+    return {k: v for k, v in env.items() if k.upper() in _WORKER_ENV}
+
+
+def child_env(env, *, mcp_routes=False):
+    child = worker_env(env)
+    if JOB_OBJECT_VARIABLE in env:
+        child[JOB_OBJECT_VARIABLE] = env[JOB_OBJECT_VARIABLE]
+    if mcp_routes:
+        child['TM1_MCP_ROUTES'] = '1'
+    return child
 
 def desktop_child_env(env, job, *, study):
     # The desktop host clears the environment before it sets the parent limits.
-    child = {k: v for k, v in env.items() if k.upper() != 'TM1_NTOP_TOKEN'}
+    child = child_env(env)
     for key in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'OMP_NUM_THREADS'):
         child.pop(key, None)
     if study:
@@ -169,12 +176,15 @@ def desktop_child_env(env, job, *, study):
     return child
 
 class WindowsJob:
-    def __init__(self):
+    def __init__(self, *, kill_on_close=False):
         import ctypes
         from ctypes import wintypes
         self.api = ctypes.WinDLL('kernel32', use_last_error=True)
         for name, argtypes, restype in (
                 ('CreateJobObjectW', (wintypes.LPVOID, wintypes.LPCWSTR), wintypes.HANDLE),
+                ('SetInformationJobObject', (wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD), wintypes.BOOL),
+                ('AssignProcessToJobObject', (wintypes.HANDLE, wintypes.HANDLE), wintypes.BOOL),
+                ('OpenProcess', (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD), wintypes.HANDLE),
                 ('TerminateJobObject', (wintypes.HANDLE, wintypes.UINT), wintypes.BOOL),
                 ('CloseHandle', (wintypes.HANDLE,), wintypes.BOOL)):
             fn = getattr(self.api, name)
@@ -182,6 +192,35 @@ class WindowsJob:
         self.handle = self.api.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
+
+        if kill_on_close:
+            class BasicLimits(ctypes.Structure):
+                _fields_ = [('per_process', ctypes.c_int64), ('per_job', ctypes.c_int64),
+                            ('flags', wintypes.DWORD), ('minimum', ctypes.c_size_t), ('maximum', ctypes.c_size_t),
+                            ('active', wintypes.DWORD), ('affinity', ctypes.c_size_t),
+                            ('priority', wintypes.DWORD), ('scheduling', wintypes.DWORD)]
+
+            class ExtendedLimits(ctypes.Structure):
+                _fields_ = [('basic', BasicLimits), ('io', ctypes.c_uint64 * 6), ('memory', ctypes.c_size_t * 4)]
+
+            limits = ExtendedLimits()
+            limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not self.api.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                error = ctypes.WinError(ctypes.get_last_error())
+                self.close()
+                raise error
+
+    def assign(self, pid):
+        """Attach a new process before the host sends any requests."""
+        import ctypes
+        process = self.api.OpenProcess(0x0101, False, pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not self.api.AssignProcessToJobObject(self.handle, process):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            self.api.CloseHandle(process)
 
     def popen_options(self):
         os.set_handle_inheritable(self.handle, True)
@@ -198,7 +237,9 @@ class WindowsJob:
             print(f'{job_id}: could not stop the Windows Job Object: {error}', file=sys.stderr, flush=True)
 
     def close(self):
-        self.api.CloseHandle(self.handle)
+        if self.handle:
+            self.api.CloseHandle(self.handle)
+            self.handle = None
 
 @dataclass
 class Child:
@@ -214,7 +255,7 @@ class Child:
         with self.lock:
             if self.arrival is None:
                 self.arrival = monotonic()
-            incoming.put(item)
+        incoming.put(item)
 
     def close_input(self):
         if not self.process.stdin.closed:
@@ -272,9 +313,9 @@ class Service:
         self.incoming = incoming
         self.writer = writer
         self.children = {}
+        self.settlements = {}
         self.helper = None
         self.helper_cancel = None
-        self.mesh_cancel = None
         self.closing = False
         self.final_status = 0
         self.next_recovery = 0.
@@ -311,10 +352,10 @@ class Service:
 
     def close(self):
         self.closing = True
+        if hasattr(self, 'reads'):
+            self.reads.cancel()
         if self.studies:
             self.studies.bindings.clear()
-        if self.mesh_cancel is not None:
-            self.mesh_cancel.cancel()
         if self.helper_cancel is not None:
             self.helper_cancel.cancel()
         for child in self.children.values():
@@ -339,7 +380,7 @@ class Service:
                 else:
                     self.studies.settle(job)
         elif self.history is not None:
-            self.history.on_job_settled(job)
+            self.history.on_job_settled(job, self.settlements.get(job.job_id))
         self.store.trim()
 
     def start_helper(self, job):
@@ -386,13 +427,15 @@ class Service:
                 from .compute_settings import require_capacity
                 require_capacity(job.record['cpu_limit'])
             if os.name == 'nt':
-                group = WindowsJob()
+                group = WindowsJob(kill_on_close=True)
                 options = dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **group.popen_options())
             else:
                 options = dict(start_new_session=True)
             if self.history is not None:
                 options['env'] = desktop_child_env(
                     options.get('env', os.environ), job, study=job.job_id in self.studies.jobs)
+            else:
+                options['env'] = child_env(options.get('env', os.environ), mcp_routes=self.catalog.mcp_routes)
             with (job.directory / 'child.log').open('ab') as log:
                 process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                                            bufsize=0, close_fds=True, **options)
@@ -496,6 +539,24 @@ class Service:
             self.child_exit(job_id)
 
     def child_exit(self, job_id):
+        if self.history and job_id not in self.studies.jobs:
+            prepared = self.history.prepare_settlement(job_id)
+            if prepared:
+                self.settlements[job_id] = prepared
+                future = self.reads.io.submit(prepared.verify)
+                future.add_done_callback(lambda f: self.incoming.put(('archive_done', (job_id, f))))
+                return
+        self._settle(job_id)
+
+    def archive_done(self, job_id, future):
+        try:
+            if future.exception() is not None:
+                self.settlements[job_id].info = None
+            self._settle(job_id)
+        finally:
+            self.settlements.pop(job_id).pins.close()
+
+    def _settle(self, job_id):
         child = self.children.pop(job_id)
         if child.group:
             child.group.close()
@@ -585,11 +646,199 @@ def pause(service, job_id):
 def cancel(service, job_id):
     return service.action(job_id, 'cancel')
 
+MESH = {'geometry.export_lattice_mesh', 'geometry.export_study_mesh', 'result.export_surface_mesh'}
+FIELDS = {'result.export_field_block', 'result.export_field_group'}
+ARCHIVE = {'history.open', 'history.report_facts', 'history.resume_check', 'history.parameters',
+           'history.list', 'history.batch'}
+STUDY_READ = {'study.list', 'study.open', 'study.detail'}
+
+
+@dataclass
+class Read:
+    identifier: str
+    method: str
+    work: object = None
+    history: object = None
+    studies: object = None
+    authorization: dict | None = None
+    revoked: Event = field(default_factory=Event)
+    view: tuple | None = None
+    epoch: int = 0
+    cancel: object = None
+
+
+def _cancelled():
+    return ProtocolError(-32000, 'mesh.cancelled', '晶格预览已取消。')
+
+
+class Reads:
+    """The service loop owns admission, snapshots, completion and cancellation."""
+
+    def __init__(self, service, args):
+        self.service = service
+        self.hx = getattr(args, 'desktop_physics', None) == 'hx-v1'
+        self.io = ThreadPoolExecutor(4, thread_name_prefix='archive-read')
+        self.slow = ThreadPoolExecutor(1, thread_name_prefix='mesh-export')
+        self.running = {}
+        self.mesh = None
+        self.waiting = deque()
+        self.epochs = {}
+        self.closing = False
+
+    def _snapshot(self, read, params):
+        jid = params.pop('job_id')
+        if not isinstance(jid, str) or not jid:
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Invalid job id.', path='params.job_id')
+        expected = params.get('expected_result_id')
+        if (expected is not None or read.method == 'result.export_field_group') and (
+                not isinstance(expected, str) or not expected):
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Invalid result id.', path='params.expected_result_id')
+        if read.method == 'result.export_field_group':
+            from .field_exchange import FIELD_GROUPS
+            if not isinstance(params['group'], str) or params['group'] not in FIELD_GROUPS:
+                raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Invalid field group.', path='params.group')
+        snapshot = self.service.snapshot_for_result(jid)
+        if '_archive' in snapshot:
+            read.authorization = snapshot
+            snapshot = dict(snapshot, _archive=dict(snapshot['_archive'], revoke=read.revoked.set))
+        params['job_snapshot'] = snapshot
+
+    def admit(self, identifier, method, params):
+        from .surface_mesh import export_lattice_mesh, export_surface_mesh
+        service = self.service
+        read = Read(identifier, method)
+        if self.closing or len(self.running) + len(self.waiting) >= 24:
+            raise ProtocolError(-32000, 'block.busy', 'The read queue is full.')
+        if method in ARCHIVE:
+            from .history_store import HistoryRead
+            handler = service.catalog.handler(method)
+            read.history = HistoryRead(service.history, method, params)
+            read.work = partial(read.history.execute, handler)
+        elif method in STUDY_READ or method == 'geometry.export_study_mesh':
+            from .study_store import StudyRead
+            if not self.hx and method in MESH:
+                raise ProtocolError(-32601, 'protocol.invalid_arguments', '研究晶格需要桌面相位能力。')
+            read.studies = StudyRead(service.studies)
+            if method in STUDY_READ:
+                read.work = partial(service.catalog.handler(method), SimpleNamespace(studies=read.studies), **params)
+        if method in FIELDS or method == 'result.export_surface_mesh':
+            self._snapshot(read, params)
+            if method in FIELDS:
+                export = service.exchange.export_job if method == 'result.export_field_block' else service.exchange.export_group
+                read.work = partial(export, **params)
+        if method not in MESH:
+            self._start(self.io, read)
+            return
+
+        if self.hx:
+            from tm1.physical_models.tpms_phase import cancel_flag
+            read.view = params.pop('generation', 0), params.pop('view_id', 'desktop')
+            previous = self.epochs.get(read.view, 0)
+            read.epoch = params.pop('epoch', previous + 1)
+            if read.epoch <= previous:
+                raise _cancelled()
+            if not previous and len(self.epochs) >= 128:
+                raise ProtocolError(-32000, 'block.busy', 'Too many mesh views.')
+            self.epochs[read.view] = read.epoch
+            read.cancel = params['cancel'] = cancel_flag()
+            if self.mesh and self.mesh.view == read.view:
+                self.mesh.cancel.cancel()
+            for old in tuple(self.waiting):
+                if old.view == read.view:
+                    self.waiting.remove(old)
+                    old.cancel.cancel()
+                    service.client(encode(_cancelled().reply(old.identifier)))
+        if method == 'geometry.export_study_mesh':
+            handler = service.catalog.handler(method)
+
+            def study_mesh():
+                snapshot = read.studies.study_mesh(**params)
+                if read.cancel.cancelled():
+                    raise _cancelled()
+                return handler(service.exchange, service.mesh_cache, snapshot=snapshot, phase=params['phase'],
+                               detail=params['detail'], cancel=read.cancel)
+
+            read.work = study_mesh
+        elif method == 'geometry.export_lattice_mesh':
+            read.work = partial(export_lattice_mesh, service.exchange, service.mesh_cache, hx=self.hx, **params)
+        else:
+            read.work = partial(export_surface_mesh, service.exchange, service.mesh_cache, **params)
+        self.waiting.append(read)
+        self._next()
+
+    def _start(self, pool, read):
+        future = pool.submit(read.work)
+        self.running[future] = read
+        future.add_done_callback(lambda f: self.service.incoming.put(('read_done', f)))
+
+    def _next(self):
+        if not self.closing and not self.mesh and self.waiting:
+            self.mesh = self.waiting.popleft()
+            self._start(self.slow, self.mesh)
+
+    def finish(self, future):
+        read = self.running.pop(future)
+        service = self.service
+        result = None
+        try:
+            try:
+                result = future.result()
+            finally:
+                success = not self.closing and not future.cancelled() and future.exception() is None
+                if read.history:
+                    read.history.finish(service.history, success)
+                if read.authorization is not None:
+                    auth = read.authorization
+                    jid = auth['job_id']
+                    if read.revoked.is_set():
+                        service.history._drop_authorization(jid, auth)
+                    if success and service.history.authorized_snapshot(jid) is not auth:
+                        raise ProtocolError(-32000, 'history.conflict', 'The archive authorization changed.')
+                if read.studies and not self.closing:
+                    read.studies.finish(service.studies, mesh=read.method in MESH, success=success)
+            if self.closing or read.cancel is not None and read.cancel.cancelled():
+                raise _cancelled()
+            frame = encode(dict(jsonrpc='2.0', id=read.identifier, result=result))
+        except Exception as error:
+            if isinstance(result, dict) and isinstance(result.get('resource_id'), str):
+                try:
+                    service.exchange.release(result['resource_id'])
+                except ProtocolError:
+                    pass  # The exchange retains the reservation and retries on the next allocation.
+            if self.closing:
+                return
+            failure = _cancelled() if read.cancel is not None and read.cancel.cancelled() else error
+            frame = _reply_frame(read.identifier, _exception_reply(read.identifier, failure))
+        finally:
+            if self.mesh is read:
+                self.mesh = None
+                self._next()
+        service.client(frame)
+
+    def cancel(self):
+        self.closing = True
+        self.waiting.clear()
+        if self.mesh and self.mesh.cancel is not None:
+            self.mesh.cancel.cancel()
+        for future in self.running:
+            future.cancel()
+
+    def close(self):
+        self.cancel()
+        for pool in (self.io, self.slow):
+            pool.shutdown(wait=True, cancel_futures=True)
+        for future in tuple(self.running):
+            self.finish(future)
+
+
 def serve(reader, writer, args):
     desktop_history = getattr(args, 'desktop_workspace', None) is not None
-    catalog = Catalog(desktop_history=desktop_history, desktop_hx=getattr(args, 'desktop_physics', None) == 'hx-v1')
-    events, queries = Queue(), Queue()
+    os.environ.pop('TM1_NTOP_TOKEN', None)
+    catalog = Catalog(desktop_history=desktop_history, desktop_hx=getattr(args, 'desktop_physics', None) == 'hx-v1',
+                      mcp_routes=os.environ.pop('TM1_MCP_ROUTES', '') == '1')
+    events, queries = Queue(), Queue(24)
     service = Service(args, catalog, events, writer)
+    reads = service.reads = Reads(service, args)
     Thread(target=_read, args=(reader, catalog, events), name='client-reader', daemon=True).start()
     query_thread = Thread(
         target=_queries,
@@ -622,6 +871,10 @@ def serve(reader, writer, args):
                 if frame is not None:
                     service.client(frame)
                 service.close()
+            elif kind == 'archive_done':
+                service.archive_done(*value)
+            elif kind == 'read_done':
+                reads.finish(value)
             elif kind == 'exited':
                 service.child_exited(*value)
             elif kind == 'ntop_audited':
@@ -643,83 +896,21 @@ def serve(reader, writer, args):
                 service.client(frame)
             elif not service.closing:
                 identifier, method, params = value
-                if method == 'result.export_field_block':
-                    try:
-                        job_id = params['job_id']
-                        expected = params.get('expected_result_id')
-                        if not isinstance(job_id, str) or not job_id:
-                            raise ProtocolError(-32602, 'protocol.invalid_arguments',
-                                                'params.job_id: nonempty string required', path='params.job_id')
-                        if expected is not None and (not isinstance(expected, str) or not expected):
-                            raise ProtocolError(-32602, 'protocol.invalid_arguments',
-                                                'params.expected_result_id: nonempty string required',
-                                                path='params.expected_result_id')
-                        snapshot = service.snapshot_for_result(job_id)
-                    except Exception as error:
-                        service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
-                        continue
-                    queries.put((identifier, method, dict(job_snapshot=snapshot, expected_result_id=expected)))
-                    continue
-                if method == 'result.export_field_group':
-                    try:
-                        from .field_exchange import FIELD_GROUPS
-                        job_id = params['job_id']
-                        expected = params['expected_result_id']
-                        group = params['group']
-                        if not isinstance(job_id, str) or not job_id:
-                            raise ProtocolError(-32602, 'protocol.invalid_arguments',
-                                                'params.job_id: nonempty string required', path='params.job_id')
-                        if not isinstance(expected, str) or not expected:
-                            raise ProtocolError(-32602, 'protocol.invalid_arguments',
-                                                'params.expected_result_id: nonempty string required',
-                                                path='params.expected_result_id')
-                        if not isinstance(group, str) or group not in FIELD_GROUPS:
-                            raise ProtocolError(
-                                -32602, 'protocol.invalid_arguments',
-                                f'params.group: expected one of {sorted(FIELD_GROUPS)}',
-                                path='params.group',
-                            )
-                        snapshot = service.snapshot_for_result(job_id)
-                    except Exception as error:
-                        service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
-                        continue
-                    queries.put((identifier, method, dict(job_snapshot=snapshot, expected_result_id=expected, group=group)))
-                    continue
-                if method in ('geometry.export_study_mesh', 'geometry.export_lattice_mesh', 'result.export_surface_mesh') and getattr(args, 'desktop_physics', None) == 'hx-v1':
-                    from tm1.physical_models.tpms_phase import cancel_flag
-                    if service.mesh_cancel is not None:
-                        service.mesh_cancel.cancel()
-                    service.mesh_cancel = cancel_flag()
-                    if method == 'geometry.export_study_mesh':
-                        try:
-                            snapshot = service.studies.study_mesh(**params)
-                            params = dict(snapshot=snapshot, phase=params['phase'], detail=params['detail'])
-                        except Exception as error:
-                            service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
-                            continue
-                    params['cancel'] = service.mesh_cancel
-                elif method == 'geometry.export_study_mesh':
-                    error = ProtocolError(-32601, 'protocol.invalid_arguments', '研究晶格需要桌面相位能力。')
-                    service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
-                    continue
-                if method == 'result.export_surface_mesh':
-                    try:
-                        job_id = params['job_id']
-                        if not isinstance(job_id, str) or not job_id:
-                            raise ProtocolError(-32602, 'protocol.invalid_arguments',
-                                                'params.job_id: nonempty string required', path='params.job_id')
-                        snapshot = service.snapshot_for_result(job_id)
-                    except Exception as error:
-                        service.client(_reply_frame(identifier, _exception_reply(identifier, error)))
-                        continue
-                    forwarded = {k: v for k, v in params.items() if k != 'job_id'}
-                    forwarded['job_snapshot'] = snapshot
-                    queries.put((identifier, method, forwarded))
-                    continue
-                if not method.startswith(('job.', 'history.', 'study.')):
-                    queries.put((identifier, method, params))
-                    continue
                 try:
+                    if method in ARCHIVE | STUDY_READ | FIELDS | MESH:
+                        reads.admit(identifier, method, params)
+                        continue
+                    if method == 'result.release_block':
+                        service.client(encode(dict(jsonrpc='2.0', id=identifier, result=service.exchange.release(**params))))
+                        continue
+                    if not method.startswith(('job.', 'history.', 'study.')):
+                        try:
+                            queries.put_nowait((identifier, method, params))
+                        except Full as exc:
+                            raise ProtocolError(-32000, 'block.busy', 'The query queue is full.') from exc
+                        continue
+                    if method == 'history.rebuild' and any(r.history for r in reads.running.values()):
+                        raise ProtocolError(-32000, 'history.conflict', 'Wait for archive reads before rebuilding.')
                     if service.studies:
                         if method.startswith('job.'):
                             service.ordinary(params.get('job_id'))
@@ -740,8 +931,14 @@ def serve(reader, writer, args):
                 service.client(frame)
         return service.final_status
     finally:
+        reads.close()
+        while not queries.empty():
+            try:
+                queries.get_nowait()
+            except Empty:
+                break
         queries.put(None)
-        query_thread.join(timeout=10)
+        query_thread.join()
         if service.history is not None:
             service.studies.close()
             service.history.close()

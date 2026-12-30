@@ -168,6 +168,15 @@ def serve(base):
         token=SENTINEL,
     )
     server = bridge._BridgeHTTPServer(("127.0.0.1", 0), runtime)
+
+    class CountingHandler(bridge._BridgeHandler):
+        def do_POST(self):
+            if self.path == "/v1/jobs":
+                with (base / "post-count").open("ab") as stream:
+                    stream.write(b"+")
+            super().do_POST()
+
+    server.RequestHandlerClass = CountingHandler
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     origin = f"http://127.0.0.1:{server.server_port}"

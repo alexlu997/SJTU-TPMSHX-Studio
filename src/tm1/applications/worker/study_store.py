@@ -2,7 +2,7 @@
 
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import copy
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
@@ -896,16 +896,17 @@ class StudyStore:
             return task.get("desktop_hx_v1") is True
         return task.get("base", {}).get("config", {}).get("flags", {}).get("desktop_hx_v1") is True
 
-    def study_mesh(self, study_token, pick, config_sha256, **_):
-        """Resolve only the latest locked load in this Worker session."""
+    @contextmanager
+    def with_resolved_design(self, study_token, pick, config_sha256, *, expected_result_id=...):
+        """Keep the verified design and all artifact handles live until the caller exits."""
         from .study_api import resolve_design
         from tm1.applications.optimization import ntop_mapping as nt
 
-        self.service.ensure_idle()
-        self.expire_previews()
         if not self.hx or not self.locked:
             reject("stale_source")
         token, expires, folder, origin, result_id = self.locked
+        if expected_result_id is not ... and expected_result_id != result_id:
+            reject("stale_source")
         if (study_token != token or pick != origin["pick"] or config_sha256 != origin["config_sha256"]
                 or datetime.now(timezone.utc) >= expires):
             reject("stale_source")
@@ -929,7 +930,12 @@ class StudyStore:
                 reject("stale_source")
             if artifact:
                 nt.verify_result(cfg, nt.field(cfg), artifact)
-            return dict(config=cfg, pick=pick, config_sha256=config_sha256, study_result_id=result_id)
+            yield dict(config=cfg, pick=pick, config_sha256=config_sha256, study_result_id=result_id,
+                       artifact=artifact)
+
+    def study_mesh(self, study_token, pick, config_sha256, **_):
+        with self.with_resolved_design(study_token, pick, config_sha256) as snapshot:
+            return {k: v for k, v in snapshot.items() if k != "artifact"}
 
     def expire_previews(self):
         # The service thread also calls this on the next idle deadline.
@@ -1715,3 +1721,42 @@ class StudyStore:
             except Exception:
                 dto["result"] = None
         return dto
+
+class StudyRead(StudyStore):
+    """Copy authorization on the service thread. Return cursor changes to the same thread."""
+
+    def __init__(self, store):
+        self.root, self.final, self.base, self.requests = store.root, store.final, store.base, store.requests
+        self.software, self.hx, self.locked = store.software, store.hx, store.locked
+        self.audits = {key: value for key, value in store.audits.items() if not isinstance(value, Future)}
+        self.invalid_requests = frozenset(store.invalid_requests)
+        self.cursors = store.cursors.copy()
+        self.original = set(self.cursors)
+        self.audit_requests = set()
+        self.revisions = {}
+
+    def schedule(self, m):
+        for row in m["attempts"]:
+            self.audit_requests.add((m["study_id"], row["attempt_id"]))
+
+    def manifest(self, sid, rev=None):
+        m = super().manifest(sid, rev)
+        if rev is not None:
+            self.revisions[sid] = m["revision"]
+        return m
+
+    def finish(self, store, *, mesh, success):
+        for key in self.audit_requests:
+            if key not in store.audits:
+                store._schedule_audit(key)
+        if not success:
+            return
+        if mesh and (self.locked is None or self.locked is not store.locked
+                     or self.locked[1] <= datetime.now(timezone.utc)):
+            reject("stale_source")
+        for sid, revision in self.revisions.items():
+            store.manifest(sid, revision)
+        for token in self.cursors.keys() - self.original:
+            store.cursors[token] = self.cursors[token]
+            if len(store.cursors) > 2048:
+                store.cursors.pop(next(iter(store.cursors)))
