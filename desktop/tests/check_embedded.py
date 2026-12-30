@@ -70,9 +70,7 @@ for stage, expected_abi in extensions._VERSIONS.items():
     assert loaded.path.resolve() == (native_dir / lib_name).resolve()
     assert loaded.module.INTERFACE_VERSION == expected_abi
     if stage == 'geometry':
-        extensions.require_phase_capability(loaded.module)
-    else:
-        extensions.require_desktop_hx_capability(loaded.module, stage)
+        assert callable(getattr(loaded.module, 'lattice_surface', None))
     sidecar = json.loads((native_dir / meta_name).read_text(encoding='utf-8'))
     assert set(sidecar.keys()) == sidecar_keys, (stage, sidecar.keys())
     assert sidecar['component'] == stage and sidecar['platform'] == 'windows-x64'
@@ -81,6 +79,8 @@ for stage, expected_abi in extensions._VERSIONS.items():
     recorded = native_hashes[lib_name]
     assert recorded['sha256'] == loaded.sha256 and recorded['abi'] == expected_abi
     assert recorded['verified_source_commit'] == sidecar['source_commit'] and recorded['source_changes'] == 0
+extensions.require_phase_capability()
+extensions.require_desktop_hx_capability()
 abi = extensions.load('geometry').module.INTERFACE_VERSION
 fixed = []
 for item in json.load(sys.stdin):

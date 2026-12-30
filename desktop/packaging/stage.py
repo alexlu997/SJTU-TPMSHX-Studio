@@ -182,7 +182,7 @@ def stage_native(engine):
         )
         staged_paths[component] = str((dest / name).resolve())
     probe = '''
-import json, os, sys
+import json, sys
 from pathlib import Path
 from tm1.cpp_interface import extensions
 
@@ -195,13 +195,15 @@ for stage, path_str in paths.items():
         raise ValueError(f'Loaded {stage} outside staged engine: {loaded.path}')
     if loaded.published is None or loaded.published.get('source_changes') != []:
         raise ValueError(f'Missing or dirty staged sidecar for {stage}')
-    if stage == 'geometry':
-        if not callable(getattr(loaded.module, 'lattice_surface', None)):
-            raise ValueError('Missing lattice_surface')
-        extensions.require_phase_capability(loaded.module)
-    else:
-        extensions.require_desktop_hx_capability(loaded.module, stage)
+    if stage == 'geometry' and not callable(getattr(loaded.module, 'lattice_surface', None)):
+        raise ValueError('Missing lattice_surface')
     actual[stage] = loaded.module.INTERFACE_VERSION
+extensions.require_phase_capability(paths['geometry'])
+extensions.require_desktop_hx_capability(
+    preparation_path=paths['preparation'],
+    solver_path=paths['solver'],
+    result_path=paths['result'],
+)
 print(json.dumps(actual))
 '''
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith('TPMSHX_')}
