@@ -35,6 +35,9 @@ from tm1.solvers.adjoint import METRICS, prepare_adjoint
 
 OBJECTIVES = ("Q_adv_A", "dP_A", "dP_B")
 DOMAIN_M = (0.060, 0.030, 0.030)
+_STAGE_MARKER = ".tm1-adjoint-stage.json"
+_STAGE_LOCK = ".tm1-adjoint-stage.lock"
+_STAGE_FORMAT = "tm1.adjoint-stage/1"
 
 
 @dataclass(frozen=True)
@@ -422,6 +425,50 @@ def _write_manifest(path, manifest):
         raise RuntimeError("manifest readback mismatch")
 
 
+def _reclaim_abandoned_stages(root: Path) -> None:
+    """Remove abandoned staging directories owned by earlier dead runs for the same target."""
+    from tm1.file_io.output_lock import LockBusy, hold_lock
+
+    parent = root.parent
+    if not parent.is_dir():
+        return
+    prefix = f".{root.name}.staging-"
+    for entry in list(parent.iterdir()):
+        name = entry.name
+        if not name.startswith(prefix):
+            continue
+        suffix = name[len(prefix):]
+        if len(suffix) != 32 or not all(c in "0123456789abcdef" for c in suffix):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            marker = entry / _STAGE_MARKER
+            lock = entry / _STAGE_LOCK
+            if marker.is_symlink() or not marker.is_file() or lock.is_symlink() or not lock.is_file():
+                continue
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+            if (
+                not isinstance(meta, dict)
+                or meta.get("format") != _STAGE_FORMAT
+                or meta.get("target_name") != root.name
+            ):
+                continue
+            with hold_lock(lock):
+                marker.unlink(missing_ok=True)
+                for child in list(entry.iterdir()):
+                    if child.name == _STAGE_LOCK:
+                        continue
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink(missing_ok=True)
+            lock.unlink(missing_ok=True)
+            entry.rmdir()
+        except (LockBusy, OSError, ValueError):
+            continue
+
+
 def certify_adjoint_design(optimization, output, *, accept_research_warnings=False):
     """Replay both designs, check the continuous solids and verify an offline Route 2 handoff.
 
@@ -429,6 +476,7 @@ def certify_adjoint_design(optimization, output, *, accept_research_warnings=Fal
     It does not authorize a build, manufacture or a workstation transfer.
     """
     from tm1.applications.ntop.bridge import verify_sealed_v2_bundle
+    from tm1.file_io.output_lock import hold_lock
 
     loaded = _resolve_extensions()
     settings, best = optimization.settings, optimization.best
@@ -438,65 +486,73 @@ def certify_adjoint_design(optimization, output, *, accept_research_warnings=Fal
     if root.exists():
         raise FileExistsError(str(root))
     root.parent.mkdir(parents=True, exist_ok=True)
+    _reclaim_abandoned_stages(root)
     stage = root.parent / f".{root.name}.staging-{uuid4().hex}"
     stage.mkdir(exist_ok=False)
     try:
-        solver_path = loaded["solver"].path
-        official = {
-            name: _official(settings, point, stage / name, solver_path=solver_path)
-            for name, point in (("baseline", optimization.first), ("candidate", best))
-        }
-        base, final = (official[k]["metrics"] for k in ("baseline", "candidate"))
-        caps = {k: base[k] * factor for k, factor in zip(OBJECTIVES[1:], settings.pressure_factor, strict=True)}
-        if final["Q_adv_A"] <= base["Q_adv_A"] or any(final[k] > cap for k, cap in caps.items()):
-            raise RuntimeError(("official improvement or pressure constraint failed", base, final, caps))
-
-        sample = dict(route="phase_v2", sampling="boundaries", counts=[33, 17, 17], min_wall_mm=settings.t_min)
-        baseline_qc = _quality(official["baseline"]["config"], sample)
-        candidate = official["candidate"]
-        qc = _quality(candidate["config"], sample)
-        directory = stage / "candidate"
-        archive = dict(directory=directory, case_dir=directory, case_id=candidate["case_id"],
-                       result_id=candidate["result_id"])
-        plan = phase_bundle.build_standalone_phase_plan(
-            candidate["config"], sample=sample, source_kind="run", source_hashes=candidate["source_hashes"],
-            accepted=dict(archive=archive), workers=1,
-        )
-        preview = plan.preview
-        if (not preview["export_allowed"] or preview["stamp"]["integrity"] != "result_verified"
-                or preview["qc"] != qc):
-            raise RuntimeError(("archive QC did not reproduce the certificate", preview["qc"]["unresolved"]))
-        if preview["warnings_zh"] and not accept_research_warnings:
-            raise RuntimeError(("offline research warning acceptance required", preview["warnings_zh"]))
-        bundle = stage / "phase_v2"
-        receipt = phase_bundle.write_phase_bundle(plan, bundle, confirmed_warning_sha256=preview["warning_sha256"])
-        files = phase_bundle.verify_phase_bundle(bundle, plan=plan, expected_files=receipt["files"])
-        sealed = verify_sealed_v2_bundle(bundle, expected_provenance_sha256=receipt["provenance_sha256"])
-        if len(files) != 14 or sealed["mapping"]["plan_sha256"] != receipt["plan_sha256"]:
-            raise RuntimeError("invalid Route 2 receipt")
-
-        discrepancy = {}
-        for name, point in (("baseline", optimization.first), ("candidate", best)):
-            discrepancy[name] = {
-                key: dict(surrogate=point.metrics[key], official=value, difference=point.metrics[key] - value,
-                          relative=(point.metrics[key] - value) / abs(value) if value else None)
-                for key, value in official[name]["metrics"].items()
+        with hold_lock(stage / _STAGE_LOCK):
+            (stage / _STAGE_MARKER).write_text(
+                json.dumps(dict(format=_STAGE_FORMAT, target_name=root.name, pid=os.getpid()), ensure_ascii=False),
+                encoding="utf-8",
+            )
+            solver_path = loaded["solver"].path
+            official = {
+                name: _official(settings, point, stage / name, solver_path=solver_path)
+                for name, point in (("baseline", optimization.first), ("candidate", best))
             }
-        merit = optimization.merit
-        manifest = dict(
-            settings=asdict(settings), config=candidate["config"], controls=best.controls.tolist(),
-            method=optimization.method, termination=optimization.termination, history=optimization.history,
-            merit=dict(Q_ref=merit.Q_ref, limits=merit.limits.tolist(), multipliers=merit.multipliers.tolist(),
-                       penalty=merit.penalty),
-            adjoint=dict(second_order_upwind=False, primal_tol=1e-12, cpu_threads=1, controlled_benchmark=False),
-            coarea=coarea_audit(settings.topology), official=official, official_limits_Pa=caps,
-            official_margin_Pa={key: value - final[key] for key, value in caps.items()},
-            improvement_W=final["Q_adv_A"] - base["Q_adv_A"], surrogate_vs_official=discrepancy,
-            sample=sample, baseline_qc=baseline_qc, qc=qc, bundle_receipt=receipt,
-            warning_sha256=preview["warning_sha256"], warnings_zh=preview["warnings_zh"],
-            research_warning_acceptance=accept_research_warnings, software_digests=_software(loaded),
-        )
-        _write_manifest(stage / "manifest.json", manifest)
+            base, final = (official[k]["metrics"] for k in ("baseline", "candidate"))
+            caps = {k: base[k] * factor for k, factor in zip(OBJECTIVES[1:], settings.pressure_factor, strict=True)}
+            if final["Q_adv_A"] <= base["Q_adv_A"] or any(final[k] > cap for k, cap in caps.items()):
+                raise RuntimeError(("official improvement or pressure constraint failed", base, final, caps))
+
+            sample = dict(route="phase_v2", sampling="boundaries", counts=[33, 17, 17], min_wall_mm=settings.t_min)
+            baseline_qc = _quality(official["baseline"]["config"], sample)
+            candidate = official["candidate"]
+            qc = _quality(candidate["config"], sample)
+            directory = stage / "candidate"
+            archive = dict(directory=directory, case_dir=directory, case_id=candidate["case_id"],
+                           result_id=candidate["result_id"])
+            plan = phase_bundle.build_standalone_phase_plan(
+                candidate["config"], sample=sample, source_kind="run", source_hashes=candidate["source_hashes"],
+                accepted=dict(archive=archive), workers=1,
+            )
+            preview = plan.preview
+            if (not preview["export_allowed"] or preview["stamp"]["integrity"] != "result_verified"
+                    or preview["qc"] != qc):
+                raise RuntimeError(("archive QC did not reproduce the certificate", preview["qc"]["unresolved"]))
+            if preview["warnings_zh"] and not accept_research_warnings:
+                raise RuntimeError(("offline research warning acceptance required", preview["warnings_zh"]))
+            bundle = stage / "phase_v2"
+            receipt = phase_bundle.write_phase_bundle(plan, bundle, confirmed_warning_sha256=preview["warning_sha256"])
+            files = phase_bundle.verify_phase_bundle(bundle, plan=plan, expected_files=receipt["files"])
+            sealed = verify_sealed_v2_bundle(bundle, expected_provenance_sha256=receipt["provenance_sha256"])
+            if len(files) != 14 or sealed["mapping"]["plan_sha256"] != receipt["plan_sha256"]:
+                raise RuntimeError("invalid Route 2 receipt")
+
+            discrepancy = {}
+            for name, point in (("baseline", optimization.first), ("candidate", best)):
+                discrepancy[name] = {
+                    key: dict(surrogate=point.metrics[key], official=value, difference=point.metrics[key] - value,
+                              relative=(point.metrics[key] - value) / abs(value) if value else None)
+                    for key, value in official[name]["metrics"].items()
+                }
+            merit = optimization.merit
+            manifest = dict(
+                settings=asdict(settings), config=candidate["config"], controls=best.controls.tolist(),
+                method=optimization.method, termination=optimization.termination, history=optimization.history,
+                merit=dict(Q_ref=merit.Q_ref, limits=merit.limits.tolist(), multipliers=merit.multipliers.tolist(),
+                           penalty=merit.penalty),
+                adjoint=dict(second_order_upwind=False, primal_tol=1e-12, cpu_threads=1, controlled_benchmark=False),
+                coarea=coarea_audit(settings.topology), official=official, official_limits_Pa=caps,
+                official_margin_Pa={key: value - final[key] for key, value in caps.items()},
+                improvement_W=final["Q_adv_A"] - base["Q_adv_A"], surrogate_vs_official=discrepancy,
+                sample=sample, baseline_qc=baseline_qc, qc=qc, bundle_receipt=receipt,
+                warning_sha256=preview["warning_sha256"], warnings_zh=preview["warnings_zh"],
+                research_warning_acceptance=accept_research_warnings, software_digests=_software(loaded),
+            )
+            _write_manifest(stage / "manifest.json", manifest)
+            (stage / _STAGE_MARKER).unlink(missing_ok=True)
+        (stage / _STAGE_LOCK).unlink(missing_ok=True)
         stage.rename(root)
         return manifest
     except BaseException:

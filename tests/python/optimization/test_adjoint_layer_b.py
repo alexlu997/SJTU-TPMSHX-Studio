@@ -365,3 +365,45 @@ def test_adjoint_design_resolves_solver_consistently_across_deployments(tmp_path
         certify_adjoint_design(run, out_dir, accept_research_warnings=True)
     assert not out_dir.exists()
     assert not list(tmp_path.glob(".aborted-run.staging-*"))
+
+
+def test_certify_reclaims_abandoned_stage_but_preserves_live_and_unmarked(tmp_path):
+    from tm1.applications.optimization import adjoint_design
+    from tm1.file_io.output_lock import hold_lock
+
+    target = tmp_path / "final"
+    abandoned = tmp_path / (".final.staging-" + "a" * 32)
+    abandoned.mkdir()
+    (abandoned / adjoint_design._STAGE_MARKER).write_text(
+        json.dumps(dict(format=adjoint_design._STAGE_FORMAT, target_name="final", pid=999999)),
+        encoding="utf-8",
+    )
+    (abandoned / adjoint_design._STAGE_LOCK).write_bytes(b"\0")
+    (abandoned / "manifest.json").write_text("partial", encoding="utf-8")
+
+    live = tmp_path / (".final.staging-" + "b" * 32)
+    live.mkdir()
+    (live / adjoint_design._STAGE_MARKER).write_text(
+        json.dumps(dict(format=adjoint_design._STAGE_FORMAT, target_name="final", pid=os.getpid())),
+        encoding="utf-8",
+    )
+    (live / "partial.txt").write_text("live", encoding="utf-8")
+
+    unmarked = tmp_path / (".final.staging-" + "c" * 32)
+    unmarked.mkdir()
+    (unmarked / "user.txt").write_text("keep", encoding="utf-8")
+
+    other_target = tmp_path / (".final.staging-" + "d" * 32)
+    other_target.mkdir()
+    (other_target / adjoint_design._STAGE_MARKER).write_text(
+        json.dumps(dict(format=adjoint_design._STAGE_FORMAT, target_name="other", pid=999999)),
+        encoding="utf-8",
+    )
+    (other_target / adjoint_design._STAGE_LOCK).write_bytes(b"\0")
+
+    with hold_lock(live / adjoint_design._STAGE_LOCK):
+        adjoint_design._reclaim_abandoned_stages(target)
+        assert not abandoned.exists()
+        assert live.is_dir() and (live / "partial.txt").read_text(encoding="utf-8") == "live"
+        assert unmarked.is_dir() and (unmarked / "user.txt").read_text(encoding="utf-8") == "keep"
+        assert other_target.is_dir()

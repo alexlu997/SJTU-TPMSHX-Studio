@@ -278,7 +278,7 @@ pub fn write(path: &Path, kind: SaveKind, bytes: &[u8]) -> Reply<()> {
     }
     result
 }
-fn discard_temp(file: &File) {
+fn discard_temp(file: &File) -> bool {
     // Remove only the unpublished file by its original handle.
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     unsafe {
@@ -287,7 +287,7 @@ fn discard_temp(file: &File) {
             FileDispositionInfo,
             std::ptr::from_ref(&info).cast(),
             size_of::<FILE_DISPOSITION_INFO>() as u32,
-        );
+        ) != 0
     }
 }
 
@@ -410,28 +410,17 @@ pub(crate) fn reclaim_stream_intents_in(intents_dir: &Path) {
                 if pins.is_empty() {
                     match crate::block::Pinned::new(intent.parent_path.clone()) {
                         Ok(pin) => pins.push(pin),
-                        Err(_) => {
-                            if !intent.parent_path.exists() {
-                                let _ = fs::remove_file(&entry_path);
-                            }
-                            continue;
-                        }
+                        Err(_) => continue,
                     }
                 }
                 pins
             }
-            Err(_) => {
-                if !intent.parent_path.exists() {
-                    let _ = fs::remove_file(&entry_path);
-                }
-                continue;
-            }
+            Err(_) => continue,
         };
         let Some(parent_pin) = pins.last() else {
             continue;
         };
         if crate::ntop_save::identity(parent_pin).ok() != Some(intent.parent_id) {
-            let _ = fs::remove_file(&entry_path);
             continue;
         }
         let tmp_path = intent.parent_path.join(&intent.tmp_name);
@@ -442,37 +431,44 @@ pub(crate) fn reclaim_stream_intents_in(intents_dir: &Path) {
             .open(&tmp_path)
         {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let _ = fs::remove_file(&entry_path);
+                if crate::ntop_save::identity(parent_pin).ok() == Some(intent.parent_id) {
+                    let _ = fs::remove_file(&entry_path);
+                }
             }
             Err(_) => {}
             Ok(file) => {
-                let verified = (|| -> bool {
+                enum Check {
+                    Matched,
+                    IdentityMismatch,
+                    Indeterminate,
+                }
+                let check = (|| -> Check {
                     let Ok(meta) = file.metadata() else {
-                        return false;
+                        return Check::Indeterminate;
                     };
                     if !meta.is_file()
                         || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
                         || !local_handle(&file)
                     {
-                        return false;
+                        return Check::Indeterminate;
                     }
                     let (Ok(mut expected_name), Ok(actual_name)) =
                         (final_name_raw(parent_pin.file()), final_name_raw(&file))
                     else {
-                        return false;
+                        return Check::Indeterminate;
                     };
                     if expected_name.last() != Some(&(b'\\' as u16)) {
                         expected_name.push(b'\\' as u16);
                     }
                     expected_name.extend(intent.tmp_name.encode_utf16());
                     if actual_name != expected_name {
-                        return false;
+                        return Check::Indeterminate;
                     }
                     let mut info = BY_HANDLE_FILE_INFORMATION::default();
                     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
                         || info.nNumberOfLinks != 1
                     {
-                        return false;
+                        return Check::Indeterminate;
                     }
                     let actual_id = [
                         info.dwVolumeSerialNumber,
@@ -480,15 +476,41 @@ pub(crate) fn reclaim_stream_intents_in(intents_dir: &Path) {
                         info.nFileIndexLow,
                     ];
                     match intent.tmp_id {
-                        Some(expected_id) => actual_id == expected_id,
-                        None => meta.len() == 0,
+                        Some(expected_id) if actual_id == expected_id => Check::Matched,
+                        Some(_) => Check::IdentityMismatch,
+                        None if meta.len() == 0 => Check::Matched,
+                        None => Check::IdentityMismatch,
                     }
                 })();
-                if verified {
-                    discard_temp(&file);
+                match check {
+                    Check::Matched => {
+                        let disposed = discard_temp(&file);
+                        drop(file);
+                        let gone = matches!(
+                            OpenOptions::new()
+                                .access_mode(FILE_GENERIC_READ)
+                                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                                .open(&tmp_path),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                        );
+                        if disposed
+                            && gone
+                            && crate::ntop_save::identity(parent_pin).ok() == Some(intent.parent_id)
+                        {
+                            let _ = fs::remove_file(&entry_path);
+                        }
+                    }
+                    Check::IdentityMismatch => {
+                        drop(file);
+                        if crate::ntop_save::identity(parent_pin).ok() == Some(intent.parent_id) {
+                            let _ = fs::remove_file(&entry_path);
+                        }
+                    }
+                    Check::Indeterminate => {
+                        drop(file);
+                    }
                 }
-                drop(file);
-                let _ = fs::remove_file(&entry_path);
             }
         }
     }
@@ -658,9 +680,17 @@ pub(crate) fn publish_stream_in(
         commit(&file, &target.path)
     })();
     if result.is_err() {
-        discard_temp(&file);
+        let disposed = discard_temp(&file);
         drop(file);
-        if !tmp.exists() {
+        let gone = matches!(
+            OpenOptions::new()
+                .access_mode(FILE_GENERIC_READ)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&tmp),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        );
+        if disposed && gone {
             let _ = fs::remove_file(&intent_path);
         }
     } else {
@@ -905,6 +935,93 @@ mod paraview_tests {
             }
         }
         assert_eq!(fs::read(&bystander).unwrap(), b"keep-me");
+
+        // Two-restart recovery 1: parent directory temporarily unavailable during restart #1.
+        let missing_dst = dst_dir.join("missing_parent.vtr");
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "save::paraview_tests::stream_crash_child",
+                "--nocapture",
+            ])
+            .env("TM1_TEST_STREAM_CRASH_MODE", "after_chunk")
+            .env("TM1_TEST_STREAM_SRC_DIR", &src_dir)
+            .env("TM1_TEST_STREAM_DST", &missing_dst)
+            .env("TM1_TEST_STREAM_INTENTS", &intents_dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(93));
+        let away = root.join("dst-away");
+        fs::rename(&dst_dir, &away).unwrap();
+        reclaim_stream_intents_in(&intents_dir);
+        let kept_intents: Vec<_> = fs::read_dir(&intents_dir).unwrap().flatten().collect();
+        assert_eq!(
+            kept_intents.len(),
+            1,
+            "intent must be retained when parent path is unavailable"
+        );
+        fs::rename(&away, &dst_dir).unwrap();
+        reclaim_stream_intents_in(&intents_dir);
+        assert!(fs::read_dir(&intents_dir).unwrap().next().is_none());
+        let tmp_files: Vec<_> = fs::read_dir(&dst_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".tm1-") && n.ends_with(".tmp"))
+            .collect();
+        assert_eq!(
+            tmp_files,
+            vec![".tm1-00000000-0000-4000-8000-000000000000.tmp"]
+        );
+        assert!(!missing_dst.exists());
+
+        // Two-restart recovery 2: read-only orphan triggers Win32 error 5 on restart #1.
+        let ro_dst = dst_dir.join("readonly_orphan.vtr");
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "save::paraview_tests::stream_crash_child",
+                "--nocapture",
+            ])
+            .env("TM1_TEST_STREAM_CRASH_MODE", "after_sync")
+            .env("TM1_TEST_STREAM_SRC_DIR", &src_dir)
+            .env("TM1_TEST_STREAM_DST", &ro_dst)
+            .env("TM1_TEST_STREAM_INTENTS", &intents_dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(93));
+        let orphan = fs::read_dir(&dst_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let n = p.file_name().unwrap().to_string_lossy();
+                n.starts_with(".tm1-")
+                    && n.ends_with(".tmp")
+                    && n != ".tm1-00000000-0000-4000-8000-000000000000.tmp"
+            })
+            .unwrap();
+        let mut perms = fs::metadata(&orphan).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&orphan, perms.clone()).unwrap();
+        reclaim_stream_intents_in(&intents_dir);
+        assert!(
+            orphan.is_file(),
+            "read-only orphan should remain after Win32 5"
+        );
+        assert_eq!(
+            fs::read_dir(&intents_dir).unwrap().flatten().count(),
+            1,
+            "intent must be retained after failed disposition"
+        );
+        perms.set_readonly(false);
+        fs::set_permissions(&orphan, perms).unwrap();
+        reclaim_stream_intents_in(&intents_dir);
+        assert!(!orphan.exists());
+        assert!(fs::read_dir(&intents_dir).unwrap().next().is_none());
+        assert!(!ro_dst.exists());
+        assert_eq!(fs::read(&bystander).unwrap(), b"keep-me");
+
         fs::remove_dir_all(&root).unwrap();
     }
 }
