@@ -7,10 +7,16 @@ from pathlib import Path
 import shutil
 import subprocess
 from time import perf_counter
+import sys
 
 from workspace_lab import Lab
 
 HERE = Path(__file__).resolve().parent
+PACKAGING = HERE.parent / 'packaging'
+if str(PACKAGING) not in sys.path:
+    sys.path.insert(0, str(PACKAGING))
+import packaging_inputs  # noqa: E402
+REPO_ROOT = Path(os.environ.get('TM1_ROOT', HERE.parents[1])).resolve()
 TAG = os.environ.get('TM1_DESKTOP_TAG', 'local')
 OUTPUT = Path(os.environ.get('TM1_DESKTOP_OUT', HERE.parent / 'tmp/kits')).resolve() / TAG
 SETUP = OUTPUT / f'TM1-Next-{TAG}-x64.exe'
@@ -90,7 +96,28 @@ def main():
         assert '__pycache__' not in parts, member
     verify_ntop_resources(dest, env)
     deps = json.loads((dest / 'engine/python-packages.json').read_text(encoding='utf-8'))
-    assert deps['scipy'] == '1.18.1'
+    expected_wheels = packaging_inputs.resolve_wheel_specs(REPO_ROOT, include_bo='torch' in deps)
+    assert deps == {name: ver for name, (ver, _) in expected_wheels.items()}
+    expected_pins = packaging_inputs.load_native_pins(PACKAGING / 'native-pins.json')
+    expected_abis, _, _ = packaging_inputs.read_expected_abis_ast(REPO_ROOT / 'src/tm1/cpp_interface/extensions.py')
+    native_hashes = json.loads((dest / 'native-hashes.json').read_text(encoding='utf-8'))
+    for comp, expected_commit in expected_pins.items():
+        lib_name = f'_tm1_{comp}.pyd'
+        meta_name = 'build.json' if comp == 'solver' else f'{comp}-build.json'
+        lib_path = dest / 'engine/native/lib/windows-x64' / lib_name
+        meta_path = dest / 'engine/native/lib/windows-x64' / meta_name
+        actual_sha = sha(lib_path)
+        sidecar = packaging_inputs.load_strict_json_object(meta_path)
+        packaging_inputs.validate_sanitized_build_record(
+            sidecar, component=comp, platform=packaging_inputs.PLATFORM_WINDOWS, digest=actual_sha, commit=expected_commit
+        )
+        assert native_hashes[lib_name] == {
+            'sha256': actual_sha,
+            'matched_manifest': True,
+            'verified_source_commit': expected_commit,
+            'source_changes': 0,
+            'abi': expected_abis[comp],
+        }
     hashes = json.loads((dest / 'engine/wheel-hashes.json').read_text(encoding='utf-8'))
     assert {p.relative_to('engine/python').as_posix(): digest for p, digest in source.items()
             if p.is_relative_to('engine/python')} == hashes

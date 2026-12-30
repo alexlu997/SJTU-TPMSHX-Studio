@@ -1,0 +1,10 @@
+{
+  "format": "tm1.native-pins/1",
+  "platform": "windows-x64",
+  "components": {
+    "geometry": "2220d265f30bcfc31daa2f760ba2b8fc4cf0e93c",
+    "preparation": "db7d30eebb6c19903cc8ba8f190cfac9370ff010",
+    "solver": "db7d30eebb6c19903cc8ba8f190cfac9370ff010",
+    "result": "db7d30eebb6c19903cc8ba8f190cfac9370ff010"
+  }
+}

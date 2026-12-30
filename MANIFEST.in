@@ -1,9 +1,8 @@
-include LICENSE README.md README.en.md pyproject.toml requirements.txt
+include LICENSE README.md pyproject.toml requirements.txt
 graft native
 graft tests/cpp
 include main.py tests/__init__.py
 graft src/tm1
-graft tests/agent_mcp
 graft tests/python
 graft engineering
 graft docs

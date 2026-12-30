@@ -11,23 +11,20 @@ import subprocess
 import sys
 import zipfile
 
-DESKTOP = Path(__file__).resolve().parents[1]
+PACKAGING = Path(__file__).resolve().parent
+if str(PACKAGING) not in sys.path:
+    sys.path.insert(0, str(PACKAGING))
+import packaging_inputs  # noqa: E402
+
+DESKTOP = PACKAGING.parent
 ROOT = Path(os.environ.get('TM1_ROOT', DESKTOP.parent)).resolve()
 TOOLS = Path(os.environ.get('TM1_DESKTOP_TOOLS_DIR', DESKTOP / 'tools')).resolve()
 OUTPUT = Path(os.environ.get('TM1_DESKTOP_OUT', DESKTOP / 'tmp/kits')).resolve()
 NATIVE = Path('native/lib/windows-x64')
 PUBLISHED = Path(os.environ.get('TM1_NATIVE_DIR', ROOT / NATIVE))
 PYTHON_SHA256 = '76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0'
-
-# Pin the published builds independently of the checkout that supplies the Worker.
-BASE_NATIVE = 'db7d30eebb6c19903cc8ba8f190cfac9370ff010'
-GEOMETRY_NATIVE = '2220d265f30bcfc31daa2f760ba2b8fc4cf0e93c'
-BUILDS = {
-    'geometry': (GEOMETRY_NATIVE, 5),
-    'preparation': (BASE_NATIVE, 5),
-    'solver': (BASE_NATIVE, 3),
-    'result': (BASE_NATIVE, 3),
-}
+RUST_TARGET = 'x86_64-pc-windows-msvc'
+PINS_FILE = PACKAGING / 'native-pins.json'
 
 
 def sha(file):
@@ -70,39 +67,13 @@ def find_crt():
     return max(dirs, key=lambda path: tuple(map(int, path.parents[1].name.split('.'))))
 
 
-# Pin the distribution, its import roots and its wheel metadata. Do not copy site-packages.
-BASE_WHEELS = {
-    'numpy': ('2.5.4', 'numpy numpy.libs'),
-    'scipy': ('1.18.1', 'scipy scipy.libs'),
-    'h5py': ('3.16.0', 'h5py'),
-    'pyyaml': ('6.0.3', 'yaml _yaml'),
-}
-BO_WHEELS = {
-    'torch': ('2.14.1+cpu', 'torch functorch torchgen'),
-    'gpytorch': ('1.15.2', 'gpytorch'),
-    'botorch': ('0.18.1', 'botorch botorch_community'),
-    'linear_operator': ('0.6.1', 'linear_operator'),
-    'fsspec': ('2026.9.0', 'fsspec'),
-    'jinja2': ('3.1.6', 'jinja2'),
-    'markupsafe': ('3.0.4', 'markupsafe'),
-    'networkx': ('3.7', 'networkx'),
-    'sympy': ('1.14.0', 'sympy'),
-    'mpmath': ('1.3.0', 'mpmath'),
-    'setuptools': ('84.0.0', 'setuptools _distutils_hack'),
-    'typing_extensions': ('4.16.0', 'typing_extensions.py'),
-    'filelock': ('4.0.12', 'filelock'),
-    'scikit_learn': ('1.9.1', 'sklearn'),
-    'threadpoolctl': ('3.7.0', 'threadpoolctl.py'),
-    'narwhals': ('2.26.0', 'narwhals'),
-    'joblib': ('1.6.0', 'joblib'),
-    'cloudpickle': ('3.1.2', 'cloudpickle'),
-    'ninja': ('1.13.2', 'ninja'),
-    'multipledispatch': ('1.0.0', 'multipledispatch'),
-    'pyre_extensions': ('0.0.32', 'pyre_extensions'),
-    'typing_inspect': ('0.9.0', 'typing_inspect.py'),
-    'mypy_extensions': ('1.1.0', 'mypy_extensions.py'),
-    'packaging': ('26.3', 'packaging'),
-}
+def find_cargo():
+    candidate = TOOLS / 'rust/bin/cargo.exe'
+    if candidate.is_file():
+        return candidate
+    if exe := shutil.which('cargo'):
+        return Path(exe)
+    raise FileNotFoundError('cargo executable not found in TM1_DESKTOP_TOOLS_DIR/rust/bin or PATH')
 
 
 def stage_wheels(site, target, wheels):
@@ -151,10 +122,14 @@ def stage_python(python):
         raise ValueError('Use the same Python minor version as the embedded runtime')
     config.write_text(f'{stem}.zip\n.\n..\\src\n..\n', encoding='ascii')
     site = Path(sys.prefix) / 'Lib/site-packages'
-    versions = stage_wheels(site, python, BASE_WHEELS)
     bo_site = Path(os.environ.get('TM1_BO_SITE_PACKAGES', site)).resolve(strict=True)
-    if 'TM1_BO_SITE_PACKAGES' in os.environ or (bo_site / 'torch').exists():
-        versions.update(stage_wheels(bo_site, python, BO_WHEELS))
+    include_bo = 'TM1_BO_SITE_PACKAGES' in os.environ or (bo_site / 'torch').exists()
+    all_specs = packaging_inputs.resolve_wheel_specs(ROOT, include_bo=include_bo)
+    base_specs = {k: all_specs[k] for k in packaging_inputs.BASE_WHEEL_ROOTS}
+    versions = stage_wheels(site, python, base_specs)
+    if include_bo:
+        bo_specs = {k: all_specs[k] for k in packaging_inputs.BO_WHEEL_ROOTS}
+        versions.update(stage_wheels(bo_site, python, bo_specs))
     (python.parent / 'python-packages.json').write_text(
         json.dumps(versions, sort_keys=True, indent=2) + '\n', encoding='utf-8')
     crt = find_crt()
@@ -166,43 +141,215 @@ def stage_python(python):
 
 
 def stage_native(engine):
+    pins = packaging_inputs.load_native_pins(PINS_FILE)
+    expected_abis, _, _ = packaging_inputs.read_expected_abis_ast(
+        ROOT / 'src/tm1/cpp_interface/extensions.py'
+    )
     records = {}
-    for component, (commit, abi) in BUILDS.items():
+    staged_paths = {}
+    for component in packaging_inputs.COMPONENTS:
+        commit = pins[component]
+        abi = expected_abis[component]
         name = f'_tm1_{component}.pyd'
         metadata = 'build.json' if component == 'solver' else f'{component}-build.json'
+        src_lib = PUBLISHED / name
+        src_meta = PUBLISHED / metadata
         dest = engine / NATIVE
-        place(PUBLISHED / metadata, dest / metadata)
-        place(PUBLISHED / name, dest / name)
-        record = json.loads((dest / metadata).read_text(encoding='utf-8'))
+        src_digest = sha(src_lib)
+        raw_record = packaging_inputs.load_strict_json_object(src_meta)
+        place(src_lib, dest / name)
         digest = sha(dest / name)
-        if (record['component'] != component or record['platform'] != 'windows-x64'
-                or record['source_commit'] != commit or record['source_changes'] != []
-                or record['sha256'] != digest):
-            raise ValueError(f'Unexpected native image: {name}')
-        records[name] = dict(sha256=digest, matched_manifest=True, verified_source_commit=commit,
-                             source_changes=0, abi=abi)
+        if digest != src_digest:
+            raise ValueError(f'Copied native image digest mismatch: {name}')
+        sanitized = packaging_inputs.sanitize_build_record(
+            raw_record,
+            component=component,
+            platform=packaging_inputs.PLATFORM_WINDOWS,
+            commit=commit,
+            digest=digest,
+        )
+        (dest / metadata).write_text(
+            json.dumps(sanitized, sort_keys=True, indent=2) + '\n',
+            encoding='utf-8',
+            newline='\n',
+        )
+        records[name] = dict(
+            sha256=digest,
+            matched_manifest=True,
+            verified_source_commit=commit,
+            source_changes=0,
+            abi=abi,
+        )
+        staged_paths[component] = str((dest / name).resolve())
     probe = '''
-import importlib, json, sys
-sys.path.insert(0, 'native/lib/windows-x64')
-modules = {name: importlib.import_module('_tm1_' + name) for name in sys.argv[1:]}
-geom = modules['geometry']
-if not callable(geom.lattice_surface):
-    raise ValueError('Missing lattice_surface')
-if getattr(geom, 'PHASE_INTERFACE_VERSION', None) != 3:
-    raise ValueError(f'Unexpected PHASE_INTERFACE_VERSION: {getattr(geom, "PHASE_INTERFACE_VERSION", None)!r}')
-for sym in ('phase_sample', 'phase_surface', 'lattice_cover', 'PhaseCancel', 'Connectivity', 'xy_coefficients', 'tensor_knots', 'axis_coefficients'):
-    if not callable(getattr(geom, sym, None)):
-        raise ValueError(f'Missing geometry symbol {sym}')
-for stage in ('preparation', 'solver', 'result'):
-    if getattr(modules[stage], 'A1_INTERFACE_VERSION', None) != 1:
-        raise ValueError(f'Unexpected {stage} A1_INTERFACE_VERSION: {getattr(modules[stage], "A1_INTERFACE_VERSION", None)!r}')
-print(json.dumps({key: module.INTERFACE_VERSION for key, module in modules.items()}))
+import json, os, sys
+from pathlib import Path
+from tm1.cpp_interface import extensions
+
+engine_native = Path('native/lib/windows-x64').resolve()
+paths = json.loads(sys.argv[1])
+actual = {}
+for stage, path_str in paths.items():
+    loaded = extensions.load(stage, path_str)
+    if loaded.path.resolve().parent != engine_native:
+        raise ValueError(f'Loaded {stage} outside staged engine: {loaded.path}')
+    if loaded.published is None or loaded.published.get('source_changes') != []:
+        raise ValueError(f'Missing or dirty staged sidecar for {stage}')
+    if stage == 'geometry':
+        if not callable(getattr(loaded.module, 'lattice_surface', None)):
+            raise ValueError('Missing lattice_surface')
+        extensions.require_phase_capability(loaded.module)
+    else:
+        extensions.require_desktop_hx_capability(loaded.module, stage)
+    actual[stage] = loaded.module.INTERFACE_VERSION
+print(json.dumps(actual))
 '''
-    actual = subprocess.check_output([engine / 'python/python.exe', '-B', '-c', probe, *BUILDS],
-                                     cwd=engine, text=True)
-    if json.loads(actual) != {key: abi for key, (_, abi) in BUILDS.items()}:
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith('TPMSHX_')}
+    actual = subprocess.check_output(
+        [engine / 'python/python.exe', '-I', '-B', '-c', probe, json.dumps(staged_paths)],
+        cwd=engine,
+        env=clean_env,
+        text=True,
+    )
+    if json.loads(actual) != expected_abis:
         raise ValueError(f'Unexpected native interfaces: {actual}')
     return records
+
+
+def _crate_license_files(crate_dir: Path, license_file: str | None) -> list[Path]:
+    root = crate_dir.resolve()
+    found: list[Path] = []
+    if license_file:
+        candidate = (root / license_file).resolve()
+        if not candidate.is_relative_to(root):
+            raise ValueError(f'Unsafe license_file path outside {crate_dir.name}: {license_file}')
+        if candidate.is_file() and candidate.read_bytes().strip():
+            found.append(candidate)
+    if not found:
+        for entry in sorted(root.iterdir()):
+            if entry.is_file() and entry.name.lower().startswith(('license', 'licence', 'copying', 'notice')):
+                if entry.read_bytes().strip():
+                    found.append(entry)
+            elif entry.is_dir() and entry.name.lower() in {'licenses', 'licences'}:
+                for child in sorted(entry.rglob('*')):
+                    if child.is_file() and child.read_bytes().strip():
+                        found.append(child)
+    return found
+
+
+def collect_rust_licenses(
+    manifest_path: Path,
+    cargo_lock_path: Path,
+    packaging_dir: Path,
+    *,
+    cargo_exe: Path | None = None,
+    cargo_home: Path | None = None,
+) -> tuple[list[tuple[Path, str]], list[dict[str, object]]]:
+    exe = cargo_exe or find_cargo()
+    env = dict(os.environ)
+    if cargo_home is not None:
+        env['CARGO_HOME'] = str(cargo_home)
+    else:
+        env.setdefault('CARGO_HOME', str(TOOLS / 'cargo'))
+    raw = subprocess.check_output(
+        [
+            str(exe),
+            'metadata',
+            '--manifest-path', str(manifest_path),
+            '--locked',
+            '--offline',
+            '--format-version', '1',
+            '--filter-platform', RUST_TARGET,
+            '--features', 'portable',
+        ],
+        env=env,
+        text=True,
+    )
+    meta = json.loads(raw)
+    resolve = meta['resolve']
+    root_id = resolve['root']
+    nodes = {node['id']: node for node in resolve['nodes']}
+    packages = {pkg['id']: pkg for pkg in meta['packages']}
+
+    # Traverse normal (kind=None) and build dependencies; skip pure dev-only edges.
+    dep_kinds_by_pkg: dict[str, set[str]] = {}
+    queue = [root_id]
+    visited = {root_id}
+    while queue:
+        current = queue.pop(0)
+        for dep in nodes[current].get('deps', []):
+            kinds = set()
+            for dk in dep.get('dep_kinds', []):
+                kind = dk.get('kind')
+                if kind is None:
+                    kinds.add('normal')
+                elif kind == 'build':
+                    kinds.add('build')
+            if not kinds:
+                continue
+            pkg_id = dep['pkg']
+            dep_kinds_by_pkg.setdefault(pkg_id, set()).update(kinds)
+            if pkg_id not in visited:
+                visited.add(pkg_id)
+                queue.append(pkg_id)
+
+    supplements = packaging_inputs.load_rust_license_supplements(packaging_dir, cargo_lock_path)
+    used_supplements: set[tuple[str, str]] = set()
+    archived_files: list[tuple[Path, str]] = []
+    index_rows: list[dict[str, object]] = []
+
+    external_ids = sorted(
+        (pid for pid in dep_kinds_by_pkg if pid != root_id),
+        key=lambda pid: (packages[pid]['name'], packages[pid]['version'], pid),
+    )
+    seen_slugs: dict[tuple[str, str], int] = {}
+    for pid in external_ids:
+        pkg = packages[pid]
+        name, version = pkg['name'], pkg['version']
+        count = seen_slugs.get((name, version), 0)
+        seen_slugs[(name, version)] = count + 1
+        slug = f'{name}-{version}' if count == 0 else f'{name}-{version}-{count}'
+        crate_dir = Path(pkg['manifest_path']).resolve().parent
+        files = _crate_license_files(crate_dir, pkg.get('license_file'))
+        entry_archived: list[str] = []
+        supplemented = False
+        if files:
+            for src in files:
+                rel = src.relative_to(crate_dir).as_posix()
+                dest = f'rust/{slug}/{rel}'
+                archived_files.append((src, dest))
+                entry_archived.append(dest)
+        else:
+            key = (name, version)
+            if key not in supplements:
+                raise FileNotFoundError(
+                    f'Missing license file for Rust crate {name} {version} (no supplement in rust-licenses.json)'
+                )
+            supp = supplements[key]
+            if pkg.get('source') and supp['source'] != pkg['source']:
+                raise ValueError(
+                    f'Rust license supplement source mismatch for {name} {version}: '
+                    f'{supp["source"]!r} != {pkg["source"]!r}'
+                )
+            supp_path = supp['resolved_path']
+            dest = f'rust/{slug}/{supp_path.name}'
+            archived_files.append((supp_path, dest))
+            entry_archived.append(dest)
+            used_supplements.add(key)
+            supplemented = True
+        index_rows.append({
+            'name': name,
+            'version': version,
+            'license': pkg.get('license'),
+            'dep_kinds': sorted(dep_kinds_by_pkg[pid]),
+            'supplemented': supplemented,
+            'files': entry_archived,
+        })
+
+    unused = set(supplements) - used_supplements
+    if unused:
+        raise ValueError(f'Unused or stale entries in rust-licenses.json: {sorted(unused)}')
+    return archived_files, index_rows
 
 
 def stage_runtime_licenses(kit, archive):
@@ -210,13 +357,21 @@ def stage_runtime_licenses(kit, archive):
     for info in sorted(runtime.glob('*.dist-info')):
         for path in sorted(license_files(info)):
             archive.write(path, f'python/{path.relative_to(runtime).as_posix()}')
-    registry = Path(os.environ.get('CARGO_HOME', TOOLS / 'cargo')) / 'registry/src'
-    for crate in ('sha2-0.11.3', 'windows-0.62.2'):
-        paths = sorted(registry.glob(f'*/{crate}/licen*', case_sensitive=False))
-        if not paths:
-            raise FileNotFoundError(f'Missing license for {crate}')
-        for path in paths:
-            archive.write(path, f'rust/{crate}/{path.name}')
+    rust_files, rust_index = collect_rust_licenses(
+        DESKTOP / 'src-tauri/Cargo.toml',
+        DESKTOP / 'src-tauri/Cargo.lock',
+        PACKAGING,
+    )
+    for src, arcname in rust_files:
+        archive.write(src, arcname)
+    archive.writestr(
+        'rust/INDEX.json',
+        json.dumps(
+            {'format': 'tm1.rust-license-index/1', 'target': RUST_TARGET, 'packages': rust_index},
+            indent=2,
+            sort_keys=True,
+        ) + '\n',
+    )
 
 
 def stage_notices(kit):
@@ -269,8 +424,24 @@ def stage(*, stage_only=False):
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     if revision != os.environ.get('TM1_SOURCE_REVISION'):
         raise ValueError('Set TM1_SOURCE_REVISION to the expected full Worker commit ID')
-    subprocess.run(['git', 'diff', '--quiet', revision, '--', 'src/tm1', 'main.py', 'examples/cases', 'LICENSE'],
-                   cwd=ROOT, check=True)
+    subprocess.run(
+        [
+            'git', 'diff', '--quiet', revision, '--',
+            'src/tm1', 'main.py', 'examples/cases', 'LICENSE',
+            'engineering/requirements/base.txt', 'engineering/requirements/bo-windows.txt',
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    desktop_repo = DESKTOP.parent
+    subprocess.run(
+        [
+            'git', 'diff', '--quiet', 'HEAD', '--',
+            'desktop/packaging', 'desktop/src-tauri/Cargo.toml', 'desktop/src-tauri/Cargo.lock',
+        ],
+        cwd=desktop_repo,
+        check=True,
+    )
     nsis = None if stage_only else find_nsis()
     output = OUTPUT / tag
     # Offline tests can create the isolated lab before the first staging run.

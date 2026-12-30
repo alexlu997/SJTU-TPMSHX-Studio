@@ -1,0 +1,335 @@
+"""Unit tests for desktop packaging inputs, sidecar sanitization, Rust notices, templates --check, and MANIFEST.in."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from engineering.scripts.ci_classify import check_manifest_in, check_packaging_hygiene
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+PACKAGING_DIR = REPO_ROOT / 'desktop/packaging'
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+pkg_inputs = _load_module('_test_packaging_inputs', PACKAGING_DIR / 'packaging_inputs.py')
+stage_mod = _load_module('_test_desktop_stage', PACKAGING_DIR / 'stage.py')
+
+
+def test_native_pins_validation_positive_and_negative(tmp_path: Path) -> None:
+    pins = pkg_inputs.load_native_pins(PACKAGING_DIR / 'native-pins.json')
+    assert set(pins.keys()) == {'geometry', 'preparation', 'solver', 'result'}
+    assert all(len(v) == 40 for v in pins.values())
+
+    # Reject duplicate JSON keys.
+    dup = tmp_path / 'dup.json'
+    dup.write_text(
+        '{"format":"tm1.native-pins/1","platform":"windows-x64",'
+        '"components":{"geometry":"' + 'a' * 40 + '","geometry":"' + 'b' * 40 + '"}}',
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='duplicate JSON key'):
+        pkg_inputs.load_native_pins(dup)
+
+    # Reject short commit SHA.
+    short = tmp_path / 'short.json'
+    short.write_text(
+        json.dumps({
+            'format': 'tm1.native-pins/1',
+            'platform': 'windows-x64',
+            'components': {k: 'abc1234' for k in pkg_inputs.COMPONENTS},
+        }),
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='invalid commit'):
+        pkg_inputs.load_native_pins(short)
+
+    # Reject extra root keys.
+    extra = tmp_path / 'extra.json'
+    extra.write_text(
+        json.dumps({
+            'format': 'tm1.native-pins/1',
+            'platform': 'windows-x64',
+            'components': {k: 'a' * 40 for k in pkg_inputs.COMPONENTS},
+            'extra': True,
+        }),
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='expected keys'):
+        pkg_inputs.load_native_pins(extra)
+
+
+def test_wheel_specs_resolve_from_requirement_locks_and_reject_bad_locks(tmp_path: Path) -> None:
+    base = pkg_inputs.resolve_wheel_specs(REPO_ROOT, include_bo=False)
+    full = pkg_inputs.resolve_wheel_specs(REPO_ROOT, include_bo=True)
+    assert len(base) == 4
+    assert len(full) == 28
+    assert full['torch'][0].endswith('+cpu')
+    assert base['pyyaml'][1] == 'yaml _yaml'
+    assert full['scikit_learn'][1] == 'sklearn'
+
+    # Reject non-exact version pin.
+    bad = tmp_path / 'bad.txt'
+    bad.write_text('numpy>=2.0\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='expected exact == pin'):
+        pkg_inputs.parse_requirements_lock(bad)
+
+    # Reject normalized duplicate names.
+    dup = tmp_path / 'dup.txt'
+    dup.write_text('scikit-learn==1.9.1\nscikit_learn==1.9.1\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='duplicate normalized package'):
+        pkg_inputs.parse_requirements_lock(dup)
+
+    # Reject marker on a selected base wheel.
+    marked = tmp_path / 'marked.txt'
+    marked.write_text('numpy==2.5.4; sys_platform == "win32"\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='unsupported marker'):
+        pkg_inputs.parse_requirements_lock(marked, selected_names={'numpy'})
+
+
+def test_sanitized_sidecar_strips_host_paths_and_preserves_worker_fingerprint(tmp_path: Path) -> None:
+    commit = 'a' * 40
+    digest = '0' * 64
+    raw = {
+        'component': 'solver',
+        'platform': 'windows-x64',
+        'source_commit': commit,
+        'source_changes': [],
+        'sha256': digest,
+        'python': r'E:\PostGraduate\venvs\tm1-base-py313\Scripts\python.exe',
+        'source_library': r'E:\Orca\workspaces\SJTU-TPMSHX-Studio\Origin\.cache\build\_tm1_solver.pyd',
+        'target_library': r'E:\Orca\workspaces\SJTU-TPMSHX-Studio\Origin\native\lib\windows-x64\_tm1_solver.pyd',
+        'coolprop_build': {'sdk': {'includes': r'C:\Users\PC\orca\workspaces\old'}},
+    }
+    sanitized = pkg_inputs.sanitize_build_record(
+        raw, component='solver', platform='windows-x64', commit=commit, digest=digest
+    )
+    assert set(sanitized.keys()) == set(pkg_inputs.SIDECAR_KEYS)
+    assert r'E:\PostGraduate' not in json.dumps(sanitized)
+    assert r'C:\Users' not in json.dumps(sanitized)
+    pkg_inputs.validate_sanitized_build_record(
+        sanitized, component='solver', platform='windows-x64', digest=digest, commit=commit
+    )
+
+    # Extra key rejected by strict validator.
+    with pytest.raises(ValueError, match='exact keys'):
+        pkg_inputs.validate_sanitized_build_record(
+            {**sanitized, 'python': 'leak'}, component='solver', platform='windows-x64', digest=digest
+        )
+
+    # Dirty source_changes rejected.
+    with pytest.raises(ValueError, match='Dirty'):
+        pkg_inputs.sanitize_build_record(
+            {**raw, 'source_changes': [' M native/solver/flow/simple_3d.cpp']},
+            component='solver', platform='windows-x64', commit=commit, digest=digest,
+        )
+
+    # If all 4 local published Windows libraries exist, verify full vs sanitized sidecars yield identical build_fingerprint.
+    native_dir = REPO_ROOT / 'native/lib/windows-x64'
+    needed = [
+        '_tm1_geometry.pyd', 'geometry-build.json',
+        '_tm1_preparation.pyd', 'preparation-build.json',
+        '_tm1_solver.pyd', 'build.json',
+        '_tm1_result.pyd', 'result-build.json',
+    ]
+    if sys.platform == 'win32' and all((native_dir / n).is_file() for n in needed):
+        sanitized_dir = tmp_path / 'sanitized-native'
+        sanitized_dir.mkdir()
+        for comp in pkg_inputs.COMPONENTS:
+            lib = f'_tm1_{comp}.pyd'
+            meta = 'build.json' if comp == 'solver' else f'{comp}-build.json'
+            shutil.copyfile(native_dir / lib, sanitized_dir / lib)
+            orig = pkg_inputs.load_strict_json_object(native_dir / meta)
+            clean = pkg_inputs.sanitize_build_record(
+                orig,
+                component=comp,
+                platform='windows-x64',
+                commit=orig['source_commit'],
+                digest=pkg_inputs.sha256_file(sanitized_dir / lib),
+            )
+            (sanitized_dir / meta).write_text(json.dumps(clean, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+
+        probe = (
+            'import json; from types import SimpleNamespace; '
+            'from tm1.applications.worker.history_store import collect_build_fingerprint; '
+            'from tm1.applications.worker.study_store import software; '
+            'fp = collect_build_fingerprint(SimpleNamespace()); '
+            'print(json.dumps({"digest": fp["digest"], "software": software(fp)}))'
+        )
+        results = []
+        for lib_dir in (native_dir, sanitized_dir):
+            env = {k: v for k, v in os.environ.items() if not k.startswith('TPMSHX_')}
+            env['PYTHONPATH'] = str(REPO_ROOT / 'src')
+            env['TPMSHX_GEOMETRY_EXTENSION'] = str(lib_dir / '_tm1_geometry.pyd')
+            env['TPMSHX_PREPARATION_EXTENSION'] = str(lib_dir / '_tm1_preparation.pyd')
+            env['TPMSHX_NATIVE_SOLVER_EXTENSION'] = str(lib_dir / '_tm1_solver.pyd')
+            env['TPMSHX_RESULT_EXTENSION'] = str(lib_dir / '_tm1_result.pyd')
+            out = subprocess.check_output([sys.executable, '-X', 'utf8', '-B', '-c', probe], env=env, text=True)
+            results.append(json.loads(out))
+        assert results[0] == results[1]
+
+
+def test_rust_license_supplements_manifest_and_negative_cases(tmp_path: Path) -> None:
+    supps = pkg_inputs.load_rust_license_supplements(PACKAGING_DIR, REPO_ROOT / 'desktop/src-tauri/Cargo.lock')
+    assert set(supps.keys()) == {
+        ('alloc-stdlib', '0.3.0'),
+        ('selectors', '0.41.0'),
+        ('webview2-com', '0.39.1'),
+        ('webview2-com-sys', '0.39.1'),
+        ('webview2-com-macros', '0.8.1'),
+    }
+
+    # Tampered license text fails SHA-256 verification.
+    copy_dir = tmp_path / 'pkg'
+    shutil.copytree(PACKAGING_DIR / 'rust-licenses', copy_dir / 'rust-licenses')
+    shutil.copyfile(PACKAGING_DIR / 'rust-licenses.json', copy_dir / 'rust-licenses.json')
+    (copy_dir / 'rust-licenses/alloc-stdlib-0.3.0.txt').write_text('tampered\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='sha256 mismatch'):
+        pkg_inputs.load_rust_license_supplements(copy_dir, REPO_ROOT / 'desktop/src-tauri/Cargo.lock')
+
+
+def test_collect_rust_licenses_synthetic_graph_and_failure_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crate_a = tmp_path / 'crates/a-1.0.0'
+    crate_a2 = tmp_path / 'crates/a-2.0.0'
+    crate_b = tmp_path / 'crates/b-0.1.0'
+    crate_dev = tmp_path / 'crates/dev-0.1.0'
+    for d in (crate_a, crate_a2, crate_b, crate_dev):
+        d.mkdir(parents=True)
+    (crate_a / 'LICENCE').write_text('MIT A1\n', encoding='utf-8')
+    (crate_a2 / 'LICENSE-APACHE').write_text('Apache A2\n', encoding='utf-8')
+    # crate_b intentionally lacks a root license file -> supplied via rust-licenses.json.
+    # crate_dev intentionally lacks a license file too, proving dev-only deps are skipped.
+
+    supp_dir = tmp_path / 'packaging'
+    (supp_dir / 'rust-licenses').mkdir(parents=True)
+    supp_bytes = b'BSD-3-Clause B\n'
+    (supp_dir / 'rust-licenses/b-0.1.0.txt').write_bytes(supp_bytes)
+    lock_sha = '1' * 64
+    source_url = 'registry+https://github.com/rust-lang/crates.io-index'
+    (supp_dir / 'rust-licenses.json').write_text(
+        json.dumps({
+            'format': 'tm1.rust-licenses/1',
+            'supplements': [{
+                'name': 'b',
+                'version': '0.1.0',
+                'license': 'BSD-3-Clause',
+                'source': source_url,
+                'checksum': lock_sha,
+                'upstream_repository': 'https://example.invalid/b',
+                'upstream_commit': 'c' * 40,
+                'upstream_path': 'LICENSE',
+                'upstream_url': 'https://example.invalid/b/LICENSE',
+                'file': 'rust-licenses/b-0.1.0.txt',
+                'sha256': hashlib.sha256(supp_bytes).hexdigest(),
+            }],
+        }),
+        encoding='utf-8',
+    )
+    cargo_lock = tmp_path / 'Cargo.lock'
+    cargo_lock.write_text(
+        f'[[package]]\nname = "b"\nversion = "0.1.0"\nsource = "{source_url}"\nchecksum = "{lock_sha}"\n',
+        encoding='utf-8',
+    )
+
+    fake_meta = {
+        'packages': [
+            {'id': 'root', 'name': 'tm1-next', 'version': '0.4.0', 'manifest_path': str(tmp_path / 'Cargo.toml')},
+            {'id': 'a1', 'name': 'a', 'version': '1.0.0', 'license': 'MIT', 'source': source_url,
+             'manifest_path': str(crate_a / 'Cargo.toml')},
+            {'id': 'a2', 'name': 'a', 'version': '2.0.0', 'license': 'Apache-2.0', 'source': source_url,
+             'manifest_path': str(crate_a2 / 'Cargo.toml')},
+            {'id': 'b1', 'name': 'b', 'version': '0.1.0', 'license': 'BSD-3-Clause', 'source': source_url,
+             'manifest_path': str(crate_b / 'Cargo.toml')},
+            {'id': 'dev1', 'name': 'dev', 'version': '0.1.0', 'license': 'MIT', 'source': source_url,
+             'manifest_path': str(crate_dev / 'Cargo.toml')},
+        ],
+        'resolve': {
+            'root': 'root',
+            'nodes': [
+                {'id': 'root', 'deps': [
+                    {'pkg': 'a1', 'dep_kinds': [{'kind': None}]},
+                    {'pkg': 'b1', 'dep_kinds': [{'kind': 'build'}]},
+                    {'pkg': 'dev1', 'dep_kinds': [{'kind': 'dev'}]},
+                ]},
+                {'id': 'a1', 'deps': [{'pkg': 'a2', 'dep_kinds': [{'kind': None}]}]},
+                {'id': 'a2', 'deps': []},
+                {'id': 'b1', 'deps': []},
+                {'id': 'dev1', 'deps': []},
+            ],
+        },
+    }
+    monkeypatch.setattr(stage_mod.subprocess, 'check_output', lambda *a, **kw: json.dumps(fake_meta))
+    files, index = stage_mod.collect_rust_licenses(
+        tmp_path / 'Cargo.toml', cargo_lock, supp_dir, cargo_exe=Path('cargo')
+    )
+    assert [row['name'] + '-' + row['version'] for row in index] == ['a-1.0.0', 'a-2.0.0', 'b-0.1.0']
+    assert [arc for _, arc in files] == [
+        'rust/a-1.0.0/LICENCE',
+        'rust/a-2.0.0/LICENSE-APACHE',
+        'rust/b-0.1.0/b-0.1.0.txt',
+    ]
+    assert index[2]['supplemented'] is True and index[2]['dep_kinds'] == ['build']
+
+    # Unsafe license_file escaping crate directory fails.
+    fake_meta['packages'][1]['license_file'] = '../escape.txt'
+    with pytest.raises(ValueError, match='Unsafe license_file'):
+        stage_mod.collect_rust_licenses(tmp_path / 'Cargo.toml', cargo_lock, supp_dir, cargo_exe=Path('cargo'))
+
+
+def test_templates_check_mode_read_only_and_detects_drift(tmp_path: Path) -> None:
+    script = REPO_ROOT / 'desktop/scripts/templates.py'
+    env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / 'src'))
+    ok = subprocess.run([sys.executable, '-X', 'utf8', '-B', str(script), '--check'],
+                        env=env, capture_output=True, text=True, check=False)
+    assert ok.returncode == 0, ok.stderr
+
+    tpl_mod = _load_module('_test_desktop_templates', script)
+    # Missing file fails and must NOT create it.
+    missing = tmp_path / 'templates.json'
+    assert tpl_mod.check(missing) == 1
+    assert not missing.exists()
+
+    # CRLF drift fails and must NOT overwrite it.
+    expected = tpl_mod.render().encode('utf-8')
+    crlf = tmp_path / 'crlf.json'
+    crlf_bytes = expected.replace(b'\n', b'\r\n')
+    crlf.write_bytes(crlf_bytes)
+    assert tpl_mod.check(crlf) == 1
+    assert crlf.read_bytes() == crlf_bytes
+
+    # Exact match passes.
+    exact = tmp_path / 'exact.json'
+    exact.write_bytes(expected)
+    assert tpl_mod.check(exact) == 0
+
+
+def test_manifest_in_and_packaging_hygiene_checks(tmp_path: Path) -> None:
+    assert check_manifest_in(REPO_ROOT) == []
+    assert check_packaging_hygiene(REPO_ROOT) == []
+
+    # Synthetic MANIFEST.in negative test.
+    (tmp_path / 'MANIFEST.in').write_text(
+        'include LICENSE missing.md\ngraft src/tm1\ngraft tests/nonexistent\nprune .cache\n',
+        encoding='utf-8',
+    )
+    tracked = {'LICENSE', 'src/tm1/__init__.py'}
+    issues = check_manifest_in(tmp_path, tracked_files=tracked)
+    assert any('missing.md' in msg for msg in issues)
+    assert any('tests/nonexistent' in msg for msg in issues)
+    assert not any('.cache' in msg for msg in issues)

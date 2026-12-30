@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
+import importlib.util
 import json
 from pathlib import Path
 import posixpath
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -778,6 +781,136 @@ def check_manifest_paths(repo_root: Path, tracked_files: set[str] | None = None)
     return violations
 
 
+def _load_packaging_inputs_module(repo_root: Path):
+    mod_path = repo_root / 'desktop/packaging/packaging_inputs.py'
+    spec = importlib.util.spec_from_file_location('_tm1_packaging_inputs_hygiene', mod_path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f'Unable to load {mod_path}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_packaging_hygiene(
+    repo_root: Path,
+    *,
+    tracked_files: set[str] | None = None,
+) -> list[str]:
+    """Verify desktop packaging pins, requirement locks, rust license supplements, and templates JSON."""
+    tracked = tracked_files if tracked_files is not None else tracked_repo_files(repo_root)
+    violations: list[str] = []
+
+    packaging_dir = repo_root / 'desktop/packaging'
+    inputs_rel = 'desktop/packaging/packaging_inputs.py'
+    if not (repo_root / inputs_rel).is_file():
+        return [f'{inputs_rel}: missing packaging inputs module']
+    try:
+        pkg_inputs = _load_packaging_inputs_module(repo_root)
+    except Exception as exc:
+        return [f'{inputs_rel}: failed to import cleanly: {exc}']
+
+    pins_rel = 'desktop/packaging/native-pins.json'
+    pins_path = repo_root / pins_rel
+    if not pins_path.is_file():
+        violations.append(f'{pins_rel}: missing native pins file')
+    else:
+        try:
+            pkg_inputs.load_native_pins(pins_path)
+        except Exception as exc:
+            violations.append(f'{pins_rel}: {exc}')
+
+    for include_bo in (False, True):
+        try:
+            pkg_inputs.resolve_wheel_specs(repo_root, include_bo=include_bo)
+        except Exception as exc:
+            violations.append(f'desktop/packaging/packaging_inputs.py: wheel lock check failed: {exc}')
+
+    cargo_lock = repo_root / 'desktop/src-tauri/Cargo.lock'
+    try:
+        pkg_inputs.load_rust_license_supplements(packaging_dir, cargo_lock if cargo_lock.is_file() else None)
+    except Exception as exc:
+        violations.append(f'desktop/packaging/rust-licenses.json: {exc}')
+
+    # Ensure stage.py does not reintroduce hardcoded native commit pins or duplicated wheel version tables.
+    stage_rel = 'desktop/packaging/stage.py'
+    stage_path = repo_root / stage_rel
+    if not stage_path.is_file():
+        violations.append(f'{stage_rel}: missing file')
+    else:
+        tree = ast.parse(stage_path.read_text(encoding='utf-8'), filename=str(stage_path))
+        forbidden = {'BASE_NATIVE', 'GEOMETRY_NATIVE', 'BUILDS', 'BASE_WHEELS', 'BO_WHEELS'}
+        for name, _, lineno in _top_level_bindings(tree):
+            if name in forbidden:
+                violations.append(f'{stage_rel}:{lineno}: remove hardcoded {name}; read from packaging_inputs / native-pins.json')
+
+    # Verify generated desktop templates fixture is tracked and valid JSON (full parity runs in base env via --check).
+    tpl_rel = 'desktop/fixtures/templates.json'
+    tpl_path = repo_root / tpl_rel
+    if tpl_rel not in tracked:
+        violations.append(f'{tpl_rel}: file is not tracked')
+    elif not tpl_path.is_file():
+        violations.append(f'{tpl_rel}: missing file')
+    else:
+        try:
+            parsed = json.loads(tpl_path.read_text(encoding='utf-8'))
+            if not isinstance(parsed, list) or len(parsed) != 4:
+                violations.append(f'{tpl_rel}: expected a JSON list of 4 templates')
+        except Exception as exc:
+            violations.append(f'{tpl_rel}: invalid JSON: {exc}')
+
+    return violations
+
+
+def check_manifest_in(
+    repo_root: Path,
+    *,
+    tracked_files: set[str] | None = None,
+) -> list[str]:
+    """Verify positive include and graft entries in MANIFEST.in match tracked repository files."""
+    tracked = tracked_files if tracked_files is not None else tracked_repo_files(repo_root)
+    rel = 'MANIFEST.in'
+    path = repo_root / rel
+    if not path.is_file():
+        return [f'{rel}: missing file']
+    violations: list[str] = []
+    for lineno, raw in enumerate(path.read_text(encoding='utf-8').splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError as exc:
+            violations.append(f'{rel}:{lineno}: invalid syntax: {exc}')
+            continue
+        cmd, args = tokens[0], tokens[1:]
+        if not args:
+            violations.append(f'{rel}:{lineno}: directive {cmd!r} requires arguments')
+            continue
+        if cmd == 'include':
+            for pattern in args:
+                if '\\' in pattern:
+                    violations.append(f'{rel}:{lineno}: pattern {pattern!r} must use POSIX slashes')
+                    continue
+                if any(ch in pattern for ch in '*?['):
+                    matched = any(fnmatch.fnmatchcase(f, pattern) for f in tracked)
+                else:
+                    matched = pattern in tracked
+                if not matched:
+                    violations.append(f'{rel}:{lineno}: include target {pattern!r} matches no tracked file')
+        elif cmd == 'graft':
+            if len(args) != 1:
+                violations.append(f'{rel}:{lineno}: graft expects one directory, got {args!r}')
+                continue
+            target = args[0].rstrip('/')
+            if '\\' in target:
+                violations.append(f'{rel}:{lineno}: graft target {args[0]!r} must use POSIX slashes')
+                continue
+            prefix = target + '/'
+            if not any(f.startswith(prefix) for f in tracked):
+                violations.append(f'{rel}:{lineno}: graft directory {args[0]!r} matches no tracked file')
+    return violations
+
+
 def check_repo_hygiene(
     repo_root: Path,
     *,
@@ -794,6 +927,8 @@ def check_repo_hygiene(
     violations.extend(check_abi_parity(repo_root))
     violations.extend(check_markdown_links(repo_root, tracked_files=tracked))
     violations.extend(check_manifest_paths(repo_root, tracked_files=tracked))
+    violations.extend(check_manifest_in(repo_root, tracked_files=tracked))
+    violations.extend(check_packaging_hygiene(repo_root, tracked_files=tracked))
     generator = repo_root / 'engineering/scripts/generate_ntop_remote.py'
     sync = subprocess.run([sys.executable, '-X', 'utf8', '-B', str(generator), '--check'],
                           capture_output=True, encoding='utf-8', check=False)

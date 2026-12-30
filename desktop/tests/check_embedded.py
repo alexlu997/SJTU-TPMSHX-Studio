@@ -60,8 +60,28 @@ if 'torch' in expected:
 else:
     assert all(importlib.util.find_spec(pkg) is None for pkg in ('torch', 'botorch', 'gpytorch'))
 packages = sorted(f'{d.name}=={d.version}' for d in importlib.metadata.distributions())
+native_dir = root / 'engine/native/lib/windows-x64'
+native_hashes = json.loads((root / 'native-hashes.json').read_text(encoding='utf-8'))
+sidecar_keys = {'component', 'platform', 'source_commit', 'source_changes', 'sha256'}
+for stage, expected_abi in extensions._VERSIONS.items():
+    lib_name = f'_tm1_{stage}.pyd'
+    meta_name = 'build.json' if stage == 'solver' else f'{stage}-build.json'
+    loaded = extensions.load(stage)
+    assert loaded.path.resolve() == (native_dir / lib_name).resolve()
+    assert loaded.module.INTERFACE_VERSION == expected_abi
+    if stage == 'geometry':
+        extensions.require_phase_capability(loaded.module)
+    else:
+        extensions.require_desktop_hx_capability(loaded.module, stage)
+    sidecar = json.loads((native_dir / meta_name).read_text(encoding='utf-8'))
+    assert set(sidecar.keys()) == sidecar_keys, (stage, sidecar.keys())
+    assert sidecar['component'] == stage and sidecar['platform'] == 'windows-x64'
+    assert sidecar['source_changes'] == [] and sidecar['sha256'] == loaded.sha256
+    assert loaded.published == sidecar
+    recorded = native_hashes[lib_name]
+    assert recorded['sha256'] == loaded.sha256 and recorded['abi'] == expected_abi
+    assert recorded['verified_source_commit'] == sidecar['source_commit'] and recorded['source_changes'] == 0
 abi = extensions.load('geometry').module.INTERFACE_VERSION
-assert abi == 5 and extensions.load('geometry').module.PHASE_INTERFACE_VERSION == 3
 fixed = []
 for item in json.load(sys.stdin):
     control = RunControl(cpu_threads=1, native_table_directory=str(v1 / 'tmp'))
