@@ -5,6 +5,75 @@ inverse modeling pipelines, surrogate data generation, MCP servers, and AI
 agents. Every response includes `api_version` (`"1.0"`) and serializes with
 `allow_nan=False` (non-finite floats normalize to `null`).
 
+## MCP over standard input and output
+
+Start one server per client. Use an absolute path to an empty local directory or
+to a workspace that this server created. Keep it outside the source, installation
+and desktop workspace trees. From the repository root, run
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+& (Get-Content .venv-path -TotalCount 1) -B -X utf8 -m tm1.mcp --workspace E:\TM1-MCP
+```
+
+In a linked worktree, set the native extension variables to the published
+libraries. The host can also set `--native-library` and `--native-table-directory`.
+From the root of a desktop kit that includes this module, run
+
+```powershell
+.\engine\python\python.exe -B -X utf8 -m tm1.mcp --workspace E:\TM1-MCP
+```
+
+Use one UTF-8 JSON-RPC object per line (LF or CRLF). Do not send batches.
+Send `initialize`, then `notifications/initialized`. Only `ping` can bypass the
+handshake. The server accepts `2025-11-25` and `2025-06-18` and proposes the
+first version for other clients. Use a new request ID for each RPC. Read
+`tools/list` for the active schemas. A tool returns the same JSON in
+`structuredContent` and text. Check `isError` before you use `data`.
+Read `tm1://schema/compute/v1`, `tm1://schema/study/v1`, `tm1://schema/tools/v1`
+and `tm1://limits/v1` for the contracts. Use only the summary URIs that the
+server returns in this session.
+
+| Scope | Tools |
+|---|---|
+| Queries and control | `tm1_capabilities`, `tm1_validate_config`, `tm1_tpms_point`, `tm1_preview_grid`, `tm1_job_status`, `tm1_job_control` |
+| Simulation and design | `tm1_simulate`, `tm1_design_multi_fidelity`, `tm1_optimize_start`, `tm1_optimize_resume`, `tm1_fine_check`, `tm1_study_load_design` |
+| Geometry | `tm1_lattice_qc`, `tm1_export_ntop_bundle` |
+| Optional modeling | `tm1_ntop_check`, `tm1_ntop_build`, `tm1_ntop_recover` |
+
+Supply a UUIDv4 `request_id` for each job. Retry with the same key and inputs
+to get the same job. Use `dry_run` to check the budget without submission.
+Set `timeout_s` for execution and `wait_s` (0 to 5) for the initial wait.
+Cancel the wait with `notifications/cancelled`. Use `tm1_job_control` for a
+persisted job. Poll by `job_id` or `request_id`. Follow the session cursor for
+`events`, `pareto`, `quality` or `metrics`. Supply both `job_id` and
+`output_sha256` to reuse a result. Use a new key for a resume or a new revision.
+Select `legacy` or `desktop_hx_v1` to match the input configuration.
+Preview a bundle before you write it. Only a sealed `phase_v2` bundle can
+start a build. Use `csv_v1` for a continuous study archive.
+
+The server locks the workspace and allows four queries and one heavy job
+without a queue. Set `--threads` from 1 (default) to the smaller of 4 and the
+available CPU count. The server reserves space and checks usage during jobs.
+Use a host quota for a hard disk limit. The host can register local directories
+separately with `--allow-read-dir alias=path` and `--allow-export-dir alias=path`.
+Both lists start empty. Tools use managed IDs and never accept host paths.
+
+`--ntop-mode none` hides the modeling tools. For `local`, set `--ntop-exe`
+and `--ntop-templates`. For `remote`, set `--ntop-origin` and supply the
+credential in `TM1_NTOP_TOKEN` or the variable named by `--ntop-token-env`.
+Only the host can enable `--ntop-allow-tailscale-http`. The default approval
+mode is `deny`. To authorize a remote check, a build, a fetch or a cancellation,
+set `--ntop-approval-mode file --ntop-approval-dir DIR` to a private directory
+outside the workspace and registered directories. After review, the host
+writes `<request_id>.json` with `request_id`, `action` (`check`, `build`, `fetch`
+or `cancel`), the dry run's `approval_sha256` and ISO 8601 timestamps
+`issued_utc` and `expires_utc` (at most 300 seconds apart). Submit the same
+inputs. The single-use `check_id` expires after 300 seconds. If submission
+loses its reply, use `tm1_ntop_recover` with `action=inspect` and the original
+request ID. Inspection reads only local evidence. A fetch or cancellation
+needs fresh approval and preserves the original remote ID.
+
 ## Desktop
 
 The host starts the Worker with `--desktop-physics hx-v1`. Check `connect.hello` for
