@@ -766,7 +766,7 @@ pub struct Worker {
     previews: Arc<Mutex<Previews>>,
     state: Arc<Mutex<JobState>>,
     _root: Arc<Pinned>,
-    exchange: Option<Arc<Pinned>>,
+    exchange: Arc<Mutex<Option<Arc<Pinned>>>>,
     handles: Arc<Mutex<transfer::Handles>>,
     transport: RpcTransport,
     pub(crate) gate: Option<Gate>,
@@ -915,7 +915,7 @@ impl Worker {
             .filter(|name| name.starts_with("study."))
             .map(str::to_owned)
             .collect();
-        service.exchange = Some(Arc::new(
+        *service.exchange.recover_lock() = Some(Arc::new(
             service._root.session(
                 hello["field_exchange_session"]
                     .as_str()
@@ -964,7 +964,7 @@ impl Worker {
             previews: Default::default(),
             state,
             _root: Arc::new(pinned),
-            exchange: None,
+            exchange: Arc::new(Mutex::new(None)),
             handles,
             transport,
             gate: None,
@@ -1045,6 +1045,7 @@ impl Worker {
         Ok(json!({"job":job,"topology":topology,"grid":grid,"config":config}))
     }
     fn disconnect(&self) {
+        *self.exchange.recover_lock() = None;
         self.transport.retire();
         self.tree.terminate();
     }
@@ -2723,6 +2724,7 @@ impl Worker {
     }
     pub async fn shutdown(&self) {
         self.drain();
+        *self.exchange.recover_lock() = None;
         let _ = timeout(Duration::from_secs(7), async {
             let _ = self.rpc("sys.shutdown", json!({})).await;
             self.wait_child().await
@@ -2931,15 +2933,41 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let mut w = Worker::attach(
+        let w = Worker::attach(
             child,
             &Watch::default(),
             dir.clone(),
             Pinned::new(dir.clone()).unwrap(),
         )
         .unwrap();
-        w.exchange = Some(Arc::new(Pinned::new(dir).unwrap()));
+        *w.exchange.recover_lock() = Some(Arc::new(Pinned::new(dir).unwrap()));
         w
+    }
+    #[tokio::test]
+    async fn shutdown_releases_pinned_exchange_session_dir_for_reclaim() {
+        let root = std::env::temp_dir().join(format!("tm1-ex-{}", uuid().unwrap()));
+        let token = "0123456789abcdef0123456789abcdef";
+        let session = root.join(token);
+        fs::create_dir_all(&session).unwrap();
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pinned_root = Pinned::new(root.clone()).unwrap();
+        let pinned_session = pinned_root.session(token).unwrap();
+        let w = Worker::attach(child, &Watch::default(), root.clone(), pinned_root).unwrap();
+        *w.exchange.recover_lock() = Some(Arc::new(pinned_session));
+        w.shutdown().await;
+        assert!(w.exchange.recover_lock().is_none());
+        w._root.reclaim_entries();
+        assert!(
+            !session.exists(),
+            "exchange session dir should be reclaimed after shutdown"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
     #[tokio::test]
     async fn job_progress_is_bound_to_new_samples_and_the_locked_job() {

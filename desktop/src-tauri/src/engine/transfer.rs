@@ -238,7 +238,7 @@ impl Worker {
     ) -> Reply<Vec<u8>> {
         let layout = self.handles.recover_lock().begin(kind, id)?;
         let ticket = Ticket {
-            pin: self.exchange.clone(),
+            pin: self.exchange.recover_lock().clone(),
             layout,
         };
         let rpc = self.transport.clone();
@@ -383,7 +383,7 @@ mod tests {
             Pinned::new(dir.clone()).unwrap(),
         )
         .unwrap();
-        w.exchange = Some(Arc::new(Pinned::new(dir.clone()).unwrap()));
+        *w.exchange.recover_lock() = Some(Arc::new(Pinned::new(dir.clone()).unwrap()));
         w.deadline = Duration::from_secs(3);
         let id = uuid().unwrap().replace('-', "");
         let file = dir.join(format!("{id}.bin"));

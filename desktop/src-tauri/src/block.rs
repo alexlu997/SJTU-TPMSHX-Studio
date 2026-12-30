@@ -160,7 +160,9 @@ impl Pinned {
         if self.path != crate::workspace::paths().v1.join("exchange") {
             return;
         }
-
+        self.reclaim_entries();
+    }
+    pub(crate) fn reclaim_entries(&self) {
         let Ok(entries) = fs::read_dir(&self.path) else {
             return;
         };
@@ -168,27 +170,33 @@ impl Pinned {
             let Ok(dir) = self.session(&entry.file_name().to_string_lossy()) else {
                 continue;
             };
-            let Ok(lock) = dir.child("session.lock", false, true) else {
-                continue;
+            let lock = match dir.child("session.lock", false, true) {
+                Ok(lock) => {
+                    if lock.try_lock().is_err() {
+                        continue;
+                    }
+                    Some(lock)
+                }
+                Err(_) => None,
             };
-            if lock.try_lock().is_err() {
-                continue;
-            }
             let Ok(files) = fs::read_dir(&dir.path) else {
                 continue;
             };
             let mut clean = true;
+            let mut has_non_lock = false;
             for f in files.flatten() {
                 let name = f.file_name();
                 let name = name.to_string_lossy();
                 if name == "session.lock" {
                     continue;
                 }
+                has_non_lock = true;
                 let id = name
                     .strip_prefix(".tmp-")
                     .unwrap_or(&name)
                     .strip_suffix(".bin");
-                if !id.is_some_and(token)
+                if lock.is_none()
+                    || !id.is_some_and(token)
                     || dir.child(&name, false, false).is_err()
                     || fs::remove_file(f.path()).is_err()
                 {
@@ -196,8 +204,13 @@ impl Pinned {
                 }
             }
             if clean {
-                drop(lock);
-                if fs::remove_file(dir.path.join("session.lock")).is_ok() {
+                if let Some(lock) = lock {
+                    drop(lock);
+                    if fs::remove_file(dir.path.join("session.lock")).is_ok() {
+                        drop(dir.handle);
+                        let _ = fs::remove_dir(dir.path);
+                    }
+                } else if !has_non_lock {
                     drop(dir.handle);
                     let _ = fs::remove_dir(dir.path);
                 }
