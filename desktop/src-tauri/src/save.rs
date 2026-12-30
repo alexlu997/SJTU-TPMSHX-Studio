@@ -17,6 +17,9 @@ use windows_sys::Win32::{Storage::FileSystem::*, UI::Controls::Dialogs::*};
 pub enum SaveKind {
     CaseJson,
     ResultPng,
+    ParaviewVtr,
+    ParaviewVti,
+    ParaviewVtu,
     SweepSvg,
     SweepPng,
     MetricsCsv,
@@ -26,6 +29,9 @@ pub enum SaveKind {
 impl SaveKind {
     pub(crate) fn info(self) -> (&'static str, &'static str, usize) {
         match self {
+            Self::ParaviewVtr => ("vtr", "ParaView 直角网格体场", 0),
+            Self::ParaviewVti => ("vti", "ParaView 均匀体场", 0),
+            Self::ParaviewVtu => ("vtu", "ParaView 三角表面", 0),
             Self::CaseJson => ("json", "算例 JSON", 1 << 20),
             Self::SweepSvg => ("svg", "扫描图 SVG", 2 << 20),
             Self::SweepPng => ("png", "扫描图 PNG", 16 << 20),
@@ -268,16 +274,283 @@ pub fn write(path: &Path, kind: SaveKind, bytes: &[u8]) -> Reply<()> {
             .and_then(|_| publish(&file, path, false))
     };
     if result.is_err() {
-        // Only remove our unpublished temporary file by its original handle.
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-        unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle(),
-                FileDispositionInfo,
-                std::ptr::from_ref(&info).cast(),
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
-            );
-        }
+        discard_temp(&file);
     }
     result
+}
+fn discard_temp(file: &File) {
+    // Remove only the unpublished file by its original handle.
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        );
+    }
+}
+
+const STREAM_LIMIT: u64 = 2 << 30;
+const SPACE: &str = "磁盘空间不足，写入后须保留至少 1 GiB";
+const IO: &str = "导出读写失败，请检查文件和磁盘空间";
+pub(crate) struct StreamTarget {
+    pub path: PathBuf,
+    pins: Vec<crate::block::Pinned>,
+}
+
+impl StreamTarget {
+    pub fn new(path: PathBuf, kind: SaveKind) -> Reply<Self> {
+        if !matches!(
+            kind,
+            SaveKind::ParaviewVtr | SaveKind::ParaviewVti | SaveKind::ParaviewVtu
+        ) {
+            return Err(INVALID.into());
+        }
+        check_path(&path, kind)?;
+        let parent = path.parent().ok_or(INVALID)?;
+        let exe = std::env::current_exe().map_err(|_| INVALID)?;
+        let pins = crate::ntop_save::verify_parent(
+            parent,
+            &[
+                &crate::workspace::paths().root,
+                exe.parent().ok_or(INVALID)?,
+            ],
+        )?;
+        if path.symlink_metadata().is_ok() {
+            return Err(CONFLICT.into());
+        }
+        Ok(Self { path, pins })
+    }
+    fn verify(&self) -> Reply<()> {
+        let current = crate::block::Pinned::new(self.path.parent().ok_or(INVALID)?.to_path_buf())?;
+        if crate::ntop_save::identity(self.pins.last().ok_or(INVALID)?)?
+            != crate::ntop_save::identity(&current)?
+        {
+            return Err(INVALID.into());
+        }
+        if self.path.symlink_metadata().is_ok() {
+            return Err(CONFLICT.into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn publish_stream(
+    source: &crate::block::Pinned,
+    leaf: &str,
+    target: StreamTarget,
+    bytes: u64,
+    expected: &str,
+    check: impl Fn() -> Reply<()>,
+    commit: impl FnOnce(&File, &Path) -> Reply<()>,
+) -> Reply<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if !(1..=STREAM_LIMIT).contains(&bytes)
+        || !crate::study::hash(expected)
+        || leaf.contains(['/', '\\', ':'])
+    {
+        return Err(INVALID.into());
+    }
+    let mut input = source.open_leaf(leaf)?;
+    if input.metadata().map_err(|_| IO)?.len() != bytes {
+        return Err(INVALID.into());
+    }
+    target.verify()?;
+    let parent = target.path.parent().ok_or(INVALID)?;
+    let mut free = 0;
+    let wide: Vec<_> = parent.as_os_str().encode_wide().chain([0]).collect();
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || free < bytes + (1 << 30)
+    {
+        return Err(SPACE.into());
+    }
+    check()?;
+    let tmp = parent.join(format!(".tm1-{}.tmp", crate::workspace::uuid()?));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .access_mode(FILE_GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(tmp)
+        .map_err(|_| IO)?;
+    let result = (|| -> Reply<()> {
+        if !local_handle(&file) {
+            return Err(INVALID.into());
+        }
+        let mut buf = vec![0; 128 << 10];
+        let mut count = 0;
+        let mut sha = Sha256::new();
+        loop {
+            check()?;
+            let n = input.read(&mut buf).map_err(|_| IO)?;
+            if n == 0 {
+                break;
+            }
+            count += n as u64;
+            if count > bytes {
+                return Err(INVALID.into());
+            }
+            sha.update(&buf[..n]);
+            file.write_all(&buf[..n]).map_err(|_| IO)?;
+        }
+        if count != bytes || crate::ntop_save::hex(&sha.finalize()) != expected {
+            return Err("暂存文件长度或 SHA-256 不匹配".into());
+        }
+        file.sync_all().map_err(|_| IO)?;
+        target.verify()?;
+        check()?;
+        commit(&file, &target.path)
+    })();
+    if result.is_err() {
+        discard_temp(&file);
+    }
+    result
+}
+
+#[cfg(test)]
+mod paraview_tests {
+    use super::*;
+    use crate::{block::Pinned, workspace::uuid};
+    use sha2::{Digest, Sha256};
+    fn commit(f: &File, p: &Path) -> Reply<()> {
+        publish(f, p, false)
+    }
+    #[test]
+    fn stream_cross_volume_from_read_only_fixture() {
+        // Set this variable to a large read-only file on another volume.
+        let Some(src) = std::env::var_os("TM1_TEST_STREAM_SOURCE").map(PathBuf::from) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(uuid().unwrap());
+        let size = src.metadata().unwrap().len();
+        assert!((128 << 20..=STREAM_LIMIT).contains(&size));
+        assert_ne!(src.components().next(), dir.components().next());
+        let digest = |path: &Path| {
+            let mut hash = Sha256::new();
+            use std::io::Read;
+            let mut buf = vec![0u8; 128 << 10];
+            let mut file = File::open(path).unwrap();
+            loop {
+                let n = file.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+            }
+            crate::ntop_save::hex(&hash.finalize())
+        };
+        let expected = digest(&src);
+        fs::create_dir(&dir).unwrap();
+        let dst = dir.join("saved.vtr");
+        let target = StreamTarget::new(dst.clone(), SaveKind::ParaviewVtr).unwrap();
+        let input = Pinned::new(src.parent().unwrap().to_owned()).unwrap();
+        publish_stream(
+            &input,
+            src.file_name().unwrap().to_str().unwrap(),
+            target,
+            size,
+            &expected,
+            || Ok(()),
+            commit,
+        )
+        .unwrap();
+        assert_eq!(digest(&dst), expected);
+        eprintln!("streamed {size} bytes across volumes, SHA-256 {expected}");
+        fs::remove_file(dst).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn stream_is_bounded_atomic_and_does_not_replace() {
+        let dir = std::env::temp_dir().join(uuid().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("source");
+        let dst = dir.join("saved.vtr");
+        let kind = SaveKind::ParaviewVtr;
+        let input = Pinned::new(dir.clone()).unwrap();
+        let target = || StreamTarget::new(dst.clone(), kind).unwrap();
+        let buf = vec![37u8; 1 << 20];
+        let mut file = File::create_new(&src).unwrap();
+        let mut hash = Sha256::new();
+        for _ in 0..129 {
+            file.write_all(&buf).unwrap();
+            hash.update(&buf);
+        }
+        drop(file);
+        let digest = crate::ntop_save::hex(&hash.finalize());
+        let bytes = 129 << 20;
+        assert!(write(&dst, kind, &[0]).is_err());
+        assert!(publish_stream(
+            &input,
+            "source",
+            target(),
+            bytes,
+            &digest,
+            || Ok(()),
+            commit
+        )
+        .is_ok());
+        assert_eq!(dst.metadata().unwrap().len(), bytes);
+        assert!(StreamTarget::new(dst.clone(), kind).is_err());
+        fs::remove_file(&dst).unwrap();
+        fs::write(&src, b"small").unwrap();
+        let sha = crate::ntop_save::hex(&Sha256::digest(b"small"));
+        assert!(publish_stream(&input, "source", target(), 5, &digest, || Ok(()), commit).is_err());
+        assert!(publish_stream(
+            &input,
+            "source",
+            target(),
+            5,
+            &sha,
+            || Ok(()),
+            |_, _| Err("已取消".into())
+        )
+        .is_err());
+        assert!(!dst.exists());
+        let link = dir.join("link");
+        fs::hard_link(&src, &link).unwrap();
+        assert!(publish_stream(&input, "link", target(), 5, &sha, || Ok(()), commit).is_err());
+        fs::remove_file(&link).unwrap();
+        if std::os::windows::fs::symlink_file(&src, &link).is_ok() {
+            assert!(publish_stream(&input, "link", target(), 5, &sha, || Ok(()), commit).is_err());
+            fs::remove_file(&link).unwrap();
+        }
+        assert!(publish_stream(
+            &input,
+            "source",
+            target(),
+            STREAM_LIMIT + 1,
+            &sha,
+            || Ok(()),
+            commit
+        )
+        .is_err());
+        assert!(publish_stream(
+            &input,
+            "source",
+            target(),
+            5,
+            &sha,
+            || Ok(()),
+            |f, p| {
+                fs::write(p, b"existing").unwrap();
+                commit(f, p)
+            }
+        )
+        .is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"existing");
+        fs::remove_file(dst).unwrap();
+        fs::remove_file(src).unwrap();
+        drop(input);
+        fs::remove_dir(dir).unwrap();
+    }
 }

@@ -199,11 +199,54 @@ try{
     assert.equal(request.request.study_token,fixtures().load.study_token)
     assert.equal(request.request.config_sha256,fixtures().load.source.config_sha256)
     assert.equal(Object.hasOwn(request.request,'field'),false)
+    assert.equal(request.viewId,'study')
+    if(width===1300){
+      const id=await evaluate("visible('.scene').dataset.geometry")
+      const before=await evaluate('tm1GPU()')
+      const count=await evaluate("calls.filter(c=>c.name==='describe_mesh').length")
+      for(const [name,field] of [['温度','Ts'],['压力','P_report_A'],['速度','vmag_A'],['几何',''],['温度','Ta']]){
+        await click(name,"visible('[aria-label=晶格着色]')")
+        await until("visible('.scene[data-ready=true]')?.dataset.field==="+JSON.stringify(field))
+        assert.equal(await evaluate("visible('.scene').dataset.geometry"),id)
+      }
+      assert.equal(await evaluate("calls.filter(c=>c.name==='describe_mesh').length"),count)
+      assert.equal(await evaluate("calls.filter(c=>c.name==='describe_study_field').length"),1)
+      assert.equal(await evaluate("calls.filter(c=>c.name==='describe_study_group').length"),2)
+      assert.equal(await evaluate("calls.filter(c=>c.name.startsWith('describe_study')).every(c=>c.args.viewId==='study'&&c.args.generation===4)"),true)
+      await until("visible('[data-qc=worst] circle')")
+      await evaluate("visible('.surface canvas').scrollIntoView({block:'center'})")
+      const hit=await evaluate("(()=>{const r=visible('[data-qc=worst] circle').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()")
+      for(const type of ['mousePressed','mouseReleased'])await send('Input.dispatchMouseEvent',{type,...hit,button:'left',clickCount:1})
+      await until("visible('[data-testid=study-probe]')?.innerText.includes('所在胞心')")
+      await click('清除探针')
+      await evaluate("visible('[data-locate=worst]').click()")
+      await until("visible('.clip-controls output')?.textContent==='45 mm'")
+      await click('Y',"visible('.clip-controls')")
+      await until("!visible('[data-qc=worst] circle')")
+      await evaluate("visible('[data-locate=worst]').click()")
+      await until("visible('.clip-controls output')?.textContent==='45 mm' && visible('[data-qc=worst] circle')")
+      await shot('study-thermal-qc')
+      await click('剖切')
+      await evaluate("visible('[data-testid=paraview] summary').click()")
+      await click('另存为 .vtr')
+      await until("document.body.innerText.includes('已保存 study.vtr')")
+      const saved=await evaluate("calls.find(c=>c.name==='export_paraview').args")
+      assert.equal(saved.source.kind,'study')
+      assert.equal(saved.options.compression,'none')
+      assert.equal(saved.source.expected_result_id,fixtures().load.result_id)
+      assert.equal(Object.hasOwn(saved,'path'),false)
+      assert.equal(await evaluate("tm1GPU().geometries"),before.geometries)
+      assert.equal(await evaluate("tm1GPU().textures"),before.textures+1)
+    }
     await click('流体 A')
     await until("visible('.scene[data-ready=true][data-phase=A]')")
     await click('剖切')
     await until("visible('.clip-controls')")
     await shot(width+'-lattice')
+    if(width===1300){
+      await click('关闭三维晶格')
+      await until("tm1GPU().geometries===0 && tm1GPU().textures===0")
+    }
     await click('退出并恢复草稿')
     await until("visible('.project')")
     await shot(width+'-workbench')
@@ -329,6 +372,27 @@ try{
     await send('Page.navigate',{url:url+hash})
     await delay(350)
     await until("typeof button==='function'&&button('选型与优化')&&calls.some(c=>c.name==='study')")
+  }
+  if(!process.argv.includes('--notebook-only')){
+    await launch('#compute')
+    await send('Emulation.setDeviceMetricsOverride',{width:1400,height:850,deviceScaleFactor:1,mobile:false})
+    await click('工作台')
+    await click('开始计算')
+    await until('window.completeRun')
+    await until("visible('[data-run=\"1\"]') && !visible('[data-run=\"1\"]').disabled")
+    await evaluate("visible('[data-run=\"1\"]').click()")
+    await until("visible('.result-view canvas') && visible('[data-load-case]')?.disabled")
+    await evaluate("visible('[data-testid=paraview] summary').click()")
+    await click('另存为 .vtr')
+    await until("document.body.innerText.includes('已保存 history.vtr')")
+    assert.equal(await evaluate("calls.find(c=>c.name==='export_paraview').args.source.job_id"),fixtures().preview.stamp.source.job_id)
+    const refreshes=await evaluate("calls.filter(c=>c.name==='history_list').length")
+    await evaluate("completeRun()")
+    await until("calls.filter(c=>c.name==='history_list').length>"+refreshes+" && !visible('[data-load-case]').disabled")
+    assert.equal(await evaluate("visible('[data-run=\"1\"]').ariaPressed"),'true')
+    assert.equal(await evaluate("calls.filter(c=>c.name==='describe').length"),1)
+    assert.equal(await evaluate("calls.filter(c=>c.name==='simulate').length"),1)
+    await shot('compute-keeps-inspection')
   }
   const route='生成并保存 .ntop（含逆向包）',generate='选择文件夹并生成'
   const modal="visible('.st-export')"
@@ -597,6 +661,11 @@ function install(m,notebookIpc){
   const statuses=new Map()
   const notebook=notebookIpc(m,w,ok,statuses)
   if(location.hash==='#legacy')delete m.caps.ntop_build_v1
+  else{
+    m.caps.features.study_fields=m.available
+    m.load.thermal={inletsK:[600,300],converged:true,result_sha256:'b'.repeat(64),metrics_sha256:'d'.repeat(64)}
+  }
+  const studyBlocks=new Map()
   if(location.hash==='#base')m.caps.features.bo={enabled:false,reason_zh:'未安装贝叶斯优化组件。'}
   if(location.hash==='#cold')w.coldID=w.coldNotebook('download_pending')
   let studyView=m.view
@@ -615,9 +684,46 @@ function install(m,notebookIpc){
     calls.push({name,args})
     const request=args?.request
     if(name==='connect')return {generation:location.hash==='#cold'?5:4,workspace_id:w.__TM1_WORKSPACE__,workspace_mode:'test',cases:m.templates,hello:{...m.hello,package_version:'test',native_libraries:[]}}
+    if(name==='simulate'&&location.hash==='#compute')return {id:m.job.job_id,state:'running',warnings:[],progress:10}
+    if(name==='job'&&location.hash==='#compute'){
+      await new Promise(resolve=>{w.completeRun=resolve})
+      return {id:m.job.job_id,state:'completed',warnings:[],progress:100}
+    }
     if(name==='history_list')return {index_revision:1,next_cursor:null,items:args.visibility==='hidden'?[]:
       [{...row,number:2,job_id:m.job.job_id,root_job_id:m.job.job_id,label:'较新结果'},row],total:args.visibility==='hidden'?0:2}
     if(name==='history_open')return {item:row,calibration_evidence:m.solved,job_id:row.job_id,result_id:row.result_id,grid,config:m.templates[0].config,resolved:m.templates[0].config,warnings:[]}
+    if(name==='study_cached_quality'){
+      const qc=structuredClone(m.qc)
+      Object.assign(qc.wall,{worst_xyz_mm:[45,6,9],min_normal_xyz_mm:[20,8,18],clearance_pair_mm:[[10,9,4],[10,11,4]]})
+      return {source:'study',pick:request.pick,config_sha256:request.config_sha256,result_id:m.load.result_id,
+        quality:{...m.load.thermal,qc,config_sha256:request.config_sha256,domain_mm:m.load.domain_mm,depth_source:'archive',
+          ports:m.load.ports,source_sha256:'c'.repeat(64),phase_plan_sha256:m.mesh.phase_plan_sha256,qc_sha256:'e'.repeat(64)}}
+    }
+    if(name==='describe_study_field'||name==='describe_study_group'){
+      const shape=m.load.shape,group=request.group,resource_id=crypto.randomUUID()
+      const values=[],edges=[],fields=[]
+      shape.forEach((n,i)=>{
+        edges.push({axis:'xyz'[i],offset_bytes:values.length*8})
+        for(let j=0;j<=n;j++)values.push(m.load.domain_mm[i]*1e-3*(j/n)**2)
+      })
+      const names=group==='pressure'?['P_report_A','P_report_B']:group?['vmag_A','vmag_B']:['Ta','Tb','Ts']
+      for(const name of names){
+        fields.push({name,offset_bytes:values.length*8,provenance:'stored'})
+        for(let i=0;i<800;i++)values.push((group==='pressure'?1e7:group?5:300)+i/1000)
+      }
+      const bytes=new Float64Array(values).buffer
+      studyBlocks.set(resource_id,bytes)
+      const descriptor={format:'tm1.field-block/'+(group?1:0),cell_shape:shape,group,edges,fields,resource_id,byte_length:bytes.byteLength,
+        job_id:m.job.job_id,result_id:m.load.result_id}
+      return {available:true,source:'study',pick:request.pick,config_sha256:request.config_sha256,
+        producer_job_id:m.job.job_id,result_id:m.load.result_id,...m.load.thermal,descriptor}
+    }
+    if((name==='fields'||name==='field_group')&&studyBlocks.has(args.id)){
+      const bytes=studyBlocks.get(args.id)
+      studyBlocks.delete(args.id)
+      return args.discard?new ArrayBuffer(0):bytes
+    }
+    if(name==='export_paraview')return {label:args.source.kind+'.'+args.options.format,bytes:400,sha256:'e'.repeat(64)}
     if(name==='describe')return {metrics,inletsK:[600,300],requirements:{physical:true,applicability:true},converged:true,status:'eligible',
       nuOnlyApplicability:false,descriptor:{format:'tm1.field-block/0',cell_shape:[2,2],byte_length:144,job_id:row.job_id,result_id:row.result_id,resource_id:'field'}}
     if(name==='fields')return new Float64Array([...grid.axes.x.edges,...grid.axes.y.edges,...Array.from({length:12},(_,i)=>310+i)]).buffer

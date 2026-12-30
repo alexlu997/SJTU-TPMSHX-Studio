@@ -204,6 +204,36 @@ class ResultFieldReader:
         )
         self._state: dict[str, Any] = {'h5py': h5py_mod}
 
+    def iter_cell_slabs(self, names, unit, *, design=False, limit=65536):
+        """Yield matching, bounded cell slabs in x-fastest order."""
+        axes = tuple(self.header.grid['axis_order'])
+        shape = tuple(len(self.header.grid['d' + axis]) for axis in axes)
+        datasets = []
+        for name in names:
+            if design:
+                spec = self.index.design_specs[name]
+                if _DESIGN_FIELD_UNITS[name] != unit:
+                    raise ValueError('Invalid design unit')
+            else:
+                spec = self.index.field_specs[name]
+                meta = self.header.field_metadata[name]
+                if (meta['unit'] != unit or meta['location'] != 'cell'
+                        or tuple(meta['axes']) != axes):
+                    raise ValueError('Invalid field layout')
+            if spec is None or tuple(spec['shape']) != shape:
+                raise ValueError('Field shape disagrees with grid')
+            datasets.append(validate_array_metadata(self._source, spec, state=self._state))
+        nx, ny = shape[:2]
+        nz = shape[2] if len(shape) == 3 else 1
+        rows = max(1, limit // nx)
+        planes = max(1, limit // (nx * ny))
+        for z in range(0, nz, planes):
+            for y in range(0, ny, rows):
+                for x in range(0, nx, limit):
+                    slab = (slice(x, x + limit), slice(y, y + rows), slice(z, z + planes))
+                    yield tuple(np.asarray(d[slab[:len(shape)]], dtype='<f8').ravel(order='F')
+                                for d in datasets)
+
     def load_design_field(self, field_name: str) -> SelectedResultField:
         if not isinstance(field_name, str) or not field_name:
             raise ValueError('field_name must be a non-empty string')

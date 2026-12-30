@@ -1,4 +1,4 @@
-//! Export only revalidated metrics and bounded raster images.
+//! Export verified metrics, bounded raster images and streamed ParaView files.
 use crate::{
     engine::Reply,
     harness::{comparison, document, facts::Reference},
@@ -422,4 +422,291 @@ fn export_boundary() {
     ] {
         assert!(save::write(&p, SaveKind::MetricsCsv, b"a").is_err());
     }
+}
+
+use crate::{study, RecoverLock};
+use tauri::Manager;
+
+#[derive(Clone)]
+pub(crate) struct ExportTicket {
+    generation: u32,
+    caller: String,
+    request_id: String,
+    cancelled: bool,
+    committed: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum ExportSource {
+    History {
+        job_id: String,
+        row_version: u64,
+        expected_result_id: String,
+    },
+    Study {
+        study_token: String,
+        pick: Value,
+        config_sha256: String,
+        expected_result_id: String,
+    },
+}
+
+const STALE: &str = "导出来源已失效或操作已取消";
+
+fn verify_export(s: &Session, t: &ExportTicket) -> Reply<()> {
+    if !study::generation_ok(s, t.generation)
+        || s.sweep.recover_lock().closing
+        || !s
+            .paraview
+            .recover_lock()
+            .as_ref()
+            .is_some_and(|a| a.request_id == t.request_id && !a.cancelled)
+    {
+        return Err(STALE.into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_paraview(
+    session: State<'_, Session>,
+    generation: u32,
+    ticket: String,
+) -> Reply<bool> {
+    let id = {
+        let mut active = session.paraview.recover_lock();
+        let Some(t) = active
+            .as_mut()
+            .filter(|t| t.generation == generation && t.caller == ticket && !t.committed)
+        else {
+            return Ok(false);
+        };
+        t.cancelled = true;
+        t.request_id.clone()
+    };
+    session
+        .current(generation)
+        .await?
+        .rpc("result.cancel_paraview", json!({"request_id":id}))
+        .await?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn export_paraview(
+    window: WebviewWindow,
+    generation: u32,
+    ticket: String,
+    source: ExportSource,
+    options: Value,
+) -> Reply<Value> {
+    if !study::id(&ticket) {
+        return Err(STALE.into());
+    }
+    let state = window.state::<Session>();
+    let request = ExportTicket {
+        generation,
+        caller: ticket,
+        request_id: crate::workspace::uuid()?,
+        cancelled: false,
+        committed: false,
+    };
+    {
+        let mut active = state.paraview.recover_lock();
+        if active.is_some() {
+            return Err("已有 ParaView 导出正在进行".into());
+        }
+        *active = Some(request.clone());
+    }
+    // Keep the export and its cleanup alive if the WebView leaves this panel.
+    tokio::spawn(async move {
+        let state = window.state::<Session>();
+        let result = stage_and_publish(&window, &state, &request, source, options).await;
+        *state.paraview.recover_lock() = None;
+        result
+    })
+    .await
+    .map_err(|_| "导出任务中断")?
+}
+
+async fn stage_and_publish(
+    window: &WebviewWindow,
+    s: &Session,
+    t: &ExportTicket,
+    source: ExportSource,
+    options: Value,
+) -> Reply<Value> {
+    study::validate(&options, "Paraview").map_err(|_| "导出选项无效")?;
+    let fields = options["fields"].as_array().ok_or(STALE)?;
+    if fields
+        .iter()
+        .enumerate()
+        .any(|(i, f)| fields[..i].contains(f))
+    {
+        return Err("请勿重复选择物理场".into());
+    }
+    let kind = match options["format"].as_str() {
+        Some("vtr") => SaveKind::ParaviewVtr,
+        Some("vti") => SaveKind::ParaviewVti,
+        Some("vtu") => SaveKind::ParaviewVtu,
+        _ => return Err("导出格式无效".into()),
+    };
+    let w = s.current(t.generation).await?;
+    let target = {
+        let _guard = s.dialog.try_lock().map_err(|_| BUSY)?;
+        let Some(path) = save::choose(window, true, kind).await? else {
+            return Ok(Value::Null);
+        };
+        save::StreamTarget::new(path, kind)?
+    };
+    verify_export(s, t)?;
+    let (method, params, result) = match source {
+        ExportSource::History {
+            job_id,
+            row_version,
+            expected_result_id,
+        } => {
+            let mut p = w
+                .paraview_history(&job_id, row_version, &expected_result_id)
+                .await?;
+            p["request_id"] = json!(t.request_id);
+            p["options"] = options.clone();
+            study::validate(&p, "ResultExport").map_err(|_| STALE)?;
+            ("result.export_paraview", p, expected_result_id)
+        }
+        ExportSource::Study {
+            study_token,
+            pick,
+            config_sha256,
+            expected_result_id,
+        } => {
+            let p = json!({"v":1,"op":"export_paraview","request_id":t.request_id,"study_token":study_token,
+              "pick":pick,"config_sha256":config_sha256,"expected_result_id":expected_result_id,"options":options});
+            study::validate(&p, "DesignRead").map_err(|_| STALE)?;
+            (
+                "study.export_paraview",
+                json!({"request":p}),
+                expected_result_id,
+            )
+        }
+    };
+    let dir = crate::workspace::paths()
+        .v1
+        .join("tmp")
+        .join(w.study_session()?);
+    let pins = crate::workspace::pin_chain(&dir)?;
+    if pins.last().ok_or(STALE)?.absolute_name()? != dir {
+        return Err(STALE.into());
+    }
+    verify_export(s, t)?;
+    let doc = w.rpc(method, params).await;
+    let published = async {
+        let mut receipt = doc?;
+        verify_export(s, t)?;
+        if receipt["request_id"] != t.request_id
+            || receipt["result_id"] != result
+            || receipt["format"] != options["format"]
+            || receipt["compression"] != options["compression"]
+            || !receipt["source_sha256"].as_str().is_some_and(study::hash)
+            || !["points", "cells"]
+                .iter()
+                .all(|k| receipt[*k].as_u64().is_some_and(|n| n > 0))
+            || !receipt["arrays"].as_array().is_some_and(|a| {
+                a.len() == fields.len() && a.iter().zip(fields).all(|(item, f)| item["name"] == *f)
+            })
+        {
+            return Err(STALE.into());
+        }
+        let bytes = receipt["bytes"].as_u64().ok_or(STALE)?;
+        let hash = receipt["sha256"]
+            .as_str()
+            .filter(|s| study::hash(s))
+            .ok_or(STALE)?
+            .to_owned();
+        let name = format!("export-{}.{}", t.request_id, kind.info().0);
+        receipt["label"] = json!(target.path.file_name().ok_or(STALE)?.to_string_lossy());
+        let t = t.clone();
+        let app = window.app_handle().clone();
+        tokio::task::spawn_blocking(move || {
+            let session = app.state::<Session>();
+            save::publish_stream(
+                pins.last().ok_or(STALE)?,
+                &name,
+                target,
+                bytes,
+                &hash,
+                || verify_export(&session, &t),
+                |file, path| {
+                    let _guard = session.publication.blocking_lock();
+                    verify_export(&session, &t)?;
+                    let mut active = session.paraview.recover_lock();
+                    let owner = active
+                        .as_mut()
+                        .filter(|x| x.request_id == t.request_id && !x.cancelled)
+                        .ok_or(STALE)?;
+                    save::publish(file, path, false)?;
+                    owner.committed = true;
+                    Ok(())
+                },
+            )
+        })
+        .await
+        .map_err(|_| "流式复制中断")??;
+        Ok::<_, String>(receipt)
+    }
+    .await;
+    let release = w
+        .rpc(
+            "result.release_paraview",
+            json!({"request_id":t.request_id}),
+        )
+        .await;
+    published.map(|mut receipt| {
+        if !release.is_ok_and(|v| v["released"] == true) {
+            receipt["warning"] = json!("文件已保存，暂存清理未确认。请勿重复导出。");
+        }
+        receipt
+    })
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_staged_volume(worker: &crate::engine::Worker, mut request: Value) {
+    use crate::workspace::{paths, pin_chain, uuid};
+    let rid = uuid().unwrap();
+    request["request_id"] = json!(rid);
+    request["options"] = json!({"format":"vtr","compression":"none","fields":["Ts","velocity_B"]});
+    let (method, params) = if request.get("pick").is_some() {
+        request["op"] = json!("export_paraview");
+        request["v"] = json!(1);
+        study::validate(&request, "DesignRead").unwrap();
+        ("study.export_paraview", json!({"request":request}))
+    } else {
+        study::validate(&request, "ResultExport").unwrap();
+        ("result.export_paraview", request)
+    };
+    let dir = paths().v1.join("tmp").join(worker.study_session().unwrap());
+    let pins = pin_chain(&dir).unwrap();
+    let doc = worker.rpc(method, params).await.unwrap();
+    assert_eq!(doc["request_id"], rid);
+    let leaf = format!("export-{rid}.vtr");
+    let to = std::env::temp_dir().join(format!("{}.vtr", uuid().unwrap()));
+    save::publish_stream(
+        pins.last().unwrap(),
+        &leaf,
+        save::StreamTarget::new(to.clone(), SaveKind::ParaviewVtr).unwrap(),
+        doc["bytes"].as_u64().unwrap(),
+        doc["sha256"].as_str().unwrap(),
+        || Ok(()),
+        |f, path| save::publish(f, path, false),
+    )
+    .unwrap();
+    let released = worker
+        .rpc("result.release_paraview", json!({"request_id":rid}))
+        .await
+        .unwrap();
+    assert_eq!(released["released"], true);
+    assert!(!dir.join(&leaf).exists());
+    assert_eq!(to.metadata().unwrap().len(), doc["bytes"].as_u64().unwrap());
+    std::fs::remove_file(to).unwrap();
 }

@@ -72,7 +72,7 @@ const clay=`
     }
     return mix(base,tint/max(weight,.001),min(weight,1.)*.75);
   }`
-function studioMaterial(source:Field|SurfaceGrid,domain:number[],clip:T.Vector4){
+export function studioMaterial(source:Field|SurfaceGrid,domain:number[],clip:T.Vector4){
   const scalar=!('ports' in source)
   const mat=new T.ShaderMaterial({toneMapped:false,side:T.DoubleSide,
     uniforms:{domain:{value:new T.Vector3().fromArray(domain)},uClip:{value:clip},
@@ -146,6 +146,10 @@ export function lattice(data:SurfaceData,clip:T.Vector4,source:Field|SurfaceGrid
 }
 
 export function updateLatticeScalars(obj:T.Mesh,data:SurfaceData,f:Field,values:Float64Array,origin:number,projected?:Float32Array){
+  if(data.descriptor.source==='study'&&!obj.geometry.hasAttribute('scalar')){
+    const values=new Float32Array(data.descriptor.vertex_count)
+    obj.geometry.setAttribute('scalar',new T.BufferAttribute(values,1).setUsage(T.DynamicDrawUsage))
+  }
   const attr=obj.geometry.getAttribute('scalar'),out=attr.array as Float32Array
   // The mesh seed already lost precision. Always sample from the original cell values.
   if(projected)out.set(projected)

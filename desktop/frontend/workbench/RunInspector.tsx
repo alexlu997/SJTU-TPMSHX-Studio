@@ -1,3 +1,4 @@
+import {Paraview} from '../study/Paraview'
 import {CalibrationBadge} from '../CalibrationBadge'
 import {ArchiveParameters} from './ArchiveParameters'
 import {center, idx, interpolated, phases, reading, type Field, type Metric, type Probe} from '../data'
@@ -139,6 +140,8 @@ export function RunInspector({ntop,receipt,updating,selection, groups, probe, on
       <button title="导出指标 CSV" aria-label="导出指标 CSV" data-export-csv disabled={!save} onClick={()=>save?.('csv')}>CSV</button>
       {ntop&&<button data-export-ntop title={ntop.reason} disabled={!!ntop.reason} onClick={ntop.open}>{ntop.build?'导出与 nTop 建模':'导出 nTop 逆向包'}</button>}
     </div>}
+    {selection.run.entry&&<Paraview key={f.result_id} generation={f.generation} is3D={f.shape.length===3}
+      source={{kind:'history',job_id:f.job_id,row_version:selection.run.entry.row_version,expected_result_id:f.result_id}}/>}
     {ntop?.reason&&<p className="save-receipt">{ntop.reason}</p>}
     {receipt&&<p className="save-receipt" role="status">{receipt}</p>}
     <section><h3>结果核查</h3>

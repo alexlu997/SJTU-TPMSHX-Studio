@@ -1,4 +1,7 @@
 import {picker} from './picker'
+import {leaders} from './leaders'
+import {localPoint,retained,type QualityMark} from './study/qualityMarks'
+import type {Vec} from './study/types'
 import {Lease} from './report/figureCache'
 import * as T from 'three'
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js'
@@ -77,6 +80,100 @@ export function viewport(target:HTMLDivElement,grid:SurfaceGrid,onHit:(hit?:T.In
   camera.up.set(0,0,1);camera.near=.01*diag;camera.far=6*diag
   const controls=new OrbitControls(camera,canvas)
   controls.enablePan=false;controls.minZoom=.4;controls.maxZoom=8
+  const defects=new T.Group()
+  defects.layers.set(1);camera.layers.enable(1);root.add(defects)
+  const ns='http://www.w3.org/2000/svg'
+  const annotations=document.createElementNS(ns,'svg')
+  annotations.setAttribute('class','port-leaders')
+  annotations.setAttribute('aria-label','几何质检定位')
+  let drawQuality:((ctx?:CanvasRenderingContext2D)=>void)|undefined
+  function markers(marks?:QualityMark[],locate?:(xyz:Vec)=>void){
+    for(const item of defects.children as (T.Points|T.Line)[]){
+      item.geometry.dispose()
+      ;(item.material as T.Material).dispose()
+    }
+    defects.clear();annotations.remove();annotations.replaceChildren();drawQuality=undefined
+    if(!marks?.length){schedule();return}
+    target.append(annotations)
+    const vertices=marks.map(m=>new T.Vector3(...localPoint(m.xyz_mm)))
+    const geometry=new T.BufferGeometry().setFromPoints(vertices)
+    geometry.setAttribute('color',new T.Float32BufferAttribute(marks.flatMap(m=>new T.Color(m.color).toArray()),3))
+    const parameters={
+      uniforms:{uClip:{value:clip}},vertexColors:true,depthTest:true,depthWrite:false,
+      vertexShader:`varying vec3 pos, tint;
+        void main(){pos=position;tint=color;gl_PointSize=9.;
+          gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+      fragmentShader:`uniform vec4 uClip;varying vec3 pos, tint;
+        void main(){
+          if(dot(pos,uClip.xyz)+uClip.w<0.)discard;
+          #ifdef DOT
+          if(length(gl_PointCoord-.5)>.5)discard;
+          #endif
+          gl_FragColor=vec4(tint,1.);
+          #include <colorspace_fragment>
+        }`
+    }
+    const dots=new T.Points(geometry,new T.ShaderMaterial({...parameters,defines:{DOT:1}}))
+    dots.layers.set(1);dots.renderOrder=2;defects.add(dots)
+    const pair=marks.filter(m=>m.pair)
+    if(pair.length===2){
+      const g=new T.BufferGeometry().setFromPoints(pair.map(m=>new T.Vector3(...localPoint(m.xyz_mm))))
+      g.setAttribute('color',new T.Float32BufferAttribute(pair.flatMap(m=>new T.Color(m.color).toArray()),3))
+      const segment=new T.Line(g,new T.ShaderMaterial(parameters))
+      segment.layers.set(1);segment.renderOrder=2;defects.add(segment)
+    }
+    // Keep the overlay bounded. The coordinate list exposes every point.
+    const callouts=marks.slice(0,12).map((m,i)=>{
+      const g=document.createElementNS(ns,'g'),line=document.createElementNS(ns,'polyline')
+      const text=document.createElementNS(ns,'text'),ring=document.createElementNS(ns,'circle')
+      g.dataset.qc=m.id;g.style.color=m.color
+      text.textContent=m.label;text.style.fill=m.color;text.style.font='600 12px "Microsoft YaHei UI"'
+      text.style.stroke='white';text.style.strokeWidth='3';text.style.paintOrder='stroke'
+      text.style.pointerEvents='auto';text.style.cursor='pointer'
+      text.setAttribute('role','button');text.setAttribute('tabindex','0')
+      text.addEventListener('click',()=>locate?.(m.xyz_mm))
+      text.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();locate?.(m.xyz_mm)}})
+      ring.setAttribute('r','5');ring.setAttribute('fill','none')
+      for(const el of [line,ring]){el.setAttribute('stroke',m.color);el.setAttribute('fill','none')}
+      g.append(line,ring,text);annotations.append(g)
+      return {g,text,line,ring,m,world:vertices[i].clone().add(root.position),width:text.getComputedTextLength()}
+    })
+    const corners=helpers.corners.map(p=>p.clone().add(root.position))
+    drawQuality=ctx=>{
+      const occupied=reserved.slice()
+      const box=target.getBoundingClientRect()
+      for(const el of labels.svg.querySelectorAll('g:not([hidden]) text')){
+        const rect=el.getBoundingClientRect()
+        occupied.push([rect.left-box.left,rect.top-box.top,rect.right-box.left,rect.bottom-box.top])
+      }
+      const visible=callouts.filter(({g,m})=>{
+        const keep=retained(localPoint(m.xyz_mm),clip)
+        g.toggleAttribute('hidden',!keep);return keep
+      })
+      const anchors=visible.map(({world,width})=>{
+        const [x,y]=project(world)
+        return {x,y,width,dx:x-w/2,dy:y-h/2,inlet:false}
+      })
+      const slots=leaders(anchors,w,h,corners.map(project),occupied)
+      visible.forEach(({text,line,ring,m},i)=>{
+        const slot=slots[i],{x,y}=anchors[i]
+        ring.setAttribute('cx',String(x));ring.setAttribute('cy',String(y))
+        text.toggleAttribute('hidden',!slot);line.toggleAttribute('hidden',!slot)
+        if(ctx){
+          ctx.strokeStyle=m.color;ctx.beginPath();ctx.arc(x,y,5,0,Math.PI*2);ctx.stroke()
+        }
+        if(!slot)return
+        const {k,e,tx,align}=slot
+        line.setAttribute('points',x+','+y+' '+k+' '+e)
+        text.setAttribute('text-anchor',align);text.setAttribute('x',String(tx));text.setAttribute('y',String(k[1]+4))
+        if(ctx){
+          ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(k[0],k[1]);ctx.lineTo(e[0],e[1]);ctx.stroke()
+          ctx.fillStyle=m.color;ctx.textAlign=align;ctx.font='600 12px "Microsoft YaHei UI"';ctx.fillText(m.label,tx,k[1]+4)
+        }
+      })
+    }
+    schedule()
+  }
   let showPorts=true,w=0,h=0
   const marker=document.createElement('i');marker.className='probe';marker.hidden=true;target.appendChild(marker)
   let point:T.Vector3|undefined
@@ -100,6 +197,7 @@ export function viewport(target:HTMLDivElement,grid:SurfaceGrid,onHit:(hit?:T.In
     r!.render(scene,camera)
     axes.draw(camera)
     labels.draw(showPorts,camera,project,w,h,reserved)
+    drawQuality?.()
     marker.hidden=!point
     if(point){const [x,y]=project(point);marker.style.left=x+'px';marker.style.top=y+'px'}
     return r!.info.render.triangles>0
@@ -156,7 +254,7 @@ export function viewport(target:HTMLDivElement,grid:SurfaceGrid,onHit:(hit?:T.In
   let index:ReturnType<typeof picker>|undefined
   function setPicker(obj:T.Mesh|undefined,status:(message:string)=>void){
     index?.dispose();index=undefined
-    if(obj&&f&&owner!=='report'){
+    if(obj&&owner!=='report'){
       try{index=picker(obj,onHit,status)}catch{status('拾取暂不可用，请切换到外表面。')}
     }else status('')
   }
@@ -164,8 +262,8 @@ export function viewport(target:HTMLDivElement,grid:SurfaceGrid,onHit:(hit?:T.In
     const rect=canvas.getBoundingClientRect(),ray=new T.Raycaster()
     const [u,v]=relative(e,rect)
     ray.setFromCamera(new T.Vector2(2*u-1,2*v-1),camera)
-    if(!f)return
     if(index){index.pick(ray.ray,clip);return}
+    if(!f)return
     const shell=data.children.filter(child=>child.visible&&!(child as T.Mesh).geometry.index)
     onHit(visibleHit(ray.intersectObjects<T.Mesh<T.BufferGeometry,T.ShaderMaterial>>(shell,false)))
   }
@@ -185,8 +283,8 @@ export function viewport(target:HTMLDivElement,grid:SurfaceGrid,onHit:(hit?:T.In
   resize()
   if(testing)window.tm1Pixels=()=>{
     // Select a probe pixel on the data alone, never on a guide.
-    helpers.lines.visible=shadow.visible=false
-    try{r.render(scene,camera);return pixels(r)}finally{helpers.lines.visible=true;render()}
+    helpers.lines.visible=shadow.visible=defects.visible=false
+    try{r.render(scene,camera);return pixels(r)}finally{helpers.lines.visible=defects.visible=true;render()}
   }
   if(testing||benchmark||document.documentElement.dataset.workspaceMode==='test')window.tm1GPU=()=>({...r.info.memory})
   if(benchmark)window.tm1Rotate=()=>{
@@ -206,13 +304,14 @@ export function viewport(target:HTMLDivElement,grid:SurfaceGrid,onHit:(hit?:T.In
     render()
     c.drawImage(canvas,0,0,w,h)
     labels.draw(showPorts,camera,project,w,h,reserved,c)
+    drawQuality?.(c)
     return image
   }
-  return {data,clip,render,setPicker,cancelPick(){index?.cancel()},orient,measure,capture,visible,epoch:ticket.epoch,guides(show:boolean,temperature:boolean){showPorts=show;helpers.update(show);labels.temperatures(temperature)},
+  return {data,clip,render,setPicker,markers,cancelPick(){index?.cancel()},orient,measure,capture,visible,epoch:ticket.epoch,guides(show:boolean,temperature:boolean){showPorts=show;helpers.update(show);labels.temperatures(temperature)},
     mark(p?:number[]){point=p?new T.Vector3().fromArray(p).add(root.position):undefined;schedule()},
     dispose(){
       if(remember)Object.assign(remember,{position:camera.position.toArray(),zoom:camera.zoom})
-      index?.dispose()
+      index?.dispose();markers();annotations.remove()
       delete window.tm1Pixels
       if(pending!==undefined)cancelAnimationFrame(pending)
       delete window.tm1Rotate;layout.disconnect();unobserve();controls.removeEventListener('change',schedule);controls.dispose()

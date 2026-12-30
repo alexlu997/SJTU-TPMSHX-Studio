@@ -244,6 +244,15 @@ def validate_request(method, req):
             > 256 * 1024
         ):
             reject("capacity")
+        if method.removeprefix("study.") in SCHEMA["DesignRead"]["@op"]:
+            validate(req, "DesignRead", "request")
+            if method != "study." + req["op"]:
+                reject()
+            if "options" in req:
+                fields = req["options"]["fields"]
+                if len(set(fields)) != len(fields):
+                    reject(field="request.options.fields")
+            return
         if method == "study.ntop_bind":
             from .ntop_build import validate_binding
 

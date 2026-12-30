@@ -43,6 +43,7 @@ struct Session {
     recovery: Mutex<()>,
     dialog: Mutex<()>,
     publication: Mutex<()>,
+    paraview: std::sync::Mutex<Option<result_export::ExportTicket>>,
     exports: std::sync::Mutex<ntop_save::Publications>,
     builds: std::sync::Mutex<ntop_build::Publications>,
     watch: tree::Watch,
@@ -457,8 +458,48 @@ async fn describe(
     session
         .current(generation)
         .await?
-        .viewport(view_id)?
+        .viewport(Some(view_id.unwrap_or_else(|| "workbench".into())))?
         .describe(&id)
+        .await
+}
+#[tauri::command]
+async fn describe_study_field(
+    session: State<'_, Session>,
+    generation: u32,
+    view_id: String,
+    request: Value,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .viewport(Some(view_id))?
+        .design_read("export_field_block", request)
+        .await
+}
+#[tauri::command]
+async fn describe_study_group(
+    session: State<'_, Session>,
+    generation: u32,
+    view_id: String,
+    request: Value,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .viewport(Some(view_id))?
+        .design_read("export_field_group", request)
+        .await
+}
+#[tauri::command]
+async fn study_cached_quality(
+    session: State<'_, Session>,
+    generation: u32,
+    request: Value,
+) -> Reply<Value> {
+    session
+        .current(generation)
+        .await?
+        .design_read("cached_quality", request)
         .await
 }
 async fn block_response(
@@ -493,7 +534,7 @@ async fn describe_group(
     session
         .current(generation)
         .await?
-        .viewport(view_id)?
+        .viewport(Some(view_id.unwrap_or_else(|| "workbench".into())))?
         .describe_group(&id, &result_id, group)
         .await
 }
@@ -804,6 +845,11 @@ fn main() {
             job,
             fields,
             describe_group,
+            describe_study_field,
+            describe_study_group,
+            study_cached_quality,
+            result_export::export_paraview,
+            result_export::cancel_paraview,
             field_group,
             describe_mesh,
             mesh_bytes,
@@ -1425,6 +1471,15 @@ mod tests {
         assert_eq!(restored["metrics"], first["metrics"]);
         let resource = restored["descriptor"]["resource_id"].as_str().unwrap();
         assert_eq!(&service.consume(resource, false).await.unwrap(), bytes);
+        let export = service
+            .paraview_history(
+                id,
+                version,
+                first["descriptor"]["result_id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        result_export::verify_staged_volume(&service, export).await;
         let mesh = service
             .describe_mesh(
                 engine::MeshRequest::Result {

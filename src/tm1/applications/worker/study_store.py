@@ -259,6 +259,7 @@ class StudyStore:
         self.jobs = {}
         self.cursors = {}
         self.previews = {}
+        self.quality = ProjectionCache()
         self.bindings = {}
         self.checks = {}
         self.ntop_pending = set()
@@ -928,14 +929,40 @@ class StudyStore:
             if (digest(cfg) != config_sha256 or (artifact[3] if artifact else None) != result_id
                     or doc != dict(config=cfg, token=token, source=origin, result_id=result_id)):
                 reject("stale_source")
-            if artifact:
-                nt.verify_result(cfg, nt.field(cfg), artifact)
+            if (artifact is None) != (pick["grid"] == "screening"):
+                reject("evidence_invalid")
+            from tm1.applications.design.record import FILE_NAME
+
+            record = FILE_NAME if a["original"]["kind"] == "quick" else "optimization.json"
+            source_sha = next((f["sha256"] for f in evidence["files"] if f["name"] == record), None)
+            if not source_sha:
+                reject("evidence_invalid")
+            verified = nt.verify_result(cfg, nt.field(cfg), artifact) if artifact else None
             yield dict(config=cfg, pick=pick, config_sha256=config_sha256, study_result_id=result_id,
-                       artifact=artifact)
+                       producer_job_id=a["job"]["job_id"], source_sha256=source_sha, verified=verified, artifact=artifact)
 
     def study_mesh(self, study_token, pick, config_sha256, **_):
         with self.with_resolved_design(study_token, pick, config_sha256) as snapshot:
-            return {k: v for k, v in snapshot.items() if k != "artifact"}
+            return dict(config=snapshot["config"], pick=pick, config_sha256=config_sha256,
+                        study_result_id=snapshot["study_result_id"], quality=self.quality_for(snapshot))
+
+    def quality_for(self, design):
+        from tm1.applications.optimization.ntop_mapping import domain
+
+        cached = self.quality.entries.get(digest(design["pick"]))
+        if not cached:
+            return None
+        item = json.loads(cached)
+        dim, lengths, depth = domain(design["config"], None)
+        stamp = design["verified"] or {}
+        if (dim != 3 or item["source_sha256"] != design["source_sha256"]
+                or item["config_sha256"] != design["config_sha256"]
+                or item["result_sha256"] != stamp.get("result_sha256")
+                or item["metrics_sha256"] != stamp.get("metrics_sha256")
+                or item["domain_mm"] != list(lengths) or item["depth_source"] != depth
+                or item["qc_sha256"] != digest(item["qc"])):
+            return None
+        return item
 
     def expire_previews(self):
         # The service thread also calls this on the next idle deadline.
@@ -1159,7 +1186,7 @@ class StudyStore:
             )
             if m["head"]:
                 m["head"]["revision"] = revision
-        if kind == "load" or persistent:
+        if kind == "load":
             self.locked = None
         self.save(r, exclusive=True)
         self.active = job
@@ -1454,6 +1481,18 @@ class StudyStore:
                 r.update(state="publishing", settled=False, staged=value)
             else:
                 self.results.put(rid, dict(type=r["kind"], value=value))
+                if r["kind"] == "preview" and "qc" in value:
+                    stamp = value["stamp"]
+                    source = stamp["source"]
+                    if source["kind"] == "candidate" and value["source_dimension"] == 3:
+                        self.quality.put(digest(source["pick"]), dict(
+                            source_sha256=stamp["source_sha256"], config_sha256=stamp["config_sha256"],
+                            result_sha256=stamp["result_sha256"],
+                            metrics_sha256=stamp["metrics_sha256"], domain_mm=value["domain_mm"],
+                            depth_source=value["depth_source"], phase_plan_sha256=value["phase_plan_sha256"],
+                            counts=value["sample"]["counts"], qc_sha256=digest(value["qc"]), qc=value["qc"],
+                            ports=value["ports"],
+                        ))
                 if r["kind"] == "preview" and value.get("export_allowed", True):
                     self.previews[value["preview_token"]] = (
                         utc(value["expires_utc"]), value["plan_sha256"],
@@ -1730,6 +1769,8 @@ class StudyRead(StudyStore):
         self.software, self.hx, self.locked = store.software, store.hx, store.locked
         self.audits = {key: value for key, value in store.audits.items() if not isinstance(value, Future)}
         self.invalid_requests = frozenset(store.invalid_requests)
+        self.quality = copy.copy(store.quality)
+        self.quality.entries = store.quality.entries.copy()
         self.cursors = store.cursors.copy()
         self.original = set(self.cursors)
         self.audit_requests = set()

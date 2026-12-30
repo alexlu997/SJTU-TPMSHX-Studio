@@ -533,7 +533,15 @@ enum ResumeOrigin {
 
 fn decode(method: &str, mut reply: Value) -> Reply<Value> {
     if let Some(error) = reply.get("error") {
-        if method.starts_with("study.") {
+        if method.starts_with("study.")
+            && !matches!(
+                method,
+                "study.export_field_block"
+                    | "study.export_field_group"
+                    | "study.cached_quality"
+                    | "study.export_paraview"
+            )
+        {
             let business = &error["data"]["details"]["study"];
             if business.is_object() {
                 return Ok(json!({"study_error":business}));
@@ -577,7 +585,18 @@ fn decode(method: &str, mut reply: Value) -> Reply<Value> {
             "block.busy" => "交换空间不足，请稍后重试",
             "geometry.not_3d" => "二维算例没有三维晶格",
             "geometry.unsupported_zone" => "仅支持连续控制场",
+            "paraview.nonuniform_grid" => "网格间距不均匀，请改用 .vtr",
+            "paraview.empty_phase" => "所选相没有可导出的三角面",
+            "paraview.too_large" => "文件超过 2 GiB，请减少导出字段",
+            "paraview.disk_full" => "暂存空间不足，请至少保留 1 GiB 可用空间",
+            "paraview.cancelled" => "已取消 ParaView 导出",
+            "paraview.io" => "导出失败，请检查物理场和磁盘空间",
             "mesh.cancelled" => "晶格预览已取消",
+            "mesh.empty_phase" => "所选相为空，未生成网格",
+            "paraview.not_3d" => "二维结果没有三角面，请选 .vtr 或 .vti",
+            "paraview.invalid_mesh" => "所选晶格的三角面无效",
+            "paraview.invalid_field" | "paraview.invalid_grid" => "结果网格或物理场无效",
+            "paraview.invalid_options" => "请检查格式与物理场选择",
             "study.stale_source" | "study.evidence_invalid" => "研究构型已失效，请重新载入",
             "geometry.invalid" => "请核查拓扑、胞元和壁厚，壁厚须小于半个胞元",
             "mesh.too_large" => return Err(mesh_limit_message(&error["data"]["details"])),
@@ -602,10 +621,23 @@ fn decode(method: &str, mut reply: Value) -> Reply<Value> {
         }
         return Err(format!("{msg}（{code}）"));
     }
-    reply
+    let mut value = reply
         .get_mut("result")
         .map(Value::take)
-        .ok_or_else(|| "计算服务未返回结果".into())
+        .ok_or("计算服务未返回结果")?;
+    if matches!(
+        method,
+        "study.export_field_block" | "study.export_field_group"
+    ) {
+        // A2 reserves top-level resource IDs before it delivers a reply to its caller.
+        if value.get("resource_id").is_some() {
+            return Err("研究场封装无效".into());
+        }
+        if let Some(id) = value["descriptor"].get("resource_id").cloned() {
+            value["resource_id"] = id;
+        }
+    }
+    Ok(value)
 }
 
 #[derive(Default)]
@@ -890,7 +922,7 @@ impl Worker {
                     .ok_or("缺少交换会话")?,
             )?,
         ));
-        service.hello = json!({"protocol":PROTOCOL,"desktop_physics":"hx-v1","phase_v2":true,"resources_sha256":hello["build_fingerprint"]["resources_sha256"],"package_version":hello["package_version"],"native_libraries":hello["native_libraries"]});
+        service.hello = json!({"protocol":PROTOCOL,"desktop_physics":"hx-v1","phase_v2":true,"features":hello["features"],"operations":hello["operations"],"resources_sha256":hello["build_fingerprint"]["resources_sha256"],"package_version":hello["package_version"],"native_libraries":hello["native_libraries"]});
         let start = Instant::now();
         for mut template in templates() {
             template["config"] = service.normalize(template["config"].take(), true).await?;
@@ -1118,7 +1150,11 @@ impl Worker {
             .call(
                 method,
                 params,
-                self.deadline,
+                if matches!(method, "result.export_paraview" | "study.export_paraview") {
+                    Duration::from_secs(600)
+                } else {
+                    self.deadline
+                },
                 |id, params| self.ntop.shared.recover_lock().frame(id, params),
                 None,
             )
@@ -2311,6 +2347,99 @@ impl Worker {
             return Err("晶格与当前结果不匹配".into());
         }
         Ok(())
+    }
+    pub async fn design_read(&self, op: &str, request: Value) -> Reply<Value> {
+        use crate::study::{fits_json, hash, id, same_design, validate};
+        const BAD: &str = "研究场来源或身份不匹配";
+        validate(&request, "DesignRead").map_err(|_| BAD)?;
+        let method = format!("study.{op}");
+        if request["op"] != op || !self.study_ops.contains(&method) {
+            return Err(BAD.into());
+        }
+        let check = |v: &Value| {
+            fits_json(v, 2 << 20)
+                && same_design(&request, v)
+                && v["source"] == "study"
+                && v.get("result_id") == request.get("expected_result_id")
+        };
+        let kind = match op {
+            "export_field_block" => BlockKind::Field,
+            "export_field_group" => BlockKind::Group,
+            "cached_quality" => {
+                let reply = self.rpc(&method, json!({"request":request})).await?;
+                if !check(&reply) || reply.get("quality").is_none() {
+                    return Err(BAD.into());
+                }
+                return Ok(reply);
+            }
+            _ => return Err(BAD.into()),
+        };
+        let claim = self
+            .prepare_transfer(self.view.clone().unwrap_or_else(|| "study".into()), kind)
+            .await?;
+        let mut reply = self.rpc(&method, json!({"request":request})).await?;
+        let rid = reply.as_object_mut().and_then(|v| v.remove("resource_id"));
+        let d = &reply["descriptor"];
+        let Some(rid) = rid.as_ref().and_then(Value::as_str).filter(|s| token(s)) else {
+            if check(&reply)
+                && reply["available"] == false
+                && reply["reason"] == "screening"
+                && reply["result_id"].is_null()
+                && reply.get("descriptor") == Some(&Value::Null)
+                && request["pick"]["grid"] == "screening"
+            {
+                return Ok(reply);
+            }
+            return Err(BAD.into());
+        };
+        let layout = (|| -> Reply<Checked> {
+            if !check(&reply)
+                || reply["available"] != true
+                || request["pick"]["grid"] == "screening"
+                || !["result_sha256", "metrics_sha256"]
+                    .iter()
+                    .all(|k| reply[*k].as_str().is_some_and(hash))
+            {
+                return Err(BAD.into());
+            }
+            let job = reply["producer_job_id"]
+                .as_str()
+                .filter(|s| id(s))
+                .ok_or(BAD)?;
+            let result = reply["result_id"].as_str().filter(|s| id(s)).ok_or(BAD)?;
+            if kind == BlockKind::Group {
+                let group = serde_json::from_value(request["group"].clone()).map_err(|_| BAD)?;
+                GroupLayout::check(d, job, result, group).map(Checked::Group)
+            } else {
+                Layout::check(d, job, result).map(Checked::Field)
+            }
+        })();
+        self.offer(claim, rid, layout)?;
+        Ok(reply)
+    }
+
+    pub(crate) async fn paraview_history(
+        &self,
+        job: &str,
+        version: u64,
+        expected: &str,
+    ) -> Reply<Value> {
+        let run = self.completed_run(job)?;
+        self.check_mesh_result(job, expected)?;
+        let saved = self.rpc("history.open", history_key(job, version)?).await?;
+        if !self.authorized(job, &run)
+            || saved["job_id"] != job
+            || saved["item"]["row_version"] != version
+            || saved["result_id"] != expected
+            || !["metrics_sha256", "result_sha256"]
+                .iter()
+                .all(|k| saved[*k].as_str().is_some_and(crate::study::hash))
+        {
+            return Err("历史记录已变化，请重新打开".into());
+        }
+        Ok(
+            json!({"job_id":job,"expected_result_id":expected,"result_sha256":saved["result_sha256"],"metrics_sha256":saved["metrics_sha256"]}),
+        )
     }
     pub async fn describe_group(&mut self, job: &str, result: &str, group: Group) -> Reply<Value> {
         let run = self.completed_run(job)?;

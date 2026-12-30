@@ -398,74 +398,93 @@ class FieldExchange:
     def export_job(self, job_snapshot: dict[str, Any], *, expected_result_id: str | None = None) -> dict[str, Any]:
         job_id = self._validate_job_ready(job_snapshot)
         with open_verified_archive_outputs(job_snapshot, field_read=True) as (result_path, metrics_path):
-            metrics = self._load_metrics(job_id, metrics_path)
-            with self.open_fields(result_path, job_id) as reader:
-                header = reader.header
-                result_id, axis_order, cell_shape, edge_arrays = self._validate_header_and_metrics(
-                    job_id, header, metrics, expected_result_id=expected_result_id,
-                )
-                dimension = len(axis_order)
+            return self.verified_block(job_id, result_path, metrics_path, expected_result_id)
 
+    @staticmethod
+    def validate_speed(reader, job_id, side, check=lambda: None):
+        """Compare a stored 3D speed with its cell velocity in bounded slabs."""
+        names = [c + side for c in ('uc', 'vc', 'wc', 'vmag_')]
+        scale, error = 1., 0.
+        for u, v, w, stored in reader.iter_cell_slabs(names, 'm/s'):
+            check()
+            norm = np.hypot(np.hypot(u, v), w)
+            if not np.isfinite(norm).all() or not np.isfinite(stored).all() or np.any(stored < 0):
+                raise ProtocolError(-32000, 'result.invalid', 'Invalid cell velocity.', job_id=job_id)
+            scale = max(scale, float(np.max(stored)))
+            error = max(error, float(np.max(np.abs(norm - stored))))
+        if error > VELOCITY_MAGNITUDE_RTOL * scale:
+            raise ProtocolError(-32000, 'result.invalid', 'Stored speed disagrees with velocity.', job_id=job_id)
+
+    def verified_block(self, job_id, result_path, metrics_path, expected_result_id):
+        """Use the caller's verified, pinned output pair."""
+        metrics = self._load_metrics(job_id, metrics_path)
+        with self.open_fields(result_path, job_id) as reader:
+            header = reader.header
+            result_id, axis_order, cell_shape, edge_arrays = self._validate_header_and_metrics(
+                job_id, header, metrics, expected_result_id=expected_result_id,
+            )
+            dimension = len(axis_order)
+
+            for name in REQUIRED_FIELDS:
+                self._validate_header_field(header, job_id=job_id, name=name, unit='K', axis_order=axis_order)
+
+            # Checked size calculation BEFORE reading any field arrays or writing bytes.
+            edge_count = sum(n + 1 for n in cell_shape)
+            cell_count = math.prod(cell_shape)
+            total_values = edge_count + len(REQUIRED_FIELDS) * cell_count
+            total_bytes = total_values * 8
+            if total_bytes > MAX_SAFE_INT:
+                raise ProtocolError(
+                    -32000, 'block.too_large',
+                    'Field block size exceeds safe integer limit.',
+                    required_bytes=total_bytes, limit_bytes=min(self.cap_bytes, FIELD_BLOCK_CAP_BYTES),
+                )
+
+            edges_desc: list[dict[str, Any]] = []
+            fields_desc: list[dict[str, Any]] = []
+
+            def arrays():
+                offset = 0
+                for axis, arr in edge_arrays:
+                    edges_desc.append({'axis': axis, 'shape': [int(arr.size)], 'offset_bytes': offset})
+                    offset += arr.nbytes
+                    yield arr
+                    del arr
                 for name in REQUIRED_FIELDS:
-                    self._validate_header_field(header, job_id=job_id, name=name, unit='K', axis_order=axis_order)
-
-                # Checked size calculation BEFORE reading any field arrays or writing bytes.
-                edge_count = sum(n + 1 for n in cell_shape)
-                cell_count = math.prod(cell_shape)
-                total_values = edge_count + len(REQUIRED_FIELDS) * cell_count
-                total_bytes = total_values * 8
-                if total_bytes > MAX_SAFE_INT:
-                    raise ProtocolError(
-                        -32000, 'block.too_large',
-                        'Field block size exceeds safe integer limit.',
-                        required_bytes=total_bytes, limit_bytes=min(self.cap_bytes, FIELD_BLOCK_CAP_BYTES),
+                    arr = self._load_validated_field(
+                        reader, header,
+                        job_id=job_id, result_id=result_id, name=name, unit='K',
+                        axis_order=axis_order, cell_shape=cell_shape, edge_arrays=edge_arrays,
                     )
+                    fields_desc.append({
+                        'name': name, 'unit': 'K', 'association': 'cell-centered',
+                        'component': None, 'shape': list(cell_shape), 'offset_bytes': offset,
+                    })
+                    offset += arr.nbytes
+                    yield arr
+                    del arr
 
-                edges_desc: list[dict[str, Any]] = []
-                fields_desc: list[dict[str, Any]] = []
-
-                def arrays():
-                    offset = 0
-                    for axis, arr in edge_arrays:
-                        edges_desc.append({'axis': axis, 'shape': [int(arr.size)], 'offset_bytes': offset})
-                        offset += arr.nbytes
-                        yield arr
-                        del arr
-                    for name in REQUIRED_FIELDS:
-                        arr = self._load_validated_field(
-                            reader, header,
-                            job_id=job_id, result_id=result_id, name=name, unit='K',
-                            axis_order=axis_order, cell_shape=cell_shape, edge_arrays=edge_arrays,
-                        )
-                        fields_desc.append({
-                            'name': name, 'unit': 'K', 'association': 'cell-centered',
-                            'component': None, 'shape': list(cell_shape), 'offset_bytes': offset,
-                        })
-                        offset += arr.nbytes
-                        yield arr
-                        del arr
-
-                resource_id = self.publish_arrays(
-                    arrays(), total_bytes,
-                    block_cap_bytes=FIELD_BLOCK_CAP_BYTES, job_id=job_id, result_id=result_id,
-                )
-                return {
-                    'format': FORMAT,
-                    'resource_id': resource_id,
-                    'job_id': job_id,
-                    'result_id': result_id,
-                    'schema_version': str(header.schema_version),
-                    'backend_version': str(header.backend_version),
-                    'dimension': dimension,
-                    'axis_order': axis_order,
-                    'cell_shape': cell_shape,
-                    'length_unit': 'm',
-                    'dtype': 'float64-le',
-                    'order': 'C',
-                    'byte_length': total_bytes,
-                    'edges': edges_desc,
-                    'fields': fields_desc,
-                }
+            resource_id = self.publish_arrays(
+                arrays(), total_bytes,
+                block_cap_bytes=FIELD_BLOCK_CAP_BYTES, job_id=job_id, result_id=result_id,
+            )
+            return {
+                'format': FORMAT,
+                'resource_id': resource_id,
+                'job_id': job_id,
+                'result_id': result_id,
+                'schema_version': str(header.schema_version),
+                'backend_version': str(header.backend_version),
+                'dimension': dimension,
+                'axis_order': axis_order,
+                'cell_shape': cell_shape,
+                'length_unit': 'm',
+                'dtype': 'float64-le',
+                'order': 'C',
+                'byte_length': total_bytes,
+                'edges': edges_desc,
+                'fields': fields_desc,
+            }
 
     def export_group(
         self,
@@ -489,142 +508,148 @@ class FieldExchange:
 
         job_id = self._validate_job_ready(job_snapshot)
         with open_verified_archive_outputs(job_snapshot, field_read=True) as (result_path, metrics_path):
-            metrics = self._load_metrics(job_id, metrics_path)
-            with self.open_fields(result_path, job_id) as reader:
-                header = reader.header
-                result_id, axis_order, cell_shape, edge_arrays = self._validate_header_and_metrics(
-                    job_id, header, metrics, expected_result_id=expected_result_id,
-                )
-                dimension = len(axis_order)
+            return self.verified_group(job_id, result_path, metrics_path, expected_result_id, group)
 
-                side: str | None = None
-                if group == 'pressure':
+    def verified_group(self, job_id, result_path, metrics_path, expected_result_id, group):
+        """Use the caller's verified, pinned output pair."""
+        metrics = self._load_metrics(job_id, metrics_path)
+        with self.open_fields(result_path, job_id) as reader:
+            header = reader.header
+            result_id, axis_order, cell_shape, edge_arrays = self._validate_header_and_metrics(
+                job_id, header, metrics, expected_result_id=expected_result_id,
+            )
+            dimension = len(axis_order)
+
+            side: str | None = None
+            if group == 'pressure':
+                output_specs = (
+                    ('P_report_A', None, 'Pa', 'stored'),
+                    ('P_report_B', None, 'Pa', 'stored'),
+                )
+                for name, _, unit, _ in output_specs:
+                    self._validate_header_field(header, job_id=job_id, name=name, unit=unit, axis_order=axis_order)
+            elif group == 'speed':
+                if dimension == 2:
                     output_specs = (
-                        ('P_report_A', None, 'Pa', 'stored'),
-                        ('P_report_B', None, 'Pa', 'stored'),
+                        ('vmag_A', None, 'm/s', 'derived_2d_hypot'),
+                        ('vmag_B', None, 'm/s', 'derived_2d_hypot'),
                     )
-                    for name, _, unit, _ in output_specs:
-                        self._validate_header_field(header, job_id=job_id, name=name, unit=unit, axis_order=axis_order)
-                elif group == 'speed':
-                    if dimension == 2:
-                        output_specs = (
-                            ('vmag_A', None, 'm/s', 'derived_2d_hypot'),
-                            ('vmag_B', None, 'm/s', 'derived_2d_hypot'),
-                        )
-                        for src in ('ucA', 'vcA', 'ucB', 'vcB'):
-                            self._validate_header_field(header, job_id=job_id, name=src, unit='m/s', axis_order=axis_order)
-                    else:
-                        output_specs = (
-                            ('vmag_A', None, 'm/s', 'stored_3d'),
-                            ('vmag_B', None, 'm/s', 'stored_3d'),
-                        )
-                        for name, _, unit, _ in output_specs:
-                            self._validate_header_field(header, job_id=job_id, name=name, unit=unit, axis_order=axis_order)
+                    for src in ('ucA', 'vcA', 'ucB', 'vcB'):
+                        self._validate_header_field(header, job_id=job_id, name=src, unit='m/s', axis_order=axis_order)
                 else:
-                    side = 'A' if group == 'velocity_A' else 'B'
-                    axes_comp = (('uc', 'x'), ('vc', 'y')) if dimension == 2 else (('uc', 'x'), ('vc', 'y'), ('wc', 'z'))
-                    output_specs = tuple((f'{prefix}{side}', comp, 'm/s', 'stored') for prefix, comp in axes_comp)
+                    output_specs = (
+                        ('vmag_A', None, 'm/s', 'stored_3d'),
+                        ('vmag_B', None, 'm/s', 'stored_3d'),
+                    )
                     for name, _, unit, _ in output_specs:
                         self._validate_header_field(header, job_id=job_id, name=name, unit=unit, axis_order=axis_order)
-                    if dimension == 3 and f'vmag_{side}' in header.available_fields:
-                        self._validate_header_field(header, job_id=job_id, name=f'vmag_{side}', unit='m/s', axis_order=axis_order)
+            else:
+                side = 'A' if group == 'velocity_A' else 'B'
+                axes_comp = (('uc', 'x'), ('vc', 'y')) if dimension == 2 else (('uc', 'x'), ('vc', 'y'), ('wc', 'z'))
+                output_specs = tuple((f'{prefix}{side}', comp, 'm/s', 'stored') for prefix, comp in axes_comp)
+                for name, _, unit, _ in output_specs:
+                    self._validate_header_field(header, job_id=job_id, name=name, unit=unit, axis_order=axis_order)
+                if dimension == 3 and f'vmag_{side}' in header.available_fields:
+                    self._validate_header_field(header, job_id=job_id, name=f'vmag_{side}', unit='m/s', axis_order=axis_order)
 
-                edge_count = sum(n + 1 for n in cell_shape)
-                cell_count = math.prod(cell_shape)
-                total_values = edge_count + len(output_specs) * cell_count
-                total_bytes = total_values * 8
-                if total_bytes > MAX_SAFE_INT:
-                    raise ProtocolError(
-                        -32000, 'block.too_large',
-                        'Field block size exceeds safe integer limit.',
-                        required_bytes=total_bytes, limit_bytes=min(self.cap_bytes, FIELD_BLOCK_CAP_BYTES),
-                    )
-
-                edges_desc: list[dict[str, Any]] = []
-                fields_desc: list[dict[str, Any]] = []
-
-                def _load_one(name: str, unit: str, *, nonnegative: bool = False) -> np.ndarray:
-                    return self._load_validated_field(
-                        reader, header,
-                        job_id=job_id, result_id=result_id, name=name, unit=unit,
-                        axis_order=axis_order, cell_shape=cell_shape, edge_arrays=edge_arrays,
-                        nonnegative=nonnegative,
-                    )
-
-                def arrays():
-                    offset = 0
-                    for axis, arr in edge_arrays:
-                        edges_desc.append({'axis': axis, 'shape': [int(arr.size)], 'offset_bytes': offset})
-                        offset += arr.nbytes
-                        yield arr
-                        del arr
-
-                    check_norm = side is not None and dimension == 3 and f'vmag_{side}' in header.available_fields
-                    norm = None
-                    for name, comp, unit, prov in output_specs:
-                        if prov == 'derived_2d_hypot':
-                            suffix = name[-1]
-                            arr = np.hypot(_load_one('uc' + suffix, unit), _load_one('vc' + suffix, unit))
-                            if not np.isfinite(arr).all() or np.any(arr < 0.0):
-                                raise ProtocolError(
-                                    -32000, 'result.invalid', f'Derived field {name} contains invalid values.',
-                                    job_id=job_id, field=name,
-                                )
-                        else:
-                            arr = _load_one(name, unit, nonnegative=group == 'speed')
-                        if check_norm:
-                            if norm is None:
-                                norm = arr.copy()
-                            else:
-                                np.hypot(norm, arr, out=norm)
-                        fields_desc.append({
-                            'name': name,
-                            'unit': unit,
-                            'association': 'cell-centered',
-                            'component': comp,
-                            'provenance': prov,
-                            'shape': list(cell_shape),
-                            'offset_bytes': offset,
-                        })
-                        offset += arr.nbytes
-                        yield arr
-                        del arr
-                    if norm is not None:
-                        stored = _load_one(f'vmag_{side}', 'm/s', nonnegative=True)
-                        np.subtract(norm, stored, out=norm)
-                        np.abs(norm, out=norm)
-                        max_diff = float(np.max(norm)) if norm.size else 0.0
-                        scale = max(1.0, float(np.max(stored))) if stored.size else 1.0
-                        if not math.isfinite(max_diff) or max_diff > VELOCITY_MAGNITUDE_RTOL * scale:
-                            raise ProtocolError(
-                                -32000, 'result.invalid',
-                                f'Stored vmag_{side} disagrees with velocity component norm.',
-                                job_id=job_id, field=f'vmag_{side}',
-                            )
-
-                resource_id = self.publish_arrays(
-                    arrays(), total_bytes,
-                    block_cap_bytes=FIELD_BLOCK_CAP_BYTES, job_id=job_id, result_id=result_id,
+            edge_count = sum(n + 1 for n in cell_shape)
+            cell_count = math.prod(cell_shape)
+            total_values = edge_count + len(output_specs) * cell_count
+            total_bytes = total_values * 8
+            if total_bytes > MAX_SAFE_INT:
+                raise ProtocolError(
+                    -32000, 'block.too_large',
+                    'Field block size exceeds safe integer limit.',
+                    required_bytes=total_bytes, limit_bytes=min(self.cap_bytes, FIELD_BLOCK_CAP_BYTES),
                 )
-                return {
-                    'format': GROUP_FORMAT,
-                    'resource_id': resource_id,
-                    'job_id': job_id,
-                    'result_id': result_id,
-                    'schema_version': str(header.schema_version),
-                    'backend_version': str(header.backend_version),
-                    'group': group,
-                    'side': side,
-                    'dimension': dimension,
-                    'axis_order': axis_order,
-                    'cell_shape': cell_shape,
-                    'length_unit': 'm',
-                    'dtype': 'float64-le',
-                    'order': 'C',
-                    'byte_length': total_bytes,
-                    'edges': edges_desc,
-                    'fields': fields_desc,
-                }
+
+            edges_desc: list[dict[str, Any]] = []
+            fields_desc: list[dict[str, Any]] = []
+
+            def _load_one(name: str, unit: str, *, nonnegative: bool = False) -> np.ndarray:
+                return self._load_validated_field(
+                    reader, header,
+                    job_id=job_id, result_id=result_id, name=name, unit=unit,
+                    axis_order=axis_order, cell_shape=cell_shape, edge_arrays=edge_arrays,
+                    nonnegative=nonnegative,
+                )
+
+            def arrays():
+                offset = 0
+                for axis, arr in edge_arrays:
+                    edges_desc.append({'axis': axis, 'shape': [int(arr.size)], 'offset_bytes': offset})
+                    offset += arr.nbytes
+                    yield arr
+                    del arr
+
+                check_norm = side is not None and dimension == 3 and f'vmag_{side}' in header.available_fields
+                norm = None
+                for name, comp, unit, prov in output_specs:
+                    if prov == 'derived_2d_hypot':
+                        suffix = name[-1]
+                        arr = np.hypot(_load_one('uc' + suffix, unit), _load_one('vc' + suffix, unit))
+                        if not np.isfinite(arr).all() or np.any(arr < 0.0):
+                            raise ProtocolError(
+                                -32000, 'result.invalid', f'Derived field {name} contains invalid values.',
+                                job_id=job_id, field=name,
+                            )
+                    else:
+                        if group == 'speed' and dimension == 3:
+                            self.validate_speed(reader, job_id, name[-1])
+                        arr = _load_one(name, unit, nonnegative=group == 'speed')
+                    if check_norm:
+                        if norm is None:
+                            norm = arr.copy()
+                        else:
+                            np.hypot(norm, arr, out=norm)
+                    fields_desc.append({
+                        'name': name,
+                        'unit': unit,
+                        'association': 'cell-centered',
+                        'component': comp,
+                        'provenance': prov,
+                        'shape': list(cell_shape),
+                        'offset_bytes': offset,
+                    })
+                    offset += arr.nbytes
+                    yield arr
+                    del arr
+                if norm is not None:
+                    stored = _load_one(f'vmag_{side}', 'm/s', nonnegative=True)
+                    np.subtract(norm, stored, out=norm)
+                    np.abs(norm, out=norm)
+                    max_diff = float(np.max(norm)) if norm.size else 0.0
+                    scale = max(1.0, float(np.max(stored))) if stored.size else 1.0
+                    if not math.isfinite(max_diff) or max_diff > VELOCITY_MAGNITUDE_RTOL * scale:
+                        raise ProtocolError(
+                            -32000, 'result.invalid',
+                            f'Stored vmag_{side} disagrees with velocity component norm.',
+                            job_id=job_id, field=f'vmag_{side}',
+                        )
+
+            resource_id = self.publish_arrays(
+                arrays(), total_bytes,
+                block_cap_bytes=FIELD_BLOCK_CAP_BYTES, job_id=job_id, result_id=result_id,
+            )
+            return {
+                'format': GROUP_FORMAT,
+                'resource_id': resource_id,
+                'job_id': job_id,
+                'result_id': result_id,
+                'schema_version': str(header.schema_version),
+                'backend_version': str(header.backend_version),
+                'group': group,
+                'side': side,
+                'dimension': dimension,
+                'axis_order': axis_order,
+                'cell_shape': cell_shape,
+                'length_unit': 'm',
+                'dtype': 'float64-le',
+                'order': 'C',
+                'byte_length': total_bytes,
+                'edges': edges_desc,
+                'fields': fields_desc,
+            }
 
     def release(self, resource_id: str) -> dict[str, bool]:
         if not isinstance(resource_id, str) or not _HEX32_RE.match(resource_id):

@@ -385,5 +385,63 @@
   "NtopPhase": "checking|revalidating|packing|uploading|queued|modeling|downloading|auditing|publishing|reconciling",
   "NtopError": "invalid|stale_source|build_changed|engine_untrusted|engine_unavailable|template_missing|template_mismatch|schema_mismatch|credential_required|untrusted_transport|remote_unreachable|submit_unknown|cancel_unknown|cancelled|save_cancelled|download_pending|build_timeout|output_invalid|volume_failed|probe_failed|request_conflict|capacity|path_denied|disk_full|io|publish_unknown",
   "NtopProbeMetric": "xyz|phase|gradient|surface|foot_points|diagnostics|schema",
-  "NtopVolumeCondition": "count|shape|outer_box|closure|ordering|non_positive"
+  "NtopVolumeCondition": "count|shape|outer_box|closure|ordering|non_positive",
+  "DesignRead": {
+    "v": "Version",
+    "@op": {
+      "export_field_block": {
+        "study_token": "H",
+        "pick": "Pick",
+        "config_sha256": "H",
+        "expected_result_id": "ID?"
+      },
+      "export_field_group": {
+        "study_token": "H",
+        "pick": "Pick",
+        "config_sha256": "H",
+        "expected_result_id": "ID?",
+        "group": "pressure|speed|velocity_A|velocity_B"
+      },
+      "cached_quality": {
+        "study_token": "H",
+        "pick": "Pick",
+        "config_sha256": "H",
+        "expected_result_id": "ID?"
+      },
+      "export_paraview": {
+        "study_token": "H",
+        "pick": "Pick",
+        "config_sha256": "H",
+        "expected_result_id": "ID?",
+        "request_id": "ID",
+        "options": "Paraview"
+      }
+    }
+  },
+  "Scalar": "Ta|Tb|Ts|P_report_A|P_report_B|vmag_A|vmag_B",
+  "VolumeField": "Ta|Tb|Ts|P_report_A|P_report_B|vmag_A|vmag_B|velocity_A|velocity_B|L_field_m|t_field_m",
+  "Paraview": {
+    "compression": "none|zlib",
+    "@format": {
+      "vtr": {
+        "fields": "VolumeField[]"
+      },
+      "vti": {
+        "fields": "VolumeField[]"
+      },
+      "vtu": {
+        "fields": "Scalar[]",
+        "phase": "S|A|B",
+        "detail": "low|medium|high"
+      }
+    }
+  },
+  "ResultExport": {
+    "request_id": "ID",
+    "job_id": "ID",
+    "expected_result_id": "ID",
+    "result_sha256": "H",
+    "metrics_sha256": "H",
+    "options": "Paraview"
+  }
 }

@@ -2,7 +2,7 @@ import {useEffectEvent,useLayoutEffect,useMemo,useRef,useState,type ReactNode} f
 import {flushSync} from 'react-dom'
 import * as T from 'three'
 import type {FirstFrame,Probe} from './data'
-import {gridMaterial,lattice,pick,planes,setClip,setScale,updateGridScalars,updateLatticeScalars,vertexValue} from './geometry'
+import {gridMaterial,lattice,studioMaterial,pick,planes,setClip,setScale,updateGridScalars,updateLatticeScalars,vertexValue} from './geometry'
 import {defaultMap,type ColorMap} from './colormaps'
 import {cachedMeshPositions,digest,phaseCodes,projectionQueue,testing,transfers,useMesh,type Source} from './mesh'
 import {useFrameValue} from './useFrameValue'
@@ -12,6 +12,7 @@ import {RotateCcw} from 'lucide-react'
 import {frameImage,type Capture} from './capture'
 import {viewport} from './viewport'
 import {benchmark,connection,fieldTimings} from './bridge'
+import {sectionFraction,type QualityMark,type SectionRequest} from './study/qualityMarks'
 import './surface.css'
 
 const labels=['流体 A','流体 B','固体 S']
@@ -20,6 +21,7 @@ function Options({items,index,select,name}:{items:string[];index:number;select:(
 }
 
 type Props=Source & {
+  marks?:QualityMark[];qualitySource?:string;section?:SectionRequest;onLocate?:(xyz:import('./study/types').Vec)=>void
   dismissSettings?:()=>void;exit?:()=>void;fallback?:()=>void;setDetail?:(i:number)=>void;auto?:boolean;onUpdating?:(value:boolean)=>void;pending?:boolean
   remember?:import("./viewport").Pose;initial?:import("./viewSpec").ViewSpec;onIssue?:(message:string)=>void;capture?:Capture;mode?:number;display?:{phase:number;detail:number;ports:boolean};settingsOpen?:boolean;legend?:ReactNode
   map?:ColorMap;independent?:boolean;quantity?:Quantity;scalar?:Scalars;probe?:Probe|null;onPick?:(p:Probe|null)=>void
@@ -46,9 +48,18 @@ function Scene(props:Props){
   const [setupPhase,setPhase]=useState(2),[setupDetail,setDetail]=useState(0)
   const {phase,detail,ports:showPorts}=props.display??{phase:setupPhase,detail:setupDetail,ports}
   const [axis,setAxis]=useState(props.remember?.axis??props.initial?.axis??1),[fraction,setFraction]=useState(props.remember?.fraction??props.initial?.fraction??.5)
+  const slider=useFrameValue(value=>{onPick?.(null);setFraction(value)})
+  useLayoutEffect(()=>{
+    const section=props.section
+    if(!section||!props.study||section.source_sha256!==props.qualitySource)return
+    slider.cancel()
+    const {axis,xyz_mm}=section
+    setAxis(axis)
+    setFraction(sectionFraction(axis,xyz_mm,grid.domain_m))
+    onPick?.(null)
+  },[props.section,props.study,props.qualitySource,grid])
   useLayoutEffect(()=>{if(props.remember)Object.assign(props.remember,{axis,fraction})},[props.remember,axis,fraction])
   const distance=grid.domain_m[axis]*fraction,clipping=mode===2,hasMesh=mode!==0
-  const slider=useFrameValue(value=>{onPick?.(null);setFraction(value)})
   const {mesh,error,key,retry}=useMesh(props,phase,detail,hasMesh&&!failed,!props.initial&&!props.study)
   const d=mesh?.descriptor
   const [projectionError,setProjectionError]=useState('')
@@ -102,12 +113,17 @@ function Scene(props:Props){
     obj.geometry.dispose();obj.material.dispose()
     surface.current=undefined
   }
+  const viewportField=props.study?undefined:f
   useLayoutEffect(()=>{
-    const v=viewport(target.current!,grid,h=>hit.current(h),()=>setFailed(true),f,props.input,props.initial?.camera,props.remember??pose.current)
+    const v=viewport(target.current!,grid,h=>hit.current(h),()=>setFailed(true),viewportField,props.input,props.initial?.camera,props.remember??pose.current)
     if(!v){setFailed(true);return}
     view.current=v
     return ()=>{release();v.dispose();view.current=undefined}
-  },[grid,f,props.input])
+  },[grid,viewportField,props.input])
+  const locate=useEffectEvent((xyz:import('./study/types').Vec)=>props.onLocate?.(xyz))
+  useLayoutEffect(()=>{
+    view.current?.markers(ready?props.marks:undefined,xyz=>locate(xyz))
+  },[props.marks,ready,grid])
   useLayoutEffect(()=>{
     view.current?.measure()
   },[grid,clipping,props.settingsOpen,quantity])
@@ -139,7 +155,13 @@ function Scene(props:Props){
         v.data.add(obj)
         if(mesh)transfers.geometryRebuilds++;else transfers.shellBuilds++
         surface.current={obj,mesh}
-        v.setPicker(mesh?obj:undefined,setPicking)
+        v.setPicker(mesh&&f?obj:undefined,setPicking)
+      }else if(props.study&&mesh&&surface.current&&!!surface.current.obj.material.uniforms.lut!==!!f){
+        const obj=surface.current.obj
+        obj.material.dispose()
+        obj.material=studioMaterial(f??grid,mesh.descriptor.domain_m,v.clip)
+        v.setPicker(f?obj:undefined,setPicking)
+        surface.current.field=undefined
       }
       const current=surface.current!
       if(f&&scalar&&limits&&field!==undefined){
@@ -152,7 +174,7 @@ function Scene(props:Props){
         if(testing)void digest(new Uint8Array(out.buffer as ArrayBuffer,out.byteOffset,out.byteLength)).then(hash=>{if(active)transfers.displayHash=hash})
       }
       if(mesh&&f&&!same){
-        const alive=cachedMeshPositions(f)
+        const alive=cachedMeshPositions(props.study??f)
         if(!alive.includes(mesh.positions))alive.push(mesh.positions)
         queue.current?.retain(alive)
       }
@@ -182,7 +204,7 @@ function Scene(props:Props){
   useLayoutEffect(()=>{
     const v=view.current,current=surface.current,obj=current?.obj
     if(!v||failed)return
-    if(obj&&!f)obj.material.uniforms.showPorts.value=showPorts
+    if(obj?.material.uniforms.showPorts)obj.material.uniforms.showPorts.value=showPorts
     if(ready&&obj&&limits)setScale(obj.material,map,limits)
     if(!ready){if(obj)v.render();return}
     if(!obj?.visible||!v.render()||!first.current||!f)return
@@ -235,7 +257,7 @@ function Scene(props:Props){
     committed?.f===f&&f&&committed&&!committed.hasMesh?'上次有效画面 · 外表面':''
   const status=error||projectionError||(hasMesh&&!d?'正在提取晶格…':hasMesh&&!d?.vertex_count?'此相为空，未生成网格':!ready?'正在更新读数…':'')
   return <div className="scene" data-camera={props.initial?.camera} data-triangles={d?.triangle_count} data-topology={d?.topology} data-mode={mode} data-ready={ready} data-geometry={ready?surface.current?.obj.id:undefined} data-phase={phaseCodes[phase]} data-field={code}>
-    {!f&&<div className="scene-tools">
+    {(!f||props.study)&&<div className="scene-tools">
       <Options name="晶格相" items={labels} index={phase} select={i=>change(setPhase,i)}/>
       <Options name="精细度" items={['低','中','高']} index={detail} select={i=>change(setDetail,i)}/>
       {risk&&<small className="mesh-risk">{risk}</small>}
@@ -262,13 +284,13 @@ function Scene(props:Props){
       {props.legend}
     </div>
     {failed?<div className="scene-status">当前设备无法使用 WebGL 2
-      {!props.initial&&<button onClick={props.fallback??props.exit}>{f?'改用二维切片':props.study?'关闭晶格':'返回网格'}</button>}</div>:
+      {!props.initial&&<button onClick={props.fallback??props.exit}>{props.study?'关闭晶格':f?'改用二维切片':'返回网格'}</button>}</div>:
       status?<div className="scene-status" role={error||projectionError?'alert':'status'}>
         {tooLarge(error)?error!.includes('sampling')?'晶格采样点超过上限':error!.includes('geometry')?'晶格顶点或三角形超过上限':'晶格网格超过上限':status}
         {previous&&<div>{previous}</div>}
         {lower!==undefined&&<button onClick={()=>reduce(lower)}>改用{lower?'中':'低'}档</button>}
         {error&&!props.initial&&<button onClick={retry}>重新提取</button>}
-        {(error||projectionError||hasMesh&&d&&!d.vertex_count)&&props.exit&&<button onClick={props.exit}>{f?'返回外表面':props.study?'关闭晶格':'返回网格'}</button>}
+        {(error||projectionError||hasMesh&&d&&!d.vertex_count)&&props.exit&&<button onClick={props.exit}>{props.study?'关闭晶格':f?'返回外表面':'返回网格'}</button>}
       </div>:adjusted||picking?<div className="scene-note" role="status">{adjusted?'仅调整显示精细度，求解网格不变':picking}</div>:null}
   </div>
 }

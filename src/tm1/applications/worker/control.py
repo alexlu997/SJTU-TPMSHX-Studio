@@ -1,5 +1,6 @@
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
 from types import SimpleNamespace
@@ -38,6 +39,8 @@ def hello(catalog, args, client, protocols, *, exchange=None, build_fingerprint=
                    field_exchange_session=exchange.session_token if exchange is not None else None)
     if getattr(args, 'desktop_physics', None) == 'hx-v1':
         payload.update(desktop_physics='hx-v1', phase_v2=True)
+        if 'study.export_field_block' in catalog.operations:
+            payload['features'] = dict(study_fields=True, paraview=True)
     if build_fingerprint is not None:
         payload['build_fingerprint'] = build_fingerprint
     return payload
@@ -651,6 +654,134 @@ FIELDS = {'result.export_field_block', 'result.export_field_group'}
 ARCHIVE = {'history.open', 'history.report_facts', 'history.resume_check', 'history.parameters',
            'history.list', 'history.batch'}
 STUDY_READ = {'study.list', 'study.open', 'study.detail'}
+DESIGN_READ = {'study.export_field_block', 'study.export_field_group', 'study.cached_quality', 'study.export_paraview'}
+PARAVIEW = {'result.export_paraview', 'study.export_paraview'}
+
+
+class Stage:
+    """Pin the private output directory until the owner releases this export."""
+
+    def __init__(self, store, request):
+        from tm1.physical_models.tpms_phase import cancel_flag
+        from .history_store import _pin_members
+
+        self.request_id = request['request_id']
+        self.options = request['options']
+        self.cancel = cancel_flag()
+        self.ready = False
+        self.published = False
+        self.path = store.temp / f'export-{self.request_id}.{self.options["format"]}'
+        with ExitStack() as stack:
+            _pin_members(stack, store.root, store.final, store.temp, ())
+            self.pins = stack.pop_all()
+
+    def check(self):
+        if self.cancel.cancelled():
+            raise ProtocolError(-32000, 'paraview.cancelled', '已取消 ParaView 导出。')
+
+    def close(self):
+        if self.published:
+            self.path.unlink(missing_ok=True)
+        self.pins.close()
+
+    def write(self, job, result, metrics, expected, *, exchange, cache, stamp, design=None):
+        from hashlib import sha256
+        import shutil
+
+        from tm1.file_io.result_io import load_result_header
+        from tm1.file_io.vtk_export import write_vtk, ExportError
+        from .study_security import digest
+        from .surface_mesh import config_lattice, result_lattice
+
+        self.check()
+        head = load_result_header(result, include_model_parameters=False)
+        report = exchange._load_metrics(job, metrics)
+        source = dict(source='study' if design else 'history', result_sha256=stamp['result_sha256'],
+                      metrics_sha256=stamp['metrics_sha256'], converged=bool(head.run_status['converged']),
+                      eligibility=report.qualification.get('design', {}).get('status', 'unknown'))
+        calibration = head.metadata.get('calibration_evidence')
+        if calibration:
+            source.update(calibration_sha256=calibration['overall']['evidence_sha256'],
+                          config_sha256=calibration['config_sha256'])
+        if 'config_sha256' in stamp:
+            source['config_sha256'] = stamp['config_sha256']
+        if design:
+            source.update(pick_sha256=digest(design['pick']), config_sha256=design['config_sha256'])
+        source['source_sha256'] = digest(source)
+        tmp = self.path.with_suffix('.' + self.options['format'] + '.part')
+        mesh = None
+        with exchange.open_fields(result, job) as reader:
+            exchange._validate_header_and_metrics(job, reader.header, report, expected_result_id=expected)
+            if tuple(reader.header.grid['axis_order']) == tuple('xyz'):
+                for side in 'AB':
+                    if any(k + side in self.options['fields'] for k in ('vmag_', 'velocity_')):
+                        exchange.validate_speed(reader, job, side, self.check)
+            if self.options['format'] == 'vtu':
+                phase, detail = self.options['phase'], self.options['detail']
+                if design:
+                    mesh = config_lattice(cache, design['config'], phase, detail, study=design, cancel=self.cancel)[0]
+                else:
+                    mesh = result_lattice(cache, reader, job, phase, detail, self.cancel)[0]
+            self.check()
+            stream = tmp.open('x+b')
+            try:
+                with stream:
+                    budget = shutil.disk_usage(tmp.parent).free - (1 << 30)
+                    info = write_vtk(stream, reader, self.options, source, mesh=mesh, cancel=self.check, budget=budget)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    stream.seek(0)
+                    checksum = sha256()
+                    while chunk := stream.read(128 << 10):
+                        self.check()
+                        checksum.update(chunk)
+                self.check()
+                if os.name == 'nt':
+                    tmp.rename(self.path)
+                else:
+                    os.link(tmp, self.path)
+                self.published = True
+            except ExportError as exc:
+                raise ProtocolError(-32000, 'paraview.' + str(exc), '请核对网格及所选物理场。') from exc
+            finally:
+                tmp.unlink(missing_ok=True)
+        return dict(info, request_id=self.request_id, source_sha256=source['source_sha256'], sha256=checksum.hexdigest())
+
+
+def export_paraview(stage, *, job_snapshot, expected_result_id, result_sha256, metrics_sha256, export, **_):
+    from .history_store import open_verified_archive_outputs
+
+    stage.check()
+    arc = job_snapshot.get('_archive')
+    if (not arc or job_snapshot['state'] != 'completed' or job_snapshot['route'] not in ('run.full', 'run.resume')
+            or arc['result_id'] != expected_result_id or arc['result_sha256'] != result_sha256
+            or arc['metrics_sha256'] != metrics_sha256):
+        raise ProtocolError(-32000, 'result.identity_mismatch', '请重新打开历史记录。')
+    with open_verified_archive_outputs(job_snapshot) as (result, metrics):
+        return export(job_snapshot['job_id'], result, metrics, expected_result_id, stamp=arc)
+
+
+def cancel_paraview(service, *, request_id):
+    stage = service.reads.stage
+    matched = stage is not None and stage.request_id == request_id
+    if matched:
+        stage.cancel.cancel()
+    return dict(cancelled=matched)
+
+
+def release_paraview(service, *, request_id):
+    stage = service.reads.stage
+    if stage is None or stage.request_id != request_id:
+        return dict(released=False)
+    if not stage.ready:
+        stage.cancel.cancel()
+        return dict(released=False)
+    try:
+        stage.close()
+    except OSError as exc:
+        raise ProtocolError(-32000, 'paraview.io', '暂存文件正被占用。') from exc
+    service.reads.stage = None
+    return dict(released=True)
 
 
 @dataclass
@@ -681,6 +812,7 @@ class Reads:
         self.slow = ThreadPoolExecutor(1, thread_name_prefix='mesh-export')
         self.running = {}
         self.mesh = None
+        self.stage = None
         self.waiting = deque()
         self.epochs = {}
         self.closing = False
@@ -713,19 +845,43 @@ class Reads:
             from .history_store import HistoryRead
             handler = service.catalog.handler(method)
             read.history = HistoryRead(service.history, method, params)
-            read.work = partial(read.history.execute, handler)
-        elif method in STUDY_READ or method == 'geometry.export_study_mesh':
+            def history_read():
+                doc = read.history.execute(handler)
+                if method == 'history.open' and read.history.pending:
+                    from .study_security import digest
+                    read.history.pending['_archive']['config_sha256'] = digest(doc['resolved'])
+                return doc
+
+            read.work = history_read
+        elif method in STUDY_READ | DESIGN_READ or method == 'geometry.export_study_mesh':
             from .study_store import StudyRead
             if not self.hx and method in MESH:
                 raise ProtocolError(-32601, 'protocol.invalid_arguments', '研究晶格需要桌面相位能力。')
             read.studies = StudyRead(service.studies)
             if method in STUDY_READ:
                 read.work = partial(service.catalog.handler(method), SimpleNamespace(studies=read.studies), **params)
-        if method in FIELDS or method == 'result.export_surface_mesh':
+        if method in FIELDS or method in ('result.export_surface_mesh', 'result.export_paraview'):
             self._snapshot(read, params)
             if method in FIELDS:
                 export = service.exchange.export_job if method == 'result.export_field_block' else service.exchange.export_group
                 read.work = partial(export, **params)
+        if method in PARAVIEW:
+            if self.stage is not None:
+                raise ProtocolError(-32000, 'block.busy', '已有导出正在进行。')
+            req = params.get('request', params)
+            self.stage = stage = Stage(service.studies, req)
+            read.cancel = stage.cancel
+            export = partial(stage.write, exchange=service.exchange, cache=service.mesh_cache)
+            handler = service.catalog.handler(method)
+            if method == 'study.export_paraview':
+                read.work = partial(handler, read.studies, req, exchange=service.exchange, export=export)
+            else:
+                read.work = partial(handler, stage, **params, export=export)
+            self.waiting.append(read)
+            self._next()
+            return
+        if method in DESIGN_READ:
+            read.work = partial(service.catalog.handler(method), read.studies, **params, exchange=service.exchange)
         if method not in MESH:
             self._start(self.io, read)
             return
@@ -795,19 +951,41 @@ class Reads:
                     if success and service.history.authorized_snapshot(jid) is not auth:
                         raise ProtocolError(-32000, 'history.conflict', 'The archive authorization changed.')
                 if read.studies and not self.closing:
-                    read.studies.finish(service.studies, mesh=read.method in MESH, success=success)
+                    read.studies.finish(service.studies, mesh=read.method in MESH | DESIGN_READ, success=success)
             if self.closing or read.cancel is not None and read.cancel.cancelled():
                 raise _cancelled()
+            if read.method in MESH and read.view and read.view[0] and result.get('resource_id') is None:
+                # The desktop transport accepts handles only on a successful mesh response.
+                raise ProtocolError(-32000, 'mesh.empty_phase', '所选相为空。')
             frame = encode(dict(jsonrpc='2.0', id=read.identifier, result=result))
+            if read.method in DESIGN_READ and len(frame) > 2 << 20:
+                from .study_protocol import reject
+                reject("capacity")
+            if read.method in PARAVIEW:
+                self.stage.ready = True
         except Exception as error:
-            if isinstance(result, dict) and isinstance(result.get('resource_id'), str):
+            if read.method in PARAVIEW:
+                self.stage.ready = True
                 try:
-                    service.exchange.release(result['resource_id'])
+                    release_paraview(service, request_id=self.stage.request_id)
+                except ProtocolError:
+                    pass  # Keep the registration so the owner can retry release.
+            desc = result.get('descriptor', result) if isinstance(result, dict) else None
+            if isinstance(desc, dict) and isinstance(desc.get('resource_id'), str):
+                try:
+                    service.exchange.release(desc['resource_id'])
                 except ProtocolError:
                     pass  # The exchange retains the reservation and retries on the next allocation.
             if self.closing:
                 return
             failure = _cancelled() if read.cancel is not None and read.cancel.cancelled() else error
+            if read.method in PARAVIEW:
+                if read.cancel.cancelled():
+                    failure = ProtocolError(-32000, 'paraview.cancelled', '已取消 ParaView 导出。')
+                elif not isinstance(failure, ProtocolError):
+                    failure = ProtocolError(-32000, 'paraview.io', '导出失败，请检查物理场和磁盘空间。')
+            elif read.method in DESIGN_READ and not isinstance(failure, ProtocolError):
+                failure = ProtocolError(-32000, 'study.evidence_invalid', '研究证据缺失或无效。')
             frame = _reply_frame(read.identifier, _exception_reply(read.identifier, failure))
         finally:
             if self.mesh is read:
@@ -818,6 +996,8 @@ class Reads:
     def cancel(self):
         self.closing = True
         self.waiting.clear()
+        if self.stage:
+            self.stage.cancel.cancel()
         if self.mesh and self.mesh.cancel is not None:
             self.mesh.cancel.cancel()
         for future in self.running:
@@ -829,6 +1009,8 @@ class Reads:
             pool.shutdown(wait=True, cancel_futures=True)
         for future in tuple(self.running):
             self.finish(future)
+        if self.stage:
+            self.stage.close()
 
 
 def serve(reader, writer, args):
@@ -897,8 +1079,12 @@ def serve(reader, writer, args):
             elif not service.closing:
                 identifier, method, params = value
                 try:
-                    if method in ARCHIVE | STUDY_READ | FIELDS | MESH:
+                    if method in ARCHIVE | STUDY_READ | FIELDS | MESH | DESIGN_READ | PARAVIEW:
                         reads.admit(identifier, method, params)
+                        continue
+                    if method in ('result.cancel_paraview', 'result.release_paraview'):
+                        reply = catalog.handler(method)(service, **params)
+                        service.client(encode(dict(jsonrpc='2.0', id=identifier, result=reply)))
                         continue
                     if method == 'result.release_block':
                         service.client(encode(dict(jsonrpc='2.0', id=identifier, result=service.exchange.release(**params))))

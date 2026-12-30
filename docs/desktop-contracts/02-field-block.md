@@ -5,13 +5,29 @@
 
 ## 1. Purpose
 
-Transfer one completed run's primary grid and three scalar temperature fields in one immutable binary block. The Worker owns result interpretation. Rust owns transport, validation, and release. React renders cells, slices, and surfaces and probes the original values. Keep numerical arrays out of JSON, base64, and Worker stdout. Do not export HDF5 files, metrics, solver histories, arbitrary datasets, or display meshes through this contract.
+Transfer a completed run's or a solved study candidate's primary grid and three scalar temperature fields in one immutable binary block. The Worker owns result interpretation. Rust owns transport, validation, and release. React renders cells, slices, and surfaces and probes the original values. Keep numerical arrays out of JSON, base64, and Worker stdout. Do not export HDF5 files, metrics, solver histories, arbitrary datasets, or display meshes through this contract.
 
 ## 2. RPC Inputs and Outputs
 
 Advertise both operations in `protocol.hello.operations` under `tm1.protocol/1`. Use the existing framed JSON-RPC control channel with string request IDs. Reject unknown parameters with `-32602 protocol.invalid_arguments`. Section 11 specifies the complete success payload.
 
 - `result.export_field_block({job_id, expected_result_id?})` -> descriptor. Both IDs are nonempty strings. Omit `expected_result_id` on first load if unknown. Always return `Ta`, `Tb`, and `Ts` together; accept no field selector or path parameter.
+
+### Locked study candidates
+
+Desktop HX Workers advertise `study.export_field_block` and `features.study_fields: true` in `protocol.hello`. The Study capability is `study.caps.features.study_fields.enabled`. Keep geometry available if this feature is absent. Send `describe_study_field({generation, viewId: "study", request})` to Tauri. Only this command can request the study temperature block. The generic study command has no field or file operations.
+
+Use `study.export_field_block({request})` with `{v:1, op:"export_field_block", study_token, pick, config_sha256, expected_result_id}`. Copy the token, source pick, configuration digest and result ID from the locked load. Use explicit null for the screening result ID. The Worker checks the current lock, expiry, archive revision, evidence, row, grid, condition and variant. The pick must be an enabled load choice. Hold all archive pins through the read. Recheck the lock and revision before delivery. Limit the request to 256 KiB and the response to 2 MiB.
+
+- Both responses include `source:"study", pick, pick_sha256, config_sha256, result_id`. Do not return the lock token or file paths.
+- A solved candidate adds `available:true, producer_job_id, result_sha256, metrics_sha256, descriptor`. Use the unchanged descriptor below. Its `job_id` is the producing attempt's `accepted.job.job_id`. Its `result_id` must match both the envelope and the load. Several rows can share a producer. Bind cached data to the complete selection and hashes. The locked load includes `thermal` with `inletsK, converged, result_sha256, metrics_sha256` for solved candidates.
+- Screening adds `available:false, reason:"screening", descriptor:null` and has `result_id:null`. Allocate no file or handle. Skip the binary request and release.
+- Reject a changed or expired lock with `study.stale_source` and inconsistent archive evidence with `study.evidence_invalid`. Preserve block size, capacity and I/O errors.
+
+### Transfer ownership
+
+Use the stable view IDs `workbench`, `study` and `report` for the corresponding meshes. The normal temperature and field group commands default to `workbench`. Use `fields({generation,id:descriptor.resource_id,discard})` once for each available block. Set `discard:true` for a superseded selection. Rust keys all transfers by generation and resource ID. It keeps one unclaimed handle per view and kind, at most eight per generation and two concurrent copies. Unclaimed handles expire after 30 seconds.
+
 - `result.release_block({resource_id})` -> `{released: boolean}`. Only the owning Rust session calls this operation. It never deletes run outputs.
 - React requests a descriptor from Rust by owned `job_id`, then requests bytes by `resource_id` only. Rust returns the unmodified file as a binary IPC response (`ArrayBuffer`), not a JSON byte list. Rust releases the Worker resource after copying, including on read failure. Cancel or discard through Rust if the view closes before reading. Do not expose generic RPC, filesystem paths, or raw filesystem APIs to React.
 
