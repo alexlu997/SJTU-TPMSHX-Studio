@@ -203,6 +203,105 @@ def _zip_directory(source_dir: Path) -> bytes:
     return buf.getvalue()
 
 
+@contextmanager
+def _open_verified_output_file(path: Path, *, expected_bytes: int, expected_sha256: str):
+    """Open an output file under read-only pinning, verify size + SHA-256, and yield chunked bytes from the same handle."""
+    if type(expected_bytes) is not int or expected_bytes < 0 or not _is_sha256_hex(expected_sha256):
+        raise ValueError('output_invalid')
+    if sys.platform == 'win32':
+        kernel = ct.WinDLL('kernel32', use_last_error=True)
+        create = kernel.CreateFileW
+        create.restype = ct.c_void_p
+        create.argtypes = [ct.c_wchar_p, ct.c_uint32, ct.c_uint32, ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.c_void_p]
+        close = kernel.CloseHandle
+        close.restype = ct.c_uint32
+        close.argtypes = [ct.c_void_p]
+        get_info = kernel.GetFileInformationByHandle
+        get_info.restype = ct.c_uint32
+        get_info.argtypes = [ct.c_void_p, ct.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+        read_file = kernel.ReadFile
+        read_file.restype = ct.c_uint32
+        read_file.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.POINTER(ct.c_uint32), ct.c_void_p]
+        set_ptr = kernel.SetFilePointerEx
+        set_ptr.restype = ct.c_uint32
+        set_ptr.argtypes = [ct.c_void_p, ct.c_int64, ct.POINTER(ct.c_int64), ct.c_uint32]
+
+        # FILE_SHARE_READ excludes write, delete, rename, and replace for the full verification + stream window.
+        handle = create(str(path), 0x80000000, 0x00000001, None, 3, 0x00200000, None)
+        if not handle or handle == ct.c_void_p(-1).value:
+            err = ct.get_last_error()
+            if err in (2, 3):
+                raise FileNotFoundError(err, 'not found', str(path))
+            raise OSError(err, 'cannot open file', str(path))
+        try:
+            info = _BY_HANDLE_FILE_INFORMATION()
+            if not get_info(handle, ct.byref(info)):
+                raise OSError(ct.get_last_error(), 'stat failed', str(path))
+            if (info.dwFileAttributes & (0x10 | 0x400)) or info.nNumberOfLinks != 1:
+                raise ValueError('output_invalid')
+            actual_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+            if actual_size != expected_bytes:
+                raise ValueError('output_invalid')
+            hasher = hashlib.sha256()
+            chunk_buf = ct.create_string_buffer(1 << 20)
+            nread = ct.c_uint32(0)
+            total = 0
+            while True:
+                if not read_file(handle, chunk_buf, len(chunk_buf), ct.byref(nread), None):
+                    raise OSError(ct.get_last_error(), 'read failed', str(path))
+                if nread.value == 0:
+                    break
+                hasher.update(memoryview(chunk_buf)[:nread.value])
+                total += nread.value
+            if total != expected_bytes or not hmac.compare_digest(hasher.hexdigest(), expected_sha256):
+                raise ValueError('output_invalid')
+            if not set_ptr(handle, 0, None, 0):
+                raise OSError(ct.get_last_error(), 'seek failed', str(path))
+
+            def _iter_win_chunks():
+                sent = 0
+                while True:
+                    if not read_file(handle, chunk_buf, len(chunk_buf), ct.byref(nread), None):
+                        raise OSError(ct.get_last_error(), 'read failed', str(path))
+                    if nread.value == 0:
+                        break
+                    sent += nread.value
+                    yield bytes(memoryview(chunk_buf)[:nread.value])
+                if sent != expected_bytes:
+                    raise OSError('short read while streaming verified output')
+
+            yield _iter_win_chunks()
+        finally:
+            close(handle)
+        return
+
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != expected_bytes:
+            raise ValueError('output_invalid')
+        hasher = hashlib.sha256()
+        total = 0
+        while chunk := os.read(fd, 1 << 20):
+            total += len(chunk)
+            hasher.update(chunk)
+        if total != expected_bytes or not hmac.compare_digest(hasher.hexdigest(), expected_sha256):
+            raise ValueError('output_invalid')
+        os.lseek(fd, 0, os.SEEK_SET)
+
+        def _iter_posix_chunks():
+            sent = 0
+            while chunk := os.read(fd, 1 << 20):
+                sent += len(chunk)
+                yield chunk
+            if sent != expected_bytes:
+                raise OSError('short read while streaming verified output')
+
+        yield _iter_posix_chunks()
+    finally:
+        os.close(fd)
+
+
 def _zip_verified_manifest(outputs_dir: Path, manifest: list[dict[str, Any]]) -> bytes:
     if not manifest:
         raise FileNotFoundError('No deliverable output files')
@@ -220,11 +319,10 @@ def _zip_verified_manifest(outputs_dir: Path, manifest: list[dict[str, Any]]) ->
                     or not isinstance(expected_sha, str) or not _is_sha256_hex(expected_sha)):
                 raise ValueError('output_invalid')
             candidate = root / name
-            if not candidate.is_file() or not _ordinary(candidate):
-                raise FileNotFoundError(name)
-            raw = candidate.read_bytes()
-            if len(raw) != expected_bytes or hashlib.sha256(raw).hexdigest() != expected_sha:
-                raise ValueError('output_invalid')
+            with _open_verified_output_file(
+                candidate, expected_bytes=expected_bytes, expected_sha256=expected_sha
+            ) as chunks:
+                raw = b''.join(chunks)
             archive.writestr(name, raw)
     return buf.getvalue()
 
@@ -629,6 +727,8 @@ class JobRecord:
     template_sha256: str = ''
     build_artifact: bool = True
     artifact_zip: Path | None = None
+    artifact_bytes: int = 0
+    artifact_sha256: str = ''
     output_files: list[dict[str, Any]] = field(default_factory=list)
     output_json: Any = None
     log_tail: str = ''
@@ -638,7 +738,13 @@ class JobRecord:
 
     def public_view(self) -> dict[str, Any]:
         deliverable = _deliverable_manifest(self)
-        has_zip = bool(deliverable and self.artifact_zip and _ordinary(self.artifact_zip))
+        zip_size = _safe_ordinary_size(self.artifact_zip) if deliverable else None
+        has_zip = (
+            zip_size is not None
+            and self.artifact_bytes > 0
+            and bool(self.artifact_sha256)
+            and zip_size == self.artifact_bytes
+        )
         return {
             'protocol': PROTOCOL_VERSION,
             'job_id': self.job_id,
@@ -653,11 +759,22 @@ class JobRecord:
             'exit_code': self.exit_code,
             'error': self.error,
             'artifact_ready': bool(deliverable),
-            'artifact_bytes': self.artifact_zip.stat().st_size if has_zip and self.artifact_zip else 0,
+            'artifact_bytes': zip_size if has_zip else 0,
             'output_files': list(self.output_files),
             'output_json': self.output_json,
             'log_tail': self.log_tail,
         }
+
+
+def _safe_ordinary_size(path: Path | None) -> int | None:
+    if path is None:
+        return None
+    try:
+        if not _ordinary(path):
+            return None
+        return path.stat().st_size
+    except OSError:
+        return None
 
 
 def _deliverable_manifest(rec: JobRecord) -> list[dict[str, Any]]:
@@ -1586,25 +1703,31 @@ class BridgeRuntime:
             if not rec.request_id:
                 with (output_dir / 'ntopcl.log').open('x', encoding='utf-8') as log:
                     log.write(log_text)
+            artifact_path: Path | None = None
+            artifact_bytes = 0
+            artifact_sha256 = ''
             if rec.cancel_requested:
                 parsed_out = None
                 out_files = []
-                artifact_path = None
             elif exit_code == 0:
                 parsed_out = _bounded_json(output_json_path) if output_json_path.is_file() else None
                 out_files = collect_manifest(output_dir)
-                artifact_path = None
                 if rec.build_artifact and out_files:
+                    zip_raw = _zip_verified_manifest(output_dir, out_files)
                     artifact_path = job_dir / 'artifact.zip'
-                    artifact_path.write_bytes(_zip_verified_manifest(output_dir, out_files))
+                    artifact_path.write_bytes(zip_raw)
+                    artifact_bytes = len(zip_raw)
+                    artifact_sha256 = hashlib.sha256(zip_raw).hexdigest()
             else:
                 parsed_out = None
                 all_files = collect_manifest(output_dir)
                 out_files = [] if rec.request_id else [m for m in all_files if m['name'] == 'ntopcl.log']
-                artifact_path = None
                 if rec.build_artifact and out_files:
+                    zip_raw = _zip_verified_manifest(output_dir, out_files)
                     artifact_path = job_dir / 'artifact.zip'
-                    artifact_path.write_bytes(_zip_verified_manifest(output_dir, out_files))
+                    artifact_path.write_bytes(zip_raw)
+                    artifact_bytes = len(zip_raw)
+                    artifact_sha256 = hashlib.sha256(zip_raw).hexdigest()
 
             with self._lock:
                 rec.exit_code = exit_code
@@ -1616,17 +1739,23 @@ class BridgeRuntime:
                     rec.output_files = []
                     rec.output_json = None
                     rec.artifact_zip = None
+                    rec.artifact_bytes = 0
+                    rec.artifact_sha256 = ''
                 elif exit_code == 0:
                     rec.state = 'completed'
                     rec.output_files = out_files
                     rec.output_json = parsed_out
                     rec.artifact_zip = artifact_path
+                    rec.artifact_bytes = artifact_bytes
+                    rec.artifact_sha256 = artifact_sha256
                 else:
                     rec.state = 'failed'
                     rec.error = f'nTopCL exited with code {exit_code}'
                     rec.output_files = out_files
                     rec.output_json = None
                     rec.artifact_zip = artifact_path
+                    rec.artifact_bytes = artifact_bytes
+                    rec.artifact_sha256 = artifact_sha256
                 try:
                     self._persist(rec)
                 finally:
@@ -1806,21 +1935,30 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Invalid output filename'})
                 return
             member = next((m for m in deliverable if m.get('name') == filename), None)
-            outputs_root = (rec.job_dir / 'outputs').resolve()
-            candidate = outputs_root / filename
-            if (member is None or not candidate.is_file() or not _ordinary(candidate)
-                    or candidate.stat().st_size != member['bytes']):
+            if member is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {'error': f'Output file not found: {filename}'})
                 return
-            size = candidate.stat().st_size
-            self.send_response(HTTPStatus.OK)
-            self.send_header('Content-Type', 'application/octet-stream')
-            self.send_header('Content-Length', str(size))
-            self.send_header('Content-Disposition', f"attachment; filename*=UTF-8''{quote(candidate.name)}")
-            self.end_headers()
-            with candidate.open('rb') as stream:
-                while chunk := stream.read(1 << 20):
-                    self.wfile.write(chunk)
+            outputs_root = (rec.job_dir / 'outputs').resolve()
+            candidate = outputs_root / filename
+            headers_sent = False
+            try:
+                with _open_verified_output_file(
+                    candidate,
+                    expected_bytes=member['bytes'],
+                    expected_sha256=member['sha256'],
+                ) as chunks:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header('Content-Type', 'application/octet-stream')
+                    self.send_header('Content-Length', str(member['bytes']))
+                    self.send_header('Content-Disposition', f"attachment; filename*=UTF-8''{quote(candidate.name)}")
+                    self.end_headers()
+                    headers_sent = True
+                    for chunk in chunks:
+                        self.wfile.write(chunk)
+            except (FileNotFoundError, ValueError, OSError):
+                if headers_sent:
+                    raise
+                self._send_json(HTTPStatus.NOT_FOUND, {'error': f'Output file not available: {filename}'})
             return
 
         if len(segments) == 4 and segments[:2] == ['v1', 'jobs'] and segments[3] == 'artifact':
@@ -1829,15 +1967,40 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             if rec is None or not deliverable:
                 self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Artifact not available'})
                 return
-            if rec.artifact_zip is not None and _ordinary(rec.artifact_zip):
-                data = rec.artifact_zip.read_bytes()
-            else:
-                outputs_dir = rec.job_dir / 'outputs'
+            if rec.artifact_zip is not None and rec.artifact_bytes > 0 and rec.artifact_sha256:
+                headers_sent = False
                 try:
-                    data = _zip_verified_manifest(outputs_dir, deliverable)
-                except (FileNotFoundError, ValueError, OSError):
+                    with _open_verified_output_file(
+                        rec.artifact_zip,
+                        expected_bytes=rec.artifact_bytes,
+                        expected_sha256=rec.artifact_sha256,
+                    ) as chunks:
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header('Content-Type', 'application/zip')
+                        self.send_header('Content-Length', str(rec.artifact_bytes))
+                        self.send_header('Content-Disposition', f'attachment; filename="job-{rec.job_id}.zip"')
+                        self.end_headers()
+                        headers_sent = True
+                        for chunk in chunks:
+                            self.wfile.write(chunk)
+                    return
+                except ValueError:
+                    if headers_sent:
+                        raise
+                    # Existing prebuilt archive failed size/SHA-256 or ordinary-file verification.
                     self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Artifact not available'})
                     return
+                except OSError:
+                    if headers_sent:
+                        raise
+                    # Prebuilt cache missing or unreadable: fall back to manifest-verified rebuild below.
+                    pass
+            outputs_dir = rec.job_dir / 'outputs'
+            try:
+                data = _zip_verified_manifest(outputs_dir, deliverable)
+            except (FileNotFoundError, ValueError, OSError):
+                self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Artifact not available'})
+                return
             self.send_response(HTTPStatus.OK)
             self.send_header('Content-Type', 'application/zip')
             self.send_header('Content-Length', str(len(data)))
@@ -2452,6 +2615,48 @@ def validate_volumes(output_json, *, strict=False, stage='', domain_mm=None, t_s
     return result
 
 
+def _verify_artifact_zip_against_manifest(zip_bytes: bytes, job: dict[str, Any]) -> None:
+    raw_manifest = job.get('output_files')
+    if not isinstance(raw_manifest, list) or not raw_manifest:
+        raise RuntimeError('Remote job missing output_files manifest for artifact verification')
+    expected: dict[str, tuple[int, str]] = {}
+    for item in raw_manifest:
+        if not isinstance(item, dict):
+            raise RuntimeError('Invalid output_files entry in remote job')
+        name = item.get('name')
+        size = item.get('bytes')
+        sha = item.get('sha256')
+        if (not isinstance(name, str) or not _is_safe_filename(name)
+                or type(size) is not int or size < 0
+                or not isinstance(sha, str) or not _is_sha256_hex(sha.lower())):
+            raise RuntimeError(f'Invalid output_files manifest record: {item!r}')
+        if name in expected:
+            raise RuntimeError(f'Duplicate output_files manifest entry: {name!r}')
+        expected[name] = (size, sha.lower())
+    if job.get('state') != 'completed':
+        expected = {k: v for k, v in expected.items() if k == 'ntopcl.log'}
+        if not expected:
+            raise RuntimeError('Non-completed remote job has no deliverable diagnostic artifact')
+    seen: set[str] = set()
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), 'r') as archive:
+        for info in archive.infolist():
+            if info.is_dir():
+                raise RuntimeError(f'Unexpected directory entry in artifact ZIP: {info.filename!r}')
+            name = info.filename
+            if name in seen or name not in expected:
+                raise RuntimeError(f'Unexpected or duplicate artifact ZIP member: {name!r}')
+            exp_size, exp_sha = expected[name]
+            raw = archive.read(info)
+            if len(raw) != exp_size or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), exp_sha):
+                raise RuntimeError(f'Artifact ZIP member {name!r} does not match verified job manifest')
+            if name == 'output.json' and job.get('output_json') is not None:
+                if read_json(raw) != job['output_json']:
+                    raise RuntimeError('Artifact output.json disagrees with inline job output_json')
+            seen.add(name)
+    if seen != set(expected):
+        raise RuntimeError(f'Artifact ZIP missing manifest entries: {sorted(set(expected) - seen)}')
+
+
 def fetch_remote_output_file(
     server_url: str,
     *,
@@ -2462,11 +2667,40 @@ def fetch_remote_output_file(
     timeout_s: int = 120,
     allow_tailscale_http=False,
 ) -> Path:
-    """Download one named file from a completed remote job without zipping large artifacts."""
+    """Download one named file from a completed remote job and verify it against the job manifest."""
     if not _is_safe_filename(filename):
         raise ValueError(f'Invalid remote output filename: {filename!r}')
+    if not _is_safe_filename(job_id):
+        raise ValueError(f'Invalid remote job_id: {job_id!r}')
     base = validate_origin(server_url, allow_tailscale_http=allow_tailscale_http, loopback=True)
     opts = {'allow_tailscale_http': True} if allow_tailscale_http else {}
+    st_job, raw_job = _http_request(
+        f'{base}/v1/jobs/{quote(job_id, safe="")}',
+        token=token, **opts,
+        timeout_s=min(30, timeout_s),
+    )
+    if st_job != HTTPStatus.OK:
+        raise RuntimeError(f'Remote job status fetch failed for {job_id!r} (HTTP {st_job})')
+    job = read_json(raw_job)
+    if not isinstance(job, dict) or str(job.get('job_id') or '') != job_id:
+        raise RuntimeError(f'Remote job status mismatch for {job_id!r}')
+    manifest = job.get('output_files')
+    if not isinstance(manifest, list):
+        raise RuntimeError(f'Remote job {job_id!r} missing output_files manifest')
+    if job.get('state') == 'completed' and job.get('exit_code') == 0:
+        allowed = manifest
+    elif (job.get('state') == 'failed' and type(job.get('exit_code')) is int
+          and job['exit_code'] != 0 and not job.get('request_id')):
+        allowed = [m for m in manifest if isinstance(m, dict) and m.get('name') == 'ntopcl.log']
+    else:
+        raise RuntimeError(f'Remote job {job_id!r} is not deliverable (state={job.get("state")!r})')
+    member = next((m for m in allowed if isinstance(m, dict) and m.get('name') == filename), None)
+    if (member is None or type(member.get('bytes')) is not int or member['bytes'] < 0
+            or not isinstance(member.get('sha256'), str) or not _is_sha256_hex(member['sha256'].lower())):
+        raise RuntimeError(f'Remote job {job_id!r} manifest does not authorize {filename!r}')
+    exp_size = member['bytes']
+    exp_sha = member['sha256'].lower()
+
     st, data = _http_request(
         f'{base}/v1/jobs/{quote(job_id, safe="")}/files/{quote(filename, safe="")}',
         token=token, **opts,
@@ -2475,9 +2709,20 @@ def fetch_remote_output_file(
     )
     if st != HTTPStatus.OK:
         raise RuntimeError(f'Remote file download failed for {filename!r} (HTTP {st})')
+    if len(data) != exp_size or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), exp_sha):
+        raise RuntimeError(f'Remote file {filename!r} digest mismatch against verified job manifest')
     dest = dest_path.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
+    tmp = dest.parent / f'.{dest.name}.{uuid.uuid4().hex}.tmp'
+    try:
+        with tmp.open('xb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return dest
 
 
@@ -2567,6 +2812,7 @@ def submit_remote_build(
         st, zip_bytes = _http_request(f'{base}/v1/jobs/{job_id}/artifact', token=token, timeout_s=max(120, timeout_s), limit=DEFAULT_MAX_UPLOAD_BYTES, **opts)
         if st != HTTPStatus.OK:
             raise RuntimeError(f'Artifact download failed (HTTP {st})')
+        _verify_artifact_zip_against_manifest(zip_bytes, job)
         extracted = _extract_zip_safely(zip_bytes, output_dir, max_uncompressed_bytes=DEFAULT_MAX_UPLOAD_BYTES * 2)
         job['downloaded_files'] = extracted
         job['downloaded_dir'] = str(output_dir.resolve())

@@ -305,14 +305,28 @@ def _crate_license_files(crate_dir: Path, license_file: str | None) -> tuple[lis
             elif low.startswith(('license', 'licence', 'copying')):
                 if is_reparse or not stat.S_ISDIR(info.st_mode):
                     _add(entry, entry.name)
-    # Always collect non-empty NOTICE* files alongside explicit, discovered, or supplemented license texts.
+    # Always collect non-empty NOTICE* files (root and inside licenses/ or licences/ subtrees)
+    # alongside explicit, discovered, or supplemented license texts.
     # A NOTICE file (root or nested) never substitutes for a missing license text.
     for entry in sorted(root.iterdir()):
-        if entry.name.lower().startswith('notice'):
-            info = entry.lstat()
-            is_reparse = bool(getattr(info, 'st_file_attributes', 0) & reparse_flag) or stat.S_ISLNK(info.st_mode)
+        low = entry.name.lower()
+        info = entry.lstat()
+        is_reparse = bool(getattr(info, 'st_file_attributes', 0) & reparse_flag) or stat.S_ISLNK(info.st_mode)
+        if low.startswith('notice'):
             if is_reparse or not stat.S_ISDIR(info.st_mode):
                 _add(entry, entry.name)
+        elif low in {'licenses', 'licences'}:
+            if is_reparse:
+                raise ValueError(f'Unsafe reparse directory in crate {root.name}: {entry.name}')
+            if stat.S_ISDIR(info.st_mode):
+                for child in sorted(entry.rglob('*')):
+                    cinfo = child.lstat()
+                    if (getattr(cinfo, 'st_file_attributes', 0) & reparse_flag) or stat.S_ISLNK(cinfo.st_mode):
+                        raise ValueError(
+                            f'Unsafe reparse point in crate {root.name}: {child.relative_to(root).as_posix()}'
+                        )
+                    if not stat.S_ISDIR(cinfo.st_mode) and child.name.lower().startswith('notice'):
+                        _add(child, child.relative_to(root).as_posix())
     return license_texts, notices
 
 

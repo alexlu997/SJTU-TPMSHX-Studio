@@ -12,7 +12,12 @@ import sys
 
 import pytest
 
-from engineering.scripts.ci_classify import check_manifest_in, check_packaging_hygiene
+from engineering.scripts.ci_classify import (
+    check_manifest_in,
+    check_packaging_hygiene,
+    check_repo_hygiene,
+    check_version_parity,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PACKAGING_DIR = REPO_ROOT / 'desktop/packaging'
@@ -607,6 +612,46 @@ def test_rust_license_nested_notice_and_explicit_intermediate_reparse_rejected(
         (c_alias / 'alias').symlink_to(c_alias / 'inside')
     with pytest.raises(ValueError, match='Unsafe reparse'):
         stage_mod._crate_license_files(c_alias, 'alias/MIT')
+
+    # 3) Explicit license_file MUST still collect nested NOTICE files identically to auto-discovery.
+    c_exp_nested = tmp_path / 'c_exp_nested'
+    (c_exp_nested / 'licenses').mkdir(parents=True)
+    (c_exp_nested / 'licences/dep').mkdir(parents=True)
+    (c_exp_nested / 'LICENSE').write_text('MIT primary\n', encoding='utf-8')
+    (c_exp_nested / 'NOTICE.md').write_text('Root notice\n', encoding='utf-8')
+    (c_exp_nested / 'licenses/NOTICE.txt').write_text('Nested notice 1\n', encoding='utf-8')
+    (c_exp_nested / 'licences/dep/Notice-COPY').write_text('Nested notice 2\n', encoding='utf-8')
+
+    files_auto, _ = _run([{'name': 'en', 'version': '1.0.0', 'dir': c_exp_nested}])
+    files_exp, _ = _run([{'name': 'en', 'version': '1.0.0', 'dir': c_exp_nested, 'license_file': 'LICENSE'}])
+    expected_arcs = [
+        'rust/en-1.0.0/LICENSE',
+        'rust/en-1.0.0/NOTICE.md',
+        'rust/en-1.0.0/licences/dep/Notice-COPY',
+        'rust/en-1.0.0/licenses/NOTICE.txt',
+    ]
+    assert sorted(arc for _, arc in files_auto) == expected_arcs
+    assert sorted(arc for _, arc in files_exp) == expected_arcs
+
+    # Explicit license inside licenses/ still collects sibling licenses/NOTICE.txt.
+    c_exp_sub = tmp_path / 'c_exp_sub'
+    (c_exp_sub / 'licenses').mkdir(parents=True)
+    (c_exp_sub / 'licenses/MIT').write_text('MIT text\n', encoding='utf-8')
+    (c_exp_sub / 'licenses/NOTICE.txt').write_text('Sibling notice\n', encoding='utf-8')
+    files_sub, _ = _run([{'name': 'es', 'version': '1.0.0', 'dir': c_exp_sub, 'license_file': 'licenses/MIT'}])
+    assert sorted(arc for _, arc in files_sub) == [
+        'rust/es-1.0.0/licenses/MIT',
+        'rust/es-1.0.0/licenses/NOTICE.txt',
+    ]
+
+
+def test_check_repo_hygiene_passes_on_repository() -> None:
+    assert check_repo_hygiene(REPO_ROOT) == []
+    ver_line = (REPO_ROOT / 'src/tm1/_version.py').read_text(encoding='utf-8').strip()
+    ver = ver_line.split('=', 1)[1].strip().strip('"\'')
+    assert check_version_parity(REPO_ROOT, release_tag=f'v{ver}') == []
+    tag_issues = check_version_parity(REPO_ROOT, release_tag=f'v{ver}.99')
+    assert len(tag_issues) == 1 and 'release tag' in tag_issues[0]
 
 
 def test_ci_workflows_guard_desktop_integration_and_pwsh_errors() -> None:

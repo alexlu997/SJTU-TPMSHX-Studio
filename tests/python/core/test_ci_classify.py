@@ -12,7 +12,6 @@ from engineering.scripts.ci_classify import (
     check_abi_parity,
     check_manifest_paths,
     check_markdown_links,
-    check_repo_hygiene,
     check_test_hygiene,
     check_version_parity,
     classify_paths,
@@ -218,16 +217,6 @@ def test_verify_junit_enforces_min_tests_and_zero_skips(tmp_path):
     too_few.write_text('<testsuite tests="10" failures="0" errors="0" skipped="0"/>', encoding='utf-8')
     with pytest.raises(SystemExit):
         verify_junit(too_few, min_tests=1200)
-
-
-def test_check_repo_hygiene_passes_on_repository():
-    repo_root = Path(__file__).resolve().parents[3]
-    assert check_repo_hygiene(repo_root) == []
-    ver_line = (repo_root / 'src/tm1/_version.py').read_text(encoding='utf-8').strip()
-    ver = ver_line.split('=', 1)[1].strip().strip('"\'')
-    assert check_version_parity(repo_root, release_tag=f'v{ver}') == []
-    tag_issues = check_version_parity(repo_root, release_tag=f'v{ver}.99')
-    assert len(tag_issues) == 1 and 'release tag' in tag_issues[0]
 
 
 def test_check_test_hygiene_catches_unmarked_bo_and_postprocess_leak(tmp_path):

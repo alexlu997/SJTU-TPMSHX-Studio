@@ -2798,3 +2798,128 @@ def test_r2_c02_schema_shares_recovery_backoff_and_returns_busy_during_recovery(
         srv.server_close()
         th.join(timeout=5)
         rt.close()
+
+
+def test_r3_c03b_download_integrity_prebuilt_tamper_and_missing_cache_recovery(tmp_path: Path, monkeypatch):
+    import uuid
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, Request, build_opener
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    tpl_dir.mkdir()
+    (tpl_dir / 't.ntop').write_bytes(b'tpl-r3-c03b')
+    tpl_sha = hashlib.sha256(b'tpl-r3-c03b').hexdigest()
+
+    helper = tmp_path / 'helper_r3.py'
+    _write_tag_helper(helper, 'A')
+    token = 'r3-c03b-token-123456'
+
+    rt = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=['-I', '-B', str(helper)],
+        templates_dir=tpl_dir,
+        work_dir=tmp_path / 'work',
+        token=token,
+    )
+    srv = bridge._BridgeHTTPServer(('127.0.0.1', 0), rt)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f'http://127.0.0.1:{srv.server_port}'
+
+    def _raw_get(path: str) -> tuple[int, bytes]:
+        req = Request(base + path, headers={'Authorization': f'Bearer {token}'})
+        try:
+            resp = opener.open(req, timeout=10)
+        except HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, resp.read()
+
+    try:
+        # 1) Completed job with prebuilt artifact.zip (build_artifact=True)
+        rec = rt.submit_job(
+            template_name='t.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=True,
+            expected_template_sha256=tpl_sha,
+            request_id=str(uuid.uuid4()),
+        )
+        deadline = time.monotonic() + 10
+        while rt.get_job(rec.job_id).state not in ('completed', 'failed'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert rec.state == 'completed' and rec.artifact_zip is not None and rec.artifact_zip.is_file()
+        orig_zip_bytes = rec.artifact_zip.read_bytes()
+
+        # Baseline downloads succeed and match manifest.
+        st_f, body_f = _raw_get(f'/v1/jobs/{rec.job_id}/files/output.json')
+        assert st_f == 200 and json.loads(body_f) == {'engine': 'A'}
+        dl_ok = bridge.fetch_remote_output_file(
+            base, token=token, job_id=rec.job_id, filename='output.json', dest_path=tmp_path / 'dl_ok.json'
+        )
+        assert json.loads(dl_ok.read_text(encoding='utf-8')) == {'engine': 'A'}
+
+        # R3-C-03b-2: Removing prebuilt artifact.zip must NOT break GET /v1/jobs/<id> or GET /artifact!
+        saved_zip = rec.job_dir / 'artifact.zip.bak'
+        rec.artifact_zip.rename(saved_zip)
+        st_j, body_j = _raw_get(f'/v1/jobs/{rec.job_id}')
+        assert st_j == 200
+        jdoc = json.loads(body_j)
+        assert jdoc['state'] == 'completed' and jdoc['artifact_ready'] is True and jdoc['artifact_bytes'] == 0
+        st_rebuild, rebuilt_zip = _raw_get(f'/v1/jobs/{rec.job_id}/artifact')
+        assert st_rebuild == 200
+        with zipfile.ZipFile(io.BytesIO(rebuilt_zip), 'r') as zf:
+            assert json.loads(zf.read('output.json')) == {'engine': 'A'}
+
+        # R3-C-03b-1 (B): Tampering prebuilt artifact.zip (same member names, same size, B content) MUST return 404!
+        tampered_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(orig_zip_bytes), 'r') as zin, zipfile.ZipFile(
+            tampered_buf, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1
+        ) as zout:
+            for info in zin.infolist():
+                payload = zin.read(info)
+                if info.filename == 'output.json':
+                    payload = payload.replace(b'"A"', b'"B"')
+                zout.writestr(info.filename, payload)
+        rec.artifact_zip.write_bytes(tampered_buf.getvalue())
+        assert _raw_get(f'/v1/jobs/{rec.job_id}/artifact')[0] == 404
+
+        # Restore intact prebuilt artifact.zip -> serves verified A bytes again.
+        rec.artifact_zip.write_bytes(orig_zip_bytes)
+        st_restored, restored_zip = _raw_get(f'/v1/jobs/{rec.job_id}/artifact')
+        assert st_restored == 200
+        with zipfile.ZipFile(io.BytesIO(restored_zip), 'r') as zf:
+            assert json.loads(zf.read('output.json')) == {'engine': 'A'}
+
+        # R3-C-03b-1 (A): Same-length disk overwrite of outputs/output.json ("A" -> "B") MUST fail /files/* with 404
+        # AND fetch_remote_output_file must fail without writing B to target!
+        out_json = rec.job_dir / 'outputs' / 'output.json'
+        orig_out = out_json.read_bytes()
+        tampered_out = orig_out.replace(b'"A"', b'"B"')
+        assert len(tampered_out) == len(orig_out)
+        out_json.write_bytes(tampered_out)
+        assert _raw_get(f'/v1/jobs/{rec.job_id}/files/output.json')[0] == 404
+        bad_dest = tmp_path / 'must_not_exist.json'
+        with pytest.raises(RuntimeError):
+            bridge.fetch_remote_output_file(
+                base, token=token, job_id=rec.job_id, filename='output.json', dest_path=bad_dest
+            )
+        assert not bad_dest.exists()
+
+        # If prebuilt cache is ALSO gone while outputs/output.json is tampered -> rebuild fails closed with 404!
+        rec.artifact_zip.unlink()
+        assert _raw_get(f'/v1/jobs/{rec.job_id}/artifact')[0] == 404
+
+        # Client-side defense-in-depth: even if a rogue server returned tampered ZIP bytes for submit_remote_build,
+        # _verify_artifact_zip_against_manifest rejects it BEFORE writing to output_dir.
+        with pytest.raises(RuntimeError, match='manifest|disagrees'):
+            bridge._verify_artifact_zip_against_manifest(tampered_buf.getvalue(), jdoc)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+        rt.close()
