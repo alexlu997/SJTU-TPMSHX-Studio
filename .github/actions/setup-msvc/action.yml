@@ -1,0 +1,33 @@
+name: Activate Visual Studio 2026 MSVC
+description: Locate Visual Studio 2026 (18.x) MSVC x64 tools and export PATH, INCLUDE, LIB, LIBPATH, and CXX to GITHUB_ENV.
+
+runs:
+  using: composite
+  steps:
+    - name: Locate VS 2026 and export x64 MSVC environment
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        if (-not (Test-Path -LiteralPath $vswhere)) {
+          throw "vswhere.exe is missing at $vswhere"
+        }
+        $installation = (& $vswhere -version '[18.0,19.0)' -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+        if ($LASTEXITCODE -ne 0 -or -not $installation) {
+          throw 'Visual Studio 2026 (18.x) MSVC compiler is missing'
+        }
+        $installation = $installation.Trim()
+        $devShell = Join-Path $installation 'Common7\Tools\Launch-VsDevShell.ps1'
+        if (-not (Test-Path -LiteralPath $devShell)) {
+          throw "Launch-VsDevShell.ps1 is missing at $devShell"
+        }
+        & $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+        foreach ($tool in @('cl.exe', 'dumpbin.exe')) {
+          if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+            throw "Required MSVC tool is missing from PATH after activation: $tool"
+          }
+        }
+        foreach ($name in @('PATH', 'INCLUDE', 'LIB', 'LIBPATH')) {
+          "$name=$([Environment]::GetEnvironmentVariable($name))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        }
+        'CXX=cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append

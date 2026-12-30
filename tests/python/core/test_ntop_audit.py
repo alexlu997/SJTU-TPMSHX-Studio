@@ -486,6 +486,7 @@ def _remap_stl_x(src_stl: Path, dst_stl: Path, x_lo_new: float, x_hi_new: float)
     return dst_stl
 
 
+@pytest.mark.slow
 def test_r2_01_subvoxel_crossflow_slits_and_p2_tiny_self_intersection(tmp_path: Path):
     # P2 #3: 1e-4 mm scaled self-intersecting cube must still be caught!
     scale = 1e-4
@@ -687,6 +688,7 @@ def _mapped_voxel_grid_to_stl(
     return _write_binary_stl(path, tris)
 
 
+@pytest.mark.slow
 def test_r3_01_02_03_baffle_cap_protrusion_skin_slit_and_port_window_boundaries(tmp_path: Path):
     dom = [10.0, 10.0, 10.0]
     ports_cross = [
@@ -846,6 +848,7 @@ def _r6_cross_fixture() -> tuple[list[float], list[dict], list[float], list[floa
     return dom, ports_cross, xe5, ye5, ze5, m6, sa_main_18, sa_main_36, sb_grid_54
 
 
+@pytest.mark.slow
 def test_r4_01_02_wrong_side_microhole_same_port_blind_branch_and_micro_slit_baffle(tmp_path: Path):
     dom = [10.0, 10.0, 10.0]
     ports_cross = [
@@ -967,6 +970,7 @@ def test_r4_01_02_wrong_side_microhole_same_port_blind_branch_and_micro_slit_baf
         )
 
 
+@pytest.mark.slow
 def test_r6_01_uniform_narrow_blind_shifted_microslit_parallel_and_ring(tmp_path: Path):
     dom, ports_cross, xe5, ye5, ze5, m6, sa_main_18, sa_main_36, sb_grid_54 = _r6_cross_fixture()
     sb_one = np.array([[5.0, 5.0, 8.5]])
@@ -1096,6 +1100,7 @@ def test_r6_01_uniform_narrow_blind_shifted_microslit_parallel_and_ring(tmp_path
     assert r_dup5['surface_band']['total_sub_voxels'] >= 12 ** 3
 
 
+@pytest.mark.slow
 def test_r7_01_boundary_bevel_outward_boss_and_symmetric_parallel(tmp_path: Path):
     dom, ports_cross, xe5, ye5, ze5, m6, sa_main_18, sa_main_36, sb_grid_54 = _r6_cross_fixture()
     stl_r601 = _mapped_voxel_grid_to_stl(m6, xe5, ye5, ze5, tmp_path / 'r7_base_blind.stl')
@@ -1195,6 +1200,7 @@ def test_r7_01_boundary_bevel_outward_boss_and_symmetric_parallel(tmp_path: Path
         assert r7_ok['passed'] is True, f'R7-01 perturbed open control at step={step} failed: {r7_ok["reasons"]}'
 
 
+@pytest.mark.slow
 def test_r8_01_solid_boss_area_threshold_flip_and_engineering_scale(tmp_path: Path):
     dom, ports_cross, _xe5, _ye5, _ze5, _m6, sa_main_18, _sa36, sb_grid_54 = _r6_cross_fixture()
 

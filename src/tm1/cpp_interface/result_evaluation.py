@@ -1,4 +1,5 @@
 import json
+from typing import TYPE_CHECKING
 
 from . import _native_result as core, extensions
 from ._native_diagnostics import native_code, native_error
@@ -21,7 +22,10 @@ def _result_error(status, cause, message):
                         cause=cause)
 
 def query_result(result, query, declaration_dimension, raw_field_names, *, metric_spec=None, metrics=None):
-    module = extensions.load('result').module
+    if TYPE_CHECKING:
+        from . import _tm1_result as module
+    else:
+        module = extensions.load('result').module
     packed = _Evidence()
     try:
         tree = packed.pack(result, query, declaration_dimension, raw_field_names, module.saved_gate_names)

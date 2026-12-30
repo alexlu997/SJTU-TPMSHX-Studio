@@ -214,6 +214,7 @@ def test_unchanged_notebook_is_not_success(tmp_path, monkeypatch):
         bridge.execute_notebook(['unused'], tmp_path, 'example.ntop', hashlib.sha256(b'original').hexdigest())
 
 
+@pytest.mark.windows_only
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows file sharing and Authenticode')
 def test_pin_excludes_concurrent_replacement(tmp_path, monkeypatch):
     from tm1.applications.ntop import exe_trust

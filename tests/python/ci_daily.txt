@@ -12,6 +12,9 @@ tests/python/worker/test_protocol.py
 tests/python/worker/test_jobs.py
 tests/python/worker/test_thread_index.py
 tests/python/worker/test_p2a_case_config.py
+tests/python/worker/test_backend_performance.py
+tests/python/worker/test_ntop_build.py
+tests/python/worker/test_report_facts.py
 tests/python/worker/test_queries.py::test_hello_and_queries_match_the_owners
 tests/python/worker/test_p2c_history_store.py::test_single_writer_worker_lock_blocks_second_store
 tests/python/worker/test_p2c_history_store.py::test_batch_finds_exact_visible_and_hidden_entries

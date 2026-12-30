@@ -55,7 +55,10 @@ _BACKEND_PREFIXES = (
 )
 _BACKEND_EXACT = frozenset({
     'desktop/scripts/templates.py',
+    'desktop/scripts/run_worker_integration.py',
     'desktop/tests/test_engine.py',
+    'desktop/tests/study_flow.py',
+    'desktop/tests/ntop_build.py',
     'desktop/tests/verify_kit.py',
     'main.py',
     'pyproject.toml',
@@ -63,6 +66,7 @@ _BACKEND_EXACT = frozenset({
     'MANIFEST.in',
     'data-revision.txt',
     '.github/workflows/ci.yml',
+    '.github/workflows/native.yml',
 })
 
 _WORKER_EXTRA_PREFIXES = (
@@ -97,12 +101,44 @@ _RUST_PREFIXES = (
 _RUST_EXACT = frozenset({
     'desktop/scripts/make_icons.py',
     'desktop/scripts/templates.py',
+    'desktop/scripts/run_worker_integration.py',
     'desktop/tests/test_engine.py',
+    'desktop/tests/study_flow.py',
+    'desktop/tests/ntop_build.py',
     'desktop/tests/verify_kit.py',
     'desktop/package.json',
     'desktop/pnpm-lock.yaml',
     '.github/workflows/desktop.yml',
     '.github/workflows/ci.yml',
+    '.github/workflows/native.yml',
+})
+
+_INTEGRATION_PREFIXES = (
+    'desktop/src-tauri/',
+    'desktop/packaging/',
+    'desktop/fixtures/',
+    'desktop/tests/fixtures/',
+    'src/tm1/applications/protocol/',
+    'src/tm1/applications/worker/',
+    'src/tm1/applications/ntop/',
+    'tests/python/worker/fixtures/',
+    'native/',
+    'engineering/native_build/',
+    'engineering/scripts/',
+    'engineering/requirements/',
+    '.github/actions/',
+)
+_INTEGRATION_EXACT = frozenset({
+    'desktop/scripts/templates.py',
+    'desktop/scripts/run_worker_integration.py',
+    'desktop/tests/test_engine.py',
+    'desktop/tests/study_flow.py',
+    'desktop/tests/ntop_build.py',
+    'desktop/tests/verify_kit.py',
+    'desktop/tests/check_embedded.py',
+    '.github/workflows/ci.yml',
+    '.github/workflows/desktop.yml',
+    '.github/workflows/native.yml',
 })
 
 _NON_DOC_KNOWN_PREFIXES = (
@@ -131,6 +167,10 @@ def _is_frontend_test(path: str) -> bool:
     return path.startswith('desktop/tests/') and path.endswith('.mjs')
 
 
+def _is_desktop_python_test(path: str) -> bool:
+    return path.startswith('desktop/tests/') and path.endswith('.py')
+
+
 def classify_paths(paths: list[str] | None) -> dict[str, bool]:
     """Return CI lane flags for a list of changed repo-relative paths.
 
@@ -143,6 +183,7 @@ def classify_paths(paths: list[str] | None) -> dict[str, bool]:
             'frontend': True,
             'rust': True,
             'linux_postprocess': True,
+            'integration': True,
         }
 
     flags = {
@@ -151,6 +192,7 @@ def classify_paths(paths: list[str] | None) -> dict[str, bool]:
         'frontend': False,
         'rust': False,
         'linux_postprocess': False,
+        'integration': False,
     }
     for raw in paths:
         path = raw.strip().replace('\\', '/')
@@ -170,23 +212,34 @@ def classify_paths(paths: list[str] | None) -> dict[str, bool]:
         if path in _RUST_EXACT or path.startswith(_RUST_PREFIXES):
             flags['rust'] = True
             matched = True
+        if path in _INTEGRATION_EXACT or path.startswith(_INTEGRATION_PREFIXES) or _is_desktop_python_test(path):
+            flags['integration'] = True
+            flags['backend'] = True
+            flags['rust'] = True
+            if path.startswith('.github/actions/'):
+                flags['linux_postprocess'] = True
+                flags['frontend'] = True
+            matched = True
         if not matched:
             if path in _NON_DOC_KNOWN_EXACT or path.startswith(_NON_DOC_KNOWN_PREFIXES):
-                if path.startswith('.github/workflows/'):
+                if path.startswith('.github/workflows/') or path.startswith('.github/actions/'):
                     flags['backend'] = True
                     flags['linux_postprocess'] = True
                     flags['frontend'] = True
                     flags['rust'] = True
+                    flags['integration'] = True
                 elif path.startswith('desktop/tests/'):
                     flags['backend'] = True
                     flags['linux_postprocess'] = True
                     flags['rust'] = True
+                    flags['integration'] = True
             else:
                 # Fail closed on unrecognized paths so new directories are never silently skipped.
                 flags['backend'] = True
                 flags['linux_postprocess'] = True
                 flags['frontend'] = True
                 flags['rust'] = True
+                flags['integration'] = True
     return flags
 
 

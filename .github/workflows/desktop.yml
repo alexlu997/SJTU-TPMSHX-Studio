@@ -7,6 +7,14 @@ on:
         description: Run Rust format, tests, and portable feature check
         type: boolean
         default: true
+      run_integration:
+        description: Run real-worker Rust ignored tests and desktop Python integration suite
+        type: boolean
+        default: false
+      native_artifact:
+        description: Workflow artifact name providing native/lib/windows-x64 for integration tests
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       run_rust:
@@ -19,13 +27,19 @@ permissions:
 
 jobs:
   desktop:
-    name: ${{ inputs.run_rust && 'desktop (frontend + rust)' || 'desktop (frontend only)' }}
+    name: ${{ inputs.run_integration && 'desktop (frontend + rust + integration)' || (inputs.run_rust && 'desktop (frontend + rust)' || 'desktop (frontend only)') }}
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: ${{ inputs.run_integration && 60 || 25 }}
     defaults:
       run:
         working-directory: desktop
     steps:
+      - name: Validate integration inputs
+        if: ${{ inputs.run_integration }}
+        shell: pwsh
+        run: |
+          if ('${{ inputs.run_rust }}' -ne 'true') { throw 'run_integration requires run_rust=true' }
+          if (-not '${{ inputs.native_artifact }}'.Trim()) { throw 'run_integration requires a non-empty native_artifact' }
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
@@ -41,11 +55,13 @@ jobs:
         run: pnpm run build
       - name: Run Node tests
         run: node --test tests/*.test.mjs
-      - name: Set up Python for icon generation
+      - name: Set up Python for icon generation and integration tests
         if: ${{ inputs.run_rust }}
         uses: actions/setup-python@v7
         with:
           python-version: '3.13'
+          cache: pip
+          cache-dependency-path: engineering/requirements/base.txt
       - name: Generate desktop icons
         if: ${{ inputs.run_rust }}
         run: python scripts/make_icons.py
@@ -79,6 +95,66 @@ jobs:
         if: ${{ inputs.run_rust }}
         working-directory: desktop/src-tauri
         run: cargo check --locked --features portable
+      - name: Activate MSVC for strict native verification
+        if: ${{ inputs.run_integration }}
+        uses: ./.github/actions/setup-msvc
+      - name: Download published Windows native libraries
+        if: ${{ inputs.run_integration }}
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ inputs.native_artifact }}
+          path: native/lib/windows-x64/
+      - name: Install locked Python environment for desktop integration
+        if: ${{ inputs.run_integration }}
+        working-directory: .
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/tm1-desktop-int"
+          CI_PY="$RUNNER_TEMP/tm1-desktop-int/Scripts/python.exe"
+          echo "$CI_PY" > .venv-path
+          echo "CI_PYTHON=$CI_PY" >> "$GITHUB_ENV"
+          "$CI_PY" -m pip install --disable-pip-version-check --no-compile -r engineering/requirements/base.txt
+          "$CI_PY" -m tm1.dev_tools.check_locked_environment engineering/requirements/base.txt
+          "$CI_PY" -m pip check
+      - name: Verify downloaded native libraries strictly
+        if: ${{ inputs.run_integration }}
+        working-directory: .
+        shell: bash
+        run: |
+          "$CI_PYTHON" engineering/scripts/build_native_dependencies.py verify-published --strict
+      - name: Run isolated Rust real-worker integration tests
+        if: ${{ inputs.run_integration }}
+        working-directory: .
+        shell: pwsh
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          $env:TM1_ROOT = (Get-Location).Path
+          $env:TM1_PYTHON = $env:CI_PYTHON
+          $env:TM1_NATIVE_DIR = (Resolve-Path -LiteralPath 'native/lib/windows-x64').Path
+          $env:TM1_SOURCE_REVISION = (git rev-parse HEAD).Trim()
+          & $env:CI_PYTHON -X utf8 -B desktop/scripts/run_worker_integration.py
+      - name: Run desktop Python integration suite
+        if: ${{ inputs.run_integration }}
+        working-directory: .
+        shell: pwsh
+        env:
+          PYTHONHASHSEED: '0'
+          PYTHONUTF8: '1'
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          $root = (Get-Location).Path
+          $env:PYTHONPATH = "$root;$root\src"
+          $env:TM1_ROOT = $root
+          $env:TM1_PYTHON = $env:CI_PYTHON
+          $env:TM1_NATIVE_DIR = (Resolve-Path -LiteralPath 'native/lib/windows-x64').Path
+          $env:TM1_SOURCE_REVISION = (git rev-parse HEAD).Trim()
+          $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
+          $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
+          & $env:CI_PYTHON -X utf8 -B -m pytest -q -rs --timeout=600 --junitxml=desktop_py.xml desktop/tests/test_engine.py desktop/tests/study_flow.py desktop/tests/ntop_build.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:CI_PYTHON -X utf8 -B engineering/scripts/ci_classify.py check-junit desktop_py.xml --min-tests 24 --allow-skipped 0
       - name: Lint desktop Python scripts (manual dispatch)
         if: ${{ inputs.run_rust && github.event_name == 'workflow_dispatch' }}
         working-directory: .
