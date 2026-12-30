@@ -297,3 +297,146 @@ def test_cli_rejects_misplaced_strict_and_invalid_expect_commit() -> None:
     )
     assert bad_comp.returncode == 2
     assert "solver" in bad_comp.stderr
+
+
+def test_verify_sources_requires_lu_correction_and_dual_sha_on_solver_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "cache"
+    src = cache / "src/superlu-mini"
+    (src / "SRC").mkdir(parents=True)
+    target = src / "SRC/dpivotL.c"
+    target.write_bytes(b"int pivot(void) { return 1; }\n")
+
+    git_env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e.invalid",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e.invalid"}
+
+    def _git(*args: str) -> str:
+        res = subprocess.run(
+            ["git", *args], cwd=src, env=git_env, capture_output=True, text=True, check=True,
+        )
+        return res.stdout
+
+    _git("init")
+    _git("config", "core.autocrlf", "false")
+    _git("add", "SRC/dpivotL.c")
+    _git("commit", "-m", "pristine")
+    commit = _git("rev-parse", "HEAD").strip()
+
+    patch_bytes = (
+        "diff --git a/p1/p2/p3/p4/p5/SRC/dpivotL.c b/p1/p2/p3/p4/p5/SRC/dpivotL.c\n"
+        "--- a/p1/p2/p3/p4/p5/SRC/dpivotL.c\n"
+        "+++ b/p1/p2/p3/p4/p5/SRC/dpivotL.c\n"
+        "@@ -1 +1 @@\n"
+        "-int pivot(void) { return 1; }\n"
+        "+int pivot(void) { return 2; }\n"
+    ).encode("utf-8")
+    readme_bytes = b"SciPy SuperLU patch README\n"
+    patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+    readme_sha = hashlib.sha256(readme_bytes).hexdigest()
+
+    fake_lock = {
+        "cmake": bnd.LOCK["cmake"],
+        "sources": {
+            "superlu": {
+                **bnd.LOCK["sources"]["superlu"],
+                "directory": "superlu-mini",
+                "commit": commit,
+                "scipy-patch-files": ["SRC/dpivotL.c"],
+                "scipy-patch-sha256": patch_sha,
+                "scipy-readme-sha256": readme_sha,
+            }
+        },
+    }
+    monkeypatch.setattr(bnd, "LOCK", fake_lock)
+
+    patch_path = bnd.scipy_patch(cache)
+    readme_path = bnd.scipy_readme(cache)
+    patch_path.parent.mkdir(parents=True, exist_ok=True)
+    patch_path.write_bytes(b"bad")
+    readme_path.write_bytes(b"bad")
+
+    # Fetch-mode verification still permits a pristine upstream tree before patching.
+    bnd.verify_sources(cache, require_lu_correction=False)
+
+    # Strict solver verification rejects pristine unpatched tree with tampered downloads.
+    with pytest.raises(RuntimeError, match=f"expected {patch_sha}"):
+        bnd.verify_sources(cache, require_lu_correction=True)
+
+    # Even with valid downloads, pristine unpatched tree must fail require_lu_correction=True.
+    patch_path.write_bytes(patch_bytes)
+    readme_path.write_bytes(readme_bytes)
+    with pytest.raises(RuntimeError, match="Command failed"):
+        bnd.verify_sources(cache, require_lu_correction=True)
+
+    # Missing either download must fail require_lu_correction=True.
+    readme_path.unlink()
+    with pytest.raises(RuntimeError, match="Missing locked SciPy SuperLU README"):
+        bnd.verify_sources(cache, require_lu_correction=True)
+    readme_path.write_bytes(readme_bytes)
+    patch_path.unlink()
+    with pytest.raises(RuntimeError, match="Missing locked SciPy SuperLU patch"):
+        bnd.verify_sources(cache, require_lu_correction=True)
+
+    # Applying the locked patch makes require_lu_correction=True pass.
+    patch_path.write_bytes(patch_bytes)
+    bnd.apply_lu_patch(cache)
+    bnd.verify_sources(cache, require_lu_correction=True)
+
+    # Tampering either download on a patched tree fails require_lu_correction=True.
+    readme_path.write_bytes(readme_bytes + b"x")
+    with pytest.raises(RuntimeError, match=f"expected {readme_sha}"):
+        bnd.verify_sources(cache, require_lu_correction=True)
+    readme_path.write_bytes(readme_bytes)
+    patch_path.write_bytes(patch_bytes + b"x")
+    with pytest.raises(RuntimeError, match=f"expected {patch_sha}"):
+        bnd.verify_sources(cache, require_lu_correction=True)
+
+    # Confirm verify() wires require_lu_correction=True for solver/pilot/all, False for preparation.
+    recorded: list[tuple[str, dict[str, object]]] = []
+
+    class _StopAfterSources(Exception):
+        pass
+
+    def _spy_verify_sources(c: Path, **kw: object) -> None:
+        recorded.append((str(c), dict(kw)))
+        raise _StopAfterSources()
+
+    monkeypatch.setattr(bnd, "verify_sources", _spy_verify_sources)
+    for comp, exp_kw in (
+        ("solver", {"require_lu_correction": True}),
+        ("pilot", {"require_lu_correction": True}),
+        ("all", {"require_lu_correction": True}),
+        ("preparation", {"models_only": True}),
+    ):
+        recorded.clear()
+        with pytest.raises(_StopAfterSources):
+            bnd.verify(cache, "windows-x64", comp)
+        assert recorded == [(str(cache), exp_kw)]
+
+
+def test_verify_published_strict_json_rejects_nan_and_infinity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bnd, "verify_model_exports", lambda *args, **kwargs: None)
+    log = tmp_path / "verify.log"
+    digest = hashlib.sha256(b"x").hexdigest()
+
+    # Valid extra metadata fields remain accepted.
+    raw_ok = (
+        '{"component":"solver","platform":"windows-x64",'
+        f'"source_commit":"{COMMIT_A}","source_changes":[],"sha256":"{digest}",'
+        '"extra":{"ok":1,"tags":["a"]}}\n'
+    )
+    _write_published_pair(tmp_path, "solver", payload=b"x", raw_record_text=raw_ok)
+    bnd.verify_published(tmp_path, "windows-x64", "solver", log, strict=True, expect_commit=COMMIT_A)
+
+    # Non-standard JSON constants (top-level and nested) are rejected.
+    for bad_fragment in ('"junk":NaN', '"junk":Infinity', '"junk":-Infinity', '"nested":[1,{"v":NaN}]'):
+        raw_bad = (
+            '{"component":"solver","platform":"windows-x64",'
+            f'"source_commit":"{COMMIT_A}","source_changes":[],"sha256":"{digest}",{bad_fragment}}}\n'
+        )
+        _write_published_pair(tmp_path, "solver", payload=b"x", raw_record_text=raw_bad)
+        with pytest.raises(RuntimeError, match="solver"):
+            bnd.verify_published(tmp_path, "windows-x64", "solver", log, strict=True)

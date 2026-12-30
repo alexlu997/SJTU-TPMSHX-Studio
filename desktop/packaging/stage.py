@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import zipfile
@@ -218,25 +219,70 @@ print(json.dumps(actual))
     return records
 
 
-def _crate_license_files(crate_dir: Path, license_file: str | None) -> list[Path]:
+def _validated_crate_file(root: Path, candidate: Path, *, label: str) -> Path:
+    info = candidate.lstat()
+    if getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400):
+        raise ValueError(f'Unsafe reparse point in crate {root.name}: {label}')
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f'Non-regular license file in crate {root.name}: {label}')
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f'Unsafe license path outside {root.name}: {label}')
+    return resolved
+
+
+def _crate_license_files(crate_dir: Path, license_file: str | None) -> tuple[list[Path], list[Path]]:
     root = crate_dir.resolve()
-    found: list[Path] = []
+    license_texts: list[Path] = []
+    notices: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(target: list[Path], path: Path, label: str) -> None:
+        resolved = _validated_crate_file(root, path, label=label)
+        if resolved not in seen and resolved.read_bytes().strip():
+            seen.add(resolved)
+            target.append(resolved)
+
     if license_file:
-        candidate = (root / license_file).resolve()
-        if not candidate.is_relative_to(root):
-            raise ValueError(f'Unsafe license_file path outside {crate_dir.name}: {license_file}')
-        if candidate.is_file() and candidate.read_bytes().strip():
-            found.append(candidate)
-    if not found:
+        candidate = root / license_file
+        if not candidate.resolve().is_relative_to(root):
+            raise ValueError(f'Unsafe license_file path outside {root.name}: {license_file}')
+        if candidate.exists() or candidate.is_symlink():
+            _add(license_texts, candidate, license_file)
+    if not license_texts:
+        reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
         for entry in sorted(root.iterdir()):
-            if entry.is_file() and entry.name.lower().startswith(('license', 'licence', 'copying', 'notice')):
-                if entry.read_bytes().strip():
-                    found.append(entry)
-            elif entry.is_dir() and entry.name.lower() in {'licenses', 'licences'}:
-                for child in sorted(entry.rglob('*')):
-                    if child.is_file() and child.read_bytes().strip():
-                        found.append(child)
-    return found
+            low = entry.name.lower()
+            info = entry.lstat()
+            is_reparse = bool(getattr(info, 'st_file_attributes', 0) & reparse_flag) or stat.S_ISLNK(info.st_mode)
+            if low in {'licenses', 'licences'}:
+                if is_reparse:
+                    raise ValueError(f'Unsafe reparse directory in crate {root.name}: {entry.name}')
+                if stat.S_ISDIR(info.st_mode):
+                    for child in sorted(entry.rglob('*')):
+                        cinfo = child.lstat()
+                        if (getattr(cinfo, 'st_file_attributes', 0) & reparse_flag) or stat.S_ISLNK(cinfo.st_mode):
+                            raise ValueError(
+                                f'Unsafe reparse point in crate {root.name}: {child.relative_to(root).as_posix()}'
+                            )
+                        if not stat.S_ISDIR(cinfo.st_mode):
+                            _add(license_texts, child, child.relative_to(root).as_posix())
+                else:
+                    _add(license_texts, entry, entry.name)
+            elif low.startswith(('license', 'licence', 'copying')):
+                if is_reparse or not stat.S_ISDIR(info.st_mode):
+                    _add(license_texts, entry, entry.name)
+    # Always collect non-empty NOTICE* files alongside explicit, discovered, or supplemented license texts.
+    # A NOTICE file alone never substitutes for a missing license text.
+    for entry in sorted(root.iterdir()):
+        if entry.name.lower().startswith('notice'):
+            info = entry.lstat()
+            is_reparse = bool(
+                getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+            ) or stat.S_ISLNK(info.st_mode)
+            if is_reparse or not stat.S_ISDIR(info.st_mode):
+                _add(notices, entry, entry.name)
+    return license_texts, notices
 
 
 def collect_rust_licenses(
@@ -312,11 +358,11 @@ def collect_rust_licenses(
         seen_slugs[(name, version)] = count + 1
         slug = f'{name}-{version}' if count == 0 else f'{name}-{version}-{count}'
         crate_dir = Path(pkg['manifest_path']).resolve().parent
-        files = _crate_license_files(crate_dir, pkg.get('license_file'))
+        license_texts, notices = _crate_license_files(crate_dir, pkg.get('license_file'))
         entry_archived: list[str] = []
         supplemented = False
-        if files:
-            for src in files:
+        if license_texts:
+            for src in (*license_texts, *notices):
                 rel = src.relative_to(crate_dir).as_posix()
                 dest = f'rust/{slug}/{rel}'
                 archived_files.append((src, dest))
@@ -337,6 +383,11 @@ def collect_rust_licenses(
             dest = f'rust/{slug}/{supp_path.name}'
             archived_files.append((supp_path, dest))
             entry_archived.append(dest)
+            for src in notices:
+                rel = src.relative_to(crate_dir).as_posix()
+                n_dest = f'rust/{slug}/{rel}'
+                archived_files.append((src, n_dest))
+                entry_archived.append(n_dest)
             used_supplements.add(key)
             supplemented = True
         index_rows.append({

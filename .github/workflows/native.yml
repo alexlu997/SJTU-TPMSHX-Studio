@@ -184,6 +184,8 @@ jobs:
       - name: Install locked Python environment and run slow suite (excluding 500k HEOS cases)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m venv "$env:RUNNER_TEMP\tm1-slow"
           $py = "$env:RUNNER_TEMP\tm1-slow\Scripts\python.exe"
           Set-Content -LiteralPath .venv-path -Value $py -Encoding ascii
@@ -193,7 +195,6 @@ jobs:
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
           & $py -m pytest --timeout=1200 -m "slow and not bo" --ignore=tests/python/worker/test_3d_exact_heos_resume.py -q -rs --durations=20 --junitxml=slow.xml tests/python
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $py engineering/scripts/ci_classify.py check-junit slow.xml --min-tests 30 --allow-skipped 0
 
   windows-py312-compat:
@@ -224,12 +225,13 @@ jobs:
       - name: Install dependencies and run daily core suite on Python 3.12
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --disable-pip-version-check --no-compile -r engineering/requirements/base.txt
           python -m pip check
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
           python -m pytest -n 2 --dist loadscope --timeout=180 -m "not slow and not bo" -q -rs --junitxml=py312.xml '@tests/python/ci_daily.txt'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python engineering/scripts/ci_classify.py check-junit py312.xml --min-tests 1790 --allow-skipped 0
 
   windows-bo:
@@ -260,6 +262,8 @@ jobs:
       - name: Install BO environment and run BoTorch tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m venv "$env:RUNNER_TEMP\tm1-bo"
           $py = "$env:RUNNER_TEMP\tm1-bo\Scripts\python.exe"
           & $py -m pip install --disable-pip-version-check --no-compile -r engineering/requirements/bo-windows.txt
@@ -267,7 +271,6 @@ jobs:
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
           & $py -m pytest -m bo -q -rs --junitxml=bo.xml tests/python
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $py engineering/scripts/ci_classify.py check-junit bo.xml --min-tests 7 --allow-skipped 0
 
   macos-opt-in:

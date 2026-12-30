@@ -560,7 +560,7 @@ def collect_manifest(directory):
 
 
 def execute_notebook(argv, job_dir, template_name, template_sha256, *, save_notebook=True,
-                     timeout_s=DEFAULT_TIMEOUT_S, cancel=None):
+                     timeout_s=DEFAULT_TIMEOUT_S, cancel=None, before_launch=None, after_launch=None):
     """Run a private snapshot. The input document and output directory must be fresh."""
     checkpoint(cancel)
     outputs = job_dir / 'outputs'
@@ -576,8 +576,12 @@ def execute_notebook(argv, job_dir, template_name, template_sha256, *, save_note
     cmd = [*argv, '-v', '2', '-j', job_dir / 'input.json', '-o', outputs / 'output.json']
     if save_notebook:
         cmd.append('-s')
+    if before_launch is not None:
+        before_launch()
     code, out, err = _run_process([*cmd, notebook], job_dir, timeout_s=timeout_s, cancel=cancel)
     checkpoint(cancel)
+    if after_launch is not None:
+        after_launch()
     if not code and save_notebook and (
             not _ordinary(notebook) or not notebook.stat().st_size or _sha256_file(notebook) == template_sha256):
         raise ValueError('output_invalid')
@@ -643,30 +647,176 @@ class SchemaBusy(RuntimeError):
     pass
 
 
+class EngineUnavailable(RuntimeError):
+    pass
+
+
+class _EngineIdentityError(RuntimeError):
+    pass
+
+
 _JOB_ID = re.compile(r'[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}')
 _SCHEMA_CACHE_MAX_ENTRIES = 32
 _SCHEMA_CACHE_MAX_BYTES = 4 << 20
+_WARMUP_BACKOFF_S = (1.0, 2.0, 5.0)
 
 
-def _file_identity_tuple(path: Path) -> tuple[str, tuple[int, int, int, int], str] | None:
+class _FILETIME(ct.Structure):
+    _fields_ = [('dwLowDateTime', ct.c_uint32), ('dwHighDateTime', ct.c_uint32)]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ct.Structure):
+    _fields_ = [
+        ('dwFileAttributes', ct.c_uint32),
+        ('ftCreationTime', _FILETIME),
+        ('ftLastAccessTime', _FILETIME),
+        ('ftLastWriteTime', _FILETIME),
+        ('dwVolumeSerialNumber', ct.c_uint32),
+        ('nFileSizeHigh', ct.c_uint32),
+        ('nFileSizeLow', ct.c_uint32),
+        ('nNumberOfLinks', ct.c_uint32),
+        ('nFileIndexHigh', ct.c_uint32),
+        ('nFileIndexLow', ct.c_uint32),
+    ]
+
+
+def _win_pin_and_identify_file(path: Path, stack: ExitStack) -> tuple[str, tuple[int, int, int, int], str]:
+    kernel = ct.WinDLL('kernel32')
+    create = kernel.CreateFileW
+    create.restype = ct.c_void_p
+    create.argtypes = [ct.c_wchar_p, ct.c_uint32, ct.c_uint32, ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.c_void_p]
+    close = kernel.CloseHandle
+    close.restype = ct.c_uint32
+    close.argtypes = [ct.c_void_p]
+    get_info = kernel.GetFileInformationByHandle
+    get_info.restype = ct.c_uint32
+    get_info.argtypes = [ct.c_void_p, ct.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    get_final = kernel.GetFinalPathNameByHandleW
+    get_final.restype = ct.c_uint32
+    get_final.argtypes = [ct.c_void_p, ct.c_wchar_p, ct.c_uint32, ct.c_uint32]
+    read_file = kernel.ReadFile
+    read_file.restype = ct.c_uint32
+    read_file.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.POINTER(ct.c_uint32), ct.c_void_p]
+
+    # Hold a non-inheritable FILE_SHARE_READ handle (excludes write, delete, rename/replace).
+    handle = create(str(path), 0x80000000, 0x00000001, None, 3, 0x00200000, None)
+    if not handle or handle == ct.c_void_p(-1).value:
+        raise _EngineIdentityError('engine_unverifiable')
+    stack.callback(close, handle)
+
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not get_info(handle, ct.byref(info)):
+        raise _EngineIdentityError('engine_unverifiable')
+    if (info.dwFileAttributes & (0x10 | 0x400)) or info.nNumberOfLinks != 1:
+        raise _EngineIdentityError('engine_unverifiable')
+
+    name_buf = ct.create_unicode_buffer(32768)
+    nchars = get_final(handle, name_buf, len(name_buf), 0)
+    if not (0 < nchars < len(name_buf)):
+        raise _EngineIdentityError('engine_unverifiable')
+
+    expected_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+    hasher = hashlib.sha256()
+    chunk_buf = ct.create_string_buffer(1 << 20)
+    nread = ct.c_uint32(0)
+    total = 0
+    while True:
+        if not read_file(handle, chunk_buf, len(chunk_buf), ct.byref(nread), None):
+            raise _EngineIdentityError('engine_unverifiable')
+        if nread.value == 0:
+            break
+        hasher.update(memoryview(chunk_buf)[:nread.value])
+        total += nread.value
+    if total != expected_size:
+        raise _EngineIdentityError('engine_unverifiable')
+
+    file_index = (info.nFileIndexHigh << 32) | info.nFileIndexLow
+    mtime_ft = (info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime
+    return (name_buf.value, (info.dwVolumeSerialNumber, file_index, expected_size, mtime_ft), hasher.hexdigest())
+
+
+def _posix_pin_and_identify_file(path: Path, stack: ExitStack, *, follow_symlink: bool = False) -> tuple[str, tuple[int, int, int, int], str]:
+    target = path.resolve() if follow_symlink else path
+    flags = os.O_RDONLY | (0 if follow_symlink else getattr(os, 'O_NOFOLLOW', 0))
     try:
-        if not _ordinary(path):
-            return None
-        st = path.stat()
-        return (str(path.resolve()), (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), _sha256_file(path))
+        fd = os.open(target, flags)
     except OSError:
+        raise _EngineIdentityError('engine_unverifiable') from None
+    stack.callback(os.close, fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise _EngineIdentityError('engine_unverifiable')
+        hasher = hashlib.sha256()
+        total = 0
+        while chunk := os.read(fd, 1 << 20):
+            total += len(chunk)
+            hasher.update(chunk)
+        if total != st.st_size:
+            raise _EngineIdentityError('engine_unverifiable')
+        return (str(target.resolve()), (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), hasher.hexdigest())
+    except OSError:
+        raise _EngineIdentityError('engine_unverifiable') from None
+
+
+def _is_existing_fs_entry(arg: str) -> bool:
+    if not arg:
+        return False
+    try:
+        Path(arg).lstat()
+        return True
+    except OSError:
+        return False
+
+
+@contextmanager
+def _pin_engine_files(ntopcl_exe: str, extra_args: list[str]):
+    """Pin the executable and all file-like extra arguments and yield their verified identity."""
+    resolved_exe = shutil.which(ntopcl_exe) or ntopcl_exe
+    exe_path = Path(resolved_exe)
+    with ExitStack() as stack:
+        if sys.platform == 'win32':
+            exe_id = _win_pin_and_identify_file(exe_path, stack)
+        else:
+            exe_id = _posix_pin_and_identify_file(exe_path, stack, follow_symlink=True)
+        arg_ids = []
+        for arg in extra_args:
+            if _is_existing_fs_entry(arg):
+                arg_path = Path(arg)
+                if sys.platform == 'win32':
+                    fid = _win_pin_and_identify_file(arg_path, stack)
+                else:
+                    fid = _posix_pin_and_identify_file(arg_path, stack, follow_symlink=False)
+                arg_ids.append(('file', str(arg), fid))
+            else:
+                arg_ids.append(('arg', str(arg)))
+        yield (exe_id, tuple(arg_ids))
+
+
+def _probe_engine_identity(ntopcl_exe: str, extra_args: list[str]) -> tuple | None:
+    try:
+        with _pin_engine_files(ntopcl_exe, extra_args) as identity:
+            return identity
+    except (_EngineIdentityError, OSError):
         return None
 
 
-def _engine_identity(ntopcl_exe: str, extra_args: list[str]) -> tuple:
-    resolved_exe = shutil.which(ntopcl_exe) or ntopcl_exe
-    exe_path = Path(resolved_exe)
-    exe_id = _file_identity_tuple(exe_path) if exe_path.is_file() else ('missing', str(resolved_exe))
-    arg_ids = []
-    for arg in extra_args:
-        arg_path = Path(arg)
-        arg_ids.append((str(arg), _file_identity_tuple(arg_path) if arg_path.is_file() else None))
-    return (exe_id, tuple(arg_ids))
+def _valid_schema_payload(result: dict[str, Any]) -> bool:
+    in_tpl = result.get('input_template')
+    out_tpl = result.get('output_template')
+    if not isinstance(in_tpl, dict) or not isinstance(in_tpl.get('inputs'), list):
+        return False
+    for entry in in_tpl['inputs']:
+        if not isinstance(entry, dict) or not isinstance(entry.get('name'), str) or not entry['name'].strip():
+            return False
+    if isinstance(out_tpl, dict):
+        outputs = out_tpl.get('outputs')
+        if not isinstance(outputs, list):
+            return False
+        return all(isinstance(item, dict) for item in outputs)
+    if isinstance(out_tpl, list):
+        return all(isinstance(item, dict) for item in out_tpl)
+    return False
 
 
 class BridgeRuntime:
@@ -698,6 +848,9 @@ class BridgeRuntime:
         self._ntop_lock = threading.Lock()
         self._health_lock = threading.Lock()
         self._schema_lock = threading.Lock()
+        self._probes_cv = threading.Condition(self._schema_lock)
+        self._closed = threading.Event()
+        self._active_probes = 0
         self._jobs: dict[str, JobRecord] = {}
         self._order: list[str] = []
         self._queue: queue.Queue[str | None] = queue.Queue()
@@ -705,6 +858,8 @@ class BridgeRuntime:
         self._engine_generation = 0
         self._pinned_engine_identity: tuple | None = None
         self._engine_invalidated = False
+        self._warmup_failures = 0
+        self._next_warmup_at = 0.0
         self._schema_cache: OrderedDict[str, tuple[tuple, bytes]] = OrderedDict()
         self._schema_cache_bytes = 0
         self._health_snapshot: dict[str, Any] = {
@@ -714,7 +869,7 @@ class BridgeRuntime:
             'queue_depth': 0,
             'jobs': {'queued': 0, 'running': 0, 'completed': 0, 'failed': 0, 'cancelled': 0},
         }
-        self._warmup_engine_version()
+        self._warmup_engine_version(initial=True)
         self._worker = threading.Thread(target=self._run_loop, name='ntop-bridge-worker', daemon=True)
         self._worker.start()
 
@@ -730,28 +885,76 @@ class BridgeRuntime:
             return 0
         return count
 
-    def _warmup_engine_version(self) -> None:
-        identity = _engine_identity(self.ntopcl_exe, self.extra_ntop_args)
+    def _warmup_engine_version(self, *, initial: bool = False, cancel=None) -> bool:
+        def _cancelled() -> bool:
+            return self._closed.is_set() or (bool(cancel()) if cancel else False)
+
+        if _cancelled():
+            return False
+        if not initial:
+            with self._probes_cv:
+                if self._closed.is_set():
+                    return False
+                self._active_probes += 1
         try:
-            with self._ntop_lock:
-                self._set_engine_busy(True)
+            if initial:
+                if not self._ntop_lock.acquire(blocking=True):
+                    return False
+            else:
+                if self._has_queued_or_running_jobs() or not self._ntop_lock.acquire(blocking=False):
+                    return False
+            self._set_engine_busy(True)
+            try:
+                with self._schema_lock:
+                    if self._engine_invalidated or self._closed.is_set():
+                        return False
+                    if self._pinned_engine_identity is not None and self._engine_generation >= 1:
+                        return True
                 try:
-                    version = engine_version([self.ntopcl_exe, *self.extra_ntop_args], self.work_dir)
-                finally:
-                    self._set_engine_busy(False)
-        except (OSError, RuntimeError, ValueError):
-            version = 'unavailable'
-        post_identity = _engine_identity(self.ntopcl_exe, self.extra_ntop_args)
-        if version and version != 'unavailable' and post_identity == identity:
-            with self._schema_lock:
-                self._pinned_engine_identity = identity
-                self._engine_generation = 1
-                self._engine_invalidated = False
-            with self._health_lock:
-                self._health_snapshot = {**self._health_snapshot, 'ntopcl_version': version}
-        else:
-            with self._health_lock:
-                self._health_snapshot = {**self._health_snapshot, 'ntopcl_version': 'unavailable'}
+                    with _pin_engine_files(self.ntopcl_exe, self.extra_ntop_args) as pre_id:
+                        version = engine_version(
+                            [self.ntopcl_exe, *self.extra_ntop_args],
+                            self.work_dir,
+                            cancel=_cancelled,
+                        )
+                        post_id = _probe_engine_identity(self.ntopcl_exe, self.extra_ntop_args)
+                except (_EngineIdentityError, OSError, RuntimeError, ValueError, Cancelled):
+                    version = 'unavailable'
+                    pre_id = None
+                    post_id = None
+                if (
+                    version
+                    and version != 'unavailable'
+                    and pre_id is not None
+                    and post_id == pre_id
+                    and not _cancelled()
+                ):
+                    with self._schema_lock:
+                        if self._engine_invalidated or self._closed.is_set():
+                            return False
+                        self._pinned_engine_identity = post_id
+                        self._engine_generation = max(1, self._engine_generation + 1)
+                        self._warmup_failures = 0
+                        self._next_warmup_at = 0.0
+                    with self._health_lock:
+                        self._health_snapshot = {**self._health_snapshot, 'ntopcl_version': version}
+                    return True
+                with self._schema_lock:
+                    if not initial:
+                        delay = _WARMUP_BACKOFF_S[min(self._warmup_failures, len(_WARMUP_BACKOFF_S) - 1)]
+                        self._warmup_failures += 1
+                        self._next_warmup_at = time.monotonic() + delay
+                with self._health_lock:
+                    self._health_snapshot = {**self._health_snapshot, 'ntopcl_version': 'unavailable'}
+                return False
+            finally:
+                self._set_engine_busy(False)
+                self._ntop_lock.release()
+        finally:
+            if not initial:
+                with self._probes_cv:
+                    self._active_probes -= 1
+                    self._probes_cv.notify_all()
 
     def _set_engine_busy(self, busy: bool) -> None:
         with self._health_lock:
@@ -793,58 +996,80 @@ class BridgeRuntime:
         with self._health_lock:
             self._health_snapshot = {**self._health_snapshot, 'ntopcl_version': 'unavailable'}
 
-    def _assert_engine_not_replaced(self) -> None:
-        live_id = _engine_identity(self.ntopcl_exe, self.extra_ntop_args)
+    def _require_pinned_identity(self, live_id: tuple | None) -> tuple[int, tuple]:
         with self._schema_lock:
-            if self._engine_invalidated:
-                raise RuntimeError('engine_replaced')
-            pinned = self._pinned_engine_identity
-        if pinned is not None and live_id != pinned:
-            self._invalidate_engine()
-            raise RuntimeError('engine_replaced')
-
-    def _verify_engine_identity(self, *, allow_warmup: bool = True) -> tuple[int, tuple]:
-        live_id = _engine_identity(self.ntopcl_exe, self.extra_ntop_args)
-        with self._schema_lock:
+            if self._closed.is_set():
+                raise RuntimeError('runtime_closed')
             if self._engine_invalidated:
                 raise RuntimeError('engine_replaced')
             pinned = self._pinned_engine_identity
             gen = self._engine_generation
-        if pinned is not None:
-            if live_id != pinned:
+        if pinned is None or gen < 1:
+            raise EngineUnavailable('engine_unavailable')
+        if live_id is None or live_id != pinned:
+            self._invalidate_engine()
+            raise RuntimeError('engine_replaced')
+        return gen, pinned
+
+    @contextmanager
+    def _pinned_engine_context(self):
+        with self._schema_lock:
+            if self._closed.is_set():
+                raise RuntimeError('runtime_closed')
+            if self._engine_invalidated:
+                raise RuntimeError('engine_replaced')
+            pinned = self._pinned_engine_identity
+            gen = self._engine_generation
+        if pinned is None or gen < 1:
+            raise EngineUnavailable('engine_unavailable')
+        try:
+            with _pin_engine_files(self.ntopcl_exe, self.extra_ntop_args) as live_id:
+                if live_id != pinned:
+                    self._invalidate_engine()
+                    raise RuntimeError('engine_replaced')
+                yield gen, pinned
+        except _EngineIdentityError:
+            self._invalidate_engine()
+            raise RuntimeError('engine_replaced') from None
+
+    def _recheck_pinned_engine(self, expected_gen: int, expected_id: tuple) -> None:
+        live_id = _probe_engine_identity(self.ntopcl_exe, self.extra_ntop_args)
+        gen, pinned = self._require_pinned_identity(live_id)
+        if gen != expected_gen or pinned != expected_id:
+            self._invalidate_engine()
+            raise RuntimeError('engine_replaced')
+
+    def _verify_engine_identity(self, *, allow_warmup: bool = True, cancel=None) -> tuple[int, tuple]:
+        with self._schema_lock:
+            if self._closed.is_set():
+                raise RuntimeError('runtime_closed')
+            if self._engine_invalidated:
+                raise RuntimeError('engine_replaced')
+            pinned = self._pinned_engine_identity
+            gen = self._engine_generation
+        if pinned is not None and gen >= 1:
+            live_id = _probe_engine_identity(self.ntopcl_exe, self.extra_ntop_args)
+            if live_id is None or live_id != pinned:
                 self._invalidate_engine()
                 raise RuntimeError('engine_replaced')
             return gen, pinned
         if not allow_warmup:
-            raise RuntimeError('engine_unavailable')
-        # Initial startup probe was unavailable; attempt non-blocking recovery if idle.
-        if self._has_queued_or_running_jobs() or not self._ntop_lock.acquire(blocking=False):
+            raise EngineUnavailable('engine_unavailable')
+        if self._has_queued_or_running_jobs():
             raise SchemaBusy('busy')
-        try:
-            self._set_engine_busy(True)
-            try:
-                version = engine_version([self.ntopcl_exe, *self.extra_ntop_args], self.work_dir)
-            finally:
-                self._set_engine_busy(False)
-        except (OSError, RuntimeError, ValueError):
-            raise RuntimeError('engine_unavailable') from None
-        finally:
-            self._ntop_lock.release()
-        post_id = _engine_identity(self.ntopcl_exe, self.extra_ntop_args)
-        if not version or version == 'unavailable' or post_id != live_id:
-            raise RuntimeError('engine_unavailable')
+        if not self._warmup_engine_version(initial=False, cancel=cancel):
+            if self._has_queued_or_running_jobs():
+                raise SchemaBusy('busy')
+            raise EngineUnavailable('engine_unavailable')
         with self._schema_lock:
-            if self._engine_invalidated:
-                raise RuntimeError('engine_replaced')
-            self._pinned_engine_identity = post_id
-            self._engine_generation = max(1, self._engine_generation + 1)
-            gen = self._engine_generation
-        with self._health_lock:
-            self._health_snapshot = {**self._health_snapshot, 'ntopcl_version': version}
-        return gen, post_id
+            if self._engine_invalidated or self._pinned_engine_identity is None or self._engine_generation < 1:
+                raise EngineUnavailable('engine_unavailable')
+            return self._engine_generation, self._pinned_engine_identity
 
     def _lookup_schema_cache(self, name: str, cache_key: tuple) -> dict[str, Any] | None:
         with self._schema_lock:
+            if self._closed.is_set() or self._engine_invalidated:
+                return None
             entry = self._schema_cache.get(name)
             if entry is None:
                 return None
@@ -860,7 +1085,7 @@ class BridgeRuntime:
         if len(encoded) > _SCHEMA_CACHE_MAX_BYTES:
             return True
         with self._schema_lock:
-            if self._engine_invalidated or self._engine_generation != expected_generation:
+            if self._closed.is_set() or self._engine_invalidated or self._engine_generation != expected_generation:
                 return False
             old = self._schema_cache.pop(name, None)
             if old is not None:
@@ -874,12 +1099,25 @@ class BridgeRuntime:
             return True
 
     def close(self) -> None:
+        self._closed.set()
         with self._lock:
             for rec in self._jobs.values():
-                self._cancel_locked(rec)
+                try:
+                    self._cancel_locked(rec)
+                except OSError:
+                    continue
             self._sync_health_locked()
         self._queue.put(None)
         self._worker.join(timeout=15)
+        deadline = time.monotonic() + 15.0
+        with self._probes_cv:
+            while self._active_probes > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._probes_cv.wait(timeout=remaining)
+            self._schema_cache.clear()
+            self._schema_cache_bytes = 0
 
     def check_token(self, auth_header: str | None) -> bool:
         if not auth_header or not auth_header.startswith('Bearer '):
@@ -891,7 +1129,19 @@ class BridgeRuntime:
         with self._health_lock:
             return str(self._health_snapshot['ntopcl_version'])
 
-    def health(self, cancel=None) -> dict[str, Any]:
+    def health(self, cancel=None, *, authenticated: bool = False) -> dict[str, Any]:
+        if authenticated and not self._closed.is_set():
+            should_recover = False
+            with self._schema_lock:
+                if (
+                    self._engine_generation == 0
+                    and not self._engine_invalidated
+                    and not self._closed.is_set()
+                    and time.monotonic() >= self._next_warmup_at
+                ):
+                    should_recover = True
+            if should_recover:
+                self._warmup_engine_version(initial=False, cancel=cancel)
         with self._health_lock:
             snap = self._health_snapshot
             jobs = dict(snap['jobs'])
@@ -912,63 +1162,74 @@ class BridgeRuntime:
         }
 
     def inspect_template_schema(self, template_name: str, *, cancel=None) -> dict[str, Any]:
-        tpl_path = _resolve_template(self.templates_dir, template_name)
-        stat4, nbytes, _, digest = _stable_template_identity(tpl_path)
-        gen, eng_id = self._verify_engine_identity()
-        cache_key = (gen, eng_id, str(tpl_path), tpl_path.name, stat4, digest)
-        cached = self._lookup_schema_cache(tpl_path.name, cache_key)
-        if cached is not None:
-            return cached
-        if self._has_queued_or_running_jobs():
-            raise SchemaBusy('busy')
-        if not self._ntop_lock.acquire(blocking=False):
-            cached = self._lookup_schema_cache(tpl_path.name, cache_key)
-            if cached is not None:
-                return cached
-            raise SchemaBusy('busy')
-        self._set_engine_busy(True)
+        def _cancelled() -> bool:
+            return self._closed.is_set() or (bool(cancel()) if cancel else False)
+
+        if self._closed.is_set():
+            raise RuntimeError('runtime_closed')
+        with self._probes_cv:
+            if self._closed.is_set():
+                raise RuntimeError('runtime_closed')
+            self._active_probes += 1
         try:
+            tpl_path = _resolve_template(self.templates_dir, template_name)
+            stat4, nbytes, _, digest = _stable_template_identity(tpl_path)
+            gen, eng_id = self._verify_engine_identity(cancel=_cancelled)
+            cache_key = (gen, eng_id, str(tpl_path), tpl_path.name, stat4, digest)
             cached = self._lookup_schema_cache(tpl_path.name, cache_key)
             if cached is not None:
                 return cached
             if self._has_queued_or_running_jobs():
                 raise SchemaBusy('busy')
-            checkpoint(cancel)
-            cur_gen, cur_eng_id = self._verify_engine_identity(allow_warmup=False)
-            if cur_gen != gen or cur_eng_id != eng_id:
-                raise RuntimeError('engine_replaced')
-            result = inspect_schema(
-                [self.ntopcl_exe, *self.extra_ntop_args],
-                tpl_path,
-                self.work_dir,
-                expected_sha256=digest,
-                expected_bytes=nbytes,
-                cancel=cancel,
-            )
-            checkpoint(cancel)
-            if result.get('exit_code') != 0:
-                return result
-            if (
-                result.get('protocol') != PROTOCOL_VERSION
-                or result.get('template') != tpl_path.name
-                or result.get('template_sha256') != digest
-                or result.get('input_template') is None
-                or result.get('output_template') is None
-            ):
-                raise RuntimeError('output_invalid')
-            post_stat4, post_bytes, _, post_digest = _stable_template_identity(tpl_path)
-            if post_stat4 != stat4 or post_bytes != nbytes or post_digest != digest:
-                raise ValueError('template_mismatch')
-            post_gen, post_eng_id = self._verify_engine_identity(allow_warmup=False)
-            if post_gen != gen or post_eng_id != eng_id:
-                raise RuntimeError('engine_replaced')
-            encoded = json.dumps(result, ensure_ascii=False, allow_nan=False).encode('utf-8')
-            if not self._store_schema_cache(tpl_path.name, cache_key, encoded, expected_generation=gen):
-                raise RuntimeError('engine_replaced')
-            return json.loads(encoded)
+            if not self._ntop_lock.acquire(blocking=False):
+                cached = self._lookup_schema_cache(tpl_path.name, cache_key)
+                if cached is not None:
+                    return cached
+                raise SchemaBusy('busy')
+            self._set_engine_busy(True)
+            try:
+                cached = self._lookup_schema_cache(tpl_path.name, cache_key)
+                if cached is not None:
+                    return cached
+                if self._has_queued_or_running_jobs():
+                    raise SchemaBusy('busy')
+                checkpoint(_cancelled)
+                with self._pinned_engine_context() as (cur_gen, cur_eng_id):
+                    if cur_gen != gen or cur_eng_id != eng_id:
+                        raise RuntimeError('engine_replaced')
+                    result = inspect_schema(
+                        [self.ntopcl_exe, *self.extra_ntop_args],
+                        tpl_path,
+                        self.work_dir,
+                        expected_sha256=digest,
+                        expected_bytes=nbytes,
+                        cancel=_cancelled,
+                    )
+                    checkpoint(_cancelled)
+                    post_stat4, post_bytes, _, post_digest = _stable_template_identity(tpl_path)
+                    if post_stat4 != stat4 or post_bytes != nbytes or post_digest != digest:
+                        raise ValueError('template_mismatch')
+                    self._recheck_pinned_engine(gen, eng_id)
+                if result.get('exit_code') != 0:
+                    return result
+                if (
+                    result.get('protocol') != PROTOCOL_VERSION
+                    or result.get('template') != tpl_path.name
+                    or result.get('template_sha256') != digest
+                    or not _valid_schema_payload(result)
+                ):
+                    raise RuntimeError('output_invalid')
+                encoded = json.dumps(result, ensure_ascii=False, allow_nan=False).encode('utf-8')
+                if not self._store_schema_cache(tpl_path.name, cache_key, encoded, expected_generation=gen):
+                    raise RuntimeError('engine_replaced')
+                return json.loads(encoded)
+            finally:
+                self._set_engine_busy(False)
+                self._ntop_lock.release()
         finally:
-            self._set_engine_busy(False)
-            self._ntop_lock.release()
+            with self._probes_cv:
+                self._active_probes -= 1
+                self._probes_cv.notify_all()
 
     def _request_path(self, request_id):
         if str(uuid.UUID(request_id, version=4)) != request_id:
@@ -1043,8 +1304,10 @@ class BridgeRuntime:
                 rec.state = 'cancelled'
                 rec.finished_utc = _utc_now()
                 rec.error = 'Cancelled before execution'
-            self._persist(rec)
-            self._sync_health_locked()
+            try:
+                self._persist(rec)
+            finally:
+                self._sync_health_locked()
         return rec
 
     def _register(self, rec):
@@ -1055,6 +1318,15 @@ class BridgeRuntime:
                     if previous.manifest_digest != rec.manifest_digest:
                         raise RequestConflict('request_conflict')
                     return previous
+            with self._schema_lock:
+                if (
+                    self._closed.is_set()
+                    or self._engine_invalidated
+                    or self._pinned_engine_identity is None
+                    or self._engine_generation < 1
+                ):
+                    raise EngineUnavailable('engine_unavailable')
+            if rec.request_id:
                 self._persist(rec, create=True)
             self._jobs[rec.job_id] = rec
             self._order.append(rec.job_id)
@@ -1181,6 +1453,7 @@ class BridgeRuntime:
         with self._lock:
             rec = self._jobs.get(job_id)
             if rec is None or rec.cancel_requested or rec.state != 'queued':
+                self._sync_health_locked()
                 return
             rec.state = 'running'
             rec.started_utc = _utc_now()
@@ -1198,16 +1471,26 @@ class BridgeRuntime:
         output_json_path = output_dir / 'output.json'
         try:
             def cancelled():
-                return rec.cancel_requested
+                return rec.cancel_requested or self._closed.is_set()
 
             with license_slot(self._ntop_lock, cancelled):
                 self._set_engine_busy(True)
                 try:
-                    self._assert_engine_not_replaced()
-                    exit_code, out, err = execute_notebook(
-                        [self.ntopcl_exe, *self.extra_ntop_args], job_dir, rec.template, rec.template_sha256,
-                        save_notebook=rec.save_notebook, timeout_s=self.timeout_s, cancel=cancelled,
-                    )
+                    with self._pinned_engine_context() as (exec_gen, exec_id):
+                        def _verify_live():
+                            self._recheck_pinned_engine(exec_gen, exec_id)
+
+                        exit_code, out, err = execute_notebook(
+                            [self.ntopcl_exe, *self.extra_ntop_args],
+                            job_dir,
+                            rec.template,
+                            rec.template_sha256,
+                            save_notebook=rec.save_notebook,
+                            timeout_s=self.timeout_s,
+                            cancel=cancelled,
+                            before_launch=_verify_live,
+                            after_launch=_verify_live,
+                        )
                 finally:
                     self._set_engine_busy(False)
             log_text = '' if rec.request_id else (out + err).decode('utf-8', 'replace').replace(self.token, '[redacted]')
@@ -1345,7 +1628,12 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         segments = [unquote(seg) for seg in parts.path.strip('/').split('/') if seg]
 
         if segments == ['health']:
-            self._send_json(HTTPStatus.OK, self.server.runtime.health(self._disconnected))
+            auth_headers = self.headers.get_all('Authorization', [])
+            is_auth = len(auth_headers) == 1 and self.server.runtime.check_token(auth_headers[0])
+            self._send_json(
+                HTTPStatus.OK,
+                self.server.runtime.health(self._disconnected, authenticated=is_auth),
+            )
             return
 
         if not self._require_auth():
@@ -1374,6 +1662,12 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                     HTTPStatus.SERVICE_UNAVAILABLE,
                     {'protocol': PROTOCOL_VERSION, 'error': 'busy'},
                     extra_headers={'Retry-After': '1'},
+                )
+                return
+            except EngineUnavailable:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {'protocol': PROTOCOL_VERSION, 'error': 'engine_unavailable'},
                 )
                 return
             except (ValueError, FileNotFoundError):
@@ -1508,6 +1802,12 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                 )
             except RequestConflict:
                 self._send_json(HTTPStatus.CONFLICT, {'error': 'request_conflict'})
+                return
+            except EngineUnavailable:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {'protocol': PROTOCOL_VERSION, 'error': 'engine_unavailable'},
+                )
                 return
             except (ValueError, KeyError, TypeError, zipfile.BadZipFile, NotImplementedError):
                 self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Invalid submission'})

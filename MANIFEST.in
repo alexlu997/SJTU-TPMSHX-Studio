@@ -4,6 +4,7 @@ graft tests/cpp
 include main.py tests/__init__.py
 graft src/tm1
 graft tests/python
+exclude tests/python/core/test_desktop_packaging.py
 graft engineering
 graft docs
 graft examples

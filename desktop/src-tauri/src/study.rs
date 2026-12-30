@@ -1082,42 +1082,26 @@ mod tests {
         let parent = std::env::temp_dir().join(crate::workspace::uuid().unwrap());
         fs::create_dir(&parent).unwrap();
         let destination = ntop_save::destination(parent.clone()).unwrap();
+        let before_ack_io = ntop_save::test_ack_io_failures();
         let restore = async {
             if transient {
-                let receipt_file = crate::workspace::paths()
-                    .v1
-                    .join("studies/_exports")
-                    .join(&lease.request)
-                    .join("receipt.json");
-                let staged_receipt = tokio::time::timeout(Duration::from_secs(30), async {
-                    while !receipt_file.exists() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                let observed_io = tokio::time::timeout(Duration::from_secs(30), async {
+                    while ntop_save::test_ack_io_failures() == before_ack_io {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
-                })
-                .await;
-                let prefix = format!(".{}.json-", lease.request);
-                let _ = tokio::time::timeout(Duration::from_millis(350), async {
-                    while !fs::read_dir(&requests).unwrap().any(|f| {
-                        f.unwrap()
-                            .file_name()
-                            .to_string_lossy()
-                            .starts_with(&prefix)
-                    }) {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
                 })
                 .await;
                 let locked = s
                     .reserve_run(generation, crate::engine::RUNNING_CLOSE)
                     .is_err();
                 fs::set_permissions(&ledger, original.clone()).unwrap();
-                staged_receipt.unwrap();
+                observed_io.unwrap();
                 assert!(locked);
             }
         };
         let (result, ()) = tokio::join!(drive(s, &lease, job.clone(), Some(destination)), restore);
         let mut worker = if transient {
+            assert!(ntop_save::test_ack_io_failures() > before_ack_io);
             result.unwrap();
             release(s, &lease);
             s.worker.lock().await.take().unwrap()

@@ -228,13 +228,20 @@ def _verify_checkout(cache: Path, source: Path, commit: str, log: Path, *,
         check("diff-tree", "--no-renames", "--no-commit-id", "--name-status", "--exit-code", "-r", expected, actual)
         return superlu
 
-def verify_sources(cache: Path, *, models_only: bool = False) -> None:
+def verify_sources(cache: Path, *, models_only: bool = False, require_lu_correction: bool = False) -> None:
     for name, spec in LOCK["sources"].items():
         if models_only and name != "coolprop" and "cpm-name" not in spec:
             continue
         source = cache / "src" / spec["directory"]
         log = cache / "logs" / f"verify-source-{name}.log"
-        _verify_checkout(cache, source, spec["commit"], log, superlu=name == "superlu")
+        _verify_checkout(
+            cache,
+            source,
+            spec["commit"],
+            log,
+            superlu=name == "superlu",
+            require_correction=require_lu_correction and name == "superlu",
+        )
 
 def verify_lu_patch(cache: Path) -> None:
     spec = LOCK["sources"]["superlu"]
@@ -631,7 +638,7 @@ def verify(cache: Path, host: str, component: str = "all") -> None:
         if preparation_only:
             verify_sources(cache, models_only=True)
         else:
-            verify_sources(cache)
+            verify_sources(cache, require_lu_correction=True)
     build_name = component if component in {"geometry", "preparation", "result"} else "pilot"
     log = cache / "logs" / f"verify-{build_name}-{host}.log"
     version = run([cmake_path(cache, host), "--version"], log)
@@ -830,7 +837,14 @@ def _load_strict_json_object(path: Path) -> dict:
             result[key] = value
         return result
 
-    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys)
+    def _reject_constant(token: str) -> object:
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
+    data = json.loads(
+        path.read_text(encoding="utf-8"),
+        object_pairs_hook=_no_duplicate_keys,
+        parse_constant=_reject_constant,
+    )
     if not isinstance(data, dict):
         raise ValueError("not a JSON object")
     return data

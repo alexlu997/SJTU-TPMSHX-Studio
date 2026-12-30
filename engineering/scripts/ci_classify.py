@@ -129,6 +129,11 @@ _INTEGRATION_PREFIXES = (
     '.github/actions/',
 )
 _INTEGRATION_EXACT = frozenset({
+    'desktop/frontend/bridge.ts',
+    'desktop/frontend/study/api.ts',
+    'desktop/frontend/study/projection.ts',
+    'desktop/frontend/study/NtopBuild.tsx',
+    'desktop/frontend/study/GeometryQuality.tsx',
     'desktop/scripts/templates.py',
     'desktop/scripts/run_worker_integration.py',
     'desktop/tests/test_engine.py',

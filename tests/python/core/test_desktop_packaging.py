@@ -333,3 +333,179 @@ def test_manifest_in_and_packaging_hygiene_checks(tmp_path: Path) -> None:
     assert any('missing.md' in msg for msg in issues)
     assert any('tests/nonexistent' in msg for msg in issues)
     assert not any('.cache' in msg for msg in issues)
+
+
+def test_packaging_strict_json_rejects_nan_and_infinity(tmp_path: Path) -> None:
+    good = tmp_path / 'good.json'
+    good.write_text('{"a": 1, "nested": [2, {"ok": true}]}\n', encoding='utf-8')
+    assert pkg_inputs.load_strict_json_object(good)['a'] == 1
+
+    for bad_text in (
+        '{"a": NaN}\n',
+        '{"a": Infinity}\n',
+        '{"a": -Infinity}\n',
+        '{"nested": [1, {"x": NaN}]}\n',
+        '{"a": 1, "a": 2}\n',
+    ):
+        bad = tmp_path / 'bad.json'
+        bad.write_text(bad_text, encoding='utf-8')
+        with pytest.raises(ValueError):
+            pkg_inputs.load_strict_json_object(bad)
+
+
+def test_rust_license_notice_separation_reparse_rejection_and_pre1980_zip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile
+
+    source_url = 'registry+https://github.com/rust-lang/crates.io-index'
+    lock_sha = '2' * 64
+
+    def _run_collect(crates: list[dict[str, object]], supplements: list[dict[str, object]] | None = None):
+        supp_dir = tmp_path / f'pkg_{len(crates)}_{id(crates)}'
+        (supp_dir / 'rust-licenses').mkdir(parents=True, exist_ok=True)
+        supp_entries = []
+        lock_blocks = []
+        for s in supplements or []:
+            body = str(s['text']).encode('utf-8')
+            fname = f"{s['name']}-{s['version']}.txt"
+            (supp_dir / 'rust-licenses' / fname).write_bytes(body)
+            supp_entries.append({
+                'name': s['name'],
+                'version': s['version'],
+                'license': 'MIT',
+                'source': source_url,
+                'checksum': lock_sha,
+                'upstream_repository': 'https://example.invalid/x',
+                'upstream_commit': 'd' * 40,
+                'upstream_path': 'LICENSE',
+                'upstream_url': 'https://example.invalid/x/LICENSE',
+                'file': f'rust-licenses/{fname}',
+                'sha256': hashlib.sha256(body).hexdigest(),
+            })
+            lock_blocks.append(
+                f'[[package]]\nname = "{s["name"]}"\nversion = "{s["version"]}"\n'
+                f'source = "{source_url}"\nchecksum = "{lock_sha}"\n'
+            )
+        (supp_dir / 'rust-licenses.json').write_text(
+            json.dumps({'format': 'tm1.rust-licenses/1', 'supplements': supp_entries}),
+            encoding='utf-8',
+        )
+        cargo_lock = supp_dir / 'Cargo.lock'
+        cargo_lock.write_text('\n'.join(lock_blocks) + '\n', encoding='utf-8')
+        packages = [{'id': 'root', 'name': 'tm1-next', 'version': '0.4.1', 'manifest_path': str(tmp_path / 'Cargo.toml')}]
+        nodes = [{'id': 'root', 'deps': []}]
+        for idx, c in enumerate(crates):
+            pid = f'p{idx}'
+            pkg = {
+                'id': pid, 'name': c['name'], 'version': c['version'],
+                'license': 'Apache-2.0', 'source': source_url,
+                'manifest_path': str(Path(c['dir']) / 'Cargo.toml'),
+            }
+            if 'license_file' in c:
+                pkg['license_file'] = c['license_file']
+            packages.append(pkg)
+            nodes[0]['deps'].append({'pkg': pid, 'dep_kinds': [{'kind': None}]})
+            nodes.append({'id': pid, 'deps': []})
+        fake_meta = {'packages': packages, 'resolve': {'root': 'root', 'nodes': nodes}}
+        monkeypatch.setattr(stage_mod.subprocess, 'check_output', lambda *a, **kw: json.dumps(fake_meta))
+        return stage_mod.collect_rust_licenses(tmp_path / 'Cargo.toml', cargo_lock, supp_dir, cargo_exe=Path('cargo'))
+
+    # 1) NOTICE alone must NOT satisfy missing license text without a supplement.
+    c_notice_only = tmp_path / 'c_notice_only'
+    c_notice_only.mkdir()
+    (c_notice_only / 'NOTICE').write_text('Attribution notice only\n', encoding='utf-8')
+    with pytest.raises(FileNotFoundError, match='Missing license file'):
+        _run_collect([{'name': 'notice-only', 'version': '1.0.0', 'dir': c_notice_only}])
+
+    # 2) NOTICE + supplement archives BOTH the supplement text and NOTICE.
+    files_ns, idx_ns = _run_collect(
+        [{'name': 'notice-only', 'version': '1.0.0', 'dir': c_notice_only}],
+        supplements=[{'name': 'notice-only', 'version': '1.0.0', 'text': 'MIT full text\n'}],
+    )
+    assert [arc for _, arc in files_ns] == [
+        'rust/notice-only-1.0.0/notice-only-1.0.0.txt',
+        'rust/notice-only-1.0.0/NOTICE',
+    ]
+    assert idx_ns[0]['supplemented'] is True
+
+    # 3) Explicit license_file + NOTICE archives BOTH, and licenses/ directory auto-discovery works.
+    c_both = tmp_path / 'c_both'
+    c_both.mkdir()
+    (c_both / 'LICENSE').write_text('Apache 2.0 text\n', encoding='utf-8')
+    (c_both / 'NOTICE').write_text('Copyright notice\n', encoding='utf-8')
+    c_subdir = tmp_path / 'c_subdir'
+    (c_subdir / 'licenses').mkdir(parents=True)
+    (c_subdir / 'licenses/MIT.txt').write_text('MIT subdir text\n', encoding='utf-8')
+    files_ok, _ = _run_collect([
+        {'name': 'both', 'version': '1.0.0', 'dir': c_both, 'license_file': 'LICENSE'},
+        {'name': 'subdir', 'version': '1.0.0', 'dir': c_subdir},
+    ])
+    assert [arc for _, arc in files_ok] == [
+        'rust/both-1.0.0/LICENSE',
+        'rust/both-1.0.0/NOTICE',
+        'rust/subdir-1.0.0/licenses/MIT.txt',
+    ]
+
+    # 4) Outside reparse point / symlink in auto-discovery branch must be rejected.
+    outside_dir = tmp_path / 'outside_dir'
+    outside_dir.mkdir()
+    outside_file = outside_dir / 'secret.txt'
+    outside_file.write_text('outside secret\n', encoding='utf-8')
+    c_reparse = tmp_path / 'c_reparse'
+    c_reparse.mkdir()
+    if sys.platform == 'win32':
+        # NTFS directory junction works without elevated privileges on Windows.
+        subprocess.run(
+            ['cmd', '/c', 'mklink', '/J', str(c_reparse / 'licenses'), str(outside_dir)],
+            check=True, capture_output=True, text=True,
+        )
+        with pytest.raises(ValueError, match='Unsafe reparse'):
+            stage_mod._crate_license_files(c_reparse, None)
+    else:
+        (c_reparse / 'LICENSE-EXTRA').symlink_to(outside_file)
+        with pytest.raises(ValueError, match='Non-regular|Unsafe'):
+            stage_mod._crate_license_files(c_reparse, None)
+
+    # Also test file-level reparse detection directly via _validated_crate_file (covers file symlinks everywhere).
+    c_fake_link = tmp_path / 'c_fake_link'
+    c_fake_link.mkdir()
+    f_link = c_fake_link / 'LICENSE-LINK'
+    f_link.write_text('text\n', encoding='utf-8')
+    real_lstat = Path.lstat
+
+    class _FakeStat:
+        st_mode = 0o100644
+        st_file_attributes = 0x400
+
+    monkeypatch.setattr(Path, 'lstat', lambda self: _FakeStat() if self == f_link else real_lstat(self))
+    with pytest.raises(ValueError, match='Unsafe reparse point'):
+        stage_mod._crate_license_files(c_fake_link, None)
+    monkeypatch.setattr(Path, 'lstat', real_lstat)
+
+    # 5) Pre-1980 mtime zips cleanly when strict_timestamps=False.
+    old_file = tmp_path / 'old_license.txt'
+    old_file.write_bytes(b'Historic MIT\n')
+    os.utime(old_file, (0, 0))
+    zpath = tmp_path / 'pre1980.zip'
+    with zipfile.ZipFile(zpath, 'w', compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
+        archive.write(old_file, 'rust/old-0.1.0/LICENSE.txt')
+    with zipfile.ZipFile(zpath, 'r') as archive:
+        assert archive.testzip() is None
+        assert archive.read('rust/old-0.1.0/LICENSE.txt') == b'Historic MIT\n'
+
+
+def test_manifest_in_excludes_repo_only_desktop_packaging_test() -> None:
+    manifest_text = (REPO_ROOT / 'MANIFEST.in').read_text(encoding='utf-8')
+    assert 'exclude tests/python/core/test_desktop_packaging.py' in manifest_text
+    from setuptools.command.egg_info import FileList
+
+    fl = FileList()
+    fl.files = [
+        os.path.normpath('LICENSE'),
+        os.path.normpath('tests/python/core/test_ci_classify.py'),
+        os.path.normpath('tests/python/core/test_desktop_packaging.py'),
+    ]
+    fl.process_template_line('exclude tests/python/core/test_desktop_packaging.py')
+    assert os.path.normpath('tests/python/core/test_desktop_packaging.py') not in fl.files
+    assert os.path.normpath('tests/python/core/test_ci_classify.py') in fl.files

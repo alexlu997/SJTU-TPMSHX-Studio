@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -250,15 +251,27 @@ void verify_momentum_line_drag_against_analytic() {
 struct ParityDigests {
     std::uint64_t momentum_bit_exact;
     std::uint64_t solver_step_digest;
+    std::vector<double> solver_values;
 };
+
+void append_finite(std::vector<double>& dst, const std::vector<double>& src, const char* label) {
+    dst.reserve(dst.size() + src.size());
+    for (double v : src) {
+        if (!std::isfinite(v)) {
+            throw std::runtime_error(std::string("non-finite solver value in ") + label);
+        }
+        dst.push_back(v);
+    }
+}
 
 ParityDigests hash_sweep_and_solver_suite() {
     std::uint64_t mom_digest = 14695981039346656037ULL;
     std::uint64_t sol_digest = 14695981039346656037ULL;
+    std::vector<double> solver_values;
     const std::size_t nz_list[] = {10, 11, 12, 13, 17, 18, 21};
     for (std::size_t nz : nz_list) {
         // 1. Pure momentum predictor (red_black, sweeps=2, alpha=0.65) + residual (FOU)
-        //    AND direct momentum_line (consistent=false & consistent=true) must be BIT-EXACT!
+        //    must be BIT-EXACT between AVX2 and TPMSHX_FORCE_SCALAR.
         {
             CaseBuffers c = make_heterogeneous_case(5, 5, nz, true);
             const auto res0 = tpmshx::simple_3d_momentum_residual(
@@ -314,6 +327,10 @@ ParityDigests hash_sweep_and_solver_suite() {
             sol_digest = fnv_mix_vec(sol_digest, c.v);
             sol_digest = fnv_mix_vec(sol_digest, c.w);
             sol_digest = fnv_mix_vec(sol_digest, c.p);
+            append_finite(solver_values, c.u, "consistent.u");
+            append_finite(solver_values, c.v, "consistent.v");
+            append_finite(solver_values, c.w, "consistent.w");
+            append_finite(solver_values, c.p, "consistent.p");
         }
     }
 
@@ -372,14 +389,84 @@ ParityDigests hash_sweep_and_solver_suite() {
         sol_digest = fnv_mix_vec(sol_digest, c1.u);
         sol_digest = fnv_mix_vec(sol_digest, c1.v);
         sol_digest = fnv_mix_vec(sol_digest, c1.w);
+        append_finite(solver_values, c1.u, "par.u");
+        append_finite(solver_values, c1.v, "par.v");
+        append_finite(solver_values, c1.w, "par.w");
+        append_finite(solver_values, c1.p, "par.p");
     }
-    return {mom_digest, sol_digest};
+    return {mom_digest, sol_digest, std::move(solver_values)};
+}
+
+void write_doubles(const std::string& path, const std::vector<double>& values) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("Failed to open dump path: " + path);
+    const std::uint64_t count = static_cast<std::uint64_t>(values.size());
+    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    if (count > 0) {
+        out.write(reinterpret_cast<const char*>(values.data()),
+                  static_cast<std::streamsize>(count * sizeof(double)));
+    }
+    if (!out) throw std::runtime_error("Failed while writing dump path: " + path);
+}
+
+std::vector<double> read_doubles(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("Failed to open dump path: " + path);
+    std::uint64_t count = 0;
+    in.read(reinterpret_cast<char*>(&count), sizeof(count));
+    if (!in) throw std::runtime_error("Failed to read count from: " + path);
+    std::vector<double> values(static_cast<std::size_t>(count));
+    if (count > 0) {
+        in.read(reinterpret_cast<char*>(values.data()),
+                static_cast<std::streamsize>(count * sizeof(double)));
+        if (!in) throw std::runtime_error("Truncated double payload in: " + path);
+    }
+    return values;
+}
+
+int compare_dump_files(const std::string& path_a, const std::string& path_b) {
+    const auto a = read_doubles(path_a);
+    const auto b = read_doubles(path_b);
+    if (a.empty() || a.size() != b.size()) {
+        throw std::runtime_error("Solver value dump size mismatch");
+    }
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            throw std::runtime_error("Non-finite value in cross-executable solver comparison");
+        }
+        const double diff = std::abs(a[i] - b[i]);
+        const double scale = std::max(1.0, std::max(std::abs(a[i]), std::abs(b[i])));
+        const double rel = diff / scale;
+        if (diff > max_abs) max_abs = diff;
+        if (rel > max_rel) max_rel = rel;
+        if (diff > 1e-11 * scale) {
+            std::ostringstream msg;
+            msg << "Cross-executable solver step tolerance exceeded at index " << i
+                << ": a=" << a[i] << " b=" << b[i] << " diff=" << diff << " rel=" << rel;
+            throw std::runtime_error(msg.str());
+        }
+    }
+    std::cout << "SOLVER_COMPARE_OK count=" << a.size()
+              << " max_abs=" << std::scientific << max_abs
+              << " max_rel=" << max_rel << "\n";
+    return 0;
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 4 && std::string(argv[1]) == "--compare-solver-values") {
+            return compare_dump_files(argv[2], argv[3]);
+        }
+        std::string dump_path;
+        if (argc == 3 && std::string(argv[1]) == "--dump-solver-values") {
+            dump_path = argv[2];
+        } else if (argc != 1) {
+            throw std::runtime_error("Unexpected arguments");
+        }
         const bool avx2 = tpmshx::simd::has_avx2_fma();
 #if defined(TPMSHX_EXPECT_SCALAR_ONLY)
         if (avx2) {
@@ -388,6 +475,9 @@ int main() {
 #endif
         verify_momentum_line_drag_against_analytic();
         const auto digests = hash_sweep_and_solver_suite();
+        if (!dump_path.empty()) {
+            write_doubles(dump_path, digests.solver_values);
+        }
         std::ostringstream oss;
         oss << std::hex << std::setfill('0') << std::setw(16) << digests.momentum_bit_exact;
         std::ostringstream oss_sol;

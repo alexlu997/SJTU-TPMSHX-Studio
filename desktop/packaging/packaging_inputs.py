@@ -72,7 +72,14 @@ def load_strict_json_object(path: Path) -> dict:
             obj[key] = value
         return obj
 
-    data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_reject_duplicates)
+    def _reject_constant(token: str) -> object:
+        raise ValueError(f'{path}: non-finite JSON constant {token!r}')
+
+    data = json.loads(
+        path.read_text(encoding='utf-8'),
+        object_pairs_hook=_reject_duplicates,
+        parse_constant=_reject_constant,
+    )
     if not isinstance(data, dict):
         raise ValueError(f'{path}: expected a JSON object')
     return data

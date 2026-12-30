@@ -516,6 +516,15 @@ fn confirmed(reply: &Value, confirmation: &Value) -> bool {
 
 const DEFERRED_IO: &str = "__TM1_DEFERRED_IO__";
 
+#[cfg(test)]
+static TEST_ACK_IO_FAILURES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn test_ack_io_failures() -> usize {
+    TEST_ACK_IO_FAILURES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 // Only the acknowledgement is repeatable. Never retry the file transaction.
 async fn confirm(w: &mut Worker, confirmation: &Value) -> Reply<()> {
     confirm_mode(w, confirmation, false).await
@@ -532,6 +541,10 @@ async fn confirm_mode(w: &mut Worker, confirmation: &Value, defer_io: bool) -> R
             let reply = study::rpc(w, "study.publish_ack", confirmation).await?;
             if confirmed(&reply, confirmation) {
                 return Ok(());
+            }
+            #[cfg(test)]
+            if reply["ok"] == false && reply["error"]["code"] == "io" {
+                TEST_ACK_IO_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             if defer_io && reply["ok"] == false && reply["error"]["code"] == "io" && w.alive() {
                 return Err(DEFERRED_IO.into());
