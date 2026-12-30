@@ -297,8 +297,19 @@ def test_projection_bytes_audit_and_token_lifetimes():
     store.locked = None
     stamp = datetime.now(timezone.utc)
     store.previews = {"old": (stamp, "a", {}), "ok": (stamp + timedelta(minutes=5), "b", {})}
-    assert 0 < store.expire_previews() <= 300
+    store.bindings = {
+        "expired": SimpleNamespace(expires=stamp),
+        "live": SimpleNamespace(expires=stamp + timedelta(minutes=4)),
+    }
+    store.checks = {
+        "expired": {"expires": stamp, "preview_token": "ok"},
+        "orphan": {"expires": stamp + timedelta(minutes=5), "preview_token": "old"},
+        "live": {"expires": stamp + timedelta(minutes=3), "preview_token": "ok"},
+    }
+    assert 0 < store.expire_previews() <= 180
     assert list(store.previews) == ["ok"]
+    assert list(store.bindings) == ["live"]
+    assert list(store.checks) == ["live"]
     store.audits = {}
     store.service = SimpleNamespace(incoming=Queue())
     key = ("s", "a")
