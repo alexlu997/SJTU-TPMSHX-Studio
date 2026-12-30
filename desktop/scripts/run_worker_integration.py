@@ -108,8 +108,12 @@ def run_all(*, offline: bool = False, timeout_s: int = 600, cargo_exe: str = 'ca
     tests = verify_ignored_list(parse_ignored_list(listed.stdout))
     print(f'Verified {len(tests)} ignored Rust integration tests; running each in an isolated process.', flush=True)
 
+    raw_base = os.environ.get('RUNNER_TEMP')
+    scratch_base = str(Path(raw_base).resolve()) if raw_base else None
     for idx, name in enumerate(tests, start=1):
-        scratch_dir = Path(tempfile.mkdtemp(prefix=f'tm1-rust-int-{idx:02d}-'))
+        # Resolve to the canonical long path (expanding Windows 8.3 names like RUNNER~1)
+        # so ntop_save::verify_parent accepts std::env::temp_dir() destinations on CI runners.
+        scratch_dir = Path(tempfile.mkdtemp(prefix=f'tm1-rust-int-{idx:02d}-', dir=scratch_base)).resolve()
         try:
             run_env = dict(base_env)
             run_env['TEMP'] = run_env['TMP'] = run_env['TMPDIR'] = str(scratch_dir)
