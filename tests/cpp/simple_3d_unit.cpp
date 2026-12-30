@@ -345,6 +345,106 @@ void test_heterogeneous_3d_face_drag_all_axes() {
     }
 }
 
+void test_sou_xz_wall_symmetry() {
+    // 5x5x5 closed-wall x vs z SOU high-wall/low-wall symmetry (Astra D2 case).
+    constexpr std::size_t nx = 5, ny = 5, nz = 5;
+    constexpr std::size_t n = nx * ny * nz;
+    std::vector<double> dx(nx, 1.0), dy(ny, 1.0), dz(nz, 1.0);
+    const tpmshx::GridView grid{nx, ny, nz, cview(dx), cview(dy), cview(dz)};
+    std::vector<unsigned char> outlet(nx * nz, 1);
+    std::vector<double> eps(n, 0.7), mu(n, 1.0), eff(n, 1.0), k(n, 1.0), cf(n, 0.0), temp(n, 300.0);
+    std::vector<double> rho(n, 1.0), p(n, 0.0), pp(n, 0.0), inlet(nx * nz, 0.0);
+    std::vector<double> outlet_u((nx + 1) * nz, 1.0), outlet_w(nx * (nz + 1), 1.0);
+    const tpmshx::Simple3DMaterialView mat{cview(eps), cview(mu), cview(eff), cview(k), cview(cf), cview(temp)};
+    const tpmshx::Simple3DBoundaryView bc{cview(outlet_u), cview(outlet_w)};
+
+    const auto uidx = [&](std::size_t i, std::size_t j, std::size_t kk) { return (i * ny + j) * nz + kk; };
+    const auto widx = [&](std::size_t i, std::size_t j, std::size_t kk) { return (i * ny + j) * (nz + 1) + kk; };
+
+    const double profiles[4][6] = {
+        {0.0, 2.0, 2.0, 2.0, 1.0, 0.0},
+        {0.0, 1.0, 2.0, 2.0, 2.0, 0.0},
+        {0.0, -2.0, -2.0, -2.0, -1.0, 0.0},
+        {0.0, -1.0, -2.0, -2.0, -2.0, 0.0},
+    };
+    for (int pi = 0; pi < 4; ++pi) {
+        const auto& prof = profiles[pi];
+        for (bool sou : {false, true}) {
+            // x-axis velocity profile: u(i, j, k) = prof[i], v = w = 0.
+            std::vector<double> ux((nx + 1) * ny * nz, 0.0), vx(nx * (ny + 1) * nz, 0.0), wx(nx * ny * (nz + 1), 0.0);
+            std::vector<double> dux(ux.size(), 0.0), dvx(vx.size(), 0.0), dwx(wx.size(), 0.0);
+            for (std::size_t i = 0; i <= nx; ++i)
+                for (std::size_t j = 0; j < ny; ++j)
+                    for (std::size_t kk = 0; kk < nz; ++kk)
+                        ux[uidx(i, j, kk)] = prof[i];
+            tpmshx::Simple3DStateView stx{mview(ux), mview(vx), mview(wx), mview(p), mview(pp),
+                                          mview(dux), mview(dvx), mview(dwx), mview(rho), mview(inlet)};
+            const auto res_x = tpmshx::simple_3d_momentum_residual(grid, mat, bc, stx, sou);
+            tpmshx::simple_3d_predictor(grid, {outlet.data(), outlet.size()}, mat, bc, stx, 1.0, 1, sou,
+                                        tpmshx::Simple3DOrdering::natural);
+
+            // z-axis velocity profile: w(i, j, k) = prof[k], u = v = 0.
+            std::vector<double> uz((nx + 1) * ny * nz, 0.0), vz(nx * (ny + 1) * nz, 0.0), wz(nx * ny * (nz + 1), 0.0);
+            std::vector<double> duz(uz.size(), 0.0), dvz(vz.size(), 0.0), dwz(wz.size(), 0.0);
+            for (std::size_t i = 0; i < nx; ++i)
+                for (std::size_t j = 0; j < ny; ++j)
+                    for (std::size_t kk = 0; kk <= nz; ++kk)
+                        wz[widx(i, j, kk)] = prof[kk];
+            tpmshx::Simple3DStateView stz{mview(uz), mview(vz), mview(wz), mview(p), mview(pp),
+                                          mview(duz), mview(dvz), mview(dwz), mview(rho), mview(inlet)};
+            const auto res_z = tpmshx::simple_3d_momentum_residual(grid, mat, bc, stz, sou);
+            tpmshx::simple_3d_predictor(grid, {outlet.data(), outlet.size()}, mat, bc, stz, 1.0, 1, sou,
+                                        tpmshx::Simple3DOrdering::natural);
+
+            if (std::abs(res_x.numerator[0] - res_z.numerator[2]) > 1e-12
+                    || std::abs(res_x.denominator[0] - res_z.denominator[2]) > 1e-12) {
+                throw std::runtime_error("3D x/z wall SOU residual asymmetry detected");
+            }
+            for (std::size_t m = 1; m < nx; ++m) {
+                const double u_val = ux[uidx(m, 2, 2)];
+                const double w_val = wz[widx(2, 2, m)];
+                const double du_val = dux[uidx(m, 2, 2)];
+                const double dw_val = dwz[widx(2, 2, m)];
+                if (std::abs(u_val - w_val) > 1e-12 || std::abs(du_val - dw_val) > 1e-12) {
+                    throw std::runtime_error("3D x/z wall SOU predictor asymmetry detected");
+                }
+            }
+            if (pi == 0 && sou) {
+                // With tiny alpha=1e-9, upstream faces stay frozen while d=area/ap is alpha-independent.
+                // Exact high-wall face u(4,2,2) == w(2,2,4): base=7.0, drag=1.0, comp=1.0 => ap=9.0 (buggy was 9.25).
+                std::vector<double> uzf((nx + 1) * ny * nz, 0.0), vzf(nx * (ny + 1) * nz, 0.0), wzf(nx * ny * (nz + 1), 0.0);
+                std::vector<double> duzf(uzf.size(), 0.0), dvzf(vzf.size(), 0.0), dwzf(wzf.size(), 0.0);
+                for (std::size_t i = 0; i < nx; ++i)
+                    for (std::size_t j = 0; j < ny; ++j)
+                        for (std::size_t kk = 0; kk <= nz; ++kk)
+                            wzf[widx(i, j, kk)] = prof[kk];
+                tpmshx::Simple3DStateView stzf{mview(uzf), mview(vzf), mview(wzf), mview(p), mview(pp),
+                                               mview(duzf), mview(dvzf), mview(dwzf), mview(rho), mview(inlet)};
+                tpmshx::simple_3d_predictor(grid, {outlet.data(), outlet.size()}, mat, bc, stzf, 1e-9, 1, true,
+                                            tpmshx::Simple3DOrdering::natural);
+                const double ap_w = 1.0 / dwzf[widx(2, 2, 4)];
+                // FOU base diagonal at (2,2,4) with u=v=0, w=[0,2,2,2,1,0]:
+                // dw=de=ds=dn=1, db=dt=1, fb=1.5, ft=0.5 => base = 6 + 0.5 + 0 = 6.5?
+                // Let's compare directly against FOU on the exact same frozen state (must match FOU when hi_pos is off!).
+                std::vector<double> uz0((nx + 1) * ny * nz, 0.0), vz0(nx * (ny + 1) * nz, 0.0), wz0(nx * ny * (nz + 1), 0.0);
+                std::vector<double> duz0(uz0.size(), 0.0), dvz0(vz0.size(), 0.0), dwz0(wz0.size(), 0.0);
+                for (std::size_t i = 0; i < nx; ++i)
+                    for (std::size_t j = 0; j < ny; ++j)
+                        for (std::size_t kk = 0; kk <= nz; ++kk)
+                            wz0[widx(i, j, kk)] = prof[kk];
+                tpmshx::Simple3DStateView stz0{mview(uz0), mview(vz0), mview(wz0), mview(p), mview(pp),
+                                               mview(duz0), mview(dvz0), mview(dwz0), mview(rho), mview(inlet)};
+                tpmshx::simple_3d_predictor(grid, {outlet.data(), outlet.size()}, mat, bc, stz0, 1e-9, 1, false,
+                                            tpmshx::Simple3DOrdering::natural);
+                const double ap_w_fou = 1.0 / dwz0[widx(2, 2, 4)];
+                if (std::abs(ap_w - ap_w_fou) > 1e-6 || std::abs(wzf[widx(2, 2, 4)] - wz0[widx(2, 2, 4)]) > 1e-12) {
+                    throw std::runtime_error("3D high-wall SOU w(2,2,4) added unwanted high-wall limiter slope");
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -352,9 +452,10 @@ int main() {
         test_logical_partitions();
         test_lazy_pressure_csr_pattern();
         test_heterogeneous_3d_face_drag_all_axes();
+        test_sou_xz_wall_symmetry();
         test_analytic_3d_darcy_brinkman_channel();
         test_multicell_3d_forchheimer_mass_and_symmetry();
-        std::cout << "SIMPLE 3D unit: partitions, lazy CSR, heterogeneous face drag, analytic Darcy-Brinkman, warm restart, mass conservation and symmetry passed\n";
+        std::cout << "SIMPLE 3D unit: partitions, lazy CSR, heterogeneous face drag, SOU x/z wall symmetry, analytic Darcy-Brinkman, warm restart, mass conservation and symmetry passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

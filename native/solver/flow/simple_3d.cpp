@@ -335,7 +335,7 @@ struct Kernel {
                 +sou_axis(w(i,std::max(j-2,0),k),w(i,std::max(j-1,0),k),w(i,j,k),w(i,std::min(j+1,ny-1),k),w(i,std::min(j+2,ny-1),k),
                 j>1,j>0 && j<ny-1,j<ny-2,j>0 && j<ny-1,t.fs,t.fn,g.dy,j,false)
                 +sou_axis(w(i,j,std::max(k-2,0)),w(i,j,std::max(k-1,0)),w(i,j,k),w(i,j,std::min(k+1,nz)),w(i,j,std::min(k+2,nz)),
-                k>2,k>1,k+2<=nz,k>1,t.fb,t.ft,g.dz,k,true);
+                k>2,k>1 && k+1<nz,k+2<=nz,k>1,t.fb,t.ft,g.dz,k,true);
         }
         if (predictor) {
             e.compensation=std::max(((t.fw+t.fs)-((t.fe+t.fn)+t.ft))+t.fb,0.);
@@ -344,7 +344,7 @@ struct Kernel {
                 +sou_bound(w(i,std::max(j-1,0),k),w(i,j,k),w(i,std::min(j+1,ny-1),k),
                 j>0 && j<ny-1,j>0 && j<ny-1,t.fs,t.fn,g.dy,j,false)
                 +sou_bound(w(i,j,std::max(k-1,0)),w(i,j,k),w(i,j,std::min(k+1,nz)),
-                k>1,k>1,t.fb,t.ft,g.dz,k,true);
+                k>1,k>1 && k+1<nz,t.fb,t.ft,g.dz,k,true);
         }
         e.predictor_diagonal=base+(drag+e.compensation);
         return e;
