@@ -35,9 +35,7 @@ from tm1.solvers.adjoint import METRICS, prepare_adjoint
 
 OBJECTIVES = ("Q_adv_A", "dP_A", "dP_B")
 DOMAIN_M = (0.060, 0.030, 0.030)
-_STAGE_MARKER = ".tm1-adjoint-stage.json"
-_STAGE_LOCK = ".tm1-adjoint-stage.lock"
-_STAGE_FORMAT = "tm1.adjoint-stage/1"
+_STAGE_FORMAT = "tm1.adjoint-stage/2"
 
 
 @dataclass(frozen=True)
@@ -425,6 +423,19 @@ def _write_manifest(path, manifest):
         raise RuntimeError("manifest readback mismatch")
 
 
+def _stage_paths(root: Path, token: str) -> tuple[Path, Path, Path]:
+    base = f".{root.name}.staging-{token}"
+    return root.parent / base, root.parent / f"{base}.json", root.parent / f"{base}.lock"
+
+
+def _write_json_durable(path: Path, data: dict) -> None:
+    payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    with path.open("wb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def _reclaim_abandoned_stages(root: Path) -> None:
     """Remove abandoned staging directories owned by earlier dead runs for the same target."""
     from tm1.file_io.output_lock import LockBusy, hold_lock
@@ -435,36 +446,48 @@ def _reclaim_abandoned_stages(root: Path) -> None:
     prefix = f".{root.name}.staging-"
     for entry in list(parent.iterdir()):
         name = entry.name
-        if not name.startswith(prefix):
+        if not name.startswith(prefix) or not name.endswith(".json"):
             continue
-        suffix = name[len(prefix):]
-        if len(suffix) != 32 or not all(c in "0123456789abcdef" for c in suffix):
+        token = name[len(prefix) : -len(".json")]
+        if len(token) != 32 or not all(c in "0123456789abcdef" for c in token):
             continue
+        stage, marker, lock = _stage_paths(root, token)
         try:
-            if entry.is_symlink() or not entry.is_dir():
+            if marker.is_symlink() or not marker.is_file():
                 continue
-            marker = entry / _STAGE_MARKER
-            lock = entry / _STAGE_LOCK
-            if marker.is_symlink() or not marker.is_file() or lock.is_symlink() or not lock.is_file():
+            if lock.is_symlink() or not lock.is_file():
                 continue
             meta = json.loads(marker.read_text(encoding="utf-8"))
             if (
                 not isinstance(meta, dict)
                 or meta.get("format") != _STAGE_FORMAT
                 or meta.get("target_name") != root.name
+                or meta.get("stage_name") != stage.name
+                or type(meta.get("stage_dev")) is not int
+                or type(meta.get("stage_ino")) is not int
             ):
                 continue
+            cleared = False
             with hold_lock(lock):
-                marker.unlink(missing_ok=True)
-                for child in list(entry.iterdir()):
-                    if child.name == _STAGE_LOCK:
+                try:
+                    info = os.lstat(stage)
+                except FileNotFoundError:
+                    marker.unlink(missing_ok=True)
+                    cleared = True
+                else:
+                    if (
+                        stage.is_symlink()
+                        or not stage.is_dir()
+                        or info.st_dev != meta["stage_dev"]
+                        or info.st_ino != meta["stage_ino"]
+                    ):
                         continue
-                    if child.is_dir() and not child.is_symlink():
-                        shutil.rmtree(child)
-                    else:
-                        child.unlink(missing_ok=True)
-            lock.unlink(missing_ok=True)
-            entry.rmdir()
+                    shutil.rmtree(stage)
+                    if not stage.exists():
+                        marker.unlink(missing_ok=True)
+                        cleared = True
+            if cleared:
+                lock.unlink(missing_ok=True)
         except (LockBusy, OSError, ValueError):
             continue
 
@@ -487,13 +510,22 @@ def certify_adjoint_design(optimization, output, *, accept_research_warnings=Fal
         raise FileExistsError(str(root))
     root.parent.mkdir(parents=True, exist_ok=True)
     _reclaim_abandoned_stages(root)
-    stage = root.parent / f".{root.name}.staging-{uuid4().hex}"
-    stage.mkdir(exist_ok=False)
+    stage, marker, lock = _stage_paths(root, uuid4().hex)
+    cleared = False
     try:
-        with hold_lock(stage / _STAGE_LOCK):
-            (stage / _STAGE_MARKER).write_text(
-                json.dumps(dict(format=_STAGE_FORMAT, target_name=root.name, pid=os.getpid()), ensure_ascii=False),
-                encoding="utf-8",
+        with hold_lock(lock):
+            stage.mkdir(exist_ok=False)
+            info = os.lstat(stage)
+            _write_json_durable(
+                marker,
+                dict(
+                    format=_STAGE_FORMAT,
+                    target_name=root.name,
+                    stage_name=stage.name,
+                    stage_dev=int(info.st_dev),
+                    stage_ino=int(info.st_ino),
+                    pid=os.getpid(),
+                ),
             )
             solver_path = loaded["solver"].path
             official = {
@@ -551,12 +583,20 @@ def certify_adjoint_design(optimization, output, *, accept_research_warnings=Fal
                 research_warning_acceptance=accept_research_warnings, software_digests=_software(loaded),
             )
             _write_manifest(stage / "manifest.json", manifest)
-            (stage / _STAGE_MARKER).unlink(missing_ok=True)
-        (stage / _STAGE_LOCK).unlink(missing_ok=True)
-        stage.rename(root)
+            _reclaim_abandoned_stages(root)
+            stage.rename(root)
+            if not stage.exists():
+                marker.unlink(missing_ok=True)
+                cleared = True
+        if cleared:
+            lock.unlink(missing_ok=True)
         return manifest
     except BaseException:
-        shutil.rmtree(stage, ignore_errors=True)
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+        if not stage.exists():
+            marker.unlink(missing_ok=True)
+            lock.unlink(missing_ok=True)
         raise
 
 

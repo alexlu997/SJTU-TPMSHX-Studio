@@ -354,56 +354,195 @@ def test_adjoint_design_resolves_solver_consistently_across_deployments(tmp_path
     }
 
     # Interrupted manifest write must not leave partial output or staging directories behind.
-    def boom(path, manifest):
-        raise OSError("injected manifest write failure")
+    import types
 
-    monkeypatch.setattr(adjoint_design, "_write_manifest", boom)
+    stub_metrics = {k: 100.0 for k in METRICS[:6]}
+    stub_best = dict(stub_metrics, Q_adv_A=120.0, dP_A=90.0, dP_B=90.0)
+    fake_first = types.SimpleNamespace(
+        x=np.zeros(16), controls=np.ones((2, 2, 2, 2)), values=np.array([100.0, 100.0, 100.0]),
+        metrics=stub_metrics, max_grad=(0.0, 0.0),
+    )
+    fake_best = types.SimpleNamespace(
+        x=np.ones(16), controls=np.ones((2, 2, 2, 2)), values=np.array([120.0, 90.0, 90.0]),
+        metrics=stub_best, max_grad=(0.0, 0.0),
+    )
+    fake_merit = types.SimpleNamespace(
+        Q_ref=100.0, limits=np.array([100.0, 100.0]), multipliers=np.zeros(2), penalty=2.0,
+        feasible=lambda pt, s: True,
+    )
+    fake_opt = types.SimpleNamespace(
+        settings=Settings(grid=(6, 4, 4), shape=(2, 2, 2)), method="L-BFGS-B", merit=fake_merit,
+        first=fake_first, best=fake_best, history=[], termination="step_budget",
+    )
+
+    def fake_official(settings, point, folder, *, solver_path):
+        folder.mkdir()
+        (folder / "results.h5").write_bytes(b"h5")
+        (folder / "metrics.json").write_text("{}", encoding="utf-8")
+        return dict(
+            config={}, case_id="c", result_id="r", metrics=point.metrics,
+            source_hashes=dict(config_sha256="0" * 64, result_sha256="1" * 64, metrics_sha256="2" * 64),
+        )
+
+    fake_qc = dict(export_allowed=True, coverage="full_voxel", failures=[], unresolved=[])
+    fake_plan = types.SimpleNamespace(
+        preview=dict(export_allowed=True, stamp=dict(integrity="result_verified"), qc=fake_qc,
+                     warnings_zh=[], warning_sha256=None),
+    )
+
+    def fake_write_bundle(plan, bundle, **kw):
+        bundle.mkdir()
+        (bundle / "provenance.json").write_text("{}", encoding="utf-8")
+        return dict(files=[{"name": f"f{i}"} for i in range(14)], provenance_sha256="a" * 64, plan_sha256="b" * 64)
+
+    monkeypatch.setattr(adjoint_design, "_official", fake_official)
+    monkeypatch.setattr(adjoint_design, "_quality", lambda cfg, sample: fake_qc)
+    monkeypatch.setattr(adjoint_design, "coarea_audit", lambda topo: {})
+    monkeypatch.setattr(phase_bundle, "build_standalone_phase_plan", lambda *a, **kw: fake_plan)
+    monkeypatch.setattr(phase_bundle, "write_phase_bundle", fake_write_bundle)
+    monkeypatch.setattr(phase_bundle, "verify_phase_bundle", lambda *a, **kw: [{}] * 14)
+    from tm1.applications.ntop import bridge as ntop_bridge
+    monkeypatch.setattr(ntop_bridge, "verify_sealed_v2_bundle", lambda *a, **kw: dict(mapping=dict(plan_sha256="b" * 64)))
+    monkeypatch.setattr(adjoint_design, "_write_manifest", lambda path, manifest: (_ for _ in ()).throw(OSError("injected manifest write failure")))
+
     out_dir = tmp_path / "aborted-run"
-    settings = Settings(grid=(6, 4, 4), shape=(2, 2, 2))
-    run = optimize_design(settings=settings, steps=1)
     with pytest.raises(OSError, match="injected manifest write failure"):
-        certify_adjoint_design(run, out_dir, accept_research_warnings=True)
+        certify_adjoint_design(fake_opt, out_dir, accept_research_warnings=True)
     assert not out_dir.exists()
     assert not list(tmp_path.glob(".aborted-run.staging-*"))
 
 
 def test_certify_reclaims_abandoned_stage_but_preserves_live_and_unmarked(tmp_path):
+    import subprocess
+    import sys
     from tm1.applications.optimization import adjoint_design
     from tm1.file_io.output_lock import hold_lock
 
     target = tmp_path / "final"
-    abandoned = tmp_path / (".final.staging-" + "a" * 32)
-    abandoned.mkdir()
-    (abandoned / adjoint_design._STAGE_MARKER).write_text(
-        json.dumps(dict(format=adjoint_design._STAGE_FORMAT, target_name="final", pid=999999)),
-        encoding="utf-8",
-    )
-    (abandoned / adjoint_design._STAGE_LOCK).write_bytes(b"\0")
-    (abandoned / "manifest.json").write_text("partial", encoding="utf-8")
 
-    live = tmp_path / (".final.staging-" + "b" * 32)
-    live.mkdir()
-    (live / adjoint_design._STAGE_MARKER).write_text(
-        json.dumps(dict(format=adjoint_design._STAGE_FORMAT, target_name="final", pid=os.getpid())),
-        encoding="utf-8",
-    )
-    (live / "partial.txt").write_text("live", encoding="utf-8")
+    def make_stage(token, target_name="final", *, create_dir=True, create_marker=True, bad_ino=False):
+        stage, marker, lock = adjoint_design._stage_paths(target, token)
+        if create_dir:
+            stage.mkdir()
+            (stage / "manifest.json").write_text("partial", encoding="utf-8")
+        lock.write_bytes(b"\0")
+        if create_marker:
+            info = os.lstat(stage) if create_dir else None
+            marker.write_text(
+                json.dumps(
+                    dict(
+                        format=adjoint_design._STAGE_FORMAT,
+                        target_name=target_name,
+                        stage_name=stage.name,
+                        stage_dev=int(info.st_dev) if info else 1,
+                        stage_ino=(int(info.st_ino) + 1 if bad_ino else int(info.st_ino)) if info else 2,
+                        pid=999999,
+                    )
+                ),
+                encoding="utf-8",
+            )
+        return stage, marker, lock
 
-    unmarked = tmp_path / (".final.staging-" + "c" * 32)
-    unmarked.mkdir()
-    (unmarked / "user.txt").write_text("keep", encoding="utf-8")
+    abandoned, ab_marker, ab_lock = make_stage("a" * 32)
+    live, live_marker, live_lock = make_stage("b" * 32)
+    unmarked, _, _ = make_stage("c" * 32, create_marker=False)
+    other_target, other_marker, other_lock = make_stage("d" * 32, target_name="other")
+    wrong_ino, wi_marker, wi_lock = make_stage("e" * 32, bad_ino=True)
+    _, stale_marker, stale_lock = make_stage("f" * 32, create_dir=False)
 
-    other_target = tmp_path / (".final.staging-" + "d" * 32)
-    other_target.mkdir()
-    (other_target / adjoint_design._STAGE_MARKER).write_text(
-        json.dumps(dict(format=adjoint_design._STAGE_FORMAT, target_name="other", pid=999999)),
-        encoding="utf-8",
-    )
-    (other_target / adjoint_design._STAGE_LOCK).write_bytes(b"\0")
-
-    with hold_lock(live / adjoint_design._STAGE_LOCK):
+    # Window B: transient open read handle on manifest during first reclaim must retain marker/lock,
+    # and the second reclaim after closing the handle removes stage, marker, and lock cleanly.
+    with hold_lock(live_lock):
+        if os.name == "nt":
+            with (abandoned / "manifest.json").open("rb"):
+                adjoint_design._reclaim_abandoned_stages(target)
+                assert abandoned.is_dir() and ab_marker.is_file() and ab_lock.is_file()
         adjoint_design._reclaim_abandoned_stages(target)
-        assert not abandoned.exists()
-        assert live.is_dir() and (live / "partial.txt").read_text(encoding="utf-8") == "live"
-        assert unmarked.is_dir() and (unmarked / "user.txt").read_text(encoding="utf-8") == "keep"
-        assert other_target.is_dir()
+        assert not abandoned.exists() and not ab_marker.exists() and not ab_lock.exists()
+        assert not stale_marker.exists() and not stale_lock.exists()
+        assert live.is_dir() and live_marker.is_file()
+        assert unmarked.is_dir()
+        assert other_target.is_dir() and other_marker.is_file() and other_lock.is_file()
+        assert wrong_ino.is_dir() and wi_marker.is_file() and wi_lock.is_file()
+
+    # Window A & Window B-on-retry in real subprocesses (real staging, lock, marker, manifest, rename, reclaim).
+    run_target = tmp_path / "window_ab" / "final"
+    run_target.parent.mkdir(parents=True)
+    stub_setup = [
+        "import os, pathlib, types, numpy as np",
+        "from tm1.applications.optimization import adjoint_design, phase_bundle",
+        "from tm1.applications.ntop import bridge as ntop_bridge",
+        "m0 = {k: 100.0 for k in adjoint_design.METRICS[:6]}",
+        "m1 = dict(m0, Q_adv_A=120.0, dP_A=90.0, dP_B=90.0)",
+        "p0 = types.SimpleNamespace(x=np.zeros(16), controls=np.ones((2,2,2,2)), values=np.array([100.,100.,100.]), metrics=m0, max_grad=(0.,0.))",
+        "p1 = types.SimpleNamespace(x=np.ones(16), controls=np.ones((2,2,2,2)), values=np.array([120.,90.,90.]), metrics=m1, max_grad=(0.,0.))",
+        "merit = types.SimpleNamespace(Q_ref=100., limits=np.array([100.,100.]), multipliers=np.zeros(2), penalty=2., feasible=lambda pt, s: True)",
+        "opt = types.SimpleNamespace(settings=adjoint_design.Settings(grid=(6,4,4), shape=(2,2,2)), method='L-BFGS-B', merit=merit, first=p0, best=p1, history=[], termination='step_budget')",
+        "def fake_off(s, pt, folder, *, solver_path):",
+        "    folder.mkdir(); (folder / 'results.h5').write_bytes(b'h5'); (folder / 'metrics.json').write_text('{}', encoding='utf-8')",
+        "    return dict(config={}, case_id='c', result_id='r', metrics=pt.metrics, source_hashes=dict(config_sha256='0'*64, result_sha256='1'*64, metrics_sha256='2'*64))",
+        "qc = dict(export_allowed=True, coverage='full_voxel', failures=[], unresolved=[])",
+        "plan = types.SimpleNamespace(preview=dict(export_allowed=True, stamp=dict(integrity='result_verified'), qc=qc, warnings_zh=[], warning_sha256=None))",
+        "def fake_wb(pl, b, **kw):",
+        "    b.mkdir(); (b / 'provenance.json').write_text('{}', encoding='utf-8')",
+        "    return dict(files=[{'name': f'f{i}'} for i in range(14)], provenance_sha256='a'*64, plan_sha256='b'*64)",
+        "adjoint_design._official = fake_off",
+        "adjoint_design._quality = lambda c, s: qc",
+        "adjoint_design.coarea_audit = lambda t: {}",
+        "phase_bundle.build_standalone_phase_plan = lambda *a, **kw: plan",
+        "phase_bundle.write_phase_bundle = fake_wb",
+        "phase_bundle.verify_phase_bundle = lambda *a, **kw: [{}] * 14",
+        "ntop_bridge.verify_sealed_v2_bundle = lambda *a, **kw: dict(mapping=dict(plan_sha256='b'*64))",
+    ]
+    kill_before_rename = "\n".join([
+        *stub_setup,
+        "orig = pathlib.Path.rename",
+        "def stop_rename(self, dst):",
+        "    if '.final.staging-' in self.name:",
+        "        os._exit(93)",
+        "    return orig(self, dst)",
+        "pathlib.Path.rename = stop_rename",
+        f"adjoint_design.certify_adjoint_design(opt, pathlib.Path({str(run_target)!r}), accept_research_warnings=True)",
+    ])
+    p1 = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", kill_before_rename], text=True, capture_output=True)
+    assert p1.returncode == 93, (p1.returncode, p1.stderr)
+    assert not run_target.exists()
+    leftover_stages = [p for p in run_target.parent.glob(".final.staging-*") if p.is_dir()]
+    assert len(leftover_stages) == 1
+    old_stage = leftover_stages[0]
+    assert (run_target.parent / f"{old_stage.name}.json").is_file()
+    assert (run_target.parent / f"{old_stage.name}.lock").is_file()
+
+    # Hold old_stage/manifest.json open across retry startup, release once retry's marker appears,
+    # and confirm retry reclaims old_stage before rename so zero staging artifacts remain.
+    retry_code = "\n".join([
+        *stub_setup,
+        "import time",
+        "orig_wm = adjoint_design._write_manifest",
+        "def wait_release(path, manifest):",
+        "    orig_wm(path, manifest)",
+        f"    gate = pathlib.Path({str(run_target.parent / 'release.go')!r})",
+        "    deadline = time.monotonic() + 15.0",
+        "    while not gate.exists() and time.monotonic() < deadline:",
+        "        time.sleep(0.02)",
+        "adjoint_design._write_manifest = wait_release",
+        f"adjoint_design.certify_adjoint_design(opt, pathlib.Path({str(run_target)!r}), accept_research_warnings=True)",
+    ])
+    import time
+    with (old_stage / "manifest.json").open("rb") as held:
+        proc = subprocess.Popen([sys.executable, "-B", "-X", "utf8", "-c", retry_code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            markers = [p for p in run_target.parent.glob(".final.staging-*.json") if p.name != f"{old_stage.name}.json"]
+            if markers:
+                break
+            time.sleep(0.02)
+        assert markers, "retry stage marker did not appear"
+        assert (run_target.parent / f"{old_stage.name}.json").is_file(), "old marker must survive blocked reclaim"
+        held.close()
+        (run_target.parent / "release.go").write_text("go", encoding="utf-8")
+        out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, (proc.returncode, out, err)
+    assert (run_target / "manifest.json").is_file()
+    assert {p.name for p in run_target.iterdir()} == {"baseline", "candidate", "manifest.json", "phase_v2"}
+    assert list(run_target.parent.glob(".final.staging-*")) == []
