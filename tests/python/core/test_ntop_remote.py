@@ -1761,3 +1761,244 @@ def test_bad_zip_members(tmp_path):
             archive.writestr(info, b'x')
         with pytest.raises(ValueError):
             _extract_zip_safely(buf.getvalue(), tmp_path / str(idx), max_uncompressed_bytes=100)
+
+
+def test_bridge_nonblocking_health_warm_schema_cold_503_and_invalidation(tmp_path: Path, monkeypatch):
+    import uuid
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, Request, build_opener
+    from tm1.applications.ntop import bridge
+
+    tpl_dir = tmp_path / 'templates'
+    work_dir = tmp_path / 'work'
+    tpl_dir.mkdir()
+    work_dir.mkdir()
+    tpl_a = tpl_dir / 'warm_a.ntop'
+    tpl_b = tpl_dir / 'cold_b.ntop'
+    tpl_a.write_bytes(b'template-a-v1')
+    tpl_b.write_bytes(b'template-b-v1')
+    sha_a1 = hashlib.sha256(b'template-a-v1').hexdigest()
+    sha_b1 = hashlib.sha256(b'template-b-v1').hexdigest()
+
+    fake_script = tmp_path / 'fake_engine.py'
+    fake_script.write_text('# mock v1\n', encoding='utf-8')
+    token = 'c-cache-token-123456'
+
+    counts = {'version': 0, 'schema': 0, 'build': 0}
+    count_lock = threading.Lock()
+    build_entered = threading.Event()
+    build_release = threading.Event()
+    schema_entered = threading.Event()
+    schema_release = threading.Event()
+    gate_schema = {'active': False, 'fail_once': False, 'mutate_tpl': None}
+
+    def fake_run(argv, cwd, *, timeout_s=10, cancel=None):
+        args = [str(a) for a in argv]
+        if '--version' in args:
+            with count_lock:
+                counts['version'] += 1
+            return 0, b'nTop 6.6.2\n', b''
+        if '-t' in args:
+            with count_lock:
+                counts['schema'] += 1
+            if gate_schema['fail_once']:
+                gate_schema['fail_once'] = False
+                return 3, b'', b'transient failure'
+            if gate_schema['mutate_tpl'] is not None:
+                target_p, new_bytes = gate_schema['mutate_tpl']
+                gate_schema['mutate_tpl'] = None
+                target_p.write_bytes(new_bytes)
+            if gate_schema['active']:
+                schema_entered.set()
+                assert schema_release.wait(timeout=10)
+            (Path(cwd) / 'input_template.json').write_text(json.dumps({'inputs': [{'name': 'implicit_csv'}]}), encoding='utf-8')
+            (Path(cwd) / 'output_template.json').write_text(json.dumps({'outputs': []}), encoding='utf-8')
+            return 0, b'', b''
+        with count_lock:
+            counts['build'] += 1
+        build_entered.set()
+        assert build_release.wait(timeout=10)
+        out_path = Path(args[args.index('-o') + 1])
+        out_path.write_text(json.dumps({'outputs': []}), encoding='utf-8')
+        Path(args[-1]).write_bytes(b'built-model-bytes')
+        return 0, b'', b''
+
+    monkeypatch.setattr(bridge, '_run_process', fake_run)
+    runtime = bridge.BridgeRuntime(
+        ntopcl_exe=sys.executable,
+        extra_ntop_args=[str(fake_script)],
+        templates_dir=tpl_dir,
+        work_dir=work_dir,
+        token=token,
+    )
+    server = bridge._BridgeHTTPServer(('127.0.0.1', 0), runtime)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f'http://127.0.0.1:{server.server_port}'
+
+    def raw_get(path: str, *, auth: bool = True) -> tuple[int, dict[str, str], bytes]:
+        headers = {'Authorization': f'Bearer {token}'} if auth else {}
+        req = Request(base + path, headers=headers)
+        try:
+            resp = opener.open(req, timeout=5)
+        except HTTPError as exc:
+            resp = exc
+        with resp:
+            return resp.status, dict(resp.headers.items()), resp.read()
+
+    try:
+        # 1. Startup warmed version exactly once; repeated /health does not spawn --version.
+        assert counts['version'] == 1
+        st, _, body = raw_get('/health', auth=False)
+        assert st == 200
+        h0 = json.loads(body)
+        assert h0['ntopcl_version'] == 'nTop 6.6.2' and h0['busy'] is False and h0['queue_depth'] == 0
+        assert h0['templates_count'] == 2
+        assert counts['version'] == 1
+
+        # 2. Warm warm_a.ntop schema once; second request hits cache (no extra -t call).
+        st, _, body = raw_get('/v1/templates/warm_a.ntop/schema')
+        assert st == 200 and json.loads(body)['template_sha256'] == sha_a1
+        assert counts['schema'] == 1
+        st, _, body = raw_get('/v1/templates/warm_a.ntop/schema')
+        assert st == 200 and json.loads(body)['template_sha256'] == sha_a1
+        assert counts['schema'] == 1
+
+        # 3. While an active build holds _ntop_lock: /health, /v1/templates, and warm schema all succeed;
+        #    cold schema returns fast 503 + Retry-After: 1 + error="busy" without invoking -t.
+        rec = runtime.submit_job(
+            template_name='warm_a.ntop',
+            inputs_payload={'inputs': []},
+            bundle_zip_bytes=b'',
+            save_notebook=True,
+            build_artifact=False,
+            expected_template_sha256=sha_a1,
+        )
+        assert build_entered.wait(timeout=5)
+        st, _, body = raw_get('/health', auth=False)
+        assert st == 200
+        h_busy = json.loads(body)
+        assert h_busy['busy'] is True and h_busy['jobs']['running'] == 1 and h_busy['queue_depth'] == 0
+        assert counts['version'] == 1
+
+        st, _, body = raw_get('/v1/templates')
+        assert st == 200 and len(json.loads(body)['templates']) == 2
+
+        st, _, body = raw_get('/v1/templates/warm_a.ntop/schema')
+        assert st == 200 and json.loads(body)['template_sha256'] == sha_a1
+        assert counts['schema'] == 1
+
+        st, hdrs, body = raw_get('/v1/templates/cold_b.ntop/schema')
+        assert st == 503
+        assert hdrs.get('Retry-After') == '1'
+        assert json.loads(body) == {'protocol': bridge.PROTOCOL_VERSION, 'error': 'busy'}
+        assert counts['schema'] == 1
+
+        # Client remote_json maps schema 503 -> ValueError('engine_unavailable'),
+        # while non-schema 503 stays RuntimeError('remote_unreachable').
+        with monkeypatch.context() as mp:
+            mp.setattr(bridge, 'validate_origin', lambda origin, **kw: origin.rstrip('/'))
+            with pytest.raises(ValueError, match='engine_unavailable'):
+                bridge.remote_json(base, '/v1/templates/cold_b.ntop/schema', token=token)
+            mp.setattr(bridge, '_http_request', lambda *a, **kw: (503, b''))
+            with pytest.raises(RuntimeError, match='remote_unreachable'):
+                bridge.remote_json(base, '/v1/templates', token=token)
+
+        build_release.set()
+        deadline = time.monotonic() + 5
+        while runtime.get_job(rec.job_id).state != 'completed':
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+
+        # 4. Concurrent cold schema requests invoke at most ONE -t probe; second gets 503.
+        gate_schema['active'] = True
+        results: list[int] = []
+
+        def worker_call():
+            s, _, _ = raw_get('/v1/templates/cold_b.ntop/schema')
+            results.append(s)
+
+        t1 = threading.Thread(target=worker_call)
+        t1.start()
+        assert schema_entered.wait(timeout=5)
+        st2, hdrs2, _ = raw_get('/v1/templates/cold_b.ntop/schema')
+        assert st2 == 503 and hdrs2.get('Retry-After') == '1'
+        schema_release.set()
+        t1.join(timeout=5)
+        gate_schema['active'] = False
+        assert results == [200]
+        assert counts['schema'] == 2
+        st_hit, _, body_hit = raw_get('/v1/templates/cold_b.ntop/schema')
+        assert st_hit == 200 and json.loads(body_hit)['template_sha256'] == sha_b1
+        assert counts['schema'] == 2
+
+        # 5. Same-size + preserved-mtime overwrite invalidates warm cache immediately.
+        st_before = tpl_a.stat()
+        tpl_a.write_bytes(b'template-a-v2')
+        os.utime(tpl_a, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+        sha_a2 = hashlib.sha256(b'template-a-v2').hexdigest()
+        assert sha_a2 != sha_a1
+        st, _, body = raw_get('/v1/templates/warm_a.ntop/schema')
+        assert st == 200 and json.loads(body)['template_sha256'] == sha_a2
+        assert counts['schema'] == 3
+
+        # 6. /health completes even when _lock is held inside a paused _persist call.
+        persist_entered = threading.Event()
+        persist_release = threading.Event()
+        orig_persist = runtime._persist
+
+        def paused_persist(job_rec, *, create=False):
+            persist_entered.set()
+            assert persist_release.wait(timeout=5)
+            return orig_persist(job_rec, create=create)
+
+        monkeypatch.setattr(runtime, '_persist', paused_persist)
+        t_pers = threading.Thread(
+            target=lambda: runtime.lookup_request(str(uuid.uuid4()), cancel=True)
+        )
+        t_pers.start()
+        assert persist_entered.wait(timeout=5)
+        st, _, body = raw_get('/health', auth=False)
+        assert st == 200 and json.loads(body)['status'] == 'ok'
+        persist_release.set()
+        t_pers.join(timeout=5)
+        monkeypatch.setattr(runtime, '_persist', orig_persist)
+
+        # 6b. Returned cached dict is a fresh copy; mutating it must not corrupt the cache.
+        c1 = runtime.inspect_template_schema('warm_a.ntop')
+        c1['input_template']['inputs'].append({'name': 'mutated'})
+        c2 = runtime.inspect_template_schema('warm_a.ntop')
+        assert len(c2['input_template']['inputs']) == 1
+        assert counts['schema'] == 3
+
+        # 6c. Non-zero exit_code is not cached, and mid-probe file replacement must not return 200.
+        tpl_c = tpl_dir / 'transient_c.ntop'
+        tpl_c.write_bytes(b'template-c-v1')
+        gate_schema['fail_once'] = True
+        st, _, body = raw_get('/v1/templates/transient_c.ntop/schema')
+        assert st == 200 and json.loads(body)['exit_code'] == 3
+        assert counts['schema'] == 4
+        # Overwriting template during -t probe must reject (non-200) and not poison cache.
+        gate_schema['mutate_tpl'] = (tpl_c, b'template-c-v2')
+        st, _, _ = raw_get('/v1/templates/transient_c.ntop/schema')
+        assert st == 404
+        assert counts['schema'] == 5
+        sha_c2 = hashlib.sha256(b'template-c-v2').hexdigest()
+        st, _, body = raw_get('/v1/templates/transient_c.ntop/schema')
+        assert st == 200 and json.loads(body)['template_sha256'] == sha_c2
+        assert counts['schema'] == 6
+
+        # 7. Replacing the engine script invalidates version & schema cache and rejects new probes.
+        fake_script.write_text('# mock v2 replaced\n', encoding='utf-8')
+        st, _, _ = raw_get('/v1/templates/warm_a.ntop/schema')
+        assert st == 500
+        st, _, body = raw_get('/health', auth=False)
+        assert st == 200 and json.loads(body)['ntopcl_version'] == 'unavailable'
+    finally:
+        build_release.set()
+        schema_release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        runtime.close()

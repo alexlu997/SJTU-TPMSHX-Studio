@@ -154,6 +154,18 @@ profile rejects it. The v1 service needs a trusted TLS front end for HTTPS.
 
 1. Check `GET /health`, `GET /v1/templates` and the selected
    `GET /v1/templates/<name>/schema`. Reject case collisions and stale bytes.
+   `GET /health` returns a lock-free snapshot warmed at startup without waiting
+   on the nTop license lock or job persistence lock, and exposes optional
+   `busy` and `queue_depth` fields alongside the existing keys.
+   `GET /v1/templates/<name>/schema` serves content-verified cached schemas
+   keyed by engine identity, template identity and freshly hashed template
+   bytes; on a cold miss while a build or probe holds the nTop license, it
+   returns `503 Service Unavailable` with `Retry-After: 1` and
+   `{"protocol":"tm1.ntop-remote/1","error":"busy"}` (mapped to
+   `engine_unavailable` by `remote_json` and `check_environment`).
+   If the pinned engine executable changes on disk after startup, the runtime
+   invalidates cached versions and schemas and rejects new probes/builds until
+   restarted.
 2. Write a private intent before `POST /v1/jobs`. Send the exact verified
    upload files plus `_bridge_inputs.json` in a ZIP. Bind the template name,
    expected SHA-256, stage and request ID. Save the notebook and disable the
