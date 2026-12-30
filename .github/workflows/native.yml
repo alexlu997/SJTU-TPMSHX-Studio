@@ -155,7 +155,7 @@ jobs:
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
           & $env:CI_PYTHON -m pytest -n 2 --dist loadscope --timeout=180 -m "not slow and not bo" -q -rs --durations=25 --junitxml=full_base.xml tests/python
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:CI_PYTHON engineering/scripts/ci_classify.py check-junit full_base.xml --min-tests 2515 --allow-skipped 0
+          & $env:CI_PYTHON engineering/scripts/ci_classify.py check-junit full_base.xml --min-tests 2700 --allow-skipped 0
 
   windows-slow:
     name: slow windows (integration + audit, py3.13)
@@ -195,7 +195,7 @@ jobs:
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
           & $py -m pytest --timeout=1200 -m "slow and not bo" --ignore=tests/python/worker/test_3d_exact_heos_resume.py -q -rs --durations=20 --junitxml=slow.xml tests/python
-          & $py engineering/scripts/ci_classify.py check-junit slow.xml --min-tests 30 --allow-skipped 0
+          & $py engineering/scripts/ci_classify.py check-junit slow.xml --min-tests 32 --allow-skipped 0
 
   windows-py312-compat:
     name: compat windows (py3.12)
@@ -232,7 +232,7 @@ jobs:
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
           python -m pytest -n 2 --dist loadscope --timeout=180 -m "not slow and not bo" -q -rs --junitxml=py312.xml '@tests/python/ci_daily.txt'
-          python engineering/scripts/ci_classify.py check-junit py312.xml --min-tests 1790 --allow-skipped 0
+          python engineering/scripts/ci_classify.py check-junit py312.xml --min-tests 1995 --allow-skipped 0
 
   windows-bo:
     name: windows BO (py3.13)
@@ -309,7 +309,7 @@ jobs:
           export TPMSHX_NATIVE_SOLVER_EXTENSION="$(pwd)/native/lib/macos-arm64/_tm1_solver.abi3.so"
           export TPMSHX_REQUIRE_NATIVE_DEPS_TESTS=1
           "$CI_PY" -m pytest -n 2 --dist loadscope --timeout=180 -m "not slow and not bo and not windows_only" -q -rs --junitxml=macos.xml @tests/python/ci_daily.txt
-          "$CI_PY" engineering/scripts/ci_classify.py check-junit macos.xml --min-tests 1775 --allow-skipped 0
+          "$CI_PY" engineering/scripts/ci_classify.py check-junit macos.xml --min-tests 1950 --allow-skipped 0
 
   desktop-full:
     name: full desktop

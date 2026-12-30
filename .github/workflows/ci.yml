@@ -151,9 +151,9 @@ jobs:
           $env:TPMSHX_NATIVE_SOLVER_EXTENSION = (Resolve-Path -LiteralPath 'native/lib/windows-x64/_tm1_solver.pyd').Path
           $env:TPMSHX_REQUIRE_NATIVE_DEPS_TESTS = '1'
           $argsList = @('-m', 'pytest', '-n', '2', '--dist', 'loadscope', '--timeout=180', '-m', 'not slow and not bo', '-q', '-rs', '--durations=15', '--junitxml=daily.xml', '@tests/python/ci_daily.txt')
-          $minTests = 1790
+          $minTests = 1995
           if ($env:WORKER_EXTRA -eq 'true') {
-            $minTests = 1793
+            $minTests = 1998
             $argsList += @(
               'tests/python/worker/test_study.py::test_old_attempt_audit_does_not_lock_valid_head',
               'tests/python/worker/test_study.py::test_real_quick',
