@@ -1,8 +1,54 @@
 use super::{bench, GroupLayout, Layout, MeshLayout, Pinned, Reply, Worker, OFFLINE};
 use crate::{RecoverLock, Session};
-use std::{collections::HashMap, time::Duration};
-use std::{sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 use tauri::Manager;
+use tokio::sync::Notify;
+
+#[derive(Default)]
+pub(super) struct ReaderGate {
+    active: AtomicUsize,
+    done: Notify,
+}
+
+pub(super) struct ReaderGuard(Arc<ReaderGate>);
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.done.notify_waiters();
+        }
+    }
+}
+
+impl ReaderGate {
+    pub(super) fn enter(self: &Arc<Self>) -> ReaderGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        ReaderGuard(self.clone())
+    }
+
+    pub(super) async fn wait_zero(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            let notified = self.done.notified();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return self.active.load(Ordering::Acquire) == 0;
+            };
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return self.active.load(Ordering::Acquire) == 0;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum BlockKind {
@@ -19,6 +65,7 @@ pub(super) enum Checked {
 
 struct Ticket {
     pin: Option<Arc<Pinned>>,
+    _reader: Option<ReaderGuard>,
     layout: Checked,
 }
 
@@ -180,23 +227,34 @@ impl Handles {
 
 impl Ticket {
     async fn read(self, id: &str, discard: bool) -> Reply<Vec<u8>> {
+        let Ticket {
+            pin,
+            _reader,
+            layout,
+        } = self;
         if discard {
+            drop(pin);
+            drop(_reader);
             return Ok(Vec::new());
         }
         let name = format!("{id}.bin");
         let queued = Instant::now();
         tokio::task::spawn_blocking(move || {
             bench::mark("readQueue", queued);
-            let bytes = match &self.layout {
+            let bytes = match &layout {
                 Checked::Field(l) => l.bytes,
                 Checked::Group(l) => l.bytes(),
                 Checked::Mesh(l) => l.bytes,
             };
             let start = Instant::now();
-            let raw = self.pin.ok_or("交换已关闭")?.read(&name, bytes)?;
+            let raw = {
+                let pin = pin.ok_or("交换已关闭")?;
+                pin.read(&name, bytes)?
+            };
+            drop(_reader);
             bench::mark("read", start);
             let check = Instant::now();
-            match self.layout {
+            match layout {
                 Checked::Field(l) => l.validate(&raw),
                 Checked::Group(l) => l.validate(&raw),
                 Checked::Mesh(l) => l.validate(&raw),
@@ -237,8 +295,16 @@ impl Worker {
         discard: bool,
     ) -> Reply<Vec<u8>> {
         let layout = self.handles.recover_lock().begin(kind, id)?;
+        let (pin, reader) = {
+            let guard = self.exchange.recover_lock();
+            match guard.clone() {
+                Some(pin) => (Some(pin), Some(self.readers.enter())),
+                None => (None, None),
+            }
+        };
         let ticket = Ticket {
-            pin: self.exchange.recover_lock().clone(),
+            pin,
+            _reader: reader,
             layout,
         };
         let rpc = self.transport.clone();

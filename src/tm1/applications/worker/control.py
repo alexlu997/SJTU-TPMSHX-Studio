@@ -670,6 +670,7 @@ class Stage:
         self.cancel = cancel_flag()
         self.ready = False
         self.published = False
+        self.release_requested = False
         self.path = store.temp / f'export-{self.request_id}.{self.options["format"]}'
         with ExitStack() as stack:
             _pin_members(stack, store.root, store.final, store.temp, ())
@@ -775,7 +776,9 @@ def release_paraview(service, *, request_id):
         return dict(released=False)
     if not stage.ready:
         stage.cancel.cancel()
+        stage.release_requested = True
         return dict(released=False)
+    stage.release_requested = True
     try:
         stage.close()
     except OSError as exc:
@@ -867,7 +870,14 @@ class Reads:
                 read.work = partial(export, **params)
         if method in PARAVIEW:
             if self.stage is not None:
-                raise ProtocolError(-32000, 'block.busy', '已有导出正在进行。')
+                if self.stage.ready and self.stage.release_requested:
+                    try:
+                        self.stage.close()
+                    except OSError as exc:
+                        raise ProtocolError(-32000, 'paraview.io', '上次暂存文件仍被占用。') from exc
+                    self.stage = None
+                else:
+                    raise ProtocolError(-32000, 'block.busy', '已有导出正在进行。')
             req = params.get('request', params)
             self.stage = stage = Stage(service.studies, req)
             read.cancel = stage.cancel
@@ -966,6 +976,7 @@ class Reads:
         except Exception as error:
             if read.method in PARAVIEW:
                 self.stage.ready = True
+                self.stage.release_requested = True
                 try:
                     release_paraview(service, request_id=self.stage.request_id)
                 except ProtocolError:

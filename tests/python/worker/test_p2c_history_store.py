@@ -1147,6 +1147,7 @@ def test_c11_m3_r3a_mass_flow_and_cross_restart_resume_binding(tmp_path: Path):
         assert client.call('sys.shutdown', {}) == {}
 
 
+@pytest.mark.windows_only
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows DLL search path')
 def test_long_run_directory_loads_the_pinned_solver(tmp_path):
     from tm1.cpp_interface import extensions

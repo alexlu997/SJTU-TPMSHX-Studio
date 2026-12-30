@@ -13,6 +13,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
+from uuid import uuid4
 
 import numpy as np
 import scipy
@@ -325,7 +327,25 @@ def optimize_design(settings=Settings(), *, method="L-BFGS-B", steps=3, progress
     return Optimization(settings, method, merit, first, current, history, termination)
 
 
-def _official(settings, point, folder):
+def _resolve_extensions():
+    solver_path = os.environ.get("TPMSHX_NATIVE_SOLVER_EXTENSION")
+    extensions.require_adjoint_capability(solver_path)
+    loaded = {
+        "solver": extensions.load("solver", solver_path),
+        "preparation": extensions.load("preparation"),
+        "geometry": extensions.load("geometry"),
+        "result": extensions.load("result"),
+    }
+    extensions.require_phase_capability(loaded["geometry"].path)
+    extensions.require_desktop_hx_capability(
+        preparation_path=loaded["preparation"].path,
+        solver_path=loaded["solver"].path,
+        result_path=loaded["result"].path,
+    )
+    return loaded
+
+
+def _official(settings, point, folder, *, solver_path):
     from tm1.compute import compute
     from tm1.file_io.case_io import save_case
     from tm1.file_io.metrics_io import save_metrics
@@ -334,7 +354,7 @@ def _official(settings, point, folder):
 
     cfg = compute_config(settings, point.controls)
     validation = field_smoothness.validate_decision(point.controls.ravel(), settings.spec, DOMAIN_M, settings.limits)
-    control = RunControl(native_library=os.environ["TPMSHX_NATIVE_SOLVER_EXTENSION"], cpu_threads=1)
+    control = RunControl(native_library=str(solver_path), cpu_threads=1)
     case, result, report = compute(cfg, control=control)
     if (not case.parameters["desktop_hx_v1"] or not result.run_status["converged"]
             or not report.qualification["physical"]["passed"]):
@@ -374,7 +394,7 @@ def _quality(config, sample):
     return qc
 
 
-def _software():
+def _software(loaded):
     from tm1._version import __version__
     from tm1.applications.optimization import adjoint_surrogate
     from tm1.solvers import adjoint
@@ -383,8 +403,23 @@ def _software():
     return dict(tm1=__version__, python=platform.python_version(), numpy=np.__version__, scipy=scipy.__version__,
                 desktop_resources_sha256=resources_sha256(),
                 sources={p.name: sha256(p.read_bytes()).hexdigest() for p in sources},
-                extensions={name: extensions.load(name).sha256
+                extensions={name: loaded[name].sha256
                             for name in ("solver", "preparation", "geometry", "result")})
+
+
+def _write_manifest(path, manifest):
+    payload = json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+    with path.open("wb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    verified = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        verified.get("software_digests") != manifest["software_digests"]
+        or verified.get("bundle_receipt", {}).get("provenance_sha256")
+        != manifest["bundle_receipt"]["provenance_sha256"]
+    ):
+        raise RuntimeError("manifest readback mismatch")
 
 
 def certify_adjoint_design(optimization, output, *, accept_research_warnings=False):
@@ -395,66 +430,78 @@ def certify_adjoint_design(optimization, output, *, accept_research_warnings=Fal
     """
     from tm1.applications.ntop.bridge import verify_sealed_v2_bundle
 
+    loaded = _resolve_extensions()
     settings, best = optimization.settings, optimization.best
     if not optimization.merit.feasible(best, settings) or best.values[0] <= optimization.first.values[0]:
         raise ValueError("no feasible surrogate improvement")
     root = Path(output)
-    root.mkdir(parents=True, exist_ok=False)
-    official = {name: _official(settings, point, root / name)
-                for name, point in (("baseline", optimization.first), ("candidate", best))}
-    base, final = (official[k]["metrics"] for k in ("baseline", "candidate"))
-    caps = {k: base[k] * factor for k, factor in zip(OBJECTIVES[1:], settings.pressure_factor, strict=True)}
-    if final["Q_adv_A"] <= base["Q_adv_A"] or any(final[k] > cap for k, cap in caps.items()):
-        raise RuntimeError(("official improvement or pressure constraint failed", base, final, caps))
-
-    sample = dict(route="phase_v2", sampling="boundaries", counts=[33, 17, 17], min_wall_mm=settings.t_min)
-    baseline_qc = _quality(official["baseline"]["config"], sample)
-    candidate = official["candidate"]
-    qc = _quality(candidate["config"], sample)
-    directory = root / "candidate"
-    archive = dict(directory=directory, case_dir=directory, case_id=candidate["case_id"],
-                   result_id=candidate["result_id"])
-    plan = phase_bundle.build_standalone_phase_plan(
-        candidate["config"], sample=sample, source_kind="run", source_hashes=candidate["source_hashes"],
-        accepted=dict(archive=archive), workers=1,
-    )
-    preview = plan.preview
-    if (not preview["export_allowed"] or preview["stamp"]["integrity"] != "result_verified"
-            or preview["qc"] != qc):
-        raise RuntimeError(("archive QC did not reproduce the certificate", preview["qc"]["unresolved"]))
-    if preview["warnings_zh"] and not accept_research_warnings:
-        raise RuntimeError(("offline research warning acceptance required", preview["warnings_zh"]))
-    bundle = root / "phase_v2"
-    receipt = phase_bundle.write_phase_bundle(plan, bundle, confirmed_warning_sha256=preview["warning_sha256"])
-    files = phase_bundle.verify_phase_bundle(bundle, plan=plan, expected_files=receipt["files"])
-    sealed = verify_sealed_v2_bundle(bundle, expected_provenance_sha256=receipt["provenance_sha256"])
-    if len(files) != 14 or sealed["mapping"]["plan_sha256"] != receipt["plan_sha256"]:
-        raise RuntimeError("invalid Route 2 receipt")
-
-    discrepancy = {}
-    for name, point in (("baseline", optimization.first), ("candidate", best)):
-        discrepancy[name] = {
-            key: dict(surrogate=point.metrics[key], official=value, difference=point.metrics[key] - value,
-                      relative=(point.metrics[key] - value) / abs(value) if value else None)
-            for key, value in official[name]["metrics"].items()
+    if root.exists():
+        raise FileExistsError(str(root))
+    root.parent.mkdir(parents=True, exist_ok=True)
+    stage = root.parent / f".{root.name}.staging-{uuid4().hex}"
+    stage.mkdir(exist_ok=False)
+    try:
+        solver_path = loaded["solver"].path
+        official = {
+            name: _official(settings, point, stage / name, solver_path=solver_path)
+            for name, point in (("baseline", optimization.first), ("candidate", best))
         }
-    merit = optimization.merit
-    manifest = dict(
-        settings=asdict(settings), config=candidate["config"], controls=best.controls.tolist(),
-        method=optimization.method, termination=optimization.termination, history=optimization.history,
-        merit=dict(Q_ref=merit.Q_ref, limits=merit.limits.tolist(), multipliers=merit.multipliers.tolist(),
-                   penalty=merit.penalty),
-        adjoint=dict(second_order_upwind=False, primal_tol=1e-12, cpu_threads=1, controlled_benchmark=False),
-        coarea=coarea_audit(settings.topology), official=official, official_limits_Pa=caps,
-        official_margin_Pa={key: value - final[key] for key, value in caps.items()},
-        improvement_W=final["Q_adv_A"] - base["Q_adv_A"], surrogate_vs_official=discrepancy,
-        sample=sample, baseline_qc=baseline_qc, qc=qc, bundle_receipt=receipt,
-        warning_sha256=preview["warning_sha256"], warnings_zh=preview["warnings_zh"],
-        research_warning_acceptance=accept_research_warnings, software_digests=_software(),
-    )
-    (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False),
-                                        encoding="utf-8")
-    return manifest
+        base, final = (official[k]["metrics"] for k in ("baseline", "candidate"))
+        caps = {k: base[k] * factor for k, factor in zip(OBJECTIVES[1:], settings.pressure_factor, strict=True)}
+        if final["Q_adv_A"] <= base["Q_adv_A"] or any(final[k] > cap for k, cap in caps.items()):
+            raise RuntimeError(("official improvement or pressure constraint failed", base, final, caps))
+
+        sample = dict(route="phase_v2", sampling="boundaries", counts=[33, 17, 17], min_wall_mm=settings.t_min)
+        baseline_qc = _quality(official["baseline"]["config"], sample)
+        candidate = official["candidate"]
+        qc = _quality(candidate["config"], sample)
+        directory = stage / "candidate"
+        archive = dict(directory=directory, case_dir=directory, case_id=candidate["case_id"],
+                       result_id=candidate["result_id"])
+        plan = phase_bundle.build_standalone_phase_plan(
+            candidate["config"], sample=sample, source_kind="run", source_hashes=candidate["source_hashes"],
+            accepted=dict(archive=archive), workers=1,
+        )
+        preview = plan.preview
+        if (not preview["export_allowed"] or preview["stamp"]["integrity"] != "result_verified"
+                or preview["qc"] != qc):
+            raise RuntimeError(("archive QC did not reproduce the certificate", preview["qc"]["unresolved"]))
+        if preview["warnings_zh"] and not accept_research_warnings:
+            raise RuntimeError(("offline research warning acceptance required", preview["warnings_zh"]))
+        bundle = stage / "phase_v2"
+        receipt = phase_bundle.write_phase_bundle(plan, bundle, confirmed_warning_sha256=preview["warning_sha256"])
+        files = phase_bundle.verify_phase_bundle(bundle, plan=plan, expected_files=receipt["files"])
+        sealed = verify_sealed_v2_bundle(bundle, expected_provenance_sha256=receipt["provenance_sha256"])
+        if len(files) != 14 or sealed["mapping"]["plan_sha256"] != receipt["plan_sha256"]:
+            raise RuntimeError("invalid Route 2 receipt")
+
+        discrepancy = {}
+        for name, point in (("baseline", optimization.first), ("candidate", best)):
+            discrepancy[name] = {
+                key: dict(surrogate=point.metrics[key], official=value, difference=point.metrics[key] - value,
+                          relative=(point.metrics[key] - value) / abs(value) if value else None)
+                for key, value in official[name]["metrics"].items()
+            }
+        merit = optimization.merit
+        manifest = dict(
+            settings=asdict(settings), config=candidate["config"], controls=best.controls.tolist(),
+            method=optimization.method, termination=optimization.termination, history=optimization.history,
+            merit=dict(Q_ref=merit.Q_ref, limits=merit.limits.tolist(), multipliers=merit.multipliers.tolist(),
+                       penalty=merit.penalty),
+            adjoint=dict(second_order_upwind=False, primal_tol=1e-12, cpu_threads=1, controlled_benchmark=False),
+            coarea=coarea_audit(settings.topology), official=official, official_limits_Pa=caps,
+            official_margin_Pa={key: value - final[key] for key, value in caps.items()},
+            improvement_W=final["Q_adv_A"] - base["Q_adv_A"], surrogate_vs_official=discrepancy,
+            sample=sample, baseline_qc=baseline_qc, qc=qc, bundle_receipt=receipt,
+            warning_sha256=preview["warning_sha256"], warnings_zh=preview["warnings_zh"],
+            research_warning_acceptance=accept_research_warnings, software_digests=_software(loaded),
+        )
+        _write_manifest(stage / "manifest.json", manifest)
+        stage.rename(root)
+        return manifest
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
 
 
 def main(argv=None):
@@ -470,6 +517,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.output.exists() or args.steps < 1:
         parser.error("use a new output directory and a positive step budget")
+    _resolve_extensions()
     run = optimize_design(steps=args.steps, progress=lambda row: print(row["metrics"], flush=True))
     manifest = certify_adjoint_design(run, args.output, accept_research_warnings=args.accept_research_warnings)
     print(json.dumps(dict(manifest=str(args.output / "manifest.json"), improvement_W=manifest["improvement_W"],

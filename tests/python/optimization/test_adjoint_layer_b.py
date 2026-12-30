@@ -298,3 +298,70 @@ def test_real_1024_optimization_official_and_route2(tmp_path):
     assert mapped["source"]["result_id"] == best["result_id"]
     assert mapped["source"]["integrity"] == "result_verified"
     assert mapped["warnings_zh"] == manifest["warnings_zh"]
+
+
+def test_adjoint_design_resolves_solver_consistently_across_deployments(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from tm1.applications.optimization import adjoint_design
+    from tm1.cpp_interface import extensions
+
+    loaded_default = extensions.load("solver", os.environ.get("TPMSHX_NATIVE_SOLVER_EXTENSION"))
+    geom = extensions.load("geometry")
+    prep = extensions.load("preparation")
+    res = extensions.load("result")
+
+    probe = (
+        "import json, os; from tm1.applications.optimization import adjoint_design; "
+        "from tm1.cpp_interface import extensions; "
+        "d = adjoint_design._resolve_extensions(); "
+        "sw = adjoint_design._software(d); "
+        "print(json.dumps({'solver_path': str(d['solver'].path), 'exts': sw['extensions']}))"
+    )
+    # Deployment 1: normal full checkout with zero solver env overrides.
+    env_clean = {k: v for k, v in os.environ.items()
+                 if k not in ("TPMSHX_NATIVE_SOLVER_EXTENSION", "TPMSHX_SOLVER_EXTENSION")}
+    if (extensions.PUBLISHED_LIBRARY_DIR / "windows-x64" / "_tm1_solver.pyd").is_file():
+        p1 = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", probe], env=env_clean,
+                            text=True, encoding="utf-8", capture_output=True, check=True)
+        out1 = json.loads(p1.stdout)
+        assert out1["exts"]["solver"] == loaded_default.sha256
+
+    # Deployment 2: linked worktree with ONLY the 4 documented vars (no TPMSHX_SOLVER_EXTENSION, no local lib dir).
+    probe_linked = (
+        "import json, pathlib; from tm1.cpp_interface import extensions; "
+        f"extensions.PUBLISHED_LIBRARY_DIR = pathlib.Path({str(tmp_path / 'empty-lib')!r}); "
+        "from tm1.applications.optimization import adjoint_design; "
+        "d = adjoint_design._resolve_extensions(); "
+        "sw = adjoint_design._software(d); "
+        "print(json.dumps({'solver_path': str(d['solver'].path), 'exts': sw['extensions']}))"
+    )
+    env_linked = {k: v for k, v in os.environ.items() if not k.startswith("TPMSHX_")}
+    env_linked.update({
+        "TPMSHX_NATIVE_SOLVER_EXTENSION": str(loaded_default.path),
+        "TPMSHX_GEOMETRY_EXTENSION": str(geom.path),
+        "TPMSHX_PREPARATION_EXTENSION": str(prep.path),
+        "TPMSHX_RESULT_EXTENSION": str(res.path),
+    })
+    p2 = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", probe_linked], env=env_linked,
+                        text=True, encoding="utf-8", capture_output=True, check=True)
+    out2 = json.loads(p2.stdout)
+    assert out2["exts"] == {
+        "solver": loaded_default.sha256,
+        "preparation": prep.sha256,
+        "geometry": geom.sha256,
+        "result": res.sha256,
+    }
+
+    # Interrupted manifest write must not leave partial output or staging directories behind.
+    def boom(path, manifest):
+        raise OSError("injected manifest write failure")
+
+    monkeypatch.setattr(adjoint_design, "_write_manifest", boom)
+    out_dir = tmp_path / "aborted-run"
+    settings = Settings(grid=(6, 4, 4), shape=(2, 2, 2))
+    run = optimize_design(settings=settings, steps=1)
+    with pytest.raises(OSError, match="injected manifest write failure"):
+        certify_adjoint_design(run, out_dir, accept_research_warnings=True)
+    assert not out_dir.exists()
+    assert not list(tmp_path.glob(".aborted-run.staging-*"))

@@ -36,7 +36,13 @@ python main.py summary examples/cases/air_2d.json --dry-run
 python main.py run examples/cases/air_2d.json -o .cache/air_2d
 python main.py design examples/cases/design_case.json -o .cache/design
 python main.py optimize INPUT.json .cache/opt
-python -B -X utf8 -m tm1.mcp --workspace .cache/mcp-workspace
+```
+
+Start the MCP server from the repository root with `PYTHONPATH=src` and an absolute local workspace path outside the repository, installation, and desktop workspace trees (see [docs/api-contracts.md](api-contracts.md)):
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+& (Get-Content .venv-path -TotalCount 1) -B -X utf8 -m tm1.mcp --workspace E:\TM1-MCP
 ```
 
 Three-stage Python entry (`src/tm1/compute.py`):

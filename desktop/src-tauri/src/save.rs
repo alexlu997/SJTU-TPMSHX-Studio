@@ -294,6 +294,206 @@ fn discard_temp(file: &File) {
 const STREAM_LIMIT: u64 = 2 << 30;
 const SPACE: &str = "磁盘空间不足，写入后须保留至少 1 GiB";
 const IO: &str = "导出读写失败，请检查文件和磁盘空间";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamIntent {
+    version: u32,
+    id: String,
+    parent_path: PathBuf,
+    parent_id: [u32; 3],
+    tmp_name: String,
+    tmp_id: Option<[u32; 3]>,
+}
+
+fn stream_intents_dir() -> PathBuf {
+    crate::workspace::paths()
+        .v1
+        .join("tmp")
+        .join("stream-intents")
+}
+
+fn final_name_raw(file: &File) -> Reply<Vec<u16>> {
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(INVALID.into());
+    }
+    buf.truncate(n);
+    Ok(buf)
+}
+
+fn file_identity(file: &File) -> Reply<[u32; 3]> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if !local_handle(file)
+        || unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+    {
+        return Err(INVALID.into());
+    }
+    Ok([
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ])
+}
+
+fn write_stream_intent(dir: &Path, path: &Path, intent: &StreamIntent) -> Reply<()> {
+    fs::create_dir_all(dir).map_err(|_| IO)?;
+    let payload = serde_json::to_vec(intent).map_err(|_| IO)?;
+    let part = dir.join(format!(".{}.part", crate::workspace::uuid()?));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .access_mode(FILE_GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&part)
+        .map_err(|_| IO)?;
+    let result = file
+        .write_all(&payload)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| IO.to_string())
+        .and_then(|_| publish(&file, path, true));
+    if result.is_err() {
+        discard_temp(&file);
+    }
+    result
+}
+
+pub(crate) fn reclaim_stream_intents() {
+    reclaim_stream_intents_in(&stream_intents_dir());
+}
+
+pub(crate) fn reclaim_stream_intents_in(intents_dir: &Path) {
+    let Ok(entries) = fs::read_dir(intents_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.ends_with(".part") {
+            if let Ok(file) = OpenOptions::new()
+                .access_mode(FILE_GENERIC_READ | DELETE)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&entry_path)
+            {
+                if file.metadata().is_ok_and(|m| {
+                    m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                }) {
+                    discard_temp(&file);
+                }
+            }
+            continue;
+        }
+        let Some(stem) = name_str.strip_suffix(".json") else {
+            continue;
+        };
+        let Ok(raw) = fs::read(&entry_path) else {
+            continue;
+        };
+        let Ok(intent) = serde_json::from_slice::<StreamIntent>(&raw) else {
+            continue;
+        };
+        if intent.version != 1
+            || intent.id != stem
+            || !crate::study::id(&intent.id)
+            || intent.tmp_name != format!(".tm1-{}.tmp", intent.id)
+        {
+            continue;
+        }
+        let pins = match crate::workspace::pin_chain(&intent.parent_path) {
+            Ok(mut pins) => {
+                if pins.is_empty() {
+                    match crate::block::Pinned::new(intent.parent_path.clone()) {
+                        Ok(pin) => pins.push(pin),
+                        Err(_) => {
+                            if !intent.parent_path.exists() {
+                                let _ = fs::remove_file(&entry_path);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                pins
+            }
+            Err(_) => {
+                if !intent.parent_path.exists() {
+                    let _ = fs::remove_file(&entry_path);
+                }
+                continue;
+            }
+        };
+        let Some(parent_pin) = pins.last() else {
+            continue;
+        };
+        if crate::ntop_save::identity(parent_pin).ok() != Some(intent.parent_id) {
+            let _ = fs::remove_file(&entry_path);
+            continue;
+        }
+        let tmp_path = intent.parent_path.join(&intent.tmp_name);
+        match OpenOptions::new()
+            .access_mode(FILE_GENERIC_READ | DELETE)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp_path)
+        {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = fs::remove_file(&entry_path);
+            }
+            Err(_) => {}
+            Ok(file) => {
+                let verified = (|| -> bool {
+                    let Ok(meta) = file.metadata() else {
+                        return false;
+                    };
+                    if !meta.is_file()
+                        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                        || !local_handle(&file)
+                    {
+                        return false;
+                    }
+                    let (Ok(mut expected_name), Ok(actual_name)) =
+                        (final_name_raw(parent_pin.file()), final_name_raw(&file))
+                    else {
+                        return false;
+                    };
+                    if expected_name.last() != Some(&(b'\\' as u16)) {
+                        expected_name.push(b'\\' as u16);
+                    }
+                    expected_name.extend(intent.tmp_name.encode_utf16());
+                    if actual_name != expected_name {
+                        return false;
+                    }
+                    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+                        || info.nNumberOfLinks != 1
+                    {
+                        return false;
+                    }
+                    let actual_id = [
+                        info.dwVolumeSerialNumber,
+                        info.nFileIndexHigh,
+                        info.nFileIndexLow,
+                    ];
+                    match intent.tmp_id {
+                        Some(expected_id) => actual_id == expected_id,
+                        None => meta.len() == 0,
+                    }
+                })();
+                if verified {
+                    discard_temp(&file);
+                }
+                drop(file);
+                let _ = fs::remove_file(&entry_path);
+            }
+        }
+    }
+}
+
 pub(crate) struct StreamTarget {
     pub path: PathBuf,
     pins: Vec<crate::block::Pinned>,
@@ -345,6 +545,29 @@ pub(crate) fn publish_stream(
     check: impl Fn() -> Reply<()>,
     commit: impl FnOnce(&File, &Path) -> Reply<()>,
 ) -> Reply<()> {
+    publish_stream_in(
+        &stream_intents_dir(),
+        source,
+        leaf,
+        target,
+        bytes,
+        expected,
+        check,
+        commit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_stream_in(
+    intents_dir: &Path,
+    source: &crate::block::Pinned,
+    leaf: &str,
+    target: StreamTarget,
+    bytes: u64,
+    expected: &str,
+    check: impl Fn() -> Reply<()>,
+    commit: impl FnOnce(&File, &Path) -> Reply<()>,
+) -> Reply<()> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     if !(1..=STREAM_LIMIT).contains(&bytes)
@@ -374,19 +597,42 @@ pub(crate) fn publish_stream(
         return Err(SPACE.into());
     }
     check()?;
-    let tmp = parent.join(format!(".tm1-{}.tmp", crate::workspace::uuid()?));
-    let mut file = OpenOptions::new()
+    let id = crate::workspace::uuid()?;
+    let tmp_name = format!(".tm1-{id}.tmp");
+    let parent_pin = target.pins.last().ok_or(INVALID)?;
+    let parent_id = crate::ntop_save::identity(parent_pin)?;
+    let parent_resolved = parent_pin.absolute_name()?;
+    let intent_path = intents_dir.join(format!("{id}.json"));
+    let mut intent = StreamIntent {
+        version: 1,
+        id,
+        parent_path: parent_resolved,
+        parent_id,
+        tmp_name: tmp_name.clone(),
+        tmp_id: None,
+    };
+    write_stream_intent(intents_dir, &intent_path, &intent)?;
+    let tmp = parent.join(&tmp_name);
+    let mut file = match OpenOptions::new()
         .write(true)
         .access_mode(FILE_GENERIC_WRITE | DELETE)
         .share_mode(0)
         .create_new(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(tmp)
-        .map_err(|_| IO)?;
+        .open(&tmp)
+    {
+        Ok(file) => file,
+        Err(_) => {
+            let _ = fs::remove_file(&intent_path);
+            return Err(IO.into());
+        }
+    };
     let result = (|| -> Reply<()> {
         if !local_handle(&file) {
             return Err(INVALID.into());
         }
+        intent.tmp_id = Some(file_identity(&file)?);
+        write_stream_intent(intents_dir, &intent_path, &intent)?;
         let mut buf = vec![0; 128 << 10];
         let mut count = 0;
         let mut sha = Sha256::new();
@@ -413,6 +659,13 @@ pub(crate) fn publish_stream(
     })();
     if result.is_err() {
         discard_temp(&file);
+        drop(file);
+        if !tmp.exists() {
+            let _ = fs::remove_file(&intent_path);
+        }
+    } else {
+        drop(file);
+        let _ = fs::remove_file(&intent_path);
     }
     result
 }
@@ -552,5 +805,106 @@ mod paraview_tests {
         fs::remove_file(src).unwrap();
         drop(input);
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn stream_crash_child() {
+        let Ok(mode) = std::env::var("TM1_TEST_STREAM_CRASH_MODE") else {
+            return;
+        };
+        let src_dir = PathBuf::from(std::env::var_os("TM1_TEST_STREAM_SRC_DIR").unwrap());
+        let dst_path = PathBuf::from(std::env::var_os("TM1_TEST_STREAM_DST").unwrap());
+        let intents_dir = PathBuf::from(std::env::var_os("TM1_TEST_STREAM_INTENTS").unwrap());
+        let leaf = "source.bin";
+        let payload = fs::read(src_dir.join(leaf)).unwrap();
+        let digest = crate::ntop_save::hex(&Sha256::digest(&payload));
+        let input = Pinned::new(src_dir).unwrap();
+        let target = StreamTarget::new(dst_path, SaveKind::ParaviewVtr).unwrap();
+        let checks = std::cell::Cell::new(0usize);
+        let _ = publish_stream_in(
+            &intents_dir,
+            &input,
+            leaf,
+            target,
+            payload.len() as u64,
+            &digest,
+            || {
+                let n = checks.get() + 1;
+                checks.set(n);
+                if mode == "after_chunk" && n == 3 {
+                    std::process::exit(93);
+                }
+                Ok(())
+            },
+            |file, path| match mode.as_str() {
+                "after_sync" => std::process::exit(93),
+                "after_rename" => {
+                    publish(file, path, false).unwrap();
+                    std::process::exit(93);
+                }
+                _ => publish(file, path, false),
+            },
+        );
+    }
+
+    #[test]
+    fn stream_crash_recovery_covers_write_sync_and_post_rename() {
+        let root = std::env::temp_dir().join(format!("tm1-stream-crash-{}", uuid().unwrap()));
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        let intents_dir = root.join("intents");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::create_dir_all(&intents_dir).unwrap();
+        let payload: Vec<u8> = (0..(512 << 10)).map(|i| (i % 251) as u8).collect();
+        fs::write(src_dir.join("source.bin"), &payload).unwrap();
+        // Unrelated user file with .tm1-*.tmp name must never be touched by wildcard scanning.
+        let bystander = dst_dir.join(".tm1-00000000-0000-4000-8000-000000000000.tmp");
+        fs::write(&bystander, b"keep-me").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        for mode in ["after_chunk", "after_sync", "after_rename"] {
+            let dst = dst_dir.join(format!("{mode}.vtr"));
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "save::paraview_tests::stream_crash_child",
+                    "--nocapture",
+                ])
+                .env("TM1_TEST_STREAM_CRASH_MODE", mode)
+                .env("TM1_TEST_STREAM_SRC_DIR", &src_dir)
+                .env("TM1_TEST_STREAM_DST", &dst)
+                .env("TM1_TEST_STREAM_INTENTS", &intents_dir)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(93), "{mode}");
+            reclaim_stream_intents_in(&intents_dir);
+            let remaining_intents: Vec<_> = fs::read_dir(&intents_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert!(
+                remaining_intents.is_empty(),
+                "{mode}: {remaining_intents:?}"
+            );
+            let tmp_files: Vec<_> = fs::read_dir(&dst_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(".tm1-") && n.ends_with(".tmp"))
+                .collect();
+            assert_eq!(
+                tmp_files,
+                vec![".tm1-00000000-0000-4000-8000-000000000000.tmp"],
+                "{mode}"
+            );
+            if mode == "after_rename" {
+                assert_eq!(fs::read(&dst).unwrap(), payload);
+            } else {
+                assert!(!dst.exists(), "{mode} should not publish target");
+            }
+        }
+        assert_eq!(fs::read(&bystander).unwrap(), b"keep-me");
+        fs::remove_dir_all(&root).unwrap();
     }
 }

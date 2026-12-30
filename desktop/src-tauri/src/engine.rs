@@ -767,6 +767,7 @@ pub struct Worker {
     state: Arc<Mutex<JobState>>,
     _root: Arc<Pinned>,
     exchange: Arc<Mutex<Option<Arc<Pinned>>>>,
+    readers: Arc<transfer::ReaderGate>,
     handles: Arc<Mutex<transfer::Handles>>,
     transport: RpcTransport,
     pub(crate) gate: Option<Gate>,
@@ -815,6 +816,7 @@ impl Worker {
         let base = paths().v1.join("exchange");
         let pinned = Pinned::new(base.clone())?;
         pinned.reclaim();
+        crate::save::reclaim_stream_intents();
         let replay = bench::import(&session)?;
         let mut cmd = python(&temp)?;
         #[cfg(test)]
@@ -965,6 +967,7 @@ impl Worker {
             state,
             _root: Arc::new(pinned),
             exchange: Arc::new(Mutex::new(None)),
+            readers: Arc::new(transfer::ReaderGate::default()),
             handles,
             transport,
             gate: None,
@@ -2725,6 +2728,7 @@ impl Worker {
     pub async fn shutdown(&self) {
         self.drain();
         *self.exchange.recover_lock() = None;
+        let _ = self.readers.wait_zero(Duration::from_secs(2)).await;
         let _ = timeout(Duration::from_secs(7), async {
             let _ = self.rpc("sys.shutdown", json!({})).await;
             self.wait_child().await
@@ -2966,6 +2970,53 @@ mod tests {
         assert!(
             !session.exists(),
             "exchange session dir should be reclaimed after shutdown"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[tokio::test]
+    async fn shutdown_waits_for_inflight_reader_before_reclaim() {
+        let root = std::env::temp_dir().join(format!("tm1-ex-read-{}", uuid().unwrap()));
+        let token = "1123456789abcdef0123456789abcdef";
+        let session = root.join(token);
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("session.lock"), [0u8]).unwrap();
+        let payload = session.join(format!("{token}.bin"));
+        fs::write(&payload, [7u8; 64]).unwrap();
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pinned_root = Pinned::new(root.clone()).unwrap();
+        let pinned_session = pinned_root.session(token).unwrap();
+        let w = Worker::attach(child, &Watch::default(), root.clone(), pinned_root).unwrap();
+        *w.exchange.recover_lock() = Some(Arc::new(pinned_session));
+        // Hold a real read-only handle (without FILE_SHARE_DELETE) and active reader guard across shutdown entry.
+        let guard = w.readers.enter();
+        let handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&payload)
+                .unwrap()
+        };
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(handle);
+            drop(guard);
+        });
+        let started = Instant::now();
+        w.shutdown().await;
+        release.await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        w._root.reclaim_entries();
+        assert!(
+            !session.exists(),
+            "session dir should be reclaimed cleanly once in-flight reader closes"
         );
         let _ = fs::remove_dir_all(&root);
     }

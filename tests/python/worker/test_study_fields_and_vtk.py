@@ -3,7 +3,10 @@
 from hashlib import sha256
 from importlib.util import find_spec
 import json
+import os
 from uuid import uuid4
+
+import pytest
 
 from .client import HELLO
 from .test_p2c_history_store import desktop_worker, _fast_2d_config
@@ -251,3 +254,61 @@ def test_late_study_descriptor_restores_shared_quota(tmp_path):
     finally:
         reads.close()
         exchange.close()
+
+
+@pytest.mark.windows_only
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+def test_paraview_release_io_failure_recovers_without_manual_old_id(tmp_path):
+    cfg = hx_base()["config"]
+    sid = f"{uuid4()}-1"
+    tmp = tmp_path / "v1/tmp" / sid
+    with desktop_worker(tmp_path, sid, hx=True) as (c, _exchange):
+        current = c.call("case.normalize_config", dict(config=cfg))
+        grid = c.call("case.preview_grid", dict(config=cfg))
+        preflight = c.call("case.preflight", dict(config=cfg))
+        params = dict(
+            kind="full",
+            config=cfg,
+            resolved=cfg,
+            request_id=str(uuid4()),
+            source=dict(kind="file", label="history.json"),
+            grid_summary=dict(actual_shape=grid["actual_shape"]),
+            physics=dict(
+                revision=1,
+                resources_sha256=current["resources_sha256"],
+                evidence_sha256=preflight["calibration_evidence"]["overall"]["evidence_sha256"],
+            ),
+        )
+        jid = c.call("history.submit", params)["job"]["job_id"]
+        assert c.wait_state(jid, {"completed", "failed"})["state"] == "completed"
+        row, = c.call("history.list", dict(visibility="visible"))["items"]
+        opened = c.call("history.open", dict(job_id=jid, row_version=row["row_version"]))
+        base_req = dict(
+            job_id=jid,
+            expected_result_id=opened["result_id"],
+            result_sha256=opened["result_sha256"],
+            metrics_sha256=opened["metrics_sha256"],
+            options=dict(format="vtr", fields=["Ta", "Ts"], compression="none"),
+        )
+        rid1 = str(uuid4())
+        doc1 = c.call("result.export_paraview", dict(base_req, request_id=rid1))
+        assert doc1["request_id"] == rid1
+        staged1 = tmp / f"export-{rid1}.vtr"
+        assert staged1.is_file()
+        # While active and unreleased, a new export must be rejected with block.busy.
+        busy = c.response(c.send("result.export_paraview", dict(base_req, request_id=str(uuid4()))))
+        assert busy["error"]["data"]["code"] == "block.busy"
+        # Hold a read handle so release_paraview fails with paraview.io.
+        with staged1.open("rb"):
+            failed_rel = c.response(c.send("result.release_paraview", dict(request_id=rid1)))
+            assert failed_rel["error"]["data"]["code"] == "paraview.io"
+            still_locked = c.response(c.send("result.export_paraview", dict(base_req, request_id=str(uuid4()))))
+            assert still_locked["error"]["data"]["code"] == "paraview.io"
+        # Once the transient lock clears, a brand new export succeeds without manually re-sending rid1.
+        rid2 = str(uuid4())
+        doc2 = c.call("result.export_paraview", dict(base_req, request_id=rid2))
+        assert doc2["request_id"] == rid2 and not staged1.exists()
+        staged2 = tmp / f"export-{rid2}.vtr"
+        assert staged2.is_file()
+        assert c.call("result.release_paraview", dict(request_id=rid2))["released"]
+        assert not staged2.exists()

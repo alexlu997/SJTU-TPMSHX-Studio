@@ -454,6 +454,45 @@ pub(crate) enum ExportSource {
 
 const STALE: &str = "导出来源已失效或操作已取消";
 
+pub(crate) async fn drain_pending_paraview_release(
+    s: &Session,
+    w: &crate::engine::Worker,
+) -> Reply<()> {
+    let pending = {
+        let mut slot = s.paraview_pending_release.recover_lock();
+        match slot.as_ref() {
+            Some((generation, id)) if *generation == w.generation => Some(id.clone()),
+            Some(_) => {
+                *slot = None;
+                None
+            }
+            None => None,
+        }
+    };
+    if let Some(old_id) = pending {
+        w.rpc("result.release_paraview", json!({"request_id": old_id}))
+            .await?;
+        clear_pending_paraview_release(s, w.generation, &old_id);
+    }
+    Ok(())
+}
+
+pub(crate) fn record_pending_paraview_release(s: &Session, generation: u32, request_id: String) {
+    if study::generation_ok(s, generation) {
+        *s.paraview_pending_release.recover_lock() = Some((generation, request_id));
+    }
+}
+
+pub(crate) fn clear_pending_paraview_release(s: &Session, generation: u32, request_id: &str) {
+    let mut slot = s.paraview_pending_release.recover_lock();
+    if slot
+        .as_ref()
+        .is_some_and(|(g, id)| *g == generation && id == request_id)
+    {
+        *slot = None;
+    }
+}
+
 fn verify_export(s: &Session, t: &ExportTicket) -> Reply<()> {
     if !study::generation_ok(s, t.generation)
         || s.sweep.recover_lock().closing
@@ -553,6 +592,7 @@ async fn stage_and_publish(
         _ => return Err("导出格式无效".into()),
     };
     let w = s.current(t.generation).await?;
+    drain_pending_paraview_release(s, &w).await?;
     let target = {
         let _guard = s.dialog.try_lock().map_err(|_| BUSY)?;
         let Some(path) = save::choose(window, true, kind).await? else {
@@ -662,6 +702,11 @@ async fn stage_and_publish(
             json!({"request_id":t.request_id}),
         )
         .await;
+    if release.is_err() {
+        record_pending_paraview_release(s, t.generation, t.request_id.clone());
+    } else {
+        clear_pending_paraview_release(s, t.generation, &t.request_id);
+    }
     published.map(|mut receipt| {
         if !release.is_ok_and(|v| v["released"] == true) {
             receipt["warning"] = json!("文件已保存，暂存清理未确认。请勿重复导出。");
@@ -680,10 +725,10 @@ pub(crate) async fn verify_staged_volume(worker: &crate::engine::Worker, mut req
         request["op"] = json!("export_paraview");
         request["v"] = json!(1);
         study::validate(&request, "DesignRead").unwrap();
-        ("study.export_paraview", json!({"request":request}))
+        ("study.export_paraview", json!({"request": request.clone()}))
     } else {
         study::validate(&request, "ResultExport").unwrap();
-        ("result.export_paraview", request)
+        ("result.export_paraview", request.clone())
     };
     let dir = paths().v1.join("tmp").join(worker.study_session().unwrap());
     let pins = pin_chain(&dir).unwrap();
@@ -709,4 +754,70 @@ pub(crate) async fn verify_staged_volume(worker: &crate::engine::Worker, mut req
     assert!(!dir.join(&leaf).exists());
     assert_eq!(to.metadata().unwrap().len(), doc["bytes"].as_u64().unwrap());
     std::fs::remove_file(to).unwrap();
+
+    // Exercise transient paraview.io release failure -> pending drain -> clean next export.
+    let rid_retry = uuid().unwrap();
+    let mut req_retry = request.clone();
+    if req_retry.get("pick").is_some() {
+        req_retry["request_id"] = json!(rid_retry);
+        let doc2 = worker
+            .rpc("study.export_paraview", json!({"request": req_retry}))
+            .await
+            .unwrap();
+        assert_eq!(doc2["request_id"], rid_retry);
+    } else {
+        req_retry["request_id"] = json!(rid_retry);
+        let doc2 = worker
+            .rpc("result.export_paraview", req_retry)
+            .await
+            .unwrap();
+        assert_eq!(doc2["request_id"], rid_retry);
+    }
+    let leaf2 = format!("export-{rid_retry}.vtr");
+    let session = Session::default();
+    session
+        .active_generation
+        .store(worker.generation, std::sync::atomic::Ordering::Release);
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let _hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(dir.join(&leaf2))
+            .unwrap();
+        assert!(worker
+            .rpc("result.release_paraview", json!({"request_id": rid_retry}))
+            .await
+            .is_err());
+        record_pending_paraview_release(&session, worker.generation, rid_retry.clone());
+    }
+    drain_pending_paraview_release(&session, worker)
+        .await
+        .unwrap();
+    assert!(session.paraview_pending_release.recover_lock().is_none());
+    assert!(!dir.join(&leaf2).exists());
+}
+
+#[cfg(test)]
+mod paraview_recovery_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn pending_paraview_release_is_generation_scoped_and_cleared_on_retire() {
+        let session = Session::default();
+        session.active_generation.store(7, Ordering::Release);
+        record_pending_paraview_release(&session, 6, "stale-id".into());
+        assert!(session.paraview_pending_release.recover_lock().is_none());
+        record_pending_paraview_release(&session, 7, "gen7-id".into());
+        assert_eq!(
+            session.paraview_pending_release.recover_lock().as_ref(),
+            Some(&(7, "gen7-id".to_owned()))
+        );
+        clear_pending_paraview_release(&session, 7, "other-id");
+        assert!(session.paraview_pending_release.recover_lock().is_some());
+        session.retired(7);
+        assert!(session.paraview_pending_release.recover_lock().is_none());
+    }
 }

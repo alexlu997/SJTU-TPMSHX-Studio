@@ -190,6 +190,7 @@ def test_worker_client_standalone_mcp_hello(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.windows_only
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Object")
 def test_outer_job_close_kills_descendants():
     import _winapi
@@ -219,6 +220,7 @@ child.wait()
                 proc.kill()
 
 
+@pytest.mark.windows_only
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Object")
 def test_client_disconnect_closes_outer_job_and_scrubs_child_env(tmp_path):
     import _winapi
@@ -292,6 +294,7 @@ def test_mcp_child_latches_phase_cancel_before_handler(tmp_path, monkeypatch, di
     assert checked == [(True, True, None)]
 
 
+@pytest.mark.windows_only
 @pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
 def test_unlink_retry_with_real_reader(tmp_path):
     exchange = FieldExchange(tmp_path / "ex", cap_bytes=16)
@@ -314,3 +317,58 @@ def test_unlink_retry_with_real_reader(tmp_path):
         assert exchange._reserved_bytes == 0
     finally:
         exchange.close()
+
+
+@pytest.mark.windows_only
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+def test_field_exchange_close_preserves_session_lock_while_payload_locked(tmp_path):
+    exchange = FieldExchange(tmp_path / "ex", cap_bytes=64)
+    session_dir = exchange.session_dir
+    bid = exchange.publish_binary(lambda f: f.write(b"z" * 16), 16)
+    payload = session_dir / f"{bid}.bin"
+    with payload.open("rb"):
+        exchange.close()
+        assert payload.is_file()
+        assert (session_dir / "session.lock").is_file()
+    # After the reader drops its handle, session.lock remains verifiable and lockable for reclaim.
+    from tm1.file_io.output_lock import hold_lock
+    with hold_lock(session_dir / "session.lock"):
+        payload.unlink()
+    (session_dir / "session.lock").unlink()
+    session_dir.rmdir()
+    assert not session_dir.exists()
+
+    clean = FieldExchange(tmp_path / "ex-clean", cap_bytes=64)
+    clean_dir = clean.session_dir
+    clean.publish_binary(lambda f: f.write(b"y" * 16), 16)
+    clean.close()
+    assert not clean_dir.exists()
+
+
+def test_daily_windows_skipif_tests_are_marked_windows_only():
+    import ast
+
+    daily = [
+        line.strip()
+        for line in (ROOT / "tests/python/ci_daily.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    missing = []
+    for entry in daily:
+        file_part, _, func_part = entry.partition("::")
+        target = ROOT / file_part
+        files = sorted(target.rglob("test_*.py")) if target.is_dir() else [target]
+        for path in files:
+            source = path.read_text(encoding="utf-8")
+            if "skipif" not in source:
+                continue
+            tree = ast.parse(source, filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if func_part and node.name != func_part:
+                        continue
+                    decs = [ast.unparse(d) for d in node.decorator_list]
+                    if any("skipif" in d and ("nt" in d or "win32" in d) for d in decs):
+                        if not any("windows_only" in d for d in decs):
+                            missing.append(f"{path.relative_to(ROOT)}:{node.lineno}:{node.name}")
+    assert missing == []

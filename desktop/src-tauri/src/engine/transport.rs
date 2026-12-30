@@ -96,6 +96,8 @@ fn priority(method: &str) -> bool {
             | "study.publish_ack"
             | "study.ntop_publish_ack"
             | "result.release_block"
+            | "result.cancel_paraview"
+            | "result.release_paraview"
             | "sys.shutdown"
     )
 }
@@ -819,6 +821,36 @@ mod tests {
             assert!(task.await.unwrap().is_err());
         }
         assert!(rpc.0.pending.recover_lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn paraview_cancel_and_release_bypass_saturated_normal_queue() {
+        let (rpc, mut requests, mut replies) = pair(49);
+        let mut normal = vec![];
+        for tag in 0..24 {
+            normal.push(start(&rpc, "history.list", tag));
+            let _ = read(&mut requests).await;
+        }
+        assert!(start(&rpc, "history.list", 24)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("队列已满"));
+        for method in ["result.cancel_paraview", "result.release_paraview"] {
+            let task = start(&rpc, method, 99);
+            let req = read(&mut requests).await;
+            assert_eq!(req["method"], method);
+            send(
+                &mut replies,
+                json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true}}),
+            )
+            .await;
+            assert_eq!(task.await.unwrap().unwrap()["ok"], true);
+        }
+        rpc.retire();
+        for task in normal {
+            assert!(task.await.unwrap().is_err());
+        }
     }
 
     #[tokio::test]

@@ -220,3 +220,43 @@ def test_all_input_objects_are_closed():
     assert len(definitions) == 17
     check(list(definitions.values()))
     assert "token" not in str(definitions).lower()
+
+
+def test_first_run_doc_mcp_example_handshakes_cleanly(tmp_path):
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    doc = (root / "docs/first-run.md").read_text(encoding="utf-8")
+    assert ".cache/mcp-workspace" not in doc
+    assert "PYTHONPATH" in doc and "-m tm1.mcp --workspace" in doc
+    ws = tmp_path / "mcp-doc-smoke"
+    env = dict(os.environ, PYTHONPATH=str(root / "src"))
+    req = (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": {"name": "doc-check", "version": "1"},
+                    "capabilities": {},
+                },
+            }
+        )
+        + "\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-m", "tm1.mcp", "--workspace", str(ws)],
+        input=req,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        cwd=root,
+        env=env,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stderr == ""
+    reply = json.loads(proc.stdout.strip())
+    assert reply["id"] == 1 and reply["result"]["protocolVersion"] == "2025-11-25"

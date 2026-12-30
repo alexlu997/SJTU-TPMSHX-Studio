@@ -44,6 +44,7 @@ struct Session {
     dialog: Mutex<()>,
     publication: Mutex<()>,
     paraview: std::sync::Mutex<Option<result_export::ExportTicket>>,
+    paraview_pending_release: std::sync::Mutex<Option<(u32, String)>>,
     exports: std::sync::Mutex<ntop_save::Publications>,
     builds: std::sync::Mutex<ntop_build::Publications>,
     watch: tree::Watch,
@@ -154,6 +155,12 @@ impl Session {
             Ordering::Acquire,
         );
         self.clear_prompt_generation(generation);
+        {
+            let mut pending = self.paraview_pending_release.recover_lock();
+            if pending.as_ref().is_some_and(|(g, _)| *g == generation) {
+                *pending = None;
+            }
+        }
         self.exports.recover_lock().revoke_generation(generation);
         self.builds.recover_lock().revoke_generation(generation);
         let mut gate = self.sweep.recover_lock();
@@ -871,6 +878,7 @@ fn main() {
             record_check
         ])
         .setup(|app| {
+            save::reclaim_stream_intents();
             let data = paths().v1.join("webview");
 
             let builder =
@@ -1517,5 +1525,59 @@ mod tests {
             .await
             .unwrap();
         harness::actor::tests::real_report(service).await;
+
+        // V5-D1-01 real-worker check: holding a block read handle across shutdown preserves
+        // session.lock so the next generation reclaims both the payload and session dir cleanly.
+        let watch = tree::Watch::default();
+        let mut w1 = Worker::start(&watch).await.unwrap();
+        let mesh = w1
+            .describe_mesh(
+                engine::MeshRequest::Config {
+                    config: engine::fixture("air-3d"),
+                },
+                "S".into(),
+                "low".into(),
+            )
+            .await
+            .unwrap();
+        let rid = mesh["resource_id"].as_str().unwrap();
+        let bin_path = exchange_file(rid);
+        let session_dir = bin_path.parent().unwrap().to_path_buf();
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            let _held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&bin_path)
+                .unwrap();
+            w1.shutdown().await;
+            assert!(bin_path.is_file());
+            assert!(session_dir.join("session.lock").is_file());
+        }
+        let mut w2 = Worker::start(&watch).await.unwrap();
+        assert!(
+            !session_dir.exists(),
+            "next worker launch must reclaim held session dir"
+        );
+        let mesh2 = w2
+            .describe_mesh(
+                engine::MeshRequest::Config {
+                    config: engine::fixture("air-3d"),
+                },
+                "S".into(),
+                "low".into(),
+            )
+            .await
+            .unwrap();
+        let raw2 = w2
+            .consume_mesh(mesh2["resource_id"].as_str().unwrap(), false)
+            .await
+            .unwrap();
+        assert_eq!(raw2.len() as u64, mesh2["byte_length"].as_u64().unwrap());
+        w2.shutdown().await;
+        assert!(!std::fs::read_dir(paths().v1.join("exchange"))
+            .unwrap()
+            .any(|_| true));
     }
 }

@@ -662,14 +662,42 @@ class FieldExchange:
             self._blocks.clear()
             self._header_cache.clear()
             self._reserved_bytes = 0
+        session_dir = self.session_dir
+        all_removed = True
+        if session_dir is not None and session_dir.exists():
+            try:
+                entries = list(session_dir.iterdir())
+            except OSError:
+                entries = []
+                all_removed = False
+            for entry in entries:
+                if entry.name == 'session.lock':
+                    continue
+                try:
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    all_removed = False
         if self._lock_cm is not None:
             try:
                 self._lock_cm.__exit__(None, None, None)
             except Exception:
                 pass
             self._lock_cm = None
-        if self.session_dir is not None and self.session_dir.exists():
-            shutil.rmtree(self.session_dir, ignore_errors=True)
+        if session_dir is not None and session_dir.exists():
+            if all_removed:
+                try:
+                    remaining = [e for e in session_dir.iterdir() if e.name != 'session.lock']
+                except OSError:
+                    remaining = [None]
+                if not remaining:
+                    try:
+                        (session_dir / 'session.lock').unlink(missing_ok=True)
+                        session_dir.rmdir()
+                    except OSError:
+                        pass
             self.session_dir = None
             self.session_token = None
 
