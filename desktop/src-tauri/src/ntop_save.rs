@@ -85,7 +85,13 @@ pub struct Publications {
     pending: Option<Pending>,
     pub(crate) deferred_recovery: bool,
 }
-#[derive(Clone)]
+impl Publications {
+    pub(crate) fn revoke_generation(&mut self, generation: u32) {
+        self.published.retain(|_, (g, _, _)| *g != generation);
+    }
+}
+
+#[derive(Clone, PartialEq)]
 struct Pending {
     owner: study::Lease,
     snap: Value,
@@ -377,6 +383,10 @@ impl Intent {
     }
 }
 
+#[cfg(test)]
+pub(crate) static COMMIT_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn commit(
     source: &Path,
     parent: &Path,
@@ -385,6 +395,8 @@ fn commit(
     protected: &[&Path],
     name: String,
 ) -> Reply<Intent> {
+    #[cfg(test)]
+    COMMIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let staged = &snap["staged"];
     let files = members(staged)?;
     if !valid_label(&name) {
@@ -639,6 +651,9 @@ pub async fn recover(session: &Session, w: &mut Worker) -> Reply<()> {
             }
         }
         let mut exports = session.exports.recover_lock();
+        if exports.pending.as_ref() != Some(&p) {
+            return Err(engine_error());
+        }
         exports.pending = None;
         exports.deferred_recovery = false;
         return Ok(());
@@ -753,19 +768,29 @@ pub async fn publish(
         _ => "unknown",
     };
     let confirmation = ack(&snap, outcome);
-    session.exports.recover_lock().pending = Some(Pending {
+    let pending = Pending {
         owner: owner.clone(),
         snap,
         confirmation: confirmation.clone(),
-    });
-    // Reconnection locks the Worker before the publication guard.
+    };
+    {
+        let mut records = session.exports.recover_lock();
+        if records.pending.is_some() {
+            return Err(engine_error());
+        }
+        records.pending = Some(pending.clone());
+    }
     drop(permit);
     let mut w = session.current(generation).await?;
     if session.sweep.recover_lock().study.as_ref() != Some(owner) {
         return Err(engine_error());
     }
     confirm(&mut w, &confirmation).await?;
-    session.exports.recover_lock().pending = None;
+    let mut records = session.exports.recover_lock();
+    if records.pending.as_ref() != Some(&pending) {
+        return Err(engine_error());
+    }
+    records.pending = None;
     Ok(())
 }
 

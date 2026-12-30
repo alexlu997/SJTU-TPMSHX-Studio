@@ -39,7 +39,8 @@ impl Watch {
     }
     // Do not wait for the RPC mutex on the timeout path.
     pub fn stop(&self) {
-        if let Some(tree) = self.0.lock().unwrap().1.upgrade() {
+        let selected = self.0.lock().unwrap().1.upgrade();
+        if let Some(tree) = selected {
             tree.stop()
         }
     }
@@ -62,6 +63,11 @@ impl Watch {
     }
 }
 impl Tree {
+    pub fn terminate(&self) {
+        unsafe {
+            TerminateJobObject(self.0.as_raw_handle(), 1);
+        }
+    }
     pub fn stop(&self) {
         unsafe {
             let h = self.0.as_raw_handle();

@@ -1,12 +1,13 @@
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+import os
 from pathlib import Path
 from threading import Event, Lock, Thread, Timer
 from time import monotonic
 import traceback
 
-from tm1.applications.protocol.catalog import Catalog
+from tm1.applications.protocol.catalog import Catalog, MCP_ROUTES
 from tm1.applications.protocol.envelope import private_notifications, TO_CHILD
 from tm1.applications.protocol.framing import encode, ProtocolError
 from tm1.file_io.output_lock import hold_lock, hold_output_dir, LockBusy
@@ -25,6 +26,7 @@ class RouteContext:
     output_directory: Path | None = field(default=None, init=False)
     cause: Exception | None = field(default=None, init=False)
     runtime: Callable[[dict], None] | None = None
+    phase_cancel: object | None = None
 
     def lock_output(self, directory, *, new):
         self.locks.enter_context(hold_output_dir(directory, new=new, cli=self.cli))
@@ -115,7 +117,8 @@ def verified_job(directory, expected, build, host):
     return job
 
 def run(reader, writer, directory):
-    catalog = Catalog()
+    os.environ.pop("TM1_NTOP_TOKEN", None)
+    catalog = Catalog(mcp_routes=os.environ.pop("TM1_MCP_ROUTES", "") == "1")
     channel = ChildChannel(writer)
     start, pause, cancel = Event(), Event(), Event()
     host = {}
@@ -180,6 +183,16 @@ def run(reader, writer, directory):
                 return 0
         else:
             job = read_json(directory / 'job.json')
+        mcp = job['route'] in MCP_ROUTES
+        if mcp:
+            try:
+                if study or expected or private is not None:
+                    raise ValueError
+                catalog.validate(job['route'], 'args', job['args'])
+            except (ValueError, ProtocolError):
+                publish(directory / 'terminal.json', failed('failed', 'protocol.invalid_arguments', 'Invalid job route.'))
+                channel.terminal()
+                return 0
         action = job['args'].get('ntop_action')
         if action or private is not None:
             if not (action in ('check', 'build') and study and expected and build and private
@@ -188,6 +201,7 @@ def run(reader, writer, directory):
                 publish(directory / 'terminal.json', failed('failed', 'study.invalid', '建模请求无效。'))
                 channel.terminal()
                 return 0
+        if action or mcp:
             from tm1.physical_models.tpms_phase import cancel_flag
             phase_cancel = channel.phase_cancel = cancel_flag()
             if cancel.is_set() or channel.parent_lost.is_set():
@@ -204,7 +218,7 @@ def run(reader, writer, directory):
         control = replace(control, iteration=lambda label: channel.emit('iteration', dict(label=label)),
                           outer_iteration=lambda i, n: channel.emit(
                               'outer_iteration', dict(index=i, max=n, iteration=i, total=n)))
-        context = RouteContext(control, paused, channel.emit, lifecycle, job_directory=directory)
+        context = RouteContext(control, paused, channel.emit, lifecycle, job_directory=directory, phase_cancel=phase_cancel)
         if expected is not None:
             from .compute_settings import require_capacity
             try:
@@ -221,7 +235,6 @@ def run(reader, writer, directory):
         try:
             if study and expected is not None:
                 from .study_api import execute
-                context.phase_cancel = phase_cancel
                 outcome = execute(job, context, build, private)
             else:
                 outcome = catalog.handler(job['route'])(job['args'], context)

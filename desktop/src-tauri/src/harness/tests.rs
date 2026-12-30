@@ -485,7 +485,7 @@ fn settings_and_vault() {
 pub(crate) async fn real_report(worker: Worker) {
     use crate::harness::facts::Reference;
     let generation = worker.generation;
-    let (validated, trial) = (worker.validated.clone(), worker.trial.clone());
+    let (validated, trial) = (worker.preview_slot(false), worker.preview_slot(true));
     let session = Session::default();
     session
         .active_generation
@@ -539,8 +539,8 @@ pub(crate) async fn real_report(worker: Worker) {
     assert_eq!(p["snapshot"]["grid"]["actual_shape"], json!([132, 31]));
     assert!(!net.1.lock().unwrap()[1].to_string().contains(PRIVATE));
     let mut w = session.current(generation).await.unwrap();
-    assert_eq!(w.validated, validated);
-    assert_eq!(w.trial, trial);
+    assert_eq!(w.preview_slot(false), validated);
+    assert_eq!(w.preview_slot(true), trial);
     let before = w.history_list("visible".into(), None, None).await.unwrap()["total"]
         .as_u64()
         .unwrap();
@@ -692,6 +692,9 @@ pub(crate) async fn real_report(worker: Worker) {
     );
     // A detached pause must use the same explicit approval path, even in direct mode.
     let paused_key = uuid().unwrap();
+    session
+        .reserve_run(generation, crate::engine::RUNNING_CLOSE)
+        .unwrap();
     w.report_submit(
         &paused_key,
         &row.id,
@@ -793,6 +796,9 @@ pub(crate) async fn real_report(worker: Worker) {
     }
     println!("approved resume: same number, second attempt, identical metrics; reference tools: KPI, comparison and diagnostics");
     let mut w = session.current(generation).await.unwrap();
+    session
+        .reserve_run(generation, crate::engine::RUNNING_CLOSE)
+        .unwrap();
     submission::faults(&mut w, &root, &snapshot).await;
 }
 
@@ -3383,6 +3389,7 @@ async fn ws3_archive() {
         )
         .unwrap();
     journal::record(&root,&mut row,Kind::Sweep,json!({"format":"Sweep/v1","sweep_id":id,"sweep_hash":hash,"phase":"approved","failure_policy":"stop_on_error","selected_indices":approved.selected_indices,"point_requests":approved.point_requests})).unwrap();
+    session.sweep.lock().unwrap().try_begin(&approved).unwrap();
     let mut cuts = vec![row.seq - 1, row.seq];
     for (p, idx) in approved.selected_indices.iter().enumerate() {
         let plan = &approved.plan.points[*idx];
@@ -3424,6 +3431,11 @@ async fn ws3_archive() {
         assert_eq!(row.seq, seq);
         assert_eq!(job["number"], before + 2 + p as u64);
         cuts.extend([seq - 1, seq]);
+    }
+    {
+        let mut gate = session.sweep.lock().unwrap();
+        gate.active.as_mut().unwrap().state = "completed".into();
+        gate.bump();
     }
     assert_eq!(count().await, before + 4);
     let actor = super::HarnessActor::default();

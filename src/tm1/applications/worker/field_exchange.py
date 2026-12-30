@@ -51,6 +51,7 @@ class _BlockEntry:
     job_id: str
     result_id: str
     failed_unlink: bool = False
+    releasing: bool = False
 
 
 class FieldExchange:
@@ -92,9 +93,12 @@ class FieldExchange:
                 required_bytes=nbytes, limit_bytes=effective_cap,
             )
         with self._lock:
+            retry = [rid for rid, block in self._blocks.items() if block.failed_unlink and not block.releasing]
+        for rid in retry:
+            self._unlink(rid, retry=True)
+        with self._lock:
             if self._closed or self.session_dir is None:
                 raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
-            self._retry_failed_unlinks_locked()
             if self._reserved_bytes + nbytes > self.cap_bytes:
                 raise ProtocolError(
                     -32000, 'block.busy',
@@ -214,20 +218,28 @@ class FieldExchange:
         with self._lock:
             self._reserved_bytes = max(0, self._reserved_bytes - nbytes)
 
-    def _retry_failed_unlinks_locked(self) -> None:
-        for rid in [k for k, entry in self._blocks.items() if entry.failed_unlink]:
-            entry = self._blocks[rid]
-            remaining: list[Path] = []
-            for path in entry.paths:
-                try:
-                    if path.exists():
-                        path.unlink()
-                except OSError:
-                    remaining.append(path)
+    def _unlink(self, rid, *, retry):
+        with self._lock:
+            entry = self._blocks.get(rid)
+            if entry is None or entry.releasing or (retry and not entry.failed_unlink):
+                return False
+            entry.releasing = True
+        remaining = []
+        for path in entry.paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                remaining.append(path)
+        with self._lock:
             entry.paths = remaining
-            if not remaining:
-                self._reserved_bytes = max(0, self._reserved_bytes - entry.byte_length)
+            entry.releasing = False
+            entry.failed_unlink = bool(remaining)
+            if not remaining and self._blocks.get(rid) is entry:
+                self._reserved_bytes -= entry.byte_length
                 del self._blocks[rid]
+        if remaining and not retry:
+            raise ProtocolError(-32000, 'block.io', 'Failed to unlink field block.')
+        return not remaining
 
     def _lookup_cached_index(self, desc_sha256: str) -> ResultFieldIndex | None:
         with self._lock:
@@ -617,24 +629,7 @@ class FieldExchange:
     def release(self, resource_id: str) -> dict[str, bool]:
         if not isinstance(resource_id, str) or not _HEX32_RE.match(resource_id):
             raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.resource_id: expected 32 lowercase hex digits', path='params.resource_id')
-        with self._lock:
-            entry = self._blocks.get(resource_id)
-            if entry is None:
-                return {'released': False}
-            remaining: list[Path] = []
-            for path in entry.paths:
-                try:
-                    if path.exists():
-                        path.unlink()
-                except OSError:
-                    remaining.append(path)
-            entry.paths = remaining
-            if remaining:
-                entry.failed_unlink = True
-                raise ProtocolError(-32000, 'block.io', 'Failed to unlink field block.')
-            self._reserved_bytes = max(0, self._reserved_bytes - entry.byte_length)
-            del self._blocks[resource_id]
-            return {'released': True}
+        return {'released': self._unlink(resource_id, retry=False)}
 
     def close(self) -> None:
         with self._lock:

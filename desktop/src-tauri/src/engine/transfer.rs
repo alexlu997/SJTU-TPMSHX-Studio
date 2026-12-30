@@ -1,5 +1,6 @@
-use super::{bench, take_live, GroupLayout, Layout, MeshLayout, Pinned, Reply, Worker, OFFLINE};
-use crate::Session;
+use super::{bench, GroupLayout, Layout, MeshLayout, Pinned, Reply, Worker, OFFLINE};
+use crate::{RecoverLock, Session};
+use std::{collections::HashMap, time::Duration};
 use std::{sync::Arc, time::Instant};
 use tauri::Manager;
 
@@ -10,7 +11,7 @@ pub enum BlockKind {
     Mesh,
 }
 
-enum Checked {
+pub(super) enum Checked {
     Field(Layout),
     Group(GroupLayout),
     Mesh(MeshLayout),
@@ -21,11 +22,160 @@ struct Ticket {
     layout: Checked,
 }
 
-// A standalone caller can drop its future while the blocking pool still owns the pin.
-pub(super) struct DirectRead {
+enum Entry {
+    Reserved(Instant),
+    Ready {
+        view: String,
+        kind: BlockKind,
+        layout: Checked,
+        at: Instant,
+    },
+    Reading,
+    Releasing,
+    Retired,
+}
+
+pub(super) struct Handles {
+    generation: u32,
+    entries: HashMap<(u32, String), Entry>,
+    latest: HashMap<(String, BlockKind), std::sync::Weak<u64>>,
+    next: u64,
+    retired: bool,
+}
+
+pub(super) struct Claim {
+    view: String,
     kind: BlockKind,
-    id: String,
-    task: tokio::task::JoinHandle<Reply<Vec<u8>>>,
+    pub epoch: Arc<u64>,
+}
+
+impl Handles {
+    pub fn new(generation: u32) -> Self {
+        Self {
+            generation,
+            entries: HashMap::new(),
+            latest: HashMap::new(),
+            next: 0,
+            retired: false,
+        }
+    }
+    fn key(&self, id: &str) -> (u32, String) {
+        (self.generation, id.into())
+    }
+    pub fn reserve(&mut self, id: &str) -> Reply<()> {
+        let key = self.key(id);
+        if self.retired || self.entries.contains_key(&key) {
+            return Err(OFFLINE.into());
+        }
+        self.entries.insert(key, Entry::Reserved(Instant::now()));
+        Ok(())
+    }
+    fn prepare(&mut self, view: String, kind: BlockKind) -> Reply<(Claim, Option<String>)> {
+        if self.retired {
+            return Err(OFFLINE.into());
+        }
+        self.next = self.next.checked_add(1).ok_or(OFFLINE)?;
+        let epoch = Arc::new(self.next);
+        self.latest.retain(|_, claim| claim.strong_count() > 0);
+        self.latest
+            .insert((view.clone(), kind), Arc::downgrade(&epoch));
+        let mut old = None;
+        for ((_, id), entry) in &mut self.entries {
+            if matches!(entry,Entry::Ready{view:v,kind:k,..} if *v==view && *k==kind) {
+                old = Some(id.clone());
+                *entry = Entry::Releasing;
+                break;
+            }
+        }
+        Ok((Claim { view, kind, epoch }, old))
+    }
+    fn ready(&mut self, id: &str, claim: Claim, layout: Checked) -> Reply<()> {
+        let Claim { view, kind, epoch } = claim;
+        if !self
+            .latest
+            .get(&(view.clone(), kind))
+            .is_some_and(|entry| entry.ptr_eq(&Arc::downgrade(&epoch)))
+        {
+            return Err("交换请求已过期".into());
+        }
+        self.latest.remove(&(view.clone(), kind));
+        if self
+            .entries
+            .values()
+            .filter(|e| matches!(e, Entry::Ready { .. }))
+            .count()
+            >= 8
+        {
+            return Err("未领取的交换数据已达上限".into());
+        }
+        let key = self.key(id);
+        let entry = self
+            .entries
+            .get_mut(&key)
+            .filter(|e| matches!(e, Entry::Reserved(_)))
+            .ok_or(OFFLINE)?;
+        *entry = Entry::Ready {
+            kind,
+            view,
+            layout,
+            at: Instant::now(),
+        };
+        Ok(())
+    }
+    pub(super) fn begin(&mut self, kind: BlockKind, id: &str) -> Reply<Checked> {
+        if self.retired {
+            return Err(OFFLINE.into());
+        }
+        if self
+            .entries
+            .values()
+            .filter(|e| matches!(e, Entry::Reading))
+            .count()
+            >= 2
+        {
+            return Err("正在读取两份交换数据，请稍后重试".into());
+        }
+        let key = self.key(id);
+        let e = self.entries.get_mut(&key).ok_or("交换数据已失效")?;
+        if !matches!(e,Entry::Ready{kind:k,..} if *k==kind) {
+            return Err("交换数据已失效".into());
+        }
+        let Entry::Ready { layout, .. } = std::mem::replace(e, Entry::Reading) else {
+            unreachable!()
+        };
+        Ok(layout)
+    }
+    pub fn expired(&mut self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for ((_, id), e) in &mut self.entries {
+            if matches!(e,Entry::Ready{at,..}|Entry::Reserved(at) if at.elapsed()>=Duration::from_secs(30))
+            {
+                *e = Entry::Releasing;
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+    pub fn releasing(&mut self, id: &str) -> Reply<()> {
+        let key = self.key(id);
+        let e = self.entries.get_mut(&key).ok_or(OFFLINE)?;
+        if matches!(e, Entry::Retired) {
+            return Err(OFFLINE.into());
+        }
+        *e = Entry::Releasing;
+        Ok(())
+    }
+    pub fn remove(&mut self, id: &str) {
+        self.entries.remove(&self.key(id));
+    }
+    pub fn retire(&mut self) {
+        self.retired = true;
+        for entry in self.entries.values_mut() {
+            *entry = Entry::Retired;
+        }
+        self.entries.clear();
+        self.latest.clear();
+    }
 }
 
 impl Ticket {
@@ -60,73 +210,49 @@ impl Ticket {
 }
 
 impl Worker {
-    fn check_available(&self, kind: BlockKind) -> Reply<()> {
-        if self.in_flight.contains_key(&kind) {
-            return Err("正在读取同类交换数据，请稍后重试".into());
+    pub(super) async fn prepare_transfer(&self, view: String, kind: BlockKind) -> Reply<Claim> {
+        let (claim, old) = self.handles.recover_lock().prepare(view, kind)?;
+        if let Some(id) = old {
+            let rpc = self.transport.clone();
+            let deadline = self.deadline;
+            tokio::spawn(async move { rpc.release(&id, deadline).await })
+                .await
+                .map_err(|_| OFFLINE)??;
         }
-        Ok(())
+        Ok(claim)
     }
 
-    fn begin_read(&mut self, kind: BlockKind, id: &str) -> Reply<Ticket> {
-        self.check_available(kind)?;
-        let layout = match kind {
-            BlockKind::Field => Checked::Field(take_live(&mut self.handles.live_field, id)?),
-            BlockKind::Group => Checked::Group(take_live(&mut self.handles.live_group, id)?),
-            BlockKind::Mesh => Checked::Mesh(take_live(&mut self.handles.live_mesh, id)?),
-        };
-        self.in_flight.insert(kind, id.to_owned());
-        Ok(Ticket {
-            pin: self.exchange.clone(),
-            layout,
-        })
-    }
-
-    async fn finish_read(&mut self, kind: BlockKind, id: &str) -> Reply<()> {
-        if self.in_flight.get(&kind).map(String::as_str) != Some(id) {
-            return Err("交换数据已失效".into());
+    pub(super) fn offer(&self, claim: Claim, id: &str, layout: Reply<Checked>) -> Reply<()> {
+        let result = layout.and_then(|layout| self.handles.recover_lock().ready(id, claim, layout));
+        if result.is_err() {
+            self.transport.release_later(id.into());
         }
-        self.in_flight.remove(&kind);
-        let start = Instant::now();
-        let released = self.release(id).await;
-        bench::mark("releaseRpc", start);
-        released
+        result
     }
 
-    pub(super) async fn prepare_transfer(&mut self, kind: BlockKind) -> Reply<()> {
-        self.reap_direct().await?;
-        self.check_available(kind)
-    }
-
-    // A cancelled direct read stays with the original Worker. Release its token
-    // before the next RPC, including shutdown. IPC uses consume_block below.
-    pub(super) async fn reap_direct(&mut self) -> Reply<()> {
-        if let Some(pending) = &mut self.direct_read {
-            drop((&mut pending.task).await);
-            let pending = self.direct_read.take().unwrap();
-            self.finish_read(pending.kind, &pending.id).await?;
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
     pub(super) async fn consume_direct(
-        &mut self,
+        &self,
         kind: BlockKind,
         id: &str,
         discard: bool,
     ) -> Reply<Vec<u8>> {
-        self.reap_direct().await?;
-        let ticket = self.begin_read(kind, id)?;
-        let name = id.to_owned();
-        let pending = self.direct_read.insert(DirectRead {
-            kind,
-            id: id.to_owned(),
-            task: tokio::spawn(async move { ticket.read(&name, discard).await }),
-        });
-        let data = (&mut pending.task).await;
-        self.direct_read.take();
-        self.finish_read(kind, id).await?;
-        data.map_err(|_| "交换数据任务中断")?
+        let layout = self.handles.recover_lock().begin(kind, id)?;
+        let ticket = Ticket {
+            pin: self.exchange.clone(),
+            layout,
+        };
+        let rpc = self.transport.clone();
+        let id = id.to_owned();
+        let deadline = self.deadline;
+        tokio::spawn(async move {
+            let data = ticket.read(&id, discard).await;
+            let start = Instant::now();
+            rpc.release(&id, deadline).await?;
+            bench::mark("releaseRpc", start);
+            data
+        })
+        .await
+        .map_err(|_| "交换数据任务中断")?
     }
 }
 
@@ -137,14 +263,11 @@ async fn consume_session(
     discard: bool,
     kind: BlockKind,
 ) -> Reply<Vec<u8>> {
-    let ticket = {
-        let mut worker = session.current(generation).await?;
-        worker.begin_read(kind, &id)?
-    };
-    let data = ticket.read(&id, discard).await;
-    // A replacement cannot own this ticket. Shutdown reclaims the retired session.
-    let mut worker = session.current(generation).await?;
-    worker.finish_read(kind, &id).await?;
+    let worker = session.current(generation).await?;
+    let data = worker.consume_direct(kind, &id, discard).await;
+    if session.current(generation).await.is_err() {
+        return Err(OFFLINE.into());
+    }
     data
 }
 
@@ -165,11 +288,69 @@ pub async fn consume_block(
 }
 
 #[cfg(test)]
+impl Handles {
+    pub fn empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn insert_test(&mut self, id: &str, layout: Checked) {
+        let kind = match &layout {
+            Checked::Field(_) => BlockKind::Field,
+            Checked::Mesh(_) => BlockKind::Mesh,
+            Checked::Group(_) => BlockKind::Group,
+        };
+        let claim = self.prepare(id.into(), kind).unwrap().0;
+        self.reserve(id).unwrap();
+        self.ready(id, claim, layout).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{engine::tests::mock_worker, workspace::uuid};
     use std::{fs, sync::mpsc, time::Duration};
     use tokio::time::timeout;
+
+    #[test]
+    fn limits_reaper_and_view_replacement_never_steal_a_copy() {
+        let mut handles = Handles::new(19);
+        for n in 0..8 {
+            handles.insert_test(&n.to_string(), Checked::Field(Layout::default()));
+        }
+        let (ninth, _) = handles.prepare("ninth".into(), BlockKind::Mesh).unwrap();
+        assert!(handles.reserve("1").is_err());
+        handles.reserve("9").unwrap();
+        assert!(handles
+            .ready("9", ninth, Checked::Mesh(MeshLayout::default()))
+            .is_err());
+        handles.begin(BlockKind::Field, "0").unwrap();
+        handles.begin(BlockKind::Field, "1").unwrap();
+        assert!(handles.begin(BlockKind::Field, "2").is_err());
+        let (_, old) = handles.prepare("0".into(), BlockKind::Field).unwrap();
+        assert!(old.is_none());
+        let (stale, old) = handles.prepare("2".into(), BlockKind::Field).unwrap();
+        assert_eq!(old.as_deref(), Some("2"));
+        let (_, old) = handles.prepare("2".into(), BlockKind::Field).unwrap();
+        assert!(old.is_none());
+        assert!(handles
+            .ready("9", stale, Checked::Field(Layout::default()))
+            .is_err());
+        for e in handles.entries.values_mut() {
+            if let Entry::Ready { at, .. } | Entry::Reserved(at) = e {
+                *at -= Duration::from_secs(31);
+            }
+        }
+        assert_eq!(handles.expired().len(), 6);
+        assert!(handles.expired().is_empty());
+        assert_eq!(
+            handles
+                .entries
+                .values()
+                .filter(|e| matches!(e, Entry::Reading))
+                .count(),
+            2
+        );
+    }
 
     #[tokio::test]
     async fn cancelled_standalone_read_finishes_before_the_next_ticket() {
@@ -188,7 +369,7 @@ mod tests {
                 "/d",
                 "/q",
                 "/c",
-                "type response.bin & for /l %i in (1,1,128) do @pause >nul",
+                "pause >nul & type response.bin & for /l %i in (1,1,128) do @pause >nul",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -207,19 +388,26 @@ mod tests {
         let id = uuid().unwrap().replace('-', "");
         let file = dir.join(format!("{id}.bin"));
         fs::write(&file, []).unwrap();
-        w.handles.live_field = Some((id.clone(), Layout::default()));
+        w.handles
+            .recover_lock()
+            .insert_test(&id, Checked::Field(Layout::default()));
         tokio::select! {
             biased;
             _ = w.consume(&id,false) => panic!("the read task must still be pending"),
             _ = std::future::ready(()) => {}
         }
-        assert!(w.direct_read.is_some());
-        w.prepare_transfer(BlockKind::Field).await.unwrap();
-        assert!(w.in_flight.is_empty() && w.direct_read.is_none() && w.connected);
+        timeout(Duration::from_secs(4), async {
+            while !w.handles.recover_lock().empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(w.alive());
         assert!(w.consume(&id, true).await.is_err());
-        assert_eq!(w.seq, 1);
+        assert_eq!(w.transport.sequence(), 1);
         w.disconnect();
-        w.child.wait().await.unwrap();
+        w.wait_child().await.unwrap();
         drop(w);
         fs::remove_file(file).unwrap();
         fs::remove_file(dir.join("response.bin")).unwrap();
@@ -243,10 +431,13 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let session = Session::default();
-            let mut worker = mock_worker();
+            let worker = mock_worker();
             let generation = worker.generation;
             let id = uuid().unwrap().replace('-', "");
-            worker.handles.live_field = Some((id.clone(), Layout::default()));
+            worker
+                .handles
+                .recover_lock()
+                .insert_test(&id, Checked::Field(Layout::default()));
             *session.worker.lock().await = Some(worker);
             // Occupy the only blocking thread until the async guard is available.
             let (unblock, wait) = mpsc::channel();
@@ -265,15 +456,35 @@ mod tests {
                     .try_lock()
                     .expect("the blocking read held the lock");
                 let w = slot.as_mut().unwrap();
-                assert!(w.in_flight.contains_key(&BlockKind::Field));
-                assert!(w.begin_read(BlockKind::Field, &id).is_err());
-                assert!(w.check_available(BlockKind::Group).is_ok());
+                assert!(matches!(
+                    w.handles
+                        .recover_lock()
+                        .entries
+                        .get(&(generation, id.clone())),
+                    Some(Entry::Reading)
+                ));
+                assert!(w
+                    .handles
+                    .recover_lock()
+                    .begin(BlockKind::Field, &id)
+                    .is_err());
+                w.disconnect();
                 *slot = Some(mock_worker());
             }
             unblock.send(()).unwrap();
             busy.await.unwrap().unwrap();
             assert_eq!(read.await.unwrap_err(), OFFLINE);
-            assert_eq!(session.worker.lock().await.as_ref().unwrap().seq, 0);
+            assert_eq!(
+                session
+                    .worker
+                    .lock()
+                    .await
+                    .as_ref()
+                    .unwrap()
+                    .transport
+                    .sequence(),
+                0
+            );
         });
     }
 
@@ -287,7 +498,10 @@ mod tests {
             let id = uuid().unwrap().replace('-', "");
             let file = worker.session.join(format!("{id}.bin"));
             fs::write(&file, vec![0; size]).unwrap();
-            worker.handles.live_field = Some((id.clone(), Layout::default()));
+            worker
+                .handles
+                .recover_lock()
+                .insert_test(&id, Checked::Field(Layout::default()));
             *session.worker.lock().await = Some(worker);
             let task_session = session.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -301,8 +515,8 @@ mod tests {
             assert!(reply.unwrap_err().starts_with(OFFLINE));
             let slot = session.worker.lock().await;
             let worker = slot.as_ref().unwrap();
-            assert_eq!(worker.seq, 1);
-            assert!(worker.in_flight.is_empty() && worker.handles.live_field.is_none());
+            assert_eq!(worker.transport.sequence(), 1);
+            assert!(worker.handles.recover_lock().empty());
             fs::remove_file(file).unwrap();
         }
     }
