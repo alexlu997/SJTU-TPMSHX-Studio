@@ -106,6 +106,8 @@ export type Smoothness={kind:'spline_gradient_v1';max_grad_L?:number;max_grad_t?
 type GradientCheck={max_edge_slope:number;grad_upper:number;worst_span:number[];limit:number;reduction_factor:number;feasible:boolean}
 export type Continuous = Common & {kind:'continuous';field_spec:FieldSpec;smoothness?:Smoothness} & (
   {objective_mode:'pareto_q_dp';mass_requirements:null}|{objective_mode:'min_mass';mass_requirements:Mass})
+export type StudyReference = {kind:'study';pick:Pick;config_sha256:string}&(
+  {result_id:null;result_sha256:null;metrics_sha256:null}|{result_id:string;result_sha256:string;metrics_sha256:string})
 export type Pick = {
   key:Key;condition_id:string;grid:'screening'|'coarse'|'fine';variant:'screening'|'raw'|'rounded'|'field'|'verified'
 }

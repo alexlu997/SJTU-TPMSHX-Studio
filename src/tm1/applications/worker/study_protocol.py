@@ -159,6 +159,8 @@ def validate(value, spec, path):
             and math.isfinite(value)
             and (spec == "F" or value > 0)
         )
+    elif spec == "Nil":
+        ok = value is None
     elif spec == "B":
         ok = type(value) is bool
     elif spec == "ID":
@@ -244,6 +246,13 @@ def validate_request(method, req):
             > 256 * 1024
         ):
             reject("capacity")
+        if method.removeprefix("study.") in SCHEMA["HarnessRequest"]["@op"]:
+            validate(req, "HarnessRequest", "request")
+            if method != "study." + req["op"]:
+                reject()
+            if "task" in req:
+                report_task(req["task"])
+            return
         if method.removeprefix("study.") in SCHEMA["DesignRead"]["@op"]:
             validate(req, "DesignRead", "request")
             if method != "study." + req["op"]:
@@ -285,6 +294,20 @@ def validate_request(method, req):
         raise
     except (ValueError, TypeError, OverflowError, RecursionError, KeyError):
         reject()
+
+
+def report_task(task):
+    kind = task["kind"]
+    if kind not in ("quick", "parametric", "continuous", "fine", "quick_verify", "preview"):
+        reject()
+    if kind == "preview" and (task["source"]["kind"] != "candidate"
+                              or task["sample"].get("route") != "phase_v2"):
+        reject()
+    if kind == "quick" and (not task.get("desktop_hx_v1") or task["based_on_sha256"] is not None):
+        reject()
+    if "base" in task and not task["base"]["config"]["flags"].get("desktop_hx_v1"):
+        reject()
+    _task(task)
 
 
 def _task(t):

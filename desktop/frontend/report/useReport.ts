@@ -5,15 +5,16 @@ import {invoke} from '@tauri-apps/api/core'
 import {call,changeThread,settings,threadList} from '../bridge'
 import {applyOptimisticService,type Service,healthy,selectedThread,threadAction,type Action,type Settings,type Thread} from './state'
 import {addStep,watchSteps,type Trace} from './ToolTrace'
-import {project,sweepKey,type SweepView} from './protocol'
+import type {Pick as StudyPick,StudyReference} from '../study/types'
+import {project,sweepKey,sourceIdentity,type SweepView,type StudyCard,type StudySelection} from './protocol'
 import type {Accepted,Answer,Card,Change,ContextStats,Document,MemoryView,Reference,SweepCard,SweepRuntimeSnapshot} from './protocol'
 
-type Reconciled={hash:string;next_seq:number|null;attempts:{result:{found:boolean}}[]}
-type Draft={text:string;references:Reference[];direct:boolean}
-const empty:Draft={text:'',references:[],direct:false}
+type Reconciled={studies?:{approval_seq:number;state:string;settled:boolean}[];hash:string;next_seq:number|null;attempts:{result:{found:boolean}}[]}
+type Draft=StudySelection&{text:string;references:Reference[];direct:boolean}
+const empty:Draft={selected_studies:[],selected_picks:[],text:'',references:[],direct:false}
 type Pending={text:string;reply:ReturnType<typeof replyBuffer>;id:string;analysis?:boolean}
 
-export function useReport(generation:number|undefined,accept:(job:Accepted['job'])=>void){
+export function useReport(generation:number|undefined,accept:(job:Accepted['job'])=>void,studyStarted?:()=>Promise<void>){
   const [items,list]=useState<Thread[]>([])
   const [doc,open]=useState<Document>()
   const [selected,select]=useState<string>()
@@ -79,6 +80,8 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   }
   // Tokens stay in this connection. A different journal head invalidates them.
   const [cards,cache]=useState(()=>new Map<string,Card>())
+  const [studyCards,cacheStudy]=useState(()=>new Map<string,StudyCard&StudySelection>())
+  const [studyStatus,statusStudy]=useState<Record<string,string>>({})
   const [sweepCards,cacheSweep]=useState(()=>new Map<string,SweepCard>())
   const [sweepRuntime,setSweepRuntime]=useState<SweepRuntimeSnapshot>()
   const [trace,setTrace]=useState<Trace>()
@@ -98,9 +101,11 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     setSweepRuntime(next)
     return true
   }
+  const studyCard=doc?studyCards.get(doc.hash):undefined
   const card=doc?cards.get(doc.hash):undefined
   const sweepCard=doc?sweepCards.get(doc.hash):undefined
-  const sweepBusy=!!sweepRuntime&&['running','stopping'].includes(sweepRuntime.state)
+  const anySweepBusy=!!sweepRuntime&&['running','stopping'].includes(sweepRuntime.state)
+  const sweepBusy=sweepRuntime?.thread_id===selected&&anySweepBusy
   function offer(hash:string,value?:Card){
     cache(prev=>{
       const next=new Map(prev)
@@ -124,6 +129,10 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     })
   }
   const [stream,show]=useState<Pending>()
+  // Background turns keep the original document until their own result arrives.
+  const [turns]=useState(()=>new Map<string,{pending:Pending;doc:Document;n:number;cancelled?:boolean}>())
+  const [staleThreads]=useState(()=>new Set<string>())
+  const [,turnChanged]=useState(0)
   const [compacting,setCompacting]=useState(false)
   const [busy,lock]=useState(false),[error,fail]=useState('')
   const count=useRef(0),active=useRef(false),request=useRef('')
@@ -136,11 +145,27 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   const [memoryWarning,setMemoryWarning]=useState('')
   const slot=selected??''
   const draft=drafts.get(slot)??empty
+  function dismissStudy(){
+    if(!studyCard||!doc)return
+    cacheStudy(prev=>{const map=new Map(prev);map.delete(doc.hash);return map})
+    void call('report_study_discard',{id:doc.id,token:studyCard.token}).catch(e=>fail(String(e)))
+  }
   function compose(patch:Partial<Draft>){
+    dismissStudy()
     const value={...(drafts.get(slot)??empty),...patch}
-    if(value.text||value.references.length||value.direct)drafts.set(slot,value)
+    if(value.text||value.references.length||value.direct||value.selected_picks.length||value.selected_studies.length)drafts.set(slot,value)
     else drafts.delete(slot)
     return value
+  }
+  async function promote(pick:StudyPick){
+    if(!generation||active.current)throw Error('当前报告尚未就绪，请稍后重试。')
+    const r=await call<StudyReference>('report_study_resolve',{pick},generation)
+    if(generationRef.current!==generation||selectedRef.current!==selected||active.current)throw Error('报告已切换，请重新选择候选。')
+    const old=(drafts.get(slot)??empty).selected_picks
+    if(old.some(x=>sourceIdentity(x)===sourceIdentity(r)))return
+    if(old.length>=4)throw Error('一次最多引用四个研究候选。')
+    compose({selected_picks:[...old,r],direct:false})
+    draftChanged(v=>v+1)
   }
   function discard(key:string,expected?:Draft){
     if(expected&&drafts.get(key)!==expected)return
@@ -213,6 +238,10 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
           const check:Reconciled=await call('report_reconcile',{id,hash,afterSeq})
           if(n!==count.current)return
           hash=check.hash;afterSeq=check.next_seq
+          if(check.studies?.length){
+            statusStudy(prev=>({...prev,...Object.fromEntries(check.studies!.map(s=>[id+'-'+s.approval_seq,s.state]))}))
+            if(check.studies.some(s=>s.state==='unconfirmed'))fail('有研究审批未证实提交。请核对研究历史，系统不会自动重算。')
+          }
           if(check.attempts.some(a=>!a.result.found))fail('有一项审批未查到运行回执。请先核对运行历史，系统不会自动重算。')
         }while(afterSeq!==null)
         if(n!==count.current)return
@@ -241,7 +270,20 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     list(page.items);select(row?.id);open(next)
   }
   async function act(kind:Action|'list'|'create'|'home',item?:Thread){
-    if(!generation||active.current)return
+    if(!generation)return
+    if(active.current){
+      if(kind!=='open'||!item||item.id===selected||!stream||!selected||!turns.has(selected))return
+      request.current='';show(undefined);setTrace(undefined)
+    }
+    const flight=item?turns.get(item.id):undefined
+    if(flight&&item){
+      if(kind!=='open')return
+      flight.n=begin()
+      targetDocIdRef.current=docIdRef.current=item.id
+      select(item.id);open(flight.doc);show(flight.pending);request.current=flight.cancelled?'':flight.pending.id
+      setTrace(undefined);setContextStats(undefined)
+      return
+    }
     if(item&&(kind==='visibility'||kind==='clear')&&sweepCards.has(item.hash)){
       fail('请先打开这份报告，批准或放弃待批扫描。')
       return
@@ -257,12 +299,14 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       if(item&&(kind==='visibility'||kind==='clear')){
         await changeThread(threadAction(kind,item))
         offer(item.hash);offerSweep(item.hash);setTrace(undefined)
+        cacheStudy(prev=>{const m=new Map(prev);m.delete(item.hash);return m})
         if(kind==='clear')discard(item.id)
         if(kind==='clear'||!item.hidden)id=id===selected?undefined:selected
       }
       targetDocIdRef.current=id
       if(pendingSweepRefresh.current&&pendingSweepRefresh.current!==id)pendingSweepRefresh.current=undefined
-      await refresh(n,id,!sweepBusy&&!sweepCards.has(item?.hash??doc?.hash??''),undefined,kind==='open'?item:undefined)
+      await refresh(n,id,!sweepBusy&&!sweepCards.has(item?.hash??doc?.hash??''),undefined,kind==='open'&&item&&!staleThreads.has(item.id)?item:undefined)
+      if(item)staleThreads.delete(item.id)
     }catch(e){if(n===count.current)fail(String(e))}
     finally{finish(n)}
   }
@@ -312,8 +356,13 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     return ()=>{
       live=false;update(undefined,true)
       chooseSeq.current++;choiceState.current={seq:chooseSeq.current,status:'ok'};chooseInFlight.current=null;effortHandleRef.current=undefined;flushingChoice.current=false;setChoiceError('')
+      const abortThread=targetDocIdRef.current??docIdRef.current
+      for(const [id,t] of turns)if(t.pending.id!==request.current)void invoke('report_abort',{requestId:t.pending.id,id,generation})
+      turns.clear();staleThreads.clear()
+      cacheStudy(new Map());statusStudy({})
+      for(const [key,entry] of drafts)drafts.set(key,{...entry,selected_studies:[],selected_picks:[]})
       ++count.current;active.current=false;pendingSweepRefresh.current=undefined;sweepRefreshing.current=false;docIdRef.current=undefined;targetDocIdRef.current=undefined;sweepSeqRef.current=undefined
-      if(request.current)void invoke('report_abort',{requestId:request.current})
+      if(request.current)void invoke('report_abort',{requestId:request.current,id:abortThread,generation})
       revision.current='';setTrace(undefined);request.current='';cache(new Map());cacheSweep(new Map());setSweepRuntime(undefined);setSweepTick(0);lock(false);show(undefined);open(undefined);setContextStats(undefined);setMemory(undefined);setMemoryWarning('')
     }
   },[generation])
@@ -330,18 +379,55 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       if(!row||count.current!==n)return
       id=row.id
       targetDocIdRef.current=id
-      const reply=await action(id,row.hash)
-      if(n!==count.current)return
+      const snapshot:Document=targetDoc??{...row,events:[]}
+      if(pending&&!targetDoc){
+        // A first send creates its thread before the provider starts streaming.
+        if(submitted&&drafts.get(targetSlot)===submitted){
+          drafts.delete(targetSlot)
+          drafts.set(row.id,submitted)
+        }
+        targetSlot=row.id
+        list(items=>[row,...items.filter(t=>t.id!==row.id)])
+        select(row.id);open(snapshot)
+      }
+      const flight=pending?{pending,doc:snapshot,n}:undefined
+      if(flight){turns.set(id,flight);turnChanged(t=>t+1)}
+      let reply:Answer
+      try{
+        reply=await action(id,row.hash)
+      }finally{
+        if(flight&&turns.get(id)===flight){
+          n=flight.n
+          turns.delete(id);staleThreads.add(id);turnChanged(t=>t+1)
+        }
+      }
+      if(generationRef.current!==generation)return
       if(pending&&!pending.analysis)discard(targetSlot,submitted??empty)
       if('job' in reply){
         setOwners(all=>new Map(all).set(reply.job.id,row.id))
         accept(reply.job)
       }
+      const settled='study_job' in reply?studyStarted?.():undefined
       if('runtime' in reply){offerSweep(row.hash);applySweep(reply.runtime)}
-      if('memory_warning' in reply&&reply.memory_warning)setMemoryWarning(reply.memory_warning)
-      await refresh(n,id)
-      if(n===count.current&&'token' in reply)offer(reply.hash,reply)
-      if(n===count.current&&'sweep_token' in reply)offerSweep(reply.hash,reply)
+      if(n===count.current&&'memory_warning' in reply&&reply.memory_warning)setMemoryWarning(reply.memory_warning)
+      if(n===count.current)await refresh(n,id,'study_job' in reply)
+      if(generationRef.current!==generation)return
+      if(settled)void settled.then(async()=>{
+        if(generationRef.current!==generation||!id)return
+        staleThreads.add(id)
+        if(docIdRef.current===id&&!active.current){
+          const turn=begin(false)
+          try{await refresh(turn,id,true)}
+          catch(e){if(turn===count.current)fail(String(e))}
+          finally{finish(turn)}
+        }
+      }).catch(e=>{if(generationRef.current===generation)fail(String(e))})
+      if('study_proposal' in reply){
+        if(drafts.has(targetSlot)){
+          void call('report_study_discard',{id,token:reply.token})
+        }else cacheStudy(prev=>new Map(prev).set(reply.hash,{...reply,selected_picks:submitted?.selected_picks??[],selected_studies:submitted?.selected_studies??[]}))
+      }else if('proposal' in reply)offer(reply.hash,reply)
+      if('sweep_token' in reply)offerSweep(reply.hash,reply)
       return n===count.current
     }catch(e){
       if(n!==count.current)return
@@ -358,26 +444,26 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     return executeLocked(n,doc,slot,drafts.get(slot),action,pending)
   }
   function compare(references:Reference[]){
-    if(card||sweepCard||sweepBusy||references.length<2||references.length>4)return
+    if(card||sweepCard||studyCard||sweepBusy||references.length<2||references.length>4)return
     return perform(async(id,hash)=>{
       await call('report_pick',{id,hash,references})
       return call('report_compare',{id,hash,references})
     })
   }
   async function publish(ticket:string){
-    if(!doc||card||sweepCard||sweepBusy||active.current||!generation)throw Error('报告已变更，请重新生成')
+    if(!doc||card||sweepCard||studyCard||sweepBusy||active.current||!generation)throw Error('报告已变更，请重新生成')
     const n=begin()
     try{
-      await call('report_publish_figure',{ticket})
+      await call('report_publish_figure',{ticket,id:doc.id})
       if(count.current===n)await refresh(n,doc.id)
     }finally{finish(n)}
   }
   function seal(reference:Reference){
-    if(!doc||card||sweepCard||sweepBusy||active.current)return
+    if(!doc||card||sweepCard||studyCard||sweepBusy||active.current)return
     return perform((id,hash)=>call('report_seal',{id,hash,reference}))
   }
   function send(text:string,references:Reference[],direct:boolean){
-    if(sweepCard||sweepBusy)return
+    if(sweepCard||studyCard||sweepBusy)return
     return generate(text,references,direct)
   }
   function analyze(view:SweepView){
@@ -409,15 +495,16 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
         let off:(()=>void)|undefined
         try{
           off=await listen<{request_id:string;text:string}>('report-delta',({payload})=>{
-            if(payload.request_id===request_id&&request.current===request_id)
+            if(payload.request_id===request_id&&(request.current===request_id||turns.get(id)?.pending.id===request_id))
               reply.append(payload.text)
           })
-          if(request.current!==request_id)throw Error('生成已停止')
+          if(request.current!==request_id&&(turns.get(id)?.pending.id!==request_id||turns.get(id)?.cancelled))throw Error('生成已停止')
           const provider_id=activeProviderRef.current??data?.active
           if(view)return await call<Answer>('report_sweep_analyze',{request:{
             key:view.key,view_digest:view.view_digest,request_id,provider_id:provider_id!
           }})
-          return await call('report_send',{message:{id,hash,text,references,direct,request_id,provider_id}})
+          return await call('report_send',{message:{id,hash,text,references,direct,request_id,provider_id,
+            selected_picks:submitted?.selected_picks??[],selected_studies:submitted?.selected_studies??[]}})
         }finally{steps();off?.();reply.flush()}
       },{text,reply,id:request_id,analysis:!!view})
     }finally{
@@ -477,8 +564,16 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   }
   function stop(){
     const requestId=request.current
+    const flight=turns.get(targetDocIdRef.current??'')
+    if(flight)flight.cancelled=true
     request.current=''
-    if(requestId)void invoke('report_abort',{requestId}).catch(e=>fail(String(e)))
+    if(requestId)void invoke('report_abort',{requestId,id:targetDocIdRef.current??doc?.id,generation}).catch(e=>fail(String(e)))
+  }
+  function approveStudy(){
+    if(!doc||studyCard?.hash!==doc.hash||active.current||sweepBusy)return
+    const {study_proposal,token,selected_studies,selected_picks}=studyCard
+    void perform((id,hash)=>call('report_study_approve',{id,hash,token,studyProposalHash:study_proposal.study_proposal_hash,
+      selectedStudies:selected_studies,selectedPicks:selected_picks}))
   }
   function approve(){
     if(sweepBusy||sweepCard||!card?.token||card.hash!==doc?.hash)return
@@ -496,7 +591,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     finally{finish(n)}
   }
   function compact(useLlm=false){
-    if(!doc||card||sweepCard||sweepBusy||active.current||!generation)return
+    if(!doc||card||sweepCard||studyCard||sweepBusy||active.current||!generation)return
     const request_id=crypto.randomUUID()
     request.current=request_id
     setCompacting(true)
@@ -540,6 +635,6 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     finally{finish(n)}
   }
   const [toggleTrace]=useState(()=>()=>setTrace(prev=>prev&&{...prev,open:!prev.open}))
-  return {trace,toggleTrace,analyze,dismissSweep,draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,sweepCard,sweepRuntime,sweepBusy,sweepTick,stream,compacting,busy,error:choiceError||error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,approveSweep,stopSweep,edit,stop,choose,confirmChoice,registerEffortFlush}
+  return {anySweepBusy,streamingIds:Array.from(turns.keys()),promote,studyCard,studyStatus,approveStudy,dismissStudy,trace,toggleTrace,analyze,dismissSweep,draft,compose,homeDraft:drafts.has(''),owners,items,doc,current,data,update,card,sweepCard,sweepRuntime,sweepBusy,sweepTick,stream,compacting,busy,error:choiceError||error,contextStats,memory,memoryWarning,clearMemoryWarning:()=>setMemoryWarning(''),syncMemory,act,send,compact,compare,seal,publish,approve,approveSweep,stopSweep,edit,stop,choose,confirmChoice,registerEffortFlush}
 }
 export type Flow=ReturnType<typeof useReport>

@@ -95,7 +95,7 @@ fn completion_and_thinking() {
     assert_eq!(log[0]["thinking"]["type"], "disabled");
     assert_eq!(log[0]["stream_options"], json!({"include_usage": true}));
     for request in &*log {
-        assert_eq!(request["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(request["tools"].as_array().unwrap().len(), 17);
         for k in [
             "temperature",
             "top_p",
@@ -519,6 +519,8 @@ pub(crate) async fn real_report(worker: Worker) {
         provider_id: "deepseek".into(),
         text: QUESTION.into(),
         references: vec![],
+        selected_studies: vec![],
+        selected_picks: vec![],
         direct: false,
     };
     let view = turn.run(&mut row, &mut gate, &msg).await.unwrap();
@@ -1894,7 +1896,7 @@ fn scoped_edits_and_tool_schema() {
     assert!(serde_json::from_value::<Message>(json!({"id":"x","hash":"x","request_id":"x","provider_id":"x","text":"question","mock":true})).is_err());
     for mode in [false, true] {
         let defs = tools::schemas(mode);
-        assert_eq!(defs.len(), 8);
+        assert_eq!(defs.len(), 17);
         for (d, k) in defs.iter().zip(tools::NAMES) {
             let f = if mode { d } else { &d["function"] };
             assert_eq!(f["name"], k);
@@ -3042,6 +3044,8 @@ async fn ws3_archive() {
         provider_id: "deepseek".into(),
         text: "用空气二维预设直接计算".into(),
         references: vec![],
+        selected_studies: vec![],
+        selected_picks: vec![],
         direct: true,
     };
     let count = async || {
@@ -3086,6 +3090,8 @@ async fn ws3_archive() {
         provider_id: "deepseek".into(),
         text: "查看预设".into(),
         references: vec![],
+        selected_studies: vec![],
+        selected_picks: vec![],
         direct: false,
     };
     turn.run_tracked(
@@ -3946,6 +3952,8 @@ async fn automatic_compaction_only_sends_main_turn() {
         provider_id: "deepseek".into(),
         text: "检查结果".into(),
         references: vec![],
+        selected_studies: vec![],
+        selected_picks: vec![],
         direct: false,
     };
     let sentinel = "减少术语";
@@ -4723,4 +4731,775 @@ fn calibration_groups_and_legacy_fact_identity() {
     assert_eq!(sealed_dec, sealed_plain);
     assert!(sealed_dec.get("read_only").is_none());
     assert!(sealed_dec.get("calibration_evidence").is_none());
+}
+
+const B3_ID: &str = "249d2fd8-3f4b-4d40-85e5-f84eef027fb9";
+const B3_OLD: &[u8] = include_bytes!("../../../tests/fixtures/harness_v2/legacy.jsonl");
+const B3_LOG: &[u8] = include_bytes!("../../../tests/fixtures/harness_v2/mixed.jsonl");
+fn b3_open(n: usize) -> (std::path::PathBuf, journal::Summary) {
+    let root = paths().v1.join(uuid().unwrap());
+    let dir = root.join(B3_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("thread.jsonl");
+    let bytes = B3_LOG
+        .split_inclusive(|&b| b == b'\n')
+        .take(n)
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    std::fs::write(&log, &bytes).unwrap();
+    let row = journal::open_latest(&root, B3_ID).unwrap();
+    assert_eq!(std::fs::read(log).unwrap(), bytes);
+    (root, row)
+}
+
+#[test]
+fn b3_frozen_journal_and_canonical_projection() {
+    use crate::harness::study_report::*;
+    let vec: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/harness_v2/canonical.json"
+    ))
+    .unwrap();
+    assert_eq!(digest(&vec["value"]).unwrap(), vec["digest"]);
+    assert_eq!(
+        hex(vec["canonical"].as_str().unwrap().as_bytes()).unwrap(),
+        vec["digest"]
+    );
+    assert_ne!(digest(&json!(-0.0)).unwrap(), digest(&json!(0.0)).unwrap());
+    assert!(B3_LOG.starts_with(B3_OLD));
+    assert_eq!(
+        hex(B3_OLD).unwrap(),
+        "9f8a03acb4315d18d09c028e5ddc5ecc7d435fbaa2f70f680eb948599d5f5da5"
+    );
+    assert_eq!(
+        hex(B3_LOG).unwrap(),
+        "78c45823f3bd20cf72b03686591c122c4747c6afaee5bc92938855b4d73de5eb"
+    );
+    let (root, mut old) = b3_open(13);
+    let (_, mixed) = b3_open(21);
+    let mut last = "0".repeat(64);
+    for e in &mixed.events {
+        assert_eq!(e.prev_hash, last);
+        last = e.digest().unwrap();
+    }
+    assert_eq!(mixed.hash, last);
+    let set = journal::data(&mixed.events[13]).unwrap();
+    let old_head = old.hash.clone();
+    let written = record(
+        &root,
+        &mut old,
+        "promotion",
+        vec![set["columns"][0].clone()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(written, set);
+    assert_eq!(old.events[13].prev_hash, old_head);
+    assert!(std::fs::read(root.join(B3_ID).join("thread.jsonl"))
+        .unwrap()
+        .starts_with(B3_OLD));
+    let (_, compact) = compaction::latest(&mixed).unwrap().unwrap();
+    assert_eq!(compact.evidence_seqs, vec![4, 14, 15]);
+    let table = ledger::ledger_table(&mixed, &compact.evidence_seqs).unwrap();
+    for s in ["s14c1", "q15", "min_normal_mm"] {
+        assert!(table.contains(s), "{s}")
+    }
+    let claims = Claims::from_thread(&mixed).unwrap();
+    for s in [
+        "s14c1:Q",
+        "q15:min_normal_mm",
+        "q15:unresolved_boxes",
+        "r4c1:Q",
+    ] {
+        assert!(
+            claims.parse(&format!("[[fact:{s}]]"))["segments"][1]["reference"].is_object(),
+            "{s}"
+        );
+    }
+    for s in [
+        "s14c0:Q",
+        "q15:export_allowed",
+        "q15:Q",
+        "r14c1:Q",
+        "s16c1:Q",
+    ] {
+        assert_eq!(claims.parse(&format!("[[fact:{s}]]"))["text"], "引用未核验");
+    }
+}
+
+#[test]
+fn b3_shared_corruption_corpus() {
+    use crate::harness::{events::Record, study_report::digest};
+    let vectors: Vec<(String, usize, String, Value)> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/harness_v2/mutations.json"
+    ))
+    .unwrap();
+    for (name, n, op, value) in vectors {
+        let mut log = Vec::new();
+        for (i, line) in B3_LOG.split_inclusive(|&b| b == b'\n').take(n).enumerate() {
+            if i + 1 < n {
+                log.extend_from_slice(line);
+                continue;
+            }
+            let mut r: Record = serde_json::from_slice(line).unwrap();
+            let mut p = journal::data(&r.event).unwrap();
+            match op.as_str() {
+                "version" => r.event.schema_version = value.as_u64().unwrap() as u32,
+                "seq" => r.event.seq = value.as_u64().unwrap(),
+                "hash" | "truncate" | "repeat" => {}
+                "duplicate" => {
+                    r.event.payload =
+                        Some(r.event.payload.unwrap().replacen('{', "{\"seq\":15,", 1))
+                }
+                path => {
+                    if path == "extra" {
+                        p["extra"] = json!(1)
+                    } else {
+                        *p.pointer_mut(path).unwrap() = value.clone()
+                    }
+                    let k = if n == 17 { "study_proposal_hash" } else { "id" };
+                    if matches!(n, 14 | 15 | 17) {
+                        p.as_object_mut().unwrap().remove(k);
+                        p[k] = json!(digest(&p).unwrap());
+                    }
+                    r.event.payload = Some(p.to_string());
+                }
+            }
+            r.hash = if op == "hash" {
+                "0".repeat(64)
+            } else {
+                r.event.digest().unwrap()
+            };
+            log.extend(serde_json::to_vec(&r).unwrap());
+            if op != "truncate" {
+                log.push(b'\n')
+            }
+            if op == "repeat" {
+                r.event.seq += 1;
+                r.event.prev_hash = r.hash;
+                r.hash = r.event.digest().unwrap();
+                log.extend(serde_json::to_vec(&r).unwrap());
+                log.push(b'\n');
+            }
+        }
+        let err = journal::decode(B3_ID, &log)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {name}"));
+        assert_eq!(err.contains("更高"), name == "higher", "{name}");
+        assert_eq!(err.contains("尾行"), name == "truncated", "{name}");
+    }
+}
+
+#[test]
+fn b3_grouping_identity_and_manual_gate() {
+    use crate::harness::{comparison, study_report, study_tools, tools};
+    let (_, row) = b3_open(17);
+    let set = journal::data(&row.events[13]).unwrap();
+    let first = &set["columns"][0];
+    let mut second = first.clone();
+    second["reference"]["pick"]["key"]["index"] = json!(1);
+    assert!(comparison::study(&[first.clone(), first.clone()]).is_err());
+    let cmp = comparison::study(&[first.clone(), second.clone()]).unwrap();
+    assert_eq!(cmp["grouped_only"], false);
+    assert_eq!(cmp["rows"].as_array().unwrap().len(), 2);
+    let history = journal::data(&row.events[3]).unwrap();
+    let mixed = comparison::typed(&[
+        comparison::Source::Workbench(&history["runs"][0]),
+        comparison::Source::Candidate(first),
+    ])
+    .unwrap();
+    assert_eq!(mixed["grouped_only"], true);
+    assert_eq!(mixed["rows"], json!([]));
+    assert!(mixed["baseline"].is_null());
+    assert_eq!(mixed["design_eligible"], false);
+    let screening: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/harness_v2/screening.json"
+    ))
+    .unwrap();
+    study_report::column(&screening).unwrap();
+    for key in [
+        "grid",
+        "condition",
+        "dimension",
+        "settings_sha256",
+        "policy",
+        "inlets",
+        "ports",
+        "resources_sha256",
+        "build_sha256",
+        "screening",
+        "units",
+    ] {
+        let mut c = second.clone();
+        match key {
+            "screening" => c = screening.clone(),
+            "units" => c["metrics"]["Q"]["unit"] = json!("W/m"),
+            _ => c[key] = Value::Null,
+        }
+        let cmp = comparison::study(&[first.clone(), c]).unwrap();
+        assert_eq!(cmp["grouped_only"], true, "{key}");
+        assert!(cmp["baseline"].is_null());
+        assert_eq!(cmp["rows"], json!([]));
+        assert_eq!(cmp["design_eligible"], false);
+        assert!(!cmp["changed_factors"].as_array().unwrap().is_empty());
+    }
+    let r = &first["reference"];
+    assert!(study_tools::validate_scope(&[], &[r.clone(), r.clone()]).is_err());
+    assert!(study_tools::validate_scope(&vec![r["pick"]["key"]["ref"].clone(); 5], &[]).is_err());
+    let p = journal::data(&row.events[16]).unwrap();
+    let selection = json!([r]);
+    let mut gate = policy::StudyGate::default();
+    let card = gate.offer(&row, 4, p.clone(), selection.clone()).unwrap();
+    let token = card["token"].as_str().unwrap();
+    let hash = p["study_proposal_hash"].as_str().unwrap();
+    assert!(gate.peek(&row, 5, token, hash, &selection).is_err());
+    assert!(gate.peek(&row, 4, token, hash, &json!([])).is_err());
+    assert!(gate.peek(&row, 4, token, "wrong", &selection).is_err());
+    assert!(gate.consume(&row, 4, token, hash, &selection).is_ok());
+    assert!(gate.consume(&row, 4, token, hash, &selection).is_err());
+    for responses in [false, true] {
+        let schemas = tools::schemas(responses);
+        for (def, &name) in schemas.iter().zip(tools::NAMES.iter()) {
+            let f = if responses { def } else { &def["function"] };
+            assert_eq!(f["name"], name);
+            assert_eq!(f["parameters"]["additionalProperties"], false);
+        }
+        for denied in [
+            "ntop_save",
+            "ntop_build",
+            "ntop_configure",
+            "ntop_recover",
+            "study.submit",
+            "report_submit",
+        ] {
+            assert!(!tools::NAMES.contains(&denied));
+            assert!(!study_tools::is_study(denied));
+            assert!(!study_tools::allowed(&json!({"kind":denied})));
+        }
+    }
+}
+
+#[test]
+fn b3_crash_cut_receipt_is_idempotent() {
+    let (root, mut row) = b3_open(18);
+    let a = journal::data(&row.events[17]).unwrap();
+    let hit = json!({"found":true,"origin":submission::study_origin(B3_ID,&a),"kind":"preview","settled":false,
+        "job":{"request_id":a["request_id"],"job_id":uuid().unwrap()}});
+    for path in [
+        "/origin/thread_id",
+        "/origin/proposal_seq",
+        "/origin/study_proposal_hash",
+        "/origin/task_sha256",
+        "/job/request_id",
+        "/kind",
+    ] {
+        let mut bad = hit.clone();
+        *bad.pointer_mut(path).unwrap() = Value::Null;
+        assert!(submission::study_receipt(&root, &mut row, 18, &bad).is_err());
+        assert_eq!(row.seq, 18);
+    }
+    for _ in 0..2 {
+        row = journal::open_latest(&root, B3_ID).unwrap();
+        submission::study_receipt(&root, &mut row, 18, &hit).unwrap();
+        assert_eq!(row.seq, 19);
+    }
+}
+
+fn b3_tool(responses: bool, name: &str, args: Value) -> String {
+    let args = args.to_string();
+    if !responses {
+        return tool(name, &args);
+    }
+    let item =
+        json!({"id":"fc-1","call_id":"call-1","type":"function_call","name":name,"arguments":args});
+    [
+        json!({"type":"response.output_item.added","item":item}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc-1","delta":args}),
+        json!({"type":"response.function_call_arguments.done","item_id":"fc-1","arguments":args}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[item]}}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, mut v)| {
+        v["sequence_number"] = json!(i);
+        format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap())
+    })
+    .collect()
+}
+
+pub(crate) async fn b3_worker(session: &Session, generation: u32, pick: &Value) {
+    use crate::{harness::study_report as facts, study};
+    let root = paths().v1.join("threads");
+    let count = || study::REPORT_SUBMITS.load(std::sync::atomic::Ordering::SeqCst);
+    let source = {
+        let mut w = session.current(generation).await.unwrap();
+        let data = facts::rpc(&mut w, json!({"v":1,"op":"report_facts","pick":pick}))
+            .await
+            .unwrap();
+        data["column"]["reference"].clone()
+    };
+    for responses in [false, true] {
+        let before = count();
+        let mut row = journal::create(&root).unwrap();
+        let mut gate = Gate::default();
+        let mut entry = service();
+        entry.service.provider_id = "openai".into();
+        entry.service.model = "gpt-4.1".into();
+        entry.service.models[0].id = entry.service.model.clone();
+        entry.service.base_url = "https://api.openai.com/v1".into();
+        if responses {
+            entry.service.protocol = Protocol::OpenaiResponses
+        }
+        let mut turn = Turn {
+            session,
+            generation,
+            root: &root,
+            entry,
+            key: Arc::new(secret()),
+            abort: Abort::new(),
+            net: Arc::new(Fake::new(vec![])),
+            emit: Arc::new(|_| {}),
+            trace: Arc::new(|_| {}),
+        };
+        let msg = Message {
+            id: row.id.clone(),
+            hash: row.hash.clone(),
+            request_id: uuid().unwrap(),
+            provider_id: "openai".into(),
+            text: "离线预览 pick1，采样=2×2×2，最小壁厚=1 mm".into(),
+            references: vec![],
+            selected_studies: vec![pick["key"]["ref"].clone()],
+            selected_picks: vec![source.clone()],
+            direct: true,
+        };
+        for (name, args) in [
+            ("get_study_candidate", json!({"pick_alias":"pick2"})),
+            ("get_study_summary", json!({"study_alias":"study2"})),
+            (
+                "get_study_candidate",
+                json!({"pick_alias":"pick1","path":"secret"}),
+            ),
+            (
+                "inspect_geometry_qc",
+                json!({"pick_alias":"pick1","execute":true}),
+            ),
+            (
+                "compare_study_candidates",
+                json!({"pick_aliases":["pick1","pick1"]}),
+            ),
+            (
+                "propose_ntop_preview",
+                json!({"pick_alias":"pick1","changes":[{"field":"counts","quote":"采样=8×8×8"}]}),
+            ),
+            (
+                "propose_fine_verify",
+                json!({"pick_alias":"pick1","changes":[]}),
+            ),
+            (
+                "propose_study_optimization",
+                json!({"base_alias":"study1","mode":"continuous","changes":[]}),
+            ),
+            (
+                "propose_quick_design",
+                json!({"base_alias":"study1","changes":[]}),
+            ),
+            ("submit_run", json!({})),
+            ("ntop_save", json!({})),
+            ("ntop_build", json!({})),
+            ("ntop_configure", json!({})),
+            ("ntop_recover", json!({})),
+            ("study.report_submit", json!({})),
+        ] {
+            turn.net = Arc::new(Fake::new(vec![b3_tool(responses, name, args)]));
+            assert!(turn.run(&mut row, &mut gate, &msg).await.is_err(), "{name}");
+        }
+        assert_eq!(count(), before);
+        let net = Arc::new(Fake::new(vec![
+            b3_tool(responses, "list_studies", json!({})),
+            b3_tool(
+                responses,
+                "get_study_summary",
+                json!({"study_alias":"study1"}),
+            ),
+            b3_tool(
+                responses,
+                "get_study_candidate",
+                json!({"pick_alias":"pick1"}),
+            ),
+            b3_tool(
+                responses,
+                "inspect_geometry_qc",
+                json!({"pick_alias":"pick1"}),
+            ),
+            b3_tool(
+                responses,
+                "propose_ntop_preview",
+                json!({"pick_alias":"pick1","changes":[
+                {"field":"counts","quote":"采样=2×2×2"},{"field":"min_wall_mm","quote":"最小壁厚=1 mm"}]}),
+            ),
+        ]));
+        turn.net = net.clone();
+        let card = turn.run(&mut row, &mut gate, &msg).await.unwrap();
+        assert_eq!(card["format"], "StudyCard/v1");
+        assert!(!card.to_string().contains("docs/"));
+        let restored =
+            crate::harness::study_tools::executable(&card["study_proposal"]["task"]).unwrap();
+        assert_eq!(
+            facts::digest(&restored).unwrap(),
+            card["study_proposal"]["task_sha256"]
+        );
+        assert_eq!(count(), before);
+        for sent in net.1.lock().unwrap().iter() {
+            let data = sent.to_string();
+            for denied in [
+                "study_token",
+                "preview_token",
+                "ntop_build",
+                source["result_id"].as_str().unwrap(),
+                pick["key"]["ref"]["study_id"].as_str().unwrap(),
+            ] {
+                assert!(!data.contains(denied), "{denied}");
+            }
+        }
+        let p = &card["study_proposal"];
+        let selection = json!([msg.selected_studies, msg.selected_picks]);
+        let permit = gate
+            .study
+            .consume(
+                &row,
+                generation,
+                card["token"].as_str().unwrap(),
+                p["study_proposal_hash"].as_str().unwrap(),
+                &selection,
+            )
+            .unwrap();
+        let a = json!({"proposal_seq":row.seq,"request_id":permit.request,"automatic":false,
+            "study_proposal_hash":p["study_proposal_hash"],"task_sha256":p["task_sha256"]});
+        let req = json!({"v":1,"op":"report_submit","request_id":permit.request,"task":p["task"],
+            "compute_sha256":p["compute_sha256"],"origin":submission::study_origin(&row.id,&a)});
+        let lease = study::reserve_report(session, generation, &req, &row.id).unwrap();
+        assert!(study::reserve_report(session, generation, &req, &row.id).is_err());
+        journal::record(&root, &mut row, Kind::StudyApproved, a).unwrap();
+        let seq = row.seq;
+        // Cut after the durable approval. Reopen without the gate or any receipt.
+        {
+            let mut w = session.current(generation).await.unwrap();
+            row = journal::open_latest(&root, &row.id).unwrap();
+            let mut status = json!({});
+            submission::study_reconcile(&mut w, &root, &mut row, 0, &mut status)
+                .await
+                .unwrap();
+            assert_eq!(status["studies"][0]["state"], "unconfirmed");
+            assert_eq!(row.seq, seq);
+            assert_eq!(count(), before);
+        }
+        // Lose the direct reply. Only lookup may repair the binding.
+        study::test_admit_report(session, lease, &req).await;
+        let mut w = session.current(generation).await.unwrap();
+        for _ in 0..2 {
+            row = journal::open_latest(&root, &row.id).unwrap();
+            let mut status = json!({});
+            submission::study_reconcile(&mut w, &root, &mut row, 0, &mut status)
+                .await
+                .unwrap();
+            assert_eq!(status["studies"][0]["state"], "completed");
+            assert_eq!(
+                row.events
+                    .iter()
+                    .filter(|e| e.kind == Kind::StudyBinding)
+                    .count(),
+                1
+            );
+            assert!(row.events.iter().any(|e| e.kind == Kind::QcEvidence));
+            assert_eq!(count(), before + 1);
+            assert_eq!(
+                w.thread_hash(&row.id, Some(&row.hash)).await.unwrap(),
+                row.hash
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn b3_read_while_provider_is_streaming() {
+    use crate::harness::transport::{Request, Transport};
+    use std::sync::{mpsc, Mutex};
+    struct Stream {
+        started: tokio::sync::Notify,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Transport for Stream {
+        fn stream(
+            &self,
+            r: Request<'_>,
+            sink: &mut dyn FnMut(&[u8]) -> crate::engine::Reply<()>,
+        ) -> crate::engine::Reply<()> {
+            sink(chat(json!({"content":"开始"}), Value::Null).as_bytes())?;
+            self.started.notify_one();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap();
+            r.abort.check()
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let net = Arc::new(Stream {
+        started: Default::default(),
+        release: Mutex::new(rx),
+    });
+    let (root, b) = b3_open(21);
+    let mut a = journal::create(&root).unwrap();
+    let actor = super::HarnessActor::default();
+    let thread = actor.thread(&a.id).unwrap();
+    let mut gate = thread.command().unwrap();
+    let request = uuid().unwrap();
+    let slot = actor.stream(&a.id, 1, request.clone()).unwrap();
+    let session = Session::default();
+    let turn = Turn {
+        session: &session,
+        generation: 1,
+        root: &root,
+        entry: service(),
+        key: Arc::new(secret()),
+        abort: slot.1.clone(),
+        net: net.clone(),
+        emit: Arc::new(|_| {}),
+        trace: Arc::new(|_| {}),
+    };
+    let msg = Message {
+        id: a.id.clone(),
+        hash: a.hash.clone(),
+        request_id: request.clone(),
+        provider_id: "deepseek".into(),
+        text: QUESTION.into(),
+        references: vec![],
+        selected_studies: vec![],
+        selected_picks: vec![],
+        direct: false,
+    };
+    let read = async {
+        net.started.notified().await;
+        let other = actor.thread(&b.id).unwrap();
+        let _permit = other.command().unwrap();
+        let next = actor.stream(&b.id, 1, uuid().unwrap()).unwrap();
+        assert!(thread.command().is_err());
+        assert!(actor.stream(&uuid().unwrap(), 1, uuid().unwrap()).is_err());
+        journal::scan_fence(&root);
+        let row = journal::access(&root, &b.id, &b.hash, None).unwrap();
+        assert_eq!(row.hash, b.hash);
+        assert!(ledger::ledger_table(&row, &[4, 14, 15])
+            .unwrap()
+            .contains("s14c1"));
+        assert!(!actor.abort(&b.id, 1, &request));
+        assert!(actor.abort(&msg.id, 1, &request));
+        assert!(next.1.check().is_ok());
+        tx.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(turn.run(&mut a, &mut gate, &msg), read);
+    assert!(result.is_err());
+}
+
+pub(crate) async fn b3_proposals(s: &Session, generation: u32, picks: &[Value], quick: bool) {
+    use crate::harness::study_report as facts;
+    let root = paths().v1.join("threads");
+    let mut w = s.current(generation).await.unwrap();
+    let mut selected = Vec::new();
+    for pick in picks {
+        let f = facts::rpc(&mut w, json!({"v":1,"op":"report_facts","pick":pick}))
+            .await
+            .unwrap();
+        selected.push(f["column"]["reference"].clone());
+    }
+    let mut cases = vec![];
+    if quick {
+        cases.push(("快速选型 study1，工况1 A侧入口温度=435 K","propose_quick_design",
+            json!({"base_alias":"study1","changes":[{"field":"temperature","side":"A","condition":"1","quote":"工况1 A侧入口温度=435 K"}]})));
+    } else {
+        cases.push(("连续优化 study1，初始点=2","propose_study_optimization",
+            json!({"base_alias":"study1","mode":"continuous","changes":[{"field":"n_init","quote":"初始点=2"}]})));
+        cases.push(("精网格复核 pick1，精网格=16×12×8","propose_fine_verify",
+            json!({"pick_alias":"pick1","changes":[{"field":"fine_grid","quote":"精网格=16×12×8"}]})));
+    }
+    for responses in [false, true] {
+        for (text, name, args) in &cases {
+            let mut row = journal::create(&root).unwrap();
+            let mut entry = service();
+            entry.service.provider_id = "openai".into();
+            entry.service.model = "gpt-4.1".into();
+            entry.service.models[0].id = entry.service.model.clone();
+            entry.service.base_url = "https://api.openai.com/v1".into();
+            if responses {
+                entry.service.protocol = Protocol::OpenaiResponses
+            }
+            let mut streams = vec![];
+            if quick {
+                streams.push(b3_tool(
+                    responses,
+                    "compare_study_candidates",
+                    json!({"pick_aliases":["pick1","pick2"]}),
+                ));
+            }
+            streams.push(b3_tool(responses, name, args.clone()));
+            let turn = Turn {
+                session: s,
+                generation,
+                root: &root,
+                entry,
+                key: Arc::new(secret()),
+                abort: Abort::new(),
+                net: Arc::new(Fake::new(streams)),
+                emit: Arc::new(|_| {}),
+                trace: Arc::new(|_| {}),
+            };
+            let msg = Message {
+                id: row.id.clone(),
+                hash: row.hash.clone(),
+                request_id: uuid().unwrap(),
+                provider_id: "openai".into(),
+                text: text.to_string(),
+                references: vec![],
+                selected_studies: vec![picks[0]["key"]["ref"].clone()],
+                selected_picks: selected.clone(),
+                direct: true,
+            };
+            let card = turn
+                .run(&mut row, &mut Gate::default(), &msg)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(card["format"], "StudyCard/v1");
+            assert!(!card.to_string().contains("docs/"));
+            let restored =
+                crate::harness::study_tools::executable(&card["study_proposal"]["task"]).unwrap();
+            assert_eq!(
+                facts::digest(&restored).unwrap(),
+                card["study_proposal"]["task_sha256"]
+            );
+            assert_eq!(
+                card["study_proposal"]["grounding"][0]["quote"],
+                args["changes"][0]["quote"]
+            );
+            assert!(row.events.iter().all(|e| !matches!(
+                e.kind,
+                Kind::Approved | Kind::StudyApproved | Kind::Binding | Kind::StudyBinding
+            )));
+            assert_eq!(
+                w.thread_hash(&row.id, Some(&row.hash)).await.unwrap(),
+                row.hash
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn b3_archived_study_and_qc_exports() {
+    use crate::harness::{export, study_report as facts};
+    let (_, mixed) = b3_open(21);
+    let root = paths().v1.join(uuid().unwrap());
+    let mut row = journal::create(&root).unwrap();
+    let mut claims = Claims::default();
+    let c = journal::data(&mixed.events[13]).unwrap()["columns"][0].clone();
+    let s = facts::record(&root, &mut row, "promotion", vec![c], None).unwrap();
+    claims.grant_study(&s);
+    let mut qc = journal::data(&mixed.events[14]).unwrap();
+    for k in ["format", "thread_id", "seq", "origin", "id"] {
+        qc.as_object_mut().unwrap().remove(k);
+    }
+    let q = facts::record(&root, &mut row, "inspect_geometry_qc", vec![], Some(qc)).unwrap();
+    claims.grant_study(&q);
+    journal::record(
+        &root,
+        &mut row,
+        Kind::Assistant,
+        claims.parse("换热量 [[fact:s2c1:Q]] 和最小壁厚 [[fact:q3:min_normal_mm]]"),
+    )
+    .unwrap();
+    let session = Session::default();
+    session
+        .active_generation
+        .store(1, std::sync::atomic::Ordering::Release);
+    for format in ["html", "markdown"] {
+        let opts:export::Options=serde_json::from_value(json!({"id":row.id,"hash":row.hash,"through_seq":row.seq,"format":format,
+            "include_prompts":true,"include_ai_notes":true,"include_incomplete_appendix":true,"embed_png":false})).unwrap();
+        let out = export::freeze(
+            &root,
+            journal::open_latest(&root, &row.id).unwrap(),
+            opts,
+            &session,
+            1,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.meta["status"], "历史快照，原件未复核");
+        let result = String::from_utf8(out.bytes).unwrap();
+        for k in [
+            "研究候选",
+            "几何核查",
+            "s2c1",
+            "q3",
+            "0.6 mm",
+            q["qc_sha256"].as_str().unwrap(),
+            s["id"].as_str().unwrap(),
+        ] {
+            assert!(result.contains(k), "{format}: {k}");
+        }
+        for denied in [
+            "study_token",
+            "preview_token",
+            q["reference"]["result_id"].as_str().unwrap(),
+        ] {
+            assert!(!result.contains(denied));
+        }
+    }
+}
+
+#[test]
+fn b3_instruction_units_side_and_literals() {
+    use crate::harness::instruction::Instruction;
+    let mut task = json!({"kind":"parametric","conditions":[{"condition_id":"额定","P_in_A_Pa":150000.0}],"search":{"n_init":2}});
+    let args = json!([{"field":"pressure","quote":"工况额定 A侧入口压力=0.2 MPa","side":"A","condition":"额定"},
+        {"field":"n_init","quote":"初始点=4"}]);
+    let text = "参数化优化 study2，工况额定 A侧入口压力=0.2 MPa，初始点=4";
+    let ground = Instruction::study(text, "参数化优化", "study2", &args, &mut task).unwrap();
+    assert_eq!(ground[0]["unit"], "Pa");
+    assert_eq!(task["conditions"][0]["P_in_A_Pa"], 200000.);
+    assert_eq!(task["search"]["n_init"], 4);
+    for bad in [
+        format!("不要{text}"),
+        format!("{text}，执行建模"),
+        text.replace("A侧", "B侧"),
+        text.replace("0.2", "0.3"),
+        text.replace("MPa", "kPa"),
+        text.replace("study2", "study1"),
+        format!("{text}，初始点=4"),
+    ] {
+        assert!(
+            Instruction::study(&bad, "参数化优化", "study2", &args, &mut task.clone()).is_err()
+        );
+    }
+}
+
+#[test]
+fn b3_proposal_config_is_closed_before_restore() {
+    use crate::harness::study_tools::executable;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../tests/python/worker/fixtures/study_v1/continuous_hx_request.json"
+    ))
+    .unwrap();
+    let task = &fixture["request"]["task"];
+    let mut projection = task.clone();
+    let nu = projection["base"]["config"]["sco2_nu"]
+        .as_object_mut()
+        .unwrap();
+    nu.remove("source");
+    nu.remove("applicability");
+    assert_eq!(executable(&projection).unwrap(), *task);
+    assert!(executable(task).is_err());
+    for (k, v) in [("path", json!("docs/file")), ("Nx", json!(true))] {
+        let mut edited = projection.clone();
+        edited["base"]["config"]["solver"][k] = v;
+        assert!(executable(&edited).is_err());
+    }
 }

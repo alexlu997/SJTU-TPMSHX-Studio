@@ -3,6 +3,7 @@ from contextlib import closing, ExitStack
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from uuid import uuid4
 
@@ -283,6 +284,10 @@ def _scan(file, ident):
     hidden = False
     title = None
     evidence_seqs = set()
+    evidence, proposals, approvals = {}, {}, {}
+    study_requests, study_jobs, receipts, study_attempts = set(), set(), set(), set()
+    evidence_jobs = set()
+    last_user = None
     prev_kept = 2
     proposed_sweeps = {}
     approved_sweeps = set()
@@ -299,11 +304,11 @@ def _scan(file, ident):
             raise ValueError
         if not line.endswith(b'\n'):
             return 'truncated', None
-        record = json.loads(line)
+        record = json.loads(line, object_pairs_hook=_payload_fields)
         event = record['event']
         version = event['schema_version']
         kind = event['kind']
-        known_version = (4 if kind == 'sweep'
+        known_version = (5 if kind in _STUDY else 4 if kind == 'sweep'
                          else 3 if kind == 'compaction'
                          else 2 if kind in ('evidence', 'figure')
                          else 1 if kind in ('created', 'hidden', 'restored', 'user', 'assistant', 'proposal',
@@ -317,7 +322,7 @@ def _scan(file, ident):
                 raise ValueError
         else:
             fields += ('payload',)
-            if not seq or hidden or kind not in ('user', 'assistant', 'proposal', 'approved', 'tool',
+            if not seq or hidden or kind not in _STUDY and kind not in ('user', 'assistant', 'proposal', 'approved', 'tool',
                                                  'binding', 'compaction', 'sweep', 'error', 'cancelled',
                                                  'title', 'evidence', 'figure'):
                 raise ValueError
@@ -325,8 +330,74 @@ def _scan(file, ident):
             _compact(payload)
             if not isinstance(payload, dict):
                 raise ValueError
-            if kind == 'evidence':
+            if kind in _STUDY:
+                try:
+                    if kind in ('study_evidence', 'qc_evidence'):
+                        _evidence(kind, payload, ident, seq + 1)
+                        evidence[seq + 1] = (kind, payload)
+                    elif kind == 'compaction_v2':
+                        _ensure(payload['format'] == 'Compaction/v2' and 'evidence_seqs' not in payload)
+                        refs = payload.pop('evidence_refs')
+                        _ensure(type(refs) is list)
+                        for r in refs:
+                            _keys(r, 'seq kind id')
+                            _ensure(_is_safe_pos_int(r['seq']))
+                            source, data = evidence[r['seq']]
+                            _ensure(r['kind'] == source and r['id'] == data['id'] and _is_hex64(r['id']))
+                        compacted = dict(payload, format='Compaction/v1', evidence_seqs=[r['seq'] for r in refs])
+                        prev_kept = _check_compaction(compacted, seq + 1, prev_kept, evidence)
+                    elif kind == 'study_proposal':
+                        _proposal(payload, ident, last_user)
+                        proposals[seq + 1] = payload
+                        last_user = None
+                    elif kind == 'study_approved':
+                        _schema(payload, 'StudyApproval')
+                        req_id = payload['request_id']
+                        _ensure(payload['automatic'] is False and payload['proposal_seq'] == seq
+                                and req_id not in used_sweep_reqs and req_id not in study_requests)
+                        _ensure(all(payload[k] == proposals[seq][k] for k in ('study_proposal_hash', 'task_sha256')))
+                        study_requests.add(req_id)
+                        used_sweep_reqs.add(req_id)
+                        approvals[seq + 1] = payload
+                    else:
+                        _schema(payload, 'StudyBinding')
+                        a = approvals[payload['approval_seq']]
+                        temp = payload['kind'] == 'preview'
+                        job = payload['job_id']
+                        _ensure(payload['kind'] == proposals[a['proposal_seq']]['kind']
+                                and all(payload[k] == a[k] for k in ('request_id', 'task_sha256', 'study_proposal_hash'))
+                                and all((payload[k] is None) == temp for k in ('study_id', 'attempt_id'))
+                                and job not in bound_jobs | evidence_jobs | study_jobs and payload['approval_seq'] not in receipts)
+                        if not temp:
+                            attempt = (payload["study_id"], payload["attempt_id"])
+                            _ensure(attempt not in study_attempts)
+                            study_attempts.add(attempt)
+                        study_jobs.add(job)
+                        receipts.add(payload['approval_seq'])
+                except (ProtocolError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError) as exc:
+                    raise ValueError from exc
+            elif kind == 'user':
+                last_user = (seq + 1, payload.get('text'))
+            elif kind == 'assistant' and 'segments' in payload:
+                try:
+                    _segments(payload['segments'], evidence)
+                except (KeyError, TypeError, AttributeError, IndexError) as exc:
+                    raise ValueError from exc
+            elif kind == 'figure' and 'evidence_seq' in payload:
+                source = payload['evidence_seq']
+                if (not _is_safe_pos_int(source) or source not in evidence_seqs
+                        or payload.get('fact_set_id') != evidence[source][1].get('id')):
+                    raise ValueError
+            elif kind == 'evidence':
+                evidence[seq + 1] = (kind, payload)
+                if 'thread_id' in payload and (payload['thread_id'] != ident or not _is_safe_pos_int(payload.get('seq'))
+                                               or payload['seq'] != seq + 1):
+                    raise ValueError
                 for source in payload.get('runs', ()):
+                    if isinstance(source, dict) and isinstance(source.get("job_id"), str):
+                        evidence_jobs.add(source["job_id"])
+                    if isinstance(source, dict) and source.get('job_id') in study_jobs:
+                        raise ValueError
                     if isinstance(source, dict) and 'calibration_evidence' in source:
                         _check_calibration(source['calibration_evidence'], 'solved')
                 if payload.get('origin') == 'binding':
@@ -349,6 +420,8 @@ def _scan(file, ident):
                 prev_kept = _check_compaction(payload, seq + 1, prev_kept, evidence_seqs)
             elif kind == 'approved':
                 req_id = payload.get('request_id')
+                if req_id in study_requests:
+                    raise ValueError
                 if type(req_id) is str:
                     if req_id in sweep_point_slots:
                         if (frozenset(payload) != _SWEEP_POINT_APPROVED_KEYS
@@ -360,7 +433,7 @@ def _scan(file, ident):
                     used_sweep_reqs.add(req_id)
             elif kind == 'binding':
                 req_id, job = payload.get('request_id'), payload.get('job_id')
-                if job in sweep_jobs:
+                if job in sweep_jobs or job in study_jobs or req_id in study_requests:
                     raise ValueError
                 if req_id in sweep_point_slots:
                     if (req_id not in seen_sweep_approved_reqs or req_id in bound_requests
@@ -379,7 +452,7 @@ def _scan(file, ident):
                 if type(title) is not str or not 0 < len(title) <= 36 or any(
                         ord(c) < 32 or 127 <= ord(c) <= 159 for c in title):
                     raise ValueError
-        expected_version = (4 if kind == 'sweep'
+        expected_version = (5 if kind in _STUDY else 4 if kind == 'sweep'
                             else 3 if kind == 'compaction'
                             else 2 if kind in ('evidence', 'figure')
                             else 1)
@@ -474,7 +547,7 @@ def _save(path, rows):
 
 
 def list_threads(root, final):
-    """Run under worker.lock. The Rust actor serializes journal changes."""
+    """Keep the exclusive scan lock until the index contains the same journal heads."""
     v1 = root/'v1'
     logs = v1/'threads'
     index = v1/'threads.sqlite3'
@@ -483,6 +556,17 @@ def list_threads(root, final):
         logs.mkdir(exist_ok=True)
         _ensure_local_subtree(root, logs)
         _pin_members(pins, root, final, logs, ())
+        if os.name == 'nt':
+            import msvcrt
+
+            # Pair with Rust File::lock_shared. Hold only during local scan and index publication.
+            barrier = logs / '.journal.lock'
+            if os.path.lexists(barrier):
+                from .history_store import _require_local_regular_file
+                _require_local_regular_file(root, barrier)
+            lock = pins.enter_context(barrier.open('a+b'))
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
         rows = []
         for folder in logs.iterdir():
             if _UUID_RE.fullmatch(folder.name):
@@ -504,3 +588,345 @@ def list_threads(root, final):
         else:
             rows = cached
         return {'items': [_item(row) for row in rows], 'rebuilt': rebuilt}
+
+
+_STUDY = {"study_evidence", "qc_evidence", "study_proposal", "study_approved", "study_binding", "compaction_v2"}
+
+
+def _ensure(value):
+    if not value:
+        raise ValueError
+
+
+def _keys(obj, keys):
+    _ensure(type(obj) is dict and obj.keys() == set(keys.split()))
+
+
+def _schema(obj, name):
+    from .study_protocol import validate
+    validate(obj, name, "evidence")
+
+
+def _reference(ref):
+    _schema(ref, "StudyReference")
+    p = ref["pick"]
+    screen = p["grid"] == "screening"
+    _ensure(screen == (p["variant"] == "screening"))
+    _ensure(all((ref[k] is None) == screen for k in ("result_id", "result_sha256", "metrics_sha256")))
+    return screen
+
+
+def _metrics(c, expected, qc=False):
+    import math
+    _ensure(type(c["metrics"]) is dict)
+    for k, m in c["metrics"].items():
+        _keys(m, "unit value status")
+        _ensure(m["unit"] == expected[k])
+        x = m["value"]
+        _ensure((m["status"] == "available" and type(x) in (float, int) and math.isfinite(x))
+                or (m["status"] in ("unsupported", "insufficient_data", "invalid") and x is None))
+        if qc:
+            _ensure(x == c["continuous_topology" if k == "unresolved_boxes" else "wall"][k])
+
+
+def _column(c):
+    from .study_report_facts import SCREEN, units
+    _keys(c, "reference integrity kind condition grid variant dimension actual_shape axes_sha256 topology geometry "
+          "ports inlets policy resources_sha256 formula_version settings_sha256 build_sha256 converged physics_ok "
+          "applicability_ok eligibility calibration_evidence smoothness_checks metrics reasons")
+    screen = _reference(c["reference"])
+    pick = c["reference"]["pick"]
+    _ensure(c["condition"] == pick["condition_id"] and c["grid"] == pick["grid"] and c["variant"] == pick["variant"])
+    for k, ty in (("kind", "quick|parametric|continuous"), ("topology", "Topo"), ("geometry", "ReportGeometry"),
+                  ("ports", "ReportPorts"), ("inlets", "ReportInlets"), ("settings_sha256", "H"), ("build_sha256", "H"),
+                  ("smoothness_checks", "ReportSmoothness?"), ("policy", "desktop_hx_v1|cfd_smooth")):
+        _schema(c[k], ty)
+    _ensure(type(c["reasons"]) is list and type(c["dimension"]) is int and c["dimension"] in (2, 3))
+    for reason in c["reasons"]:
+        _schema(reason, "S")
+    if c["smoothness_checks"] is not None:
+        _ensure(c["kind"] == "continuous" and c["smoothness_checks"])
+    for inlet in c["inlets"].values():
+        _ensure((inlet["control"] == "mass") == (inlet["mass_flow_kg_s"] is not None))
+    flags = [c[k] for k in ("converged", "physics_ok", "applicability_ok")]
+    if screen:
+        _ensure(c["integrity"] == "screening_verified" and c["kind"] == "quick" and c["eligibility"] == "unverified"
+                and c["actual_shape"] is c["axes_sha256"] is None and all(x is None for x in flags))
+        _metrics(c, {"screening_" + k: u for k, u in SCREEN.items()})
+    else:
+        _ensure(c["integrity"] == "result_verified" and _is_hex64(c["axes_sha256"])
+                and type(c["actual_shape"]) is list and len(c["actual_shape"]) == c["dimension"]
+                and all(_is_safe_pos_int(n) for n in c["actual_shape"]) and type(flags[0]) is bool
+                and all(x is None or type(x) is bool for x in flags)
+                and c["eligibility"] in ("eligible", "unverified", "rejected")
+                and (c["eligibility"] != "eligible" or all(flags)))
+        _metrics(c, units(c["dimension"]))
+        _ensure({"Q", "dP_A", "dP_B", "T_out_A", "T_out_B", "energy_imbalance_rel"} <= c["metrics"].keys())
+    cal = c["calibration_evidence"]
+    if screen or c["policy"] != "desktop_hx_v1":
+        _ensure(cal is c["resources_sha256"] is c["formula_version"] is None)
+    else:
+        from tm1.preprocess.desktop_hx import measurement_index_available
+        _schema(cal, "ReportCalibration")
+        _ensure(cal["config_sha256"] == c["reference"]["config_sha256"])
+        _ensure(all(cal[k] == c[k] for k in ("resources_sha256", "formula_version")))
+        for side in "AB":
+            s = cal[side]
+            _ensure(s["fluid"] == c["inlets"][side]["type"] and s["resolved_u_mps"] == c["inlets"][side]["u_mps"]
+                    and s["measured_match"] == (s["campaign_record_id"] is not None))
+            _ensure((cal["status"] == "measured") == s["measured_match"])
+            if cal["status"] == "measured":
+                _ensure(measurement_index_available() and s["measured_match"] and not s["reason_count"])
+
+
+def _comparison(diff, columns):
+    import math
+    _keys(diff, "format grouped_only baseline rows design_eligible changed_factors")
+    keys = ("grid dimension condition ports inlets policy resources_sha256 formula_version settings_sha256 "
+            "actual_shape build_sha256 topology geometry variant axes_sha256").split()
+    base = columns[0]
+    changed = {k for k in keys if any(c[k] != base[k] for c in columns)}
+    def calibration(c):
+        a = c["calibration_evidence"] or {}
+        return (a.get("status"), *(a.get(s, {}).get(k) for s in "AB" for k in (
+            "source_fluid", "thermal", "sF_mode", "measured_match")))
+    if any(calibration(c) != calibration(base) for c in columns):
+        changed.add("calibration")
+    if any({k: m["unit"] for k, m in c["metrics"].items()} !=
+           {k: m["unit"] for k, m in base["metrics"].items()} for c in columns):
+        changed.add("units")
+    grouped = bool(changed - {"topology", "geometry", "variant", "axes_sha256"})
+    design = not grouped and all(c["eligibility"] == "eligible" for c in columns)
+    _ensure(diff["format"] == "StudyComparison/v1" and diff["grouped_only"] is grouped
+            and diff["design_eligible"] is design and diff["changed_factors"] == sorted(changed))
+    if grouped:
+        _ensure(diff["baseline"] is None and diff["rows"] == [])
+        return
+    _ensure(type(diff["baseline"]) is int and diff["baseline"] == 0 and type(diff["rows"]) is list)
+    for i, (r, c) in enumerate(zip(diff["rows"], columns, strict=True)):
+        _keys(r, "column delta pec")
+        _ensure(type(r["column"]) is int and r["column"] == i and r["delta"].keys() == c["metrics"].keys())
+        for k, v in r["delta"].items():
+            a, b = c["metrics"][k]["value"], base["metrics"][k]["value"]
+            d = None if a is None or b is None else float(a) - float(b)
+            _ensure(v is None if d is None or not math.isfinite(d) else type(v) is float and v == d)
+        if base["eligibility"] != "eligible" or c["eligibility"] != "eligible":
+            _ensure(r["pec"] is None)
+            continue
+        _keys(r["pec"], "A B")
+        for side in "AB":
+            m = r["pec"][side]
+            _keys(m, "unit status value reason")
+            _ensure(m["unit"] == "1" and type(m["reason"]) is str)
+            values = [src["metrics"].get(k + side, {}).get("value") for src in (base, c) for k in ("Nu_", "f_D_")]
+            if all(v is not None and v > 0 for v in values):
+                n0, f0, n, f = values
+                ratio = (n/n0) / math.cbrt(f/f0) if f/f0 else float("inf")
+                if math.isfinite(ratio) and ratio > 0:
+                    _ensure(m["status"] == "available" and type(m["value"]) is float
+                            and math.isclose(ratio, m["value"], rel_tol=1e-14))
+                    continue
+            _ensure(m["status"] == "unavailable" and m["value"] is None)
+
+
+def _evidence(kind, p, ident, seq):
+    from .study_report_facts import WALL, seal
+    _ensure(p["thread_id"] == ident and type(p["seq"]) is int and p["seq"] == seq
+            and p["id"] == seal({k: v for k, v in p.items() if k != "id"}) and len(_compact(p)) <= 128*1024)
+    if kind == "study_evidence":
+        _keys(p, "format id thread_id seq origin columns comparison")
+        _ensure(p["format"] == "StudyFactSet/v1" and type(p["columns"]) is list)
+        cols = p["columns"]
+        for i, c in enumerate(cols):
+            _column(c)
+            _ensure(all(c["reference"] != x["reference"] for x in cols[:i]))
+        if p["origin"] == "compare_study_candidates":
+            _ensure(2 <= len(cols) <= 4)
+            _comparison(p["comparison"], cols)
+        else:
+            _ensure(p["origin"] in ("binding", "promotion", "get_study_candidate")
+                    and len(cols) == 1 and p["comparison"] is None)
+        return
+    _keys(p, "format id thread_id seq origin reference source_sha256 phase_plan_sha256 plan_sha256 qc_sha256 "
+          "policy_sha256 domain_mm sample coverage state wall continuous_topology distortion openings failures "
+          "unresolved export_allowed metrics")
+    _reference(p["reference"])
+    _ensure(p["format"] == "QcFactSet/v1" and p["origin"] in ("promotion", "binding", "inspect_geometry_qc")
+            and type(p["export_allowed"]) is bool and p["sample"]["route"] == "phase_v2"
+            and all(_is_hex64(p[k + "_sha256"]) for k in ("source", "phase_plan", "plan", "qc", "policy")))
+    for k, ty in (("domain_mm", "P[]"), ("sample", "Sample"), ("coverage", "full_voxel|screening|unresolved"),
+                  ("state", "pass|warn|fail|unresolved"),
+                  ("wall", "ReportWall"), ("continuous_topology", "ReportTopology"), ("distortion", "ReportDistortion")):
+        _schema(p[k], ty)
+    for key in ("openings", "failures", "unresolved"):
+        _ensure(type(p[key]) is list)
+        for x in p[key]:
+            _schema(x, "ReportOpening" if key == "openings" else "Name")
+            if key != "openings":
+                _ensure(re.fullmatch("[a-zA-Z0-9_]+", x))
+    if p["export_allowed"]:
+        _ensure(p["continuous_topology"]["certified"] is True and p["state"] in ("pass", "warn")
+                and not p["failures"] and not p["unresolved"])
+    pair = p["wall"]["clearance_pair_mm"]
+    _ensure(len(p["domain_mm"]) == 3 and (pair is None or len(pair) == 2 and all(len(a) == 3 for a in pair))
+            and all(p["wall"][k] is None or len(p["wall"][k]) == 3 for k in ("worst_xyz_mm", "min_normal_xyz_mm")))
+    _ensure(len(p["metrics"]) == 5)
+    _metrics(p, dict(dict.fromkeys(WALL, "mm"), unresolved_boxes="1"), True)
+
+
+def _study_assignment(g, kind):
+    from .study_report_facts import seal
+    labels = dict(fine_grid="精网格", counts="采样", min_wall_mm="最小壁厚", n_init="初始点", n_iter="迭代次数",
+                  q_batch="批量", seed="种子", method="方法", topology="拓扑", temperature="入口温度",
+                  pressure="入口压力", mass_flow="质量流量", pressure_limit="压降上限", Q_W="换热量")
+    fields = {
+        "preview": ("counts", "min_wall_mm"), "fine": ("fine_grid",), "quick_verify": ("fine_grid",),
+        "quick": ("temperature", "pressure", "mass_flow", "pressure_limit", "Q_W"),
+    }
+    field, condition, side = g["field"], g["condition"], g["side"]
+    _ensure(field in fields.get(kind, ("n_init", "n_iter", "q_batch", "seed", "method", "topology",
+                                       "temperature", "pressure", "mass_flow")))
+    per_side = field in ("temperature", "pressure", "mass_flow", "pressure_limit")
+    _ensure(side in ("A", "B") if per_side else side is None)
+    _ensure(isinstance(condition, str) if per_side or field == "Q_W" else condition is None)
+    prefix = (f"工况{condition} " if condition else "") + (f"{side}侧" if side else "")
+    quote = g["quote"]
+    _ensure(quote == quote.strip() and 0 < len(quote.encode()) <= 96)
+    name, raw = re.split("[=＝]", quote, maxsplit=1)
+    _ensure(name.strip() in (prefix + labels[field], prefix + field))
+    raw = raw.strip()
+    unit = "1"
+    if field in ("fine_grid", "counts"):
+        dims = re.split("[x×X]", raw)
+        _ensure(len(dims) == 3 and all(re.fullmatch(r"[+]?[0-9]+", n.strip()) for n in dims))
+        parsed, unit = list(map(int, dims)), "cells"
+    elif field in ("method", "topology"):
+        _ensure(raw in (("sobol", "qlognei", "qlognehvi") if field == "method" else ("Diamond", "Gyroid")))
+        parsed = raw
+    elif field in ("n_init", "n_iter", "q_batch", "seed"):
+        _ensure(re.fullmatch(r"[+]?[0-9]+", raw))
+        parsed = int(raw)
+    else:
+        number, suffix = re.fullmatch(r"([+0-9.-]+)\s*(.+)", raw).groups()
+        x = float(number)
+        if field == "pressure_limit":
+            _ensure(suffix == "%")
+            parsed = x / 100.0
+        elif field == "temperature" and suffix in ("℃", "°C"):
+            parsed, unit = x + 273.15, "K"
+        elif field == "pressure":
+            parsed, unit = x * {"Pa": 1., "kPa": 1e3, "MPa": 1e6}[suffix], "Pa"
+        else:
+            parsed, unit = x, dict(min_wall_mm="mm", mass_flow="kg/s", Q_W="W", temperature="K")[field]
+            _ensure(suffix == unit)
+        _ensure(parsed > 0)
+    _ensure(seal(parsed) == seal(g["value"]) and unit == g["unit"])
+
+
+def _proposal(p, ident, last_user):
+    from .study_report_facts import seal
+    from .study_protocol import report_task
+    # Restore bundled release notes only for executable validation and the task digest.
+    from copy import deepcopy
+    task = deepcopy(p["task"])
+    for cfg in (task.get("base", {}).get("config"), task.get("template_config")):
+        if cfg is None:
+            continue
+        from dataclasses import asdict
+        from tm1.physical_models.nu_correlations import sco2_effective_nu_config
+        _schema(cfg, "ReportConfig")
+        resource = asdict(sco2_effective_nu_config())
+        _ensure(cfg["sco2_nu"] == {k: v for k, v in resource.items() if k not in ("source", "applicability")})
+        cfg["sco2_nu"] = resource
+    _keys(p, "format thread_id user_seq user_sha256 source_refs base_sha256 kind task task_sha256 grounding "
+          "compute_sha256 engine_sha256 resources_sha256 cost warnings study_proposal_hash")
+    _ensure(p["format"] == "StudyProposal/v1" and p["thread_id"] == ident and _is_safe_pos_int(p["user_seq"])
+            and last_user is not None and p["user_seq"] == last_user[0] and p["kind"] == p["task"]["kind"]
+            and p["study_proposal_hash"] == seal({k: v for k, v in p.items() if k != "study_proposal_hash"})
+            and p["task_sha256"] == seal(task) and p["user_sha256"] == hashlib.sha256(last_user[1].encode()).hexdigest()
+            and all(_is_hex64(p[k + "_sha256"]) for k in ("base", "compute", "engine", "resources"))
+            and p["warnings"] == ["未列出的参数沿用所选研究，请逐项核对。"])
+    _schema(task, "Task")
+    report_task(task)
+    _keys(p["cost"], "threads evaluations")
+    search = task.get("search")
+    _ensure(_is_safe_pos_int(p["cost"]["threads"]) and (p["cost"]["evaluations"] is None if not search else
+            _is_safe_pos_int(p["cost"]["evaluations"]) and p["cost"]["evaluations"]
+            == search["n_init"] + search["n_iter"] * search["q_batch"]))
+    _ensure(type(p["source_refs"]) is list and len(p["source_refs"]) == 1)
+    source = p["source_refs"][0]
+    if p["kind"] in ("fine", "quick_verify", "preview"):
+        _reference(source)
+        if p["kind"] == "preview":
+            base = dict(kind="preview", source=dict(kind="candidate", pick=source["pick"]),
+                        sample=dict(route="phase_v2", sampling="boundaries"))
+        elif p["kind"] == "quick_verify":
+            base = dict(kind="quick_verify", key=source["pick"]["key"], coarse_grid=None, fine_grid=None)
+        else:
+            base = dict(kind="fine", key=source["pick"]["key"],
+                        recommendation_revision=task["recommendation_revision"], fine_grid=None)
+        _ensure(seal(base) == p["base_sha256"])
+    else:
+        _schema(source, "Ref")
+    text = last_user[1].encode()
+    _ensure(type(p["grounding"]) is list and len(p["grounding"]) <= 12)
+    seen = set()
+    rest = last_user[1]
+    for g in p["grounding"]:
+        _keys(g, "field quote start end condition side value unit")
+        _ensure(type(g["start"]) is int and type(g["end"]) is int and 0 <= g["start"] < g["end"] <= len(text)
+                and text[g["start"]:g["end"]] == g["quote"].encode() and text.count(g["quote"].encode()) == 1)
+        _study_assignment(g, p["kind"])
+        rest = rest.replace(g["quote"], "", 1)
+        key = g["field"], g["condition"], g["side"]
+        _ensure(key not in seen)
+        seen.add(key)
+        field, condition, side = key
+        if field in ("counts", "min_wall_mm"):
+            value = task["sample"][field]
+            base["sample"][field] = value
+        elif field in ("method", "seed", "q_batch", "n_init", "n_iter"):
+            value = task["search"][field]
+        elif field in ("fine_grid", "topology"):
+            value = task[field]
+            if field == "fine_grid":
+                base[field] = value
+        elif task["kind"] == "quick":
+            row, = (r for r in task["cases"] if str(r["case"]) == condition)
+            s = {"A": "hot", "B": "cold", None: None}[side]
+            value = row[dict(Q_W="Q_W", temperature=f"T_in_{s}_K", pressure=f"P_in_{s}_Pa",
+                             mass_flow=f"mdot_{s}_kg_s", pressure_limit=f"dP_{s}_limit_frac")[field]]
+        else:
+            row, = (r for r in task["conditions"] if r["condition_id"] == condition)
+            value = row[dict(temperature=f"T_in_{side}_K", pressure=f"P_in_{side}_Pa",
+                             mass_flow=f"mass_flow_{side}_kg_s")[field]]
+        _ensure(seal(value) == seal(g["value"]))
+    label = dict(quick="快速选型", continuous="连续优化", parametric="参数化优化", fine="精网格复核",
+                 quick_verify="精网格复核", preview="离线预览")[p["kind"]]
+    prefix = "pick" if p["kind"] in ("preview", "fine", "quick_verify") else "study"
+    if prefix == "pick":
+        _ensure(seal(base) == seal(task))
+    _ensure(re.fullmatch(r"\s*请*\s*(?:提议)*\s*" + label + r"\s*" + prefix + r"[1-4][\s，,；;。:：]*", rest))
+
+
+def _segments(parts, evidence):
+    _ensure(type(parts) is list and len(parts) <= 258)
+    for part in parts:
+        _ensure(type(part) is dict and len(part) == 1)
+        if type(part.get("text")) is str:
+            continue
+        r = part["reference"]
+        _keys(r, "seq fact_set_id column metric")
+        _ensure(_is_safe_pos_int(r["seq"]) and type(r["column"]) is int and r["column"] >= 0)
+        kind, data = evidence[r["seq"]]
+        _ensure(r["fact_set_id"] == data["id"])
+        cols = {"evidence": data.get("runs"), "study_evidence": data.get("columns"), "qc_evidence": [data]}[kind]
+        _ensure(r["column"] < len(cols))
+        col = cols[r["column"]]
+        key = r["metric"]
+        if kind == "evidence" and key in ("u_A", "u_B", "T_in_A", "T_in_B", "P_in_A", "P_in_B"):
+            field = {"u": "u_mps", "T_in": "T_in_K", "P_in": "P_in_Pa"}[key[:-2]]
+            _ensure(type(col["inlets"][key[-1]][field]) in (int, float))
+        else:
+            metric = col["metrics"][key]
+            _ensure(metric["status"] == "available" and type(metric["value"]) in (int, float))

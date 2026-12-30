@@ -443,5 +443,258 @@
     "result_sha256": "H",
     "metrics_sha256": "H",
     "options": "Paraview"
+  },
+  "StudyReference": {
+    "kind": "=study",
+    "pick": "Pick",
+    "config_sha256": "H",
+    "result_id": "ID?",
+    "result_sha256": "H?",
+    "metrics_sha256": "H?"
+  },
+  "HarnessOrigin": {
+    "thread_id": "ID",
+    "proposal_seq": "N",
+    "study_proposal_hash": "H",
+    "task_sha256": "H"
+  },
+  "HarnessRequest": {
+    "v": "Version",
+    "@op": {
+      "report_facts": {
+        "pick": "Pick",
+        "expected?": "StudyReference"
+      },
+      "report_basis": {
+        "ref": "Ref"
+      },
+      "report_plan": {
+        "task": "Task"
+      },
+      "report_submit": {
+        "request_id": "ID",
+        "task": "Task",
+        "origin": "HarnessOrigin",
+        "compute_sha256": "H"
+      },
+      "report_lookup": {
+        "request_id": "ID"
+      }
+    }
+  },
+  "StudyApproval": {
+    "proposal_seq": "N",
+    "study_proposal_hash": "H",
+    "task_sha256": "H",
+    "request_id": "ID",
+    "automatic": "B"
+  },
+  "StudyBinding": {
+    "format": "=StudyBinding/v1",
+    "approval_seq": "N",
+    "request_id": "ID",
+    "job_id": "ID",
+    "kind": "quick|parametric|continuous|quick_verify|fine|preview",
+    "study_id": "ID?",
+    "attempt_id": "ID?",
+    "study_proposal_hash": "H",
+    "task_sha256": "H"
+  },
+  "ReportInlet": {
+    "type": "Fluid",
+    "T_in_K": "P",
+    "P_in_Pa": "P",
+    "u_mps": "P?",
+    "mass_flow_kg_s": "P?",
+    "control": "velocity|mass"
+  },
+  "ReportInlets": {
+    "A": "ReportInlet",
+    "B": "ReportInlet"
+  },
+  "ReportPorts": {
+    "A": "H",
+    "B": "H"
+  },
+  "ReportGeometry": {
+    "L_dom_m": "P",
+    "H_dom_m": "P",
+    "Lz_m": "P?",
+    "L_cell_mm": "P",
+    "t_wall_mm": "P",
+    "delta_levelset": "F"
+  },
+  "ReportSmooth": {
+    "feasible": "B",
+    "grad_upper": "F",
+    "limit": "P",
+    "max_edge_slope": "F",
+    "reduction_factor": "F",
+    "worst_span": "I[]"
+  },
+  "ReportSmoothness": {
+    "L?": "ReportSmooth",
+    "t?": "ReportSmooth"
+  },
+  "ReportWall": {
+    "state": "Name?",
+    "certified": "B?",
+    "coverage": "Name?",
+    "code": "Name?",
+    "min_normal_mm": "F?",
+    "min_clearance_mm": "F?",
+    "clearance_lower_mm": "F?",
+    "min_required_mm": "F?",
+    "worst_xyz_mm": "F[]?",
+    "min_normal_xyz_mm": "F[]?",
+    "clearance_pair_mm": "F[][]?"
+  },
+  "ReportTopology": {
+    "certified": "B?",
+    "scope": "S?",
+    "code": "Name?",
+    "unresolved_boxes": "I?",
+    "boxes_evaluated": "I?"
+  },
+  "ReportOpening": {
+    "side": "Name",
+    "face": "Name",
+    "role": "Name",
+    "connected_mm2": "F",
+    "own_mm2": "F",
+    "opposite_mm2": "F"
+  },
+  "ReportDistortion": {
+    "unresolved_count": "I?",
+    "normalized_frobenius_max": "F?"
+  },
+  "ReportCalibration": {
+    "policy_id": "=desktop_hx_v1",
+    "stage": "=solved",
+    "resources_sha256": "H",
+    "formula_version": "Name",
+    "config_sha256": "H",
+    "evidence_sha256": "H",
+    "status": "unverified|extrapolated|measured",
+    "A": "ReportSide",
+    "B": "ReportSide"
+  },
+  "ReportSide": {
+    "fluid": "Fluid",
+    "source_fluid": "Name",
+    "resolved_u_mps": "P",
+    "measured_match": "B",
+    "campaign_record_id": "S?",
+    "sK": "F",
+    "sF_mode": "field|scalar",
+    "thermal": "Name",
+    "reason_count": "I"
+  },
+  "ReportConfig": {
+    "fluid_A": "ReportFluid",
+    "fluid_B": "ReportFluid",
+    "geometry": "ReportShape",
+    "solver": "ReportSolver",
+    "bc_A": "ReportBoundary",
+    "bc_B": "ReportBoundary",
+    "flags": "ReportFlags",
+    "df_mode": "=experimental",
+    "sco2_nu": "ReportNu",
+    "extrap": "ReportExtrap",
+    "zones?": "ReportZones",
+    "envelope_mode?": "raise|warn"
+  },
+  "ReportFluid": {
+    "type": "Fluid",
+    "T_in_K": "P",
+    "P_in_Pa": "P",
+    "u_mps?": "F?",
+    "mass_flow_kg_s?": "P?"
+  },
+  "ReportShape": {
+    "tpms": "Topo",
+    "L_dom_m": "P",
+    "H_dom_m": "P",
+    "L_cell_mm": "P",
+    "t_wall_mm": "P",
+    "k_s_W_mK": "P",
+    "Lz_m?": "P?",
+    "delta_levelset?": "F?"
+  },
+  "ReportSolver": {
+    "max_outer_ltne?": "I?",
+    "outer_tol_K?": "P?",
+    "max_iter_simple?": "I?",
+    "simple_velocity_relaxation?": "P?",
+    "Nx": "N",
+    "Ny": "N",
+    "Nz": "N",
+    "T_s_init_K?": "P?",
+    "convergence_mode?": "=f2?",
+    "mom_tol?": "P?",
+    "mass_local_tol?": "P?",
+    "mass_global_tol?": "P?",
+    "enthalpy_algorithm?": "legacy_h_fou|temperature_fou|temperature_sou",
+    "enthalpy_temperature_tol_K?": "P",
+    "model_h_max_iterations?": "I?",
+    "model_h_temperature_tol_K?": "P?",
+    "model_h_q_relative_tol?": "P?",
+    "ltne_enthalpy_outer?": "I?",
+    "ltne_enthalpy_nsweep?": "I?",
+    "ltne_enthalpy_omega?": "P?",
+    "ltne_enthalpy_tol?": "P?",
+    "ltne_enthalpy_coupled_energy_tol?": "P?",
+    "ltne_enthalpy_equation_energy_tol?": "P?",
+    "require_enthalpy_update_on_temperature?": "B"
+  },
+  "ReportBoundary": {
+    "dir": "I",
+    "in_ctr?": "F",
+    "in_w?": "F",
+    "out_ctr?": "F",
+    "out_w?": "F",
+    "in_z_ctr?": "F?",
+    "in_z_w?": "F?",
+    "out_z_ctr?": "F?",
+    "out_z_w?": "F?",
+    "uniform_inlet_2d?": "B"
+  },
+  "ReportFlags": {
+    "desktop_hx_v1": "B",
+    "temp_unit?": "K|C",
+    "fixed_port_x_cells?": "Nil",
+    "variable_rho_cp?": "B",
+    "per_cell_hx_transfer?": "B",
+    "graded_t_study?": "B",
+    "graded_l_study?": "B",
+    "graded_lt_sensitivity_study?": "B"
+  },
+  "ReportExtrap": {
+    "allow": "B"
+  },
+  "ReportNu": {
+    "mode": "=experimental",
+    "alpha_D": "F",
+    "alpha_G": "F",
+    "parameter_version": "Name"
+  },
+  "ReportZones": {
+    "enabled?": "B",
+    "axis?": "y|continuous",
+    "grid?": "Nil",
+    "config?": "ReportField?",
+    "pareto_x_decision?": "Nil",
+    "pareto_y_trans_inlet?": "F",
+    "pareto_y_trans_outlet?": "F"
+  },
+  "ReportField": {
+    "n_ctrl_x": "N",
+    "n_ctrl_y": "N",
+    "n_ctrl_z?": "N",
+    "symmetric_y": "B",
+    "spline_order": "N",
+    "L_bounds": "Range",
+    "t_bounds": "Range",
+    "x_decision": "F[]"
   }
 }

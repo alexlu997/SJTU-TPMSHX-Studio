@@ -1945,6 +1945,7 @@ impl JobState {
                 | "study.status"
                 | "study.control"
                 | "study.submit"
+                | "study.report_submit"
                 | "study.ntop_recover"
         ) || (method == "study.ntop_recover" && v.get("seq").is_none())
             || v.is_null()

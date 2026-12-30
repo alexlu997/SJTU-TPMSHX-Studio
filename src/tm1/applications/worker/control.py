@@ -653,7 +653,7 @@ MESH = {'geometry.export_lattice_mesh', 'geometry.export_study_mesh', 'result.ex
 FIELDS = {'result.export_field_block', 'result.export_field_group'}
 ARCHIVE = {'history.open', 'history.report_facts', 'history.resume_check', 'history.parameters',
            'history.list', 'history.batch'}
-STUDY_READ = {'study.list', 'study.open', 'study.detail'}
+STUDY_READ = {'study.list', 'study.open', 'study.detail', 'study.report_facts', 'study.report_basis'}
 DESIGN_READ = {'study.export_field_block', 'study.export_field_group', 'study.cached_quality', 'study.export_paraview'}
 PARAVIEW = {'result.export_paraview', 'study.export_paraview'}
 

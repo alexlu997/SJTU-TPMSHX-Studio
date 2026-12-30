@@ -427,3 +427,100 @@ fn five_fault_boundaries() {
         )
     }
 }
+
+pub fn study_origin(thread: &str, a: &Value) -> Value {
+    json!({"thread_id":thread,"proposal_seq":a["proposal_seq"],"study_proposal_hash":a["study_proposal_hash"],"task_sha256":a["task_sha256"]})
+}
+fn study_matches(row: &Summary, a: &Value, p: &Value, hit: &Value) -> bool {
+    let temp = p["kind"] == "preview";
+    hit["found"] == true
+        && hit["origin"] == study_origin(&row.id, a)
+        && hit["kind"] == p["kind"]
+        && hit["job"]["request_id"] == a["request_id"]
+        && super::study_report::valid(&hit["job"], "Job")
+        && ["study_id", "attempt_id"].iter().all(|k| {
+            if temp {
+                hit[*k].is_null()
+            } else {
+                super::study_report::valid(&hit[*k], "ID")
+            }
+        })
+        && hit["settled"].is_boolean()
+        && (hit["quality"].is_null()
+            || temp
+                && hit["quality"]["reference"] == p["source_refs"][0]
+                && hit["quality"]["sample"] == p["task"]["sample"])
+}
+pub fn study_receipt(root: &Path, row: &mut Summary, seq: u64, hit: &Value) -> Reply<()> {
+    use super::study_report::{previous, require};
+    let a = previous(row, &json!(seq), Kind::StudyApproved)?;
+    let p = previous(row, &a["proposal_seq"], Kind::StudyProposal)?;
+    require(study_matches(row, &a, &p, hit))?;
+    let b = json!({"format":"StudyBinding/v1","approval_seq":seq,"request_id":a["request_id"],"kind":p["kind"],
+        "job_id":hit["job"]["job_id"],"study_id":hit["study_id"],"attempt_id":hit["attempt_id"],
+        "study_proposal_hash":a["study_proposal_hash"],"task_sha256":a["task_sha256"]});
+    if let Some(e) = row.events.iter().find(|e| {
+        e.kind == Kind::StudyBinding && journal::data(e).is_ok_and(|d| d["approval_seq"] == seq)
+    }) {
+        require(journal::data(e)? == b)?;
+    } else {
+        journal::record(root, row, Kind::StudyBinding, b)?;
+    }
+    if p["kind"] == "preview"
+        && hit["settled"] == true
+        && hit["state"] == "completed"
+        && hit["quality"].is_object()
+    {
+        let q = &hit["quality"];
+        require(q["reference"] == p["source_refs"][0] && q["sample"] == p["task"]["sample"])?;
+        if !row.events.iter().any(|e| {
+            e.kind == Kind::QcEvidence
+                && journal::data(e).is_ok_and(|d| {
+                    d["qc_sha256"] == q["qc_sha256"]
+                        && d["plan_sha256"] == q["plan_sha256"]
+                        && d["reference"] == q["reference"]
+                })
+        }) {
+            super::study_report::record(root, row, "binding", vec![], Some(q.clone()))?;
+        }
+    }
+    Ok(())
+}
+pub async fn study_reconcile(
+    w: &mut Worker,
+    root: &Path,
+    row: &mut Summary,
+    after: u64,
+    out: &mut Value,
+) -> Reply<()> {
+    let pending = row
+        .events
+        .iter()
+        .filter(|e| e.kind == Kind::StudyApproved && e.seq > after)
+        .map(|e| Ok((e.seq, journal::data(e)?)))
+        .take(33)
+        .collect::<Reply<Vec<_>>>()?;
+    if pending.len() > 32 {
+        out["next_seq"] = json!(pending[31]
+            .0
+            .min(out["next_seq"].as_u64().unwrap_or(u64::MAX)));
+    }
+    let mut studies = vec![];
+    for (seq, a) in pending.into_iter().take(32) {
+        let req = json!({"v":1,"op":"report_lookup","request_id":a["request_id"]});
+        let hit = super::study_report::rpc(w, req)
+            .await
+            .unwrap_or(Value::Null);
+        let p = super::study_report::previous(row, &a["proposal_seq"], Kind::StudyProposal)?;
+        let state = if study_matches(row, &a, &p, &hit) {
+            study_receipt(root, row, seq, &hit)?;
+            hit["state"].as_str().unwrap_or("unconfirmed")
+        } else {
+            "unconfirmed"
+        };
+        studies.push(json!({"approval_seq":seq,"state":state,"settled":hit["settled"]}));
+    }
+    out["studies"] = json!(studies);
+    out["hash"] = json!(row.hash);
+    Ok(())
+}

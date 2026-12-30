@@ -298,3 +298,138 @@ fn signed_and_unavailable() {
     assert_eq!(pec(&base, &zero_f, "A", false)["status"], "unavailable");
     assert_eq!(pec(&base, &cand, "B", false)["status"], "unavailable");
 }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Source<'a> {
+    Workbench(&'a Value),
+    Candidate(&'a Value),
+}
+impl<'a> Source<'a> {
+    fn column(self) -> &'a Value {
+        match self {
+            Self::Workbench(c) | Self::Candidate(c) => c,
+        }
+    }
+    fn identity(self) -> Value {
+        let c = self.column();
+        match self {
+            Self::Candidate(_) => c["reference"].clone(),
+            Self::Workbench(_) => json!([
+                "workbench",
+                c["job_id"],
+                c["number"],
+                c["row_version"],
+                c["result_id"],
+                c["result_sha256"]
+            ]),
+        }
+    }
+}
+fn calibration(c: &Value) -> Value {
+    let a = &c["calibration_evidence"];
+    let side = |s: &str| {
+        json!([
+            a[s]["source_fluid"],
+            a[s]["thermal"],
+            a[s]["sF_mode"],
+            a[s]["measured_match"]
+        ])
+    };
+    json!([a["status"], side("A"), side("B")])
+}
+pub fn study(columns: &[Value]) -> Reply<Value> {
+    typed(&columns.iter().map(Source::Candidate).collect::<Vec<_>>())
+}
+/// Keep Workbench and Study in separate groups. Do not reissue legacy FactSets.
+pub fn typed(sources: &[Source<'_>]) -> Reply<Value> {
+    let columns = sources.iter().map(|s| s.column()).collect::<Vec<_>>();
+    if !(2..=4).contains(&columns.len()) {
+        return Err(super::document::INVALID.into());
+    }
+    let base = &columns[0];
+    let mut changed = std::collections::BTreeSet::new();
+    let mut grouped = false;
+    for (i, c) in columns.iter().enumerate() {
+        if sources[..i]
+            .iter()
+            .any(|s| s.identity() == sources[i].identity())
+        {
+            return Err(super::document::INVALID.into());
+        }
+        if std::mem::discriminant(&sources[i]) != std::mem::discriminant(&sources[0]) {
+            changed.insert("source");
+            grouped = true;
+        }
+        if calibration(base) != calibration(c) {
+            changed.insert("calibration");
+            grouped = true;
+        }
+        for key in [
+            "grid",
+            "dimension",
+            "condition",
+            "ports",
+            "inlets",
+            "policy",
+            "resources_sha256",
+            "formula_version",
+            "settings_sha256",
+            "actual_shape",
+            "build_sha256",
+            "topology",
+            "geometry",
+            "variant",
+            "axes_sha256",
+        ] {
+            if base[key] != c[key] {
+                changed.insert(key);
+                grouped |= !matches!(key, "topology" | "geometry" | "variant" | "axes_sha256");
+            }
+        }
+        let units = |r: &Value| -> std::collections::BTreeMap<String, Value> {
+            r["metrics"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| (k.clone(), v["unit"].clone()))
+                .collect()
+        };
+        if units(base) != units(c) {
+            grouped = true;
+            changed.insert("units");
+        }
+    }
+    let solved = matches!(sources[0], Source::Candidate(_))
+        && matches!(base["grid"].as_str(), Some("coarse" | "fine"));
+    let design = !grouped
+        && solved
+        && columns
+            .iter()
+            .all(|c| eligible(c) && c["eligibility"] == "eligible");
+    let mut rows = vec![];
+    if !grouped {
+        for (i, c) in columns.iter().enumerate() {
+            let delta: serde_json::Map<_, _> = c["metrics"]
+                .as_object()
+                .ok_or(super::document::INVALID)?
+                .iter()
+                .map(|(key, m)| {
+                    let d = value(m)
+                        .zip(value(&base["metrics"][key]))
+                        .map(|(v, b)| v - b)
+                        .filter(|v| v.is_finite());
+                    (key.clone(), json!(d))
+                })
+                .collect();
+            let mut item = json!({"column":i,"delta":delta,"pec":null});
+            if solved && eligible(base) && eligible(c) {
+                item["pec"] = json!({"A":pec(base,c,"A",i==0),"B":pec(base,c,"B",i==0)});
+            }
+            rows.push(item);
+        }
+    }
+    Ok(
+        json!({"format":"StudyComparison/v1","grouped_only":grouped,"baseline":(!grouped).then_some(0),
+        "rows":rows,"design_eligible":design,"changed_factors":changed}),
+    )
+}

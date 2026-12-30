@@ -199,6 +199,18 @@ fn quoted(msg: &Value, sets: &HashMap<u64, Value>, event_seq: u64) -> Reply<Stri
         if r["fact_set_id"] != set["id"] {
             return Err(INVALID.into());
         }
+        let col = r["column"].as_u64().ok_or(INVALID)? as usize;
+        if let Some((_, alias)) = claims::study_column(set, col) {
+            let k = r["metric"].as_str().ok_or(INVALID)?;
+            let m = claims::study_metric(set, col, k).ok_or(INVALID)?;
+            raw_probe.push_str("〔核验指标〕");
+            stitched.push_str(&format!(
+                "〔{alias} · {k} {} {}〕",
+                m["value"],
+                m["unit"].as_str().ok_or(INVALID)?
+            ));
+            continue;
+        }
         let run = set["runs"]
             .get(r["column"].as_u64().ok_or(INVALID)? as usize)
             .ok_or(INVALID)?;
@@ -948,7 +960,8 @@ fn compile(
     let mut proposal_seq = None;
     let finished: HashSet<_> = sets
         .values()
-        .flat_map(|s| s["runs"].as_array().unwrap())
+        .filter_map(|s| s["runs"].as_array())
+        .flatten()
         .map(|r| &r["job_id"])
         .collect();
     let mut unanswered = None;
@@ -1001,6 +1014,17 @@ fn compile(
             Kind::Sweep => {
                 unanswered = None;
             }
+            Kind::StudyProposal => {
+                unanswered = None;
+                pending.insert(seq);
+            }
+            Kind::StudyApproved => {
+                pending.remove(&e()?["proposal_seq"].as_u64().ok_or(INVALID)?);
+                pending.insert(seq);
+            }
+            Kind::StudyBinding => {
+                pending.remove(&e()?["approval_seq"].as_u64().ok_or(INVALID)?);
+            }
             Kind::Approved => {
                 proposal_seq = None;
                 pending.insert(seq);
@@ -1029,7 +1053,7 @@ fn compile(
                     appendix.push((seq, "已提交，未封存完成结果"))
                 }
             }
-            Kind::Evidence => unanswered = None,
+            Kind::Evidence | Kind::StudyEvidence | Kind::QcEvidence => unanswered = None,
             Kind::Figure => {
                 let data = e()?;
                 let f = assets::parse(row, &data)?;
@@ -1095,10 +1119,51 @@ fn compile(
         .events
         .iter()
         .take(opts.through_seq as usize)
-        .filter(|e| e.kind == Kind::Evidence)
+        .filter(|e| {
+            matches!(
+                e.kind,
+                Kind::Evidence | Kind::StudyEvidence | Kind::QcEvidence
+            )
+        })
     {
         stop.check()?;
         let set = &sets[&e.seq];
+        if e.kind != Kind::Evidence {
+            let title = if e.kind == Kind::QcEvidence {
+                "几何核查"
+            } else {
+                "研究候选"
+            };
+            doc.blocks
+                .push(Chapter(format!("{title} · 记录 {}", e.seq)));
+            doc.blocks.push(Foot(format!(
+                "{} · 证据 SHA-256　{}",
+                date(e.utc_ms)?,
+                set["id"].as_str().ok_or(INVALID)?
+            )));
+            for line in super::ledger::study_block(set)?.lines() {
+                doc.blocks.push(Text(line.to_owned()));
+            }
+            for i in 0..set["columns"].as_array().map_or(1, Vec::len) {
+                let (col, alias) = claims::study_column(set, i).ok_or(INVALID)?;
+                let src = &col["reference"];
+                doc.blocks.push(Foot(format!(
+                    "{alias} · 来源 SHA-256　{} · 配置 SHA-256　{}",
+                    src["pick"]["key"]["ref"]["evidence_sha256"]
+                        .as_str()
+                        .ok_or(INVALID)?,
+                    src["config_sha256"].as_str().ok_or(INVALID)?
+                )));
+            }
+            if e.kind == Kind::QcEvidence {
+                doc.blocks.push(Foot(format!(
+                    "预览计划 SHA-256　{} · 几何核查 SHA-256　{}",
+                    set["plan_sha256"].as_str().ok_or(INVALID)?,
+                    set["qc_sha256"].as_str().ok_or(INVALID)?
+                )));
+            }
+            continue;
+        }
         doc.blocks
             .push(Chapter(format!("求解器核验事实 · 记录 {}", e.seq)));
         doc.blocks.push(Foot(format!(
@@ -1231,11 +1296,26 @@ pub async fn freeze(
             views.insert(key.sweep_id, projected.view);
         }
     }
-    for e in row.events.iter().filter(|e| e.kind == Kind::Evidence) {
+    for e in row.events.iter().filter(|e| {
+        matches!(
+            e.kind,
+            Kind::Evidence | Kind::StudyEvidence | Kind::QcEvidence
+        )
+    }) {
         stop.check()?;
         let set = journal::data(e)?;
         if sets.is_empty() {
             status = CHECKED
+        }
+        if e.kind != Kind::Evidence {
+            if document::verify(session, generation, &set).await.is_err() {
+                if !crate::study::generation_ok(session, generation) {
+                    return Err(INVALID.into());
+                }
+                status = ARCHIVED;
+            }
+            sets.insert(e.seq, set);
+            continue;
         }
         for r in set["runs"].as_array().ok_or(INVALID)? {
             stop.check()?;

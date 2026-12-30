@@ -264,7 +264,7 @@ fn assemble(
                     push_merged(&mut messages, "user", text.to_owned());
                 }
             }
-            Kind::Evidence => {
+            Kind::Evidence | Kind::StudyEvidence | Kind::QcEvidence => {
                 if let Some(set) = sets.get(&event.seq) {
                     let block = ledger::evidence_block(event.seq, set)?;
                     push_merged(&mut messages, "user", block);

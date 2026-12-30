@@ -3,7 +3,7 @@ import {CalibrationBadge} from '../CalibrationBadge'
 import {useState} from 'react'
 import {ArrowUpRight,Copy} from 'lucide-react'
 import {heat,pressure,type Metric} from '../data'
-import {evidenceKey,resolveFact,type Block,type FactRef,type FactSet,type Facts} from './protocol'
+import {evidenceKey,resolveFact,type Block,type FactRef,type FactSet,type EvidenceSet,type Facts} from './protocol'
 
 // Keep the sealed run intact. Only the view adds labels to legacy facts.
 type FactPhysicsInput=Facts&{inlets?:Partial<Record<'A'|'B',{type?:string}>>}
@@ -58,9 +58,12 @@ export function formatMetric(m:Metric|undefined,key?:string){
   if(m.unit==='W/(m2 K)')return heat(v)+' W/(m²·K)'
   return (m.unit.startsWith('W')?heat(v):Number(v.toPrecision(6)))+' '+m.unit
 }
-export function FactLink({link,set,locate,inspect}:{link:FactRef;set?:FactSet;locate:(ref:FactRef)=>void;inspect?:Inspect}){
+export function FactLink({link,set,locate,inspect}:{link:FactRef;set?:EvidenceSet;locate:(ref:FactRef)=>void;inspect?:Inspect}){
   const m=set&&resolveFact(set,link)
   if(!m||!set)return <>引用未核验</>
+  if(set.format==='StudyFactSet/v1'||set.format==='QcFactSet/v1')return <span className="fact-link">
+    <button title={'定位记录 '+set.seq+' · '+link.metric} data-fact={link.metric} onClick={()=>locate(link)}>{formatMetric(m,link.metric)}</button>
+  </span>
   const related=!['Q','energy_imbalance_rel','LMTD','UA','U','effectiveness','NTU'].includes(link.metric)
   const name='#'+set.runs[link.column].number+' '+(allMetricName[link.metric]??link.metric)
   return <span className="fact-link">
@@ -70,14 +73,15 @@ export function FactLink({link,set,locate,inspect}:{link:FactRef;set?:FactSet;lo
   </span>
 }
 
-type AnswerProps={block:Extract<Block,{text:string}>;sets:FactSet[];checked:Record<string,boolean>}
+type AnswerProps={block:Extract<Block,{text:string}>;sets:EvidenceSet[];checked:Record<string,boolean>}
 export function copiedAnswer({block,sets,checked}:AnswerProps){
   const text=block.segments?.map(part=>{
     if('text' in part)return part.text
     const ref=part.reference
     const set=sets.find(s=>s.seq===ref.seq&&s.seq<block.seq&&checked[evidenceKey(s)])
     const m=set&&resolveFact(set,ref)
-    return set&&m?'#'+set.runs[ref.column].number+' '+(allMetricName[ref.metric]??ref.metric)+' '+formatMetric(m,ref.metric):'引用未核验'
+    if(set&&m&&!('runs' in set))return '记录 '+set.seq+' · '+ref.metric+' '+formatMetric(m,ref.metric)
+    return set&&m&&'runs' in set?'#'+set.runs[ref.column].number+' '+(allMetricName[ref.metric]??ref.metric)+' '+formatMetric(m,ref.metric):'引用未核验'
   }).join('')??block.text
   return 'AI 解读 · 文字未核验\n'+text.replace(/\[\[fact[^]*?(?:\]\]|$)/gi,'引用未核验')
     .replace(/\b(?:[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}|[\da-f]{64}|sk-[\w-]{8,})\b/gi,'〔已隐藏〕')

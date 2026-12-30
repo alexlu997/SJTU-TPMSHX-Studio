@@ -1,3 +1,4 @@
+import type {StudyReference,Ref,Task} from '../study/types'
 import type {Evidence,Physics} from '../calibration'
 import type {Case,Job,Metric} from '../data'
 import type {Entry} from '../workbench/historyState'
@@ -40,7 +41,31 @@ export type SweepRuntimeSnapshot={
 }
 export type Card={proposal:ProposalData;token:string;hash:string;memory_warning?:string}
 export type Accepted={job:Job&{number:number};request_id:string;hash:string;proposal_hash:string}
-export type Answer=Card|SweepCard|Accepted|{text:string;hash:string;memory_warning?:string}|{hash:string;compaction:CompactionData;stats:ContextStats}|{hash:string;runtime:SweepRuntimeSnapshot}
+export type StudyColumn={reference:StudyReference;kind:string;condition:string;dimension:2|3;topology:string;actual_shape:number[]|null;policy:string
+  eligibility:string;converged:boolean|null;calibration_evidence:{status:string}|null;metrics:Record<string,Metric>;reasons:string[]}
+type Sealed={id:string;seq:number;origin:string;thread_id:string}
+export type StudySet=Sealed&{format:'StudyFactSet/v1';columns:StudyColumn[];comparison:null|{grouped_only:boolean;changed_factors:string[]
+  baseline:number|null;design_eligible:boolean;rows:{column:number;delta:Record<string,number|null>;pec:Record<'A'|'B',Metric>|null}[]}}
+export type QcSet=Sealed&{format:'QcFactSet/v1';reference:StudyReference;qc_sha256:string;state:string;coverage:string;wall:{certified:boolean|null}
+  metrics:Record<string,Metric>;failures:string[];unresolved:string[];export_allowed:boolean}
+export type EvidenceSet=FactSet|StudySet|QcSet
+export type StudyProposal={format:'StudyProposal/v1';study_proposal_hash:string;kind:'quick'|'parametric'|'continuous'|'quick_verify'|'fine'|'preview'
+  source_refs:(StudyReference|Ref)[];grounding:{quote:string}[];task:Task;task_sha256:string;cost:{threads:number;evaluations:number|null};warnings:string[]}
+export type StudyCard={format:'StudyCard/v1';hash:string;token:string;study_proposal:StudyProposal}
+export type StudyApproval={proposal_seq:number;study_proposal_hash:string;task_sha256:string;request_id:string;automatic:false}
+export type StudyBinding={format:'StudyBinding/v1';approval_seq:number;job_id:string;request_id:string;kind:string;study_id:string|null;attempt_id:string|null;task_sha256:string;study_proposal_hash:string}
+export type StudyReceipt={hash:string;study_job:{job_id:string;request_id:string};state:string;settled:boolean}
+export type StudySelection={selected_picks:StudyReference[];selected_studies:Ref[]}
+export function sourceIdentity(r:StudyReference){
+  const p=r.pick,k=p.key,a=k.ref
+  return JSON.stringify([a.study_id,a.attempt_id,a.revision,a.evidence_sha256,k.index,k.row_sha256,p.condition_id,p.grid,p.variant,r.config_sha256,r.result_id,r.result_sha256,r.metrics_sha256])
+}
+export function pickLabel(r:StudyReference){
+  const p=r.pick
+  return '研究 '+p.key.ref.study_id.slice(0,8)+' · 版本 '+p.key.ref.revision+' · 行 '+p.key.index+' · 工况 '+(p.condition_id==='current'?'当前':p.condition_id)+' · '+
+    ({screening:'筛选',coarse:'粗网格',fine:'精网格'})[p.grid]+' · '+({screening:'初筛',raw:'原始',rounded:'取整',field:'连续场',verified:'复核'})[p.variant]
+}
+export type Answer=StudyCard|StudyReceipt|Card|SweepCard|Accepted|{text:string;hash:string;memory_warning?:string}|{hash:string;compaction:CompactionData;stats:ContextStats}|{hash:string;runtime:SweepRuntimeSnapshot}
 export type Facts=Reference&Physics&{
   format:'RunFacts/v1';result_id:string;result_sha256:string;state:'completed'
   metrics:Record<string,Metric>;ports?:Record<'A'|'B',{dir?:number}>;eligibility:'eligible'|'rejected'|'unverified'
@@ -85,8 +110,22 @@ export function computePec(base:Record<string,Metric>|undefined,cand:Record<stri
   const val=(cNu.value/bNu.value)/Math.cbrt(cF.value/bF.value)
   return Number.isFinite(val)&&val>0?{value:val,unit:'1',status:'available',reason:''}:bad('PEC 溢出')
 }
-export function resolveFact(set:FactSet,ref:FactRef):Metric|undefined{
+export function resolveFact(set:EvidenceSet,ref:FactRef):Metric|undefined{
   if(!Number.isSafeInteger(ref.column)||ref.column<0||set.seq!==ref.seq||set.id!==ref.fact_set_id)return
+  if(set.format==='StudyFactSet/v1'||set.format==='QcFactSet/v1'){
+    const c=set.format==='StudyFactSet/v1'?set.columns[ref.column]:ref.column===0?set:undefined
+    if(!c||!Object.hasOwn(c.metrics,ref.metric))return
+    const m=c.metrics[ref.metric],k=ref.metric
+    const qc:Record<string,string>={min_normal_mm:'mm',min_clearance_mm:'mm',clearance_lower_mm:'mm',min_required_mm:'mm',unresolved_boxes:'1'}
+    const screen:Record<string,string>={screening_Q_W:'W',screening_Q_cold_W:'W',screening_T_out_hot_K:'K',screening_T_out_cold_K:'K',
+      screening_dP_hot_frac:'1',screening_dP_cold_frac:'1',screening_dP_A_Pa:'Pa',screening_dP_B_Pa:'Pa'}
+    const dim='dimension' in c?c.dimension:3
+    const solved:Record<string,string>={Q:dim===2?'W/m':'W',dP_A:'Pa',dP_B:'Pa',T_out_A:'K',T_out_B:'K',energy_imbalance_rel:'1',
+      LMTD:'K',UA:dim===2?'W/(m K)':'W/K',U:'W/(m2 K)',h_v_A:'W/(m3 K)',h_v_B:'W/(m3 K)',h_A_A:'W/(m2 K)',h_A_B:'W/(m2 K)'}
+    const expected=set.format==='QcFactSet/v1'?qc[k]:c.reference.pick.grid==='screening'?screen[k]:solved[k]??(H30_FACT_KEYS.has(k)?'1':undefined)
+    if(expected&&m.unit===expected&&m.status==='available'&&Number.isFinite(m.value))return m
+    return
+  }
   const r=set.runs[ref.column]
   if(!r)return
   const key=ref.metric
@@ -110,11 +149,13 @@ export type ContextStats={
   threshold:number;sealed_runs:number;compacted_through_seq:number|null;can_compact:boolean;can_compact_local:boolean
   memory_enabled:boolean;memory_bytes:number;memory_warning:string|null
 }
-export type Event={seq:number;kind:string;payload?:string}
+export type Event={thread_id?:string;schema_version?:number;seq:number;kind:string;payload?:string}
 export type Document=Thread&{events:Event[]}
 export type Block={seq:number}&(
   {kind:'user'|'assistant'|'error'|'cancelled';text:string;segments?:Segment[]}
   |{kind:'evidence';set:FactSet}
+  |{kind:'study_evidence'|'qc_evidence';set:StudySet|QcSet}
+  |{kind:'study_proposal';data:StudyProposal;approval?:StudyApproval&{seq:number};binding?:StudyBinding}
   |{kind:'binding';binding:Binding}
   |{kind:'proposal';data:ProposalData}
   |{kind:'sweep';data:SweepProposed;approved?:SweepApproved}
@@ -122,11 +163,43 @@ export type Block={seq:number}&(
 )
 export function project(events:Event[]):Block[]{
   const blocks:Block[]=[]
-  for(const {seq,kind,payload} of events){
+  for(const {seq,kind,payload,schema_version,thread_id} of events){
     if(!payload)continue
     const data=JSON.parse(payload)
     if(kind==='user'||kind==='assistant')blocks.push({seq,kind,text:String(data.text),...(kind==='assistant'&&data.segments?{segments:data.segments}:{})})
     if(kind==='evidence')blocks.push({seq,kind,set:data})
+    if(['study_evidence','qc_evidence','study_proposal','study_approved','study_binding','compaction_v2'].includes(kind)){
+      if(schema_version!==5)throw Error('研究记录版本无效')
+      if(kind==='study_evidence'||kind==='qc_evidence'){
+        if(data.seq!==seq||data.thread_id!==thread_id||data.format!==(kind==='study_evidence'?'StudyFactSet/v1':'QcFactSet/v1'))throw Error('研究证据身份无效')
+        blocks.push({seq,kind,set:data})
+      }
+      if(kind==='study_proposal'){
+        if(data.thread_id!==thread_id||data.format!=='StudyProposal/v1'||data.user_seq>=seq||data.kind!==data.task.kind)throw Error('研究提案身份无效')
+        blocks.push({seq,kind,data})
+      }
+      if(kind==='study_approved'||kind==='study_binding'){
+        const target=blocks.find((b):b is Extract<Block,{kind:'study_proposal'}>=>b.kind==='study_proposal'&&b.data.study_proposal_hash===data.study_proposal_hash)
+        if(!target||target.data.task_sha256!==data.task_sha256)throw Error('研究审批身份无效')
+        if(kind==='study_approved'){
+          if(target.approval||target.seq+1!==seq||target.seq!==data.proposal_seq||data.automatic!==false)throw Error('研究审批顺序无效')
+          target.approval={...data,seq}
+        }else{
+          if(!target.approval||target.binding||data.kind!==target.data.kind||data.format!=='StudyBinding/v1'||target.approval.seq>=seq||target.approval.seq!==data.approval_seq||target.approval.request_id!==data.request_id)throw Error('研究回执身份无效')
+          target.binding=data
+        }
+      }
+      if(kind==='compaction_v2'){
+        if(data.format!=='Compaction/v2'||'evidence_seqs' in data||data.first_kept_seq>seq)throw Error('研究压缩记录无效')
+        let previous=0
+        for(const ref of data.evidence_refs){
+          const source=blocks.find(b=>b.seq===ref.seq)
+          if(!source||!('set' in source)||source.kind!==ref.kind||source.set.id!==ref.id||ref.seq<=previous||ref.seq>=data.first_kept_seq)throw Error('研究压缩来源无效')
+          previous=ref.seq
+        }
+        blocks.push({seq,kind:'compaction',data:{...data,evidence_seqs:data.evidence_refs.map((x:{seq:number})=>x.seq)}})
+      }
+    }
     if(kind==='error'||kind==='cancelled')blocks.push({seq,kind,text:String(data.message)})
     if(kind==='proposal'){
       if(blocks.at(-1)?.kind==='proposal')blocks.pop()
@@ -393,7 +466,8 @@ export function evidenceIndex(blocks:Block[]){
     const id=requests.get(block.binding.request_id)
     if(id)jobs.set(block.binding.job_id,id)
   }
-  const bySeq=new Map(sets.map(s=>[s.seq,s])),owner=new Map<number,string>()
+  const all=blocks.flatMap<EvidenceSet>(b=>'set' in b?[b.set]:[])
+  const bySeq=new Map(all.map(s=>[s.seq,s])),owner=new Map<number,string>()
   const bindingByJob=new Map<string,FactSet>(),setsBySweep=new Map<string,FactSet[]>()
   for(const set of sets){
     if(set.origin==='binding'&&set.runs[0]){
@@ -408,7 +482,7 @@ export function evidenceIndex(blocks:Block[]){
       }
     }
   }
-  return {sets,sweeps,requests,jobs,bySeq,owner,bindingByJob,setsBySweep}
+  return {sets,all,sweeps,requests,jobs,bySeq,owner,bindingByJob,setsBySweep}
 }
 
 // One consumer drains a scope. Visible sources move ahead of background checks.

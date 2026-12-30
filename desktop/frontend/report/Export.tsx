@@ -8,7 +8,7 @@ import {checkView,evidenceIndex,project,sweepKey,type ChartSelection,type Docume
 
 type Preview={chapters:number;figures:number;charts:number;bytes:number;limit:number;over_limit:boolean;status:string;missing:number;withheld:number}
 const size=(n:number)=>n>=1048576?(n/1048576).toFixed(2)+' MiB':Math.ceil(n/1024)+' KiB'
-const kinds:Record<string,string>={sweep:'参数扫描',approved:'批准工况',evidence:'核验事实',figure:'场图',user:'用户提问',assistant:'AI 解读',cancelled:'取消记录',error:'未完成记录',binding:'提交计算',proposal:'算例提案'}
+const kinds:Record<string,string>={study_evidence:'研究候选',qc_evidence:'几何核查',study_proposal:'研究提案',study_approved:'研究批准',study_binding:'研究回执',compaction_v2:'上下文整理',sweep:'参数扫描',approved:'批准工况',evidence:'核验事实',figure:'场图',user:'用户提问',assistant:'AI 解读',cancelled:'取消记录',error:'未完成记录',binding:'提交计算',proposal:'算例提案'}
 const choices={
   include_prompts:'包含用户提问原文',
   include_ai_notes:'包含 AI 解读（标明未核验）',

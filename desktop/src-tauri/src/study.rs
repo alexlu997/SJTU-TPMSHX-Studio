@@ -156,6 +156,7 @@ fn valid(value: &Value, ty: &str) -> bool {
         "I" | "N" => value
             .as_u64()
             .is_some_and(|n| n < 1 << 53 && (ty == "I" || n != 0)),
+        "Nil" => value.is_null(),
         "B" => value.is_boolean(),
         "P" | "F" => value
             .as_f64()
@@ -446,12 +447,29 @@ static BUILD_ACK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 #[cfg(test)]
 static EXPORT_ACK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
+pub(crate) static REPORT_SUBMITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) async fn test_admit_report(s: &Session, mut lease: Lease, req: &Value) {
+    let snap = admit(s, &mut lease, req).await.unwrap();
+    assert_eq!(snap["ok"], true, "{snap}");
+    drive(s, &lease, snap["data"]["job"].clone(), None)
+        .await
+        .unwrap();
+    release(s, &lease);
+}
+
 pub async fn rpc(w: &mut Worker, op: &str, request: &Value) -> Reply<Value> {
     if !w.study_ops.iter().any(|x| x == op) {
         return Ok(fail("unsupported"));
     }
     #[cfg(test)]
     match op {
+        "study.report_submit" => {
+            REPORT_SUBMITS.fetch_add(1, Ordering::SeqCst);
+        }
         "study.ntop_publish_ack" => {
             BUILD_ACK_CALLS.fetch_add(1, Ordering::SeqCst);
         }
@@ -626,9 +644,47 @@ pub async fn start(
     req: Value,
     parent: Option<ntop_save::Destination>,
 ) -> Reply<Value> {
-    let Some(mut lease) = Lease::new(generation, &req) else {
+    let Some(lease) = Lease::new(generation, &req) else {
         return Ok(fail("invalid"));
     };
+    start_owned(app, generation, req, parent, lease).await
+}
+
+pub(crate) fn reserve_report(
+    session: &Session,
+    generation: u32,
+    req: &Value,
+    thread_id: &str,
+) -> Reply<Lease> {
+    if !generation_ok(session, generation)
+        || req["op"] != "report_submit"
+        || validate(req, "HarnessRequest").is_err()
+        || req["origin"]["thread_id"] != thread_id
+        || !crate::harness::study_tools::allowed(&req["task"])
+    {
+        return Err(OFFLINE.into());
+    }
+    let lease = Lease::new(generation, req).ok_or(OFFLINE)?;
+    let mut gate = session.sweep.recover_lock();
+    gate.reserve(
+        generation,
+        Mutation::Study,
+        lease.request.clone(),
+        Some(thread_id.into()),
+    )?;
+    gate.study = Some(lease.clone());
+    Ok(lease)
+}
+pub(crate) fn release_report(session: &Session, lease: &Lease) {
+    release(session, lease)
+}
+pub(crate) async fn start_owned(
+    app: tauri::AppHandle,
+    generation: u32,
+    req: Value,
+    parent: Option<ntop_save::Destination>,
+    mut lease: Lease,
+) -> Reply<Value> {
     let (tx, rx) = oneshot::channel();
     tauri::async_runtime::spawn(async move {
         let session = app.state::<Session>();
@@ -694,6 +750,10 @@ async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value
     if prior["ok"] != true {
         return Ok(prior);
     }
+    let report = req["op"] == "report_submit";
+    if report && !prior["data"].is_null() {
+        return Ok(fail("request_conflict"));
+    }
     if !prior["data"].is_null() {
         if req.get("recovery").is_some() {
             return Ok(fail("request_conflict"));
@@ -731,11 +791,24 @@ async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value
     if w.close_prompt().is_some() {
         return Ok(fail("busy"));
     }
-    if let Err(code) = reserve(session, lease) {
+    if report {
+        let gate = session.sweep.recover_lock();
+        if gate.closing
+            || gate.study.as_ref() != Some(lease)
+            || !gate.owner.as_ref().is_some_and(|o| {
+                o.kind == Mutation::Study
+                    && o.request_id == lease.request
+                    && o.generation == lease.generation
+                    && o.thread_id.as_deref() == req["origin"]["thread_id"].as_str()
+            })
+        {
+            return Ok(fail("busy"));
+        }
+    } else if let Err(code) = reserve(session, lease) {
         return Ok(fail(code));
     }
     let base = &req["task"]["base"];
-    if !base.is_null() {
+    if !report && !base.is_null() {
         let Some(rev) = base["revision"]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -757,7 +830,9 @@ async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value
         }
         gate.owner.as_mut().ok_or(OFFLINE)?.phase = OwnerPhase::Submitting;
     }
-    let result = if matches!(
+    let result = if report {
+        rpc(&mut w, "study.report_submit", req).await?
+    } else if matches!(
         req["task"]["kind"].as_str(),
         Some("ntop_check" | "ntop_build")
     ) {
@@ -1752,6 +1827,8 @@ mod tests {
             .unwrap();
             detail["data"]["choices"][0]["pick"].clone()
         };
+        crate::harness::actor::tests::b3_proposals(&s, g, std::slice::from_ref(&pick), false).await;
+        crate::harness::actor::tests::b3_worker(&s, g, &pick).await;
         let load = run(&s, g, json!({"kind":"load","base":base,"pick":pick}), None).await;
         let locked = &load["result"]["value"];
         let mut w = s.current(g).await.unwrap();
@@ -1886,7 +1963,22 @@ mod tests {
             )
             .await
             .unwrap();
-            detail["data"]["choices"][0]["pick"].clone()
+            let pick = detail["data"]["choices"][0]["pick"].clone();
+            let second = rpc(
+                &mut w,
+                "study.detail",
+                &json!({"v":1,"op":"detail","key":view["data"]["rows"]["items"][0]["key"]}),
+            )
+            .await
+            .unwrap();
+            crate::harness::actor::tests::b3_proposals(
+                &s,
+                g,
+                &[pick.clone(), second["data"]["choices"][0]["pick"].clone()],
+                true,
+            )
+            .await;
+            pick
         };
         let draft = s
             .current(g)

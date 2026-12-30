@@ -8,7 +8,7 @@ use crate::engine::{Reply, Worker};
 use serde::Deserialize;
 use serde_json::{json, Value};
 const DENY: &str = "工具请求未获许可，请检查参数或手动确认";
-pub const NAMES: [&str; 8] = [
+pub const NAMES: [&str; 17] = [
     "list_presets",
     "propose_case",
     "propose_sweep",
@@ -17,6 +17,15 @@ pub const NAMES: [&str; 8] = [
     "compare_runs",
     "explain_diagnostics",
     "resume_run",
+    "list_studies",
+    "get_study_summary",
+    "get_study_candidate",
+    "compare_study_candidates",
+    "inspect_geometry_qc",
+    "propose_quick_design",
+    "propose_study_optimization",
+    "propose_fine_verify",
+    "propose_ntop_preview",
 ];
 pub fn schemas(responses: bool) -> Vec<Value> {
     NAMES.iter().map(|&name| {
@@ -26,7 +35,20 @@ pub fn schemas(responses: bool) -> Vec<Value> {
             "properties":{"field":{"type":"string","enum":proposal::FIELDS},"quote":{"type":"string"}},
             "required":["field","quote"],"additionalProperties":false
         });
+        let pick=json!({"type":"string","enum":["pick1","pick2","pick3","pick4"]});
+        let base=json!({"type":"string","enum":["study1","study2","study3","study4"]});
+        let changes=json!({"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,
+            "properties":{"field":{"type":"string","enum":super::instruction::STUDY_FIELDS},
+            "quote":{"type":"string","maxLength":96},"condition":{"type":"string"},"side":{"type":"string","enum":["A","B"]}},
+            "required":["field","quote"]}});
         let (description, properties, required): (&str, Value, Vec<&str>) = match name {
+            "list_studies"=>("仅列出本轮选择的研究别名",json!({}),vec![]),
+            "get_study_summary"=>("读取所选研究的类别和记录数",json!({"study_alias":base}),vec!["study_alias"]),
+            "get_study_candidate"|"inspect_geometry_qc"=>("读取一个已选候选或其已有几何核查，不执行计算",json!({"pick_alias":pick}),vec!["pick_alias"]),
+            "compare_study_candidates"=>("按选择顺序分组核对候选，仅同组可比较",json!({"pick_aliases":{"type":"array","items":pick,"minItems":2,"maxItems":4,"uniqueItems":true}}),vec!["pick_aliases"]),
+            "propose_quick_design"=>("以已选快速选型研究为基准，仅提案，quote 为本轮完整赋值原话",json!({"base_alias":base,"changes":changes}),vec!["base_alias","changes"]),
+            "propose_study_optimization"=>("以同类研究为基准提出优化方案，逐项引用本轮原话",json!({"base_alias":base,"mode":{"type":"string","enum":["continuous","parametric"]},"changes":changes}),vec!["base_alias","mode","changes"]),
+            "propose_fine_verify"|"propose_ntop_preview"=>("仅提案，单行精网格复核或离线 phase_v2 预览。quote 为本轮完整赋值原话",json!({"pick_alias":pick,"changes":changes}),vec!["pick_alias","changes"]),
             "list_presets" => ("列出本机四个预设", json!({}), vec![]),
             "propose_case" => (
                 "按预设提出单个算例。quote 只能填写本轮原文中的数值和单位（℃、K、m/s、kg/s、kPa、MPa、Pa、mm）或工质和拓扑原词，不能填入预设默认值。",
@@ -65,7 +87,7 @@ pub fn schemas(responses: bool) -> Vec<Value> {
         });
         if responses {
             function["type"] = json!("function");
-            if name == "propose_sweep" {
+            if name == "propose_sweep" || super::study_tools::is_study(name) {
                 function["strict"] = json!(false);
             }
             function

@@ -105,7 +105,6 @@ fn hx_spec() -> &'static Value {
     })
 }
 
-#[cfg(test)]
 pub fn measurement_index_available() -> bool {
     hx_spec()["measurement_index"]
         .as_object()

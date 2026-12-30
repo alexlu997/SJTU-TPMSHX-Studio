@@ -8,13 +8,16 @@ use super::{
     journal::{self, Summary},
 };
 use crate::engine::Reply;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
 pub fn sealed_sets(row: &Summary) -> Reply<HashMap<u64, Value>> {
     let mut sets = HashMap::new();
     for event in &row.events {
-        if event.kind == Kind::Evidence {
+        if matches!(
+            event.kind,
+            Kind::Evidence | Kind::StudyEvidence | Kind::QcEvidence
+        ) {
             sets.insert(event.seq, journal::data(event)?);
         }
     }
@@ -170,7 +173,110 @@ fn run_line(seq: u64, col: usize, raw_run: &Value) -> String {
     )
 }
 
+pub fn study_block(set: &Value) -> Reply<String> {
+    let mut lines = Vec::new();
+    let qc = set["format"] == "QcFactSet/v1";
+    lines.push(
+        if qc {
+            "几何核查 · 封存记录，不授予建模许可"
+        } else {
+            "研究候选 · 各工况独立"
+        }
+        .to_owned(),
+    );
+    for i in 0..set["columns"].as_array().map_or(1, Vec::len) {
+        let (c, alias) = claims::study_column(set, i).ok_or(super::IO)?;
+        let p = &c["reference"]["pick"];
+        let cond = p["condition_id"]
+            .as_str()
+            .filter(|s| context::safe(s) && !context::has_internal_id(s))
+            .unwrap_or("已隐藏");
+        let mut s = format!(
+            "{alias} · 版本 {} · 行 {} · 工况 {cond} · {} / {}",
+            p["key"]["ref"]["revision"],
+            p["key"]["index"].as_u64().ok_or(super::IO)?,
+            p["grid"].as_str().unwrap_or(""),
+            p["variant"].as_str().unwrap_or("")
+        );
+        if qc {
+            s.push_str(&format!(
+                " · 状态 {} · 覆盖 {} · 失败 {} · 未决 {}",
+                c["state"], c["coverage"], c["failures"], c["unresolved"]
+            ));
+        } else {
+            s.push_str(&format!(
+                " · {}D · {} · {} · 标定 {} · 设计资格 {} · 警告 {} 项",
+                c["dimension"],
+                c["topology"],
+                c["policy"],
+                c["calibration_evidence"]["status"]
+                    .as_str()
+                    .unwrap_or("未核验"),
+                c["eligibility"],
+                c["reasons"].as_array().map_or(0, Vec::len)
+            ));
+        }
+        for key in c["metrics"].as_object().ok_or(super::IO)?.keys() {
+            if let Some(m) = claims::study_metric(set, i, key) {
+                s.push_str(&format!(
+                    " · {key}={} {}",
+                    m["value"],
+                    m["unit"].as_str().unwrap_or("")
+                ));
+            } else {
+                s.push_str(&format!(" · {key}=不可用"));
+            }
+        }
+        lines.push(s);
+    }
+    if set["comparison"].is_object() {
+        lines.push(if set["comparison"]["grouped_only"] == true {
+            format!(
+                "仅分组展示，差异因素 {}",
+                set["comparison"]["changed_factors"]
+            )
+        } else {
+            format!(
+                "同组比较，首列为基准，差值及分侧 PEC {}",
+                set["comparison"]["rows"]
+            )
+        });
+    }
+    Ok(lines.join("\n"))
+}
+fn study_tables(row: &Summary, seqs: Option<&[u64]>) -> Reply<Vec<String>> {
+    let mut tables = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for event in &row.events {
+        if !matches!(event.kind, Kind::StudyEvidence | Kind::QcEvidence)
+            || seqs.is_some_and(|s| !s.contains(&event.seq))
+        {
+            continue;
+        }
+        let v = journal::data(event)?;
+        let identity = if event.kind == Kind::QcEvidence {
+            json!([v["reference"], v["qc_sha256"]])
+        } else {
+            json!(v["columns"]
+                .as_array()
+                .ok_or(super::IO)?
+                .iter()
+                .map(|c| &c["reference"])
+                .collect::<Vec<_>>())
+        };
+        if seen.insert(identity.to_string()) {
+            tables.push(study_block(&v)?);
+        }
+    }
+    Ok(tables)
+}
 pub fn evidence_block(seq: u64, set: &Value) -> Reply<String> {
+    if matches!(
+        set["format"].as_str(),
+        Some("StudyFactSet/v1" | "QcFactSet/v1")
+    ) {
+        return study_block(set);
+    }
     let origin = set["origin"].as_str().unwrap_or("evidence");
     let runs = set["runs"].as_array().ok_or(super::document::INVALID)?;
     let mut lines = Vec::with_capacity(runs.len() + 3);
@@ -271,11 +377,32 @@ fn latest_runs_by_number(
 }
 
 pub fn ledger_table(row: &Summary, evidence_seqs: &[u64]) -> Reply<String> {
+    let extra = study_tables(row, Some(evidence_seqs))?;
     let by_num = latest_runs_by_number(row, Some(evidence_seqs))?;
+    if by_num.is_empty() && !extra.is_empty() {
+        return Ok(extra.join("\n"));
+    }
     if by_num.is_empty() {
         return Ok("（尚无已封存工况事实）".into());
     }
     let mut lines = Vec::with_capacity(by_num.len() + 2);
+    if let Some((_, _, run)) = by_num.values().next() {
+        if let Some(e) = row
+            .events
+            .iter()
+            .find(|e| e.kind == Kind::StudyEvidence && evidence_seqs.contains(&e.seq))
+        {
+            let set = journal::data(e)?;
+            let diff = comparison::typed(&[
+                comparison::Source::Workbench(run),
+                comparison::Source::Candidate(&set["columns"][0]),
+            ])?;
+            lines.push(format!(
+                "工作台与研究分组展示，不作联合排名。首组差异因素 {}",
+                diff["changed_factors"]
+            ));
+        }
+    }
     lines.push("| 工况 | 别名 | 构型/网格 | A 入口 | B 入口 | Q | T_out_A / T_out_B | dP_A / dP_B | 能量不平衡 | 桌面门槛 |".into());
     lines.push("|---|---|---|---|---|---|---|---|---|---|".into());
     for (num, (seq, col, run)) in by_num {
@@ -297,6 +424,7 @@ pub fn ledger_table(row: &Summary, evidence_seqs: &[u64]) -> Reply<String> {
             format!("{} · {}",gate_label(&run), physics(&run)),
         ));
     }
+    lines.extend(extra);
     Ok(lines.join("\n"))
 }
 
@@ -322,7 +450,7 @@ pub fn ledger_index(row: &Summary) -> Reply<String> {
 }
 
 pub fn sealed_run_count(row: &Summary) -> Reply<usize> {
-    Ok(latest_runs_by_number(row, None)?.len())
+    Ok(latest_runs_by_number(row, None)?.len() + study_tables(row, None)?.len())
 }
 
 pub fn render_assistant_for_context(msg: &Value, sets: &HashMap<u64, Value>) -> Option<String> {
@@ -341,6 +469,14 @@ pub fn render_assistant_for_context(msg: &Value, sets: &HashMap<u64, Value>) -> 
                 let set = sets.get(&seq)?;
                 if r["fact_set_id"] != set["id"] {
                     return None;
+                }
+                if let Some((_, alias)) = claims::study_column(set, col) {
+                    let m = claims::study_metric(set, col, key)?;
+                    return Some(format!(
+                        "{} {} [{alias}:{key}]",
+                        m["value"],
+                        m["unit"].as_str()?
+                    ));
                 }
                 let run = set["runs"].get(col)?;
                 let m = claims::metric(run, key)?;

@@ -58,6 +58,12 @@ pub fn estimate_tokens(instructions: &str, messages: &[Value]) -> u64 {
 
 pub fn latest(row: &Summary) -> Reply<Option<(u64, CompactionData)>> {
     for event in row.events.iter().rev() {
+        if event.kind == Kind::CompactionV2 {
+            return Ok(Some((
+                event.seq,
+                normalize_v2(row, &journal::data(event)?)?,
+            )));
+        }
         if event.kind == Kind::Compaction {
             let parsed: CompactionData =
                 serde_json::from_value(journal::data(event)?).map_err(|_| super::IO)?;
@@ -67,11 +73,53 @@ pub fn latest(row: &Summary) -> Reply<Option<(u64, CompactionData)>> {
     Ok(None)
 }
 
+fn evidence_ref(row: &Summary, seq: u64) -> Reply<Value> {
+    let e = row
+        .events
+        .iter()
+        .find(|e| {
+            e.seq == seq
+                && matches!(
+                    e.kind,
+                    Kind::Evidence | Kind::StudyEvidence | Kind::QcEvidence
+                )
+        })
+        .ok_or(super::IO)?;
+    Ok(json!({"seq":seq,"kind":e.kind,"id":journal::data(e)?["id"]}))
+}
+fn normalize_v2(row: &Summary, value: &Value) -> Reply<CompactionData> {
+    let mut v = value.clone();
+    if v["format"] != "Compaction/v2" || v.get("evidence_seqs").is_some() {
+        return Err(super::IO.into());
+    }
+    let refs = v
+        .as_object_mut()
+        .ok_or(super::IO)?
+        .remove("evidence_refs")
+        .ok_or(super::IO)?;
+    let mut seqs = vec![];
+    for r in refs.as_array().ok_or(super::IO)? {
+        let seq = r["seq"].as_u64().ok_or(super::IO)?;
+        if evidence_ref(row, seq)? != *r {
+            return Err(super::IO.into());
+        }
+        seqs.push(seq);
+    }
+    v["evidence_seqs"] = json!(seqs);
+    serde_json::from_value(v).map_err(|_| super::IO.into())
+}
+pub fn validate_v2(row: &Summary, seq: u64, v: &Value) -> Reply<CompactionData> {
+    check(row, seq, normalize_v2(row, v)?, true)
+}
 pub fn validate(row: &Summary, seq: u64, value: &Value) -> Reply<CompactionData> {
     const BAD: &str = "报告日志损坏或顺序异常，原件已保留";
     let parsed: CompactionData = serde_json::from_value(value.clone()).map_err(|_| BAD)?;
+    check(row, seq, parsed, false)
+}
+fn check(row: &Summary, seq: u64, parsed: CompactionData, v2: bool) -> Reply<CompactionData> {
+    const BAD: &str = super::IO;
     let prev_kept = latest(row)?.map_or(2, |(_, c)| c.first_kept_seq);
-    if parsed.format != "Compaction/v1"
+    if parsed.format != (if v2 { "Compaction/v2" } else { "Compaction/v1" })
         || parsed.first_kept_seq < prev_kept
         || parsed.first_kept_seq > seq
         || !matches!(parsed.trigger.as_str(), "auto" | "manual")
@@ -86,10 +134,11 @@ pub fn validate(row: &Summary, seq: u64, value: &Value) -> Reply<CompactionData>
         if ev_seq <= prev_ev || ev_seq >= parsed.first_kept_seq {
             return Err(BAD.into());
         }
-        let found = row
-            .events
-            .iter()
-            .any(|e| e.seq == ev_seq && e.kind == Kind::Evidence);
+        let found = row.events.iter().any(|e| {
+            e.seq == ev_seq
+                && (e.kind == Kind::Evidence
+                    || v2 && matches!(e.kind, Kind::StudyEvidence | Kind::QcEvidence))
+        });
         if !found {
             return Err(BAD.into());
         }
@@ -106,7 +155,7 @@ fn event_token_cost(
         Kind::User => journal::data(event)?["text"].as_str().map_or(0, str::len),
         Kind::Assistant => ledger::render_assistant_for_context(&journal::data(event)?, sets)
             .map_or(0, |s| s.len()),
-        Kind::Evidence => sets
+        Kind::Evidence | Kind::StudyEvidence | Kind::QcEvidence => sets
             .get(&event.seq)
             .map(|s| ledger::evidence_block(event.seq, s).map(|t| t.len()))
             .transpose()?
@@ -154,7 +203,15 @@ pub fn plan(
         .events
         .iter()
         .filter(|e| {
-            e.seq >= start_seq && matches!(e.kind, Kind::User | Kind::Assistant | Kind::Evidence)
+            e.seq >= start_seq
+                && matches!(
+                    e.kind,
+                    Kind::User
+                        | Kind::Assistant
+                        | Kind::Evidence
+                        | Kind::StudyEvidence
+                        | Kind::QcEvidence
+                )
         })
         .collect();
     if active.is_empty() {
@@ -166,7 +223,12 @@ pub fn plan(
         .filter(|e| e.kind == Kind::User)
         .map(|e| e.seq)
         .collect();
-    let has_active_evidence = active.iter().any(|e| e.kind == Kind::Evidence);
+    let has_active_evidence = active.iter().any(|e| {
+        matches!(
+            e.kind,
+            Kind::Evidence | Kind::StudyEvidence | Kind::QcEvidence
+        )
+    });
 
     let mut first_kept_seq = if user_seqs.len() >= 2 {
         let target_min = if manual {
@@ -239,7 +301,7 @@ pub fn plan(
                 let snippet = bound_item(&text, MAX_ITEM_BYTES);
                 format!("[seq={} 助手]\n{snippet}\n\n", event.seq)
             }
-            Kind::Evidence => {
+            Kind::Evidence | Kind::StudyEvidence | Kind::QcEvidence => {
                 let Some(set) = sets.get(&event.seq) else {
                     continue;
                 };
@@ -278,7 +340,13 @@ pub fn plan(
     let evidence_seqs: Vec<u64> = row
         .events
         .iter()
-        .filter(|e| e.seq < first_kept_seq && e.kind == Kind::Evidence)
+        .filter(|e| {
+            e.seq < first_kept_seq
+                && matches!(
+                    e.kind,
+                    Kind::Evidence | Kind::StudyEvidence | Kind::QcEvidence
+                )
+        })
         .map(|e| e.seq)
         .collect();
 
@@ -373,7 +441,25 @@ pub fn commit(
         trigger: trigger.into(),
         mode: mode.into(),
     };
-    journal::record(root, row, Kind::Compaction, json!(data))?;
+    if row.events.iter().any(|e| {
+        matches!(
+            e.kind,
+            Kind::StudyEvidence | Kind::QcEvidence | Kind::CompactionV2
+        )
+    }) {
+        let mut v = json!(data);
+        let refs = data
+            .evidence_seqs
+            .iter()
+            .map(|&seq| evidence_ref(row, seq))
+            .collect::<Reply<Vec<_>>>()?;
+        v["format"] = json!("Compaction/v2");
+        v.as_object_mut().unwrap().remove("evidence_seqs");
+        v["evidence_refs"] = json!(refs);
+        journal::record(root, row, Kind::CompactionV2, v)?;
+    } else {
+        journal::record(root, row, Kind::Compaction, json!(data))?;
+    }
     Ok(Some(data))
 }
 

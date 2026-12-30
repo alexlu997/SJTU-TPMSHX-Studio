@@ -22,6 +22,12 @@ pub enum Kind {
     Error,
     Cancelled,
     Title,
+    StudyEvidence,
+    QcEvidence,
+    StudyProposal,
+    StudyApproved,
+    StudyBinding,
+    CompactionV2,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

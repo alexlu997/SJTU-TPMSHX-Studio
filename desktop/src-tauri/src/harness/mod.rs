@@ -22,6 +22,8 @@ pub mod profile;
 mod proposal;
 mod provider;
 mod sse;
+mod study_report;
+pub(crate) mod study_tools;
 mod submission;
 pub(crate) mod sweep;
 mod sweep_chart;

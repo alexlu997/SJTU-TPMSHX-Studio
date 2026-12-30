@@ -13,10 +13,11 @@ import type {Preferences} from './SweepCharts'
 import {Sweep} from './Sweep'
 import {Composer} from './Composer'
 import {Proposal} from './Proposal'
+import {StudyApproval,StudyEvidence,type Handoff} from './Study'
 import {checkView,currentCard,evidenceIndex,evidenceKey,project,sweepChecks,sweepKey,verificationQueue,verifiedPoints,
   type Document,type InspectSweep,type SweepReading,type SweepView} from './protocol'
 import {call} from '../bridge'
-import type {Block,FactSet,FactRef} from './protocol'
+import type {Block,FactSet,FactRef,EvidenceSet} from './protocol'
 import {Compare} from './Compare'
 import {ToolTrace} from './ToolTrace'
 import {CopyAnswer,FactLink,type Inspect} from './FactLink'
@@ -42,11 +43,11 @@ const Reply=memo(function Reply({reply}:{reply:NonNullable<Flow['stream']>['repl
 })
 
 type Props=Omit<RunProps,'entries'>&{
-  active:boolean;sweepTarget?:{thread:string;sweep:string};arrived:()=>void
+  handoff?:Handoff;active:boolean;sweepTarget?:{thread:string;sweep:string};arrived:()=>void
   inspectSweep?:InspectSweep;openSettings:(tab:SettingsTab)=>void;inspect?:Inspect;issue?:string;clearIssue:()=>void;session?:Session;offline:string;reconnect:()=>void;flow:Flow;rail:HistoryState;locked:boolean
   narrow:boolean;change:(next:import('../data').AppMode)=>void;activity?:'running'|'paused'|'reading';openCase?:(template?:Template)=>void
 }
-export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,inspect,issue,clearIssue,session,offline,reconnect,flow,rail,change,activity,narrow,openCase,locked,job,view,control}:Props){
+export function Shell({handoff,active,sweepTarget,arrived,inspectSweep,openSettings,inspect,issue,clearIssue,session,offline,reconnect,flow,rail,change,activity,narrow,openCase,locked,job,view,control}:Props){
   const {items,current,doc,data,error,busy,act,stream}=flow
   const [drawer,showRail]=useState(false),[compactMenu,showCompactMenu]=useState(false)
   const log=useRef<HTMLDivElement>(null)
@@ -115,11 +116,10 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
     if(saved.follow)el.scrollTop=el.scrollHeight
   },[task?.key,doc?.id])
   useLayoutEffect(()=>{enqueue([]);enter(false);warn('')},[doc?.id,session?.generation])
-  const channel=useMemo(()=>({records,queue,request,cancel,hash:doc?.hash??'',enabled:!!session&&!busy&&!flow.card&&!flow.sweepCard&&!flow.sweepBusy&&!locked&&!head?.inspect,inspect:!!session&&!busy&&!locked}),
-    [records,queue,doc,session,busy,flow.card,flow.sweepCard,flow.sweepBusy,locked])
+  const channel=useMemo(()=>({records,queue,request,cancel,hash:doc?.hash??'',enabled:!!session&&!busy&&!flow.card&&!flow.sweepCard&&!flow.studyCard&&!flow.sweepBusy&&!locked&&!head?.inspect,inspect:!!session&&!busy&&!locked}),
+    [records,queue,doc,session,busy,flow.card,flow.sweepCard,flow.studyCard,flow.sweepBusy,locked])
   const preferences=useMemo<Preferences>(()=>new Map(),[doc?.id,session?.generation])
   const index=useMemo(()=>evidenceIndex(blocks),[blocks])
-  const {sets}=index
   const sweepOnCurrent=flow.sweepBusy&&flow.sweepRuntime?.thread_id===doc?.id
   const activeProfile=data?.services.find(p=>p.service.provider_id===data.active)
   const canChat=data?.tool_capability?.allowed!==false&&!!session&&!!activeProfile?.mask&&!!activeProfile.service.model&&!sweepOnCurrent
@@ -196,7 +196,8 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
     if(job.state==='paused')status.set(owner,'已暂停')
     if(['submitted','running'].includes(job.state))status.set(owner,'计算中')
   }
-  const sidebar=<ThreadList status={status} homeDraft={!!current&&flow.homeDraft} items={items} busy={busy||!session} id={current?.id}
+  for(const id of flow.streamingIds)status.set(id,'正在生成')
+  const sidebar=<ThreadList browse={!!session&&!!doc&&!!stream&&flow.streamingIds.includes(doc.id)} status={status} homeDraft={!!current&&flow.homeDraft} items={items} busy={busy||!session} id={current?.id}
     memoryActive={memoryActive} openSettings={active?()=>settings('models'):undefined}
     act={(kind,row)=>{
     if(kind==='create'||kind==='open'||kind==='home')showRail(false)
@@ -220,7 +221,7 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
         {flow.compacting?<button className="rp-compact danger" data-compact-stop onClick={flow.stop}>停止整理</button>:
           <div className="rp-compact-wrap" ref={compactWrap}>
             <button className="rp-compact" data-compact aria-expanded={compactMenu}
-              disabled={busy||sweepOnCurrent||!session||!doc||!!head||!!flow.card||!!flow.sweepCard||locked||!!current.hidden||!!current.health&&current.health!=='ok'||(!flow.contextStats.can_compact_local&&!flow.contextStats.can_compact)}
+              disabled={busy||sweepOnCurrent||!session||!doc||!!head||!!flow.card||!!flow.sweepCard||!!flow.studyCard||locked||!!current.hidden||!!current.health&&current.health!=='ok'||(!flow.contextStats.can_compact_local&&!flow.contextStats.can_compact)}
               title="选择本地零联网归档或显式联网生成摘要" onClick={()=>showCompactMenu(v=>!v)}>整理上下文</button>
             {compactMenu&&(()=>{
               const activeProfile=data?.services.find(p=>p.service.provider_id===data.active)
@@ -241,7 +242,7 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
             })()}
           </div>}
       </div>}
-      {current&&<Export preferences={preferences} doc={doc} disabled={busy||!session||!doc||home||flow.sweepBusy||!!head||!!current.hidden||!!current.health&&current.health!=='ok'}
+      {current&&<Export preferences={preferences} doc={doc} disabled={busy||!session||!doc||home||sweepOnCurrent||!!head||!!current.hidden||!!current.health&&current.health!=='ok'}
         reason={current.health&&current.health!=='ok'?'报告日志异常，无法导出':home?'报告暂无内容':undefined}/>}
     </TopBar>}
     {!narrow?sidebar:drawer&&<Drawer side="left" label="我的报告" close={()=>showRail(false)}>{sidebar}</Drawer>}
@@ -275,6 +276,9 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
 
   function renderBlock(block:typeof blocks[number],i:number):React.ReactNode{
     const key=block.seq
+    if(block.kind==='study_proposal')return <StudyApproval key={key} block={block} flow={flow} locked={locked}/>
+    if('set' in block&&block.kind!=='evidence')return <StudyEvidence key={key} set={block.set} checked={checked[evidenceKey(block.set)]}
+      focus={focus?.fact_set_id===block.set.id?focus:undefined} retry={retry} handoff={handoff}/>
     if(block.kind==='evidence'){
       const set=block.set
       return set.origin==='binding'?null:<Compare key={evidenceKey(set)} set={set} narrow={narrow} checked={checked[evidenceKey(set)]}
@@ -288,7 +292,7 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
         evidence={bindingSet} checked={bindingSet&&checked[evidenceKey(bindingSet)]} recheck={retry}
         proof={bindingSet?.runs[0]}
         focus={bindingSet&&focus?.fact_set_id===bindingSet.id?focus:undefined}
-        seal={!busy&&!sweepOnCurrent&&!locked&&!flow.card&&!flow.sweepCard&&(!current?.health||current.health==='ok')?flow.seal:undefined} binding={block.binding} entries={rail.list.items} job={job} view={view} control={control}/>
+        seal={!busy&&!sweepOnCurrent&&!locked&&!flow.card&&!flow.sweepCard&&!flow.studyCard&&(!current?.health||current.health==='ok')?flow.seal:undefined} binding={block.binding} entries={rail.list.items} job={job} view={view} control={control}/>
     }
     if(block.kind==='sweep'){
       const activeSweepCard=flow.sweepCard&&doc&&flow.sweepCard.hash===doc.hash&&flow.sweepCard.sweep.sweep_id===block.data.sweep_id?flow.sweepCard:undefined
@@ -319,7 +323,7 @@ export function Shell({active,sweepTarget,arrived,inspectSweep,openSettings,insp
       const open=sweep?projection&&point&&review?()=>review(projection,point.index):undefined:inspect
       return <FactLink key={j} link={link} set={set} locate={v=>locate({...v})} inspect={open}/>
     })??block.text}{block.kind==='assistant'&&
-      <CopyAnswer block={block} sets={sets} checked={checked}/>}</div>
+      <CopyAnswer block={block} sets={index.all} checked={checked}/>}</div>
   }
 }
 
@@ -335,9 +339,9 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
     if(!doc||!generation||!el)return
     let alive=true
     const {id,hash}=doc
-    const {sets,bySeq,owner,sweeps}=index
-    const byKey=new Map(sets.map(s=>[evidenceKey(s),s]))
-    const queueKey=(s:FactSet)=>owner.get(s.seq)??evidenceKey(s)
+    const {sets,all,bySeq,owner,sweeps}=index
+    const byKey=new Map(all.map(s=>[evidenceKey(s),s]))
+    const queueKey=(s:EvidenceSet)=>owner.get(s.seq)??evidenceKey(s)
     function publish(checked:Checks['checked'],readings:Checks['readings']={}){
       if(alive)mark(old=>old?.scope===threadScope?{scope:threadScope,checked:{...old.checked,...checked},readings:{...old.readings,...readings}}:
         {scope:threadScope,checked,readings})
@@ -360,8 +364,8 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
       const set=byKey.get(key)
       if(!set)return
       try{
-        const v=await call<FactSet>('report_verify',{id,hash,seq:set.seq},generation)
-        publish({[key]:v.id===set.id&&v.seq===set.seq&&v.thread_id===id})
+        const v=await call<EvidenceSet>('report_verify',{id,hash,seq:set.seq},generation)
+        publish({[key]:v.format===set.format&&v.id===set.id&&v.seq===set.seq&&v.thread_id===id})
       }catch{publish({[key]:false})}
     }
     const queue=verificationQueue(key=>serial.current=serial.current.then(()=>verify(key)))
@@ -386,9 +390,9 @@ function useVerified(log:RefObject<HTMLDivElement|null>,doc:Document|undefined,g
       }
     }
     observe()
-    if(sets.length<=20||!observer){
+    if(all.length<=20||!observer){
       for(const id of sweeps.keys())queue.add(id)
-      for(const set of sets)queue.add(queueKey(set))
+      for(const set of all)queue.add(queueKey(set))
     }
     const changes=new MutationObserver(records=>{
       for(const record of records){

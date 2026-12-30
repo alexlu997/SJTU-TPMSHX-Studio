@@ -3,6 +3,9 @@ import {listen} from '@tauri-apps/api/event'
 import {CheckCircle2,ChevronDown,Clock3,TriangleAlert} from 'lucide-react'
 
 const tools={
+  list_studies:'列出已选研究',get_study_summary:'读取研究摘要',get_study_candidate:'核验研究候选',compare_study_candidates:'分组对比候选',
+  inspect_geometry_qc:'核验几何检查',propose_quick_design:'拟定快速选型',propose_study_optimization:'拟定研究优化',
+  propose_fine_verify:'拟定精网格复核',propose_ntop_preview:'拟定离线预览',
   list_presets:'读取预设',propose_case:'核对算例',propose_sweep:'核对扫描点',submit_run:'提交请求',
   get_run_result:'核验运行原件',compare_runs:'对比工况',explain_diagnostics:'读取诊断',resume_run:'检查暂停点'
 }

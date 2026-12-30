@@ -95,15 +95,18 @@ pub struct ApprovedIntent {
     pub automatic: bool,
 }
 #[derive(Default)]
-pub struct Gate(HashMap<String, Pending>);
+pub struct Gate {
+    cases: HashMap<String, Pending>,
+    pub study: StudyGate,
+}
 impl Gate {
     pub fn invalidate(&mut self, id: &str) {
-        if let Some(p) = self.0.get_mut(id) {
+        if let Some(p) = self.cases.get_mut(id) {
             p.token.clear()
         }
     }
     pub fn forget(&mut self, id: &str) {
-        self.0.remove(id);
+        self.cases.remove(id);
     }
     pub fn offer(&mut self, row: &Summary, generation: u32, card: Proposal) -> Reply<Value> {
         let request = uuid()?;
@@ -116,13 +119,13 @@ impl Gate {
             request
         ]))?;
         let view = json!({"token":token,"proposal":card,"hash":row.hash});
-        self.0.retain(|_, p| {
+        self.cases.retain(|_, p| {
             p.generation == generation && p.issued.elapsed() < Duration::from_secs(900)
         });
-        if self.0.len() >= 64 {
+        if self.cases.len() >= 64 {
             return Err("待确认算例过多，请先处理已有提案".into());
         }
-        self.0.insert(
+        self.cases.insert(
             row.id.clone(),
             Pending {
                 card,
@@ -136,7 +139,7 @@ impl Gate {
         Ok(view)
     }
     pub fn peek(&self, row: &Summary, generation: u32) -> Option<&Proposal> {
-        self.0
+        self.cases
             .get(&row.id)
             .filter(|p| {
                 !row.hidden
@@ -157,17 +160,124 @@ impl Gate {
         let p = self.peek(row, generation).ok_or(DENIED)?;
         if token.is_empty()
             || p.proposal_hash != hash
-            || self.0[&row.id].token != token
+            || self.cases[&row.id].token != token
             || auto && !automatic(p)
         {
             return Err(DENIED.into());
         }
-        let p = self.0.remove(&row.id).ok_or(DENIED)?;
+        let p = self.cases.remove(&row.id).ok_or(DENIED)?;
         Ok(ApprovedIntent {
             request: p.request,
             thread: row.id.clone(),
             card: p.card,
             automatic: auto,
         })
+    }
+}
+
+#[derive(Default)]
+pub struct StudyGate(Option<StudyPermit>);
+pub struct StudyPermit {
+    issued: std::sync::Arc<Instant>,
+    workspace: std::path::PathBuf,
+    thread: String,
+    head: String,
+    generation: u32,
+    token: String,
+    selection: Value,
+    pub request: String,
+    pub proposal: Value,
+}
+impl StudyGate {
+    pub fn discard(&mut self, token: &str) {
+        self.0.take_if(|p| p.token == token);
+    }
+    pub fn forget(&mut self, id: &str) {
+        self.0.take_if(|p| p.thread == id);
+    }
+    pub fn offer(
+        &mut self,
+        row: &Summary,
+        generation: u32,
+        proposal: Value,
+        selection: Value,
+    ) -> Reply<Value> {
+        use std::sync::{Arc, Mutex, OnceLock, Weak};
+        static LIVE: OnceLock<Mutex<Vec<(u32, Weak<Instant>)>>> = OnceLock::new();
+        self.forget(&row.id);
+        let issued = Arc::new(Instant::now());
+        {
+            let mut live = LIVE
+                .get_or_init(Default::default)
+                .lock()
+                .map_err(|_| DENIED)?;
+            live.retain(|(g, w)| {
+                *g == generation
+                    && w.upgrade()
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(900))
+            });
+            if live.len() >= 64 {
+                return Err("待确认研究过多，请先处理已有提案".into());
+            }
+            live.push((generation, Arc::downgrade(&issued)));
+        }
+        let request = uuid()?;
+        let token = digest(&json!([
+            uuid()?,
+            uuid()?,
+            row.id,
+            row.hash,
+            generation,
+            request,
+            proposal["study_proposal_hash"],
+            selection
+        ]))?;
+        let view = json!({"format":"StudyCard/v1","hash":row.hash,"study_proposal":proposal,"token":token});
+        self.0 = Some(StudyPermit {
+            issued,
+            workspace: crate::workspace::paths().v1.clone(),
+            thread: row.id.clone(),
+            head: row.hash.clone(),
+            generation,
+            token,
+            selection,
+            request,
+            proposal,
+        });
+        Ok(view)
+    }
+    pub fn peek(
+        &self,
+        row: &Summary,
+        generation: u32,
+        token: &str,
+        hash: &str,
+        selection: &Value,
+    ) -> Reply<&StudyPermit> {
+        self.0
+            .as_ref()
+            .filter(|p| {
+                !row.hidden
+                    && p.workspace == crate::workspace::paths().v1
+                    && p.thread == row.id
+                    && p.head == row.hash
+                    && p.generation == generation
+                    && p.token == token
+                    && p.proposal["study_proposal_hash"] == hash
+                    && p.selection == *selection
+                    && p.issued.elapsed() < Duration::from_secs(900)
+            })
+            .ok_or_else(|| DENIED.into())
+    }
+    pub fn consume(
+        &mut self,
+        row: &Summary,
+        generation: u32,
+        token: &str,
+        hash: &str,
+        selection: &Value,
+    ) -> Reply<StudyPermit> {
+        self.peek(row, generation, token, hash, selection)?;
+        self.0.take().ok_or_else(|| DENIED.into())
     }
 }

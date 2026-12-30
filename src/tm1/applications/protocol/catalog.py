@@ -135,6 +135,9 @@ class Catalog:
                     args += ('job_id', 'expected_result_id', 'result_sha256', 'metrics_sha256', 'options')
                 ops['result.' + op] = ('tm1.applications.worker.control.' + op, args)
                 strict['result.' + op] = set(args)
+            for op in ('report_facts', 'report_basis', 'report_plan', 'report_submit', 'report_lookup'):
+                ops['study.' + op] = ('tm1.applications.worker.study_api.dispatch', ('request',))
+                strict['study.' + op] = {'request'}
             for op in ('ntop_bind', 'ntop_publish_ack', 'ntop_recover'):
                 ops['study.' + op] = ('tm1.applications.worker.study_api.' + op, ('request',))
                 strict['study.' + op] = {'request'}

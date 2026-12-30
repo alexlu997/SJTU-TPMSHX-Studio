@@ -22,7 +22,9 @@ import type {Base, Detail, Evidence, Load, Metric, Pick, Progress, Row, View} fr
 type Change=(mode:AppMode)=>void
 type Export=(target:ExportTarget)=>void
 type Loader=(pick:Pick,detail:Detail)=>Promise<void>
+type Promote=(pick:Pick)=>Promise<void>
 type Props={
+  promote:Promote
   study:Study;change:Change;activity?:'running'|'paused'|'reading';job?:Job;control:(action:'pause'|'cancel')=>void
   seed:SeedDraft;base:()=>Promise<Base>;load:Loader;ntop:Export;reconnect:()=>void;offline:string;applying:boolean
 }
@@ -225,13 +227,13 @@ export function EvidenceList({items}:{items:Evidence[]}){
   </div>)}</>
 }
 const matches=(e:Evidence,p:Pick)=>e.grid===p.grid&&e.variant===p.variant&&e.condition_id===p.condition_id
-function qualification(d:Detail,p:Pick){
+export function qualification(d:Detail,p:Pick){
   const m=d.row.mark
   if(p.grid==='screening')return '筛选构型，未做三维复核。端口由研究模板生成。'
   if(m.check==='flipped')return '复核未通过，请检查翻转原因。'
   return [m.check?checks[m.check]:'未核查',p.grid==='coarse'?'粗网格构型':'精网格构型','不代表实验验证'].join(' · ')
 }
-function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;close:()=>void}){
+function Candidate({study,load,ntop,close,promote}:{study:Study;promote:Promote;load:Loader;ntop:Export;close:()=>void}){
   const v=study.reading.view!,d=study.reading.detail
   const [option,setOption]=useState<number>(),[coarse,setCoarse]=useState(''),[fine,setFine]=useState('')
   const [error,fail]=useState(''),[loading,wait]=useState(false)
@@ -293,6 +295,8 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
         try{await load(pick,d)}catch(e){fail(message(e))}finally{wait(false)}
       }}>{quick?'载入工作台做 3D 复核':'载入到工作台'}</button>
       {!choice.load.enabled&&<small>{choice.load.reason_zh}</small>}
+      <button data-report-candidate disabled={!enabled||!choice.load.enabled||loading}
+        onClick={()=>{wait(true);fail('');void promote(pick).catch(e=>fail(String(e))).finally(()=>wait(false))}}>发送到报告</button>
       <button data-export-ntop disabled={!ready||!choice.export.enabled||!features.ntop.enabled||!features.phase_v2.enabled||!features.phase_qc.enabled} onClick={exportPoint}>
         {supportsBuild(study.state.caps?.ntop_build_v1)&&pick.grid!=='screening'?'导出与 nTop 建模':'导出 nTop 逆向包'}</button>
       {(!features.ntop.enabled||!choice.export.enabled)&&<small>{features.ntop.reason_zh||choice.export.reason_zh}</small>}
@@ -316,9 +320,11 @@ function Candidate({study,load,ntop,close}:{study:Study;load:Loader;ntop:Export;
   </>
 }
 
-export function LockedDesign({load,detail,change,exit,ntop,reason,generation,mesh,build,fields,qcRevision}:{
+export function LockedDesign({promote,load,detail,change,exit,ntop,reason,generation,mesh,build,fields,qcRevision}:{
+  promote:Promote
   generation:number;mesh:boolean;fields:boolean;qcRevision?:string;build:boolean;load:Load&{mode:'locked'};detail:Detail;change:Change;exit:()=>void;ntop:Export;reason?:string
 }){
+  const [sending,send]=useState(false),[reportError,reportFail]=useState('')
   const {pick,label}=load.source
   const availability=detail.choices.find(c=>samePick(c.pick,pick))?.export
   return <div className="st-locked">
@@ -330,6 +336,8 @@ export function LockedDesign({load,detail,change,exit,ntop,reason,generation,mes
       <p>{load.topology} · 尺寸 {load.domain_mm.join(' × ')} mm · 网格 {load.shape.join(' × ')}</p>
       <p>胞元长度 {load.L_range_mm.join(' 至 ')} mm · 壁厚 {load.t_range_mm.join(' 至 ')} mm</p>
       {load.warnings_zh.map((w,i)=><p className="st-warn" key={i}>{w}</p>)}
+      <button data-report-locked disabled={sending} onClick={()=>{send(true);reportFail('');void promote(pick).catch(e=>reportFail(String(e))).finally(()=>send(false))}}>发送到报告</button>
+      {reportError&&<p role="alert">{reportError}</p>}
       <button className="primary" disabled={!!reason||!availability?.enabled} onClick={()=>ntop({
         source:{kind:'candidate',pick},label:label+' · 版本 '+pick.key.ref.revision,qualification:qualification(detail,pick),
         dimension:load.shape[2]===1?2:3,shape:load.shape
@@ -345,7 +353,7 @@ export function LockedDesign({load,detail,change,exit,ntop,reason,generation,mes
   </div>
 }
 
-export function StudyWorkspace({study,change,activity,job,control,seed,base,load,ntop,reconnect,offline,applying}:Props){
+export function StudyWorkspace({promote,study,change,activity,job,control,seed,base,load,ntop,reconnect,offline,applying}:Props){
   const {caps,error,tab,recovered,live}=study.state
   const previous=useRef(caps)
   if(caps)previous.current=caps
@@ -371,7 +379,7 @@ export function StudyWorkspace({study,change,activity,job,control,seed,base,load
   const hasDetail=!!selected&&!live&&!!caps
   const detail=hasDetail&&<div className="st-pane st-scroll st-detail" tabIndex={-1}
     onKeyDown={e=>{if(e.key==='Escape'){e.preventDefault();close()}}}>
-    <Candidate key={selected.row_sha256+selected.index+study.reading.layer} study={study} load={load} ntop={ntop} close={close}/>
+    <Candidate promote={promote} key={selected.row_sha256+selected.index+study.reading.layer} study={study} load={load} ntop={ntop} close={close}/>
   </div>
   const tabs:Tab[]=['quick','optimization']
   return <div className="st-workspace" inert={applying}>

@@ -131,3 +131,44 @@ test('workbench shortcuts exclude composition, repeats and editors',async()=>{
     else globalThis.Element=prevEl
   }
 })
+
+test('v5 references keep Study and QC separate from Workbench jobs',async()=>{
+  const {readFile}=await import('node:fs/promises')
+  const {resolveFact,evidenceIndex,sourceIdentity}=await server.ssrLoadModule('/frontend/report/protocol.ts')
+  const text=await readFile(new URL('fixtures/harness_v2/mixed.jsonl',import.meta.url),'utf8')
+  const events=text.trimEnd().split('\n').map(line=>JSON.parse(line).event)
+  const blocks=project(events)
+  const {sets,all,bySeq}=evidenceIndex(blocks)
+  assert.equal(sets.length,1)
+  assert.deepEqual(all.map(s=>s.seq),[4,14,15])
+  const proposal=blocks.find(b=>b.kind==='study_proposal')
+  assert.equal(proposal.approval.automatic,false)
+  assert.equal(proposal.binding.approval_seq,proposal.approval.seq)
+  assert.equal(proposal.binding.kind,'preview')
+  assert.deepEqual(blocks.at(-1).data.evidence_seqs,[4,14,15])
+  const segments=blocks.find(b=>b.seq===20).segments
+  for(const {reference:r} of segments){
+    const set=bySeq.get(r.seq)
+    assert.equal(resolveFact(set,r).status,'available')
+    assert.equal(resolveFact(set,{...r,column:1}),undefined)
+    assert.equal(resolveFact(set,{...r,fact_set_id:'future'}),undefined)
+    const copy=structuredClone(set)
+    const m=(copy.columns?.[0]??copy).metrics[r.metric]
+    m.value=Number.NaN
+    assert.equal(resolveFact(copy,r),undefined)
+    m.value=1;m.unit='kg'
+    assert.equal(resolveFact(copy,r),undefined)
+    m.unit=resolveFact(set,r).unit;m.status='invalid'
+    assert.equal(resolveFact(copy,r),undefined)
+  }
+  const first=bySeq.get(14).columns[0].reference,second=structuredClone(first)
+  second.pick.key.index++
+  assert.notEqual(sourceIdentity(first),sourceIdentity(second))
+  for(const [seq,key,value] of [[14,'thread_id','other'],[17,'user_seq',23],[18,'automatic',true],[19,'request_id','other'],[21,'evidence_seqs',[]]]){
+    const copy=structuredClone(events),e=copy[seq-1]
+    e.payload=JSON.stringify({...JSON.parse(e.payload),[key]:value})
+    assert.throws(()=>project(copy))
+  }
+  events[14].schema_version=6
+  assert.throws(()=>project(events))
+})

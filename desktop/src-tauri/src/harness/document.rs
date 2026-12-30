@@ -78,7 +78,13 @@ pub fn lookup(row: &Summary, seq: u64) -> Reply<Value> {
     let event = row
         .events
         .iter()
-        .find(|e| e.seq == seq && e.kind == Kind::Evidence)
+        .find(|e| {
+            e.seq == seq
+                && matches!(
+                    e.kind,
+                    Kind::Evidence | Kind::StudyEvidence | Kind::QcEvidence
+                )
+        })
         .ok_or(INVALID)?;
     journal::data(event)
 }
@@ -116,6 +122,9 @@ pub async fn read(session: &Session, generation: u32, refs: &[Reference]) -> Rep
     Ok(runs)
 }
 pub async fn verify(session: &Session, generation: u32, set: &Value) -> Reply<()> {
+    if set["format"] != "FactSet/v1" {
+        return super::study_report::verify(session, generation, set).await;
+    }
     let runs = set["runs"].as_array().ok_or(INVALID)?;
     let refs = runs.iter().map(reference).collect::<Reply<Vec<_>>>()?;
     let fresh = read(session, generation, &refs).await?;

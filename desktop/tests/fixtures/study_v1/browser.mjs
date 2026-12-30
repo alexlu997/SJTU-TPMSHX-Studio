@@ -62,7 +62,9 @@ try{
     return result.value
   }
   await send('Page.enable');await send('Runtime.enable')
-  await send('Page.addScriptToEvaluateOnNewDocument',{source:'('+install.toString()+')('+JSON.stringify(fixtures())+','+notebookIpc.toString()+')'})
+  const journal=(await readFile(resolve(desktop,'tests/fixtures/harness_v2/mixed.jsonl'),'utf8'))
+    .trimEnd().split('\n').map(line=>JSON.parse(line).event)
+  await send('Page.addScriptToEvaluateOnNewDocument',{source:'('+install.toString()+')('+JSON.stringify(fixtures())+','+notebookIpc.toString()+','+JSON.stringify(journal)+')'})
   const until=async expression=>{
     for(let i=0;i<80;i++){
       if(await evaluate('Boolean('+expression+')'))return
@@ -94,6 +96,8 @@ try{
     await delay(400)
     await until("typeof button==='function' && button('选型与优化') && window.calls.some(c=>c.name==='study')")
     await shot(width+'-report')
+    await until("visible('[data-prompt]')")
+    await evaluate("inputValue(visible('[data-prompt]'),'保留研究前的报告草稿');true")
     await click('选型与优化')
     await until("visible('.st-plot svg')")
     await shot(width+'-pareto')
@@ -171,6 +175,13 @@ try{
     await shot(width+'-receipt')
     await click('打开所在文件夹');await click('完成')
     assert.equal(await evaluate("document.activeElement.innerText"),entry)
+    await click('发送到报告')
+    await until("visible('[data-study-chip]')")
+    assert.equal(await evaluate("visible('[data-prompt]').value"),'保留研究前的报告草稿')
+    assert.equal(await evaluate("calls.some(c=>c.name==='report_send')"),false)
+    await shot(width+'-candidate-chip')
+    await click('选型与优化')
+    await until("button('载入到工作台')")
     await evaluate('window.holdLoad=true')
     await click('载入到工作台')
     await until('window.releaseLoad')
@@ -185,6 +196,12 @@ try{
     await click('载入到工作台')
     await until("button('退出并恢复草稿')")
     await shot(width+'-locked')
+    await click('发送到报告')
+    await until("visible('[data-study-chip]')&&calls.filter(c=>c.name==='report_study_resolve').length===2")
+    assert.equal(await evaluate("visible('[data-prompt]').value"),'保留研究前的报告草稿')
+    assert.equal(await evaluate("calls.some(c=>c.name==='report_study_resolve'&&JSON.stringify(c.args).includes('study_token'))"),false)
+    await click('工作台')
+    await until("button('退出并恢复草稿')")
     await click('查看三维晶格')
     await until('window.releaseMesh')
     await click('关闭三维晶格')
@@ -374,6 +391,61 @@ try{
     await until("typeof button==='function'&&button('选型与优化')&&calls.some(c=>c.name==='study')")
   }
   if(!process.argv.includes('--notebook-only')){
+    await launch('#report-v5')
+    await send('Emulation.setDeviceMetricsOverride',{width:1400,height:850,deviceScaleFactor:1,mobile:false})
+    const selectReport=async i=>{
+      const query='visible(\'[data-thread="\'+reports['+i+'].id+\'"] .rp-select\')'
+      await until(query+'&&!'+query+'.disabled')
+      await evaluate(query+'.click();true')
+    }
+    await selectReport(0)
+    await until("visible('[data-prompt]')&&visible('[data-thread] .rp-select')&&!visible('[data-prompt]').disabled")
+    await click('选型与优化')
+    await until("visible('[data-point]')")
+    await evaluate("visible('[data-point]').dispatchEvent(new MouseEvent('click',{bubbles:true}));true")
+    await click('发送到报告')
+    await until("visible('[data-study-chip]')")
+    await evaluate("inputValue(visible('[data-prompt]'),'离线预览 pick1，采样=2×2×2，最小壁厚=1 mm');true")
+    await until("visible('[data-send]')&&!visible('[data-send]').disabled")
+    await evaluate("visible('[data-send]').click();true")
+    await until('window.finishTurn')
+    assert.equal(await evaluate("calls.find(c=>c.name==='report_send').args.message.direct"),false)
+    await selectReport(1)
+    await until("document.body.innerText.includes('另一份报告的内容')")
+    await shot('report-parallel-read')
+    await selectReport(0)
+    await until("visible('[data-abort]')")
+    await evaluate('finishTurn();true')
+    await until("visible('[data-study-approve]')&&!visible('[data-study-approve]').disabled")
+    assert.equal(await evaluate("calls.some(c=>c.name==='report_study_approve'||c.name==='report_abort')"),false)
+    await shot('report-manual-approval')
+    await click('批准并执行')
+    await until("document.body.innerText.includes('已收到回执')")
+    assert.equal(await evaluate("calls.filter(c=>c.name==='report_study_approve'&&c.args.token==='single-use'&&c.args.selectedPicks.length===1).length"),1)
+    await evaluate("visible('[data-evidence=\\\"14\\\"]').scrollIntoView();true")
+    await click('在 nTop 对话框中打开')
+    await until("button('检查几何并预览')")
+    assert.equal(await evaluate("calls.some(c=>['ntop_save','ntop_build','ntop_configure','ntop_recover'].includes(c.name))"),false)
+    assert.equal(await evaluate("button('选择文件夹并保存').disabled"),true)
+    await shot('report-human-handoff')
+    await launch('#report-v5-home')
+    await send('Emulation.setDeviceMetricsOverride',{width:1400,height:850,deviceScaleFactor:1,mobile:false})
+    await until("visible('[data-prompt]')&&!visible('[data-prompt]').disabled")
+    await evaluate("inputValue(visible('[data-prompt]'),'新报告首轮');true")
+    await until("visible('[data-send]')&&!visible('[data-send]').disabled")
+    await evaluate("visible('[data-send]').click();true")
+    await until('window.finishTurn')
+    assert.equal(await evaluate("calls.filter(c=>c.name==='report_threads'&&c.args.action.kind==='create').length"),1)
+    await selectReport(1)
+    await until("document.body.innerText.includes('另一份报告的内容')")
+    await selectReport(2)
+    await until("visible('[data-abort]')")
+    await evaluate("visible('[data-abort]').click();true")
+    await until("calls.some(c=>c.name==='report_abort')")
+    assert.equal(await evaluate("calls.some(c=>c.name==='report_abort'&&c.args.generation===4&&c.args.id===reports[2].id&&c.args.requestId===calls.find(x=>x.name==='report_send').args.message.request_id)"),true)
+    await evaluate('finishTurn();true')
+    await until("!visible('[data-abort]')")
+    await shot('report-first-send-stop')
     await launch('#compute')
     await send('Emulation.setDeviceMetricsOverride',{width:1400,height:850,deviceScaleFactor:1,mobile:false})
     await click('工作台')
@@ -652,7 +724,7 @@ try{
   ws?.close();web.close()
 }
 
-function install(m,notebookIpc){
+function install(m,notebookIpc,journal){
   const w=window
   const calls=w.calls=[],previews=w.previews=[]
   w.__TM1_WORKSPACE__='study-browser'
@@ -679,6 +751,18 @@ function install(m,notebookIpc){
   const grid={dimension:2,domain_m:[0.182,0.042],actual_shape:[2,2],requested_shape:[2,2],cell_count:4,ports:[],warnings:[],errors:[],
     axes:{x:{edges:[0,0.091,0.182],breaks:[]},y:{edges:[0,0.021,0.042],breaks:[]}}}
   const metrics=Object.fromEntries(['Q','T_out_A','T_out_B','dP_A','dP_B','energy_imbalance_rel'].map(k=>[k,row.Q]))
+  const research=['#report-v5','#report-v5-home'].includes(location.hash)
+  const primary=journal[0].thread_id,other='89d8a9b4-5028-4e97-b227-e1883b13a208'
+  const threads=w.reports=[primary,other].map((id,i)=>({id,title:i?'并行读取':'研究审批',status:'active',hidden:false,utc_ms:Date.now(),seq:1,hash:id,health:'ok'}))
+  const events=new Map([[primary,[]],[other,[{seq:1,kind:'user',payload:JSON.stringify({text:'另一份报告的内容'})}]]])
+  const appendReport=end=>{
+    const rows=journal.filter(e=>e.seq>=14&&e.seq<=end).map(e=>structuredClone(e))
+    const col=JSON.parse(rows[0].payload)
+    col.columns[0].reference.pick=m.pick
+    rows[0].payload=JSON.stringify(col)
+    events.set(primary,rows)
+    threads[0].hash=String(end).repeat(32);threads[0].seq=end
+  }
   w.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}}
   w.__TAURI_INTERNALS__={transformCallback:()=>1,invoke:async(name,args)=>{
     calls.push({name,args})
@@ -727,6 +811,38 @@ function install(m,notebookIpc){
     if(name==='describe')return {metrics,inletsK:[600,300],requirements:{physical:true,applicability:true},converged:true,status:'eligible',
       nuOnlyApplicability:false,descriptor:{format:'tm1.field-block/0',cell_shape:[2,2],byte_length:144,job_id:row.job_id,result_id:row.result_id,resource_id:'field'}}
     if(name==='fields')return new Float64Array([...grid.axes.x.edges,...grid.axes.y.edges,...Array.from({length:12},(_,i)=>310+i)]).buffer
+    if(name==='report_study_resolve'){
+      if(Object.keys(args).some(k=>!['generation','pick','expected'].includes(k)))throw Error('invalid report selection')
+      return {kind:'study',pick:args.pick,config_sha256:m.load.source.config_sha256,result_id:m.load.result_id,
+        result_sha256:'1'.repeat(64),metrics_sha256:'2'.repeat(64)}
+    }
+    if(research){
+      if(name==='report_threads'){
+        if(args.action.kind==='list')return structuredClone({items:threads,rebuilt:false})
+        if(args.action.kind==='create'){
+          const t={...threads[0],id:crypto.randomUUID(),title:'新报告',status:'empty',hash:'f'.repeat(64)}
+          threads.push(t);events.set(t.id,[])
+          return {...t,events:[]}
+        }
+        const id=args.action.id
+        return structuredClone({...threads.find(t=>t.id===id),events:events.get(id)})
+      }
+      if(name==='report_settings')return {active:'openai',services:[{health:'ok',mask:'••••',service:{provider_id:'openai',display_name:'模拟服务',model:'gpt-4.1',
+        protocol:'openai_chat_completions',models:[{id:'gpt-4.1',display_name:'测试模型',reasoning:false}]}}]}
+      if(name==='report_abort')return true
+      if(name==='report_reconcile')return {hash:args.hash,attempts:[],next_seq:null,studies:[]}
+      if(name==='report_send'){
+        await new Promise(resolve=>{w.finishTurn=resolve})
+        if(location.hash==='#report-v5-home')throw Error('生成已停止')
+        appendReport(17)
+        return {token:'single-use',hash:threads[0].hash,format:'StudyCard/v1',study_proposal:JSON.parse(journal[16].payload)}
+      }
+      if(name==='report_verify')return JSON.parse(events.get(args.id).find(e=>e.seq===args.seq).payload)
+      if(name==='report_study_approve'){
+        appendReport(19)
+        return {hash:threads[0].hash,state:'completed',settled:true,study_job:JSON.parse(journal[18].payload)}
+      }
+    }
     if(name==='report_threads')return {items:[],rebuilt:false}
     if(name==='report_settings')return {active:'',services:[]}
     if(name==='report_memory_read')return {enabled:false,content:{length:0}}
@@ -840,7 +956,7 @@ function install(m,notebookIpc){
   w.visible=selector=>all(selector)[0]
   w.button=(name,root=document)=>all('button',root).find(e=>e.innerText.trim()===name)
   w.inputValue=(el,value)=>{
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,value)
+    Object.getOwnPropertyDescriptor(el instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype,'value').set.call(el,value)
     el.dispatchEvent(new Event('input',{bubbles:true}))
   }
   w.measure=()=>{

@@ -33,11 +33,12 @@ import {Drawer} from './Drawer'
 import {useFieldGroups} from './fieldGroups'
 import {clearMeshCache} from './mesh'
 import './theme.css'
+import {study as queryStudy} from './study/api'
 import {checkLoad, useStudy, type LoadGuard} from './study/state'
 import {Modal} from './study/StudyHistory'
 import type {ExportTarget} from './study/NtopDialog'
 import {supportsBuild} from './study/projection'
-import type {Base, Detail as StudyDetail, Load, Pick as StudyPick} from './study/types'
+import type {StudyReference,Base, Detail as StudyDetail, Load, Pick as StudyPick} from './study/types'
 import './study/study.css'
 
 const StudyWorkspace=lazy(()=>import('./study/StudyWorkspace').then(m=>({default:m.StudyWorkspace})))
@@ -121,7 +122,7 @@ function App() {
     (grid && !grid.axes ? '网格无效，请检查参数。' : '')
   const alert = offline || job?.controlError || err || (!blocking && !selection && !detail && gridError)
   const paused = job?.state === 'paused'
-  const flow=useReport(benchmark||'__TM1_SELF_CHECK__' in window?undefined:session?.generation,job=>{void execute(undefined,job)})
+  const flow=useReport(benchmark||'__TM1_SELF_CHECK__' in window?undefined:session?.generation,job=>{void execute(undefined,job)},()=>study.refreshCaps())
   const [inspectedSweep,rememberSweep]=useState<{thread:string;sweep:string}>()
   const [sweepTarget,returnToSweep]=useState<{thread:string;sweep:string}>()
   const [visitedReport,visit]=useState(mode==='report')
@@ -130,7 +131,7 @@ function App() {
   const [tab,setTab]=useState<SettingsTab>()
   const modalBusy=choosing||!!pending||applying||!!replacement||!!tab
   const readingBusy=!!loadingResult&&!loadingResult.error||!!detail?.checking
-  const externalCompute=runBusy||flow.sweepBusy||rebuilding
+  const externalCompute=runBusy||flow.anySweepBusy||rebuilding
   const study=useStudy(benchmark||'__TM1_SELF_CHECK__' in window?undefined:session,mode==='study',
     externalCompute||modalBusy||paused)
   const computeBusy=externalCompute||study.busy
@@ -413,7 +414,7 @@ function App() {
     }
   }
   async function returnToDraft(){
-    if(modalBusy||paused&&flow.sweepBusy)return
+    if(modalBusy||paused&&flow.anySweepBusy)return
     if(paused){
       setChoosing(true)
       const current=epoch.current
@@ -798,7 +799,7 @@ function App() {
         <ArchiveParameters key={detail.row.job_id+':'+detail.row.row_version} row={detail.row}/>
         <button data-load-case disabled={!load} onClick={load}>{detail.row.read_only?'复制为当前实验口径草稿':'载入参数到算例'}</button>
         <button disabled={mutationBusy||paused&&job.id===detail.row.job_id} title="不删除结果文件" onClick={()=>toggle(detail.row)}>{detail.row.hidden?'取消隐藏':'隐藏'}</button>
-        <button disabled={modalBusy||paused&&flow.sweepBusy} onClick={back}>{paused?'保留暂停点并返回草稿':'返回算例'}</button>
+        <button disabled={modalBusy||paused&&flow.anySweepBusy} onClick={back}>{paused?'保留暂停点并返回草稿':'返回算例'}</button>
       </section>: session && c && <>
       {source?.kind==='study'&&loadedSource&&<section className="study-origin">
         <h3>{JSON.stringify(source.baseline)===JSON.stringify(c)?'来自研究构型':'基于研究修改'}</h3>
@@ -816,7 +817,7 @@ function App() {
         paused={paused} warnings={snapshot?.report.warnings??[]} reset={resetCurrent} change={draft.change}/></>}
     </div>
   </>}</aside>
-  const sweep=flow.sweepBusy?flow.sweepRuntime:undefined
+  const sweep=flow.anySweepBusy?flow.sweepRuntime:undefined
   const destination=mode!=='report'?(inspectedSweep??(sweep?{thread:sweep.thread_id,sweep:sweep.sweep_id}:undefined)):undefined
   function change(next:AppMode){
     if(mode===next||applying)return
@@ -824,6 +825,25 @@ function App() {
     else{close();setProject(false);setMode(next)}
     requestAnimationFrame(()=>Array.from(document.querySelectorAll<HTMLButtonElement>('.mode-switch [data-mode="'+next+'"]'))
       .find(b=>b.getClientRects().length)?.focus({preventScroll:true}))
+  }
+  async function promote(pick:StudyPick){
+    const nav=navigation.current
+    await flow.promote(pick)
+    if(nav!==navigation.current)return
+    record(undefined);close();setProject(false);returnToSweep(undefined);setMode('report')
+  }
+  async function openStudyNtop(reference:StudyReference){
+    if(!session||ntopReason)throw Error(ntopReason||'计算服务不可用')
+    const gen=session.generation,nav=navigation.current,{pick}=reference
+    const {qualification}=await import('./study/StudyWorkspace')
+    const detail=await queryStudy(gen,{op:'detail',key:pick.key})
+    const choice=detail.choices.find(c=>c.pick.condition_id===pick.condition_id&&c.pick.grid===pick.grid&&c.pick.variant===pick.variant)
+    if(!choice?.export.enabled)throw Error('当前候选不支持导出。')
+    const evidence=detail.metrics.find(c=>c.condition_id===pick.condition_id&&c.grid===pick.grid&&c.variant===pick.variant)
+    await call('report_study_resolve',{pick,expected:reference},gen)
+    if(nav!==navigation.current||gen!==loadState.current?.generation)return
+    setNtop({source:{kind:'candidate',pick},label:detail.row.label_zh+' · 版本 '+pick.key.ref.revision,
+      qualification:qualification(detail,pick),dimension:evidence?.shape?.[2]===1?2:3,shape:evidence?.shape})
   }
   function reports(){
     record(undefined);close();setProject(false);setMode('report')
@@ -856,17 +876,17 @@ function App() {
     </Modal>}
     {mode!=='study'&&(study.busy||study.pendingBuilds.length>0)&&<Suspense fallback={null}><StudyBar study={study} back={()=>{study.returnToTask();change('study')}}/></Suspense>}
     {(mode==='study'||visitedStudy)&&<Suspense fallback={<p role="status">正在载入研究页…</p>}><Activity mode={mode==='study'?'visible':'hidden'}>
-      <StudyWorkspace study={study} change={change} activity={activity} seed={seed} base={base} load={loadStudy}
+      <StudyWorkspace promote={promote} study={study} change={change} activity={activity} seed={seed} base={base} load={loadStudy}
         ntop={setNtop} reconnect={connect} offline={offline} job={job} control={control} applying={applying}/>
     </Activity></Suspense>}
     {(visitedReport||mode==='report')&&<Activity mode={mode==='report'?'visible':'hidden'}>
-    <Shell active={mode==='report'} sweepTarget={sweepTarget} arrived={()=>returnToSweep(undefined)} openSettings={setTab} inspectSweep={modalBusy||blocking?undefined:inspectSweep} issue={issue} clearIssue={()=>showIssue('')} inspect={modalBusy||blocking?undefined:inspect} session={session} offline={offline} reconnect={connect} narrow={narrow}
+    <Shell handoff={openStudyNtop} active={mode==='report'} sweepTarget={sweepTarget} arrived={()=>returnToSweep(undefined)} openSettings={setTab} inspectSweep={modalBusy||blocking?undefined:inspectSweep} issue={issue} clearIssue={()=>showIssue('')} inspect={modalBusy||blocking?undefined:inspect} session={session} offline={offline} reconnect={connect} narrow={narrow}
     flow={flow} rail={rail} locked={locked||blocking} job={job}
     control={control}
     view={modalBusy||blocking?undefined:row=>{setMode('workbench');void select(row)}} change={change}
     openCase={locked||editor.saving?undefined:openExample} activity={activity}/>
     </Activity>}
-    {mode==='workbench'&&studyLock&&<Suspense fallback={null}><LockedDesign {...studyLock} fields={!!features?.study_fields?.enabled} qcRevision={study.state.snap?.kind==='preview'&&study.state.snap.settled?study.state.snap.job.request_id:undefined} mesh={!!features?.study_mesh.enabled&&studyLock.generation===session?.generation} change={change} exit={()=>setStudyLock(undefined)}
+    {mode==='workbench'&&studyLock&&<Suspense fallback={null}><LockedDesign promote={promote} {...studyLock} fields={!!features?.study_fields?.enabled} qcRevision={study.state.snap?.kind==='preview'&&study.state.snap.settled?study.state.snap.job.request_id:undefined} mesh={!!features?.study_mesh.enabled&&studyLock.generation===session?.generation} change={change} exit={()=>setStudyLock(undefined)}
       ntop={setNtop} build={supportsBuild(study.state.caps?.ntop_build_v1)} reason={ntopReason}/></Suspense>}
     {(mode==='workbench'||visitedWorkbench)&&<Activity mode={mode==='workbench'&&!studyLock?'visible':'hidden'}>
     <div className="app" onClick={() => setProject(false)}>
@@ -900,7 +920,7 @@ function App() {
             <h3>{pauseRow?pauseTitle:detail.error?'未能打开计算结果':'本次运行没有结果'}</h3>
             <p>{pauseRow?(detail.resume?.allowed?'继续计算将沿用历史 #'+detail.row.number+' 的参数，不会替换当前草稿。':reason):
               detail.error?'原算例和其他运行记录不受影响。可恢复原文件后重试，也可从检查器载入参数重新计算。':'可从检查器载入原参数，开始一次新的计算。'}</p>
-            {!detail.continuing&&<button disabled={modalBusy||paused&&flow.sweepBusy} onClick={back}>返回当前草稿</button>}
+            {!detail.continuing&&<button disabled={modalBusy||paused&&flow.anySweepBusy} onClick={back}>返回当前草稿</button>}
           </div> : c ? <Plan remember={planPose} stale={!!displayDraft&&displayDraft!==(blocking?editor.current?.snapshot:snapshot)} p={displayDraft?.grid} input={displayDraft?.config} locked={computeBusy||paused} invalid={blocking?!!editor.problem:!!gridError}/> : <div className="history-empty" role="status">{offline?'已离线':session?'正在读取算例…':'正在连接计算服务…'}</div>}
         <footer className={selection ? 'metrics' : ''}>{selection ? <Metrics metrics={selection.field.metrics} config={selection.run.config}/> : detail ? <>
           <div><small>求解网格</small><strong>{detail.row.actual_shape?.join(' × ')}</strong></div>

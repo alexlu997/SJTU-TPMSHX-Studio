@@ -206,7 +206,17 @@ def dispatch(service, request):
     store = service.studies
     op = request.get("op")
     try:
-        if op == "caps":
+        if op in ("report_facts", "report_basis"):
+            from .study_report_facts import report_read
+
+            result = report_read(store, request)
+        elif op == "report_plan":
+            result = store.report_plan(request["task"])
+        elif op == "report_submit":
+            result = store.submit(request)
+        elif op == "report_lookup":
+            result = store.report_lookup(request["request_id"])
+        elif op == "caps":
             result = caps(service)
         elif op == "list":
             result = store.listing(request)

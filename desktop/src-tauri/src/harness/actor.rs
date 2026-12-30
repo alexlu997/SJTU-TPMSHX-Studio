@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use tauri::{Manager, State};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::Mutex;
 
 const PENDING_SWEEP: &str = "请先批准或明确放弃当前扫描计划";
 const SWEEP_BUSY: &str = "当前报告正在执行参数扫描，请等待完成或先停止扫描";
@@ -27,17 +27,25 @@ struct ThreadUsage {
 
 #[derive(Default)]
 pub struct HarnessActor {
-    foreground: Mutex<()>,
-    previews: ExportPreviews,
-    threads: Mutex<Gate>,
-    sweeps: Mutex<SweepGate>,
-    asset_reads: tokio::sync::RwLock<()>,
-    pending_figure: Mutex<Option<PendingFigure>>,
-    current: std::sync::Mutex<Option<(String, Abort)>>,
+    registry: std::sync::Mutex<HashMap<(std::path::PathBuf, String), Arc<ThreadActor>>>,
+    current: std::sync::Mutex<HashMap<(String, u32), (String, Abort)>>,
     profiles: Mutex<()>,
     memory: Mutex<()>,
-    picked: Mutex<Option<(String, String, u32, Vec<Reference>)>>,
     usage: std::sync::Mutex<HashMap<String, ThreadUsage>>,
+}
+#[derive(Default)]
+struct ThreadActor {
+    // The turn owns only this thread's ephemeral proposals. No file remains open across RPC.
+    turn: Mutex<Gate>,
+    sweeps: Mutex<SweepGate>,
+    previews: ExportPreviews,
+    picked: Mutex<Option<(String, String, u32, Vec<Reference>)>>,
+    pending_figure: Mutex<Option<PendingFigure>>,
+}
+impl ThreadActor {
+    fn command(&self) -> Reply<tokio::sync::MutexGuard<'_, Gate>> {
+        self.turn.try_lock().map_err(|_| BUSY.into())
+    }
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -66,11 +74,13 @@ pub async fn report_threads(
     session: State<'_, Session>,
     actor: State<'_, HarnessActor>,
 ) -> Reply<Value> {
-    let (_slot, mut gate) = actor.command().await?;
     let root = paths().v1.join("threads");
     let mut worker = session.current(generation).await?;
     let row = match action {
-        ThreadAction::List => return worker.thread_list().await,
+        ThreadAction::List => {
+            journal::scan_fence(&root);
+            return worker.thread_list().await;
+        }
         ThreadAction::Create => journal::create(&root)?,
         ThreadAction::Open { id, expected_hash } => {
             let hash = worker.thread_hash(&id, expected_hash.as_deref()).await?;
@@ -87,9 +97,13 @@ pub async fn report_threads(
             if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
                 return Err(SWEEP_BUSY.into());
             }
-            actor.pending_figure.lock().await.take();
+            let thread = actor.thread(&id)?;
+            let mut gate = thread.command()?;
+            thread.pending_figure.lock().await.take();
+            thread.picked.lock().await.take();
+            gate.study.forget(&id);
             gate.forget(&id);
-            actor.sweeps.lock().await.forget(&id);
+            thread.sweeps.lock().await.forget(&id);
             if hidden {
                 actor.usage.recover_lock().remove(&id);
             }
@@ -99,12 +113,16 @@ pub async fn report_threads(
             if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
                 return Err(SWEEP_BUSY.into());
             }
-            actor.pending_figure.lock().await.take();
+            let thread = actor.thread(&id)?;
+            let mut gate = thread.command()?;
+            thread.pending_figure.lock().await.take();
+            thread.picked.lock().await.take();
+            gate.study.forget(&id);
             gate.forget(&id);
-            actor.sweeps.lock().await.forget(&id);
+            thread.sweeps.lock().await.forget(&id);
             actor.usage.recover_lock().remove(&id);
             drop(worker);
-            let _readers = actor.asset_reads.write().await;
+
             tauri::async_runtime::spawn_blocking(move || journal::clear(&root, &id, &hash))
                 .await
                 .map_err(|_| super::IO)??;
@@ -139,7 +157,7 @@ pub async fn report_profiles(
         .try_lock()
         .map_err(|_| "请先关闭当前对话框")?;
     let root = &paths().v1;
-    if !matches!(action, Setting::Read) && actor.current.recover_lock().is_some() {
+    if !matches!(action, Setting::Read) && !actor.current.recover_lock().is_empty() {
         return Err(BUSY.into());
     }
     let mut profiles = Settings::load(root)?;
@@ -208,7 +226,7 @@ pub async fn report_settings(
 ) -> Reply<Value> {
     let _guard = actor.profiles.try_lock().map_err(|_| BUSY)?;
     if !matches!(action, SettingsAction::Read | SettingsAction::NewId)
-        && actor.current.recover_lock().is_some()
+        && !actor.current.recover_lock().is_empty()
     {
         return Err(BUSY.into());
     }
@@ -229,31 +247,55 @@ pub async fn report_settings(
     .await
     .map_err(|_| super::IO)?
 }
-struct Slot<'a>(&'a HarnessActor, Abort);
+struct Slot<'a>(&'a HarnessActor, Abort, (String, u32));
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
         self.1.cancel();
-        self.0.current.recover_lock().take();
+        self.0.current.recover_lock().remove(&self.2);
     }
 }
 impl HarnessActor {
-    // Wait for a snapshot read. Reject a second user command before it can queue.
-    async fn command(&self) -> Reply<(MutexGuard<'_, ()>, MutexGuard<'_, Gate>)> {
-        let slot = self.foreground.try_lock().map_err(|_| BUSY)?;
-        Ok((slot, self.threads.lock().await))
+    fn thread(&self, id: &str) -> Reply<Arc<ThreadActor>> {
+        if !super::valid_id(id) {
+            return Err(super::IO.into());
+        }
+        let mut entries = self.registry.recover_lock();
+        Ok(entries
+            .entry((paths().v1.clone(), id.into()))
+            .or_default()
+            .clone())
     }
-
     fn begin(&self, id: String) -> Reply<Slot<'_>> {
-        if !super::valid_id(&id) {
+        self.stream("", 0, id)
+    }
+    fn stream(&self, thread: &str, generation: u32, id: String) -> Reply<Slot<'_>> {
+        if !super::valid_id(&id) || (!thread.is_empty() && !super::valid_id(thread)) {
             return Err("请求编号无效".into());
         }
         let mut current = self.current.recover_lock();
-        if current.is_some() {
+        let key = (thread.to_owned(), generation);
+        if current.len() >= 2
+            || current.contains_key(&key)
+            || current.values().any(|(rid, _)| *rid == id)
+        {
             return Err(BUSY.into());
         }
         let abort = Abort::new();
-        *current = Some((id, abort.clone()));
-        Ok(Slot(self, abort))
+        current.insert(key.clone(), (id, abort.clone()));
+        Ok(Slot(self, abort, key))
+    }
+    fn abort(&self, thread: &str, generation: u32, request: &str) -> bool {
+        if let Some((id, abort)) = self
+            .current
+            .recover_lock()
+            .get(&(thread.into(), generation))
+        {
+            if id == request {
+                abort.cancel();
+                return true;
+            }
+        }
+        false
     }
     async fn credentials(&self, id: &str) -> Reply<(Entry, vault::Secret)> {
         let _guard = self.profiles.try_lock().map_err(|_| BUSY)?;
@@ -265,14 +307,17 @@ impl HarnessActor {
     }
 }
 #[tauri::command]
-pub fn report_abort(request_id: String, actor: State<'_, HarnessActor>) -> bool {
-    if let Some((id, abort)) = &*actor.current.recover_lock() {
-        if *id == request_id {
-            abort.cancel();
-            return true;
-        }
-    }
-    false
+pub fn report_abort(
+    request_id: String,
+    id: Option<String>,
+    generation: Option<u32>,
+    actor: State<'_, HarnessActor>,
+) -> bool {
+    actor.abort(
+        id.as_deref().unwrap_or_default(),
+        generation.unwrap_or_default(),
+        &request_id,
+    )
 }
 #[tauri::command]
 pub async fn fetch_models(
@@ -299,6 +344,10 @@ pub struct Message {
     text: String,
     #[serde(default)]
     references: Vec<Reference>,
+    #[serde(default)]
+    selected_studies: Vec<Value>,
+    #[serde(default)]
+    selected_picks: Vec<Value>,
     #[serde(default)]
     direct: bool,
 }
@@ -359,6 +408,8 @@ impl Turn<'_> {
                 return Err(PENDING_SWEEP.into());
             }
         }
+        super::study_tools::validate_scope(&msg.selected_studies, &msg.selected_picks)?;
+        gate.study.forget(&row.id);
         let prior = gate.peek(row, self.generation).cloned();
         gate.forget(&row.id);
 
@@ -407,12 +458,37 @@ impl Turn<'_> {
             Kind::User,
             json!({"text":msg.text,"references":msg.references}),
         )?;
-        let prompt = context::build(
+        if !msg.selected_picks.is_empty() {
+            let mut worker = self.session.current(self.generation).await?;
+            for r in &msg.selected_picks {
+                let facts = super::study_report::read(&mut worker, r).await?;
+                self.abort.check()?;
+                super::study_report::require(crate::study::generation_ok(
+                    self.session,
+                    self.generation,
+                ))?;
+                super::study_report::record(
+                    self.root,
+                    row,
+                    "promotion",
+                    vec![facts["column"].clone()],
+                    None,
+                )?;
+            }
+        }
+        let mut prompt = context::build(
             row,
             &msg.references,
             prior.as_ref(),
             loaded_memory.snapshot.as_ref(),
         )?;
+        if !msg.selected_studies.is_empty() || !msg.selected_picks.is_empty() {
+            let scope = json!({"selected_studies":(1..=msg.selected_studies.len()).map(|i|format!("study{i}")).collect::<Vec<_>>(),
+                "selected_picks":msg.selected_picks.iter().enumerate().map(|(i,p)|json!({"alias":format!("pick{}",i+1),"grid":p["pick"]["grid"],"variant":p["pick"]["variant"],"row":p["pick"]["key"]["index"]})).collect::<Vec<_>>()});
+            prompt.instructions.push_str(&format!("\n本轮研究授权 {scope}。研究指标用 [[fact:s序号c列号:指标]]，几何核查用 [[fact:q序号:指标]]，只使用工具或台账授予的别名。筛选仅作初筛，禁止跨组排名。仅处理明确的研究提案，格式为快速选型 study1、参数化优化 study1、连续优化 study1、精网格复核 pick1、离线预览 pick1，后接完整赋值，如 初始点=4、精网格=24×12×12、采样=12×12×12、工况1 A侧入口温度=350 K。所有提案由用户人工确认。"));
+            prompt.estimated_tokens =
+                compaction::estimate_tokens(&prompt.instructions, &prompt.messages);
+        }
         if prompt.estimated_tokens >= compaction::AUTO_COMPACT_TOKENS {
             return Err("上下文仍过长，请先手动整理或新建会话".into());
         }
@@ -549,6 +625,56 @@ impl Turn<'_> {
             }
             let mut w = self.session.current(self.generation).await?;
             self.abort.check()?;
+            if super::study_tools::is_study(&call.name) {
+                use super::study_tools::ResultData;
+                let outcome = super::study_tools::execute(
+                    &mut w,
+                    call,
+                    row,
+                    &msg.text,
+                    &msg.selected_studies,
+                    &msg.selected_picks,
+                )
+                .await
+                .inspect_err(|_| step.denied())?;
+                drop(w);
+                self.abort.check()?;
+                super::study_report::require(crate::study::generation_ok(
+                    self.session,
+                    self.generation,
+                ))?;
+                journal::record(self.root, row, Kind::Tool, json!({"name":call.name}))?;
+                let result = match outcome {
+                    ResultData::Summary(data) => data,
+                    ResultData::Evidence(cols, q) => {
+                        let set = super::study_report::record(self.root, row, &call.name, cols, q)?;
+                        let names = claims.grant_study(&set);
+                        super::study_tools::projection(&set, names)
+                    }
+                    ResultData::Proposal(p) => {
+                        journal::record(self.root, row, Kind::StudyProposal, p.clone())?;
+                        step.pending();
+                        return gate.study.offer(
+                            row,
+                            self.generation,
+                            p,
+                            json!([msg.selected_studies, msg.selected_picks]),
+                        );
+                    }
+                };
+                answer.follow(&mut input, &self.entry.service, &result)?;
+                step.ok();
+                continue;
+            }
+            if (!msg.selected_studies.is_empty() || !msg.selected_picks.is_empty())
+                && matches!(
+                    call.name.as_str(),
+                    "submit_run" | "propose_case" | "propose_sweep" | "resume_run"
+                )
+            {
+                step.denied();
+                return Err(policy::DENIED.into());
+            }
             let outcome = tools::execute(&mut w, call, &msg.text, &msg.references, prior.as_ref())
                 .await
                 .inspect_err(|_| step.denied())?;
@@ -697,11 +823,12 @@ pub async fn report_send(
     generation: u32,
     message: Message,
 ) -> Reply<Value> {
-    let (_slot, mut gate) = actor.command().await?;
+    let thread = actor.thread(&message.id)?;
+    let mut gate = thread.command()?;
     if session.sweep.recover_lock().active_thread() == Some(message.id.as_str()) {
         return Err(SWEEP_BUSY.into());
     }
-    let slot = actor.begin(message.request_id.clone())?;
+    let slot = actor.stream(&message.id, generation, message.request_id.clone())?;
     drop(session.current(generation).await?);
     let (entry, key) = actor.credentials(&message.provider_id).await?;
     let root = paths().v1.join("threads");
@@ -738,7 +865,7 @@ pub async fn report_send(
         .run_tracked(
             &mut row,
             &mut gate,
-            Some(&actor.sweeps),
+            Some(&thread.sweeps),
             &message,
             prior_prompt,
             Some(&actor.usage),
@@ -772,7 +899,8 @@ pub async fn report_edit(
     proposal_hash: String,
     changes: Vec<Change>,
 ) -> Reply<Value> {
-    let (_slot, mut gate) = actor.command().await?;
+    let thread = actor.thread(&id)?;
+    let mut gate = thread.command()?;
     if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
         return Err(SWEEP_BUSY.into());
     }
@@ -822,7 +950,8 @@ pub async fn report_approve(
     proposal_hash: String,
     token: String,
 ) -> Reply<Value> {
-    let (_slot, mut gate) = actor.command().await?;
+    let thread = actor.thread(&id)?;
+    let mut gate = thread.command()?;
     let root = paths().v1.join("threads");
     approve_single(
         &session,
@@ -1096,7 +1225,7 @@ async fn run_sweep_background(
         }
 
         // Step 1-3 combined in one short critical section (canonical lock order:
-        // actor.threads -> session.worker -> session.sweep, NEVER held while polling/sleeping):
+        // thread turn -> short journal access or session.sweep, NEVER held while polling/sleeping):
         //   1) prepare_sweep_point (re-preview + discard stale draft)
         //   2) read-only journal::open_latest + verify_approved_point
         //   3) atomically check stop/freeze AFTER all read checks and enter explicit `submitting` state
@@ -1108,7 +1237,8 @@ async fn run_sweep_background(
             if wait_if_frozen(&session).await {
                 break SubmitStep::Stopped;
             }
-            let _gate = actor.threads.lock().await;
+            let thread = actor.thread(&thread_id).expect("verified sweep thread");
+            let _gate = thread.turn.lock().await;
             let mut w = match session.current(generation).await {
                 Ok(w) => w,
                 Err(e) => break SubmitStep::Failed(e),
@@ -1559,7 +1689,8 @@ async fn run_sweep_background(
                 };
                 let seal_res = match facts_res {
                     Ok(facts_val) => {
-                        let _gate = actor.threads.lock().await;
+                        let thread = actor.thread(&thread_id).expect("verified sweep thread");
+                        let _gate = thread.turn.lock().await;
                         match journal::open_latest(&root, &thread_id) {
                             Ok(mut row) => {
                                 if let Err(e) = sweep::verify_approved_point(
@@ -1683,7 +1814,8 @@ pub async fn report_sweep_approve(
     selected_indices: Vec<usize>,
     failure_policy: String,
 ) -> Reply<Value> {
-    let (_slot, _gate) = actor.command().await?;
+    let thread = actor.thread(&id)?;
+    let _gate = thread.command()?;
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
     // Atomically verify idle worker and claim Session SweepLease under the worker lock so no
@@ -1699,7 +1831,7 @@ pub async fn report_sweep_approve(
         if session.sweep.recover_lock().occupied() {
             return Err("当前已有正在进行的参数扫描，请先等待完成或停止扫描".into());
         }
-        let parent = actor
+        let parent = thread
             .sweeps
             .lock()
             .await
@@ -1710,7 +1842,7 @@ pub async fn report_sweep_approve(
             sweep::history_base(&mut w, &parent).await?;
         }
         let frozen_compute = w.freeze_compute().await?;
-        let approved = actor.sweeps.lock().await.consume(
+        let approved = thread.sweeps.lock().await.consume(
             &row,
             generation,
             &sweep_id,
@@ -1758,7 +1890,7 @@ pub async fn report_sweep_stop(
     generation: u32,
     sweep_id: String,
 ) -> Reply<bool> {
-    // Bypass actor.foreground so stop always reaches the active sweep immediately,
+    // Bypass the thread turn so stop always reaches the active sweep immediately,
     // using the single absolute deadline latched in request_stop.
     let requested = session
         .sweep
@@ -1858,7 +1990,8 @@ pub async fn report_reconcile(
     hash: String,
     after_seq: Option<u64>,
 ) -> Reply<Value> {
-    let (_slot, _gate) = actor.command().await?;
+    let thread = actor.thread(&id)?;
+    let _gate = thread.command()?;
     let root = paths().v1.join("threads");
     if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
         let latest = journal::open_latest(&root, &id)?;
@@ -1867,7 +2000,10 @@ pub async fn report_reconcile(
     let mut row = current(&root, &id, &hash)?;
     let mut w = session.current(generation).await?;
     actor.pending_sweep(&row, generation).await?;
-    submission::reconcile(&mut w, &root, &mut row, after_seq.unwrap_or_default()).await
+    let after = after_seq.unwrap_or_default();
+    let mut out = submission::reconcile(&mut w, &root, &mut row, after).await?;
+    submission::study_reconcile(&mut w, &root, &mut row, after, &mut out).await?;
+    Ok(out)
 }
 pub(super) fn decorate_report_facts(mut run: Value) -> Value {
     let legacy = !run
@@ -1904,7 +2040,8 @@ pub async fn report_pick(
     hash: String,
     references: Vec<Reference>,
 ) -> Reply<()> {
-    let (_slot, gate) = actor.command().await?;
+    let thread = actor.thread(&id)?;
+    let gate = thread.command()?;
     let row = current(&paths().v1.join("threads"), &id, &hash)?;
     actor.pending_sweep(&row, generation).await?;
     if gate.peek(&row, generation).is_some() {
@@ -1912,7 +2049,7 @@ pub async fn report_pick(
     }
     document::check_refs(&references, 2)?;
     drop(session.current(generation).await?);
-    *actor.picked.lock().await = Some((id, hash, generation, references));
+    *thread.picked.lock().await = Some((id, hash, generation, references));
     Ok(())
 }
 #[tauri::command]
@@ -1924,7 +2061,8 @@ pub async fn report_compare(
     hash: String,
     references: Vec<Reference>,
 ) -> Reply<Value> {
-    let (_slot, gate) = actor.command().await?;
+    let thread = actor.thread(&id)?;
+    let gate = thread.command()?;
     if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
         return Err(SWEEP_BUSY.into());
     }
@@ -1935,7 +2073,7 @@ pub async fn report_compare(
         return Err("请先处理当前提案".into());
     }
     document::check_refs(&references, 2)?;
-    let selection = actor.picked.lock().await.take();
+    let selection = thread.picked.lock().await.take();
     if selection != Some((id, hash, generation, references.clone())) {
         return Err(facts::INVALID.into());
     }
@@ -1953,7 +2091,8 @@ pub async fn report_seal(
     hash: String,
     reference: Reference,
 ) -> Reply<Value> {
-    let (_slot, gate) = actor.command().await?;
+    let thread = actor.thread(&id)?;
+    let gate = thread.command()?;
     if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
         return Err(SWEEP_BUSY.into());
     }
@@ -1997,11 +2136,11 @@ pub async fn report_verify(
     seq: u64,
     column: Option<usize>,
 ) -> Reply<Value> {
-    let row = {
-        let _gate = actor.threads.lock().await;
-        journal::access(&paths().v1.join("threads"), &id, &hash, None)?
-    };
+    let row = { journal::access(&paths().v1.join("threads"), &id, &hash, None)? };
     let set = actor.checked_set(&session, generation, &row, seq).await?;
+    if set["format"] != "FactSet/v1" {
+        return Ok(set);
+    }
     if let Some(i) = column {
         let run = set["runs"].get(i).ok_or(document::INVALID)?;
         let r = document::reference(run)?;
@@ -2047,8 +2186,9 @@ pub async fn report_prepare_figure(
         return Err(super::assets::BAD.into());
     }
     let root = paths().v1.join("threads");
+    let thread = actor.thread(&req.id)?;
+    let gate = thread.command()?;
     let row = {
-        let gate = actor.threads.lock().await;
         let row = current(&root, &req.id, &req.hash)?;
         actor.pending_sweep(&row, req.generation).await?;
         if gate.peek(&row, req.generation).is_some() {
@@ -2059,6 +2199,9 @@ pub async fn report_prepare_figure(
     let set = actor
         .checked_set(&session, req.generation, &row, req.seq)
         .await?;
+    if set["format"] != "FactSet/v1" {
+        return Err(super::assets::BAD.into());
+    }
     let raw = bytes.clone();
     let view = req.view.clone();
     let event = tauri::async_runtime::spawn_blocking(move || {
@@ -2066,7 +2209,7 @@ pub async fn report_prepare_figure(
     })
     .await
     .map_err(|_| super::IO)??;
-    let gate = actor.threads.lock().await;
+
     let row = current(&root, &req.id, &req.hash)?;
     actor.pending_sweep(&row, req.generation).await?;
     if gate.peek(&row, req.generation).is_some() {
@@ -2076,7 +2219,7 @@ pub async fn report_prepare_figure(
     let f = super::assets::parse(&row, &event)?;
     super::assets::install(&root, &req.id, &f, bytes)?;
     let ticket = crate::workspace::uuid()?;
-    *actor.pending_figure.lock().await = Some(PendingFigure {
+    *thread.pending_figure.lock().await = Some(PendingFigure {
         ticket: ticket.clone(),
         request: req,
         event,
@@ -2086,15 +2229,19 @@ pub async fn report_prepare_figure(
 
 #[tauri::command]
 pub async fn report_publish_figure(
+    id: String,
     generation: u32,
     ticket: String,
     session: State<'_, Session>,
     actor: State<'_, HarnessActor>,
 ) -> Reply<Value> {
-    let (_slot, gate) = actor.command().await?;
-    let mut pending = actor.pending_figure.lock().await;
-    let entry = pending
-        .take_if(|p| p.ticket == ticket && p.request.generation == generation)
+    let thread = actor.thread(&id)?;
+    let gate = thread.command()?;
+    let entry = thread
+        .pending_figure
+        .lock()
+        .await
+        .take_if(|p| p.ticket == ticket && p.request.generation == generation && p.request.id == id)
         .ok_or(journal::STALE)?;
     if session.sweep.recover_lock().active_thread() == Some(entry.request.id.as_str()) {
         return Err(SWEEP_BUSY.into());
@@ -2115,7 +2262,6 @@ pub async fn report_publish_figure(
 #[tauri::command]
 pub async fn report_read_figure(
     session: State<'_, Session>,
-    actor: State<'_, HarnessActor>,
     generation: u32,
     id: String,
     hash: String,
@@ -2123,8 +2269,7 @@ pub async fn report_read_figure(
 ) -> Reply<tauri::ipc::Response> {
     drop(session.current(generation).await?);
     let root = paths().v1.join("threads");
-    let guard = actor.threads.lock().await;
-    let _readers = actor.asset_reads.read().await;
+
     let f = {
         let row = current(&root, &id, &hash)?;
         let event = row
@@ -2134,11 +2279,12 @@ pub async fn report_read_figure(
             .ok_or(super::assets::BAD)?;
         super::assets::parse(&row, &journal::data(event)?)?
     };
-    drop(guard);
-    let bytes = tauri::async_runtime::spawn_blocking(move || super::assets::read(&root, &id, &f))
-        .await
-        .map_err(|_| super::IO)??;
-    drop(_readers);
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        journal::asset_read(&root, &id, || super::assets::read(&root, &id, &f))
+    })
+    .await
+    .map_err(|_| super::IO)??;
+
     drop(session.current(generation).await?);
     Ok(tauri::ipc::Response::new(bytes))
 }
@@ -2152,7 +2298,10 @@ impl HarnessActor {
         seq: u64,
     ) -> Reply<Value> {
         let set = document::lookup(row, seq)?;
-        if set["origin"] == "binding" && row.events.iter().any(|e| e.kind == Kind::Sweep) {
+        if set["format"] == "FactSet/v1"
+            && set["origin"] == "binding"
+            && row.events.iter().any(|e| e.kind == Kind::Sweep)
+        {
             let index = sweep_data::Index::read(row, row.seq)?;
             if let Some(key) = index.source_key(row, &set) {
                 let p = index.project(session, generation, &key).await?;
@@ -2168,7 +2317,14 @@ impl HarnessActor {
     }
 
     async fn pending_sweep(&self, row: &Summary, generation: u32) -> Reply<()> {
-        if self.sweeps.lock().await.peek(row, generation).is_some() {
+        if self
+            .thread(&row.id)?
+            .sweeps
+            .lock()
+            .await
+            .peek(row, generation)
+            .is_some()
+        {
             return Err(PENDING_SWEEP.into());
         }
         Ok(())
@@ -2180,7 +2336,7 @@ impl HarnessActor {
         key: &sweep_data::Key,
     ) -> Reply<Summary> {
         drop(session.current(generation).await?);
-        let _guard = self.threads.lock().await;
+
         let row = current(&paths().v1.join("threads"), &key.id, &key.hash)?;
         if key.through_seq == 0 || key.through_seq > row.seq {
             return Err(sweep_data::STALE.into());
@@ -2201,8 +2357,12 @@ impl HarnessActor {
         Ok(projected)
     }
 }
-fn stable(session: &Session) -> Reply<()> {
-    if session.sweep.recover_lock().occupied() {
+fn stable(session: &Session, generation: u32, id: &str) -> Reply<()> {
+    let lock = session.sweep.recover_lock();
+    if !crate::study::generation_ok(session, generation)
+        || lock.closing
+        || lock.active_thread() == Some(id)
+    {
         return Err(SWEEP_BUSY.into());
     }
     Ok(())
@@ -2228,11 +2388,12 @@ pub async fn report_sweep_discard(
     generation: u32,
     request: sweep_data::Data,
 ) -> Reply<()> {
-    let (_slot, _gate) = actor.command().await?;
-    drop(session.current(generation).await?);
     let key = request.key;
+    let thread = actor.thread(&key.id)?;
+    let _gate = thread.command()?;
+    drop(session.current(generation).await?);
     let row = current(&paths().v1.join("threads"), &key.id, &key.hash)?;
-    let mut sweeps = actor.sweeps.lock().await;
+    let mut sweeps = thread.sweeps.lock().await;
     if key.through_seq != row.seq {
         return Err(sweep_data::STALE.into());
     }
@@ -2247,8 +2408,7 @@ pub async fn report_sweep_inspect(
     generation: u32,
     request: sweep_data::Inspect,
 ) -> Reply<Value> {
-    let _slot = actor.foreground.try_lock().map_err(|_| BUSY)?;
-    stable(&session)?;
+    stable(&session, generation, &request.key.id)?;
     let p = actor.project(&session, generation, &request.key).await?;
     p.fresh(&request.view_digest)?;
     let run = p.sample(request.index)?;
@@ -2259,6 +2419,7 @@ pub async fn report_sweep_inspect(
         .open_bound(r.job_id, r.row_version, Some(run))
         .await?;
     actor.snapshot(&session, generation, &request.key).await?;
+    stable(&session, generation, &request.key.id)?;
     Ok(opened)
 }
 
@@ -2274,7 +2435,7 @@ pub async fn report_sweep_save(
         .dialog
         .try_lock()
         .map_err(|_| "请先关闭文件对话框")?;
-    stable(&session)?;
+    stable(&session, generation, &request.key.id)?;
     let first = actor.project(&session, generation, &request.key).await?;
     first.fresh(&request.view_digest)?;
     sweep_chart::selected(&first.view, &request.choice)?;
@@ -2282,8 +2443,7 @@ pub async fn report_sweep_save(
     let Some(path) = crate::save::choose(&window, true, kind).await? else {
         return Ok(Value::Null);
     };
-    let _slot = actor.foreground.try_lock().map_err(|_| BUSY)?;
-    stable(&session)?;
+    stable(&session, generation, &request.key.id)?;
     let p = actor.project(&session, generation, &request.key).await?;
     p.fresh(&request.view_digest)?;
     let (bytes, digest) = tauri::async_runtime::spawn_blocking(move || {
@@ -2308,9 +2468,10 @@ pub async fn report_sweep_analyze(
     generation: u32,
     request: sweep_data::Analyze,
 ) -> Reply<Value> {
-    let _slot = actor.foreground.try_lock().map_err(|_| BUSY)?;
-    stable(&session)?;
-    let slot = actor.begin(request.request_id.clone())?;
+    stable(&session, generation, &request.key.id)?;
+    let thread = actor.thread(&request.key.id)?;
+    let mut gate = thread.command()?;
+    let slot = actor.stream(&request.key.id, generation, request.request_id.clone())?;
     let root = paths().v1.join("threads");
     let (entry, key) = actor.credentials(&request.provider_id).await?;
     entry.service.check_turn_protocol()?;
@@ -2325,7 +2486,7 @@ pub async fn report_sweep_analyze(
     p.fresh(&request.view_digest)?;
     slot.1.check()?;
     let mut row = actor.snapshot(&session, generation, &request.key).await?;
-    let mut gate = actor.threads.lock().await;
+
     if gate.peek(&row, generation).is_some() {
         return Err("请先处理当前提案".into());
     }
@@ -2348,6 +2509,8 @@ pub async fn report_sweep_analyze(
         provider_id: request.provider_id,
         text,
         references: vec![],
+        selected_studies: vec![],
+        selected_picks: vec![],
         direct: false,
     };
     slot.1.check()?;
@@ -2449,26 +2612,25 @@ impl ExportPreviews {
 }
 
 async fn export_snapshot(
-    actor: &HarnessActor,
+    _actor: &HarnessActor,
     session: &Session,
     generation: u32,
     request: export::Options,
     stop: export::PreviewStop,
 ) -> Reply<export::Output> {
     drop(session.current(generation).await?);
-    stable(session)?;
+    stable(session, generation, &request.id)?;
     let root = paths().v1.join("threads");
     let row = {
-        let _gate = actor.threads.lock().await;
         stop.check()?;
         current(&root, &request.id, &request.hash)?
     };
     let (id, hash) = (row.id.clone(), row.hash.clone());
     let out = export::freeze(&root, row, request, session, generation, stop.clone()).await?;
     stop.check()?;
-    stable(session)?;
+    stable(session, generation, &id)?;
     drop(session.current(generation).await?);
-    let _gate = actor.threads.lock().await;
+
     stop.check()?;
     current(&root, &id, &hash)?;
     Ok(out)
@@ -2479,12 +2641,13 @@ async fn preview_export(
     generation: u32,
     request: export::Options,
 ) -> Reply<Value> {
+    let thread = actor.thread(&request.id)?;
     let preview = {
         // A delayed request from an old generation must not stop the new preview.
         let _worker = session.current(generation).await?;
-        actor.previews.request(generation, request)
+        thread.previews.request(generation, request)
     };
-    actor
+    thread
         .previews
         .run(&preview, |options, stop| async {
             Ok(export_snapshot(actor, session, generation, options, stop)
@@ -2515,12 +2678,11 @@ pub async fn report_export(
         .try_lock()
         .map_err(|_| "请先关闭文件对话框")?;
     drop(session.current(generation).await?);
-    stable(&session)?;
+    stable(&session, generation, &request.id)?;
     let kind = request.kind();
     let Some(path) = crate::save::choose(&window, true, kind).await? else {
         return Ok(Value::Null);
     };
-    let _slot = actor.foreground.try_lock().map_err(|_| BUSY)?;
     let mut out =
         export_snapshot(&actor, &session, generation, request, Default::default()).await?;
     out.ready()?;
@@ -2587,7 +2749,6 @@ pub async fn report_context_stats(
     provider_id: Option<String>,
     model: Option<String>,
 ) -> Reply<Value> {
-    let _gate = actor.threads.lock().await;
     let loaded_memory = {
         let _guard = actor.memory.lock().await;
         let v1 = paths().v1.clone();
@@ -2613,11 +2774,12 @@ pub async fn report_compact(
     provider_id: Option<String>,
     use_llm: Option<bool>,
 ) -> Reply<Value> {
-    let (_slot, gate) = actor.command().await?;
+    let thread = actor.thread(&id)?;
+    let gate = thread.command()?;
     if session.sweep.recover_lock().active_thread() == Some(id.as_str()) {
         return Err(SWEEP_BUSY.into());
     }
-    let slot = actor.begin(request_id)?;
+    let slot = actor.stream(&id, generation, request_id)?;
     drop(session.current(generation).await?);
     let root = paths().v1.join("threads");
     let mut row = current(&root, &id, &hash)?;
@@ -2716,7 +2878,7 @@ pub async fn report_memory_save(
     expected_digest: String,
 ) -> Reply<Value> {
     let _guard = actor.memory.lock().await;
-    if actor.current.recover_lock().is_some() {
+    if !actor.current.recover_lock().is_empty() {
         return Err(BUSY.into());
     }
     let v1 = paths().v1.clone();
@@ -2740,20 +2902,146 @@ pub async fn report_memory_reveal(actor: State<'_, HarnessActor>) -> Reply<()> {
 }
 
 #[tokio::test]
-async fn foreground_waits_for_a_snapshot_but_rejects_duplicate_commands() {
+async fn independent_turns_and_generation_bound_stop() {
     let actor = HarnessActor::default();
-    let read = actor.threads.lock().await;
-    let pending = actor.command();
-    tokio::pin!(pending);
-    tokio::select! {
-        biased;
-        _ = &mut pending => panic!("snapshot still owns the journal"),
-        _ = tokio::task::yield_now() => {},
+    let a = crate::workspace::uuid().unwrap();
+    let b = crate::workspace::uuid().unwrap();
+    let request = crate::workspace::uuid().unwrap();
+    let thread = actor.thread(&a).unwrap();
+    let held = thread.command().unwrap();
+    let slot = actor.stream(&a, 1, request.clone()).unwrap();
+    assert!(actor.thread(&a).unwrap().command().is_err());
+    assert!(actor.thread(&b).unwrap().command().is_ok());
+    assert!(!actor.abort(&b, 1, &request));
+    assert!(!actor.abort(&a, 2, &request));
+    assert!(slot.1.check().is_ok());
+    assert!(actor.abort(&a, 1, &request));
+    assert!(slot.1.check().is_err());
+    drop(held);
+    assert!(thread.command().is_ok());
+}
+
+#[tauri::command]
+pub async fn report_study_resolve(
+    session: State<'_, Session>,
+    generation: u32,
+    pick: Value,
+    expected: Option<Value>,
+) -> Reply<Value> {
+    use super::study_report as facts;
+    let mut w = session.current(generation).await?;
+    let doc = if let Some(r) = expected {
+        facts::require(r["pick"] == pick)?;
+        facts::read(&mut w, &r).await?
+    } else {
+        facts::rpc(&mut w, json!({"v":1,"op":"report_facts","pick":pick})).await?
+    };
+    facts::column(&doc["column"])?;
+    let reference = &doc["column"]["reference"];
+    facts::require(reference["pick"] == pick && crate::study::generation_ok(&session, generation))?;
+    Ok(reference.clone())
+}
+
+#[tauri::command]
+pub fn report_study_discard(
+    actor: State<'_, HarnessActor>,
+    id: String,
+    token: String,
+) -> Reply<()> {
+    let thread = actor.thread(&id)?;
+    let mut gate = thread.command()?;
+    gate.study.discard(&token);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn report_study_approve(
+    app: tauri::AppHandle,
+    session: State<'_, Session>,
+    actor: State<'_, HarnessActor>,
+    generation: u32,
+    id: String,
+    hash: String,
+    token: String,
+    study_proposal_hash: String,
+    selected_studies: Vec<Value>,
+    selected_picks: Vec<Value>,
+) -> Reply<Value> {
+    use super::{study_report as facts, study_tools};
+    let thread = actor.thread(&id)?;
+    let mut gate = thread.command()?;
+    let root = paths().v1.join("threads");
+    let mut row = current(&root, &id, &hash)?;
+    stable(&session, generation, &id)?;
+    let selection = json!([selected_studies, selected_picks]);
+    let pending = gate
+        .study
+        .peek(&row, generation, &token, &study_proposal_hash, &selection)?;
+    let p = &pending.proposal;
+    let mut w = session.current(generation).await?;
+    if !crate::study::try_complete_deferred_recovery(&session, &mut w).await?
+        || w.close_prompt().is_some()
+    {
+        return Err(BUSY.into());
     }
-    assert!(matches!(actor.command().await,Err(e) if e==BUSY));
-    drop(read);
-    let command = pending.await.unwrap();
-    assert!(matches!(actor.command().await,Err(e) if e==BUSY));
-    drop(command);
-    assert!(actor.command().await.is_ok());
+    for r in &selected_picks {
+        facts::read(&mut w, r).await?;
+    }
+    for r in &selected_studies {
+        let b = facts::rpc(&mut w, json!({"v":1,"op":"report_basis","ref":r})).await?;
+        facts::require(b["ref"] == *r)?;
+        if p["source_refs"][0] == *r {
+            let mut base = b["original"].clone();
+            if base["kind"] == "quick" {
+                base["based_on_sha256"] = Value::Null;
+            }
+            facts::require(facts::digest(&base)? == p["base_sha256"])?;
+        }
+    }
+    let task = study_tools::executable(&p["task"])?;
+    let info = study_tools::plan(&mut w, &task).await?;
+    facts::require(
+        [
+            "compute_sha256",
+            "resources_sha256",
+            "engine_sha256",
+            "task_sha256",
+        ]
+        .iter()
+        .all(|k| info[*k] == p[*k]),
+    )?;
+    let a = json!({"proposal_seq":row.seq,"request_id":pending.request,"automatic":false,
+        "study_proposal_hash":study_proposal_hash,"task_sha256":p["task_sha256"]});
+    let req = json!({"v":1,"op":"report_submit","request_id":pending.request,"task":task,
+        "compute_sha256":p["compute_sha256"],"origin":submission::study_origin(&row.id,&a)});
+    drop(w);
+    let lease = crate::study::reserve_report(&session, generation, &req, &row.id)?;
+    let commit = gate
+        .study
+        .consume(&row, generation, &token, &study_proposal_hash, &selection)
+        .and_then(|_| journal::record(&root, &mut row, Kind::StudyApproved, a));
+    if let Err(e) = commit {
+        crate::study::release_report(&session, &lease);
+        return Err(e);
+    }
+    let seq = row.seq;
+    let reply = crate::study::start_owned(app, generation, req.clone(), None, lease).await?;
+    let mut w = session.current(generation).await?;
+    let hit = facts::rpc(
+        &mut w,
+        json!({"v":1,"op":"report_lookup","request_id":req["request_id"]}),
+    )
+    .await?;
+    if hit["found"] != true {
+        return Err("未证实提交。请重新打开报告核对，系统不会自动重试。".into());
+    }
+    facts::require(
+        reply["ok"] == true
+            && hit["job"] == reply["data"]["job"]
+            && crate::study::generation_ok(&session, generation),
+    )?;
+    submission::study_receipt(&root, &mut row, seq, &hit)?;
+    Ok(
+        json!({"hash":row.hash,"study_job":hit["job"],"state":hit["state"],"settled":hit["settled"]}),
+    )
 }

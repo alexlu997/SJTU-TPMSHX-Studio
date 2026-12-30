@@ -16,6 +16,68 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+
+#[derive(Default)]
+struct JournalLocks {
+    journal_barrier: RwLock<()>,
+    threads: Mutex<HashMap<String, Weak<RwLock<()>>>>,
+}
+fn locks(root: &Path) -> Arc<JournalLocks> {
+    static WORKSPACES: OnceLock<Mutex<HashMap<PathBuf, Arc<JournalLocks>>>> = OnceLock::new();
+    WORKSPACES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(root.into())
+        .or_default()
+        .clone()
+}
+impl JournalLocks {
+    fn thread(&self, id: &str) -> Arc<RwLock<()>> {
+        let mut map = self.threads.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(lock) = map.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(RwLock::new(()));
+        map.insert(id.into(), Arc::downgrade(&lock));
+        lock
+    }
+}
+// The Worker takes the exclusive byte lock only inside its index scan. No Rust guard
+// crosses the RPC. Close the shared file to release it even after a failed append.
+fn mutation(root: &Path) -> Reply<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root.join(".journal.lock"))
+        .map_err(|_| IO)?;
+    if !f.metadata().map_err(|_| IO)?.is_file() {
+        return Err(IO.into());
+    }
+    f.lock_shared().map_err(|_| IO)?;
+    Ok(f)
+}
+pub fn scan_fence(root: &Path) {
+    let ws = locks(root);
+    drop(
+        ws.journal_barrier
+            .write()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
+}
+pub fn asset_read<T>(root: &Path, id: &str, read: impl FnOnce() -> Reply<T>) -> Reply<T> {
+    let ws = locks(root);
+    let lock = ws.thread(id);
+    let _guard = lock.read().map_err(|_| IO)?;
+    read()
+}
 const LOG: &str = "thread.jsonl";
 const LIMIT: usize = 16 * 1024 * 1024;
 const BAD: &str = "报告日志损坏或顺序异常，原件已保留";
@@ -38,10 +100,16 @@ fn schema_version(kind: Kind) -> u32 {
         Kind::Evidence | Kind::Figure => 2,
         Kind::Compaction => 3,
         Kind::Sweep => 4,
+        Kind::StudyEvidence
+        | Kind::QcEvidence
+        | Kind::StudyProposal
+        | Kind::StudyApproved
+        | Kind::StudyBinding
+        | Kind::CompactionV2 => 5,
         _ => 1,
     }
 }
-fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
+pub(super) fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
     if !bytes.ends_with(b"\n") {
         return Err(END.into());
     }
@@ -69,6 +137,10 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
             Some("compaction") => Some(3u64),
             Some("sweep") => Some(4u64),
             Some(
+                "study_evidence" | "qc_evidence" | "study_proposal" | "study_approved"
+                | "study_binding" | "compaction_v2",
+            ) => Some(5),
+            Some(
                 "created" | "hidden" | "restored" | "user" | "assistant" | "proposal" | "approved"
                 | "tool" | "binding" | "error" | "cancelled" | "title",
             ) => Some(1u64),
@@ -82,7 +154,13 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
         }
         let parsed: Record = serde_json::from_slice(line).map_err(|_| BAD)?;
         let e = &parsed.event;
-        if e.kind == Kind::Evidence {
+        if schema_version(e.kind) == 5 {
+            let payload = data(e)?;
+            super::study_report::validate(&row, e.kind, &payload)?;
+            if matches!(e.kind, Kind::StudyEvidence | Kind::QcEvidence) {
+                aliases.grant_study(&payload);
+            }
+        } else if e.kind == Kind::Evidence {
             let set = data(e)?;
             super::document::validate(id, e.seq, &set)?;
             for i in 0..set["runs"].as_array().ok_or(BAD)?.len() {
@@ -107,6 +185,12 @@ fn decode(id: &str, bytes: &[u8]) -> Reply<Summary> {
                     }
                 }
             }
+        }
+        if matches!(
+            e.kind,
+            Kind::Approved | Kind::Binding | Kind::Sweep | Kind::Evidence
+        ) {
+            super::study_report::check_legacy_collision(&row, e.kind, &data(e)?)?;
         }
         let legal = match e.kind {
             Kind::Created => row.seq == 0 && e.payload.is_none(),
@@ -175,7 +259,12 @@ fn append(
         return Err("单条报告记录过大".into());
     }
     bytes.push(b'\n');
-    if file.metadata().map_err(|_| IO)?.len() + bytes.len() as u64 > LIMIT as u64 {
+    let reserve = match kind {
+        Kind::StudyProposal => 4096,
+        Kind::StudyApproved => 2048,
+        _ => 0,
+    };
+    if file.metadata().map_err(|_| IO)?.len() + bytes.len() as u64 + reserve > LIMIT as u64 {
         return Err("报告日志已达上限".into());
     }
     file.write_all(&bytes)
@@ -194,6 +283,9 @@ fn read_row(file: &mut fs::File, id: &str) -> Reply<Summary> {
 }
 pub fn create(root: &Path) -> Reply<Summary> {
     let _parent = directory(root)?;
+    let ws = locks(root);
+    let _barrier = ws.journal_barrier.read().map_err(|_| IO)?;
+    let _mutation = mutation(root)?;
     let id = uuid()?;
     let folder = root.join(&id);
     fs::create_dir(&folder).map_err(|_| IO)?;
@@ -206,6 +298,10 @@ pub fn open_latest(root: &Path, id: &str) -> Reply<Summary> {
         return Err(IO.into());
     }
     let _parent = directory(root)?;
+    let ws = locks(root);
+    let _barrier = ws.journal_barrier.read().map_err(|_| IO)?;
+    let lock = ws.thread(id);
+    let _journal = lock.write().map_err(|_| IO)?;
     let pin = Pinned::new(root.join(id))?;
     let mut file = pin.journal().map_err(|_| IO)?;
     let row = read_row(&mut file, id)?;
@@ -219,6 +315,15 @@ pub fn access(root: &Path, id: &str, hash: &str, hidden: Option<bool>) -> Reply<
         return Err(IO.into());
     }
     let _parent = directory(root)?;
+    let ws = locks(root);
+    let _barrier = ws.journal_barrier.read().map_err(|_| IO)?;
+    let _mutation = if hidden.is_some() {
+        Some(mutation(root)?)
+    } else {
+        None
+    };
+    let lock = ws.thread(id);
+    let _journal = lock.write().map_err(|_| IO)?;
     let pin = Pinned::new(root.join(id))?;
     let mut file = pin.journal().map_err(|_| IO)?;
     let row = read_row(&mut file, id)?;
@@ -238,7 +343,21 @@ pub fn access(root: &Path, id: &str, hash: &str, hidden: Option<bool>) -> Reply<
 }
 pub fn clear(root: &Path, id: &str, hash: &str) -> Reply<()> {
     let _parent = directory(root)?;
-    access(root, id, hash, None)?;
+    let ws = locks(root);
+    let _barrier = ws.journal_barrier.read().map_err(|_| IO)?;
+    let _mutation = mutation(root)?;
+    let lock = ws.thread(id);
+    let _journal = lock.write().map_err(|_| IO)?;
+    if !valid_id(id) {
+        return Err(IO.into());
+    }
+    {
+        let pin = Pinned::new(root.join(id))?;
+        let mut file = pin.journal().map_err(|_| IO)?;
+        if read_row(&mut file, id)?.hash != hash {
+            return Err(STALE.into());
+        }
+    }
     let folder = root.join(id);
     {
         let _chain = crate::workspace::pin_chain(&folder)?;
@@ -308,11 +427,24 @@ pub fn record(root: &Path, row: &mut Summary, kind: Kind, value: Value) -> Reply
     let payload = value.to_string();
     crate::case_file::decode(payload.as_bytes()).map_err(|_| BAD)?;
     let _parent = directory(root)?;
+    let ws = locks(root);
+    let _barrier = ws.journal_barrier.read().map_err(|_| IO)?;
+    let _mutation = mutation(root)?;
+    let lock = ws.thread(&row.id);
+    let _journal = lock.write().map_err(|_| IO)?;
     let pin = Pinned::new(root.join(&row.id))?;
     let mut file = pin.journal().map_err(|_| IO)?;
     let last = read_row(&mut file, &row.id)?;
     if last.hash != row.hash || last.hidden {
         return Err(STALE.into());
+    }
+    if schema_version(kind) == 5 {
+        super::study_report::validate(&last, kind, &value)?;
+    } else if matches!(
+        kind,
+        Kind::Approved | Kind::Binding | Kind::Sweep | Kind::Evidence
+    ) {
+        super::study_report::check_legacy_collision(&last, kind, &value)?;
     }
     if kind == Kind::Sweep {
         super::sweep::validate_event(&last, &value)?;

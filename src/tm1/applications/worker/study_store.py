@@ -1004,6 +1004,60 @@ class StudyStore:
         self.results.put(rid, result)
         return result
 
+    def report_plan(self, task):
+        from tm1.preprocess.desktop_hx import resources_sha256
+        from .study_report_facts import seal
+
+        key = task.get("key") or task.get("source", {}).get("pick", {}).get("key")
+        original = task
+        if key:
+            ref = key["ref"]
+            view, a = self.view(ref["study_id"], ref["attempt_id"], ref["revision"], ref["evidence_sha256"])
+            if view["partial"] or view["ref"] != ref:
+                reject("not_ready")
+            detail = self._detail(view, key)
+            original = a["original"]
+            if task["kind"] == "preview" and not any(c["pick"] == task["source"]["pick"]
+                                                      and c["export"]["enabled"] for c in detail["choices"]):
+                reject("stale_source")
+        if "key" in task:
+            if a["software"] != self.software or not self._desktop_task(original):
+                reject("build_changed")
+            if not detail["verify"]["enabled"] or (task["kind"] == "fine" and (
+                    task["recommendation_revision"] != view["recommendation_revision"]
+                    or original["kind"] == "continuous" and not task["fine_grid"])):
+                reject("not_ready")
+            limit, meta = a["cpu_limit"], a["compute_meta"]
+            require_capacity(limit)
+        else:
+            cfg = original.get("base", {}).get("config") or dict(solver=dict(Nx=1, Ny=1, Nz=1))
+            limit, meta = freeze_compute(self.service, cfg, None, None)
+        if task.get("search", {}).get("method", "sobol") != "sobol" and not bo_enabled(self.software):
+            reject("missing_dependency")
+        return dict(compute_sha256=seal([limit, meta]), engine_sha256=seal(self.software),
+                    resources_sha256=resources_sha256(), threads=limit, task_sha256=seal(task))
+
+    def report_lookup(self, rid):
+        from .study_report_facts import seal
+
+        r = self.request(rid)
+        if not r or not r.get("origin"):
+            return dict(found=False)
+        # Preview helpers use a temporary folder. Keep their admission with the durable request.
+        a = r["report_admission"] if r["kind"] == "preview" else self.get(self.folder(r) / "accepted.json")
+        validate(a["origin"], "HarnessOrigin", "origin")
+        req = dict(v=1, op="report_submit", request_id=rid, origin=a["origin"], task=a["task"],
+                   compute_sha256=seal([a["cpu_limit"], a["compute_meta"]]))
+        if (a["intent"] != digest(dict(workspace=str(self.root), request=req))
+                or ("report_quality" in r and seal(r["report_quality"]) != r["report_quality_sha256"])):
+            reject("evidence_invalid")
+        if (any(a[k] != r[k] for k in ("origin", "job", "kind", "study_id", "attempt_id", "intent"))
+                or a["kind"] != a["task"]["kind"] or seal(a["task"]) != a["origin"]["task_sha256"]
+                or a["input_sha256"] != digest(a["task"]) or digest(a) != r["accepted_sha256"]):
+            reject("evidence_invalid")
+        return dict(found=True, **{k: r[k] for k in ("origin", "job", "kind", "study_id", "attempt_id",
+                                                     "state", "settled")}, quality=r.get("report_quality"))
+
     def submit(self, q, *, recovery=None):
         rid = q["request_id"]
         intent = digest(dict(workspace=str(self.root), request=q))
@@ -1137,6 +1191,12 @@ class StudyStore:
             error=None,
             progress=None,
         )
+        if "origin" in q:
+            from .study_report_facts import seal
+            if (q["op"] != "report_submit" or seal(task) != q["origin"]["task_sha256"]
+                    or q["compute_sha256"] != seal([limit, meta])):
+                reject("request_conflict")
+            r["origin"] = q["origin"]
         a = dict(
             r,
             task=task,
@@ -1152,6 +1212,10 @@ class StudyStore:
             input_sha256=digest(task),
             created_utc=now(),
         )
+        if "origin" in r:
+            r["accepted_sha256"] = digest(a)
+            if kind == "preview":
+                r["report_admission"] = a
         if ntop:
             r.update(mode=task["mode"], profile_id=task["profile_id"], accepted_sha256=digest(a),
                      ticket_sha256=digest(dict(task=task, ntop=private_info)),
@@ -1490,9 +1554,16 @@ class StudyStore:
                             result_sha256=stamp["result_sha256"],
                             metrics_sha256=stamp["metrics_sha256"], domain_mm=value["domain_mm"],
                             depth_source=value["depth_source"], phase_plan_sha256=value["phase_plan_sha256"],
+                            plan_sha256=value["plan_sha256"], sample=value["sample"],
                             counts=value["sample"]["counts"], qc_sha256=digest(value["qc"]), qc=value["qc"],
                             ports=value["ports"],
                         ))
+                        if "origin" in r:
+                            from .study_report_facts import qc_summary, seal
+                            ref = dict(kind="study", pick=source["pick"], **{k: stamp[k] for k in (
+                                "config_sha256", "result_id", "result_sha256", "metrics_sha256")})
+                            r["report_quality"] = qc_summary(json.loads(self.quality.entries[digest(source["pick"])]), ref)
+                            r["report_quality_sha256"] = seal(r["report_quality"])
                 if r["kind"] == "preview" and value.get("export_allowed", True):
                     self.previews[value["preview_token"]] = (
                         utc(value["expires_utc"]), value["plan_sha256"],

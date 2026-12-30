@@ -365,3 +365,20 @@
 .rp-sweep-h30-head select {height:28px;border:1px solid var(--border-panel);border-radius:var(--radius-control);padding:0 8px;background:var(--surface-input);color:var(--text-primary);font:inherit;cursor:pointer}
 .rp-sweep-h30-head small {color:var(--text-muted)}
 .rp-sweep-h30 .rp-sweep-table td {white-space:nowrap}
+
+.rp-study,.rp-study-picks {display:grid;gap:10px;min-width:0;overflow-wrap:anywhere}
+.report-shell .rp-study {padding:16px 18px;border:1px solid var(--line,#d7dfda);border-radius:12px;margin:12px 0}
+.report-shell .rp-study h3,.report-shell .rp-study p {margin:0;line-height:1.65}
+.report-shell .rp-study h3 {font-size:16px}
+.report-shell .rp-study small {color:var(--muted,#485768);font-size:12px}
+.report-shell .rp-study summary {cursor:pointer}
+.report-shell .rp-study dl {margin:10px 0}
+.report-shell .rp-study pre {padding:12px;background:color-mix(in srgb,currentColor 4%,transparent)}
+.rp-study pre {white-space:pre-wrap;max-height:240px;overflow:auto}
+.rp-study dl {display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;font-size:13px}
+.rp-study dl>div {padding:6px;background:color-mix(in srgb,currentColor 4%,transparent);border-radius:6px}
+.rp-study dl>[data-focus] {outline:2px solid var(--accent,#306d5a)}
+.rp-study dd {font-variant-numeric:tabular-nums;margin:4px 0 0}
+.rp-study-actions,.rp-study-picks>div {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rp-study-picks {padding:6px;font-size:12px}
+.rp-study-picks button {white-space:normal;text-align:left;height:auto}

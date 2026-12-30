@@ -960,3 +960,205 @@ impl<'a> Instruction<'a> {
         Ok(())
     }
 }
+
+pub const STUDY_FIELDS: &[&str] = &[
+    "fine_grid",
+    "counts",
+    "min_wall_mm",
+    "n_init",
+    "n_iter",
+    "q_batch",
+    "seed",
+    "method",
+    "topology",
+    "temperature",
+    "pressure",
+    "mass_flow",
+    "pressure_limit",
+    "Q_W",
+];
+
+/// Parse complete field assignments. A repeated number alone does not identify a side or condition.
+impl Instruction<'_> {
+    pub fn study(
+        text: &str,
+        label: &str,
+        alias: &str,
+        changes: &Value,
+        task: &mut Value,
+    ) -> Reply<Value> {
+        use serde_json::json;
+        let changes = changes.as_array().filter(|a| a.len() <= 12).ok_or(BAD)?;
+        let mut spans = Vec::new();
+        let mut covered = text.to_owned();
+        let mut seen = std::collections::HashSet::new();
+        for c in changes {
+            let obj = c.as_object().ok_or(BAD)?;
+            if obj
+                .keys()
+                .any(|k| !matches!(k.as_str(), "field" | "quote" | "condition" | "side"))
+            {
+                return Err(BAD.into());
+            }
+            let field = c["field"]
+                .as_str()
+                .filter(|k| STUDY_FIELDS.contains(k))
+                .ok_or(BAD)?;
+            let quote = c["quote"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 96 && s.trim() == *s)
+                .ok_or(BAD)?;
+            if text.matches(quote).count() != 1 {
+                return Err(BAD.into());
+            }
+            let start = text.find(quote).ok_or(BAD)?;
+            let end = start + quote.len();
+            let (name, raw) = quote.split_once(['=', '＝']).ok_or(BAD)?;
+            let raw = raw.trim();
+            let side = c["side"].as_str();
+            let condition = c["condition"].as_str();
+            let side_field = matches!(
+                field,
+                "temperature" | "pressure" | "mass_flow" | "pressure_limit"
+            );
+            let per = side_field || field == "Q_W";
+            if (!c["side"].is_null() && side.is_none())
+                || (!c["condition"].is_null() && condition.is_none())
+                || side_field != side.is_some()
+                || side.is_some_and(|s| !matches!(s, "A" | "B"))
+                || per != condition.is_some()
+                || !seen.insert((field, condition, side))
+            {
+                return Err(BAD.into());
+            }
+            let mut prefix = condition.map(|s| format!("工况{s} ")).unwrap_or_default();
+            if let Some(s) = side {
+                prefix.push_str(&format!("{s}侧"));
+            }
+            let title = match field {
+                "fine_grid" => "精网格",
+                "counts" => "采样",
+                "min_wall_mm" => "最小壁厚",
+                "n_init" => "初始点",
+                "n_iter" => "迭代次数",
+                "q_batch" => "批量",
+                "seed" => "种子",
+                "method" => "方法",
+                "topology" => "拓扑",
+                "temperature" => "入口温度",
+                "pressure" => "入口压力",
+                "mass_flow" => "质量流量",
+                "pressure_limit" => "压降上限",
+                "Q_W" => "换热量",
+                _ => return Err(BAD.into()),
+            };
+            if name.trim() != format!("{prefix}{title}")
+                && name.trim() != format!("{prefix}{field}")
+            {
+                return Err(BAD.into());
+            }
+            let (value, unit) = match field {
+                "fine_grid" | "counts" => {
+                    let grid = raw
+                        .split(['x', '×', 'X'])
+                        .map(|n| n.trim().parse::<u32>().map_err(|_| BAD))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if grid.len() != 3 || grid.contains(&0) {
+                        return Err(BAD.into());
+                    }
+                    (json!(grid), "cells")
+                }
+                "method" if matches!(raw, "sobol" | "qlognei" | "qlognehvi") => (json!(raw), "1"),
+                "topology" if matches!(raw, "Diamond" | "Gyroid") => (json!(raw), "1"),
+                "n_init" | "n_iter" | "q_batch" | "seed" => {
+                    (json!(raw.parse::<u32>().map_err(|_| BAD)?), "1")
+                }
+                _ => {
+                    let (n, u) = super::proposal::units(raw)?;
+                    let (n, u) = match (field, u) {
+                        ("min_wall_mm", "mm") => (n, "mm"),
+                        ("temperature", "K") => (n, "K"),
+                        ("temperature", "℃" | "°C") => (n + 273.15, "K"),
+                        ("pressure", "Pa") => (n, "Pa"),
+                        ("pressure", "kPa") => (n * 1e3, "Pa"),
+                        ("pressure", "MPa") => (n * 1e6, "Pa"),
+                        ("mass_flow", "kg/s") => (n, "kg/s"),
+                        ("Q_W", "W") => (n, "W"),
+                        ("pressure_limit", "%") => (n / 100.0, "1"),
+                        _ => return Err(BAD.into()),
+                    };
+                    if !n.is_finite() || n <= 0. {
+                        return Err(BAD.into());
+                    }
+                    (json!(n), u)
+                }
+            };
+            let kind = task["kind"].as_str().ok_or(BAD)?.to_string();
+            match (kind.as_str(), field) {
+                ("fine" | "quick_verify", "fine_grid") => task[field] = value.clone(),
+                ("preview", "counts" | "min_wall_mm") => task["sample"][field] = value.clone(),
+                (
+                    "parametric" | "continuous",
+                    "n_init" | "n_iter" | "q_batch" | "seed" | "method",
+                ) => task["search"][field] = value.clone(),
+                ("parametric" | "continuous", "topology") => task[field] = value.clone(),
+                ("quick", _) if per => {
+                    let row = task["cases"]
+                        .as_array_mut()
+                        .ok_or(BAD)?
+                        .iter_mut()
+                        .find(|r| r["case"].to_string() == condition.unwrap())
+                        .ok_or(BAD)?;
+                    let s = if side == Some("A") { "hot" } else { "cold" };
+                    let k = match field {
+                        "Q_W" if row["dT_hot_K"].is_null() => "Q_W".into(),
+                        "pressure_limit" => format!("dP_{s}_limit_frac"),
+                        "mass_flow" => format!("mdot_{s}_kg_s"),
+                        "temperature" => format!("T_in_{s}_K"),
+                        "pressure" => format!("P_in_{s}_Pa"),
+                        _ => return Err(BAD.into()),
+                    };
+                    row[k] = value.clone();
+                }
+                ("parametric" | "continuous", _) if side_field => {
+                    let row = task["conditions"]
+                        .as_array_mut()
+                        .ok_or(BAD)?
+                        .iter_mut()
+                        .find(|r| r["condition_id"] == condition.unwrap())
+                        .ok_or(BAD)?;
+                    let s = side.unwrap();
+                    let k = match field {
+                        "mass_flow" => format!("mass_flow_{s}_kg_s"),
+                        "temperature" => format!("T_in_{s}_K"),
+                        "pressure" => format!("P_in_{s}_Pa"),
+                        _ => return Err(BAD.into()),
+                    };
+                    row[k] = value.clone();
+                }
+                _ => return Err(BAD.into()),
+            }
+            covered = covered.replacen(quote, "", 1);
+            spans.push(
+                json!({"field":field,"quote":quote,"condition":condition,"side":side,
+                "start":start,"end":end,"value":value,"unit":unit}),
+            );
+        }
+        // Reject unstated changes, ambiguous free text and negated commands.
+        let clean = covered
+            .trim()
+            .trim_start_matches("请")
+            .trim()
+            .trim_start_matches("提议")
+            .trim();
+        let rest = clean.strip_prefix(label).ok_or(BAD)?.trim();
+        let rest = rest.strip_prefix(alias).ok_or(BAD)?;
+        if !rest
+            .chars()
+            .all(|c| c.is_whitespace() || "，,；;。:：".contains(c))
+        {
+            return Err(BAD.into());
+        }
+        Ok(json!(spans))
+    }
+}

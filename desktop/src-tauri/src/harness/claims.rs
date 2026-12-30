@@ -35,11 +35,33 @@ pub fn metric(run: &Value, key: &str) -> Option<Value> {
     let n = run["inlets"][&key[key.len() - 1..]][field].as_f64()?;
     Some(json!({"value":n,"unit":unit,"status":"available"}))
 }
+pub fn study_column(set: &Value, i: usize) -> Option<(&Value, String)> {
+    let seq = set["seq"].as_u64()?;
+    match set["format"].as_str()? {
+        "StudyFactSet/v1" => Some((set["columns"].get(i)?, format!("s{seq}c{}", i + 1))),
+        "QcFactSet/v1" if i == 0 => Some((set, format!("q{seq}"))),
+        _ => None,
+    }
+}
+pub fn study_metric(set: &Value, i: usize, key: &str) -> Option<Value> {
+    let (c, _) = study_column(set, i)?;
+    let unit = super::study_report::metric_unit(
+        key,
+        c["dimension"].as_u64().unwrap_or_default(),
+        c["grid"] == "screening",
+        set["format"] == "QcFactSet/v1",
+    )?;
+    let m = &c["metrics"][key];
+    value(m)?;
+    (m["unit"] == unit).then(|| m.clone())
+}
 impl Claims {
     pub fn from_thread(row: &Summary) -> Reply<Self> {
         let mut claims = Self::default();
         for event in &row.events {
-            if event.kind == Kind::Evidence {
+            if matches!(event.kind, Kind::StudyEvidence | Kind::QcEvidence) {
+                claims.grant_study(&journal::data(event)?);
+            } else if event.kind == Kind::Evidence {
                 let set = journal::data(event)?;
                 let len = set["runs"].as_array().map_or(0, Vec::len);
                 for i in 0..len {
@@ -65,6 +87,29 @@ impl Claims {
             }
         }
         alias
+    }
+    pub fn grant_study(&mut self, set: &Value) -> Vec<String> {
+        let mut names = Vec::new();
+        let n = set["columns"].as_array().map_or(1, Vec::len);
+        for i in 0..n {
+            let Some((column, alias)) = study_column(set, i) else {
+                continue;
+            };
+            for key in column["metrics"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.keys())
+            {
+                if study_metric(set, i, key).is_some() {
+                    self.0.insert(
+                        format!("{alias}:{key}"),
+                        json!({"seq":set["seq"],"fact_set_id":set["id"],"column":i,"metric":key}),
+                    );
+                }
+            }
+            names.push(alias);
+        }
+        names
     }
     pub fn contains(&self, r: &Value) -> bool {
         self.0.values().any(|v| v == r)
