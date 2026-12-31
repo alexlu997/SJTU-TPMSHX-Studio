@@ -39,19 +39,16 @@ def _file(path):
     return dict(name=path.name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
 
 
-# Frozen at 5fe2ce80 on Windows x64. Each pair covers the entire preview
-# and the ordered (name, byte count, SHA-256) records of all 14 or 15 files.
-_GOLDEN = [
-    ({}, "8b14410e832859116438b8e088f22e7690fc7f2c25a637dfceb57ea6b5f04b5c",
-     "5d18a405c0d1759019e5fd3fa38297cafe40ebb7119c6b3462b51b9a8b323c75"),
-    (dict(dim=2), "3db2ef47eb81e370c9f83efc3b21ac454789b950a9510b264347ffd366873734",
-     "b9feb57bc4c0cf2432af276e13354f625e6d4f2a17121049526f91080090f4ac"),
-    (dict(topology="Diamond"), "c57242e7b52159c409aaa5fa1e853c4743235e7d3a4f6932d9b1d4024b19cc16",
-     "09890856819479ec55818e720731b35842d2906b6f49927f7d64def1837ee203"),
-    (dict(varied=True), "95059bef8c0a76f92473b551d4405f3c0fd8e747b97e61c501e6e03bdf11c526",
-     "a027ae285873ddc349d03a0f96c941a5fb30bb22361fa048c6dfeb8acddb7796"),
-    (dict(implicit=[97] * 3), "9d9ebdc0328909f643c7b0234f1b5628229eef434a1945f733730a5d317acdb6",
-     "639511e20b6829bae7623cfc4c7851f70be7be702bcdfcd6a9775a3b24e7ec7e"),
+# Deterministic structural and physical invariants frozen at 5fe2ce80.
+# Raw SHA-256 hashes of unrounded float JSON/CSV vary by 1 ULP across OpenBLAS
+# CPU microarchitectures (e.g. AVX2/ZEN vs AVX-512/SKYLAKEX), while desktop vs
+# shared phase_bundle parity must remain strictly byte-identical on every host.
+_CASES = [
+    ({}, 14, 8, True, 0.6, 0.2101513864853506),
+    (dict(dim=2), 14, 8, True, 0.4, 0.1401009138947069),
+    (dict(topology="Diamond"), 14, 8, True, 0.6, 0.27398778807117335),
+    (dict(varied=True), 14, 729, True, 0.5609208698607339, 0.21846067229612223),
+    (dict(implicit=[97] * 3), 15, 8, True, 0.6, 0.2101513864853506),
 ]
 
 
@@ -74,9 +71,12 @@ def _inputs(args):
 
 
 @pytest.mark.parametrize("desktop_workers", [1, 2])
-@pytest.mark.parametrize("options,preview_hash,files_hash", _GOLDEN,
+@pytest.mark.parametrize("options,file_count,point_count,export_allowed,min_clearance_mm,max_curvature_ratio", _CASES,
                          ids=["uniform", "extruded", "diamond", "graded", "implicit"])
-def test_fixed_utc_desktop_and_core(tmp_path, monkeypatch, desktop_workers, options, preview_hash, files_hash):
+def test_fixed_utc_desktop_and_core(
+    tmp_path, monkeypatch, desktop_workers, options, file_count, point_count,
+    export_allowed, min_clearance_mm, max_curvature_ratio,
+):
     args = _phase_source(tmp_path, **options)
     inputs = _inputs(args)
     original_stamp = deepcopy(inputs["stamp"])
@@ -98,22 +98,18 @@ def test_fixed_utc_desktop_and_core(tmp_path, monkeypatch, desktop_workers, opti
     files = receipt["files"]
     assert other == dict(receipt, provenance_sha256=files[-1]["sha256"])
     names = phase.V2_IMPLICIT_NAMES if "implicit" in options else phase.V2_NAMES
+    assert len(files) == file_count and [f["name"] for f in files] == list(names)
     assert files == [_file(first / name) for name in names]
     assert new.mapping["content_sha256"] == _digest(files[:-2])
     for name in names:
         assert (first / name).read_bytes() == (second / name).read_bytes()
-    if sys.platform == "win32":
-        # OpenBLAS changes the last digits of graded formula probes. Both
-        # reference pairs come from the unmodified desktop exporter.
-        actual = (_digest(new.preview), _digest(files))
-        if options.get("varied") and os.environ.get("OPENBLAS_NUM_THREADS") != "1":
-            assert actual in {
-                (preview_hash, files_hash),
-                ("5611d477b2c4257da52d611c047a15582e0ecb9d73d9f3654fd77765d6e3b6fe",
-                 "8a25a4b8c8a9a05ea0ecd8be6444a6edf2651025dcab804069e0526446f8e618"),
-            }
-        else:
-            assert actual == (preview_hash, files_hash)
+    assert new.preview["point_count"] == point_count
+    assert new.preview["export_allowed"] is export_allowed
+    wall = new.preview["qc"]["wall"]
+    assert wall["certified"] is True
+    assert new.preview["qc"]["continuous_topology"]["certified"] is True
+    assert wall["min_clearance_mm"] == pytest.approx(min_clearance_mm, rel=0.0, abs=1e-11)
+    assert wall["max_curvature_ratio"] == pytest.approx(max_curvature_ratio, rel=0.0, abs=1e-11)
 
 
 @pytest.mark.parametrize("workers", [1, 2])
