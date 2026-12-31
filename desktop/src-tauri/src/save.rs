@@ -714,7 +714,11 @@ mod paraview_tests {
         let Some(src) = std::env::var_os("TM1_TEST_STREAM_SOURCE").map(PathBuf::from) else {
             return;
         };
-        let dir = std::env::temp_dir().join(uuid().unwrap());
+        let dir = Pinned::new(std::env::temp_dir())
+            .unwrap()
+            .absolute_name()
+            .unwrap()
+            .join(uuid().unwrap());
         let size = src.metadata().unwrap().len();
         assert!((128 << 20..=STREAM_LIMIT).contains(&size));
         assert_ne!(src.components().next(), dir.components().next());
@@ -754,7 +758,11 @@ mod paraview_tests {
     }
     #[test]
     fn stream_is_bounded_atomic_and_does_not_replace() {
-        let dir = std::env::temp_dir().join(uuid().unwrap());
+        let dir = Pinned::new(std::env::temp_dir())
+            .unwrap()
+            .absolute_name()
+            .unwrap()
+            .join(uuid().unwrap());
         fs::create_dir(&dir).unwrap();
         let src = dir.join("source");
         let dst = dir.join("saved.vtr");
@@ -879,7 +887,11 @@ mod paraview_tests {
 
     #[test]
     fn stream_crash_recovery_covers_write_sync_and_post_rename() {
-        let root = std::env::temp_dir().join(format!("tm1-stream-crash-{}", uuid().unwrap()));
+        let root = Pinned::new(std::env::temp_dir())
+            .unwrap()
+            .absolute_name()
+            .unwrap()
+            .join(format!("tm1-stream-crash-{}", uuid().unwrap()));
         let src_dir = root.join("src");
         let dst_dir = root.join("dst");
         let intents_dir = root.join("intents");

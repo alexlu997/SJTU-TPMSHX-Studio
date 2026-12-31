@@ -735,7 +735,11 @@ pub(crate) async fn verify_staged_volume(worker: &crate::engine::Worker, mut req
     let doc = worker.rpc(method, params).await.unwrap();
     assert_eq!(doc["request_id"], rid);
     let leaf = format!("export-{rid}.vtr");
-    let to = std::env::temp_dir().join(format!("{}.vtr", uuid().unwrap()));
+    let to = crate::block::Pinned::new(std::env::temp_dir())
+        .unwrap()
+        .absolute_name()
+        .unwrap()
+        .join(format!("{}.vtr", uuid().unwrap()));
     save::publish_stream(
         pins.last().unwrap(),
         &leaf,
