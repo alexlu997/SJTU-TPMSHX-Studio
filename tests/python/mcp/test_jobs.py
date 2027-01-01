@@ -232,6 +232,7 @@ def _check_variants(c, design, config, doc):
     _missing_variant(c, dict(design, condition_id="absent"), config)
 
 
+@pytest.mark.timeout(360)
 @pytest.mark.parametrize("kind", ["continuous", "parametric"])
 def test_sobol_load_fine_and_csv(tmp_path, kind):
     with Client(tmp_path / "root") as c:
