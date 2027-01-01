@@ -6,13 +6,14 @@ import {call,changeThread,settings,threadList} from '../bridge'
 import {applyOptimisticService,type Service,healthy,selectedThread,threadAction,type Action,type Settings,type Thread} from './state'
 import {addStep,watchSteps,type Trace} from './ToolTrace'
 import type {Pick as StudyPick,StudyReference} from '../study/types'
-import {project,sweepKey,sourceIdentity,type SweepView,type StudyCard,type StudySelection} from './protocol'
+import {currentCard,project,sweepKey,sourceIdentity,type SweepView,type StudyCard,type StudySelection} from './protocol'
 import type {Accepted,Answer,Card,Change,ContextStats,Document,MemoryView,Reference,SweepCard,SweepRuntimeSnapshot} from './protocol'
 
 type Reconciled={studies?:{approval_seq:number;state:string;settled:boolean}[];hash:string;next_seq:number|null;attempts:{result:{found:boolean}}[]}
 type Draft=StudySelection&{text:string;references:Reference[];direct:boolean}
 const empty:Draft={selected_studies:[],selected_picks:[],text:'',references:[],direct:false}
 type Pending={text:string;reply:ReturnType<typeof replyBuffer>;id:string;analysis?:boolean}
+class DeferredApproval extends Error {}
 
 export function useReport(generation:number|undefined,accept:(job:Accepted['job'])=>void,studyStarted?:()=>Promise<void>){
   const [items,list]=useState<Thread[]>([])
@@ -103,6 +104,8 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
   }
   const studyCard=doc?studyCards.get(doc.hash):undefined
   const card=doc?cards.get(doc.hash):undefined
+  const cardRef=useRef(card)
+  cardRef.current=card
   const sweepCard=doc?sweepCards.get(doc.hash):undefined
   const anySweepBusy=!!sweepRuntime&&['running','stopping'].includes(sweepRuntime.state)
   const sweepBusy=sweepRuntime?.thread_id===selected&&anySweepBusy
@@ -268,6 +271,7 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
     targetDocIdRef.current=row?.id
     setTrace(prev=>prev?.thread===next?.id?prev:undefined)
     list(page.items);select(row?.id);open(next)
+    return next
   }
   async function act(kind:Action|'list'|'create'|'home',item?:Thread){
     if(!generation)return
@@ -430,11 +434,18 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       if('sweep_token' in reply)offerSweep(reply.hash,reply)
       return n===count.current
     }catch(e){
-      if(n!==count.current)return
-      fail(String(e))
+      if(n!==count.current||generationRef.current!==generation)return
+      const deferred=e instanceof DeferredApproval
+      fail(deferred?'工作区正在恢复记录，请稍后重新核验。':String(e))
       if(id)try{
-        await refresh(n,id,!sweepCard)
-        if(!pending&&card&&n===count.current)offer(card.hash,{...card,token:''})
+        const fresh=await refresh(n,id,!sweepCard&&!deferred)
+        if(!pending&&card&&n===count.current&&generationRef.current===generation&&fresh?.id===id){
+          const last=project(fresh.events).at(-1)
+          if(last&&currentCard(card,fresh,last)){
+            offer(card.hash,deferred?card:{...card,token:''})
+            if(deferred)fail('工作区正在恢复记录，审批尚未使用，请稍后重试。')
+          }
+        }
       }catch{/* Preserve the request error on disconnect. */}
     }finally{finish(n)}
   }
@@ -576,8 +587,20 @@ export function useReport(generation:number|undefined,accept:(job:Accepted['job'
       selectedStudies:selected_studies,selectedPicks:selected_picks}))
   }
   function approve(){
-    if(sweepBusy||sweepCard||!card?.token||card.hash!==doc?.hash)return
-    void perform((id,hash)=>call('report_approve',{id,hash,proposalHash:card.proposal.proposal_hash,token:card.token}))
+    if(active.current||sweepBusy||sweepCard||!card?.token||cardRef.current!==card||card.hash!==doc?.hash||
+      !generation||generationRef.current!==generation)return
+    cardRef.current=undefined
+    const proposalHash=card.proposal.proposal_hash
+    return perform(async(id,hash)=>{
+      try{
+        return await call<Accepted>('report_approve',{id,hash,proposalHash,token:card.token},generation)
+      }catch(e){
+        const error=e as Record<string,unknown>|null
+        if(error?.code==='approval_unconsumed'&&error.generation===generation&&error.thread_id===id&&
+          error.hash===hash&&error.proposal_hash===proposalHash)throw new DeferredApproval()
+        throw Error('审批结果未确认，请核对运行历史。'+(typeof e==='string'?e:''))
+      }
+    })
   }
   async function edit(changes:Change[]){
     if(!card||!doc||card.hash!==doc.hash||active.current||!generation)return '请重新核对当前提案。'

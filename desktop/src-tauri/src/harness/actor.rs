@@ -916,6 +916,33 @@ pub async fn report_edit(
     let card = prior.edit(&mut w, &changes).await?;
     offer(&root, &mut row, &mut gate, generation, card)
 }
+fn consume_approval(
+    gate: &mut Gate,
+    row: &Summary,
+    generation: u32,
+    proposal_hash: &str,
+    token: &str,
+    recovered: bool,
+) -> Result<policy::ApprovedIntent, Value> {
+    if !recovered {
+        if token.is_empty()
+            || !gate
+                .peek(row, generation)
+                .is_some_and(|card| card.proposal_hash == proposal_hash)
+        {
+            return Err(policy::DENIED.into());
+        }
+        return Err(json!({
+            "code": "approval_unconsumed",
+            "generation": generation,
+            "thread_id": row.id,
+            "hash": row.hash,
+            "proposal_hash": proposal_hash,
+        }));
+    }
+    Ok(gate.consume(row, generation, proposal_hash, token, false)?)
+}
+
 pub(crate) async fn approve_single(
     session: &Session,
     gate: &mut policy::Gate,
@@ -925,19 +952,17 @@ pub(crate) async fn approve_single(
     hash: &str,
     proposal_hash: &str,
     token: &str,
-) -> Reply<Value> {
-    {
+) -> Result<Value, Value> {
+    let recovered = {
         let mut w = session.current(generation).await?;
-        if !crate::study::try_complete_deferred_recovery(session, &mut w).await? {
-            return Err("工作区正在恢复记录，请稍后刷新状态。".into());
-        }
-    }
-    if session.sweep.recover_lock().occupied() {
+        crate::study::try_complete_deferred_recovery(session, &mut w).await?
+    };
+    if recovered && session.sweep.recover_lock().occupied() {
         return Err("当前正在执行参数扫描，请先等待完成或停止扫描".into());
     }
     let mut row = current(root, id, hash)?;
-    let intent = gate.consume(&row, generation, proposal_hash, token, false)?;
-    submission::submit(session, generation, root, &mut row, intent, None).await
+    let intent = consume_approval(gate, &row, generation, proposal_hash, token, recovered)?;
+    Ok(submission::submit(session, generation, root, &mut row, intent, None).await?)
 }
 
 #[tauri::command]
@@ -949,7 +974,7 @@ pub async fn report_approve(
     hash: String,
     proposal_hash: String,
     token: String,
-) -> Reply<Value> {
+) -> Result<Value, Value> {
     let thread = actor.thread(&id)?;
     let mut gate = thread.command()?;
     let root = paths().v1.join("threads");
@@ -1005,7 +1030,11 @@ pub(crate) async fn verify_deferred_approval_preserves_proposal(
     )
     .await
     .unwrap_err();
-    assert!(err.contains("工作区正在恢复记录"), "{err}");
+    assert_eq!(err["code"], "approval_unconsumed");
+    assert_eq!(err["generation"], generation);
+    assert_eq!(err["thread_id"], row.id);
+    assert_eq!(err["hash"], row.hash);
+    assert_eq!(err["proposal_hash"], card.proposal_hash);
     assert!(gate.peek(&row, generation).is_some());
     assert_eq!(
         journal::access(threads_root, &row.id, &row.hash, None)

@@ -92,7 +92,7 @@ test('optimistic model and effort updates never mutate confirmed settings and ev
   assert.deepEqual(idx.setsBySweep.get('sw1'),[set1])
 })
 
-test('useReport blocks stale send after choice failure and preserves drafts and thread identity during delayed saves',async()=>{
+test('useReport protects drafts, model choices and one-shot approvals across requests',async t=>{
   const React=await import('react')
   const {createRoot}=await import('react-dom/client')
   const {effortCommit}=await server.ssrLoadModule('/frontend/report/effort.ts')
@@ -181,9 +181,10 @@ test('useReport blocks stale send after choice failure and preserves drafts and 
   const {useReport}=await server.ssrLoadModule('/frontend/report/useReport.ts')
 
   let flowRef
+  const accepted=[]
   const slider=effortCommit()
   function Harness({gen}){
-    flowRef=useReport(gen,()=>{})
+    flowRef=useReport(gen,job=>accepted.push(job))
     React.useLayoutEffect(()=>{
       flowRef.registerEffortFlush({flush:()=>slider.flush(),pending:()=>slider.pending()})
       return ()=>flowRef.registerEffortFlush(undefined)
@@ -311,6 +312,103 @@ test('useReport blocks stale send after choice failure and preserves drafts and 
     await React.act(async()=>{root.render(React.createElement(Harness,{gen:undefined}))})
     await React.act(async()=>{gate.resolve(persisted);await disconnectSendP})
     assert.equal(sends.length,2,'disconnected send must not fire report_send')
+
+    const config=JSON.parse(readFileSync(new URL('../fixtures/templates.json',import.meta.url),'utf8'))[0].config
+    const parent={number:1,job_id:'00000000-0000-4000-8000-000000000001',row_version:2}
+    const resume={preset:'resume',proposal_hash:'resume-hash',snapshot:{config,parent},sources:{}}
+    await t.test('resume uses its parent and new cases require prepared evidence',async()=>{
+      const {renderToStaticMarkup}=await import('react-dom/server')
+      const {Proposal}=await server.ssrLoadModule('/frontend/report/Proposal.tsx')
+      const {currentCard,project}=await server.ssrLoadModule('/frontend/report/protocol.ts')
+      function button(data,{token='valid',locked=false,busy=false,proposal=data}={}){
+        const doc={hash:'head',events:[{kind:'proposal',seq:1,payload:JSON.stringify(data)}]}
+        const card={hash:doc.hash,proposal,token}
+        const active=!!currentCard(card,doc,project(doc.events)[0])
+        const html=renderToStaticMarkup(React.createElement(Proposal,{data,flow:{card,busy},active,locked,last:true}))
+        return html.match(/<button data-approve[^>]*>.*?<\/button>/s)?.[0]??assert.fail(html)
+      }
+      assert.match(button(resume),/继续计算/)
+      assert.doesNotMatch(button(resume),/disabled|实验口径未核实/)
+      for(const options of [{token:''},{busy:true},{locked:true}])assert.match(button(resume,options),/disabled/)
+      for(const changed of [undefined,{...parent,row_version:0},{...parent,job_id:'invalid'},{...parent,row_version:3}]){
+        assert.match(button({...resume,snapshot:{config,parent:changed}},{proposal:resume}),/disabled/)
+      }
+      const fresh={...resume,preset:'air-2d',snapshot:{config}}
+      assert.match(button(fresh),/disabled/)
+      assert.match(button(fresh),/开始计算/)
+    })
+
+    await t.test('only confirmed unconsumed approval can retry on the same proposal',async()=>{
+      await React.act(async()=>{root.render(React.createElement(Harness,{gen:7}))})
+      await React.act(async()=>{await flowRef.act('open',threadA)})
+      const original=win.__TAURI_INTERNALS__.invoke
+      const approvals=[]
+      let proposal,approveHandler,reconciles=0
+      win.__TAURI_INTERNALS__.invoke=async(method,args)=>{
+        if(method==='report_send'){
+          proposal=resume
+          threadA.hash='head-'+(++threadA.seq)
+          return {proposal,token:'one-shot',hash:threadA.hash}
+        }
+        if(method==='report_approve'){
+          approvals.push(args)
+          return approveHandler(args)
+        }
+        if(method==='report_reconcile')reconciles++
+        if(method==='report_threads'&&args.action.kind==='open')return {...threadA,events:proposal?
+          [{seq:threadA.seq,kind:'proposal',payload:JSON.stringify(proposal)}]:[]}
+        return original(method,args)
+      }
+      const unconsumed=()=>({code:'approval_unconsumed',generation:7,thread_id:threadA.id,
+        hash:threadA.hash,proposal_hash:resume.proposal_hash})
+      const send=async()=>React.act(async()=>{await flowRef.send('继续计算',[parent],false)})
+      const approve=async()=>React.act(async()=>{await flowRef.approve()})
+      await send()
+      const before=reconciles
+      approveHandler=()=>{throw unconsumed()}
+      await approve()
+      assert.equal(flowRef.card.token,'one-shot')
+      assert.match(flowRef.error,/稍后重试/)
+      assert.equal(reconciles,before)
+      approveHandler=()=>{
+        proposal=undefined
+        threadA.hash='accepted'
+        return {job:{id:'job-1',number:1},hash:threadA.hash,proposal_hash:resume.proposal_hash}
+      }
+      await approve()
+      await approve()
+      assert.equal(approvals.length,2)
+      assert.deepEqual(approvals[1],approvals[0])
+      assert.equal(approvals[1].token,'one-shot')
+      assert.deepEqual(accepted,[{id:'job-1',number:1}])
+      for(const override of [{generation:8},{thread_id:threadB.id},{hash:'stale'},{proposal_hash:'other'},null]){
+        await send()
+        const sent=approvals.length,checks=reconciles
+        const staleApprove=flowRef.approve
+        approveHandler=()=>{throw override?{...unconsumed(),...override}:'工作区正在恢复记录，请稍后刷新状态。'}
+        await approve()
+        assert.equal(reconciles,checks+1)
+        assert.match(flowRef.error,/核对运行历史/)
+        assert.ok(!flowRef.card?.token)
+        await approve()
+        await React.act(async()=>{await staleApprove()})
+        assert.equal(approvals.length,sent+1)
+      }
+      for(const change of [()=>{threadA.hash='changed'},()=>{proposal={...resume,proposal_hash:'changed'}}]){
+        await send()
+        approveHandler=()=>{const err=unconsumed();change();throw err}
+        await approve()
+        assert.ok(!flowRef.card?.token)
+      }
+      await send()
+      const delayed=deferred()
+      approveHandler=()=>delayed.promise
+      let inFlight
+      await React.act(async()=>{inFlight=flowRef.approve()})
+      await React.act(async()=>{root.render(React.createElement(Harness,{gen:undefined}))})
+      await React.act(async()=>{delayed.reject(unconsumed());await inFlight})
+      assert.ok(!flowRef.card?.token)
+    })
   }finally{
     await React.act(async()=>{root.unmount()})
     for(const [k,desc] of Object.entries(savedGlobals)){

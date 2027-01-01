@@ -49,6 +49,7 @@ DEFAULT_PORT = 8765
 DEFAULT_TIMEOUT_S = 1800
 DEFAULT_MAX_UPLOAD_BYTES = 512 << 20
 DEFAULT_KEEP_JOBS = 20
+MAX_STATUS_BYTES = 2 << 20
 
 
 def _utc_now() -> str:
@@ -747,6 +748,7 @@ class JobRecord:
     artifact_sha256: str = ''
     output_files: list[dict[str, Any]] = field(default_factory=list)
     output_json: Any = None
+    _retry_output: bool = field(default=False, init=False)
     log_tail: str = ''
     cancel_requested: bool = False
     request_id: str = ''
@@ -1515,6 +1517,33 @@ class BridgeRuntime:
         else:
             os.replace(tmp, path)
 
+    @staticmethod
+    def _reload_output(rec):
+        entry = next(
+            (m for m in rec.output_files if isinstance(m, dict) and m.get('name') == 'output.json'), None,
+        )
+        rec._retry_output = False
+        if (entry is None or type(entry.get('bytes')) is not int or not 0 < entry['bytes'] <= (1 << 20)
+                or not _is_sha256_hex(entry.get('sha256'))):
+            return
+        try:
+            with _open_verified_output_file(
+                rec.job_dir / 'outputs/output.json',
+                expected_bytes=entry['bytes'],
+                expected_sha256=entry['sha256'],
+            ) as chunks:
+                rec.output_json = read_json(b''.join(chunks))
+        except OSError:
+            rec._retry_output = True
+        except ValueError:
+            rec.output_json = None
+
+    def _get_locked(self, job_id):
+        rec = self._jobs.get(job_id)
+        if rec is not None and rec._retry_output:
+            self._reload_output(rec)
+        return rec
+
     def _lookup_locked(self, request_id):
         path = self._request_path(request_id)
         if not path.is_file():
@@ -1522,7 +1551,7 @@ class BridgeRuntime:
         row = _bounded_json(path)
         job_id = row['job_id']
         if job_id in self._jobs:
-            return self._jobs[job_id]
+            return self._get_locked(job_id)
         if job_id and not _JOB_ID.fullmatch(job_id):
             raise ValueError('Invalid job id')
         rec = JobRecord(**row)
@@ -1532,22 +1561,7 @@ class BridgeRuntime:
                 rec.state = 'interrupted'
                 self._persist(rec)
             if rec.state == 'completed':
-                oj = next(
-                    (m for m in rec.output_files if isinstance(m, dict) and m.get('name') == 'output.json'),
-                    None,
-                )
-                if (oj is not None and type(oj.get('bytes')) is int
-                        and 0 < oj['bytes'] <= (1 << 20)
-                        and isinstance(oj.get('sha256'), str)):
-                    try:
-                        with _open_verified_output_file(
-                            rec.job_dir / 'outputs/output.json',
-                            expected_bytes=oj['bytes'],
-                            expected_sha256=oj['sha256'],
-                        ) as chunks:
-                            rec.output_json = read_json(b''.join(chunks))
-                    except (FileNotFoundError, ValueError, OSError):
-                        rec.output_json = None
+                self._reload_output(rec)
             self._jobs[job_id] = rec
             self._order.append(job_id)
             self._sync_health_locked()
@@ -1683,11 +1697,11 @@ class BridgeRuntime:
 
     def get_job(self, job_id: str) -> JobRecord | None:
         with self._lock:
-            return self._jobs.get(job_id)
+            return self._get_locked(job_id)
 
     def cancel_job(self, job_id: str) -> JobRecord | None:
         with self._lock:
-            rec = self._jobs.get(job_id)
+            rec = self._get_locked(job_id)
             if rec is None:
                 return None
             return self._cancel_locked(rec)
@@ -1873,7 +1887,21 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             return True
 
     def _send_json(self, status: int, payload: dict[str, Any], *, extra_headers: dict[str, str] | None = None) -> None:
-        body = (json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+        def encode(data):
+            return (json.dumps(data, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+
+        body = encode(payload)
+        if len(body) > MAX_STATUS_BYTES and 'job_id' in payload:
+            if payload.get('output_json') is not None:
+                # Exponent notation can expand beyond the status limit. Keep both file and value digests.
+                payload = dict(payload, output_json=None,
+                               output_json_canonical_sha256=_canonical_json_sha256(payload['output_json']))
+                body = encode(payload)
+            if len(body) > MAX_STATUS_BYTES:
+                body = encode(dict(payload, log_tail=''))
+            if len(body) > MAX_STATUS_BYTES:
+                status = HTTPStatus.INTERNAL_SERVER_ERROR
+                body = encode({'error': 'Job manifest exceeds status limit'})
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
@@ -2347,7 +2375,7 @@ def _response(url, *, token='', method='GET', headers=None, data=None, timeout_s
             conn.close()
 
 
-def _http_request(url, *, limit=2 << 20, **options):
+def _http_request(url, *, limit=MAX_STATUS_BYTES, **options):
     with _response(url, **options) as resp:
         if resp.status >= 300:
             return resp.status, b''
@@ -2373,6 +2401,8 @@ def remote_json(origin, path, *, token, allow_tailscale_http=False, **options):
     obj = read_json(data)
     if not isinstance(obj, dict) or obj.get('protocol') != PROTOCOL_VERSION:
         raise ValueError('output_invalid')
+    _restore_split_output(base, obj, token=token, allow_tailscale_http=allow_tailscale_http,
+                          timeout_s=options.get('timeout_s', 60), cancel=options.get('cancel'))
     return obj
 
 
@@ -2711,6 +2741,11 @@ def _validated_client_manifest(job: dict[str, Any]) -> dict[str, tuple[int, str]
         if name in entries:
             raise RuntimeError(f'Duplicate output_files manifest entry: {name!r}')
         entries[name] = (size, sha.lower())
+    if 'output_json_canonical_sha256' in job:
+        if (state != 'completed' or job.get('output_json') is not None
+                or not _is_sha256_hex(job['output_json_canonical_sha256'])
+                or 'output.json' not in entries or not 0 < entries['output.json'][0] <= (1 << 20)):
+            raise RuntimeError('Invalid remote output.json reference')
     if state == 'completed':
         if type(exit_code) is not int or exit_code != 0:
             raise RuntimeError(f'Completed remote job has invalid exit_code: {exit_code!r}')
@@ -2723,6 +2758,29 @@ def _validated_client_manifest(job: dict[str, Any]) -> dict[str, tuple[int, str]
             raise RuntimeError('Failed remote job has no deliverable diagnostic ntopcl.log')
         return diag
     raise RuntimeError(f'Remote job state {state!r} is not deliverable')
+
+
+def _matches_output(job, decoded):
+    expected = job.get('output_json_canonical_sha256')
+    if expected is None:
+        if job.get('output_json') is None:
+            return False
+        expected = _canonical_json_sha256(job['output_json'])
+    return hmac.compare_digest(_canonical_json_sha256(decoded), expected)
+
+
+def _restore_split_output(base, job, **options):
+    if 'output_json_canonical_sha256' not in job:
+        return
+    size, sha = _validated_client_manifest(job)['output.json']
+    status, data = _http_request(base + _job_path(job['job_id']) + '/files/output.json', limit=size, **options)
+    if status != HTTPStatus.OK or len(data) != size or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), sha):
+        raise RuntimeError('Remote output.json does not match the job manifest')
+    decoded = read_json(data)
+    if not _matches_output(job, decoded):
+        raise RuntimeError('Remote output.json does not match the job status')
+    job['output_json'] = decoded
+    del job['output_json_canonical_sha256']
 
 
 def _verify_artifact_zip_against_manifest(
@@ -2767,7 +2825,7 @@ def _verify_artifact_zip_against_manifest(
         if job.get('state') == 'completed':
             if inline_oj is not None and not has_oj_member:
                 raise RuntimeError('Artifact ZIP missing output.json while inline output_json is present')
-            if has_oj_member and inline_oj is None:
+            if has_oj_member and inline_oj is None and 'output_json_canonical_sha256' not in job:
                 raise RuntimeError('Artifact ZIP contains output.json while inline output_json is missing')
 
         actual_total = 0
@@ -2794,7 +2852,7 @@ def _verify_artifact_zip_against_manifest(
                 raise RuntimeError(f'Artifact ZIP member {name!r} does not match verified job manifest')
             if oj_buf is not None:
                 decoded = read_json(bytes(oj_buf))
-                if _canonical_json_sha256(decoded) != _canonical_json_sha256(inline_oj):
+                if not _matches_output(job, decoded):
                     raise RuntimeError('Artifact output.json disagrees with inline job output_json')
                 if require_output_json:
                     validate_volumes(decoded)
@@ -2836,17 +2894,14 @@ def fetch_remote_output_file(
         f'{base}/v1/jobs/{quote(job_id, safe="")}/files/{quote(filename, safe="")}',
         token=token, **opts,
         timeout_s=timeout_s,
-        limit=DEFAULT_MAX_UPLOAD_BYTES,
+        limit=(1 << 20) if filename == 'output.json' else DEFAULT_MAX_UPLOAD_BYTES,
     )
     if st != HTTPStatus.OK:
         raise RuntimeError(f'Remote file download failed for {filename!r} (HTTP {st})')
     if len(data) != exp_size or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), exp_sha):
         raise RuntimeError(f'Remote file {filename!r} digest mismatch against verified job manifest')
     if filename == 'output.json' and job.get('state') == 'completed':
-        inline_oj = job.get('output_json')
-        if inline_oj is None or len(data) > (1 << 20):
-            raise RuntimeError('Remote output.json disagrees with inline job output_json')
-        if _canonical_json_sha256(read_json(data)) != _canonical_json_sha256(inline_oj):
+        if len(data) > (1 << 20) or not _matches_output(job, read_json(data)):
             raise RuntimeError('Remote output.json disagrees with inline job output_json')
     dest = dest_path.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2938,6 +2993,7 @@ def submit_remote_build(
                 raise RuntimeError(
                     f'Remote job executed template sha256 {got_sha!r}, expected {expected_template_sha256.lower()!r}'
                 )
+        _restore_split_output(base, job, token=token, timeout_s=timeout_s, **opts)
         if require_output_json:
             job.update(validate_volumes(job.get('output_json')))
         if required_outputs:

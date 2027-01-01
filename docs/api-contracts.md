@@ -52,6 +52,33 @@ Select `legacy` or `desktop_hx_v1` to match the input configuration.
 Preview a bundle before you write it. Only a sealed `phase_v2` bundle can
 start a build. Use `csv_v1` for a continuous study archive.
 
+Use the same `design` for `tm1_study_load_design` and the `source.design` of
+`tm1_lattice_qc` and `tm1_export_ntop_bundle`. Supply `study`, `index` and
+`row_sha256` from one study revision. For a parametric design, also supply
+`condition_id` and `grid`. On the coarse grid, omit `variant` to use the
+completed rounded batch for that condition when available, or the raw batch
+otherwise. Set `variant` to `raw` or `rounded` to require that exact batch.
+The fine grid requires rounded evidence and defaults to `rounded`. Both
+`dry_run` and submission reject a missing selection with `stale_source`.
+For a continuous design, omit the condition and grid. Its only variant is
+`field`. Compare `variant` and `config_sha256` in the completed summaries
+before you use a preview. The load summary also records the variant in `source`.
+
+Read the original `constraint_checks` on the `pareto` page of
+`tm1_job_status` for the coarse grid. For a continuous study,
+`tm1_fine_check` reports each recomputation in
+`checks`. Read `fine_constraint_checks[condition_id].feasible` for each
+constrained condition. Its `exceeded` list names positive residuals, for
+example `pressure_excess_B`. Only a design that passes all fine-grid constraints
+has `state="passed"`, `feasible=true` and an index in `verified`. Any failed
+condition gives `state="flipped"`, `feasible=false`,
+`reason="fine_constraints_exceeded"` and an index in `flipped`. Without
+engineering constraints, the check reports `state="recomputed"`,
+`feasible=null` and `reason="no_engineering_constraints"`. Neither list
+includes that index. `pending` contains Pareto indices without a check.
+Parametric checks retain their recorded point status. Only `passed_formal`
+and `passed_exploration` enter `verified` for those studies.
+
 The server locks the workspace and allows four queries and one heavy job
 without a queue. Set `--threads` from 1 (default) to the smaller of 4 and the
 available CPU count. The server reserves space and checks usage during jobs.

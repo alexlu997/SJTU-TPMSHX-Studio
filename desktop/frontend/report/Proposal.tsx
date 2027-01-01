@@ -12,6 +12,12 @@ export function Proposal({data,flow,active,locked,last}:Props){
   const [edits,set]=useState<Record<string,Edit>>({})
   const [error,fail]=useState('')
   const {snapshot:{config:c,grid,parent,report},sources}=data
+  const resume=data.preset==='resume'
+  const offered=flow.card?.proposal.snapshot.parent
+  const validParent=resume?!!parent&&Number.isSafeInteger(parent.number)&&parent.number>0&&
+    Number.isSafeInteger(parent.row_version)&&parent.row_version>0&&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(parent.job_id)&&
+    offered?.job_id===parent.job_id&&offered.number===parent.number&&offered.row_version===parent.row_version:!parent
   const g=c.geometry,{Nx,Ny,Nz}=c.solver
   const shape=grid?.actual_shape??(Nz>1?[Nx,Ny,Nz]:[Nx,Ny])
   const title=(parent?'续算 #'+parent.number:({ 'shanghai-2d':'上海 2D','shanghai-3d':'上海 3D','air-2d':'空气 2D','air-3d':'空气 3D'}[data.preset]??'算例'))+' · '+g.tpms
@@ -88,7 +94,7 @@ export function Proposal({data,flow,active,locked,last}:Props){
     <div className="rp-grid-summary">{parent?'原网格':'自动推荐网格'}　<strong>{shape.join(' × ')}</strong>
       <span>外域　{[g.L_dom_m,g.H_dom_m,...(Nz>1?[g.Lz_m!]:[])].map(n=>Number((1000*n).toFixed(5))).join(' × ')} mm</span>
     </div>
-    {pending>0?<p>修改后请更新并核验，原预检证据已失效。</p>:<CalibrationBadge calibration_evidence={report?.calibration_evidence}/>}
+    {pending>0?<p>修改后请更新并核验，原预检证据已失效。</p>:!resume&&<CalibrationBadge calibration_evidence={report?.calibration_evidence}/>}
     {report?.warnings?.length?<details><summary>预检提示（{report.warnings.length}）</summary>{report.warnings.map((w,i)=><p key={i}>{w.message}</p>)}</details>:null}
   </>
   if(!last)return <details className="rp-old"><summary>{title} · 查看参数</summary>{body}</details>
@@ -97,11 +103,11 @@ export function Proposal({data,flow,active,locked,last}:Props){
       {active&&!parent&&<ComputeLimit shape={shape}/>}
       {active&&(editing?<>{pending>0&&<span className="rp-pending">{pending} 项待核验</span>}
         <button className={pending?'primary':undefined} data-apply onClick={apply} disabled={flow.busy}>{pending?'更新并核验':'结束编辑'}</button></>:
-        <Approval evidence={report?.calibration_evidence} locked={locked||flow.busy||!flow.card?.token} approve={flow.approve} resume={!!parent}/>)}
+        <Approval evidence={report?.calibration_evidence} locked={locked||flow.busy||!flow.card?.token||!validParent} approve={flow.approve} resume={resume}/>)}
     </div>
     {error&&<p role="alert">{error}</p>}
     {body}
-    {active&&!flow.card?.token&&!pending&&!flow.busy&&<p>请重新编辑参数并核验后再开始计算。</p>}
+    {active&&(!flow.card?.token||!validParent)&&!pending&&!flow.busy&&<p>{resume?'请核对运行历史，确认暂停记录仍可续算后重新选择。':'请重新编辑参数并核验后再开始计算。'}</p>}
     {!active&&!flow.busy&&<p>此提案已失效，请重新发送计算条件。</p>}
   </section>
 }

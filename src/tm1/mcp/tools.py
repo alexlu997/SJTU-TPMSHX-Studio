@@ -152,7 +152,10 @@ def _multi(a):
     return request, batches
 
 
-def _row(report, design):
+def _row(folder, report, design):
+    from tm1.applications.optimization.study_view import batch_conditions
+    from tm1.applications.worker.study_security import relative
+
     index = design["index"]
     if (
         index not in report["pareto_indices"]
@@ -162,12 +165,27 @@ def _row(report, design):
         raise Rejected("stale_source")
     if report["format"] == "optimization_v1":
         require(not design.keys() & {"condition_id", "grid"} and design.get("variant", "field") == "field")
-    else:
-        require(
-            "condition_id" in design
-            and "grid" in design
-            and design.get("variant", "raw") in ("rounded", "raw")
-        )
+        return dict(design, variant="field")
+    require(
+        "condition_id" in design and "grid" in design and design.get("variant", "raw") in ("rounded", "raw")
+    )
+    check = report.get("fine_checks", {}).get(str(index), {})
+    rounding = check.get("rounding") or {}
+    coarse = design["grid"] == "coarse"
+    variants = {}
+    if rounding.get("analytic_feasible") and rounding.get("rounded_x_decision") is not None:
+        variants["rounded"] = rounding.get("coarse_rounded_directory") if coarse else check.get("directory")
+    if coarse:
+        variants["raw"] = report["history"][index]["directory"]
+    requested = design.get("variant")
+    for variant, directory in variants.items():
+        if not directory or (requested is not None and requested != variant):
+            continue
+        if (folder / relative(directory) / "batch.json").is_file() and any(
+            row["condition_id"] == design["condition_id"] for row, _, _ in batch_conditions(folder, directory)
+        ):
+            return dict(design, variant=variant)
+    raise Rejected("stale_source")
 
 
 def _fine(a, source, report, parent):
@@ -252,6 +270,33 @@ def _simulation(job, folder, snapshot):
     return result
 
 
+def _continuous_check(index, entry, report):
+    from tm1.applications.optimization.mass_design import CONSTRAINT_KEYS
+
+    checks = entry["fine_constraint_checks"]
+    if not checks and not report.get("mass_requirements"):
+        return dict(index=index, state="recomputed", feasible=None, reason="no_engineering_constraints")
+    if not checks or checks.keys() != {c["condition_id"] for c in report["conditions"]}:
+        raise Rejected("evidence_invalid")
+    if any(type(c["feasible"]) is not bool for c in checks.values()):
+        raise Rejected("evidence_invalid")
+    feasible = all(c["feasible"] for c in checks.values())
+    conditions = {}
+    for cid, check in checks.items():
+        keys = check.get("constraint_keys", CONSTRAINT_KEYS)
+        conditions[cid] = dict(
+            feasible=check["feasible"],
+            exceeded=[key for key, value in zip(keys, check["residuals"], strict=True) if value > 0],
+        )
+    return dict(
+        index=index,
+        state="passed" if feasible else "flipped",
+        feasible=feasible,
+        reason=None if feasible else "fine_constraints_exceeded",
+        fine_constraint_checks=conditions,
+    )
+
+
 def _study_result(job, folder, ref):
     report = read(folder / "optimization.json", 256 << 20)
     rows = report["history"]
@@ -259,7 +304,7 @@ def _study_result(job, folder, ref):
         dict(
             index=i,
             row_sha256=digest(rows[i]),
-            **pick(rows[i], "objectives", "status", "constraints", "x_decision"),
+            **pick(rows[i], "objectives", "status", "constraints", "constraint_checks", "x_decision"),
         )
         for i in report.get("pareto_indices", [])
     ]
@@ -276,19 +321,23 @@ def _study_result(job, folder, ref):
     if job.get("parent"):
         summary["parent"] = job["parent"]
     if job["kind"] == "tm1_fine_check":
-        checks = report.get("continuous_checks", {}) or report.get("fine_checks", {})
-        states = {
-            int(i): (
-                "recomputed" if report["format"] == "optimization_v1" else row["point_verification_status"]
-            )
-            for i, row in checks.items()
-        }
-        passed = {"passed_formal", "passed_exploration", "recomputed"}
+        if report["format"] == "optimization_v1":
+            checks = [
+                _continuous_check(int(i), row, report) for i, row in report["continuous_checks"].items()
+            ]
+            passed = {"passed"}
+        else:
+            checks = [
+                dict(index=int(i), state=row["point_verification_status"])
+                for i, row in report.get("fine_checks", {}).items()
+            ]
+            passed = {"passed_formal", "passed_exploration"}
+        states = {c["index"]: c["state"] for c in checks}
         summary.update(
             verified=[i for i, state in states.items() if state in passed],
             flipped=[i for i, state in states.items() if state == "flipped"],
             pending=[row["index"] for row in pareto if row["index"] not in states],
-            checks=[dict(index=i, state=state) for i, state in states.items()],
+            checks=checks,
         )
     return summary
 
@@ -659,15 +708,17 @@ class Tools:
                 raise Rejected("evidence_invalid")
             if load:
                 route = "optimization.load_design"
-                design = a["design"]
-                _row(report, design)
-                cfg = _config(a["current_config"], parent["original"]["profile"])
-                arguments = dict(
-                    study_dir=str(source),
-                    current_config=cfg.to_dict(),
-                    design_index=design["index"],
-                    **pick(design, "condition_id", "grid"),
-                )
+                design = _row(source, report, a["design"])
+                current = _config(a["current_config"], parent["original"]["profile"]).to_dict()
+                if design["variant"] == "field":
+                    arguments = dict(
+                        study_dir=str(source), current_config=current, design_index=design["index"]
+                    )
+                else:
+                    from .routes import parametric_design
+
+                    config, _, _ = parametric_design(source, parent["original"], design, current)
+                    arguments = dict(config=config)
                 job["design"] = design
             else:
                 self._latest(parent)
@@ -726,7 +777,7 @@ class Tools:
                 design = source["design"]
                 parent, directory = pins.enter_context(self.ws.source(design["study"], "studies"))
                 report = read(directory / "optimization.json", 256 << 20)
-                _row(report, design)
+                design = _row(directory, report, design)
                 if csv and parent["original"]["kind"] != "continuous":
                     raise Rejected("unsupported")
                 arguments.update(
@@ -935,17 +986,17 @@ class Tools:
                 result = dict(check_id=key, expires_utc=expires, **pick(result["checked"], *TICKET_KEYS))
             return dict(state="completed", summary=result)
         if job["route"] == "optimization.load_design":
-            result = await self.worker.call("optimization.load_design", args, timeout=1800)
             design = job["design"]
-            if "variant" in design and result.get("design_variant", "field") != design["variant"]:
-                raise Rejected("stale_source")
-            cfg = result["config"]
+            if design["variant"] == "field":
+                args = await self.worker.call("optimization.load_design", args, timeout=1800)
+            cfg = args["config"]
             check = await asyncio.to_thread(query.preflight, cfg, hx=cfg["flags"].get("desktop_hx_v1", False))
             return dict(
                 state="completed",
                 summary=dict(
                     config=cfg,
                     config_sha256=digest(cfg),
+                    variant=design["variant"],
                     source=design,
                     check=dict(valid=not check["errors"]),
                     **pick(check, "calibration_evidence"),

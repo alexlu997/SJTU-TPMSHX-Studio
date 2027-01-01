@@ -117,7 +117,10 @@ DESIGN = obj(
     dict(study=REF, index=integer(), row_sha256=SHA),
     condition_id=NAME,
     grid=enum("coarse", "fine"),
-    variant=enum("raw", "rounded", "field"),
+    variant=dict(
+        enum("raw", "rounded", "field"),
+        description="参数化粗网格默认优先取整，有原始证据时可选 raw。精网格仅支持 rounded。连续场仅支持 field。",
+    ),
 )
 SOURCE = dict(oneOf=[obj({k: v}) for k, v in dict(run=REF, design=DESIGN, config=C).items()])
 PHASE = study(dict(SCHEMA["Sample"]["@route?"]["phase_v2"], route="=phase_v2"))

@@ -227,8 +227,16 @@ pub(crate) fn publish(file: &File, path: &Path, replace: bool) -> Reply<()> {
 }
 
 pub fn write(path: &Path, kind: SaveKind, bytes: &[u8]) -> Reply<()> {
-    use crate::workspace::{paths, pin_chain, uuid};
-    check_path(path, kind)?;
+    write_in(&stream_intents_dir(), path, kind, bytes, |_| {})
+}
+
+fn write_in(
+    intents_dir: &Path,
+    path: &Path,
+    kind: SaveKind,
+    bytes: &[u8],
+    checkpoint: impl Fn(&str),
+) -> Reply<()> {
     if bytes.is_empty() || bytes.len() > kind.info().2 {
         return Err("文件大小超过限制".into());
     }
@@ -236,47 +244,19 @@ pub fn write(path: &Path, kind: SaveKind, bytes: &[u8]) -> Reply<()> {
     if leaf.ends_with([' ', '.']) {
         return Err(INVALID.into());
     }
-    let parent = path.parent().ok_or(INVALID)?;
-    let fold = |p: &Path| PathBuf::from(p.to_string_lossy().replace('/', "\\").to_uppercase());
-    let exe = std::env::current_exe().map_err(|_| INVALID)?;
-    let app = exe.parent().ok_or(INVALID)?;
-    let restricted =
-        |dir: &Path| fold(dir).starts_with(fold(&paths().root)) || fold(dir).starts_with(fold(app));
-    if restricted(parent) {
-        return Err(INVALID.into());
-    }
-    let pins = pin_chain(parent)?;
-    let resolved = if let Some(pin) = pins.last() {
-        pin.absolute_name()?
-    } else {
-        parent.to_owned()
-    };
-    if restricted(&resolved) || fold(&resolved) != fold(parent) {
-        return Err(INVALID.into());
-    }
-    if path.symlink_metadata().is_ok() {
-        return Err(CONFLICT.into());
-    }
-    let tmp = parent.join(format!(".tm1-{}.tmp", uuid()?));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .access_mode(FILE_GENERIC_WRITE | DELETE)
-        .share_mode(0)
-        .create_new(true)
-        .open(tmp)
-        .map_err(|_| "无法创建临时文件，请检查目录权限")?;
-    let result = if !local_handle(&file) {
-        Err(INVALID.into())
-    } else {
-        file.write_all(bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|_| "写入失败，请检查磁盘空间".to_string())
-            .and_then(|_| publish(&file, path, false))
-    };
-    if result.is_err() {
-        discard_temp(&file);
-    }
-    result
+    let target = StreamTarget::checked(path.to_owned(), kind)?;
+    with_save_intent(intents_dir, &target, |file| {
+        for chunk in bytes.chunks(128 << 10) {
+            file.write_all(chunk).map_err(|_| IO)?;
+            checkpoint("after_chunk");
+        }
+        file.sync_all().map_err(|_| IO)?;
+        checkpoint("after_sync");
+        target.verify()?;
+        publish(file, path, false)?;
+        checkpoint("after_rename");
+        Ok(())
+    })
 }
 fn discard_temp(file: &File) -> bool {
     // Remove only the unpublished file by its original handle.
@@ -340,7 +320,6 @@ fn file_identity(file: &File) -> Reply<[u32; 3]> {
 }
 
 fn write_stream_intent(dir: &Path, path: &Path, intent: &StreamIntent) -> Reply<()> {
-    fs::create_dir_all(dir).map_err(|_| IO)?;
     let payload = serde_json::to_vec(intent).map_err(|_| IO)?;
     let part = dir.join(format!(".{}.part", crate::workspace::uuid()?));
     let mut file = OpenOptions::new()
@@ -367,6 +346,9 @@ pub(crate) fn reclaim_stream_intents() {
 }
 
 pub(crate) fn reclaim_stream_intents_in(intents_dir: &Path) {
+    let Ok(journal) = crate::block::Pinned::new(intents_dir.to_owned()) else {
+        return;
+    };
     let Ok(entries) = fs::read_dir(intents_dir) else {
         return;
     };
@@ -374,7 +356,11 @@ pub(crate) fn reclaim_stream_intents_in(intents_dir: &Path) {
         let entry_path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.ends_with(".part") {
+        if name_str
+            .strip_prefix('.')
+            .and_then(|s| s.strip_suffix(".part"))
+            .is_some_and(crate::study::id)
+        {
             if let Ok(file) = OpenOptions::new()
                 .access_mode(FILE_GENERIC_READ | DELETE)
                 .share_mode(0)
@@ -389,10 +375,13 @@ pub(crate) fn reclaim_stream_intents_in(intents_dir: &Path) {
             }
             continue;
         }
-        let Some(stem) = name_str.strip_suffix(".json") else {
+        let Some(stem) = name_str
+            .strip_suffix(".json")
+            .filter(|id| crate::study::id(id))
+        else {
             continue;
         };
-        let Ok(raw) = fs::read(&entry_path) else {
+        let Ok(raw) = journal.read_bounded(&name_str) else {
             continue;
         };
         let Ok(intent) = serde_json::from_slice::<StreamIntent>(&raw) else {
@@ -400,7 +389,6 @@ pub(crate) fn reclaim_stream_intents_in(intents_dir: &Path) {
         };
         if intent.version != 1
             || intent.id != stem
-            || !crate::study::id(&intent.id)
             || intent.tmp_name != format!(".tm1-{}.tmp", intent.id)
         {
             continue;
@@ -475,11 +463,11 @@ pub(crate) fn reclaim_stream_intents_in(intents_dir: &Path) {
                         info.nFileIndexHigh,
                         info.nFileIndexLow,
                     ];
-                    match intent.tmp_id {
-                        Some(expected_id) if actual_id == expected_id => Check::Matched,
-                        Some(_) => Check::IdentityMismatch,
-                        None if meta.len() == 0 => Check::Matched,
-                        None => Check::IdentityMismatch,
+                    // An empty file can also belong to another writer.
+                    if intent.tmp_id == Some(actual_id) {
+                        Check::Matched
+                    } else {
+                        Check::IdentityMismatch
                     }
                 })();
                 match check {
@@ -529,6 +517,9 @@ impl StreamTarget {
         ) {
             return Err(INVALID.into());
         }
+        Self::checked(path, kind)
+    }
+    fn checked(path: PathBuf, kind: SaveKind) -> Reply<Self> {
         check_path(&path, kind)?;
         let parent = path.parent().ok_or(INVALID)?;
         let exe = std::env::current_exe().map_err(|_| INVALID)?;
@@ -619,42 +610,7 @@ pub(crate) fn publish_stream_in(
         return Err(SPACE.into());
     }
     check()?;
-    let id = crate::workspace::uuid()?;
-    let tmp_name = format!(".tm1-{id}.tmp");
-    let parent_pin = target.pins.last().ok_or(INVALID)?;
-    let parent_id = crate::ntop_save::identity(parent_pin)?;
-    let parent_resolved = parent_pin.absolute_name()?;
-    let intent_path = intents_dir.join(format!("{id}.json"));
-    let mut intent = StreamIntent {
-        version: 1,
-        id,
-        parent_path: parent_resolved,
-        parent_id,
-        tmp_name: tmp_name.clone(),
-        tmp_id: None,
-    };
-    write_stream_intent(intents_dir, &intent_path, &intent)?;
-    let tmp = parent.join(&tmp_name);
-    let mut file = match OpenOptions::new()
-        .write(true)
-        .access_mode(FILE_GENERIC_WRITE | DELETE)
-        .share_mode(0)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&tmp)
-    {
-        Ok(file) => file,
-        Err(_) => {
-            let _ = fs::remove_file(&intent_path);
-            return Err(IO.into());
-        }
-    };
-    let result = (|| -> Reply<()> {
-        if !local_handle(&file) {
-            return Err(INVALID.into());
-        }
-        intent.tmp_id = Some(file_identity(&file)?);
-        write_stream_intent(intents_dir, &intent_path, &intent)?;
+    with_save_intent(intents_dir, &target, |file| {
         let mut buf = vec![0; 128 << 10];
         let mut count = 0;
         let mut sha = Sha256::new();
@@ -677,7 +633,50 @@ pub(crate) fn publish_stream_in(
         file.sync_all().map_err(|_| IO)?;
         target.verify()?;
         check()?;
-        commit(&file, &target.path)
+        commit(file, &target.path)
+    })
+}
+
+fn with_save_intent(
+    intents_dir: &Path,
+    target: &StreamTarget,
+    write_and_publish: impl FnOnce(&mut File) -> Reply<()>,
+) -> Reply<()> {
+    let _journal = crate::workspace::directory(intents_dir).map_err(|_| IO)?;
+    let id = crate::workspace::uuid()?;
+    let tmp_name = format!(".tm1-{id}.tmp");
+    let parent_pin = target.pins.last().ok_or(INVALID)?;
+    let parent_id = crate::ntop_save::identity(parent_pin)?;
+    let parent_resolved = parent_pin.absolute_name()?;
+    let intent_path = intents_dir.join(format!("{id}.json"));
+    let mut intent = StreamIntent {
+        version: 1,
+        id,
+        parent_path: parent_resolved,
+        parent_id,
+        tmp_name: tmp_name.clone(),
+        tmp_id: None,
+    };
+    write_stream_intent(intents_dir, &intent_path, &intent)?;
+    let tmp = intent.parent_path.join(&tmp_name);
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .access_mode(FILE_GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&tmp)
+    {
+        Ok(file) => file,
+        Err(_) => {
+            let _ = fs::remove_file(&intent_path);
+            return Err(IO.into());
+        }
+    };
+    let result = (|| -> Reply<()> {
+        intent.tmp_id = Some(file_identity(&file)?);
+        write_stream_intent(intents_dir, &intent_path, &intent)?;
+        write_and_publish(&mut file)
     })();
     if result.is_err() {
         let disposed = discard_temp(&file);
@@ -843,6 +842,113 @@ mod paraview_tests {
         fs::remove_file(src).unwrap();
         drop(input);
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn ordinary_crash_child() {
+        let Ok(mode) = std::env::var("TM1_TEST_SAVE_CRASH") else {
+            return;
+        };
+        let dir = PathBuf::from(std::env::var_os("TM1_TEST_SAVE_DIR").unwrap());
+        write_in(
+            &dir.join("intents"),
+            &dir.join("out/report.html"),
+            SaveKind::ReportHtml,
+            &vec![37; 512 << 10],
+            |phase| {
+                if phase == mode {
+                    std::process::exit(93);
+                }
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ordinary_save_reclaims_only_the_recorded_file_after_crash() {
+        let base = Pinned::new(std::env::temp_dir())
+            .unwrap()
+            .absolute_name()
+            .unwrap();
+        for mode in ["after_chunk", "after_sync", "after_rename", "replacement"] {
+            let root = base.join(uuid().unwrap());
+            let out = root.join("out");
+            let intents = root.join("intents");
+            fs::create_dir_all(&out).unwrap();
+            let dst = out.join("report.html");
+            let neighbor = out.join(format!(".tm1-{}.tmp", uuid().unwrap()));
+            fs::write(&neighbor, b"unrelated").unwrap();
+            let phase = if mode == "replacement" {
+                "after_sync"
+            } else {
+                mode
+            };
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "save::paraview_tests::ordinary_crash_child"])
+                .env("TM1_TEST_SAVE_CRASH", phase)
+                .env("TM1_TEST_SAVE_DIR", &root)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(93), "{mode}");
+            let journal = fs::read_dir(&intents)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let mut intent: StreamIntent =
+                serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+            let tmp = out.join(&intent.tmp_name);
+            let file = if mode == "after_rename" { &dst } else { &tmp };
+            let len = if mode == "after_chunk" {
+                128 << 10
+            } else {
+                512 << 10
+            };
+            assert_eq!(fs::read(file).unwrap(), vec![37; len]);
+            assert_eq!(
+                intent.tmp_id,
+                Some(file_identity(&File::open(file).unwrap()).unwrap())
+            );
+            assert_eq!(dst.exists(), mode == "after_rename");
+            if mode == "after_chunk" {
+                let away = root.join("away");
+                fs::rename(&out, &away).unwrap();
+                fs::create_dir(&out).unwrap();
+                fs::write(&tmp, b"other directory").unwrap();
+                reclaim_stream_intents_in(&intents);
+                assert!(journal.is_file());
+                assert_eq!(fs::read(&tmp).unwrap(), b"other directory");
+                fs::rename(&out, root.join("other")).unwrap();
+                fs::rename(&away, &out).unwrap();
+            } else if mode == "replacement" {
+                fs::rename(&tmp, root.join("moved")).unwrap();
+                fs::write(&tmp, b"same name").unwrap();
+            } else if mode == "after_rename" {
+                assert!(!tmp.exists());
+                File::create_new(&tmp).unwrap();
+            }
+            reclaim_stream_intents_in(&intents);
+            assert!(fs::read_dir(&intents).unwrap().next().is_none());
+            assert_eq!(fs::read(&neighbor).unwrap(), b"unrelated");
+            assert_eq!(dst.exists(), mode == "after_rename");
+            match mode {
+                "after_rename" => {
+                    assert_eq!(fs::read(&dst).unwrap(), vec![37; len]);
+                    assert_eq!(fs::metadata(&tmp).unwrap().len(), 0);
+                    // A crash before the identity update cannot authorize removal by name.
+                    intent.tmp_id = None;
+                    fs::write(&journal, serde_json::to_vec(&intent).unwrap()).unwrap();
+                    fs::write(intents.join("unrelated.part"), b"keep").unwrap();
+                    reclaim_stream_intents_in(&intents);
+                    assert!(tmp.is_file());
+                    assert_eq!(fs::read(intents.join("unrelated.part")).unwrap(), b"keep");
+                }
+                "replacement" => assert_eq!(fs::read(&tmp).unwrap(), b"same name"),
+                _ => assert!(!tmp.exists()),
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

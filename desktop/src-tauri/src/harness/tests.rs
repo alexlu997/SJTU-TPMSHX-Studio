@@ -853,6 +853,52 @@ fn test_measured_pair() -> (Value, serde_json::Map<String, Value>) {
 }
 
 #[test]
+fn deferred_resume_approval_retries_once_and_rejects_replay() {
+    use super::consume_approval;
+    use crate::harness::proposal::Proposal;
+
+    let row = journal::create(&paths().v1.join("resume-approval")).unwrap();
+    let parent = json!({"number":1, "job_id":uuid().unwrap(), "row_version":2});
+    let card = Proposal {
+        preset: "resume".into(),
+        snapshot: json!({"parent":parent, "config":{}}),
+        sources: Default::default(),
+        proposal_hash: "b".repeat(64),
+    };
+    assert!(!policy::automatic(&card));
+    let mut gate = Gate::default();
+    let offer = gate.offer(&row, 7, card.clone()).unwrap();
+    let token = offer["token"].as_str().unwrap();
+    let hash = &card.proposal_hash;
+    let deferred = consume_approval(&mut gate, &row, 7, hash, token, false)
+        .err()
+        .unwrap();
+    assert_eq!(
+        deferred,
+        json!({
+            "code":"approval_unconsumed", "generation":7, "thread_id":row.id,
+            "hash":row.hash, "proposal_hash":hash
+        })
+    );
+    for (generation, proposed) in [(8, hash.as_str()), (7, "stale")] {
+        let err = consume_approval(&mut gate, &row, generation, proposed, token, false)
+            .err()
+            .unwrap();
+        assert_eq!(err, policy::DENIED);
+    }
+    let intent = consume_approval(&mut gate, &row, 7, hash, token, true).unwrap();
+    assert!(!intent.automatic);
+    assert_eq!(intent.card.snapshot["parent"], parent);
+    assert!(intent.card.snapshot.get("report").is_none());
+    for ready in [true, false] {
+        let err = consume_approval(&mut gate, &row, 7, hash, token, ready)
+            .err()
+            .unwrap();
+        assert_eq!(err, policy::DENIED);
+    }
+}
+
+#[test]
 fn gate_competition_and_limits() {
     use crate::harness::proposal::Proposal;
     let root = paths().v1.join("gate-tests");

@@ -63,6 +63,10 @@ if mode == 'sleep_short':
 if mode == 'empty_outputs':
     out_path.write_text(json.dumps({'outputs': []}), encoding='utf-8')
     raise SystemExit(0)
+if mode == 'exponents':
+    out_path.write_bytes(b'[' + b'1e8,' * 199999 + b'1e8]')
+    (out_path.parent / 'a.txt').write_bytes(b'a')
+    raise SystemExit(0)
 if mode == 'fail':
     print('Simulated nTopCL failure', file=sys.stderr)
     raise SystemExit(2)
@@ -113,12 +117,117 @@ def bridge_fixture(tmp_path: Path):
             'token': token,
             'tpl_dir': tpl_dir,
             'work_dir': work_dir,
+            'runtime': runtime,
         }
     finally:
         server.shutdown()
         server.server_close()
         runtime.close()
         thread.join(timeout=5)
+
+
+def _stored_output(fixture, raw):
+    import uuid
+    from engineering.scripts import ntop_remote as bridge
+
+    job_id = '20270101T000000Z-00000001'
+    job_dir = fixture['work_dir'] / f'job-{job_id}'
+    outputs = job_dir / 'outputs'
+    outputs.mkdir(parents=True)
+    (outputs / 'a.txt').write_bytes(b'a')
+    target = outputs / 'output.json'
+    target.write_bytes(raw)
+    rec = bridge.JobRecord(
+        job_id, 'tpms_implicit.ntop', False, state='completed', exit_code=0, job_dir=job_dir,
+        request_id=str(uuid.uuid4()), output_files=bridge.collect_manifest(outputs),
+    )
+    fixture['runtime']._persist(rec, create=True)
+    return rec, target
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows sharing modes')
+@pytest.mark.parametrize('tamper', [False, True])
+def test_recover_output_after_exclusive_lock(bridge_fixture, tmp_path, tamper):
+    import ctypes
+    from engineering.scripts import ntop_remote as bridge
+
+    raw = b'{"ok":1}'
+    saved, target = _stored_output(bridge_fixture, raw)
+    rt = bridge_fixture['runtime']
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    kernel.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                   ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel.CreateFileW(str(target), 0x80000000, 0, None, 3, 0, None)
+    assert handle and handle != ctypes.c_void_p(-1).value
+    try:
+        locked = rt.lookup_request(saved.request_id)
+        assert locked.output_json is None
+        assert rt.get_job(saved.job_id).output_json is None
+        with pytest.raises(PermissionError):
+            target.unlink()
+    finally:
+        assert kernel.CloseHandle(handle)
+    if tamper:
+        target.write_bytes(b'{"ok":2}')
+    dest = tmp_path / 'download.json'
+    options = dict(token=bridge_fixture['token'], job_id=saved.job_id, filename='output.json', dest_path=dest)
+    if tamper:
+        assert rt.lookup_request(saved.request_id).output_json is None
+        with pytest.raises(RuntimeError, match='download failed'):
+            bridge.fetch_remote_output_file(bridge_fixture['url'], **options)
+        assert not dest.exists()
+    else:
+        assert bridge.fetch_remote_output_file(bridge_fixture['url'], **options).read_bytes() == raw
+        assert rt.lookup_request(saved.request_id).output_json == {'ok': 1}
+    assert rt._order == [saved.job_id]
+
+
+@pytest.mark.parametrize('count', [170000, 200000])
+def test_status_budget_and_verified_split_output(bridge_fixture, tmp_path, count):
+    from engineering.scripts import ntop_remote as bridge
+
+    base, token = bridge_fixture['url'], bridge_fixture['token']
+    raw = b'[' + b'1e8,' * (count - 1) + b'1e8]'
+    saved, target = _stored_output(bridge_fixture, raw)
+    for route in (f'requests/{saved.request_id}', f'jobs/{saved.job_id}'):
+        status, body = bridge._http_request(f'{base}/v1/{route}', token=token)
+        assert status == 200 and len(body) <= 2 << 20
+        job = bridge.read_json(body)
+        assert job['artifact_ready'] and job['output_files'] == saved.output_files
+        if count == 200000:
+            assert job['output_json'] is None
+            assert job['output_json_canonical_sha256'] == bridge._canonical_json_sha256(json.loads(raw))
+        else:
+            assert job['output_json'] == json.loads(raw)
+            assert 'output_json_canonical_sha256' not in job
+    for name, expected in [('a.txt', b'a'), ('output.json', raw)]:
+        path = bridge.fetch_remote_output_file(
+            base, token=token, job_id=saved.job_id, filename=name, dest_path=tmp_path / name,
+        )
+        assert path.read_bytes() == expected
+    status, archive = bridge._http_request(f'{base}/v1/jobs/{saved.job_id}/artifact', token=token)
+    assert status == 200
+    bridge._verify_artifact_zip_against_manifest(archive, job)
+    if count == 200000:
+        with pytest.raises(RuntimeError, match='disagrees'):
+            bridge._verify_artifact_zip_against_manifest(archive, dict(job, output_json_canonical_sha256='0' * 64))
+        target.write_bytes(raw.replace(b'1e8', b'2e8', 1))
+        with pytest.raises(RuntimeError, match='manifest'):
+            bridge._restore_split_output(base, job, token=token)
+
+
+def test_submit_restores_split_output_before_zip_delivery(bridge_fixture, tmp_path):
+    bundle = tmp_path / 'input'
+    bundle.mkdir()
+    job = submit_remote_build(
+        bridge_fixture['url'], token=bridge_fixture['token'], template='tpms_implicit.ntop',
+        inputs_payload={'inputs': [], 'mock_mode': 'exponents'}, bundle_dir=bundle, output_dir=tmp_path / 'out',
+        save_notebook=False, poll_interval_s=0.05, timeout_s=20,
+    )
+    assert job['output_json'] == [1e8] * 200000
+    assert (tmp_path / 'out' / 'a.txt').read_bytes() == b'a'
 
 
 def test_ntop_remote_uses_only_stdlib_imports():

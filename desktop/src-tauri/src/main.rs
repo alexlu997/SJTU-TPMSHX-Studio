@@ -775,6 +775,8 @@ fn main() {
     if let Err(e) = workspace::init() {
         workspace::fail(&e)
     }
+    // The workspace lock protects recovery for both ordinary and streamed saves.
+    save::reclaim_stream_intents();
     // Give the WebView its own profile even if the parent set a global override.
     std::env::remove_var("WEBVIEW2_USER_DATA_FOLDER");
     for (name, _) in std::env::vars_os() {
@@ -878,7 +880,6 @@ fn main() {
             record_check
         ])
         .setup(|app| {
-            save::reclaim_stream_intents();
             let data = paths().v1.join("webview");
 
             let builder =

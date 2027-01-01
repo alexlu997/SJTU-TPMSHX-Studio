@@ -113,6 +113,18 @@ def continuous_fine(args, context):
         return failed("failed", "invalid", "Cannot recompute the selected design.")
 
 
+def parametric_design(folder, original, design, current):
+    from tm1.applications.worker.study_api import resolve_design
+
+    pick = dict(
+        key=dict(index=design["index"], row_sha256=design["row_sha256"]),
+        condition_id=design["condition_id"],
+        grid=design["grid"],
+        variant=design["variant"],
+    )
+    return resolve_design(folder, original, pick, current)
+
+
 def _source(args):
     from tm1.applications.optimization.optimization_job import load_design
     from tm1.applications.optimization.study_view import batch_conditions
@@ -139,15 +151,7 @@ def _source(args):
                 r for r in batch_conditions(folder, row["directory"]) if r[0]["condition_id"] == cid
             )
         else:
-            from tm1.applications.worker.study_api import resolve_design
-
-            pick = dict(
-                key=dict(index=index, row_sha256=design["row_sha256"]),
-                condition_id=design["condition_id"],
-                grid=design["grid"],
-                variant=design.get("variant", "rounded" if design["grid"] == "fine" else "raw"),
-            )
-            config, artifact, _ = resolve_design(folder, original, pick, original["config"])
+            config, artifact, _ = parametric_design(folder, original, design, original["config"])
         case, run, case_id, result_id = artifact
         hashes.update(row_sha256=design["row_sha256"])
         accepted.update(index=index, original=original)
@@ -179,12 +183,18 @@ def _bundle(args, context):
     sample = args["sample"]
     dest = Path(args["output_dir"])
     write = args.get("op") == "write"
+    selection = {}
+    if "design" in args:
+        selection = dict(
+            variant=args["design"]["variant"], config_sha256=inputs["source_hashes"]["config_sha256"]
+        )
     if args.get("route") == "csv_v1":
         index = args["design"]["index"]
         counts = sample["counts"]
         continuous_export_input(inputs["report"], index, counts)
         plan = digest(["csv_v1", args["design"], counts])
         summary = dict(
+            **selection,
             route="csv_v1",
             export_allowed=True,
             plan_sha256=plan,
@@ -214,6 +224,7 @@ def _bundle(args, context):
         )
     }
     summary.update(
+        **selection,
         source_sha256=pre["stamp"]["source_sha256"],
         plan_K=plan.phase.iterations,
         include_implicit=pre["implicit"]["requested"],

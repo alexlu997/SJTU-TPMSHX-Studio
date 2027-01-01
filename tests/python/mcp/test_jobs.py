@@ -157,6 +157,49 @@ def study(kind):
     return dict(params, config=params.pop("base")["config"], profile="legacy")
 
 
+def _design_calls(design, config):
+    args = dict(source=dict(design=design), sample=PHASE)
+    return [
+        ("study_load_design", dict(design=design, current_config=config)),
+        ("lattice_qc", args),
+        ("export_ntop_bundle", dict(args, op="preview", route="phase_v2")),
+    ]
+
+
+def _missing_variant(c, design, config):
+    for name, args in _design_calls(design, config):
+        for dry in (True, False):
+            c.call(name, dict(args, dry_run=dry, request_id=uid()), rejected="stale_source")
+
+
+def _check_variants(c, design, config, doc):
+    index = design["index"]
+    hashes = {}
+    for selection in ({}, dict(variant="raw"), dict(variant="rounded"), dict(grid="fine")):
+        variant = selection.get("variant", "rounded")
+        calls = _design_calls(dict(design, **selection), config)
+        results = []
+        for name, args in calls:
+            assert c.call(name, dict(args, dry_run=True, request_id=uid()))["admissible"]
+            results.append(c.run(name, **args))
+        loaded, qc, preview = results
+        assert loaded["source"]["variant"] == variant
+        assert {r["variant"] for r in results} == {variant}
+        assert {r["config_sha256"] for r in results} == {digest(loaded["config"])}
+        assert qc["plan_sha256"] == preview["plan_sha256"]
+        assert qc["phase_plan_sha256"] == preview["phase_plan_sha256"]
+        geometry = loaded["config"]["geometry"]
+        rounded = doc["fine_checks"][str(index)]["rounding"]["rounded_x_decision"]
+        expected = rounded if variant == "rounded" else doc["history"][index]["x_decision"]
+        assert [geometry["L_cell_mm"], geometry["t_wall_mm"]] == expected
+        if not selection.get("grid"):
+            hashes[selection.get("variant")] = (qc["config_sha256"], qc["phase_plan_sha256"])
+    assert hashes[None] == hashes["rounded"]
+    assert all(a != b for a, b in zip(hashes["raw"], hashes["rounded"]))
+    _missing_variant(c, dict(design, grid="fine", variant="raw"), config)
+    _missing_variant(c, dict(design, condition_id="absent"), config)
+
+
 @pytest.mark.parametrize("kind", ["continuous", "parametric"])
 def test_sobol_load_fine_and_csv(tmp_path, kind):
     with Client(tmp_path / "root") as c:
@@ -175,8 +218,11 @@ def test_sobol_load_fine_and_csv(tmp_path, kind):
         design = dict(study=ref, index=row["index"], row_sha256=row["row_sha256"])
         if kind == "parametric":
             design.update(grid="coarse", condition_id="current")
+            _missing_variant(c, dict(design, variant="rounded"), params["config"])
+            _missing_variant(c, dict(design, grid="fine"), params["config"])
         loaded = c.run("study_load_design", design=design, current_config=params["config"])
         assert loaded["config_sha256"] == digest(loaded["config"])
+        assert loaded["variant"] == ("raw" if kind == "parametric" else "field")
         if kind == "continuous":
             args = dict(route="csv_v1", source=dict(design=design), sample=dict(counts=[5, 5, 5]))
             pre = c.run("export_ntop_bundle", **args, op="preview")
@@ -203,6 +249,79 @@ def test_sobol_load_fine_and_csv(tmp_path, kind):
             assert fine["checks"] == [dict(index=row["index"], state=verdict)]
             assert (row["index"] in fine["verified"]) == (verdict in ("passed_formal", "passed_exploration"))
             assert (row["index"] in fine["flipped"]) == (verdict == "flipped")
+            checked = next(r for r in fine["pareto"] if r["index"] == row["index"])
+            _check_variants(
+                c, dict(design, study=fine["study"], row_sha256=checked["row_sha256"]), params["config"], doc
+            )
         else:
-            assert fine["checks"] == [dict(index=row["index"], state="recomputed")]
+            assert fine["checks"] == [
+                dict(
+                    index=row["index"], state="recomputed", feasible=None, reason="no_engineering_constraints"
+                )
+            ]
+            assert fine["verified"] == fine["flipped"] == []
         c.call("fine_check", dict(follow, request_id=uid()), rejected="stale_revision")
+
+
+@pytest.mark.parametrize("tight,multiple", [(True, False), (False, False), (True, True)])
+def test_continuous_fine_constraints(tmp_path, tight, multiple):
+    from tm1.applications.optimization.optimization_job import condition_inputs
+    from tm1.data_types.compute_config import ComputeConfig
+
+    params = optimization(kind="continuous", mode="min_mass")
+    params.update(config=params.pop("base")["config"], profile="legacy")
+    limits = params["mass_requirements"]["conditions"]
+    if multiple:
+        _, cfg, a, b = condition_inputs(ComputeConfig.from_dict(params["config"]), None)[0]
+        limits["loose"] = dict(limits["current"])
+        params["conditions"] = [
+            dict(
+                condition_id=cid,
+                T_in_A_K=cfg.fluid_A.T_in_K,
+                T_in_B_K=cfg.fluid_B.T_in_K,
+                P_in_A_Pa=cfg.fluid_A.P_in_Pa,
+                P_in_B_Pa=cfg.fluid_B.P_in_Pa,
+                mass_flow_A_kg_s=a,
+                mass_flow_B_kg_s=b,
+            )
+            for cid in limits
+        ]
+    if tight:
+        limits["current"]["dP_B_max_Pa"] = 2640.5
+    with Client(tmp_path / "root") as c:
+        result = c.run("optimize_start", **params)
+        row = result["pareto"][0]
+        index = row["index"]
+        fine = c.run(
+            "fine_check",
+            study=result["study"],
+            mode="single",
+            expected_revision=result["revision"],
+            design_index=index,
+            row_sha256=row["row_sha256"],
+            fine_grid=[16, 12, 8],
+        )
+        doc = json.loads((c.root / "studies" / fine["study"]["job_id"] / "optimization.json").read_bytes())
+        actual = doc["continuous_checks"][str(index)]["fine_constraint_checks"]
+        page = c.call("job_status", dict(job_id=fine["study"]["job_id"], section="pareto", limit=1))
+        coarse = page["pareto"][0]["constraint_checks"]
+        assert coarse == doc["history"][index]["constraint_checks"]
+        assert coarse["current"]["feasible"] is True
+        assert (actual["current"]["dP_B_Pa"] > limits["current"]["dP_B_max_Pa"]) is tight
+        assert fine["verified"] == ([] if tight else [index])
+        assert fine["flipped"] == ([index] if tight else [])
+        assert fine["checks"] == [
+            dict(
+                index=index,
+                state="flipped" if tight else "passed",
+                feasible=not tight,
+                reason="fine_constraints_exceeded" if tight else None,
+                fine_constraint_checks={
+                    cid: dict(
+                        feasible=cid != "current" or not tight,
+                        exceeded=["pressure_excess_B"] if cid == "current" and tight else [],
+                    )
+                    for cid in limits
+                },
+            )
+        ]
