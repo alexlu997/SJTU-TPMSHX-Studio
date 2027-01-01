@@ -1,6 +1,8 @@
 """Replay desktop HX cases, checkpoints and physical permutations."""
 
 from dataclasses import replace
+from hashlib import sha256
+import json
 
 import numpy as np
 import pytest
@@ -11,11 +13,64 @@ from tm1.cpp_interface import _native_df
 from tm1.data_types.portable_data import mutable_data
 from tm1.data_types.persistence_validation import validate_result, validate_case
 from tm1.preprocess.api import prepare_case
+from tm1.preprocess import desktop_hx
 from tm1.data_types.compute_config import ZoneInputConfig, PartialBCConfig
 from tm1.applications.recovery import compute_run, resume_run, PausedRun
 from tm1.file_io.case_io import load_case, save_case
 from tm1.file_io.result_io import load_result, load_result_header, save_result
 from tm1.solvers.api import run_case
+
+
+def resource_copy(tmp_path, monkeypatch, newline):
+    """Build an independent checkout and return its old raw-byte digest."""
+    folder = tmp_path / ('crlf' if newline == b'\r\n' else 'lf')
+    folder.mkdir(exist_ok=True)
+    hashes = {}
+    for name in ('desktop_hx_v1', 'preparation_df_v1', 'model_parameters_v1', 'co2_segment2_v1', 'sco2_effective_nu'):
+        data = (desktop_hx._RESOURCES / (name + '.json')).read_bytes().replace(b'\r\n', b'\n')
+        raw = data.replace(b'\n', newline)
+        (folder / (name + '.json')).write_bytes(raw)
+        hashes[name] = sha256(raw).hexdigest()
+    monkeypatch.setattr(desktop_hx, '_RESOURCES', folder)
+    return sha256(json.dumps(hashes, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+@pytest.mark.parametrize('newline', [b'\n', b'\r\n'])
+def test_archive_and_checkpoint_across_line_endings(tmp_path, monkeypatch, newline):
+    conf = cfg(layout='XY')
+    first = resource_copy(tmp_path, monkeypatch, newline)
+    canonical = desktop_hx.resources_sha256()
+    folder = tmp_path / 'paused'
+    with monkeypatch.context() as old:
+        old.setattr(desktop_hx, 'resources_sha256', lambda: first)
+        with pytest.raises(PausedRun):
+            compute_run(conf, folder, case_id='hx', checkpoint_interval_s=1., control=control(), pause_check=lambda: True)
+        compute_run(conf, tmp_path / 'done', case_id='hx', checkpoint_interval_s=1., control=control())
+    other = resource_copy(tmp_path, monkeypatch, b'\r\n' if newline == b'\n' else b'\n')
+    assert first != other
+    assert desktop_hx.resources_sha256() == canonical == (first if newline == b'\n' else other)
+    assert set(desktop_hx.accepted_resources_sha256()) == {first, other}
+    case = load_case(folder / 'case.yaml')
+    assert case.parameters['calibration_evidence']['resources_sha256'] == first
+    _, result, _ = resume_run(folder / 'checkpoint.h5', tmp_path / 'resumed', control=control())
+    path = tmp_path / 'done/results.h5'
+    for archived in (load_result_header(path), load_result(path)):
+        assert archived.metadata['calibration_evidence'] == result.metadata['calibration_evidence']
+        assert archived.metadata['calibration_evidence']['resources_sha256'] == first
+    for name, coefficient in (
+        ('desktop_hx_v1', b'0.028'), ('preparation_df_v1', b'3.2788759419747464'),
+        ('model_parameters_v1', b'8.314'), ('co2_segment2_v1', b'10000.0'), ('sco2_effective_nu', b'4.1064'),
+    ):
+        model = desktop_hx._RESOURCES / (name + '.json')
+        original = model.read_bytes()
+        changed = original.replace(coefficient, str(float(coefficient) + .01).encode(), 1)
+        assert json.loads(changed) != json.loads(original)
+        model.write_bytes(changed)
+        assert not {first, other}.intersection(desktop_hx.accepted_resources_sha256())
+        for load, saved in ((load_case, folder / 'case.yaml'), (load_result_header, path), (load_result, path)):
+            with pytest.raises(ValueError, match='calibration evidence'):
+                load(saved)
+        model.write_bytes(original)
 
 
 @pytest.mark.parametrize('dim', [2, 3])

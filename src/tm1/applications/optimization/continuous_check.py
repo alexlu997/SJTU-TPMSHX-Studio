@@ -6,7 +6,7 @@ from tm1.file_io.file_snapshot import copy_tree, copy_saved_file
 from tm1.file_io.text_file import read_json, write_json
 from .multi_condition import evaluate_compact_condition_batch
 from .multi_condition_optimizer import _saved_conditions, validate_continuous_search
-from .mass_design import mass_observation
+from .mass_design import mass_observation, validate_mass_requirements
 
 
 def recompute(source, out, args, context):
@@ -26,6 +26,11 @@ def recompute(source, out, args, context):
     frozen = read_json(source / "optimization-input.json")
     validate_continuous_search(frozen, record)
     inputs = _saved_conditions(frozen)
+    mass = frozen.get("mass_requirements")
+    if mass is not None:
+        mass = validate_mass_requirements(mass, [cid for cid, *_ in inputs])
+    if mass != record.get("mass_requirements"):
+        raise ValueError("Saved mass requirements differ from the frozen input.")
     coarse = inputs[0][1].solver
     if any(
         type(n) is not int or n <= getattr(coarse, "N" + a) for a, n in zip("xyz", grid)
@@ -53,8 +58,8 @@ def recompute(source, out, args, context):
     rel = f"continuous_{i:04d}"
     root = out / rel
     root.mkdir()
-    kwargs = dict(control=context.control, workers=1, mid_solve_checkpoint=False)
-    mass = frozen.get("mass_requirements")
+    kwargs = dict(control=context.control, workers=1, mid_solve_checkpoint=False,
+                  allow_nu_re_extrapolation=(mass or {}).get("allow_nu_re_extrapolation", False))
     baseline = None
     if not mass:
         ref = evaluate_compact_condition_batch(

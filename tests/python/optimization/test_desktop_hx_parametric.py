@@ -93,35 +93,57 @@ def test_mixed_model_and_partial_port():
         build_parametric_space(mismatch, **args)
 
 
-def test_real_coarse_rounded_and_fine(tmp_path):
+@pytest.mark.parametrize('layout,newline', [('XY', b'\r\n'), ('XY', b'\n'), ('XYZ', b'\n'), ('', b'\n')])
+def test_real_coarse_rounded_and_fine(tmp_path, monkeypatch, layout, newline):
+    import json
+
+    from tests.python.solver.test_desktop_hx_replay import resource_copy
+    from tm1.preprocess import desktop_hx
+
     req = {
         'objective_mode': 'pareto_q_dp',
         'conditions': {'one': {'Q_min_W': 20.0, 'dP_A_max_Pa': 1e5, 'dP_B_max_Pa': 1e5}},
     }
     path = tmp_path / 'study'
-    r = optimize(
-        conditions(),
-        **args,
-        control=control(),
-        workers=1,
-        method='sobol',
-        n_init=1,
-        n_iter=0,
-        initial_candidates=[[0.06024, 0.03021]],
-        parametric_requirements=req,
-        output_dir=path,
-        fine_check={'fine_grid': [12, 9, 6]},
-    )
+    base = cfg(layout=layout)
+    stamp = resource_copy(tmp_path, monkeypatch, newline)
+    with monkeypatch.context() as old:
+        old.setattr(desktop_hx, 'resources_sha256', lambda: stamp)
+        optimize(
+            conditions(base),
+            **args,
+            control=control(),
+            workers=1,
+            method='sobol',
+            n_init=1,
+            n_iter=0,
+            initial_candidates=[[0.06024, 0.03021]],
+            parametric_requirements=req,
+            output_dir=path,
+            fine_check={'fine_grid': [12, 9, 6]},
+        )
+    resource_copy(tmp_path, monkeypatch, b'\r\n' if newline == b'\n' else b'\n')
+    r = json.loads((path / 'optimization.json').read_bytes())
+    assert r['history'][0]['condition_eligibility']['one']['calibration_evidence']['resources_sha256'] == stamp
     assert r['n_usable'] == r['n_coarse_exploration'] == 1 and r['n_coarse_formal'] == r['n_failed'] == 0
     assert r['history'][0]['point_verification_status'] == 'passed_exploration'
     assert r['recommendation_track'] == 'exploration'
-    import json
-
     fine = json.loads(next(path.rglob('fine_check.json')).read_text(encoding='utf8'))
     assert set(fine['risk_change']) == {'rounding', 'refinement'}
     for change in fine['risk_change'].values():
         assert set(change) == {'added', 'removed'}
     assert audit_fine_check_evidence(path, r, strict=True)['valid']
+    from tm1.applications.optimization.optimization_job import _load_parametric_design
+
+    def load(grid, variant):
+        return _load_parametric_design(path, r, 0, base.to_dict(), condition_id='one', grid=grid,
+                                       requested_variant=variant)
+
+    for grid, variant in (('coarse', 'raw'), ('coarse', 'rounded'), ('fine', 'rounded')):
+        selected = load(grid, variant)
+        assert selected['design_variant'] == variant
+        assert selected['config']['zones'] == base.to_dict()['zones']
+        assert selected['config']['solver']['Nx'] == (12 if grid == 'fine' else base.solver.Nx)
     row = r['history'][0]
     elig = row['condition_eligibility']['one']
     assert elig['calibration_evidence']['stage'] == 'solved'
@@ -139,3 +161,19 @@ def test_real_coarse_rounded_and_fine(tmp_path):
 
     with pytest.raises(FineCheckEvidenceError, match='invalid desktop HX evidence'):
         audit_fine_check_evidence(path, r, strict=True)
+    row['drag_sources']['B'] = sources['B']
+    from dataclasses import replace
+    from tm1.file_io.case_io import load_case, save_case
+    from tm1.data_types.compute_config import ComputeConfig
+    from tm1.data_types.portable_data import mutable_data
+    from tm1.preprocess.api import prepare_case
+
+    directory = path / row['directory']
+    batch = json.loads((directory / 'batch.json').read_bytes())
+    case_file = directory / batch['conditions'][0]['case_file']
+    saved = load_case(case_file)
+    config = ComputeConfig.from_dict(mutable_data(saved.config_snapshot), prepared_grid=True)
+    altered = replace(config, solver=replace(config.solver, max_iter_simple=config.solver.max_iter_simple + 1))
+    save_case(prepare_case(altered, case_id=saved.case_id), case_file)
+    with pytest.raises(ValueError, match='configuration differs'):
+        load('coarse', 'raw')

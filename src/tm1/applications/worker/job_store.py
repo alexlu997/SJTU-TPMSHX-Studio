@@ -134,7 +134,9 @@ class Job:
             if key in data:
                 self.runtime[key] = data[key]
 
-    def mark_ready(self, result_id):
+    def mark_ready(self, result_id, calibration_evidence=None):
+        if calibration_evidence is not None:
+            self.values['calibration_evidence'] = calibration_evidence
         if (self.runtime and self.state == 'completed' and self.returned_ns is not None
                 and result_id and result_id == self.runtime.get('result_id') and self.ready_ns is None):
             self.ready_ns = monotonic_ns()
@@ -238,7 +240,7 @@ class JobStore:
                 self._index.execute('CREATE TABLE archived (id TEXT PRIMARY KEY, key TEXT UNIQUE, digest BLOB, '
                                     'extra TEXT, state TEXT, archive_required INTEGER)')
             key = job.record['idempotency_key']
-            extra = compact([job.latest, job.runtime, job.returned_ns, job.ready_ns])
+            extra = compact([job.latest, job.runtime, job.returned_ns, job.ready_ns, job.values.get('calibration_evidence')])
             self._index.execute('INSERT OR REPLACE INTO archived VALUES (?, ?, ?, ?, ?, ?)',
                                 (job.job_id, key, self._digest(job), extra, job.state, job.archive_required))
             del self.jobs[job.job_id]
@@ -260,7 +262,9 @@ class JobStore:
                 raise ValueError('Invalid terminal job')
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
             raise ProtocolError(-32000, 'job.not_found', 'Archived job changed', job_id=job_id) from exc
-        job.latest, job.runtime, job.returned_ns, job.ready_ns = json.loads(row[1])
+        job.latest, job.runtime, job.returned_ns, job.ready_ns, calibration = json.loads(row[1])
+        if calibration is not None:
+            job.values['calibration_evidence'] = calibration
         job.archive_required = bool(row[2])
         self.register(job)
         self.trim()

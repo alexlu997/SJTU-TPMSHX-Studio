@@ -115,6 +115,41 @@ def quick():
     ]["task"]
 
 
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_hx_quick_cross_checkout(tmp_path, monkeypatch, newline):
+    from .test_desktop_hx_design import quick_case
+    from .test_desktop_hx_matrix import control
+    from tests.python.solver.test_desktop_hx_replay import resource_copy
+    from tm1.applications.design import desktop_design, record
+    from tm1.applications.design.sizing import size_fixed_cell
+    from tm1.preprocess import desktop_hx
+
+    source = resource_copy(tmp_path, monkeypatch, newline)
+    case = quick_case()
+    path = tmp_path / record.FILE_NAME
+    with monkeypatch.context() as old:
+        old.setattr(desktop_hx, "resources_sha256", lambda: source)
+        design = size_fixed_cell([case], "Gyroid", 6.4, .46, df_mode="experimental", prop_model="mean", control=control())
+        record.write(path, cases_file="inline", cases=[case], options=dict(df_mode="experimental"),
+                     designs=[design], termination_reason="completed", elapsed_s=1., provenance={})
+        task = json.loads((FIXTURES / "quick_hx_request.json").read_bytes())["request"]["task"]
+        saved = record.case_row(case)
+        task.update(resources_sha256=source, cases=[{k: saved[k] for k in task["cases"][0]}])
+    resource_copy(tmp_path, monkeypatch, b"\r\n" if newline == b"\n" else b"\n")
+    before = path.read_bytes()
+    data = record.read(path)
+    assert data["inputs"]["cases"][0]["resources_sha256"] == source
+    pick = dict(key=dict(index=0), condition_id=str(case.case), grid="screening")
+    resolved, _ = desktop_design.resolve(tmp_path, task, pick)
+    assert resolved["flags"]["desktop_hx_v1"] and path.read_bytes() == before
+    model = desktop_hx._RESOURCES / "model_parameters_v1.json"
+    model.write_bytes(model.read_bytes().replace(b"8.314", b"8.315"))
+    with pytest.raises(ValueError, match="different desktop HX resources"):
+        record.read(path)
+    with pytest.raises(ProtocolError):
+        desktop_design._conditions(task)
+
+
 def test_contract():
     plain = Catalog()
     desktop = Catalog(desktop_history=True)
@@ -1052,6 +1087,37 @@ def hx_base():
             bc[prefix + "_ctr"] = 0.0035
             bc[prefix + "_w"] = 0.007
     return dict(config=c, revision=1)
+
+
+@pytest.mark.parametrize("layout", ["XY", ""])
+def test_hx_parametric_load_all_variants(tmp_path, layout):
+    from .test_desktop_hx_matrix import cfg
+
+    task = optimization("parametric")
+    task["base"]["config"] = cfg(layout=layout).to_dict()
+    task["search"]["n_init"] = 1
+    task["parametric_space"].update(variables=["L_dom_m", "H_dom_m"],
+                                    bounds=[[.05, .08], [.025, .05]], min_cells_per_axis=2)
+    task["parametric_requirements"]["conditions"]["current"].update(dP_A_max_Pa=1e5, dP_B_max_Pa=1e5)
+    with desktop_worker(tmp_path, f"{uuid4()}-1", hx=True) as (client, _):
+        opened = view(client, wait(client, submit(client, task)))
+        key = opened["rows"]["items"][0]["key"]
+        fine = dict(kind="fine", key=key, recommendation_revision=opened["recommendation_revision"],
+                    fine_grid=[12, 9, 6])
+        checked = view(client, wait(client, submit(client, fine)))
+        detail = call(client, "detail", key=checked["rows"]["items"][0]["key"])
+        picks = [choice["pick"] for choice in detail["choices"]]
+        assert {(pick["grid"], pick["variant"]) for pick in picks} == {
+            ("coarse", "raw"), ("coarse", "rounded"), ("fine", "rounded")}
+        for pick in picks:
+            load = dict(kind="load", pick=pick, base=task["base"])
+            value = wait(client, submit(client, load))["result"]["value"]
+            assert value["mode"] == ("locked" if layout else "editable")
+            assert value["source"]["pick"] == pick
+            if layout:
+                assert value["result_id"] and value["thermal"]["result_sha256"]
+            else:
+                assert not value["config"]["zones"]["enabled"]
 
 
 def test_hx_quick(tmp_path):

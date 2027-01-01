@@ -12,17 +12,23 @@ from .defaults import _DESKTOP_QUICK_FLUIDS, _QUICK_FLUIDS
 
 
 def _conditions(task):
-    from tm1.preprocess.desktop_hx import resources_sha256
+    from tm1.preprocess.desktop_hx import accepted_resources_sha256, resources_sha256
     desktop = task.get('desktop_hx_v1', False)
     if type(desktop) is not bool:
         reject("invalid", "task.desktop_hx_v1")
     if desktop:
         from tm1.physical_models.nu_correlations import sco2_effective_nu_config
         if (task.get("parameter_version") != sco2_effective_nu_config().parameter_version
-                or task.get("resources_sha256") != resources_sha256()):
+                or task.get("resources_sha256") not in accepted_resources_sha256()):
             reject("evidence_invalid")
         return [dict(r, desktop_hx_v1=True, resources_sha256=resources_sha256()) for r in task["cases"]]
     return task["cases"]
+
+
+def _saved_cases(data):
+    from tm1.preprocess.desktop_hx import resources_sha256
+    # record.read verified each original digest. Compare every other field as saved.
+    return [dict(row, resources_sha256=resources_sha256()) for row in data["inputs"]["cases"]]
 
 
 def seed(base):
@@ -107,7 +113,7 @@ def run(task, original, source, out, context):
     desktop = (task if task["kind"] == "quick" else original).get("desktop_hx_v1", False)
     mode = "experimental" if desktop else "cfd_smooth"
     if desktop and task["kind"] != "quick":
-        if _conditions(original) != record.read(source / record.FILE_NAME)["inputs"]["cases"]:
+        if _conditions(original) != _saved_cases(record.read(source / record.FILE_NAME)):
             reject("evidence_invalid")
     if task["kind"] == "quick":
         for r in task["cases"]:
@@ -157,7 +163,7 @@ def resolve(folder, original, pick):
     if not d.feasible or data["partial"] or data["termination_reason"] != "completed":
         reject("not_ready")
     if case.desktop_hx_v1:
-        if record.case_row(case) not in data["inputs"]["cases"]:
+        if record.case_row(case) not in _saved_cases(data):
             reject("evidence_invalid")
         verify_3d.check_screening_basis(d, [case])
     template = original["port_template"]

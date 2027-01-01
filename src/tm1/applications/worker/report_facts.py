@@ -107,6 +107,7 @@ def report_facts(service, *, job_id, row_version, expected_result_id=None, expec
     store = service.history
     jid = _require_uuid(job_id, 'params.job_id')
     version = _require_pos_int(row_version, 'params.row_version')
+    store.retry_pending_seals(jid)
     db = store._db()
     attempt = db.execute('SELECT * FROM attempts WHERE job_id=?', (jid,)).fetchone()
     if not attempt:
@@ -114,6 +115,8 @@ def report_facts(service, *, job_id, row_version, expected_result_id=None, expec
     entry = db.execute('SELECT * FROM entries WHERE number=?', (attempt['number'],)).fetchone()
     if not entry or entry['row_version'] != version or entry['current_job_id'] != jid:
         raise ProtocolError(-32000, 'history.conflict', '历史记录已变更。')
+    if entry['check_reason'] == 'seal_pending':
+        raise ProtocolError(-32000, 'result.not_ready', '历史封存待核验，请稍后重试。')
     if attempt['state'] != 'completed' or entry['state'] != 'completed':
         raise ProtocolError(-32000, 'result.not_ready', '计算尚未完成。')
     if ((expected_result_id is not None and expected_result_id != attempt['result_id'])

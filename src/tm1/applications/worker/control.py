@@ -846,6 +846,7 @@ class Reads:
             raise ProtocolError(-32000, 'block.busy', 'The read queue is full.')
         if method in ARCHIVE:
             from .history_store import HistoryRead
+            service.history.retry_pending_seals(params.get('job_id'))
             handler = service.catalog.handler(method)
             read.history = HistoryRead(service.history, method, params)
             def history_read():

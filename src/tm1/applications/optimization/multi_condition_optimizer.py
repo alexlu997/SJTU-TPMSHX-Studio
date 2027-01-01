@@ -95,8 +95,19 @@ def _gradient_designs(frozen, cfg, lower, upper):
     return np.asarray(fixed), dict(sobol_consumed=consumed, duplicate_atol=1e-12, seeded_checks=checks)
 
 
+def _validate_resources(frozen, record=None):
+    desktop = any(row['config'].get('flags', {}).get('desktop_hx_v1') for row in frozen['conditions'])
+    if desktop or 'resources_sha256' in frozen or record is not None and 'resources_sha256' in record:
+        from tm1.preprocess.desktop_hx import accepted_resources_sha256
+        stamp = frozen.get('resources_sha256')
+        _require(desktop and stamp in accepted_resources_sha256()
+                 and (record is None or record.get('resources_sha256') == stamp),
+                 'missing or different desktop HX resources')
+
+
 def validate_continuous_search(frozen, record, original=None):
     """Validate a frozen study before replay, selection, or grid refinement."""
+    _validate_resources(frozen, record)
     original = frozen if original is None else original
     if not any('smoothness' in doc or 'proposal_policy' in doc for doc in (original, frozen, record)):
         return
@@ -247,6 +258,7 @@ def _outside_saved_search(search_directory, output_dir, message):
 def _fixed_input(path):
     frozen = json.loads(path.read_text(encoding='utf-8'))
     _require(frozen.get('format') == 'optimization_v1', 'saved search does not have a supported fixed input')
+    _validate_resources(frozen)
     return frozen
 def _saved_conditions(frozen): return [(r['condition_id'], saved_condition_config(r), r['mass_flow_A_kg_s'], r['mass_flow_B_kg_s']) for r in frozen['conditions']]
 def _frozen_run_kwargs(frozen):
@@ -370,6 +382,10 @@ def _run_multi_condition_optimization(
         designs, sampling['gradient_sampling'] = _gradient_designs(frozen, config, lower, upper)
     if resume_from is not None:
         source_root, saved, saved_input = resume_from
+        if config.flags.desktop_hx_v1:
+            # Preserve the original input and report together after verification.
+            _validate_resources(saved_input, saved)
+            frozen['resources_sha256'] = saved_input['resources_sha256']
         _require(saved_input == frozen, 'saved search input or software versions differ from this execution')
         validate_continuous_search(frozen, saved)
         _check_saved_search(saved, frozen, designs, lower, upper)

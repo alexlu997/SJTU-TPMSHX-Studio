@@ -129,8 +129,8 @@ def case_row(case):
 def design_case(row):
     from .cases import DesignCase
     if row.get('desktop_hx_v1'):
-        from tm1.preprocess.desktop_hx import resources_sha256
-        if row.get('resources_sha256') != resources_sha256():
+        from tm1.preprocess.desktop_hx import accepted_resources_sha256
+        if row.get('resources_sha256') not in accepted_resources_sha256():
             raise ValueError('missing or different desktop HX resources')
     return DesignCase(desktop_hx_v1=row.get('desktop_hx_v1', False), **{key: _read_float(row[name]) if key not in ('hot_fluid', 'cold_fluid') else row[name]
                          for key, name in _CASE.items()})

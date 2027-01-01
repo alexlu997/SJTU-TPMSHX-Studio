@@ -3,6 +3,7 @@
 from copy import deepcopy
 from pathlib import Path
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -89,3 +90,81 @@ def test_sobol_restart(tmp_path):
     report = exercise_search(tmp_path, "sobol", 2)
     checks = report["gradient_sampling"]["seeded_checks"]
     assert any(c["L"]["reduction_factor"] < 1 for c in checks)
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_cross_checkout_resume_and_recheck(tmp_path, monkeypatch, newline):
+    from tests.python.solver.test_desktop_hx_replay import resource_copy
+    from tm1.preprocess import desktop_hx
+    from tm1.file_io.result_io import load_result_header
+    from tm1.applications.optimization.continuous_check import recompute
+
+    base = cfg(layout="")
+    source = tmp_path / "source"
+    original = resource_copy(tmp_path, monkeypatch, newline)
+    mass = dict(solid_density_kg_m3=8000., conditions=dict(
+        one=dict(Q_min_W=140., dP_A_max_Pa=1e6, dP_B_max_Pa=1e6)))
+    with monkeypatch.context() as old:
+        old.setattr(desktop_hx, "resources_sha256", lambda: original)
+        report = run(conditions(base), output_dir=source, method="sobol", n_init=2, n_iter=0,
+                     field_spec=dict(n_ctrl_x=2, n_ctrl_y=2, symmetric_y=False, spline_order=1,
+                                     L_bounds=[4., 8.], t_bounds=[.3, .6]),
+                     mass_requirements=mass, workers=1, control=control())
+    resource_copy(tmp_path, monkeypatch, b"\r\n" if newline == b"\n" else b"\n")
+    saved = source / "optimization.json"
+    i = report["pareto_indices"][0]
+    assert report["resources_sha256"] == original
+    resumed = resume(saved, output_dir=tmp_path / "resume", control=control(), workers=1)
+    assert resumed["status"] == "completed" and resumed["pareto_indices"] == report["pareto_indices"]
+    args = dict(design_index=i, fine_grid=[16, 12, 8])
+    context = SimpleNamespace(control=control())
+    fine = tmp_path / "fine"
+    assert recompute(source, fine, args, context)["state"] == "completed"
+    assert load_design(fine, i, base.to_dict())["config"]["zones"]["enabled"]
+    for path in fine.rglob("results.h5"):
+        assert load_result_header(path).metadata["calibration_evidence"]["resources_sha256"] in (
+            original, desktop_hx.resources_sha256())
+    model = desktop_hx._RESOURCES / "desktop_hx_v1.json"
+    model.write_bytes(model.read_bytes().replace(b"0.028", b"0.029"))
+    for operation in (lambda: recompute(source, tmp_path / "invalid", args, context),
+                      lambda: resume(saved, output_dir=tmp_path / "invalid", control=control(), workers=1)):
+        with pytest.raises(ValueError, match="resources"):
+            operation()
+        assert not (tmp_path / "invalid").exists()
+
+
+def test_fine_check_keeps_nu_re_extrapolation(tmp_path):
+    from tests.python.worker.test_study import optimization
+    from tm1.applications.optimization import optimization_job as job
+    from tm1.data_types.compute_config import ComputeConfig
+
+    task = optimization(kind="continuous", mode="min_mass")
+    task["base"]["config"]["fluid_A"]["u_mps"] = 1.
+    mass = task["mass_requirements"]
+    mass["conditions"]["current"]["Q_min_W"] = 40.
+    mass["allow_nu_re_extrapolation"] = True
+    args = job.study_arguments(ComputeConfig.from_dict(task["base"]["config"]), task["conditions"],
+                               task["field_spec"], **task["search"], mass_requirements=mass)
+    coarse, fine = tmp_path / "coarse", tmp_path / "fine"
+    saved = job._study(**args, output_dir=coarse, workers=1, control=control())
+    i = saved["pareto_indices"][0]
+    assert read(coarse / "optimization-input.json")["mass_requirements"]["allow_nu_re_extrapolation"] is True
+    result = job.fine_check(dict(study_dir=coarse, output_dir=fine, design_index=i, fine_grid=[16, 12, 8]),
+                            SimpleNamespace(control=control(), cli=False))
+    assert result["state"] == "completed"
+    checked = read(fine / "optimization.json")["continuous_checks"][str(i)]
+    assert read(fine / checked["directory"] / "batch.json")["allow_nu_re_extrapolation"] is True
+    for checks in (saved["history"][i]["constraint_checks"], checked["fine_constraint_checks"]):
+        acceptance = checks["current"]["acceptance"]
+        assert acceptance["passed"] is True and acceptance["nu_re_extrapolated"] is True
+        assert acceptance["strict_passed"] is False
+    from tm1.applications.optimization.continuous_check import recompute
+
+    frozen = coarse / "optimization-input.json"
+    changed = read(frozen)
+    changed["mass_requirements"]["allow_nu_re_extrapolation"] = False
+    frozen.write_text(json.dumps(changed), encoding="utf-8")
+    with pytest.raises(ValueError, match="mass requirements"):
+        recompute(coarse, tmp_path / "invalid", dict(design_index=i, fine_grid=[16, 12, 8]),
+                  SimpleNamespace(control=control()))
+    assert not (tmp_path / "invalid").exists()

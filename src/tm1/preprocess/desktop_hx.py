@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, replace
-from functools import lru_cache
 import hashlib
 from importlib.resources import files
 import json
@@ -56,8 +55,7 @@ def _hash_field(field):
     return hashlib.sha256(np.ascontiguousarray(field, dtype='<f8')).hexdigest()
 
 
-@lru_cache(maxsize=1)
-def resources_sha256():
+def _resource_bytes():
     names = (
         'desktop_hx_v1',
         'preparation_df_v1',
@@ -65,9 +63,39 @@ def resources_sha256():
         'co2_segment2_v1',
         'sco2_effective_nu',
     )
-    return _digest(
-        {name: hashlib.sha256((_RESOURCES / (name + '.json')).read_bytes()).hexdigest() for name in names}
-    )
+    return {name: (_RESOURCES / (name + '.json')).read_bytes().replace(b'\r\n', b'\n') for name in names}
+
+
+def _resource_digest(resources):
+    return _digest({name: hashlib.sha256(data).hexdigest() for name, data in resources.items()})
+
+
+def resources_sha256():
+    """Sign the LF form of each model file."""
+    return _resource_digest(_resource_bytes())
+
+
+def accepted_resources_sha256():
+    """Rebuild both historical byte forms from the same five files."""
+    lf = _resource_bytes()
+    crlf = {name: data.replace(b'\n', b'\r\n') for name, data in lf.items()}
+    return _resource_digest(lf), _resource_digest(crlf)
+
+
+class _DragBasis(dict):
+    """Compare a generated basis to an archive without changing its sealed bytes."""
+
+    def __eq__(self, other):
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        if self.get('resources_sha256') == other.get('resources_sha256'):
+            return dict.__eq__(self, dict(other))
+        accepted = accepted_resources_sha256()
+        return (self.get('resources_sha256') in accepted and other.get('resources_sha256') in accepted
+                and dict(self, resources_sha256=other['resources_sha256']) == dict(other))
+
+    def __ne__(self, other):
+        return not self == other
 
 
 def drag_basis(topology, fluid, side):
@@ -78,7 +106,7 @@ def drag_basis(topology, fluid, side):
         )
     else:
         campaign = _SPEC['campaign'][source]
-    return dict(
+    return _DragBasis(
         policy_id=POLICY,
         formula_version=_SPEC['formula_version'],
         resources_sha256=resources_sha256(),
@@ -478,7 +506,7 @@ def _verify_seal(record):
         _digest(check) != stamp
         or check['version'] != _VERSION
         or check['policy_id'] != POLICY
-        or check['resources_sha256'] != resources_sha256()
+        or check['resources_sha256'] not in accepted_resources_sha256()
         or check['formula_version'] != _SPEC['formula_version']
         or check['geometry_model'] != _SPEC['geometry_model']
         or check['overall']['status'] != 'extrapolated'
@@ -486,6 +514,7 @@ def _verify_seal(record):
         or set(sides) != {'A', 'B'}
         or any(
             not isinstance(sides[s], Mapping)
+            or ('drag_basis' in sides[s] and sides[s]['drag_basis']['resources_sha256'] != check['resources_sha256'])
             or (not has_index and (sides[s].get('measured_match') is not False or sides[s].get('campaign_record_id') is not None))
             for s in 'AB'
         )
@@ -570,11 +599,11 @@ def validate_fields(params, fields, shape, *, descriptors=False, df_meta=None):
     for side in 'AB':
         row = record['sides'][side]
         fluid = params[('fluid_type_' if len(shape) == 3 else 'fluid_') + side]
-        basis = drag_basis(topology, fluid, side)
+        basis = dict(drag_basis(topology, fluid, side), resources_sha256=record['resources_sha256'])
         app = params['df_application'][side]
         if (
-            row['drag_basis'] != basis
-            or app['drag_basis'] != basis
+            dict(row['drag_basis']) != basis
+            or dict(app['drag_basis']) != basis
             or app['campaign'] != basis['campaign']
             or app['scale_K'] != 1.0
             or app['pressure_multiplier_applied'] is not False
@@ -723,6 +752,7 @@ def verify_solution(metadata):
         or any(
             record[key] != params['calibration_evidence'][key]
             for key in (
+                'resources_sha256',
                 'config_sha256',
                 'control_sha256',
                 'grid_sha256',
@@ -742,8 +772,8 @@ def verify_solution(metadata):
             or executed['fluid'] != side['fluid']
             or executed['energy']['relation'] != side['thermal']['energy_relation']
             or side['drag_basis'] != drag_basis(params['tpms_type'], side['fluid'], label)
-            or side['drag_basis'] != params['df_application'][label]['drag_basis']
-            or side['drag_basis'] != metadata['df_metadata'][label]['drag_basis']
+            or dict(side['drag_basis']) != dict(params['df_application'][label]['drag_basis'])
+            or dict(side['drag_basis']) != dict(metadata['df_metadata'][label]['drag_basis'])
             or side['drag'] != params['calibration_evidence']['sides'][label]['drag']
             or side['resolved_u_mps'] != params['u_' + label]
             or side['thermal']['alpha'] != params['calibration_evidence']['sides'][label]['thermal']['alpha']

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -46,6 +47,221 @@ def _fast_2d_config() -> dict:
     doc['solver']['Ny'] = 6
     doc['solver']['Nz'] = 1
     return doc
+
+
+def _hx_request():
+    from .test_desktop_hx_matrix import cfg
+    from tm1.applications.worker.query import preflight, preview_grid
+    from tm1.preprocess.api import resolve_inlet_flow_config
+
+    config = cfg(dim=2, layout='')
+    raw = config.to_dict()
+    resolved = resolve_inlet_flow_config(config).to_dict()
+    evidence = preflight(resolved, hx=True)['calibration_evidence']
+    grid = preview_grid(raw, hx=True)
+    return dict(request_id=str(uuid4()), kind='full', config=raw, resolved=resolved,
+                source=dict(kind='report', label='报告算例', id=str(uuid4())),
+                grid_summary=dict(actual_shape=grid['actual_shape']),
+                physics=dict(revision=4, resources_sha256=evidence['resources_sha256'],
+                             evidence_sha256=evidence['overall']['evidence_sha256']))
+
+
+@contextmanager
+def _hx_terminal(workspace, *, pause=False):
+    """Run the child route and stop before the parent seals the submission."""
+    from .test_desktop_hx_matrix import control
+    from tm1.applications.recovery import full
+    from tm1.applications.worker.history_store import collect_build_fingerprint
+    from tm1.applications.worker.job_child import RouteContext
+    from tm1.applications.worker.job_store import JobStore
+
+    sid = f'{uuid4()}-1'
+    fp = collect_build_fingerprint(SimpleNamespace(desktop_engine_commit='a' * 40, desktop_physics='hx-v1',
+                                                   native_library=control().native_library))
+    with ExitStack() as stack:
+        store = HistoryStore(workspace, sid, fp, hx=True)
+        stack.callback(store.close)
+        root = store.session_dir(sid) / 'jobs'
+        root.mkdir(parents=True)
+        jobs = store.job_store = JobStore(root)
+        stack.callback(jobs.close)
+        service = SimpleNamespace(history=store, store=jobs, spawn=lambda _: None)
+        request = _hx_request()
+        job = jobs.get(store.submit(service, **request)['job']['job_id'])
+        with ExitStack() as locks:
+            context = RouteContext(control(), lambda: pause, job.event, locks, runtime=job.runtime_update)
+            outcome = full(job.record['args'], context)
+        assert outcome['state'] == ('paused' if pause else 'completed'), outcome
+        publish(job.directory / 'terminal.json', outcome)
+        job.settle(0)
+        yield service, job, request
+
+
+def _assert_pending(workspace, jid):
+    with closing(sqlite3.connect((workspace / 'v1/history.sqlite3').as_uri() + '?mode=ro', uri=True)) as db:
+        row, = db.execute('''SELECT a.state, e.state, e.check_status, e.check_reason, e.row_version,
+                                    length(a.result_sha256) FROM attempts a JOIN entries e USING(number)
+                             JOIN pending_seals p ON p.job_id=a.job_id WHERE a.job_id=?''', (jid,))
+        assert row[:4] == ('completed', 'completed', 'verifying', 'seal_pending')
+        assert row[5] == 64
+        return dict(job_id=jid, row_version=row[4])
+
+
+@pytest.mark.windows_only
+@pytest.mark.skipif(os.name != 'nt', reason='CreateFileW requires Windows')
+@pytest.mark.parametrize('share', [3, 0])
+def test_locked_history_retries_on_restart(tmp_path, share):
+    import ctypes
+    from tm1.applications.worker.history_store import _CreateFileW, _CloseHandle, _INVALID_HANDLE_VALUE
+
+    sid = f'{uuid4()}-1'
+    request = _hx_request()
+    with desktop_worker(tmp_path, sid, hx=True) as (client, _):
+        client.call('protocol.hello', HELLO)
+        jid = client.call('history.submit', request)['job']['job_id']
+        path = tmp_path / 'v1/runs' / sid / 'jobs' / jid / 'history.json'
+        initial = path.read_bytes()
+        handle = _CreateFileW(str(path), 0x80000000, share, None, 3, 0, None)
+        assert handle not in (None, _INVALID_HANDLE_VALUE), ctypes.get_last_error()
+        try:
+            job = client.wait_state(jid, {'completed', 'failed', 'interrupted'})
+            assert job['state'] == 'completed' and 'calibration_evidence' not in job
+            assert 'ready_age_ms' not in job['runtime']
+            key = _assert_pending(tmp_path, jid)
+            for op in ('history.open', 'history.report_facts'):
+                assert client.response(client.send(op, key))['error']['data']['code'] == 'result.not_ready'
+            assert 'error' in client.response(client.send('history.rebuild', {}))
+            assert _assert_pending(tmp_path, jid) == key
+        finally:
+            assert _CloseHandle(handle)
+        assert path.read_bytes() == initial
+        client.call('sys.shutdown', {})
+    with desktop_worker(tmp_path, f'{uuid4()}-2', hx=True) as (client, _):
+        client.call('protocol.hello', HELLO)
+        opened = client.call('history.open', key)
+        facts = client.call('history.report_facts', key)
+        sealed = path.read_bytes()
+        summary = json.loads(sealed)['terminal_summary']
+        assert summary['calibration_evidence'] == opened['calibration_evidence'] == facts['calibration_evidence']
+        assert summary['calibration_evidence']['stage'] == 'solved'
+        for field in ('result_id', 'result_sha256', 'metrics_sha256'):
+            assert summary[field] == facts[field] == opened[field]
+        assert not client.call('history.submit', request)['created']
+        assert client.call('history.rebuild', {}) == dict(entries=1, attempts=1, skipped=0)
+        row, = client.call('history.list', dict(visibility='visible'))['items']
+        assert row['state'] == 'completed' and row['check_status'] == 'ok'
+        assert row['calibration_summary'] == summary['calibration_evidence']['overall']
+        assert client.call('history.open', key) == opened
+        assert client.call('history.report_facts', key) == facts
+        assert path.read_bytes() == sealed
+
+
+@pytest.mark.parametrize('keep_index', [True, False])
+def test_rebuild_unsealed_completed_history(tmp_path, keep_index):
+    from tm1.applications.worker.report_facts import report_facts
+
+    with _hx_terminal(tmp_path) as (service, job, _):
+        store = service.history
+        path = job.directory / 'history.json'
+        original = path.read_bytes()
+        store.on_job_settled(job)
+        # Reproduce an old completed/ok index and a missing terminal summary.
+        path.write_bytes(original)
+        if not keep_index:
+            store._db().execute('DELETE FROM attempts')
+            store._db().execute('DELETE FROM entries')
+        metrics = Path(job.values['outputs']['metrics'])
+        before = metrics.read_bytes()
+        changed = json.loads(before)
+        changed['metrics']['Q']['value'] += 1
+        publish(metrics, changed)
+        with pytest.raises(ProtocolError):
+            store.rebuild()
+        assert path.read_bytes() == original
+        metrics.write_bytes(before)
+        assert store.rebuild() == dict(entries=1, attempts=1, skipped=0)
+        row, = store.list_entries(visibility='visible')['items']
+        assert row['state'] == 'completed' and row['check_status'] == 'ok'
+        key = dict(job_id=job.job_id, row_version=row['row_version'])
+        assert store.open_result(**key)['calibration_evidence'] == report_facts(service, **key)['calibration_evidence']
+
+
+@pytest.mark.parametrize('fault,trigger', [('read', 'open'), ('replace', 'list'), ('evidence', 'report'),
+                                            ('after_replace', 'rebuild')])
+def test_pending_seal_rechecks_evidence(tmp_path, monkeypatch, fault, trigger):
+    from tm1.applications.worker import history_store as hs
+    from tm1.applications.worker.report_facts import report_facts
+
+    with _hx_terminal(tmp_path) as (service, job, request):
+        store = service.history
+        path = job.directory / 'history.json'
+        initial = path.read_bytes()
+        with monkeypatch.context() as patch:
+            target = {'read': '_read_bounded_json', 'evidence': 'solved_evidence'}.get(fault, 'publish')
+            original = getattr(hs, target)
+
+            def fail(*args, **kwargs):
+                if fault == 'read' and args[1] != path:
+                    return original(*args, **kwargs)
+                if fault == 'after_replace':
+                    original(*args, **kwargs)
+                raise PermissionError('injected seal failure')
+
+            patch.setattr(hs, target, fail)
+            store.on_job_settled(job)
+            key = _assert_pending(tmp_path, job.job_id)
+            assert job.archive_required and 'calibration_evidence' not in job.snapshot()
+            if fault != 'after_replace':
+                store.on_job_settled(job)
+                assert _assert_pending(tmp_path, job.job_id) == key
+                assert path.read_bytes() == initial
+        if fault == 'replace':
+            for member in (path, job.directory / 'job.json', job.directory / 'terminal.json',
+                           Path(job.values['outputs']['metrics']), Path(job.values['outputs']['result'])):
+                saved = member.read_bytes()
+                if member == path:
+                    publish(member, dict(json.loads(saved), request_digest='0' * 64))
+                elif member.name == 'job.json':
+                    publish(member, dict(json.loads(saved), cpu_limit=99))
+                elif member.name == 'terminal.json':
+                    publish(member, dict(json.loads(saved), state='failed'))
+                else:
+                    member.write_bytes(saved + b' ')
+                with pytest.raises(ProtocolError):
+                    store.open_result(**key)
+                with pytest.raises(ProtocolError):
+                    report_facts(service, **key)
+                with pytest.raises(ProtocolError):
+                    store.rebuild()
+                assert _assert_pending(tmp_path, job.job_id) == key
+                assert store.authorized_snapshot(job.job_id) is None
+                member.write_bytes(saved)
+        before = path.read_bytes()
+        if trigger == 'open':
+            store.open_result(**key)
+        elif trigger == 'report':
+            report_facts(service, **key)
+        elif trigger == 'list':
+            store.list_entries(visibility='visible')
+        else:
+            store.rebuild()
+        sealed = path.read_bytes()
+        assert (sealed == before) == (fault == 'after_replace')
+        assert not store._db().execute('SELECT * FROM pending_seals').fetchall()
+        assert 'ready_age_ms' in job.snapshot()['runtime']
+        evidence = job.snapshot()['calibration_evidence']
+        assert store.open_result(**key)['calibration_evidence'] == report_facts(service, **key)['calibration_evidence'] == evidence
+        assert not store.submit(service, **request)['created']
+        assert store.rebuild() == dict(entries=1, attempts=1, skipped=0)
+        assert path.read_bytes() == sealed
+        forged = json.loads(sealed)
+        forged['terminal_summary']['calibration_evidence']['config_sha256'] = '0' * 64
+        publish(path, forged)
+        with pytest.raises(ProtocolError):
+            store.open_result(**key)
+        with pytest.raises(ProtocolError):
+            report_facts(service, **key)
+        assert json.loads(path.read_bytes()) == forged
 
 
 @contextmanager

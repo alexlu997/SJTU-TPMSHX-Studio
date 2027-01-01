@@ -489,7 +489,7 @@ def _load_parametric_design(directory: Path, report: dict, design_index: int, cu
     archived = next((c for c in batch.get('conditions', ()) if c.get('condition_id') == condition_id), None)
     if not archived or archived.get('status') != 'completed' or not archived.get('case_file'):
         raise ValueError(f'archived {grid} condition {condition_id!r} is incomplete or missing case_file')
-    _, resolved = verify_saved_condition_case(batch_dir / archived['case_file'], replace(exp_cfg, zones=ZoneInputConfig()), float(fa), float(fb), archived.get('case_id'), label=f'load_design {design_index}[{condition_id}]({grid})')
+    _, resolved = verify_saved_condition_case(batch_dir / archived['case_file'], exp_cfg, float(fa), float(fb), archived.get('case_id'), label=f'load_design {design_index}[{condition_id}]({grid})')
     loaded = ComputeConfig.from_dict(resolved, prepared_grid=True).validate()
     rec = audit['recommendation_summary'] or expected_study_recommendation_summary(report)
     lr = None

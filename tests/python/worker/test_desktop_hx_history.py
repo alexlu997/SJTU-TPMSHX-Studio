@@ -3,6 +3,7 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -12,6 +13,68 @@ from .test_p2c_history_store import desktop_worker
 from .test_desktop_hx_matrix import cfg
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.applications.worker.case_config import decode_archived, normalize_draft, require_executable
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+@pytest.mark.parametrize("pause", [False, True])
+def test_hx_history_cross_checkout(tmp_path, monkeypatch, newline, pause):
+    from .test_p2c_history_store import _hx_terminal
+    from tests.python.solver.test_desktop_hx_replay import resource_copy
+    from tm1.applications.worker.history_store import HistoryStore, compare_build_fingerprints, _digest
+    from tm1.applications.worker.report_facts import report_facts
+    from tm1.preprocess import desktop_hx
+
+    workspace = tmp_path / "workspace"
+    stamp = resource_copy(tmp_path, monkeypatch, newline)
+    with monkeypatch.context() as old:
+        old.setattr(desktop_hx, "resources_sha256", lambda: stamp)
+        with _hx_terminal(workspace, pause=pause) as (service, job, request):
+            service.history.on_job_settled(job)
+            build = service.history.build_fingerprint
+            path = job.directory / "history.json"
+            before = path.read_bytes()
+            assert json.loads(before)["terminal_summary"]["state"] == job.state
+    other = resource_copy(tmp_path, monkeypatch, b"\r\n" if newline == b"\n" else b"\n")
+    current = dict(build, resources_sha256=other)
+    current["digest"] = _digest({k: v for k, v in current.items() if k != "digest"})
+    assert not compare_build_fingerprints(build, current)
+    assert compare_build_fingerprints(dict(build, resources_sha256="1" * 64), current) == ["resources_sha256"]
+    store = HistoryStore(workspace, f"{uuid4()}-2", current, hx=True)
+    try:
+        row, = store.list_entries(visibility="visible")["items"]
+        assert row["same_build"] and not row["read_only"]
+        restarted = SimpleNamespace(store=SimpleNamespace(find=lambda _: None))
+        reply = store.submit(restarted, **request)
+        assert not reply["created"] and reply["job"]["job_id"] == job.job_id
+        forged = dict(request["physics"], evidence_sha256="0" * 64)
+        with pytest.raises(ProtocolError):
+            store.submit(restarted, **dict(request, physics=forged))
+        if stamp != desktop_hx.resources_sha256():
+            with pytest.raises(ProtocolError, match="预检"):
+                store.submit(restarted, **dict(request, request_id=str(uuid4())))
+        key = dict(job_id=job.job_id, row_version=row["row_version"])
+        if pause:
+            assert store.resume_check(**key)["allowed"]
+        else:
+            opened = store.open_result(**key)
+            facts = report_facts(SimpleNamespace(history=store), **key)
+            assert facts["calibration_evidence"] == opened["calibration_evidence"]
+            assert facts["calibration_evidence"]["resources_sha256"] == stamp
+            assert row["calibration_summary"] == facts["calibration_evidence"]["overall"]
+        assert path.read_bytes() == before
+        model = desktop_hx._RESOURCES / "sco2_effective_nu.json"
+        model.write_bytes(model.read_bytes().replace(b"4.1064", b"4.1065"))
+        with pytest.raises(ProtocolError):
+            store.submit(restarted, **request)
+        if pause:
+            assert "resources_sha256" in store.resume_check(**key)["mismatches"]
+        else:
+            with pytest.raises(ProtocolError):
+                store.open_result(**key)
+            with pytest.raises(ProtocolError):
+                report_facts(SimpleNamespace(history=store), **key)
+    finally:
+        store.close()
 
 
 def templates():

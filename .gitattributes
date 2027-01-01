@@ -1,5 +1,6 @@
 # Shell scripts must stay LF — they run on the Linux compute server.
 *.sh text eol=lf
+src/tm1/model_configs/*.json text eol=lf
 src/tm1/applications/ntop/bridge.py text eol=lf
 engineering/scripts/ntop_remote.py text eol=lf
 desktop/fixtures/templates.json text eol=lf
