@@ -145,6 +145,7 @@ def _stored_output(fixture, raw):
     return rec, target
 
 
+@pytest.mark.windows_only
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows sharing modes')
 @pytest.mark.parametrize('tamper', [False, True])
 def test_recover_output_after_exclusive_lock(bridge_fixture, tmp_path, tamper):
