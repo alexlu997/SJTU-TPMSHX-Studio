@@ -1,4 +1,5 @@
 #include "tpmshx/preparation_case.hpp"
+#include "../../native/preprocess/preparation_properties.hpp"
 #include "../../native/preprocess/scalar_cache.hpp"
 #include "../../native/preprocess/sigmoid_preparation.hpp"
 
@@ -175,6 +176,41 @@ int check_fluids_and_cache() {
         CHECK(isfinite(out.prepared.sides[1].properties.rho) && out.prepared.sides[1].properties.rho > 0.);
         CHECK(out.prepared.evidence.co2_geometry == (fluid_b == tpmshx::Fluid::co2));
     }
+    return 0;
+}
+
+int check_sco2_hp_endpoints() {
+    const std::vector<double> temperatures{280., 700.};
+    const std::array<double, 2> pressures{8e6, 10e6};
+    const tpmshx::ArrayView<const double> pressure{pressures.data(), pressures.size()};
+    const auto h = p::sco2_pt(1, {"H"}, {temperatures.data(), temperatures.size()}, pressure);
+    CHECK(p::sco2_hp({h.data(), h.size()}, pressure, false) == temperatures);
+    for (std::size_t i = 0; i < temperatures.size(); ++i) {
+        const auto scalar_h = p::sco2_pt(0, {"H"}, {&temperatures[i], 1}, {&pressures[i], 1});
+        CHECK(p::sco2_hp({scalar_h.data(), 1}, {&pressures[i], 1}, true).at(0) == temperatures[i]);
+        const double outside = std::nextafter(temperatures[i], i == 0 ? 279.99 : 700.01);
+        try {
+            (void)p::sco2_pt(0, {"H"}, {&outside, 1}, {&pressures[i], 1});
+            CHECK(false);
+        } catch (const p::PropertyError& error) {
+            CHECK(error.status == 12 && error.failure.reason == 3);
+        }
+    }
+
+    // Use HEOS directly to get enthalpies outside the sCO2 model.
+    const auto outside_h = p::property_eos_query({"H"}, "T", {279.99, 700.01, 700.0000001},
+                                                  {pressures[0], pressures[1], pressures[1]}, false);
+    const auto rejects_at = [&](const std::vector<double>& values, std::size_t index) {
+        try {
+            (void)p::sco2_hp({values.data(), values.size()}, pressure, false);
+        } catch (const p::PropertyError& error) {
+            return error.status == 12 && error.failure.reason == 3 && error.failure.index == index;
+        }
+        return false;
+    };
+    CHECK(rejects_at({outside_h.at(0).at(0), h[1]}, 0));
+    CHECK(rejects_at({h[0], outside_h.at(1).at(0)}, 1));
+    CHECK(rejects_at({outside_h.at(0).at(0), outside_h.at(2).at(0)}, 0));
     return 0;
 }
 
@@ -371,6 +407,7 @@ int main() {
     try {
         if (check_uniform_and_callbacks()) return 1;
         if (check_fluids_and_cache()) return 1;
+        if (check_sco2_hp_endpoints()) return 1;
         if (check_continuous()) return 1;
         if (check_zoned_and_stripe()) return 1;
         if (check_sigmoid_resume()) return 1;

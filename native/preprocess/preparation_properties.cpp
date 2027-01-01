@@ -296,10 +296,11 @@ std::vector<double> sco2_hp(ArrayView<const double> enthalpy,ArrayView<const dou
     paired(enthalpy,pressure);
     if (scalar && enthalpy.size!=1) throw std::invalid_argument("scalar HP query needs one state");
     for (std::size_t i=0;i<pressure.size;++i) {
-        const bool bad=scalar?!(data::sco2_pressure_range[0]<=pressure[i] && pressure[i]<=data::sco2_pressure_range[1]):
-            pressure[i]<data::sco2_pressure_range[0] || pressure[i]>data::sco2_pressure_range[1];
-        if (bad) {PropertyFailure failure;failure.reason=4;failure.index=i;failure.pressure=pressure[i];
-            throw PropertyError(12,std::string("sCO2 pressure must be within ")+data::sco2_pressure_limits,failure);}
+        if (!(data::sco2_pressure_range[0]<=pressure[i] && pressure[i]<=data::sco2_pressure_range[1]))
+            throw PropertyError(12,std::string("sCO2 pressure must be within ")+data::sco2_pressure_limits,
+                failure_at(i,{},pressure,4));
+        if (!std::isfinite(enthalpy[i]))
+            throw PropertyError(12,"sCO2 enthalpy must be finite",failure_at(i,{},pressure,1));
     }
     if (!enthalpy.size) return {};
     std::vector<double> output;
@@ -312,6 +313,30 @@ std::vector<double> sco2_hp(ArrayView<const double> enthalpy,ArrayView<const dou
             output.push_back(row[0]);
         }
     } catch (const std::exception& error) {throw PropertyError(12,error.what());}
-    validate_sco2({output.data(),output.size()},pressure);return output;
+    // HEOS 8 uses the midpoint of a 30-bit bracket for the HP flash.
+    // Check both sides of each limit. The flash can round an invalid state inward.
+    constexpr double hp_relative_tolerance=0x1p-30;
+    constexpr double h_relative_tolerance=4.*std::numeric_limits<double>::epsilon();
+    const auto& limits=data::sco2_temperature_range;
+    const ArrayView<const double> temperature{output.data(),output.size()};
+    for (std::size_t i=0;i<output.size();++i) {
+        double& t=output[i];
+        if (!std::isfinite(t)) break;
+        for (const double bound:limits) {
+            if (std::abs(t-bound)>hp_relative_tolerance*bound) continue;
+            const double bound_h=sco2_pt(0,{"H"},{&bound,1},{&pressure[i],1}).front();
+            const double delta=enthalpy[i]-bound_h;
+            if (std::abs(delta)<=h_relative_tolerance*std::abs(bound_h)) t=bound;
+            else if (bound==limits[0] ? delta<0. : delta>0.) {
+                auto failure=failure_at(i,temperature,pressure,3);
+                failure.first_t_index=i;
+                throw PropertyError(12,std::string("sCO2 temperature must be within ")+data::sco2_temperature_limits,failure);
+            }
+            break;
+        }
+        // Let validate_sco2 report this index before we check later enthalpies.
+        if (t<limits[0] || t>limits[1]) break;
+    }
+    validate_sco2(temperature,pressure);return output;
 }
 }  // namespace tpmshx::preparation

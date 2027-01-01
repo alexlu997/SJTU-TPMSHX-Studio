@@ -1,9 +1,12 @@
+from CoolProp.CoolProp import PropsSI
+import numpy as np
 import pytest
 
 from tm1.physical_models import fluid_props as fp
 from tm1.physical_models import tpms_calc as t
 from tm1.physical_models.nu_correlations import (WATER_NU_COEFFS, WATER_NU_RE_RANGE,
                                                          nu_water_topo)
+from tm1.physical_models.sco2_props import sco2_prop, sco2_temperature_from_enthalpy
 
 _TEMPS = (300.0, 370.0, 422.0)
 _PRESSURES = (101325.0, 192362.0)
@@ -29,6 +32,58 @@ def test_water_primitives(T, P):
     assert m.cp(T) == t.water_cp(T)
     assert m.mu(T) == t.water_viscosity(T)
     assert m.k(T) == t.water_conductivity(T)
+
+@pytest.mark.parametrize('pressure', (8e6, 10e6, 14.95e6, 15e6, 15.32e6))
+@pytest.mark.parametrize('temperature', (280., 700.))
+def test_sco2_hp_scalar_endpoints(temperature, pressure):
+    h = sco2_prop('H', temperature, pressure)
+    assert sco2_temperature_from_enthalpy(h, pressure) == temperature
+    rounded = np.nextafter(h, -np.inf if temperature == 280. else np.inf)
+    assert sco2_temperature_from_enthalpy(rounded, pressure) == temperature
+    with pytest.raises(ValueError, match='sCO2 temperature'):
+        sco2_temperature_from_enthalpy(h + 64 * (rounded - h), pressure)
+
+def test_sco2_hp_broadcast_endpoints_and_interior():
+    temperatures = np.array([280., 280.0000001, 280.000001, 699.999999, 699.9999999, 700.])
+    pressures = np.array([[8e6], [10e6], [15e6]])
+    h = sco2_prop('H', temperatures, pressures)
+    restored = sco2_temperature_from_enthalpy(h, pressures)
+    expected = np.broadcast_to(temperatures, h.shape)
+    np.testing.assert_array_equal(restored[:, [0, -1]], expected[:, [0, -1]])
+    assert np.all(restored[:, 1] > 280.) and np.all(restored[:, -2] < 700.)
+    np.testing.assert_allclose(restored[:, 1:-1], expected[:, 1:-1], rtol=1e-9, atol=0.)
+
+@pytest.mark.parametrize('temperature', [279.999999, np.nextafter(280., 0.),
+                                         np.nextafter(700., np.inf), 700.000001])
+def test_sco2_pt_keeps_strict_temperature_limits(temperature):
+    with pytest.raises(ValueError, match='sCO2 temperature'):
+        sco2_prop('H', temperature, 10e6)
+    with pytest.raises(ValueError, match='sCO2 temperature'):
+        sco2_prop('H', [350., temperature], 10e6)
+
+@pytest.mark.parametrize('pressure', (8e6, 10e6, 15e6, 15.99e6))
+@pytest.mark.parametrize('temperature', (279.99, 279.9999999, 700.0000001, 700.01))
+def test_sco2_hp_rejects_outside_enthalpy(temperature, pressure):
+    h = PropsSI('H', 'T', temperature, 'P', pressure, 'HEOS::CO2')
+    with pytest.raises(ValueError, match='sCO2 temperature'):
+        sco2_temperature_from_enthalpy(h, pressure)
+    with pytest.raises(ValueError, match='sCO2 temperature'):
+        sco2_temperature_from_enthalpy([sco2_prop('H', 350., 10e6), h], [10e6, pressure])
+
+@pytest.mark.parametrize('h', [np.nan, np.inf, -np.inf])
+def test_sco2_hp_rejects_nonfinite_enthalpy(h):
+    with pytest.raises(ValueError, match='finite'):
+        sco2_temperature_from_enthalpy(h, 10e6)
+    with pytest.raises(ValueError, match='finite'):
+        sco2_temperature_from_enthalpy([sco2_prop('H', 350., 10e6), h], 10e6)
+
+@pytest.mark.parametrize('pressure', [np.nan, np.inf, 7.8e6, 16.1e6])
+def test_sco2_hp_rejects_invalid_pressure(pressure):
+    h = sco2_prop('H', 280., 10e6)
+    with pytest.raises(ValueError, match='sCO2 pressure'):
+        sco2_temperature_from_enthalpy(h, pressure)
+    with pytest.raises(ValueError, match='sCO2 pressure'):
+        sco2_temperature_from_enthalpy(h, [10e6, pressure])
 
 @pytest.mark.parametrize("tpms,Re,eps,L,Dh", [
     ('Diamond', 2000.0, 0.36, 6.0, 1.2),
