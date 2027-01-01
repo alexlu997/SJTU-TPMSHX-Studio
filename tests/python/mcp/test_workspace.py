@@ -152,8 +152,8 @@ def test_pause_resume(tmp_path, kind):
 
 def test_limits_before_launch(tmp_path):
     with Client(tmp_path / "root") as c:
-        for shape in ([101, 101, 51], [2049, 2, 1]):
-            cfg = base()["config"]
+        for dim, shape in ((3, [101, 101, 51]), (3, [2049, 2, 2]), (2, [2049, 2, 1])):
+            cfg = base(dim)["config"]
             cfg["solver"].update(dict(zip(("Nx", "Ny", "Nz"), shape)))
             c.call("simulate", dict(request_id=uid(), config=cfg, profile="legacy"), rejected="capacity")
         params = study("continuous")
