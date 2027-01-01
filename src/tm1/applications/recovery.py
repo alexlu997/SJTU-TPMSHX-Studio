@@ -1,4 +1,4 @@
-from contextlib import ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
@@ -25,7 +25,7 @@ from tm1.file_io.result_io import save_result
 from tm1.file_io.solver_checkpoint_io import (
     load_checkpoint_case, load_solver_checkpoint, save_solver_checkpoint,
 )
-from tm1.file_io.text_file import read_json, write_text
+from tm1.file_io.text_file import guard_replace, read_json, write_text
 from tm1.preprocess.api import prepare_case
 from tm1.solvers.api import run_case
 from tm1.compute import compute
@@ -123,6 +123,8 @@ def _execute(config, directory, *, checkpoint_interval_s, case_id, control, prog
         else:
             context.lock_output(directory, new=True)
         extra = {} if mid_solve_checkpoint else {'mid_solve_checkpoint': False}
+        if getattr(context, 'commit_lock', None) is not None:
+            extra['commit_lock'] = context.commit_lock
         if getattr(context, 'runtime', None) is not None:
             extra['runtime_event'] = context.runtime
             extra['output_digests'] = context.output_digests
@@ -138,7 +140,7 @@ def _make_output(directory, *, new):
 
 def _execute_locked(config, directory, checkpoint_interval_s, case_id, control, progress_cb,
                     pause_check, gui_provenance, saved_case, saved_state, resumed_from, evaluate, library,
-                    *, mid_solve_checkpoint=True, runtime_event=None, output_digests=None):
+                    *, mid_solve_checkpoint=True, runtime_event=None, output_digests=None, commit_lock=None):
     checkpoint_file = directory / 'checkpoint.h5'
     recorded_interval = checkpoint_interval_s if mid_solve_checkpoint else None
     record = dict(format='native_run_v1', run_id=str(uuid4()), case_id=case_id,
@@ -148,13 +150,22 @@ def _execute_locked(config, directory, checkpoint_interval_s, case_id, control, 
         native_source=str(library), native_file='runtime/' + library.name,
         gui_provenance=gui_provenance, requested_cpu_threads=control.cpu_threads)
 
+    @contextmanager
+    def commit():
+        # Serialize cancellation with the single commit point for a saved run.
+        with commit_lock or nullcontext():
+            control.check_cancelled()
+            yield
+
     def publish_status(state, **changes):
         record.update(state=state, updated_utc=datetime.now(timezone.utc).isoformat(), **changes)
         text = json.dumps(record_value(record), ensure_ascii=False, allow_nan=False, indent=2) + '\n'
         if state == 'completed' and output_digests is not None:
             # Match the UTF-8 text stream and its native newline translation before publication.
             output_digests['run_sha256'] = hashlib.sha256(text.replace('\n', os.linesep).encode('utf-8')).hexdigest()
-        write_text(directory / 'run.json', text)
+        path = directory / 'run.json'
+        with guard_replace(path, commit) if state == 'completed' else nullcontext():
+            write_text(path, text)
 
     next_save = 0.
     completed_result = None
@@ -328,7 +339,7 @@ def _run_route(args, context, *, resume):
                     save_case(case, stage / 'case.yaml')
                     save_result(result, stage / 'results.h5')
                     save_metrics(performance, stage / 'metrics.json')
-        context.control.check_cancelled()
+                context.control.check_cancelled()
         summary = dict(converged=bool(result.run_status['converged']),
                        missing_metrics=[name for name in CORE_METRICS if performance.metrics[name].status != 'available'],
                        design=performance.qualification.get('design', {}).get('status', 'unverified'))

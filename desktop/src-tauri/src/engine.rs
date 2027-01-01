@@ -402,6 +402,11 @@ fn only_finite_nu_range_can_change_the_display() {
 
 fn public_row(row: &mut Value) -> Reply<()> {
     let fields = row.as_object_mut().ok_or("历史摘要无效")?;
+    if let Some(status) = fields.get("check_status") {
+        if !matches!(status.as_str(), Some("ok" | "verifying")) {
+            return Err("历史核验状态无效".into());
+        }
+    }
     fields.retain(|k, _| {
         matches!(
             k.as_str(),
@@ -426,6 +431,7 @@ fn public_row(row: &mut Value) -> Reply<()> {
                 | "calibration_summary"
                 | "read_only"
                 | "state"
+                | "check_status"
                 | "hidden"
                 | "row_version"
                 | "same_build"
@@ -2742,6 +2748,18 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_history_rows_keep_only_known_verification_states() {
+        for status in ["ok", "verifying"] {
+            let mut row = json!({"check_status":status, "check_reason":"internal", "Q":null});
+            public_row(&mut row).unwrap();
+            assert_eq!(row, json!({"check_status":status,"Q":null}));
+        }
+        for status in [json!("other"), json!(true), Value::Null] {
+            assert!(public_row(&mut json!({"check_status":status})).is_err());
+        }
+    }
+
     #[test]
     fn generation_never_wraps_or_reuses_zero() {
         let counter = AtomicU32::new(u32::MAX - 1);

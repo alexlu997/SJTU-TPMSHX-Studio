@@ -28,6 +28,7 @@ class RouteContext:
     runtime: Callable[[dict], None] | None = None
     output_digests: dict[str, str] = field(default_factory=dict, init=False)
     phase_cancel: object | None = None
+    commit_lock: object | None = None
 
     def lock_output(self, directory, *, new):
         self.locks.enter_context(hold_output_dir(directory, new=new, cli=self.cli))
@@ -122,11 +123,13 @@ def run(reader, writer, directory):
     catalog = Catalog(mcp_routes=os.environ.pop("TM1_MCP_ROUTES", "") == "1")
     channel = ChildChannel(writer)
     start, pause, cancel = Event(), Event(), Event()
+    commit_lock = Lock()
     host = {}
     phase_cancel = None
 
     def stop():
-        cancel.set()
+        with commit_lock:
+            cancel.set()
         if phase_cancel is not None:
             phase_cancel.cancel()
 
@@ -219,7 +222,8 @@ def run(reader, writer, directory):
         control = replace(control, iteration=lambda label: channel.emit('iteration', dict(label=label)),
                           outer_iteration=lambda i, n: channel.emit(
                               'outer_iteration', dict(index=i, max=n, iteration=i, total=n)))
-        context = RouteContext(control, paused, channel.emit, lifecycle, job_directory=directory, phase_cancel=phase_cancel)
+        context = RouteContext(control, paused, channel.emit, lifecycle, job_directory=directory, phase_cancel=phase_cancel,
+                               commit_lock=commit_lock)
         if expected is not None:
             from .compute_settings import require_capacity
             try:

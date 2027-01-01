@@ -18,6 +18,9 @@ TERMINAL = {'completed', 'failed', 'paused', 'cancelled', 'interrupted'}
 TERMINAL_CACHE_SIZE = 32
 SAMPLES = {'progress', 'iteration', 'outer_iteration', 'update'}
 
+class TerminalUnreadable(OSError):
+    """The child exited but another process still holds the terminal record."""
+
 def bounded_event_data(value):
     if isinstance(value, str):
         return value[:4096]
@@ -168,18 +171,22 @@ class Job:
         path = self.directory / 'terminal.json'
         if self.revoked:
             outcome = failed('failed', 'worker.child_start_timeout', 'The job child did not start in 30 s')
-        elif path.is_file():
-            outcome = read_json(path)
+        else:
+            try:
+                outcome = read_json(path)
+            except FileNotFoundError:
+                if self.values['started_utc'] is not None:
+                    outcome = failed('failed', 'worker.child_crashed', 'The job child ended without a terminal record')
+                else:
+                    outcome = failed('interrupted', 'worker.child_not_started', 'The job child did not start its route')
+            except OSError as exc:
+                raise TerminalUnreadable from exc
             if self.record['idempotency_key'].startswith('study-') and self.record['args'].get('desktop_study'):
                 # The study adapter checks each output against its fixed layout.
                 return self.event('state', dict(outcome, exit_code=exit_code, ended_utc=utc_now()))
             missing = next((role for role, value in outcome['outputs'].items() if not Path(value).exists()), None)
             if missing is not None:
                 outcome = failed('failed', 'worker.output_missing', 'A published output is missing', role=missing)
-        elif self.values['started_utc'] is not None:
-            outcome = failed('failed', 'worker.child_crashed', 'The job child ended without a terminal record')
-        else:
-            outcome = failed('interrupted', 'worker.child_not_started', 'The job child did not start its route')
         return self.event('state', dict(outcome, exit_code=exit_code, ended_utc=utc_now()))
 
 class JobStore:
@@ -190,6 +197,7 @@ class JobStore:
         self._index = None
         self.keys = {}
         self.recovering = set()
+        self.pending_terminals = {}
         for path in self.root.glob('*/job.json'):
             job = Job(path.parent, read_json(path))
             self.register(job)
@@ -311,7 +319,21 @@ class JobStore:
             raise ProtocolError(-32000, 'job.not_found', 'Job not found', job_id=job_id)
         return job
 
+    def settle(self, job, exit_code=None):
+        try:
+            event = job.settle(exit_code)
+        except TerminalUnreadable:
+            # Only live children must delay shutdown. Keep the exit code for the next read.
+            self.pending_terminals[job.job_id] = exit_code
+            return job.event('state', dict(state='lost')) if job.state != 'lost' else None
+        self.pending_terminals.pop(job.job_id, None)
+        return event
+
     def recover(self):
+        for job_id, code in tuple(self.pending_terminals.items()):
+            event = self.settle(self.jobs[job_id], code)
+            if event is not None:
+                yield event
         for job_id in tuple(self.recovering):
             job = self.jobs[job_id]
             with ExitStack() as stack:
@@ -319,7 +341,7 @@ class JobStore:
                     stack.enter_context(hold_lock(job.directory / 'child.lock'))
                 except LockBusy:
                     continue
-                event = job.settle()
+                event = self.settle(job)
             self.recovering.remove(job_id)
             if event is not None:
                 yield event

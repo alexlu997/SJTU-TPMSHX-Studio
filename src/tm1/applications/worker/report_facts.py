@@ -7,7 +7,7 @@ import re
 from tm1.applications.protocol.framing import ProtocolError
 from .history_store import (
     _digest, _pin_members, inlet_summary, _read_bounded_json, _require_pos_int, _require_uuid,
-    _result_warnings, open_verified_archive_outputs, solved_evidence,
+    _result_warnings, open_verified_archive_outputs, solved_evidence, verified_archive_metrics,
 )
 
 
@@ -101,9 +101,6 @@ def _facts(item, config, resolved, attempt, header, perf, metrics_sha):
 
 
 def report_facts(service, *, job_id, row_version, expected_result_id=None, expected_sha256=None):
-    from tm1.file_io.metrics_io import load_metrics
-    from tm1.file_io.result_io import load_result_header
-
     store = service.history
     jid = _require_uuid(job_id, 'params.job_id')
     version = _require_pos_int(row_version, 'params.row_version')
@@ -136,9 +133,8 @@ def report_facts(service, *, job_id, row_version, expected_result_id=None, expec
                        result_sha256=attempt['result_sha256'], metrics_sha256=attempt['metrics_sha256'],
                        revoke=lambda: store.revoke_authorization(jid))
             with open_verified_archive_outputs(dict(job_id=jid, _archive=arc)) as (result, metrics):
-                header = load_result_header(result, include_model_parameters=False)
+                header, perf = verified_archive_metrics(result, metrics, attempt, entry)
                 _require(terminal.get('warnings') == _result_warnings(header))
-                perf = load_metrics(metrics)
                 item = store._entry_summary(entry, qualification=perf.qualification, inlets=inlet_summary(config, resolved))
                 facts = _facts(item, config, resolved, attempt, header, perf, attempt['metrics_sha256'])
                 if config['flags'].get('desktop_hx_v1'):

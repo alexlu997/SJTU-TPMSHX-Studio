@@ -377,7 +377,7 @@ class Service:
 
     def _record_settled(self, job, *, defer_persist=False):
         if self.studies and job.job_id in self.studies.jobs:
-            if job.job_id not in self.children:
+            if job.job_id not in self.children and job.job_id not in self.store.pending_terminals:
                 if defer_persist:
                     self.studies.settle(job, defer_persist=True)
                 else:
@@ -413,7 +413,7 @@ class Service:
             code = exc.data['code'] if isinstance(exc, ProtocolError) else 'study.evidence_invalid'
             job.event('state', dict(failed('failed', code, '研究任务未通过校验。'), ended_utc=utc_now()))
         else:
-            job.settle(0)
+            self.store.settle(job, 0)
         self._record_settled(job, defer_persist=True)
 
     def spawn(self, job):
@@ -564,7 +564,7 @@ class Service:
         if child.group:
             child.group.close()
         job = self.store.get(job_id)
-        event = job.settle(child.exit_code)
+        event = self.store.settle(job, child.exit_code)
         if event is not None or self.studies and job_id in self.studies.jobs:
             self._record_settled(job, defer_persist=True)
         self.notify(event)
@@ -587,7 +587,7 @@ class Service:
             if child.group:
                 child.group.terminate(job_id)
             child.close_input()
-        if self.store.recovering and now >= self.next_recovery:
+        if (self.store.recovering or self.store.pending_terminals) and now >= self.next_recovery:
             for event in self.store.recover():
                 self._record_settled(self.store.get(event['job_id']), defer_persist=True)
                 self.notify(event)
@@ -1051,6 +1051,7 @@ def serve(reader, writer, args):
                     [0.1]
                     if service.children
                     or service.store.recovering
+                    or service.store.pending_terminals
                     or (service.studies and service.studies.has_deferred())
                     else []
                 )

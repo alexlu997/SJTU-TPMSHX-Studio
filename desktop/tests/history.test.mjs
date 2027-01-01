@@ -17,14 +17,17 @@ test('show verification status and hide stale heat duty and qualification until 
   globalThis.window=new EventTarget()
   t.after(()=>{delete globalThis.window})
   const {HistoryRail}=await server.ssrLoadModule('/frontend/workbench/HistoryRail.tsx')
-  const render=(check_status,value)=>{
-    const item={...row(1),state:'completed',check_status,Q:{value,unit:'W/m'},converged:true,
-      eligibility:{physical:'passed',applicability:'passed',design:'eligible'}}
+  const render=(check_status,value,state='completed')=>{
+    const fields=value===null
+      ?{Q:{value:null,unit:null,status:null},converged:null,eligibility:{physical:null,applicability:null,design:null}}
+      :{Q:{value,unit:'W/m',status:'available'},converged:true,eligibility:{physical:'passed',applicability:'passed',design:'eligible'}}
+    const item={...row(1),state,check_status,...fields}
     return renderToStaticMarkup(createElement(HistoryRail,{state:{list:{...empty,total:1,items:[item]}}}))
   }
-  const pending=render('verifying',17370.49)
-  assert.match(pending,/待核验/)
-  assert.doesNotMatch(pending,/17370|data-q=|资格通过|已收敛/)
+  for(const pending of [render('verifying',17370.49),render('verifying',null),render('verifying',null,'lost')]){
+    assert.match(pending,/待核验/)
+    assert.doesNotMatch(pending,/17370|data-q=|资格通过|已收敛/)
+  }
   assert.match(render('ok',5025.49),/data-q="5025.49"/)
 })
 

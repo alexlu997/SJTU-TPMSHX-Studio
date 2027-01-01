@@ -115,8 +115,11 @@ revision. Use `preview.grid.actual_shape` for the cell counts.
 While `check_status="verifying"`, `history.list` returns null for convergence
 and each field in `Q` and `eligibility`. For `check_reason="seal_pending"`,
 retry `history.open` or `history.report_facts` when the files become available.
-These calls also verify and seal records from an earlier Worker. For
-`check_reason="terminal_unreadable"`, restart the Worker after the lock clears.
+These calls and `history.rebuild` can verify and seal records from an earlier Worker.
+For `check_reason="terminal_unreadable"`, the active Worker retries after the child
+exits. If a lock blocked recovery of an earlier session, restart after it clears.
+For saved runs, a completed `run.json` commits the result. Later cancellation
+requests do not change its state.
 A conflict between the saved results, metrics, summary or index stops
 `history.rebuild` and preserves the existing index.
 
