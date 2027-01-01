@@ -520,8 +520,8 @@ def test_rebuild_checks_time_and_warnings(tmp_path, field, value):
         assert not list(store.v1_dir.glob('history.sqlite3.backup-*'))
 
 
-@pytest.mark.parametrize('failed', [True, False])
-def test_rebuild_without_index_checks_failed_state(tmp_path, monkeypatch, failed):
+@pytest.mark.parametrize('failed,sealed', [(True, True), (True, False), (False, True)])
+def test_rebuild_without_index_checks_failed_state(tmp_path, monkeypatch, failed, sealed):
     from tm1.applications import recovery
 
     if failed:
@@ -531,7 +531,11 @@ def test_rebuild_without_index_checks_failed_state(tmp_path, monkeypatch, failed
     with _hx_terminal(tmp_path, expected='failed' if failed else 'completed') as (service, job, _):
         store = service.history
         build = store.build_fingerprint
-        store.on_job_settled(job)
+        if sealed:
+            store.on_job_settled(job)
+        else:
+            events = job.directory / 'events.jsonl'
+            events.write_bytes(b''.join(events.read_bytes().splitlines(keepends=True)[:-1]))
         path = job.directory / 'history.json'
         record = json.loads(path.read_bytes())
         if not failed:
@@ -543,6 +547,7 @@ def test_rebuild_without_index_checks_failed_state(tmp_path, monkeypatch, failed
             assert store.rebuild()['entries'] == 1
             row, = store.list_entries(visibility='visible')['items']
             assert row['state'] == 'failed'
+            assert json.loads(path.read_bytes())['terminal_summary']['state'] == 'failed'
         else:
             with pytest.raises(ProtocolError):
                 store.rebuild()
@@ -665,12 +670,18 @@ def test_rebuild_legacy_cancellation_requires_control_and_child_evidence(tmp_pat
         assert item['state'] == 'cancelled' and item['Q']['value'] is None
 
 
-def test_cancel_before_child_start_has_no_run_to_verify(tmp_path):
+@pytest.mark.parametrize('crash', [False, True])
+def test_cancel_before_child_start_has_no_run_to_verify(tmp_path, crash):
     env = _worker_hook(tmp_path, '''
 if '--job-child' in sys.argv:
     barrier()
-''')
-    with desktop_worker(tmp_path, f'{uuid4()}-1', hx=True, env=env) as (client, _):
+''' + ('''
+elif 'worker' in sys.argv:
+    from tm1.applications.worker.job_store import Job
+    Job.settle = lambda *args, **kwargs: os._exit(73)
+''' if crash else ''))
+    sid = f'{uuid4()}-1'
+    with desktop_worker(tmp_path, sid, hx=True, env=env, exit_codes=(73,) if crash else (0,)) as (client, _):
         client.call('protocol.hello', HELLO)
         jid = client.call('history.submit', _hx_request())['job']['job_id']
         release = _wait_barrier(tmp_path)
@@ -678,10 +689,134 @@ if '--job-child' in sys.argv:
             assert client.call('job.cancel', dict(job_id=jid))['state'] == 'submitted'
         finally:
             release.touch()
-        assert not client.wait_state(jid, {'cancelled'})['outputs']
+        if crash:
+            assert client.process.wait(timeout=30) == 73
+        else:
+            assert not client.wait_state(jid, {'cancelled'})['outputs']
+            assert client.call('history.rebuild', {}) == dict(entries=1, attempts=1, skipped=0)
+            item, = client.call('history.list', dict(visibility='visible'))['items']
+            assert (item['state'], item['check_status']) == ('cancelled', 'ok')
+            client.call('sys.shutdown', {})
+    folder = tmp_path / 'v1/runs' / sid / 'jobs' / jid
+    assert not json.loads((folder / 'terminal.json').read_bytes())['outputs']
+    with desktop_worker(tmp_path, f'{uuid4()}-2', hx=True) as (client, _):
+        client.call('protocol.hello', HELLO)
         assert client.call('history.rebuild', {}) == dict(entries=1, attempts=1, skipped=0)
         item, = client.call('history.list', dict(visibility='visible'))['items']
-        assert item['state'] == 'cancelled'
+        assert (item['state'], item['check_status']) == ('cancelled', 'ok')
+        client.call('sys.shutdown', {})
+
+
+@pytest.mark.parametrize('last', ['lost', 'running'])
+def test_cancel_without_parent_outcome_requires_consistent_evidence(tmp_path, monkeypatch, last):
+    _legacy_cancel(monkeypatch, 'running' if last == 'lost' else 'metrics')
+    with _hx_terminal(tmp_path, expected='cancelled', legacy=True) as (service, job, _):
+        build = service.history.build_fingerprint
+        db = service.history.db_path
+        events = job.directory / 'events.jsonl'
+        path = job.directory / 'history.json'
+        original = path.read_bytes()
+    log = [json.loads(line) for line in events.read_bytes().splitlines()]
+    final = log.pop()
+    assert final['data']['state'] == 'cancelled'
+    if last == 'lost':
+        log.append(dict(final, data=dict(state='lost')))
+    valid = b''.join((compact(e) + '\n').encode() for e in log)
+    events.write_bytes(valid)
+    for keep_index in (True, False):
+        if not keep_index:
+            path.write_bytes(original)
+            db.rename(db.with_suffix('.prior'))
+        with closing(HistoryStore(tmp_path, f'{uuid4()}-2', build, hx=True)) as store:
+            for conflict in ('failed', 'completed', 'cancelled'):
+                data = dict(final['data'], state=conflict, exit_code=int(conflict == 'cancelled'))
+                events.write_bytes(valid + (compact(dict(final, data=data, seq=len(log) + 1)) + '\n').encode())
+                with pytest.raises(ProtocolError):
+                    store.rebuild()
+            events.write_bytes(valid.replace(b'cancel_requested', b'pause_requested'))
+            with pytest.raises(ProtocolError):
+                store.rebuild()
+            events.write_bytes(valid)
+            assert store.rebuild() == dict(entries=1, attempts=1, skipped=0)
+            row, = store.list_entries(visibility='visible')['items']
+            assert (row['state'], row['check_status']) == ('cancelled', 'ok')
+            assert events.read_bytes() == valid
+
+
+def _check_pending_cancel_conflicts(store, path):
+    db = store._db()
+    disk = path.read_bytes()
+    pending = db.execute('SELECT * FROM pending_seals').fetchone()
+    assert pending is not None
+    for field, bad in (('checkpoint_meta_json', '{}'), ('error_code', 'err'), ('error_message', 'bad')):
+        db.execute(f'UPDATE attempts SET {field}=?', (bad,))
+        store.retry_pending_seals()
+        row, = store.list_entries(visibility='visible')['items']
+        assert row['check_status'] == 'verifying'
+        with pytest.raises(ProtocolError) as exc:
+            store.rebuild()
+        assert exc.value.data['code'] == 'history.invalid'
+        assert db.execute(f'SELECT {field} FROM attempts').fetchone()[0] == bad
+        assert db.execute('SELECT * FROM pending_seals').fetchone() == pending
+        assert path.read_bytes() == disk
+        db.execute(f'UPDATE attempts SET {field}=NULL')
+
+
+@pytest.mark.windows_only
+@pytest.mark.skipif(os.name != 'nt', reason='CreateFileW requires Windows')
+@pytest.mark.parametrize('phase', ['running', 'metrics'])
+def test_cancel_defers_seal_until_run_is_readable(tmp_path, monkeypatch, phase):
+    _legacy_cancel(monkeypatch, phase)
+    with _hx_terminal(tmp_path, expected='cancelled', legacy=True) as (service, job, _):
+        store = service.history
+        path = job.directory / 'history.json'
+        run = Path(job.values['outputs']['run'])
+        with _lock_file(run, 0):
+            store.on_job_settled(job)
+            row, = store.list_entries(visibility='visible')['items']
+            assert (row['state'], row['check_status'], row['check_reason']) == ('cancelled', 'verifying', 'seal_pending')
+            assert 'terminal_summary' not in json.loads(path.read_bytes())
+        _check_pending_cancel_conflicts(store, path)
+        store._db().execute("UPDATE attempts SET state='running'")
+    with closing(HistoryStore(tmp_path, f'{uuid4()}-2', store.build_fingerprint, hx=True)) as store:
+        with pytest.raises(ProtocolError):
+            store.rebuild()
+        assert store._db().execute('SELECT state FROM attempts').fetchone()[0] == 'running'
+        assert 'terminal_summary' not in json.loads(path.read_bytes())
+        store._db().execute("UPDATE attempts SET state='cancelled'")
+    with closing(HistoryStore(tmp_path, f'{uuid4()}-2', store.build_fingerprint, hx=True)) as store:
+        summary = json.loads(path.read_bytes())['terminal_summary']
+        attempt = store._db().execute('SELECT * FROM attempts').fetchone()
+        for key in ('case_id', 'run_id'):
+            assert summary[key] == attempt[key] == json.loads(run.read_bytes())[key]
+        assert store.rebuild()['entries'] == 1
+
+
+@pytest.mark.parametrize('phase', ['running', 'metrics'])
+def test_rebuild_fills_only_missing_cancel_ids(tmp_path, monkeypatch, phase):
+    _legacy_cancel(monkeypatch, phase)
+    with _hx_terminal(tmp_path, expected='cancelled', legacy=True) as (service, job, _):
+        store = service.history
+        store.on_job_settled(job)
+        path = job.directory / 'history.json'
+        record = json.loads(path.read_bytes())
+        expected = record['terminal_summary'].copy()
+        store._db().execute('UPDATE attempts SET case_id=NULL, run_id=NULL')
+    for keep_index in (True, False):
+        if not keep_index:
+            store.db_path.rename(store.db_path.with_suffix('.prior'))
+        record['terminal_summary'].update(case_id=None, run_id=None)
+        publish(path, record)
+        with closing(HistoryStore(tmp_path, f'{uuid4()}-2', store.build_fingerprint, hx=True)) as store:
+            for key in ('case_id', 'run_id'):
+                publish(path, dict(record, terminal_summary=dict(record['terminal_summary'], **{key: str(uuid4())})))
+                with pytest.raises(ProtocolError):
+                    store.rebuild()
+            publish(path, record)
+            assert store.rebuild()['entries'] == 1
+            assert json.loads(path.read_bytes())['terminal_summary'] == expected
+            attempt = store._db().execute('SELECT * FROM attempts').fetchone()
+            assert all(attempt[k] == expected[k] for k in ('case_id', 'run_id'))
 
 
 @pytest.mark.windows_only
@@ -1043,11 +1178,15 @@ def test_upgrade_rechecks_stopped_job_after_locked_seal(tmp_path, monkeypatch, p
             store.on_job_settled(job)
         disk = path.read_bytes()
         assert store._db().execute('SELECT state FROM attempts').fetchone()[0] == 'submitted'
-    with _lock_file(path, 0), closing(HistoryStore(tmp_path, f'{uuid4()}-2', build, hx=True)) as store:
-        row, = store.list_entries(visibility='visible')['items']
-        assert row['state'] == state and row['check_status'] == 'verifying'
-        pending = store._db().execute('SELECT summary_json FROM pending_seals').fetchone()[0]
-        assert json.loads(pending)['updated_utc'] is None
+    with ExitStack() as stack:
+        with _lock_file(path, 0):
+            store = stack.enter_context(closing(HistoryStore(tmp_path, f'{uuid4()}-2', build, hx=True)))
+            row, = store.list_entries(visibility='visible')['items']
+            assert row['state'] == state and row['check_status'] == 'verifying'
+            pending = store._db().execute('SELECT summary_json FROM pending_seals').fetchone()[0]
+            assert json.loads(pending)['updated_utc'] is None
+        if state == 'cancelled':
+            _check_pending_cancel_conflicts(store, path)
     events = job.directory / 'events.jsonl'
     raw = events.read_bytes()
     if state == 'cancelled':

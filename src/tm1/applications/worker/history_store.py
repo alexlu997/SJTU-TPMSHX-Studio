@@ -754,6 +754,8 @@ def _lifecycle(path, jid, *, sealed_at=None):
                     times = (event['time_utc'], last.get('started_utc'), last.get('ended_utc'))
                     if any(sealed_at < _timestamp(value) for value in times if value is not None):
                         raise ValueError('Seal precedes the job event')
+                    if cancellation and _timestamp(event['time_utc']) < cancellation[1]:
+                        raise ValueError('Job event precedes cancellation request')
                 if last['state'] in ('submitted', 'running'):
                     active_at = event['time_utc']
             elif event['type'] == 'control' and event['data']['action'] == 'cancel_requested':
@@ -810,6 +812,17 @@ def _check_summary(saved, actual, *, partial=False):
             continue
         if key not in actual or compact(value) != compact(actual[key]):
             raise ProtocolError(-32000, 'result.invalid', '结果或指标摘要已改变。')
+
+
+def _check_existing_seal(saved, actual):
+    """An old worker could seal a cancellation while the run record was locked."""
+    if actual['state'] == 'cancelled':
+        saved = {**saved}
+        for key in ('case_id', 'run_id'):
+            if saved.get(key) is None and actual[key] is not None:
+                saved[key] = actual[key]
+    if compact(saved) != compact(actual):
+        raise ProtocolError(-32000, 'result.invalid', '历史封存证据已改变。')
 
 
 def _check_verified_index(attempt, entry, verified, *, pending=False):
@@ -1290,8 +1303,10 @@ class HistoryStore:
         ).fetchall()
         for row in inferred:
             self._retry_inferred_interruption(row)
+        # Only the pending proof can settle a job if its index state conflicts.
         unfinished = conn.execute(
-            "SELECT * FROM attempts WHERE state IN ('pending', 'submitted', 'running', 'lost') ORDER BY number, attempt_no",
+            """SELECT * FROM attempts WHERE state IN ('pending', 'submitted', 'running', 'lost')
+               AND job_id NOT IN (SELECT job_id FROM pending_seals) ORDER BY number, attempt_no""",
         ).fetchall()
         for row in unfinished:
             job_id = row['job_id']
@@ -1465,9 +1480,9 @@ class HistoryStore:
         if 'terminal_summary' in record:
             # A previous replacement can precede the SQLite commit.
             saved = record['terminal_summary']
-            if compact(saved) != compact(summary):
-                raise ProtocolError(-32000, 'result.invalid', '历史封存证据已改变。')
-            return
+            if compact(saved) == compact(summary):
+                return
+            _check_existing_seal(saved, summary)
         publish(path, dict(record, terminal_summary=summary))
 
     def _seal_events(self, record, stamp):
@@ -1499,8 +1514,8 @@ class HistoryStore:
         else:
             actual = self._verified_stop(record, stamp, summary['state'], terminal_sha)
             _check_summary(dict(summary, updated_utc=stamp), actual, partial=True)
-        if saved is not None and compact(saved) != compact(actual):
-            raise ValueError('Conflicting terminal summary')
+        if saved is not None:
+            _check_existing_seal(saved, actual)
         return actual
 
     def _queue_missing_seal(self, jid):
@@ -1513,12 +1528,19 @@ class HistoryStore:
         try:
             folder = self.job_dir(attempt['session_id'], jid)
             record = _read_bounded_json(self.root, folder / 'history.json')
-            if 'terminal_summary' in record and (attempt['state'] == 'cancelled' or attempt['metrics_sha256'] is not None):
-                return
+            if 'terminal_summary' in record:
+                if attempt['state'] == 'cancelled':
+                    if all(attempt[k] and record['terminal_summary'].get(k) for k in ('case_id', 'run_id')):
+                        return
+                elif attempt['metrics_sha256'] is not None:
+                    return
             _, record = self._seal_submission(attempt)
             entry = conn.execute('SELECT * FROM entries WHERE number=?', (attempt['number'],)).fetchone()
             if attempt['state'] == 'cancelled':
                 verified = self._verified_summary(record, attempt)
+                if ('terminal_summary' in record and verified == record['terminal_summary']
+                        and all(attempt[k] == verified[k] for k in ('case_id', 'run_id'))):
+                    return
                 self._publish_seal(folder / 'history.json', record, verified)
                 self._finish_seal(jid, verified)
                 return
@@ -1590,6 +1612,8 @@ class HistoryStore:
                             _check_summary({k: attempt[k] for k in ('case_id', 'run_id')}, summary, partial=True)
                     if provisional or summary['state'] == 'cancelled':
                         summary = self._recover_seal(record, summary, item['terminal_sha256'], provisional=provisional)
+                    if summary['state'] == 'cancelled':
+                        self._check_cancel_index(attempt, summary, provisional=provisional)
                     if not provisional or 'terminal_summary' not in record:
                         # Fix the proof and timestamp before publishing a new seal.
                         encoded = compact(summary)
@@ -1639,8 +1663,8 @@ class HistoryStore:
                 path, record = self._seal_submission(attempt_row)
                 if state in ('completed', 'paused'):
                     terminal = prepared.check(record, terminal, terminal_sha)
-                if recovering:
-                    terminal = self._recover_seal(record, terminal, terminal_sha, provisional=True)
+                if recovering or state == 'cancelled':
+                    terminal = self._recover_seal(record, terminal, terminal_sha, provisional=recovering)
             except _SEAL_ERRORS:
                 # No terminal timestamp was committed before this recovery attempt.
                 self._stage_seal(attempt_row, terminal_sha, terminal, provisional=recovering)
@@ -2793,11 +2817,25 @@ class HistoryStore:
         return dict(allowed=True, reason='', mismatches=[], job_id=jid, number=entry['number'],
                     checkpoint_phase=run['checkpoint_phase'])
 
-    def _check_late_cancel(self, pins, out, run, child):
-        """Legacy workers could publish both outputs before they observed cancellation."""
-        if (Path(child['outputs']['result']) != out / 'results.h5'
-                or Path(child['outputs']['metrics']) != out / 'metrics.json'):
-            raise ValueError('Unexpected output paths')
+    def _check_cancel_run(self, pins, out, run, outputs, requested):
+        """Check published outputs even if the parent did not record the child exit."""
+        from tm1.applications.recovery import RUN_FILES
+
+        if not all(isinstance(run[k], str) and run[k] for k in ('case_id', 'run_id')):
+            raise ValueError('Missing run identifiers')
+        for role, path in outputs.items():
+            member = out / RUN_FILES[role]
+            if Path(path) != member:
+                raise ValueError('Unexpected output path')
+            _require_local_regular_file(self.root, member)
+        if run['state'] == 'cancelled':
+            if requested > _timestamp(run['updated_utc']):
+                raise ValueError('Run stopped before cancellation')
+            if 'result_id' not in run and 'result' not in outputs and 'metrics' not in outputs:
+                return
+        # The child can see cancellation after it publishes the result and metrics.
+        if run['state'] not in ('cancelled', 'completed') or not {'result', 'metrics'} <= outputs.keys():
+            raise ValueError('Invalid cancellation outputs')
         _pin_members(pins, self.root, self._root_final_path, out, ('results.h5', 'metrics.json'))
         result, _ = _verified_outputs(out / 'results.h5', out / 'metrics.json')
         if (result.case_id != run['case_id'] or result.result_id != run['result_id']
@@ -2816,14 +2854,23 @@ class HistoryStore:
             digest = terminal_digest(child)
             if child['state'] != state or (terminal_sha is not None and terminal_sha != digest):
                 raise ValueError('Conflicting child outcome')
-            if (state == 'cancelled' or last.get('state') in TERMINAL) and terminal_digest(last) != digest:
+            if last.get('state') in TERMINAL and terminal_digest(last) != digest:
                 raise ValueError('Conflicting job outcomes')
             if state == 'cancelled':
-                # A queued cancellation reaches the child before it creates any outputs.
+                # A crash or a locked terminal file can leave the parent without an exit status.
+                if last.get('state') == 'cancelled':
+                    if type(last['exit_code']) is not int or last['exit_code'] != 0:
+                        raise ValueError('Invalid child exit status')
+                    limit = _timestamp(last['ended_utc'])
+                elif (last.get('state') in ('submitted', 'running', 'lost')
+                      and last.get('ended_utc') is None and last.get('exit_code') is None):
+                    limit = _timestamp(stamp)
+                else:
+                    raise ValueError('Invalid parent state')
                 phase, requested = cancellation or (None, None)
-                if (not requested or requested > _timestamp(last['ended_utc'])
+                if (not requested or requested > limit or not isinstance(child['outputs'], dict)
                         or (phase != 'running' and child['outputs'])
-                        or last.get('exit_code') != 0 or child['summary'] or child['error'] is not None):
+                        or child['summary'] != {} or child['error'] is not None):
                     raise ProtocolError(-32000, 'history.invalid', '取消事件与作业终态不一致。')
             info = {}
             if 'run' in child['outputs']:
@@ -2831,8 +2878,8 @@ class HistoryStore:
                 run = _read_bounded_json(self.root, out / 'run.json')
                 if Path(child['outputs']['run']) != out / 'run.json' or _timestamp(run['updated_utc']) > _timestamp(stamp):
                     raise ValueError('Invalid run record')
-                if state == 'cancelled' and run['state'] == 'completed':
-                    self._check_late_cancel(pins, out, run, child)
+                if state == 'cancelled':
+                    self._check_cancel_run(pins, out, run, child['outputs'], requested)
                 elif run['state'] != state:
                     raise ValueError('Conflicting run outcome')
                 info = {k: run[k] for k in ('case_id', 'run_id')}
@@ -2842,18 +2889,24 @@ class HistoryStore:
 
     def _cancel_summary(self, record, prior, stamp):
         actual = self._verified_stop(record, stamp, 'cancelled')
-        if 'terminal_summary' in record and compact(record['terminal_summary']) != compact(actual):
-            raise ValueError('Conflicting cancellation summary')
+        if 'terminal_summary' in record:
+            _check_existing_seal(record['terminal_summary'], actual)
         if prior is not None:
-            fields = ('state', 'updated_utc', 'case_id', 'run_id', 'result_id', 'result_sha256',
-                      'metrics_sha256', 'error_code', 'error_message')
-            _check_summary({k: prior[k] for k in fields}, actual, partial=True)
-            if prior['checkpoint_meta_json'] is not None:
-                raise ValueError('Unexpected checkpoint on a cancelled attempt')
-            entry = self._db().execute('SELECT * FROM entries WHERE number=?', (prior['number'],)).fetchone()
-            if entry['current_job_id'] == prior['job_id']:
-                _check_summary(_indexed_summary(prior, entry), actual, partial=True)
+            self._check_cancel_index(prior, actual)
         return actual
+
+    def _check_cancel_index(self, prior, actual, *, provisional=False):
+        if provisional:
+            # The pending timestamp is a placeholder. Check every other field.
+            actual = dict(actual, updated_utc=prior['updated_utc'])
+        fields = ('state', 'updated_utc', 'case_id', 'run_id', 'result_id', 'result_sha256',
+                  'metrics_sha256', 'error_code', 'error_message')
+        _check_summary({k: prior[k] for k in fields}, actual, partial=True)
+        if prior['checkpoint_meta_json'] is not None:
+            raise ValueError('Unexpected checkpoint on a cancelled attempt')
+        entry = self._db().execute('SELECT * FROM entries WHERE number=?', (prior['number'],)).fetchone()
+        if entry['current_job_id'] == prior['job_id']:
+            _check_summary(_indexed_summary(prior, entry), actual, partial=True)
 
     def _verified_summary(self, record, prior):
         """Check the state before using it to select the evidence for a rebuild."""
@@ -2895,10 +2948,14 @@ class HistoryStore:
             proof.verify()
             if proof.info is None:
                 run = _optional_record(self.root, out / 'run.json')
-                if (proof.terminal or {}).get('state') == 'cancelled' or (run or {}).get('state') == 'cancelled':
+                child_state = (proof.terminal or {}).get('state')
+                run_state = (run or {}).get('state')
+                if child_state == 'cancelled' or run_state == 'cancelled':
                     return self._cancel_summary(record, prior, stamp)
-                if saved is not None or (run and run.get('state') == 'completed'):
+                if saved is not None or run_state == 'completed':
                     raise ProtocolError(-32000, 'history.invalid', '缺少已完成作业的终态证据。')
+                if not committed and child_state == run_state == 'failed':
+                    return self._verified_stop(record, stamp, 'failed')
                 return None
             summary = saved if saved is not None else _terminal_summary(proof.terminal, proof.info, stamp)
             actual = proof.check(record, summary, terminal_digest(proof.terminal))
@@ -2975,7 +3032,7 @@ class HistoryStore:
                 self._verify_record_binding(self._conn, entry, row, rec, jid=jid)
             try:
                 terminal = self._verified_summary(rec, row)
-                if 'terminal_summary' not in rec and terminal:
+                if terminal and compact(rec.get('terminal_summary')) != compact(terminal):
                     recovered[jid] = terminal
                 if row is not None and (row['state'] == 'completed' or (terminal or {}).get('state') == 'completed'):
                     _check_verified_index(row, entry, terminal or {})
@@ -3033,7 +3090,7 @@ class HistoryStore:
 
                 for rec in group:
                     frozen = _resources(rec)
-                    tsum = rec.get('terminal_summary', recovered.get(rec['job_id'])) or {}
+                    tsum = recovered.get(rec['job_id'], rec.get('terminal_summary')) or {}
                     st = tsum.get('state') or 'interrupted'
                     if st == 'completed':
                         current_job_id = rec['job_id']
