@@ -45,9 +45,19 @@ Supply a UUIDv4 `request_id` for each job. Retry with the same key and inputs
 to get the same job. Use `dry_run` to check the budget without submission.
 Set `timeout_s` for execution and `wait_s` (0 to 5) for the initial wait.
 Cancel the wait with `notifications/cancelled`. Use `tm1_job_control` for a
-persisted job. Poll by `job_id` or `request_id`. Follow the session cursor for
-`events`, `pareto`, `quality` or `metrics`. Supply both `job_id` and
-`output_sha256` to reuse a result. Use a new key for a resume or a new revision.
+persisted job. Supply both `job_id` and `output_sha256` to reuse a result.
+Use a new key for a resume or a new revision.
+
+Poll `tm1_job_status` by `job_id` or `request_id`. For any section, pass
+`next` as `cursor` in the same session to read the next page. Use `after_seq`
+only with `section="events"` or omit `section` to get events after that
+sequence number. Do not combine `after_seq` with `cursor`. The `metrics`,
+`pareto` and `quality` sections reject `after_seq` with `invalid`.
+
+`tm1_preview_grid` returns the grid construction method in `grid_kind`.
+`nonuniform` is true if cell widths vary along at least one axis.
+A port can align with an equally spaced grid.
+
 Select `legacy` or `desktop_hx_v1` to match the input configuration.
 Preview a bundle before you write it. Only a sealed `phase_v2` bundle can
 start a build. Use `csv_v1` for a continuous study archive.

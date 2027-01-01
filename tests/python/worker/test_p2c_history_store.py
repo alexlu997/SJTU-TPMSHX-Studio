@@ -589,6 +589,7 @@ def _legacy_cancel(monkeypatch, phase):
 
     run = recovery.full
     save = recovery.save_metrics
+    write = recovery.write_text
 
     def late_cancel(args, context):
         def cancel_during_run(*args, **kwargs):
@@ -599,8 +600,18 @@ def _legacy_cancel(monkeypatch, phase):
             save(perf, path)
             context.emit('control', dict(action='cancel_requested'))
 
+        def cancel_after_checkpoint(path, text):
+            write(path, text)
+            if path.name == 'run.json':
+                record = json.loads(text)
+                if record['state'] == 'running' and record['checkpoint_count']:
+                    cancel_during_run()
+
         if phase == 'running':
             monkeypatch.setattr(recovery, 'prepare_case', cancel_during_run)
+            return run(args, context)
+        if phase == 'checkpoint':
+            monkeypatch.setattr(recovery, 'write_text', cancel_after_checkpoint)
             return run(args, context)
         if phase == 'metrics':
             monkeypatch.setattr(recovery, 'save_metrics', cancel_during_save)
@@ -789,6 +800,76 @@ def test_cancel_defers_seal_until_run_is_readable(tmp_path, monkeypatch, phase):
         attempt = store._db().execute('SELECT * FROM attempts').fetchone()
         for key in ('case_id', 'run_id'):
             assert summary[key] == attempt[key] == json.loads(run.read_bytes())[key]
+        assert store.rebuild()['entries'] == 1
+
+
+@pytest.mark.parametrize('source', ['unfinished', 'legacy', 'pending'])
+@pytest.mark.parametrize('keep_index', [True, False])
+def test_checkpoint_cancel_rejects_changed_run_case_id(tmp_path, monkeypatch, source, keep_index):
+    _legacy_cancel(monkeypatch, 'checkpoint')
+    with _hx_terminal(tmp_path, expected='cancelled') as (service, job, _):
+        store = service.history
+        path = job.directory / 'history.json'
+        assert set(job.values['outputs']) == {'case_manifest', 'case', 'checkpoint', 'run'}
+        run = Path(job.values['outputs']['run'])
+        valid = run.read_bytes()
+        if source == 'legacy':
+            store.on_job_settled(job)
+            record = json.loads(path.read_bytes())
+            record['terminal_summary'].update(case_id=None, run_id=None)
+            publish(path, record)
+            store._db().execute('UPDATE attempts SET case_id=NULL, run_id=NULL')
+        elif source == 'pending':
+            run.unlink()
+            store.on_job_settled(job)
+            assert store._db().execute('SELECT COUNT(*) FROM pending_seals').fetchone()[0] == 1
+        original = path.read_bytes()
+    if not keep_index:
+        store.db_path.unlink()
+    case_id = json.loads(valid)['case_id'].encode()
+    assert valid.count(case_id) == 1
+    run.write_bytes(valid.replace(case_id, str(uuid4()).encode()))
+    with closing(HistoryStore(tmp_path, f'{uuid4()}-2', store.build_fingerprint, hx=True)) as store:
+        db = store._db()
+        store.retry_pending_seals(job.job_id)
+        with pytest.raises(ProtocolError) as exc:
+            store.rebuild()
+        assert exc.value.data['code'] == 'history.invalid'
+        assert path.read_bytes() == original
+        assert not list(store.v1_dir.glob('history.sqlite3.backup-*'))
+        assert not db.execute('SELECT 1 FROM attempts WHERE case_id IS NOT NULL').fetchone()
+        for pending, in db.execute('SELECT summary_json FROM pending_seals'):
+            assert json.loads(pending)['case_id'] is None
+
+        run.write_bytes(valid)
+        assert store.rebuild() == dict(entries=1, attempts=1, skipped=0)
+        summary = json.loads(path.read_bytes())['terminal_summary']
+        attempt = store._db().execute('SELECT * FROM attempts').fetchone()
+        assert summary['state'] == attempt['state'] == 'cancelled'
+        for key in ('case_id', 'run_id'):
+            assert summary[key] == attempt[key] == json.loads(valid)[key]
+        if source == 'legacy':
+            assert summary['updated_utc'] == record['terminal_summary']['updated_utc']
+
+
+@pytest.mark.windows_only
+@pytest.mark.skipif(os.name != 'nt', reason='CreateFileW requires Windows')
+@pytest.mark.parametrize('role', ['case_manifest', 'case'])
+def test_checkpoint_cancel_waits_for_case_header(tmp_path, monkeypatch, role):
+    _legacy_cancel(monkeypatch, 'checkpoint')
+    with _hx_terminal(tmp_path, expected='cancelled') as (service, job, _):
+        store = service.history
+        path = job.directory / 'history.json'
+        original = path.read_bytes()
+        with _lock_file(Path(job.values['outputs'][role]), 0):
+            store.on_job_settled(job)
+            with pytest.raises(ProtocolError) as exc:
+                store.rebuild()
+            assert exc.value.data['code'] == 'history.invalid'
+            assert path.read_bytes() == original
+        store.retry_pending_seals()
+        summary = json.loads(path.read_bytes())['terminal_summary']
+        assert summary['case_id'] == json.loads(Path(job.values['outputs']['run']).read_bytes())['case_id']
         assert store.rebuild()['entries'] == 1
 
 
@@ -1389,6 +1470,20 @@ def test_single_writer_worker_lock_blocks_second_store(tmp_path: Path):
     # Lock released cleanly on close; next Worker opens immediately.
     s2 = HistoryStore(ws, f'{uuid4()}-3', _fake_fp())
     s2.close()
+
+
+def test_history_list_cursor_requires_ascii_sqlite_integer(tmp_path):
+    with desktop_worker(tmp_path, f'{uuid4()}-1', hx=True) as (client, _):
+        client.call('protocol.hello', HELLO)
+        for value in ('²', '١', '-1', '+1', '1:2', '', '9223372036854775808', '0' * 20, '9' * 5000):
+            params = dict(visibility='visible', cursor='visible:' + value)
+            error = client.response(client.send('history.list', params))['error']
+            assert (error['code'], error['data']['code']) == (-32602, 'protocol.invalid_arguments')
+            assert error['data']['details']['path'] == 'params.cursor'
+        for value in ('0', '9223372036854775807'):
+            page = client.call('history.list', dict(visibility='visible', cursor='visible:' + value))
+            assert page['items'] == [] and page['next_cursor'] is None
+        client.call('sys.shutdown', {})
 
 
 def test_batch_finds_exact_visible_and_hidden_entries(tmp_path):

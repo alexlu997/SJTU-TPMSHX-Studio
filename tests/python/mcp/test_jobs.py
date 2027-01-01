@@ -22,6 +22,32 @@ def cube():
     return cfg
 
 
+def test_preview_grid_reports_spacing_per_axis(tmp_path):
+    from tests.python.worker.test_desktop_hx_matrix import cfg
+
+    raw = cfg(dim=2, layout="").to_dict()
+    raw["solver"]["Ny"] = 8
+    with Client(tmp_path / "root") as c:
+        for height, width, kind, nonuniform in (
+            (0.03125, 0.03125, "uniform", False),
+            (0.03125, 0.015625, "port-aligned", False),
+            (0.046, 0.023, "port-aligned", False),  # Equal spacing with roundoff.
+            (0.03125, 0.014, "port-aligned", True),
+        ):
+            raw["geometry"]["H_dom_m"] = height
+            raw["bc_A"].update(in_ctr=height / 2, out_ctr=height / 2, in_w=width, out_w=width)
+            grid = c.call("preview_grid", dict(profile="desktop_hx_v1", config=raw))
+            assert grid["counts"] == [8, 8]
+            assert grid["grid_kind"] == kind
+            assert grid["nonuniform"] is nonuniform
+
+
+def _reject_event_offset(c, page, section, **identity):
+    for seq in (0, page["last_seq"]):
+        error = c.call("job_status", dict(identity, section=section, after_seq=seq), rejected="invalid")
+        assert error["field"] == "after_seq" and "cursor" in error["message_zh"]
+
+
 def archive(c):
     config = cube()
     args = dict(config=config, profile="legacy")
@@ -43,6 +69,7 @@ def archive(c):
     assert status["summary"]["config_sha256"] == digest(config)
     page = c.call("job_status", dict(request_id=rid, section="metrics", limit=2))
     assert len(page["metrics"]) == 2
+    _reject_event_offset(c, page, "metrics", request_id=rid)
     more = c.call("job_status", dict(request_id=rid, cursor=page["next"]))
     assert len(more["metrics"]) == 4
     uri = status["artifacts"][0]["uri"]
@@ -56,6 +83,8 @@ def bundle(c, ref):
     qc = c.wait(job)["summary"]
     page = c.call("job_status", dict(job_id=job["job_id"], section="quality", limit=1))
     assert len(page["quality"]) == 1 and page["next"]
+    _reject_event_offset(c, page, "quality", job_id=job["job_id"])
+    assert c.call("job_status", dict(job_id=job["job_id"], cursor=page["next"]))["quality"]
     c.call(
         "job_status",
         dict(job_id=job["job_id"], cursor=page["next"], section="events"),
@@ -247,6 +276,10 @@ def test_sobol_load_fine_and_csv(tmp_path, kind):
         row = result["pareto"][0]
         page = c.call("job_status", dict(job_id=ref["job_id"], section="pareto", limit=1))
         assert page["pareto"][0]["row_sha256"] == row["row_sha256"]
+        _reject_event_offset(c, page, "pareto", job_id=ref["job_id"])
+        if "next" in page:
+            more = c.call("job_status", dict(job_id=ref["job_id"], cursor=page["next"]))
+            assert more["pareto"][0]["row_sha256"] == result["pareto"][1]["row_sha256"]
         design = dict(study=ref, index=row["index"], row_sha256=row["row_sha256"])
         if kind == "parametric":
             design.update(grid="coarse", condition_id="current")

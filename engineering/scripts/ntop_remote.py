@@ -2982,6 +2982,7 @@ def submit_remote_build(
                 f'Poll response job_id mismatch: got {job.get("job_id")!r}, expected {job_id!r}'
             )
 
+    download_dir = output_dir if job.get('artifact_ready') else None
     if job.get('state') == 'completed':
         if str(job.get('job_id') or '') != job_id:
             raise RuntimeError(f'Completed response job_id mismatch: {job.get("job_id")!r} != {job_id!r}')
@@ -2998,15 +2999,17 @@ def submit_remote_build(
         _restore_split_output(base, job, token=token, timeout_s=timeout_s, **opts)
         if require_output_json:
             job.update(validate_volumes(job.get('output_json')))
-        if required_outputs:
+        if 'output_files' in job or required_outputs or download_dir is not None:
             by_name = _validated_client_manifest(job)
             for req_name in required_outputs:
                 entry = by_name.get(req_name)
                 if entry is None or entry[0] <= 0:
                     raise RuntimeError(f'Remote job missing non-empty required output {req_name!r}')
 
-    if output_dir is not None and job.get('artifact_ready'):
+    elif download_dir is not None or job.get('output_files'):
         _validated_client_manifest(job)
+
+    if download_dir is not None:
         st, zip_bytes = _http_request(f'{base}/v1/jobs/{job_id}/artifact', token=token, timeout_s=max(120, timeout_s), limit=DEFAULT_MAX_UPLOAD_BYTES, **opts)
         if st != HTTPStatus.OK:
             raise RuntimeError(f'Artifact download failed (HTTP {st})')
@@ -3016,9 +3019,9 @@ def submit_remote_build(
             max_uncompressed_bytes=DEFAULT_MAX_UPLOAD_BYTES * 2,
             require_output_json=require_output_json,
         )
-        extracted = _extract_zip_safely(zip_bytes, output_dir, max_uncompressed_bytes=DEFAULT_MAX_UPLOAD_BYTES * 2)
+        extracted = _extract_zip_safely(zip_bytes, download_dir, max_uncompressed_bytes=DEFAULT_MAX_UPLOAD_BYTES * 2)
         job['downloaded_files'] = extracted
-        job['downloaded_dir'] = str(output_dir.resolve())
+        job['downloaded_dir'] = str(download_dir.resolve())
     return job
 
 

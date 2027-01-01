@@ -376,6 +376,43 @@ def test_submit_remote_build_roundtrip_template_binding_and_immutability(bridge_
     assert final['output_json']['template_content'] == 'original-template'
 
 
+@pytest.mark.parametrize('mode', ['default', 'required', 'download'])
+@pytest.mark.parametrize('fault', ['duplicate', 'name', 'bytes', 'sha256'])
+def test_submit_rejects_invalid_output_files_before_download(tmp_path, monkeypatch, mode, fault):
+    from engineering.scripts import ntop_remote as bridge
+
+    item = dict(name='a.txt', bytes=1, sha256=hashlib.sha256(b'a').hexdigest())
+    files = [item, item] if fault == 'duplicate' else [{k: v for k, v in item.items() if k != fault}]
+    job = dict(job_id='test', state='completed', exit_code=0, template='test.ntop',
+               output_json=None, output_files=files, artifact_ready=True)
+
+    def submit(url, **kwargs):
+        assert url.endswith('/v1/jobs') and kwargs['method'] == 'POST'
+        return 202, json.dumps(job).encode()
+
+    monkeypatch.setattr(bridge, '_http_request', submit)
+    options = {'default': {}, 'required': dict(required_outputs=('a.txt',)), 'download': dict(output_dir=tmp_path)}
+    with pytest.raises(RuntimeError, match='Duplicate output_files' if fault == 'duplicate' else 'Invalid output_files'):
+        submit_remote_build('http://127.0.0.1:1', token='test', template='test.ntop',
+                            inputs_payload={}, **options[mode])
+    assert not list(tmp_path.iterdir())
+
+
+def test_default_submit_checks_diagnostics_and_allows_no_files(monkeypatch):
+    from engineering.scripts import ntop_remote as bridge
+
+    job = dict(job_id='test', template='test.ntop', state='completed', exit_code=0)
+    monkeypatch.setattr(bridge, '_http_request', lambda *a, **kw: (202, json.dumps(job).encode()))
+    args = dict(server_url='http://127.0.0.1:1', token='test', template='test.ntop', inputs_payload={})
+    assert submit_remote_build(**args) == job
+    job.update(state='failed', exit_code=1, output_files=[])
+    assert submit_remote_build(**args) == job
+    log = dict(name='ntopcl.log', bytes=1, sha256=hashlib.sha256(b'a').hexdigest())
+    job.update(output_files=[log, log])
+    with pytest.raises(RuntimeError, match='Duplicate output_files'):
+        submit_remote_build(**args)
+
+
 def test_submit_without_download_skips_zip_and_serves_artifact_on_demand(bridge_fixture, tmp_path: Path):
     bundle = tmp_path / 'sample_bundle'
     bundle.mkdir()

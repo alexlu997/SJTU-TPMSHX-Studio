@@ -690,11 +690,13 @@ mod paraview_tests {
         publish(f, p, false)
     }
     #[test]
+    #[ignore = "requires TM1_TEST_STREAM_SOURCE cross-volume fixture"]
     fn stream_cross_volume_from_read_only_fixture() {
         // Set this variable to a large read-only file on another volume.
-        let Some(src) = std::env::var_os("TM1_TEST_STREAM_SOURCE").map(PathBuf::from) else {
-            return;
-        };
+        let src = PathBuf::from(
+            std::env::var_os("TM1_TEST_STREAM_SOURCE")
+                .expect("requires TM1_TEST_STREAM_SOURCE cross-volume fixture"),
+        );
         let dir = Pinned::new(std::env::temp_dir())
             .unwrap()
             .absolute_name()

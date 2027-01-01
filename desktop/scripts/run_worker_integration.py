@@ -13,7 +13,8 @@ import tempfile
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = REPO_ROOT / 'desktop/src-tauri/Cargo.toml'
 
-EXPECTED_IGNORED_TESTS = (
+CROSS_VOLUME_TEST = 'save::paraview_tests::stream_cross_volume_from_read_only_fixture'
+WORKER_TESTS = (
     'harness::actor::tests::ws3_archive',
     'study::tests::deferred_recovery_recovers_in_place_on_same_generation',
     'study::tests::ntop_real_worker_round_trip',
@@ -42,15 +43,15 @@ def parse_ignored_list(output: str) -> list[str]:
 def verify_ignored_list(discovered: list[str]) -> list[str]:
     if len(discovered) != len(set(discovered)):
         raise RuntimeError(f'Duplicate ignored Rust tests listed: {discovered!r}')
-    expected_set = set(EXPECTED_IGNORED_TESTS)
+    expected_set = {*WORKER_TESTS, CROSS_VOLUME_TEST}
     actual_set = set(discovered)
     if actual_set != expected_set:
         missing = sorted(expected_set - actual_set)
         extra = sorted(actual_set - expected_set)
         raise RuntimeError(
-            f'Ignored Rust integration test list drifted: missing={missing!r}, extra={extra!r}'
+            f'Ignored Rust test list drifted: missing={missing!r}, extra={extra!r}'
         )
-    return list(EXPECTED_IGNORED_TESTS)
+    return list(WORKER_TESTS)
 
 
 def _base_env(repo_root: Path, python_exe: Path, native_dir: Path, revision: str) -> dict[str, str]:
@@ -106,7 +107,8 @@ def run_all(*, offline: bool = False, timeout_s: int = 600, cargo_exe: str = 'ca
         print(listed.stderr, end='', file=sys.stderr)
         raise RuntimeError(f'Failed to list ignored Rust tests (exit {listed.returncode})')
     tests = verify_ignored_list(parse_ignored_list(listed.stdout))
-    print(f'Verified {len(tests)} ignored Rust integration tests; running each in an isolated process.', flush=True)
+    print(f'Verified {len(tests)} real-worker tests and 1 external fixture test.', flush=True)
+    print(f'Running only the real-worker tests in isolation. Excluding {CROSS_VOLUME_TEST}.', flush=True)
 
     raw_base = os.environ.get('RUNNER_TEMP')
     scratch_base = str(Path(raw_base).resolve()) if raw_base else None

@@ -1426,7 +1426,9 @@ class HistoryStore:
             try:
                 rd = _read_bounded_json(self.root, run_json)
                 if isinstance(rd, dict):
-                    info['case_id'] = rd.get('case_id')
+                    # For cancellations, only _verified_stop can supply the case ID for a pending seal.
+                    if state != 'cancelled':
+                        info['case_id'] = rd.get('case_id')
                     info['run_id'] = rd.get('run_id')
                     if state == 'completed':
                         info['run_sha256'] = _sha256_file(self.root, run_json)
@@ -2238,10 +2240,10 @@ class HistoryStore:
         if cursor is not None:
             if type(cursor) is not str:
                 raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.cursor: expected string', path='params.cursor')
-            parts = cursor.split(':')
-            if len(parts) != 2 or parts[0] != visibility or not parts[1].isdigit():
+            prefix, _, digits = cursor.partition(':')
+            before_number = int(digits) if re.fullmatch(r'[0-9]{1,19}', digits) else None
+            if prefix != visibility or before_number is None or before_number > 2**63 - 1:
                 raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.cursor: invalid cursor', path='params.cursor')
-            before_number = int(parts[1])
 
         conn = self._db()
         self.retry_pending_seals()
@@ -2819,7 +2821,8 @@ class HistoryStore:
 
     def _check_cancel_run(self, pins, out, run, outputs, requested):
         """Check published outputs even if the parent did not record the child exit."""
-        from tm1.applications.recovery import RUN_FILES
+        from tm1.applications.recovery import RUN_FILES, check_run_case
+        from tm1.file_io.case_io import load_case_header
 
         if not all(isinstance(run[k], str) and run[k] for k in ('case_id', 'run_id')):
             raise ValueError('Missing run identifiers')
@@ -2828,6 +2831,18 @@ class HistoryStore:
             if Path(path) != member:
                 raise ValueError('Unexpected output path')
             _require_local_regular_file(self.root, member)
+        manifest = out / RUN_FILES['case_manifest']
+        payload = out / RUN_FILES['case']
+        if ({'case_manifest', 'case', 'checkpoint'} & outputs.keys()
+                or os.path.lexists(manifest) or os.path.lexists(payload)):
+            from yaml import YAMLError
+
+            _pin_members(pins, self.root, self._root_final_path, out, (manifest.name, payload.name))
+            try:
+                header = load_case_header(manifest, payload)
+            except YAMLError as exc:
+                raise ValueError('Invalid case manifest') from exc
+            check_run_case(run, header.case_id)
         if run['state'] == 'cancelled':
             if requested > _timestamp(run['updated_utc']):
                 raise ValueError('Run stopped before cancellation')

@@ -19,7 +19,7 @@ from tm1.applications.worker.study_security import digest, read
 from tm1.data_types.compute_config import ComputeConfig
 
 from .protocol import InvalidParams, PROJECTION, Rejected, encode, require
-from .schemas import CONFIG, LIMITS, TIMEOUTS, catalog
+from .schemas import AFTER_SEQ_USAGE, CONFIG, LIMITS, TIMEOUTS, catalog
 from .workspace import ACTIVE, INSTALL, utc
 
 FAST = {
@@ -407,11 +407,13 @@ class Tools:
         return self.resources_by_uri[uri]
 
     def _status(self, a):
+        section = a.get("section", "events")
+        if "after_seq" in a and section != "events":
+            raise Rejected("invalid", field="after_seq", message_zh=AFTER_SEQ_USAGE)
         require(not ("cursor" in a and "after_seq" in a))
         job = self.ws.records.get(a.get("job_id")) or self.ws.requests.get(a.get("request_id"))
         if not job:
             raise Rejected("not_found")
-        section = a.get("section", "events")
         start = a.get("after_seq", 0)
         cursor = self.cursors.get(a.get("cursor"))
         if "cursor" in a:
@@ -538,9 +540,12 @@ class Tools:
         grid = await ask("preview_grid")
         result = dict(
             counts=grid["actual_shape"],
-            nonuniform=grid["grid_kind"] not in ("uniform", None),
+            nonuniform=any(
+                not math.isclose(axis["min_width"], axis["max_width"], rel_tol=1e-12)
+                for axis in (grid["axes"] or {}).values()
+            ),
             issues=[item["code"] for item in grid["errors"] + grid["warnings"]],
-            **pick(grid, "dimension", "domain_m", "ports", "mesh_risk"),
+            **pick(grid, "grid_kind", "dimension", "domain_m", "ports", "mesh_risk"),
         )
         if a.get("suggest"):
             draft = (await ask("suggest_grid_from_config"))["config"]["solver"]

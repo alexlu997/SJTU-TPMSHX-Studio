@@ -33,6 +33,9 @@ def test_handshake_versions_and_resources(tmp_path, version):
         c.request("initialize", error=-32600)
         listing = c.request("tools/list")["tools"]
         assert len(listing) == 14 and not any(t["name"].startswith("tm1_ntop_") for t in listing)
+        status = next(t for t in listing if t["name"] == "tm1_job_status")
+        usage = status["inputSchema"]["properties"]["after_seq"]["description"]
+        assert "events" in usage and "cursor" in usage
         assert c.call("capabilities")["protocol"] == init["protocolVersion"]
         assert c.request("resources/templates/list") == dict(resourceTemplates=[])
         resources = c.request("resources/list")["resources"]
@@ -52,6 +55,8 @@ def test_handshake_versions_and_resources(tmp_path, version):
             ("tm1_ntop_check", {}),
             ("tm1_capabilities", {"extra": 1}),
             ("tm1_job_status", dict(job_id=uid(), limit=True)),
+            ("tm1_job_status", dict(job_id=uid(), after_seq=True)),
+            ("tm1_job_status", dict(job_id=uid(), after_seq=0, cursor="cursor")),
             ("tm1_validate_config", dict(profile="legacy", config=dict(solver=dict(Nx=True)))),
             ("tm1_simulate", dict(config={}, profile="legacy", request_id=uid(), output_dir="E:/")),
             ("tm1_simulate", dict(config={}, profile="legacy", request_id=uid(), wait_s=6)),

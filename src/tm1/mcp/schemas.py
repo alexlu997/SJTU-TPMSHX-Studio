@@ -152,11 +152,12 @@ LIMITS = dict(
     reserve_bytes=32 << 20,
 )
 RECEIPT = "job_id request_id state last_seq supported_actions deadline_utc"
+AFTER_SEQ_USAGE = "after_seq 仅用于 events（默认分区）。其他分区请使用 cursor 翻页。"
 DRY = "admissible normalized_sha256 cells solves cell_solves estimated_peak_bytes requires limits approval_sha256"
 PUBLIC_FIELDS = {
     "capabilities": "server_version protocol engine_version native profiles bo ntop_mode schemas limits tools",
     "validate_config": "valid dimension grid config_sha256 errors warnings evidence",
-    "preview_grid": "counts nonuniform issues dimension domain_m ports mesh_risk suggested_grid",
+    "preview_grid": "counts grid_kind nonuniform issues dimension domain_m ports mesh_risk suggested_grid",
     "tpms_point": (
         "porosity_frac porosity_A_frac porosity_B_frac a_s_1_m D_h_m K_ss_W_mK Re Nu K_df_m2 "
         "cF_df_1_m dP_per_L_Pa_m H_sf_W_m2K K_ff_W_mK rho_kg_m3 mu_Pa_s k_f_W_mK re_window "
@@ -172,11 +173,14 @@ PUBLIC_FIELDS = {
 def output(name):
     fields = PUBLIC_FIELDS.get(name, RECEIPT + " " + DRY)
     data = obj(**{key: {} for key in fields.split()})
+    error = obj(dict(code=NAME, retryable=BOOL, diagnostic_id=dict(type="string")), job_id=ID, field=NAME)
+    if name == "job_status":
+        error["properties"]["message_zh"] = enum(AFTER_SEQ_USAGE)
     return obj(
         {"schema": enum("tm1.mcp/1"), "ok": BOOL},
         warnings=array(obj(dict(code=NAME, message_zh=dict(type="string")), field=NAME), 0),
         data=data,
-        error=obj(dict(code=NAME, retryable=BOOL, diagnostic_id=dict(type="string")), job_id=ID, field=NAME),
+        error=error,
     )
 
 
@@ -232,7 +236,7 @@ def catalog(mode):
         job_id=ID,
         request_id=ID,
         section=enum("events", "pareto", "quality", "metrics"),
-        after_seq=integer(),
+        after_seq=dict(integer(), description=AFTER_SEQ_USAGE),
         limit=integer(1, 20),
         cursor=NAME,
     )

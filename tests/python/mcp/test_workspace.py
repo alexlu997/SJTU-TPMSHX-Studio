@@ -121,6 +121,8 @@ def test_admission_pagination_cancel_restart(tmp_path):
         page = c.call("job_status", dict(job_id=jid, limit=1))
         assert c.call("job_status", dict(job_id=jid, cursor=page["next"]))["events"][0]["seq"] == 2
         assert c.call("job_status", dict(job_id=jid, after_seq=1))["events"][0]["seq"] == 2
+        end = c.call("job_status", dict(job_id=jid, section="events", after_seq=status["last_seq"]))
+        assert end["events"] == [] and "next" not in end
     with Client(root) as c:
         assert c.call("simulate", request)["job_id"] == jid
         c.call("simulate", dict(request, timeout_s=5), rejected="conflict")
