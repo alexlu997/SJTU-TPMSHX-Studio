@@ -19,27 +19,34 @@ def staged_files(paths, *, remove=()):
                 raise FileNotFoundError(f'incomplete export: {path.name}')
         previous = stage / 'previous'
         previous.mkdir()
-        backed_up, published = [], []
+        originals = {path: previous / path.name for path in targets if path.exists()}
+        for path in originals:
+            if not path.is_file():
+                raise IsADirectoryError(path)
+        # A replace can complete before Python receives an interrupt.
+        keep = True
         try:
-            for path in targets:
-                if path.exists():
-                    if not path.is_file():
-                        raise IsADirectoryError(path)
-                    os.replace(path, previous / path.name)
-                    backed_up.append(path)
+            for path, backup in originals.items():
+                os.replace(path, backup)
             for path in paths:
                 os.replace(stage / path.name, path)
-                published.append(path)
         except BaseException:
             try:
-                for path in reversed(published):
-                    path.unlink()
-                for path in reversed(backed_up):
-                    os.replace(previous / path.name, path)
-            except OSError as exc:
-                keep = True
+                for path in reversed(paths):
+                    if path not in originals and not (stage / path.name).exists():
+                        path.unlink(missing_ok=True)
+                for path, backup in reversed(originals.items()):
+                    if backup.exists():
+                        os.replace(backup, path)
+                    elif not path.is_file():
+                        raise FileNotFoundError(path)
+                # Require an empty backup directory before recursive cleanup.
+                previous.rmdir()
+            except BaseException as exc:
                 raise OSError(f'export recovery incomplete; retained files: {stage}') from exc
+            keep = False
             raise
+        keep = False
     finally:
         if not keep:
             shutil.rmtree(stage)

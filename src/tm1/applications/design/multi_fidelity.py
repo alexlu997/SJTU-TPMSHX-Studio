@@ -9,13 +9,12 @@ Combines three fidelity levels on the shared ComputeConfig / ComputeResult contr
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from copy import deepcopy
 import math
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from tm1.physical_models.tpms_calc import geometry as tpms_geometry
 from tm1.postprocess.research_admission import DEFAULT_MAX_LOW_RE_HEAT_SHARE
 from tm1.postprocess.verification_policy import (
     FINE_DP_METRIC_TOL,
@@ -26,14 +25,16 @@ from tm1.run_control.module_ports import RunControl
 
 from .cases import DesignCase, validate_design_cases
 from .report import cid
-from .sizing import Design, K_STEEL, RHO_S
+from .sizing import Design, K_STEEL, RHO_S, design_geometry, refresh_approximation
 from .verify_3d import (
     DEFAULT_TOP_K,
     _design_lengths,
+    _fixed_template_weight,
     _validate_df_mode_and_ports,
     _validate_grid_tuple,
     _validate_positive_int,
     _validate_unique_case_ids,
+    check_screening_basis,
     evaluate_3d_condition,
     normalize_port_template,
     select_verification_grids,
@@ -43,17 +44,6 @@ from .workflow import DEFAULT_ARRANGEMENT, DEFAULT_PROP_MODEL, run_design
 
 MULTI_FIDELITY_FORMAT = 'quick_design_multi_fidelity_3d_v1'
 DEFAULT_COARSE_SCREEN_GRID = (16, 16, 16)
-
-
-def _scaled_design(design: Design, *, Lx: float, s: float, height: float, k_s: float, rho_s: float) -> Design:
-    geom = tpms_geometry(design.topo, design.l, design.t, k_s)
-    eps_solid = 1.0 - float(geom['epsilon'])
-    vol = float(Lx) * float(s) * float(height)
-    wt = vol * eps_solid * float(rho_s)
-    out = replace(design, Lx=float(Lx), s=float(s), height=float(height), V=vol, weight=wt)
-    if hasattr(design, 'drag_basis'):
-        out.drag_basis = design.drag_basis
-    return out
 
 
 def _suggest_resized_dims(
@@ -132,6 +122,7 @@ def resize_candidate_coarse_3d(
     max_length_m: float | None = None,
     k_s: float = K_STEEL,
     rho_s: float = RHO_S,
+    prop_model: str = DEFAULT_PROP_MODEL,
     df_mode: str = 'cfd_smooth',
     allow_low_re_corners: bool = False,
     max_low_re_heat_share: float = DEFAULT_MAX_LOW_RE_HEAT_SHARE,
@@ -146,7 +137,8 @@ def resize_candidate_coarse_3d(
     n_iter = _validate_positive_int(resize_iterations + 1, 'resize_iterations + 1', minimum=1) - 1
     checked_grid = _validate_grid_tuple(coarse_grid, 'coarse_grid')
 
-    current = design
+    # Copy the complete candidate, including the optional fixed_template and drag_basis.
+    current = deepcopy(design)
     trace: list[dict[str, Any]] = []
     last_conditions: list[dict[str, Any]] = []
     last_summary: dict[str, Any] = {}
@@ -154,11 +146,13 @@ def resize_candidate_coarse_3d(
 
     for step in range(n_iter + 1):
         control.check_cancelled()
+        check_screening_basis(current, cases)
         lengths = _design_lengths(current)
-        d_h = float(tpms_geometry(current.topo, current.l, current.t, k_s)['D_h'])
+        geometry = design_geometry(cases, current.topo, current.l, current.t, k_s)
+        current.V = math.prod(lengths)
         grid_plan = select_verification_grids(
             *lengths,
-            d_h,
+            float(geometry['D_h']),
             port_template_kind=template['kind'],
             coarse_grid=checked_grid,
             require_fine=False,
@@ -180,6 +174,10 @@ def resize_candidate_coarse_3d(
             )
             for case in cases
         ]
+        if hasattr(current, 'fixed_template'):
+            current.weight = _fixed_template_weight(current.V, rho_s, conditions)
+        else:
+            current.weight = current.V * rho_s * (1. - geometry['epsilon'])
         summary = summarize_stage_conditions(conditions)
         all_constraints_ok = all(
             r.get('status') == 'completed' and bool((r.get('constraints') or {}).get('passed'))
@@ -210,9 +208,12 @@ def resize_candidate_coarse_3d(
         )
         if proposal is None:
             break
-        new_lx, new_s, new_h, reason = proposal
-        trace[-1]['adjustment'] = reason
-        current = _scaled_design(current, Lx=new_lx, s=new_s, height=new_h, k_s=k_s, rho_s=rho_s)
+        check_screening_basis(current, cases)
+        current.Lx, current.s, current.height, trace[-1]['adjustment'] = proposal
+
+    if len(trace) > 1 and not hasattr(current, 'fixed_template'):
+        check_screening_basis(current, cases)
+        refresh_approximation(current, cases, k_s=k_s, prop_model=prop_model, df_mode=df_mode, control=control)
 
     return {
         'config_id': cid(current),
@@ -304,6 +305,7 @@ def multi_fidelity_design(
             max_length_m=max_length_m,
             k_s=k_s,
             rho_s=rho_s,
+            prop_model=prop_model,
             df_mode=df_mode,
             allow_low_re_corners=allow_low_re_corners,
             max_low_re_heat_share=max_low_re_heat_share,

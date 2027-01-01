@@ -4,6 +4,58 @@ import pytest
 
 from tm1.file_io.file_set import staged_files
 
+@pytest.mark.parametrize('interrupt_at', ['backup', 'publish'])
+def test_interrupt_after_replace_restores_original_set(tmp_path, monkeypatch, interrupt_at):
+    from tm1.file_io import file_set
+
+    new, old, stale = (tmp_path / name for name in ('new', 'old', 'stale'))
+    old.write_text('old data')
+    stale.write_text('old companion')
+    original = file_set.os.replace
+
+    def replace(source, target):
+        original(source, target)
+        if ((interrupt_at == 'backup' and source == old)
+                or (interrupt_at == 'publish' and target == new)):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_set.os, 'replace', replace)
+    with pytest.raises(KeyboardInterrupt):
+        with staged_files([new, old], remove=[stale]) as stage:
+            (stage / new.name).write_text('new file')
+            (stage / old.name).write_text('replacement')
+    assert old.read_text() == 'old data'
+    assert stale.read_text() == 'old companion'
+    assert not new.exists()
+    assert not stage.exists()
+
+
+def test_interrupt_during_rollback_keeps_remaining_backups(tmp_path, monkeypatch):
+    from tm1.file_io import file_set
+
+    a, b = tmp_path / 'a', tmp_path / 'b'
+    a.write_text('old A')
+    b.write_text('old B')
+    original = file_set.os.replace
+
+    def replace(source, target):
+        if source == stage / 'b':
+            raise PermissionError('publish denied')
+        original(source, target)
+        if source == stage / 'previous' / 'b':
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_set.os, 'replace', replace)
+    with pytest.raises(OSError, match='recovery incomplete') as error:
+        with staged_files([a, b]) as stage:
+            (stage / 'a').write_text('new A')
+            (stage / 'b').write_text('new B')
+    assert isinstance(error.value.__cause__, KeyboardInterrupt)
+    assert str(stage) in str(error.value)
+    assert b.read_text() == 'old B'
+    assert (stage / 'previous' / 'a').read_text() == 'old A'
+
+
 @pytest.mark.parametrize('existing', [False, True])
 def test_final_publish_failure_restores_whole_set(tmp_path, monkeypatch, existing):
     from tm1.file_io import file_set

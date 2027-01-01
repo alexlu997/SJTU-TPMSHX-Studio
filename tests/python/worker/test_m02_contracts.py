@@ -168,6 +168,60 @@ def test_preview_grid_exact_solver_parity_and_shanghai_ports():
     )
 
 
+@pytest.mark.parametrize('nz', [1, 4])
+def test_preview_grid_matches_prepared_and_solved_b_inlet(tmp_path, nz):
+    from tm1.solvers.api import run_case
+
+    control = RunControl(cpu_threads=1, native_library=os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
+    with worker(tmp_path) as client:
+        for bc, direction in ((None, 0), ({}, 0), ({'dir': 0}, 0), ({'dir': 3}, 3)):
+            config = {
+                'geometry': {'L_dom_m': 0.182, 'H_dom_m': 0.042, 'Lz_m': 0.042},
+                'solver': {'Nx': 14, 'Ny': 12, 'Nz': nz},
+                'fluid_A': {'T_in_K': 350.0}, 'fluid_B': {'T_in_K': 300.0},
+            }
+            if bc is not None:
+                config['bc_B'] = bc
+            preview = client.call('case.preview_grid', {'config': config})
+            inlet = next(p for p in preview['ports'] if p['side'] == 'B' and p['role'] == 'inlet')
+            assert inlet['dir'] == direction
+            flow = [1, 0, 0] if direction == 0 else [0, -1, 0]
+            assert inlet['flow_direction'] == flow[:preview['dimension']]
+            case = prepare_case(ComputeConfig.from_dict(config), case_id='preview-direction')
+            if nz == 1:
+                assert case.parameters['dir_B'] == direction
+            else:
+                axes = case.parameters['prepared']['axes']['B']
+                assert axes['is_x_stream'] == (direction == 0)
+                assert axes['is_y_stream'] == axes['is_reverse'] == (direction == 3)
+            result = run_case(case, control=control)
+            assert result.run_status['converged']
+            # Positive mass flux follows the physical coordinate axis.
+            inflow = set()
+            for axis, mass in enumerate(result.boundary_fluxes['mass_B']):
+                if mass.take(0, axis=axis).sum() > 0:
+                    inflow.add('xyz'[axis] + '_min')
+                if mass.take(-1, axis=axis).sum() < 0:
+                    inflow.add('xyz'[axis] + '_max')
+            assert inflow == {inlet['face']}
+        client.call('sys.shutdown', {})
+
+
+def test_desktop_hx_grid_preview_requires_explicit_b_direction():
+    from tm1.applications.worker.query import preview_grid
+    from .test_desktop_hx_matrix import cfg
+
+    config = cfg().to_dict()
+    for field in ('bc_B.dir', 'bc_B'):
+        if field == 'bc_B.dir':
+            del config['bc_B']['dir']
+        else:
+            del config['bc_B']
+        with pytest.raises(ProtocolError) as error:
+            preview_grid(config, hx=True)
+        assert error.value.data['details']['field'] == field
+
+
 def test_preview_grid_errors_and_worker_wire(tmp_path):
     bad = _shanghai_config(is_3d=False).to_dict()
     bad['bc_B']['in_ctr'] = 0.175  # [0.154, 0.196] exceeds 0.182 m

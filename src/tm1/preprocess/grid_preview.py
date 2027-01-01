@@ -69,7 +69,7 @@ def _parse_bc(raw: Any, *, side: str, is_3d: bool, L: float, H: float, Lz: float
     unknown = set(raw) - allowed
     if unknown:
         raise ValueError(f'unknown bc_{side} fields: {sorted(unknown)}')
-    d = raw.get('dir', 0 if side == 'A' else 3)
+    d = raw.get('dir', PartialBCConfig.dir)
     if type(d) is not int or not 0 <= d < (6 if is_3d else 4):
         raise ValueError(f'bc_{side}.dir must be an integer in 0..{5 if is_3d else 3}')
     in_ctr = _opt_float(raw.get('in_ctr', 0.0), f'bc_{side}.in_ctr')

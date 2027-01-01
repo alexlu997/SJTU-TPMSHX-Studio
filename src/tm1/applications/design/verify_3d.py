@@ -12,7 +12,6 @@ from tm1.data_types.compute_config import (
     ComputeConfig, ExtrapPolicy, FeatureFlags, FluidConfig, GeometryConfig, PartialBCConfig, SolverConfig,
 )
 from tm1.physical_models.grid import SHANGHAI_GRID_3D, suggest_grid_3d
-from tm1.physical_models.tpms_calc import geometry as tpms_geometry
 from tm1.postprocess.api import evaluate
 from tm1.postprocess.claims import EXPERIMENTAL_VALIDATION_NOT_ESTABLISHED, claim_fields
 from tm1.postprocess.research_admission import DEFAULT_MAX_LOW_RE_HEAT_SHARE, evaluate_research_acceptance
@@ -39,7 +38,7 @@ from tm1.solvers.api import run_case
 from ..port_templates import _cross_spans, _SHANGHAI_PORT_RATIOS, normalize_template
 from .cases import DesignCase, validate_design_cases
 from .report import cid
-from .sizing import Design, K_STEEL, RHO_S
+from .sizing import Design, K_STEEL, RHO_S, design_geometry
 
 VERIFICATION_FORMAT, DEFAULT_TOP_K = 'quick_design_verify_3d_v1', 3
 METER_SCALE_COARSE_GRID, METER_SCALE_FINE_GRID = (32, 16, 16), (64, 32, 32)
@@ -127,6 +126,16 @@ def _resolve_admission_flags(df_mode: str, allow_low_re_corners: bool, max_low_r
 
 def _design_lengths(design: Design) -> tuple[float, float, float]:
     return float(design.Lx), float(design.s), float(design.height if getattr(design, 'height', 0.0) > 0.0 else design.s)
+
+
+def _fixed_template_weight(volume: float, rho_s: float, conditions: Sequence[Mapping[str, Any]]) -> float:
+    """Use the prepared field, including the level-set offset."""
+    for row in conditions:
+        if 'mean_porosity' in row:
+            return volume * rho_s * (1. - row['mean_porosity'])
+    # No condition completed preparation. Keep the initial full_3d placeholder.
+    return 0.0
+
 
 def normalize_port_template(port_template: str | Mapping[str, Any] = 'full_open') -> dict[str, Any]:
     return normalize_template(port_template, _validate_unit_fraction, require_pairs=True)
@@ -637,10 +646,7 @@ def verify_candidates_3d(
         control.check_cancelled()
         check_screening_basis(design, cases)
         lengths = _design_lengths(design)
-        from .sizing import design_geometry
-        D_h = float((design_geometry(cases, design.topo, design.l, design.t, k_s)
-                     if getattr(cases[0], 'desktop_hx_v1', False)
-                     else tpms_geometry(design.topo, design.l, design.t, k_s))['D_h'])
+        D_h = float(design_geometry(cases, design.topo, design.l, design.t, k_s)['D_h'])
         grid_plan = select_verification_grids(
             *lengths, D_h, port_template_kind=template['kind'],
             coarse_grid=coarse_grid, coarse_max_cells=coarse_max_cells, require_fine=False)
@@ -658,8 +664,7 @@ def verify_candidates_3d(
         }
         if hasattr(design, 'fixed_template'):
             entry.update(evaluation='full_3d', fixed_template=design.fixed_template, approx=None)
-            if 'mean_porosity' in coarse_conditions[0]:
-                entry['weight_kg'] = float(design.V) * rho_s * (1.-coarse_conditions[0]['mean_porosity'])
+            entry['weight_kg'] = _fixed_template_weight(design.V, rho_s, coarse_conditions)
         entries.append(entry)
         meta_by_id[id(entry)] = {'design': design, 'coarse_grid': grid_plan['coarse_grid'],
                                  'lengths': lengths, 'D_h': D_h}

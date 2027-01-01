@@ -347,6 +347,83 @@ def design_geometry(cases, topo, length, wall, conductivity):
     return tpms_geometry(topo, length, wall, conductivity, N=GEOM_N)
 
 
+def _failed_final(c, reason, record, exc_str, records):
+    entry = dict(case=c.case, hot_fluid=c.hot_fluid, cold_fluid=c.cold_fluid, **_NAN_CASE_FIELDS,
+                 energy_imbalance_rel=None, energy_imbalance_status='insufficient_data', energy_imbalance_reason=exc_str,
+                 warnings=warning_messages(records), run_status={'execution': 'failed', 'converged': False},
+                 acceptance_reasons=[reason], acceptance_records=(record,), warning_records=_warning_records(records, (), c.case))
+    return False, True, entry, [reason], (record,), (), math.nan, math.nan, math.nan, math.nan, math.nan
+
+def _evaluate_sized_case(c, topo, l, t, s_sel, lx_sel, arrangement, *, control, record_water_failure=True, **kw_solve):
+    control.check_cancelled()
+    cond = _candidate(topo, l, t, 'final', 'final_forward', condition_id=c.case, span_m=s_sel, Lx_m=lx_sel)
+    try:
+        with warning_scope({}) as records:
+            r = forward(c, topo, l, t, s_sel, lx_sel, arrangement, control=control, **kw_solve)
+    except QuickDesignWaterFieldError as exc:
+        if not record_water_failure: return None
+        reason, f = f'water-state-invalid@final: {exc}', exc.details
+        rec = diagnostic_record('quick.water_invalid_final', reason, dict(
+            cond, **{k: f[k] for k in ('pass', 'side', 'cell_index', 'T_K', 'P_abs_Pa', 'layout')}, causes=(exc.diagnostic,)))
+        return _failed_final(c, reason, rec, str(exc), records)
+    except QuickDesignDragVelocityError as exc:
+        if not record_water_failure: return None
+        return _failed_final(c, f'df-velocity-window@final: {exc}',
+                             _velocity_window_record(topo, l, t, 'final', 'final_forward', c, exc, span_m=s_sel, Lx_m=lx_sel),
+                             str(exc), records)
+    vals = (r.T_out_hot, r.T_out_cold, r.Q_hot, r.Q_cold, r.dP_hot_frac, r.dP_cold_frac, r.Re_hot, r.Re_cold)
+    target = {}
+    def temp_tgt(case=c): target['K'] = t_target(case); return target['K']
+    codes, w_flags, exceeded, nonfinite = final_condition(
+        vals, converged=r.run_status.get('converged', False), temperature_target=temp_tgt if c.dT is not None else None,
+        duty_target=c.Q, pressure_limits=(c.dPlim_h, c.dPlim_c),
+        re_bounds=(nu_re_window(c.hot_fluid), nu_re_window(c.cold_fluid)), degeneration=DP_DEGEN_FRAC)
+    reasons = [_FINAL_REASONS[code] for code in codes]
+    recs = tuple(diagnostic_record(code, rsn, dict(cond, **_final_evidence(code, r, c, target, exceeded, nonfinite)))
+                 for code, rsn in zip(codes, reasons))
+    c_warns = tuple(lbl for lbl, on in zip(_FINAL_WARNINGS, w_flags, strict=True) if on)
+    en = r.energy_imbalance
+    entry = dict(
+        case=c.case, hot_fluid=c.hot_fluid, cold_fluid=c.cold_fluid, T_air_out=r.T_out_hot, T_cold_out=r.T_out_cold,
+        Q_W=r.Q_hot, Q_cold_W=r.Q_cold, energy_imbalance_rel=en.value if en is not None else None,
+        energy_imbalance_status=en.status if en is not None else 'insufficient_data',
+        energy_imbalance_reason=en.reason if en is not None else '未提供能量不平衡诊断',
+        dP_hot_frac=r.dP_hot_frac, dP_hot_pa=r.dP_hot_frac * c.P_in_h, dP_cold_frac=r.dP_cold_frac,
+        dP_cold_pa=r.dP_cold_frac * c.P_in_c, Re_hot=r.Re_hot, Re_cold=r.Re_cold,
+        warnings=list(dict.fromkeys((*warning_messages(records), *r.warnings))), run_status=r.run_status,
+        acceptance_reasons=reasons, acceptance_records=recs, warning_records=_warning_records(records, r.diagnostic_records, c.case))
+    return (not reasons, False, entry, reasons, recs, c_warns,
+            r.dP_hot_frac, r.dP_cold_frac, r.T_out_hot, r.Re_hot, r.Re_cold)
+
+def _set_case_metrics(design: Design, items):
+    percase, failures, rejected, warns = [], [], [], set()
+    dPh = dPc = Tout_max = re_h_max = re_c_max = 0.0
+    for c, (_, failed, entry, reasons, recs, c_warns, dph_i, dpc_i, tout_i, reh_i, rec_i) in items:
+        percase.append(entry); failures.extend(f'case {c.case}: {r}' for r in reasons)
+        rejected.extend(recs); warns.update(c_warns)
+        if failed:
+            dPh = dPc = Tout_max = re_h_max = re_c_max = math.nan
+        else:
+            dPh, dPc, Tout_max = max(dPh, dph_i), max(dPc, dpc_i), max(Tout_max, tout_i)
+            re_h_max, re_c_max = max(re_h_max, reh_i), max(re_c_max, rec_i)
+    design.percase = percase
+    design.dP_hot_max, design.dP_cold_max, design.T_out_hot_max = dPh, dPc, Tout_max
+    design.Re_hot_max, design.Re_cold_max = re_h_max, re_c_max
+    design.validity = ";".join(sorted(warns))
+    return failures, rejected
+
+
+def refresh_approximation(design: Design, cases, *, k_s, prop_model, df_mode, control):
+    """Recompute estimates at the final size. Keep the original L0 admission decision."""
+    basis = getattr(design, 'drag_basis', None) or {}
+    items = [(c, _evaluate_sized_case(
+        c, design.topo, design.l, design.t, design.s, design.Lx, design.arrangement,
+        height=design.height or design.s, k_s=k_s, prop_model=prop_model,
+        df_mode=basis.get('effective_df_mode', df_mode), control=control,
+    )) for c in cases]
+    _set_case_metrics(design, items)
+
+
 def size_fixed_cell(cases, topo, l, t, arrangement="cross", rho_s=RHO_S, k_s=K_STEEL, prop_model="const",
                     height=None, control: RunControl | None = None, max_span_m: float | None = None,
                     max_length_m: float | None = None, df_mode: str = "cfd_smooth",
@@ -469,71 +546,20 @@ def size_fixed_cell(cases, topo, l, t, arrangement="cross", rho_s=RHO_S, k_s=K_S
             _upd(w_hi, *eval_fn(w_hi))
             return best
 
-        def _failed_final(c, reason, record, exc_str, records):
-            entry = dict(case=c.case, hot_fluid=c.hot_fluid, cold_fluid=c.cold_fluid, **_NAN_CASE_FIELDS,
-                         energy_imbalance_rel=None, energy_imbalance_status='insufficient_data', energy_imbalance_reason=exc_str,
-                         warnings=warning_messages(records), run_status={'execution': 'failed', 'converged': False},
-                         acceptance_reasons=[reason], acceptance_records=(record,), warning_records=_warning_records(records, (), c.case))
-            return False, True, entry, [reason], (record,), (), math.nan, math.nan, math.nan, math.nan, math.nan
-
         def _final_case(c, s_sel, lx_sel, *, record_water_failure=True):
-            ctrl.check_cancelled()
-            cond = _candidate(topo, l, t, 'final', 'final_forward', condition_id=c.case, span_m=s_sel, Lx_m=lx_sel)
-            try:
-                with warning_scope({}) as records:
-                    r = forward(c, topo, l, t, s_sel, lx_sel, arrangement, **kw_solve)
-            except QuickDesignWaterFieldError as exc:
-                if not record_water_failure: return None
-                reason, f = f'water-state-invalid@final: {exc}', exc.details
-                rec = diagnostic_record('quick.water_invalid_final', reason, dict(
-                    cond, **{k: f[k] for k in ('pass', 'side', 'cell_index', 'T_K', 'P_abs_Pa', 'layout')}, causes=(exc.diagnostic,)))
-                return _failed_final(c, reason, rec, str(exc), records)
-            except QuickDesignDragVelocityError as exc:
-                if not record_water_failure: return None
-                return _failed_final(c, f'df-velocity-window@final: {exc}',
-                                     _velocity_window_record(topo, l, t, 'final', 'final_forward', c, exc, span_m=s_sel, Lx_m=lx_sel),
-                                     str(exc), records)
-            vals = (r.T_out_hot, r.T_out_cold, r.Q_hot, r.Q_cold, r.dP_hot_frac, r.dP_cold_frac, r.Re_hot, r.Re_cold)
-            target = {}
-            def temp_tgt(case=c): target['K'] = t_target(case); return target['K']
-            codes, w_flags, exceeded, nonfinite = final_condition(
-                vals, converged=r.run_status.get('converged', False), temperature_target=temp_tgt if c.dT is not None else None,
-                duty_target=c.Q, pressure_limits=(c.dPlim_h, c.dPlim_c),
-                re_bounds=(nu_re_window(c.hot_fluid), nu_re_window(c.cold_fluid)), degeneration=DP_DEGEN_FRAC)
-            reasons = [_FINAL_REASONS[code] for code in codes]
-            recs = tuple(diagnostic_record(code, rsn, dict(cond, **_final_evidence(code, r, c, target, exceeded, nonfinite)))
-                         for code, rsn in zip(codes, reasons))
-            c_warns = tuple(lbl for lbl, on in zip(_FINAL_WARNINGS, w_flags, strict=True) if on)
-            en = r.energy_imbalance
-            entry = dict(
-                case=c.case, hot_fluid=c.hot_fluid, cold_fluid=c.cold_fluid, T_air_out=r.T_out_hot, T_cold_out=r.T_out_cold,
-                Q_W=r.Q_hot, Q_cold_W=r.Q_cold, energy_imbalance_rel=en.value if en is not None else None,
-                energy_imbalance_status=en.status if en is not None else 'insufficient_data',
-                energy_imbalance_reason=en.reason if en is not None else '未提供能量不平衡诊断',
-                dP_hot_frac=r.dP_hot_frac, dP_hot_pa=r.dP_hot_frac * c.P_in_h, dP_cold_frac=r.dP_cold_frac,
-                dP_cold_pa=r.dP_cold_frac * c.P_in_c, Re_hot=r.Re_hot, Re_cold=r.Re_cold,
-                warnings=list(dict.fromkeys((*warning_messages(records), *r.warnings))), run_status=r.run_status,
-                acceptance_reasons=reasons, acceptance_records=recs, warning_records=_warning_records(records, r.diagnostic_records, c.case))
-            return (not reasons, False, entry, reasons, recs, c_warns,
-                    r.dP_hot_frac, r.dP_cold_frac, r.T_out_hot, r.Re_hot, r.Re_cold)
+            return _evaluate_sized_case(c, topo, l, t, s_sel, lx_sel, arrangement,
+                                        record_water_failure=record_water_failure, **kw_solve)
 
         def _build_design(s_sel, lx_sel, items) -> Design:
-            percase, failures, rejected, warns = [], [], [], set()
-            dPh = dPc = Tout_max = re_h_max = re_c_max = 0.0
-            for c, (_, failed, entry, reasons, recs, c_warns, dph_i, dpc_i, tout_i, reh_i, rec_i) in items:
-                percase.append(entry); failures.extend(f'case {c.case}: {r}' for r in reasons)
-                rejected.extend(recs); warns.update(c_warns)
-                if failed:
-                    dPh = dPc = Tout_max = re_h_max = re_c_max = math.nan
-                else:
-                    dPh, dPc, Tout_max = max(dPh, dph_i), max(dPc, dpc_i), max(Tout_max, tout_i)
-                    re_h_max, re_c_max = max(re_h_max, reh_i), max(re_c_max, rec_i)
             V = _native_flow.volume(s_sel, _sz(s_sel), lx_sel)
-            return _with_drag_basis(
-                Design(not failures, topo, l, t, s_sel, lx_sel, arrangement, V, (1.0 - EPS) * V * rho_s,
-                       dPh, dPc, Tout_max, reason='; '.join(failures), percase=percase, height=(height or 0.0),
-                       Re_hot_max=re_h_max, Re_cold_max=re_c_max, validity=";".join(sorted(warns)),
-                       code=rejected[0]['code'] if rejected else None, details=tuple(rejected)), drag_basis)
+            design = Design(True, topo, l, t, s_sel, lx_sel, arrangement, V, (1.0 - EPS) * V * rho_s,
+                            height=(height or 0.0))
+            failures, rejected = _set_case_metrics(design, items)
+            design.feasible = not failures
+            design.reason = '; '.join(failures)
+            design.code = rejected[0]['code'] if rejected else None
+            design.details = tuple(rejected)
+            return _with_drag_basis(design, drag_basis)
 
         def _common_failure(phase, stage, *, include_clamp=False):
             if state["water_failure"] is not None:
