@@ -2718,6 +2718,13 @@ def validate_volumes(output_json, *, strict=False, stage='', domain_mm=None, t_s
     return result
 
 
+def _artifact_ready(job: dict[str, Any]) -> bool:
+    ready = job.get('artifact_ready', False)
+    if type(ready) is not bool:
+        raise RuntimeError('Remote artifact_ready must be a boolean')
+    return ready
+
+
 def _validated_client_manifest(job: dict[str, Any]) -> dict[str, tuple[int, str]]:
     """Validate job terminal status and return the unique deliverable (size, sha256) manifest."""
     if not isinstance(job, dict):
@@ -2728,6 +2735,7 @@ def _validated_client_manifest(job: dict[str, Any]) -> dict[str, tuple[int, str]
     if not isinstance(raw_manifest, list) or not raw_manifest:
         raise RuntimeError('Remote job missing output_files manifest')
     entries: dict[str, tuple[int, str]] = {}
+    names = set()
     for item in raw_manifest:
         if not isinstance(item, dict):
             raise RuntimeError('Invalid output_files entry in remote job')
@@ -2738,14 +2746,21 @@ def _validated_client_manifest(job: dict[str, Any]) -> dict[str, tuple[int, str]
                 or type(size) is not int or size < 0
                 or not isinstance(sha, str) or not _is_sha256_hex(sha.lower())):
             raise RuntimeError(f'Invalid output_files manifest record: {item!r}')
-        if name in entries:
+        if name.casefold() in names:
             raise RuntimeError(f'Duplicate output_files manifest entry: {name!r}')
+        names.add(name.casefold())
         entries[name] = (size, sha.lower())
+    if 'artifact_ready' in job and not _artifact_ready(job):
+        raise RuntimeError('Remote artifact_ready is false with a non-empty output_files manifest')
+    inline = job.get('output_json') is not None
     if 'output_json_canonical_sha256' in job:
-        if (state != 'completed' or job.get('output_json') is not None
-                or not _is_sha256_hex(job['output_json_canonical_sha256'])
-                or 'output.json' not in entries or not 0 < entries['output.json'][0] <= (1 << 20)):
+        if inline or not _is_sha256_hex(job['output_json_canonical_sha256']):
             raise RuntimeError('Invalid remote output.json reference')
+    if inline or 'output_json_canonical_sha256' in job:
+        if state != 'completed' or 'output.json' not in entries or not 0 < entries['output.json'][0] <= (1 << 20):
+            raise RuntimeError('Remote output_json requires a valid output.json manifest entry')
+    elif state == 'completed' and 'output.json' in entries:
+        raise RuntimeError('Remote output.json manifest entry lacks output_json or its reference')
     if state == 'completed':
         if type(exit_code) is not int or exit_code != 0:
             raise RuntimeError(f'Completed remote job has invalid exit_code: {exit_code!r}')
@@ -2819,14 +2834,6 @@ def _verify_artifact_zip_against_manifest(
             seen_names.add(name)
         if seen_names != set(expected):
             raise RuntimeError(f'Artifact ZIP missing manifest entries: {sorted(set(expected) - seen_names)}')
-
-        inline_oj = job.get('output_json')
-        has_oj_member = 'output.json' in seen_names
-        if job.get('state') == 'completed':
-            if inline_oj is not None and not has_oj_member:
-                raise RuntimeError('Artifact ZIP missing output.json while inline output_json is present')
-            if has_oj_member and inline_oj is None and 'output_json_canonical_sha256' not in job:
-                raise RuntimeError('Artifact ZIP contains output.json while inline output_json is missing')
 
         actual_total = 0
         for info in infos:
@@ -2968,6 +2975,8 @@ def submit_remote_build(
 
     deadline = time.monotonic() + timeout_s
     while job['state'] in ('queued', 'running'):
+        if _artifact_ready(job):
+            raise RuntimeError('Remote artifact_ready must be false before completion')
         if time.monotonic() > deadline:
             raise TimeoutError(f'Timed out waiting for remote nTop job {job_id}')
         time.sleep(poll_interval_s)
@@ -2980,7 +2989,9 @@ def submit_remote_build(
                 f'Poll response job_id mismatch: got {job.get("job_id")!r}, expected {job_id!r}'
             )
 
-    download_dir = output_dir if job.get('artifact_ready') else None
+    ready = _artifact_ready(job)
+    download_dir = output_dir if ready else None
+    declares_output = job.get('output_json') is not None or 'output_json_canonical_sha256' in job
     if job.get('state') == 'completed':
         if str(job.get('job_id') or '') != job_id:
             raise RuntimeError(f'Completed response job_id mismatch: {job.get("job_id")!r} != {job_id!r}')
@@ -2994,17 +3005,19 @@ def submit_remote_build(
                 raise RuntimeError(
                     f'Remote job executed template sha256 {got_sha!r}, expected {expected_template_sha256.lower()!r}'
                 )
+        if output_dir is not None and not ready:
+            raise RuntimeError('Download requested but the completed job did not set artifact_ready to true')
         _restore_split_output(base, job, token=token, timeout_s=timeout_s, **opts)
         if require_output_json:
             job.update(validate_volumes(job.get('output_json')))
-        if 'output_files' in job or required_outputs or download_dir is not None:
+        if 'output_files' in job or required_outputs or ready or declares_output:
             by_name = _validated_client_manifest(job)
             for req_name in required_outputs:
                 entry = by_name.get(req_name)
                 if entry is None or entry[0] <= 0:
                     raise RuntimeError(f'Remote job missing non-empty required output {req_name!r}')
 
-    elif download_dir is not None or job.get('output_files'):
+    elif ready or declares_output or job.get('output_files'):
         _validated_client_manifest(job)
 
     if download_dir is not None:

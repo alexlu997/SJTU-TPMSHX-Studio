@@ -5,8 +5,8 @@ from tm1.data_types.compute_config import ZoneInputConfig
 from tm1.file_io.file_snapshot import copy_tree, copy_saved_file
 from tm1.file_io.text_file import read_json, write_json
 from .multi_condition import evaluate_compact_condition_batch
-from .multi_condition_optimizer import _saved_conditions, validate_continuous_search
-from .mass_design import mass_observation, validate_mass_requirements
+from .multi_condition_optimizer import _saved_conditions, validate_continuous_selection
+from .mass_design import mass_observation
 
 
 def recompute(source, out, args, context):
@@ -16,21 +16,15 @@ def recompute(source, out, args, context):
     if (
         record["status"] != "completed"
         or record["dimension"] != 3
-        or i not in record["pareto_indices"]
         or str(i) in record.get("continuous_checks", {})
         or not grid
         or len(grid) != 3
     ):
         raise ValueError("Select a completed 3D Pareto design and a new fine grid.")
+    frozen = validate_continuous_selection(source, record, i)
     row = record["history"][i]
-    frozen = read_json(source / "optimization-input.json")
-    validate_continuous_search(frozen, record)
     inputs = _saved_conditions(frozen)
     mass = frozen.get("mass_requirements")
-    if mass is not None:
-        mass = validate_mass_requirements(mass, [cid for cid, *_ in inputs])
-    if mass != record.get("mass_requirements"):
-        raise ValueError("Saved mass requirements differ from the frozen input.")
     coarse = inputs[0][1].solver
     if any(
         type(n) is not int or n <= getattr(coarse, "N" + a) for a, n in zip("xyz", grid)

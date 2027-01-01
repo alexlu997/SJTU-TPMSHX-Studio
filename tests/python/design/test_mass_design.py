@@ -26,6 +26,22 @@ def _synth_field(dimension, eps, monkeypatch):
     monkeypatch.setattr(mass, 'load_result', lambda _: field)
     return field, performance
 
+def _mass_values(fixed, core_mass, heat, outlet=None):
+    q = 100. * (1. - heat)
+    residuals = [1. - q / 100., 8. / 10. - 1., 14. / 20. - 1.]
+    values = dict(core_mass_kg=core_mass, **dict(zip(mass.CONSTRAINT_KEYS, residuals)))
+    checks = {}
+    for name, limits in fixed['conditions'].items():
+        row = dict(Q_W=q, dP_A_Pa=8., dP_B_Pa=14., residuals=list(residuals))
+        if 'T_out_B_min_K' in limits:
+            row['T_out_B_K'] = limits['T_out_B_min_K'] * (1. - outlet)
+            values['outlet_temperature_shortfall_B'] = 1. - row['T_out_B_K'] / limits['T_out_B_min_K']
+            row['residuals'].append(values['outlet_temperature_shortfall_B'])
+        row['feasible'] = all(v <= 0 for v in row['residuals'])
+        checks[name] = row
+    return values, checks
+
+
 def _fake_mass_batches(monkeypatch):
     calls = _fake_batches(monkeypatch, fail_indices=(2,))
     evaluate = search.evaluate_compact_condition_batch
@@ -34,11 +50,14 @@ def _fake_mass_batches(monkeypatch):
         if kwargs.get('baseline') is not None:
             result['summaries'] = dict(index=int(kwargs['output_dir'].name.removeprefix('design_')))
         return result
+    def read_batch(folder, batch, inputs, frozen, reference):
+        summaries = {} if reference is None else dict(index=int(folder.name.removeprefix('design_')))
+        return batch['objectives'], summaries
     def observation(summaries, fixed):
         idx = summaries['index']
-        obj = dict(core_mass_kg=10. - idx, heat_shortfall=.1 if idx == 1 else -.1, pressure_excess_A=-.2, pressure_excess_B=-.3)
-        return obj, {n: dict(residuals=[obj[k] for k in mass.CONSTRAINT_KEYS], feasible=idx != 1) for n in fixed['conditions']}
+        return _mass_values(fixed, 10. - idx, .1 if idx == 1 else -.1)
     monkeypatch.setattr(search, 'evaluate_compact_condition_batch', batch)
+    monkeypatch.setattr(search, '_read_saved_batch', read_batch)
     monkeypatch.setattr(search, 'mass_observation', observation)
     return calls
 
@@ -145,18 +164,15 @@ def test_optional_outlet_limits_keep_side_units_and_condition_identity(tmp_path,
 def test_outlet_violation_trains_model_but_blocks_selection_and_survives_resume(tmp_path, monkeypatch):
     from tm1.applications.optimization.pareto_io import export_pareto_data
     _fake_mass_batches(monkeypatch)
-    observed, original = _patch_bo_propose(monkeypatch), search.mass_observation
+    observed = _patch_bo_propose(monkeypatch)
     def observation(summaries, fixed):
-        values, checks = original(summaries, fixed)
         idx = summaries['index']
-        values['heat_shortfall'], values['outlet_temperature_shortfall_B'] = -.1, (.1 if idx == 1 else -.2)
-        for row in checks.values(): row.update(residuals=[-.1, -.2, -.3, values['outlet_temperature_shortfall_B']], feasible=idx != 1)
-        return values, checks
+        return _mass_values(fixed, 10. - idx, -.1, .1 if idx == 1 else -.2)
     monkeypatch.setattr(search, 'mass_observation', observation)
     fixed = requirements()
     fixed['conditions']['flow-1']['T_out_B_min_K'] = 310.
     result = _run_opt(tmp_path, method='qlognei', n_init=3, n_iter=1, mass_requirements=fixed)
-    assert observed[0].shape == (2, 5) and observed[0][1, -1] == .1 and result['history'][1]['feasible'] is False
+    assert observed[0].shape == (2, 5) and observed[0][1, -1] == 1. - 279. / 310. and result['history'][1]['feasible'] is False
     assert result['pareto_indices'] == [3] and result['model_objectives'][-1] == 'outlet_temperature_shortfall_B'
     resumed = _resume_opt(tmp_path)
     assert resumed['history'] == result['history']
@@ -169,7 +185,7 @@ def test_infeasible_designs_train_model_but_cannot_be_selected_and_resume(tmp_pa
     calls, observed = _fake_mass_batches(monkeypatch), _patch_bo_propose(monkeypatch, check_qlognei=True)
     result = _run_opt(tmp_path, method='qlognei', n_init=3, n_iter=1, mass_requirements=requirements())
     assert (result['status'], result['n_usable'], result['n_feasible'], result['pareto_indices']) == ('completed', 3, 2, [3])
-    np.testing.assert_array_equal(observed[0], [[-10., -.1, -.2, -.3], [-9., .1, -.2, -.3]])
+    np.testing.assert_allclose(observed[0], [[-10., -.1, -.2, -.3], [-9., .1, -.2, -.3]], rtol=1e-14)
     resumed = _resume_opt(tmp_path)
     assert len(calls) == 5 and resumed['history'] == result['history'] and resumed['mass_requirements'] == result['mass_requirements'] and resumed['pareto_indices'] == [3]
     _assert_export_counts(resumed, tmp_path / 'exports', budget=4, evaluated=4, usable=3)
@@ -254,9 +270,7 @@ def test_mass_bound_stop_requires_every_hard_limit_and_survives_resume(tmp_path,
     bound = mass.mass_lower_bound(conditions[0][1], spec, 8000., 9 if dimension == 2 else 27)
     def observe(summaries, fixed):
         idx = summaries['index']
-        res = [heat_margin if idx == 1 else -.1, -.2, -.3]
-        return (dict(core_mass_kg=bound['mass_kg'] * (1. if idx == 1 else 1.5), **dict(zip(mass.CONSTRAINT_KEYS, res))),
-                {n: dict(residuals=res, feasible=all(v <= 0 for v in res)) for n in fixed['conditions']})
+        return _mass_values(fixed, bound['mass_kg'] * (1. if idx == 1 else 1.5), heat_margin if idx == 1 else -.1)
     monkeypatch.setattr(search, 'mass_observation', observe)
     result = _run_opt(tmp_path, conditions=conditions, method=method, n_init=4, n_iter=0,
                       field_spec=spec, mass_requirements=requirements(), on_update=snapshots.append)

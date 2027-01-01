@@ -530,7 +530,7 @@ def load_design(study_dir, design_index, current_config, *, condition_id=None, g
     fixed = directory / 'optimization-input.json'
     if not fixed.is_file():
         raise ValueError('连续场优化缺少冻结输入 optimization-input.json')
-    validate_continuous_selection(read_json(fixed), report, design_index)
+    validate_continuous_selection(directory, report, design_index)
     current, row = _form_config(current_config), report['conditions'][0]
     source = ComputeConfig.from_dict(row['config'])
     geom = replace(current.geometry, Lz_m=source.geometry.Lz_m) if not source.is_3d and not current.is_3d else current.geometry

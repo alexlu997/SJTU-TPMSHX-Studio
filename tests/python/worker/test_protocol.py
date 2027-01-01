@@ -22,6 +22,12 @@ def test_integer_range_is_identical_on_both_ends(sign):
         list(FrameDecoder().feed(struct.pack('>I', len(payload)) + payload))
 
 
+def test_boolean_fields_keep_their_json_type():
+    reply, = FrameDecoder().feed(encode(dict(flags=[True, False], count=1)))
+    assert reply['flags'][0] is True and reply['flags'][1] is False
+    assert type(reply['count']) is int
+
+
 def test_fragmented_and_maximum_frame():
     frame = encode('a' * (MAX_FRAME - 2))
     decoder = FrameDecoder()

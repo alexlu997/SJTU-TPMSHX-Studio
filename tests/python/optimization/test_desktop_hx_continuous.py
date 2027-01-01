@@ -1,10 +1,13 @@
 """Exercise continuous desktop studies with real preparation and thermal results."""
 
 from copy import deepcopy
+import csv
+from dataclasses import replace
 from pathlib import Path
 import json
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from tests.python.optimization.test_desktop_hx_parametric import conditions
@@ -14,7 +17,10 @@ from tm1.applications.optimization.multi_condition_optimizer import (
     resume_multi_condition_optimization as resume,
     validate_continuous_search,
 )
-from tm1.applications.optimization.optimization_job import load_design
+from tm1.applications.optimization.optimization_job import fine_check, load_design
+from tm1.applications.optimization.pareto_io import export_pareto_data
+from tm1.file_io.text_file import write_json
+from tm1.run_control.cancellation import CancelledError
 from tm1.run_control.paused_run import PausedRun
 
 LIMITS = dict(kind="spline_gradient_v1", max_grad_L=0.05, max_grad_t=0.005)
@@ -93,6 +99,147 @@ def test_load_design_rebuilds_continuous_front(tmp_path, q_min, excluded):
         row["feasible"] = check["feasible"] = True
         row["objectives"]["heat_shortfall"] = row["model_y"][1] = check["residuals"][0] = 0.
         reject(damaged, excluded, "frozen limits")
+
+
+def _two_conditions(folder, q, *, n_init=2, **kwargs):
+    config = cfg(layout="")
+    rows = conditions(config)
+    _, c, a, b = rows[0]
+    rows.append(("two", deepcopy(c), a * .99, b * 1.01))
+    limits = dict(Q_min_W=1., dP_A_max_Pa=1e6, dP_B_max_Pa=1e6)
+    mass = None if q is None else dict(solid_density_kg_m3=8000., conditions=dict(
+        one=limits, two=dict(limits, Q_min_W=q, T_out_B_min_K=300.)))
+    spec = dict(n_ctrl_x=2, n_ctrl_y=2, symmetric_y=False, spline_order=1,
+                L_bounds=[4., 8.], t_bounds=[.3, .6])
+    return run(rows, output_dir=folder, method="sobol", n_init=n_init, n_iter=0, field_spec=spec,
+               mass_requirements=mass, workers=1, control=control(), **kwargs)
+
+
+@pytest.mark.parametrize("q,excluded", [(1., 0), (140., 1), (None, 0)])
+def test_archive_consumers_verify_all_retained_observations(tmp_path, q, excluded):
+    from tm1.applications.optimization.multi_condition_optimizer import _compute_ref_point
+    from tests.python.worker.client import HELLO, worker
+
+    folder = tmp_path / "study"
+    source = folder / "optimization.json"
+    report = _two_conditions(folder, q)
+    config = cfg(layout="").to_dict()
+    assert report["pareto_indices"] == [1 - excluded]
+    assert load_design(folder, 1 - excluded, config)["config"]["zones"]["enabled"]
+    fine, table = tmp_path / "fine", tmp_path / "data.csv"
+
+    def reject(doc, match):
+        write_json(source, doc)
+        with pytest.raises(ValueError, match=match):
+            load_design(folder, excluded, config)
+        with pytest.raises(ValueError, match=match):
+            fine_check(dict(study_dir=folder, output_dir=fine, design_index=excluded, fine_grid=[9, 7, 5]),
+                       SimpleNamespace(control=control(), cli=False))
+        with pytest.raises(ValueError, match=match):
+            export_pareto_data(doc, table, study_dir=folder)
+        assert not fine.exists() and not table.exists()
+
+    changed = dict(deepcopy(report), pareto_indices=[excluded])
+    reject(changed, "Pareto")
+    with pytest.raises(ValueError, match="Pareto"):
+        export_pareto_data(changed, table)
+    row = changed["history"][excluded]
+    if q == 1.:
+        truncated = dict(changed, history=[row])
+        reject(truncated, "n_evaluated")
+        truncated.update(n_evaluated=1, n_usable=1, n_feasible=1)
+        reject(truncated, "bound")
+        reject(dict(truncated, stop_reason=None), "budget")
+        hidden = deepcopy(changed)
+        hidden["history"][1].update(status="failed", objectives=None, model_y=None)
+        reject(hidden, "n_usable")
+        hidden.update(n_usable=1, n_feasible=1, stop_reason=None)
+        reject(hidden, "condition batch")
+        row["objectives"]["core_mass_kg"], row["model_y"][0] = 1e-8, -1e-8
+        reject(changed, "lower bound")
+        # A plausible mass above the bound must also agree with results.h5.
+        changed["pareto_indices"] = [1]
+        row["objectives"]["core_mass_kg"], row["model_y"][0] = .1, -.1
+        with pytest.raises(ValueError, match="saved batch"):
+            export_pareto_data(changed, table, study_dir=folder)
+    elif q is None:
+        row.update(objectives=dict(heat_gain_percent=100., pressure_ratio=.01), model_y=[100., -.01])
+        changed["ref_point"] = _compute_ref_point(np.array([r["model_y"] for r in changed["history"]])).tolist()
+        reject(changed, "saved batch")
+    else:
+        check = row["constraint_checks"]["two"]
+        assert check["Q_W"] < q
+        row["feasible"] = check["feasible"] = True
+        row["objectives"]["heat_shortfall"] = row["model_y"][1] = check["residuals"][0] = 0.
+        for synchronize in (False, True):
+            if synchronize:
+                check["Q_W"] = q
+                reject(changed, "n_feasible")
+                changed["n_feasible"] = 2
+                reject(changed, "lower bound stop")
+                changed["stop_reason"] = "mass_lower_bound"
+            match = "saved metrics" if synchronize else "frozen limits"
+            reject(changed, match)
+            for options in (dict(pause_check=lambda: True), dict(control=replace(control(), cancel_check=lambda: True)), {}):
+                dest, updates = tmp_path / "resume", []
+                with pytest.raises(ValueError, match=match):
+                    resume(source, output_dir=dest, workers=1, on_update=updates.append,
+                           on_output_created=updates.append, **options)
+                assert not updates and not dest.exists()
+        with worker(tmp_path / "store") as client:
+            client.call("protocol.hello", HELLO)
+            request = dict(study_dir=str(folder), design_index=excluded, current_config=config)
+            error = client.response(client.send("optimization.load_design", request))["error"]
+            assert "saved metrics" in error["message"]
+        evidence = folder / "design_0001/condition_002/run/metrics.json"
+        metrics = read(evidence)
+        assert -metrics["metrics"]["Q_B"]["value"] < q
+        write_json(source, report)
+        metrics["metrics"]["T_out_B"]["value"] += 1.
+        write_json(evidence, metrics)
+        with pytest.raises(ValueError, match="saved metrics"):
+            load_design(folder, 0, config)
+
+
+def test_replay_publishes_only_verified_rows_across_interruptions(tmp_path):
+    folder = tmp_path / "study"
+    report = _two_conditions(folder, 140.)
+    source = folder / "optimization.json"
+    assert report["pareto_indices"] == [0] and report["n_feasible"] == 1
+    write_json(source, dict(report, pareto_indices=[1]))
+    for stop in ("pause", "cancel", "during"):
+        out, updates = tmp_path / stop, []
+
+        def pause():
+            return stop == "pause" or (stop == "during" and updates[-1]["report"]["stage"] == "initial"
+                                       and any(c["stage"] == "qualification" for c in updates[-1]["conditions"]))
+
+        with pytest.raises(CancelledError if stop == "cancel" else PausedRun):
+            resume(source, output_dir=out, workers=1, on_update=updates.append, pause_check=pause,
+                   control=replace(control(), cancel_check=lambda: stop == "cancel"))
+        saved = read(out / "optimization.json")
+        assert saved["status"] == ("cancelled" if stop == "cancel" else "paused")
+        assert updates and all(e["report"]["pareto_indices"] == [0] and e["report"]["n_feasible"] == 1 for e in updates)
+        table = out / "front.csv"
+        assert export_pareto_data(saved, table, study_dir=out) == dict(n_usable=2, n_pareto=1)
+        with table.open(encoding="utf-8-sig", newline="") as stream:
+            assert [(r["is_pareto"], r["feasible"]) for r in csv.DictReader(stream)] == [
+                ("True", "True"), ("False", "False")]
+    replayed = resume(out / "optimization.json", output_dir=tmp_path / "replay", workers=1, control=control())
+    assert replayed["status"] == "completed" and replayed["history"] == report["history"]
+    assert replayed["pareto_indices"] == [0] and replayed["n_feasible"] == 1
+
+
+def test_valid_paused_prefix_and_real_lower_bound_stop(tmp_path):
+    source, dest = tmp_path / "source", tmp_path / "resume"
+    updates = []
+    with pytest.raises(PausedRun):
+        _two_conditions(source, 1., n_init=4, on_update=updates.append, pause_check=lambda: updates[-1]["report"]["n_usable"] == 1)
+    assert load_design(source, 0, cfg(layout="").to_dict())["config"]["zones"]["enabled"]
+    complete = resume(source / "optimization.json", output_dir=dest, workers=1, control=control())
+    assert complete["stop_reason"] == "mass_lower_bound" and complete["pareto_indices"] == [1]
+    assert complete["n_evaluated"] == 2 < complete["design_budget"]
+    assert load_design(dest, 1, cfg(layout="").to_dict())["config"]["zones"]["enabled"]
 
 
 def exercise_search(tmp_path, method, q):

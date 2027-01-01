@@ -36,9 +36,12 @@ def compute_hypervolume(
     if pts.ndim != 2 or pts.shape[1] != 2:
         raise ValueError(f'Y_obj must have shape (N, 2), got {pts.shape}')
     if feasible_mask is not None:
-        feasible_mask = np.asarray(feasible_mask, dtype=bool)
+        feasible_mask = np.asarray(feasible_mask, dtype=object)
         if feasible_mask.shape != (len(pts),):
             raise ValueError(f'feasible_mask must have shape ({len(pts)},), got {feasible_mask.shape}')
+        if not all(isinstance(v, (bool, np.bool_)) for v in feasible_mask):
+            raise ValueError('feasible_mask must contain only booleans')
+        feasible_mask = feasible_mask.astype(bool)
     if ref_point is None:
         return None
     ref = np.asarray(ref_point, dtype=np.float64)

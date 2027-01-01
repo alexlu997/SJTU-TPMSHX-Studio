@@ -121,6 +121,34 @@ def test_2d_rejects_z_ports_before_preparation(side, port):
         prepare_case(config, case_id='invalid-port')
 
 
+@pytest.mark.parametrize('layer', ['snapshot', 'settings', 'both'])
+@pytest.mark.parametrize('side,port', [('A', 'in_z_w'), ('A', 'out_z_ctr'), ('B', 'in_z_ctr'), ('B', 'out_z_w')])
+def test_prepared_2d_ports_checked_on_save_and_load(tmp_path, layer, side, port):
+    from tm1.data_types.portable_data import mutable_data
+    from tm1.file_io.case_io import load_case, save_case
+    from tm1.file_io.hdf5_data import write_record
+    from tm1.preprocess.api import prepare_case
+
+    case = prepare_case(_small_2d_cfg(), case_id='prepared-ports')
+    snapshot, params = mutable_data(case.config_snapshot), mutable_data(case.parameters)
+    path = tmp_path / 'case.h5'
+    bc = f'bc_{side}'
+    snapshot[bc].pop(port, None)
+    params['run_settings'][bc][port] = None
+    save_case(replace(case, config_snapshot=snapshot, parameters=params), path)
+    assert load_case(path).grid['dimension'] == 2
+    if layer in ('snapshot', 'both'):
+        snapshot[bc][port] = .02
+    if layer in ('settings', 'both'):
+        params['run_settings'][bc][port] = .007
+    invalid = replace(case, config_snapshot=snapshot, parameters=params)
+    with pytest.raises(ValueError, match=f'{bc} z-axis'):
+        save_case(invalid, path)
+    write_record(path, invalid, 'CaseData')
+    with pytest.raises(ValueError, match=f'{bc} z-axis'):
+        load_case(path)
+
+
 def test_2d_accepts_explicit_null_z_ports():
     from tm1.preprocess.api import prepare_case
     from tm1.preprocess.grid_preview import preview_grid_config

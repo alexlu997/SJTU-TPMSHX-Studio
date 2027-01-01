@@ -10,6 +10,7 @@ from time import monotonic_ns
 from uuid import uuid4
 
 from tm1.applications.protocol import VERSION
+from tm1.applications.protocol.catalog import validate_event_page
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.file_io.output_lock import hold_lock, LockBusy
 from tm1.file_io.text_file import read_json, write_text
@@ -350,6 +351,7 @@ def status(service, job_id):
     return service.store.get(job_id).snapshot()
 
 def events(service, job_id, after_seq, until_seq, limit):
+    validate_event_page(after_seq, until_seq, limit)
     job = service.store.get(job_id)
     stop = min(until_seq, len(job.log))
     page, size = [], 2

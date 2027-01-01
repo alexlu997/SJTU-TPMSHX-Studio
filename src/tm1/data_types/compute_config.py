@@ -57,6 +57,13 @@ def is_positive_real(value) -> bool:
     return isfinite(number) and number > 0.
 
 
+def validate_2d_port(side: str, bc: Mapping[str, Any]) -> None:
+    if not isinstance(bc, Mapping):
+        raise ValueError(f'bc_{side} must be a mapping')
+    if any(bc.get(key) is not None for key in ('in_z_ctr', 'in_z_w', 'out_z_ctr', 'out_z_w')):
+        raise ValueError(f'bc_{side} z-axis port coordinates are not supported in 2D')
+
+
 def validate_positive_solver_controls(settings: Mapping[str, Any]) -> None:
     if not isinstance(settings, Mapping):
         raise ValueError('solver controls must be a mapping')
@@ -577,8 +584,8 @@ def _validate_static_settings(values, is_3d, *, _native_preparation=False, port_
         raise ValueError(f'ComputeConfig.geometry.Lz_m is None but solver.Nz={solver.Nz} >= 2 requires explicit Lz_m')
 
     for side, bc in (('A', bc_a), ('B', bc_b)):
-        if not is_3d() and any(v is not None for v in (bc.in_z_ctr, bc.in_z_w, bc.out_z_ctr, bc.out_z_w)):
-            raise ValueError(f'bc_{side} z-axis port coordinates are not supported in 2D')
+        if not is_3d():
+            validate_2d_port(side, vars(bc))
         if not isinstance(bc.uniform_inlet_2d, bool):
             raise ValueError(f'ComputeConfig.bc_{side}.uniform_inlet_2d must be boolean')
         if (bc.in_w <= 0.0) != (bc.out_w <= 0.0):

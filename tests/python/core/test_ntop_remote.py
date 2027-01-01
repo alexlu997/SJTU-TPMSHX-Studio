@@ -176,9 +176,12 @@ def test_recover_output_after_exclusive_lock(bridge_fixture, tmp_path, tamper):
     options = dict(token=bridge_fixture['token'], job_id=saved.job_id, filename='output.json', dest_path=dest)
     if tamper:
         assert rt.lookup_request(saved.request_id).output_json is None
-        with pytest.raises(RuntimeError, match='download failed'):
+        with pytest.raises(RuntimeError, match='output.json manifest entry lacks output_json'):
             bridge.fetch_remote_output_file(bridge_fixture['url'], **options)
         assert not dest.exists()
+        url = f"{bridge_fixture['url']}/v1/jobs/{saved.job_id}/files/output.json"
+        status, _ = bridge._http_request(url, token=bridge_fixture['token'])
+        assert status == 404
     else:
         assert bridge.fetch_remote_output_file(bridge_fixture['url'], **options).read_bytes() == raw
         assert rt.lookup_request(saved.request_id).output_json == {'ok': 1}
@@ -396,6 +399,63 @@ def test_submit_rejects_invalid_output_files_before_download(tmp_path, monkeypat
         submit_remote_build('http://127.0.0.1:1', token='test', template='test.ntop',
                             inputs_payload={}, **options[mode])
     assert not list(tmp_path.iterdir())
+
+
+def _output_entry(value):
+    raw = json.dumps(value).encode('utf-8')
+    return dict(name='output.json', bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+
+
+@pytest.mark.parametrize('module', ['tm1.applications.ntop.bridge', 'engineering.scripts.ntop_remote'])
+@pytest.mark.parametrize('download', [False, True])
+def test_submit_cli_checks_delivery_before_download(tmp_path, monkeypatch, module, download):
+    from importlib import import_module
+
+    bridge = import_module(module)
+    inputs, output = tmp_path / 'inputs.json', tmp_path / 'out'
+    inputs.write_text('{}', encoding='utf-8')
+    args = ['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456',
+            '--inputs', str(inputs), '--template', 't.ntop']
+    if download:
+        args.extend(['--out-dir', str(output)])
+    item = dict(name='part.txt', bytes=1, sha256=hashlib.sha256(b'x').hexdigest())
+    valid = dict(artifact_ready=True, output_files=[item])
+    requests = []
+
+    def request(url, *, method='GET', **kwargs):
+        requests.append((method, url.rsplit('/', 1)[-1]))
+        if method == 'POST':
+            return 202, json.dumps(dict(job_id='r1', state='completed', exit_code=0,
+                                        template='t.ntop', **response)).encode()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as archive:
+            archive.writestr('part.txt', b'x')
+        return 200, buf.getvalue()
+
+    monkeypatch.setattr(bridge, '_http_request', request)
+    invalid = [
+        dict(artifact_ready=True), dict(valid, output_files=[]),
+        dict(valid, output_files=[item, item]), dict(valid, output_files=[item, dict(item, name='PART.TXT')]),
+        dict(valid, artifact_ready=False), dict(valid, artifact_ready='false'), dict(artifact_ready=1),
+        dict(valid, output_json={}), dict(output_json={}), dict(valid, output_files=[_output_entry({})]),
+        dict(valid, output_json={}, output_files=[dict(_output_entry({}), bytes=0)]),
+    ]
+    if download:
+        invalid.extend([{}, dict(artifact_ready=False), dict(output_files=[item])])
+    for response in invalid:
+        requests.clear()
+        with pytest.raises(RuntimeError, match='artifact_ready|output_files|output.json'):
+            bridge.main(args)
+        assert requests == [('POST', 'jobs')]
+        assert not output.exists()
+    response = valid
+    requests.clear()
+    assert bridge.main(args) == 0
+    assert requests == [('POST', 'jobs')] + ([('GET', 'artifact')] if download else [])
+    if download:
+        assert (output / 'part.txt').read_bytes() == b'x'
+    else:
+        assert not output.exists()
 
 
 def test_default_submit_checks_diagnostics_and_allows_no_files(monkeypatch):
@@ -1737,10 +1797,11 @@ def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tm
                 'template_sha256': tpl_sha,
                 'output_json': _out,
                 'output_files': [
+                    _output_entry(_out),
                     {'name': 'probe_values.csv', 'bytes': 3407, 'sha256': 'd' * 64},
                     {'name': _tpl, 'bytes': 8870725, 'sha256': 'e' * 64},
                 ],
-                'artifact_ready': False,
+                'artifact_ready': True,
             }).encode('utf-8')
 
         with monkeypatch.context() as mp:
@@ -1845,10 +1906,11 @@ def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tm
                 'job_id': 'j25', 'state': 'completed', 'exit_code': 0, 'template': 'tpms_shelled_gyroid.ntop',
                 'template_sha256': tpl_sha, 'output_json': native_shell_out,
                 'output_files': [
+                    _output_entry(native_shell_out),
                     {'name': 'FinalBody.stl', 'bytes': 1234, 'sha256': 'a' * 64},
                     {'name': 'probe_values.csv', 'bytes': 3407, 'sha256': 'b' * 64},
                 ],
-                'artifact_ready': False,
+                'artifact_ready': True,
             }).encode('utf-8'))
         ))
         mp.setattr(mod.time, 'sleep', lambda _s: None)

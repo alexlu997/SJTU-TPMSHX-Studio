@@ -213,16 +213,17 @@ def audit_result_rule_c(metadata, grid=None) -> tuple[bool, bool, list[str]]:
 
 
 def validate_case(case):
-    from tm1.data_types.compute_config import validate_positive_solver_controls
+    from tm1.data_types.compute_config import validate_2d_port, validate_positive_solver_controls
 
     shape = validate_grid(case.grid)
     validate_case_air_pressures(case)
-    validate_positive_solver_controls(case.config_snapshot.get('solver', {}))
-    if 'run_settings' in case.parameters:
-        settings = case.parameters['run_settings']
+    for settings in (case.config_snapshot, case.parameters.get('run_settings', {})):
         if not isinstance(settings, Mapping):
             raise ValueError('prepared run_settings must be a mapping')
         validate_positive_solver_controls(settings.get('solver', {}))
+        if case.grid['dimension'] == 2:
+            for side in 'AB':
+                validate_2d_port(side, settings.get(f'bc_{side}', {}))
     validate_positive_solver_controls(case.parameters)
     if 'thermal_geometry' in case.parameters:
         validate_thermal_geometry(case.parameters['thermal_geometry'], shape)

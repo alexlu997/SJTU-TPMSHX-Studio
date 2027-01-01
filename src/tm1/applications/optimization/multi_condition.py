@@ -523,6 +523,27 @@ def _check_saved_condition(case, config, flow_a, flow_b, case_id):
         _require(bool(np.isclose(case.parameters['u_' + side] * total_inlet_mass_capacity(case.design_fields, case.parameters, case.grid, side), target, rtol=1e-12, atol=0.)), f'saved condition mass flow {side} differs')
     _require(requested == resolved, 'saved condition configuration differs from its prepared input')
 
+def check_saved_batch_inputs(root, batch, inputs, policy, allow_nu_re_extrapolation):
+    ids = tuple(c[0] for c in inputs)
+    defaults = dict(allow_low_re_corners=False, max_low_re_heat_share=DEFAULT_MAX_LOW_RE_HEAT_SHARE,
+                    allow_df_speed_admission=False, allow_calibration_transfer=False)
+    _require(batch.get('allow_nu_re_extrapolation', False) is allow_nu_re_extrapolation
+             and all(batch.get(k, d) == policy.get(k, d) for k, d in defaults.items()),
+             'saved batch Nu Re acceptance differs from the requested policy')
+    source_inputs = json.loads((root / 'batch-input.json').read_text(encoding='utf-8'))
+    _require(batch.get('format') == 'condition_batch_v1' and batch.get('backend') == 'cpp'
+             and tuple(r['condition_id'] for r in batch['conditions']) == ids
+             and tuple(r['condition_id'] for r in source_inputs) == ids, 'saved batch input and condition membership differ')
+    for (_, cfg, a, b), saved in zip(inputs, source_inputs):
+        req, arch = cfg.to_dict(), saved_condition_config(saved, prepared_grid=True).to_dict()
+        for s in (req, arch):
+            for side in 'AB': s['fluid_' + side].update(u_mps=None, mass_flow_kg_s=None)
+        _require(req == arch and a == saved['mass_flow_A_kg_s'] and b == saved['mass_flow_B_kg_s'], 'saved batch inputs differ from the requested conditions')
+    for row in batch['conditions']:
+        for k in ('directory', 'case_file', 'result_file', 'metrics_file', 'checkpoint_file'):
+            if row.get(k) is not None: (root / row[k]).resolve().relative_to(root)
+
+
 def _evaluate_condition_batch(
     conditions, *, output_dir, baseline=None, control=RunControl(), collect_fields=False, workers=None, resume_from=None,
     on_update=None, pause_check=None, keep_failed=False, allow_nu_re_extrapolation=False, allow_low_re_corners=False,
@@ -571,23 +592,8 @@ def _evaluate_condition_batch(
 
     if resume_from is not None:
         source_root, source_record = Path(resume_from[0]).resolve(), resume_from[1]
-        _require(not any(source_record.get(k, d) != v for k, v, d in (
-            ('allow_nu_re_extrapolation', allow_nu_re_extrapolation, False), ('allow_low_re_corners', allow_low_re_corners, False),
-            ('max_low_re_heat_share', max_low_re_heat_share, DEFAULT_MAX_LOW_RE_HEAT_SHARE),
-            ('allow_df_speed_admission', allow_df_speed_admission, False), ('allow_calibration_transfer', allow_calibration_transfer, False),
-        )), 'saved batch Nu Re acceptance differs from the requested policy')
-        source_inputs = json.loads((source_root / 'batch-input.json').read_text(encoding='utf-8'))
-        _require(source_record.get('format') == 'condition_batch_v1' and source_record.get('backend') == 'cpp'
-                 and tuple(r['condition_id'] for r in source_record['conditions']) == ids
-                 and tuple(r['condition_id'] for r in source_inputs) == ids, 'saved batch input and condition membership differ')
-        for (_, cfg, a, b), saved in zip(inputs, source_inputs):
-            req, arch = cfg.to_dict(), saved_condition_config(saved, prepared_grid=True).to_dict()
-            for s in (req, arch):
-                for side in 'AB': s['fluid_' + side].update(u_mps=None, mass_flow_kg_s=None)
-            _require(req == arch and a == saved['mass_flow_A_kg_s'] and b == saved['mass_flow_B_kg_s'], 'saved batch inputs differ from the requested conditions')
+        check_saved_batch_inputs(source_root, source_record, inputs, corner_policy, allow_nu_re_extrapolation)
         for row in source_record['conditions']:
-            for k in ('directory', 'case_file', 'result_file', 'metrics_file', 'checkpoint_file'):
-                if row.get(k) is not None: (source_root / row[k]).resolve().relative_to(source_root)
             if collect_water_subcooling_margin and (row.get('status') in ('completed', 'failed') or 'water_subcooling_margin' in row):
                 validate_condition_water_subcooling_margin(row, f'saved batch condition {row["condition_id"]!r}', require_present=row.get('status') in ('completed', 'failed'))
 
@@ -621,7 +627,10 @@ def _evaluate_condition_batch(
         if collect_water_subcooling_margin:
             for item in history:
                 if item.get('status') == 'failed' and 'water_subcooling_margin' not in item: item['water_subcooling_margin'] = {'A': None, 'B': None}
-        try: _write_json(root / 'batch.json', record)
+        # Keep the completed evidence intact if replay stops between conditions.
+        try:
+            if not (retained and source_record['status'] == 'completed' and record['status'] != 'completed'):
+                _write_json(root / 'batch.json', record)
         except Exception as err:
             if primary_error is None: raise
             primary_error.add_note(f'Could not save {root / "batch.json"}: {err!r}')

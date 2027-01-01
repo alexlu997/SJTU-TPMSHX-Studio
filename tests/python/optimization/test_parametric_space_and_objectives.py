@@ -35,12 +35,19 @@ def test_hypervolume_rejects_misaligned_mask(mask):
         compute_hypervolume([[1, 1], [5, 6]], [0, 0], feasible_mask=mask)
 
 
+@pytest.mark.parametrize('value', ['false', np.nan, 0, 1, 0., None])
+def test_hypervolume_rejects_non_boolean_mask_entries(value):
+    with pytest.raises(ValueError, match='feasible_mask'):
+        compute_hypervolume([[1, 1], [3, 2]], [0, 0], feasible_mask=[True, value])
+
+
 def test_hypervolume_empty_and_masked_inputs():
     assert compute_hypervolume([], [0, 0], feasible_mask=[]) == 0.
     assert compute_hypervolume(np.empty((0, 2)), [0, 0]) == 0.
     with pytest.raises(ValueError, match='feasible_mask'):
         compute_hypervolume([], [0, 0], feasible_mask=[True])
     assert compute_hypervolume([[1, 1], [5, 6]], [0, 0], feasible_mask=[True, False]) == 1.
+    assert compute_hypervolume([[1, 1], [3, 2]], [0, 0], feasible_mask=[np.bool_(False), False]) == 0.
     assert compute_hypervolume([[2, 3], [3, 2]], [0, 0]) == 8.
 
 

@@ -2,6 +2,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from importlib import import_module
 import json
+import re
 from tm1.file_io.file_snapshot import copy_tree
 from pathlib import Path
 from time import perf_counter
@@ -15,12 +16,13 @@ from tm1.applications.optimization.mass_design import (
     _LIMIT_METRICS, constraint_keys, mass_lower_bound, mass_observation, model_observation, validate_mass_requirements,
 )
 from tm1.applications.optimization.multi_condition import (
-    DEFAULT_MAX_LOW_RE_HEAT_SHARE, condition_worker_count, evaluate_compact_condition_batch,
+    DEFAULT_MAX_LOW_RE_HEAT_SHARE, _aggregate_metrics, _check_saved_condition, _condition_metrics,
+    check_saved_batch_inputs, condition_worker_count, evaluate_compact_condition_batch,
     research_admission_settings, saved_condition_config, validate_inlet_temperatures,
 )
 from tm1.data_types.compute_config import ComputeConfig, ZoneInputConfig
 from tm1.data_types.portable_data import mutable_data
-from tm1.file_io.text_file import write_text
+from tm1.file_io.text_file import read_json, write_text
 from tm1.physical_models.continuous_field import decision_bounds, decision_dim
 from tm1.run_control.cancellation import CancelledError
 from tm1.run_control.logutil import get_logger
@@ -70,6 +72,14 @@ def _first_design(cfg, spec, count):
     return np.r_[np.full(count, cfg.geometry.L_cell_mm), np.full(count, cfg.geometry.t_wall_mm)]
 
 
+def _sobol_designs(first, lower, upper, budget, seed, bound):
+    sobol = qmc.Sobol(d=len(lower), scramble=True, seed=seed).random_base2((max(budget - 1, 1) - 1).bit_length())
+    fixed = [first]
+    if bound is not None and budget > 1 and bound['x_decision'] != first.tolist():
+        fixed.append(bound['x_decision'])
+    return np.vstack((*fixed, lower + sobol[:budget - len(fixed)] * (upper - lower)))
+
+
 def _gradient_designs(frozen, cfg, lower, upper):
     spec, limits, domain = frozen['field_spec'], frozen['smoothness'], _domain(cfg)
     n = frozen['n_init']
@@ -114,20 +124,31 @@ def _validate_resources(frozen, record=None):
 
 
 def validate_continuous_search(frozen, record, original=None):
-    """Validate a frozen study before replay, selection, or grid refinement."""
+    """Check the frozen search and return the front derived from its observations."""
     _validate_resources(frozen, record)
     original = frozen if original is None else original
-    if not any('smoothness' in doc or 'proposal_policy' in doc for doc in (original, frozen, record)):
-        return
     cfg = _saved_conditions(frozen)[0][1]
+    spec = frozen['field_spec']
+    lo, hi = gradients.bounds(spec)
+    bound = frozen.get('mass_lower_bound')
+    if 'mass_requirements' in frozen:
+        validate_mass_requirements(frozen['mass_requirements'], [c['condition_id'] for c in frozen['conditions']])
+    if 'initial_design_policy' in frozen or 'mass_lower_bound' in frozen:
+        _require(frozen.get('initial_design_policy') == 'mass_bound_v1' and 'mass_requirements' in frozen
+                 and bound == mass_lower_bound(cfg, spec, frozen['mass_requirements']['solid_density_kg_m3'], len(lo) // 2),
+                 'saved mass bound differs')
+    if not any('smoothness' in doc or 'proposal_policy' in doc for doc in (original, frozen, record)):
+        first = _first_design(cfg, spec, len(lo) // 2)
+        budget = frozen['n_init'] + frozen['n_iter'] * frozen['q_batch']
+        seeded = _sobol_designs(first, lo, hi, budget, frozen['seed'], bound)
+        return _check_saved_search(record, frozen, seeded, lo, hi)
     domain = _domain(cfg)
     gradients.validate_saved_search(original, frozen, record, domain)
     _require('smoothness' in frozen, 'saved smoothness setting differs')
-    lo, hi = gradients.bounds(frozen['field_spec'])
     seeded, metadata = _gradient_designs(frozen, cfg, lo, hi)
     _require(record.get('gradient_sampling') == metadata, 'saved sampling evidence differs')
     gradients.validate_saved_search(original, frozen, record, domain, seeded=seeded)
-    _check_saved_search(record, frozen, seeded, lo, hi)
+    front = _check_saved_search(record, frozen, seeded, lo, hi)
     seen = list(record['initial_designs'])
     for batch in record['proposals']:
         if frozen['method'] != 'sobol':
@@ -149,6 +170,7 @@ def validate_continuous_search(frozen, record, original=None):
             seen.append(v)
     for key, check in record.get('continuous_checks', {}).items():
         _require(check['x_decision'] == record['history'][int(key)]['x_decision'], 'saved fine design differs')
+    return front
 
 
 def check_gradient_budget(spec, q):
@@ -222,7 +244,8 @@ def _propose_bo(X, Y, lower, upper, ref_point, *, method, q_batch, seed, on_stag
     return full
 
 def _check_saved_input(record, frozen):
-    for key in ('allow_low_re_corners', 'max_low_re_heat_share', 'mass_requirements'):
+    for key in ('allow_low_re_corners', 'max_low_re_heat_share', 'allow_df_speed_admission', 'allow_calibration_transfer',
+                'mass_requirements', 'initial_design_policy', 'mass_lower_bound'):
         _require((key in record) == (key in frozen), f'saved search {key} differs from the fixed input')
     for key, value in frozen.items():
         if key == 'conditions':
@@ -231,6 +254,8 @@ def _check_saved_input(record, frozen):
                 for row in rows:
                     for side in 'AB': row['config']['fluid_' + side].update(u_mps=None, mass_flow_kg_s=None)
             _require(curr == saved, 'saved search conditions differ from the fixed input')
+        elif key == 'mass_requirements':
+            _require(record.get(key) == value, 'saved mass requirements differ from the fixed input (mass_requirements)')
         else: _require(record.get(key) == value, f'saved search {key} differs from the fixed input')
 
 
@@ -244,7 +269,9 @@ def _saved_observation(row, keys):
     _require(values == expected and bool(np.isfinite(expected).all()), 'saved objectives differ from the model observations')
     if keys:
         _require(objectives['core_mass_kg'] > 0 and row.get('feasible') is all(v <= 0 for v in expected[1:]),
-                 'saved feasibility differs from the constraint observations')
+                 'saved feasibility must agree with every constraint')
+    else:
+        _require(row.get('feasible', True) is True, 'invalid unconstrained feasibility')
     return expected
 
 
@@ -271,41 +298,53 @@ def _check_mass_limits(row, requirements):
     _require(all(row['objectives'][k] == v for k, v in worst.items()), 'saved constraint objectives differ from the checks')
 
 
-def validate_continuous_selection(frozen, record, design_index):
-    """Rebuild the front from completed observations before loading a design."""
-    _require(frozen.get('format') == 'optimization_v1', 'invalid continuous study input')
-    history, indices = record.get('history'), record.get('pareto_indices')
-    _require(type(design_index) is int and isinstance(history, list) and 0 <= design_index < len(history)
-             and isinstance(indices, list) and all(type(i) is int for i in indices) and design_index in indices,
-             '所选连续场不属于已完成的 Pareto 方案')
-    validate_continuous_search(frozen, record)
-    _check_saved_input(record, frozen)
-    mass = None
-    if 'mass_requirements' in frozen:
-        mass = validate_mass_requirements(frozen['mass_requirements'], [r['condition_id'] for r in frozen['conditions']])
+def _at_mass_bound(row, bound):
+    return (bound is not None and row['status'] == 'completed' and row['feasible']
+            and np.isclose(row['objectives']['core_mass_kg'], bound['mass_kg'], rtol=1e-12, atol=0.))
+
+
+def _checked_front(record, mass):
+    """Check the observations before deriving the feasible set and front."""
     keys = constraint_keys(mass) if mass else ()
     rows, observations = [], []
-    for i, row in enumerate(history):
+    for i, row in enumerate(record['history']):
         _require(isinstance(row, dict) and type(row.get('index')) is int and row['index'] == i
                  and row.get('directory') == f'design_{i:04d}', 'saved design index or directory differs')
         if row.get('status') != 'completed':
             _require(row.get('objectives') is None and row.get('model_y') is None, 'unfinished design has observations')
             continue
-        observations.append(_saved_observation(row, keys))
+        if 'model_y' in row or record.get('format') == 'optimization_v1':
+            observations.append(_saved_observation(row, keys))
+        else:
+            observations.append(model_observation(row['objectives'], constrained=bool(mass), constraint_names=keys))
         if mass:
             _check_mass_limits(row, mass)
+            if bound := record.get('mass_lower_bound'):
+                _require(row['objectives']['core_mass_kg'] >= bound['mass_kg'] * (1. - 1e-12),
+                         'saved core mass is below the mass lower bound')
         rows.append(row)
-    _require(history[design_index].get('status') == 'completed' and history[design_index].get('feasible', True) is True,
-             '所选连续场不属于已完成的可行 Pareto 方案')
-    expected, _ = _continuous_front(rows, np.asarray(observations), constrained=bool(mass))
-    _require(indices == expected, '归档 Pareto 索引与可行方案的目标观测不一致')
+    values = np.asarray(observations).reshape(-1, 1 + len(keys) if mass else 2)
+    expected, feasible = _continuous_front(rows, values, constrained=bool(mass))
+    if record.get('format') == 'optimization_v1':
+        counts = dict(n_evaluated=len(rows) + sum(r['status'] == 'failed' for r in record['history']), n_usable=len(rows))
+        if mass:
+            counts['n_feasible'] = feasible
+        for name, count in counts.items():
+            _require(type(record.get(name)) is int and record[name] == count, f'saved {name} differs from history')
+    return expected
+
+
+def _check_front_indices(record, expected):
+    indices = record.get('pareto_indices')
+    _require(isinstance(indices, list) and all(type(i) is int for i in indices) and indices == expected,
+             '归档 Pareto 索引与可行方案的目标观测不一致')
 
 
 def _check_saved_search(record, frozen, designs, lower, upper):
     _check_saved_input(record, frozen)
-    keys = constraint_keys(frozen['mass_requirements']) if 'mass_requirements' in frozen else ()
     n_init, q_batch = frozen['n_init'], frozen['q_batch']
-    _require(record['design_budget'] == n_init + frozen['n_iter'] * q_batch and record['baseline']['directory'] == 'baseline'
+    budget = n_init + frozen['n_iter'] * q_batch
+    _require(type(record.get('design_budget')) is int and record['design_budget'] == budget and record['baseline']['directory'] == 'baseline'
              and record['initial_designs'] == designs[:n_init].tolist(), 'saved search budget, baseline or initial designs differ')
     decisions = [(0, x) for x in designs[:n_init].tolist()]
     _require(len(record['proposals']) <= frozen['n_iter'], 'saved search has too many proposals')
@@ -315,17 +354,117 @@ def _check_saved_search(record, frozen, designs, lower, upper):
         if frozen['method'] == 'sobol':
             _require(bool(np.array_equal(vals, designs[n_init + (it - 1) * q_batch:n_init + it * q_batch])), 'saved Sobol proposals differ from the seeded sequence')
         decisions.extend((it, x) for x in vals.tolist())
-    _require(len(record['history']) <= len(decisions), 'saved history exceeds the proposed design budget')
+    history = record['history']
+    _require(len(history) <= len(decisions) and (not record['proposals'] or len(history) >= len(decisions) - q_batch),
+             'saved history differs from the proposed design budget')
+    _require(not history or record['baseline']['status'] == 'completed', 'saved history lacks a completed baseline')
+    front = _checked_front(record, frozen.get('mass_requirements'))
     states = {'not_run', 'running', 'completed', 'failed', 'paused', 'cancelled'}
-    for idx, (row, (it, dec)) in enumerate(zip(record['history'], decisions)):
-        _require(row['index'] == idx and row['directory'] == f'design_{idx:04d}' and row['iteration'] == it
+    for idx, (row, (it, dec)) in enumerate(zip(history, decisions)):
+        _require(row['iteration'] == it and row['phase'] == ('initial' if it == 0 else 'iteration')
                  and row['x_decision'] == dec and row['status'] in states, 'saved history differs from the proposed design sequence')
-        if row['status'] == 'completed':
-            _saved_observation(row, keys)
-        else: _require(row['objectives'] is None and row['model_y'] is None, 'unfinished or failed design has usable observations')
+        _require(row['status'] in ('completed', 'failed') or idx == len(history) - 1, 'unfinished design inside saved history')
+    _require(record['status'] in states, 'unknown saved search status')
+    if record['status'] == 'completed':
+        _require(record.get('stage') == 'finished' and record['n_usable'] and record['n_evaluated'] == len(history),
+                 'completed search has incomplete history')
+        _require(record['iteration'] == history[-1]['iteration'], 'completed search iteration differs from history')
+        attained = [i for i, row in enumerate(history) if _at_mass_bound(row, frozen.get('mass_lower_bound'))]
+        if attained or record.get('stop_reason') is not None:
+            _require(record.get('stop_reason') == 'mass_lower_bound' and attained == [len(history) - 1]
+                     and history[-1]['iteration'] == len(record['proposals']), 'saved mass lower bound stop differs from history')
+        else:
+            _require(len(history) == budget, 'completed search did not evaluate its design budget')
     if record['ref_point'] is not None:
         vals = np.asarray([r['model_y'] for r in record['history'][:n_init] if r['status'] == 'completed'])
         _require(len(record['history']) >= n_init and bool(len(vals)) and record['ref_point'] == _compute_ref_point(vals).tolist(), 'saved reference point differs from the initial observations')
+    return front
+
+
+def _read_saved_batch(folder, batch, inputs, frozen, reference):
+    from tm1.file_io.case_io import load_case
+    from tm1.file_io.metrics_io import load_metrics
+    from tm1.file_io.result_io import load_result_header
+
+    allow_nu = frozen.get('mass_requirements', {}).get('allow_nu_re_extrapolation', False)
+    check_saved_batch_inputs(folder, batch, inputs, frozen, allow_nu)
+    summaries = {}
+    for j, (item, (cid, config, fa, fb)) in enumerate(zip(batch['conditions'], inputs, strict=True), 1):
+        sub = item['directory']
+        _require(item['status'] == 'completed' and item['condition_id'] == cid and item['mass_flow_A_kg_s'] == fa
+                 and item['mass_flow_B_kg_s'] == fb and item['acceptance']['passed'] is True,
+                 'saved batch condition differs from the frozen study')
+        _require(re.fullmatch(rf'condition_{j:03d}(?:_resume_[0-9]{{3,}})*', sub)
+                 and item['case_file'] == f'{sub}/case.yaml' and item['result_file'] == f'{sub}/run/results.h5'
+                 and item['metrics_file'] == f'{sub}/run/metrics.json', 'saved condition paths differ')
+        case = load_case(folder / item['case_file'])
+        _check_saved_condition(case, config, fa, fb, item['case_id'])
+        result = folder / item['result_file']
+        header = load_result_header(result)
+        _require(header.case_id == case.case_id, 'saved result differs from the prepared condition')
+        perf = load_metrics(folder / item['metrics_file'])
+        _condition_metrics([(cid, header, perf)], (cid,), 'saved', qualify=False)
+        summaries[cid] = dict(performance=perf, acceptance=item['acceptance'], result_file=result,
+                              config_snapshot=case.config_snapshot)
+    objectives = None
+    if reference is not None:
+        base = {cid: summary['performance'] for cid, summary in reference.items()}
+        performance = {cid: summary['performance'] for cid, summary in summaries.items()}
+        objectives = _aggregate_metrics(tuple(base), base, performance)
+    _require(batch['objectives'] == objectives, 'batch objectives differ from saved metrics')
+    return objectives, summaries
+
+
+def _check_saved_batches(root, frozen, record):
+    """Verify every retained observation before copying or publishing the study."""
+    inputs = _saved_conditions(frozen)
+    mass = frozen.get('mass_requirements')
+    reference = None
+    for row in (record['baseline'], *record['history']):
+        if row['status'] not in ('completed', 'failed'):
+            continue
+        folder = root / row['directory']
+        try:
+            batch = read_json(folder / 'batch.json')
+            _require(batch['format'] == 'condition_batch_v1' and batch['status'] == row['status'],
+                     'saved design status differs from its condition batch')
+            if row['status'] == 'failed':
+                continue
+            zones = ZoneInputConfig() if reference is None else ZoneInputConfig(
+                enabled=True, axis='continuous', config=dict(frozen['field_spec'], x_decision=row['x_decision']))
+            conditions = [(n, replace(cfg, zones=zones), a, b) for n, cfg, a, b in inputs]
+            objectives, summaries = _read_saved_batch(folder, batch, conditions, frozen, reference)
+            if reference is None:
+                reference = summaries
+                continue
+            if mass:
+                objectives, checks = mass_observation(summaries, mass)
+                _require(row['constraint_checks'] == checks, 'retained constraint checks differ from the saved metrics')
+            _require(row['objectives'] == objectives, 'retained design objectives differ from the saved batch')
+        except (OSError, KeyError, TypeError) as exc:
+            raise ValueError(f'Invalid saved batch evidence in {folder.name}: {exc}') from exc
+
+
+def validate_continuous_front(record, study_dir=None):
+    """Verify an archive, or check the front of an in-memory table export."""
+    if study_dir is None:
+        _check_front_indices(record, _checked_front(record, record.get('mass_requirements')))
+        return
+    root = Path(study_dir).resolve()
+    frozen = _fixed_input(root / 'optimization-input.json')
+    front = validate_continuous_search(frozen, record)
+    _check_front_indices(record, front)
+    _check_saved_batches(root, frozen, record)
+    return frozen
+
+
+def validate_continuous_selection(study_dir, record, design_index):
+    """Use the same verified front for loading and refinement."""
+    indices = record.get('pareto_indices')
+    _require(type(design_index) is int and isinstance(indices, list) and design_index in indices,
+             '所选连续场不属于已完成的 Pareto 方案')
+    return validate_continuous_front(record, study_dir)
+
 
 def _outside_saved_search(search_directory, output_dir, message):
     dest = Path(output_dir).resolve()
@@ -432,13 +571,11 @@ def _run_multi_condition_optimization(
     versions = {'scipy': scipy_version, **(_bo_versions() if method != 'sobol' else {})}
 
     budget = n_init + n_iter * q_batch
-    sobol = qmc.Sobol(d=len(lower), scramble=True, seed=seed).random_base2((max(budget - 1, 1) - 1).bit_length())[:budget - 1]
-    designs, bound = np.vstack((uniform_x, lower + sobol * (upper - lower))), None
+    bound = None
     policy = resume_from[2].get('initial_design_policy') if resume_from is not None else ('mass_bound_v1' if constrained else None)
     if policy is not None:
         _require(policy == 'mass_bound_v1' and constrained, 'Unknown initialization policy for this search')
         bound = mass_lower_bound(config, spec, mass_requirements['solid_density_kg_m3'], count)
-        if budget > 1 and bound['x_decision'] != uniform_x.tolist(): designs = np.vstack((uniform_x, bound['x_decision'], designs[1:]))[:budget]
 
     root = Path(output_dir).resolve()
     frozen = dict(
@@ -456,6 +593,8 @@ def _run_multi_condition_optimization(
     if smoothness is not None:
         frozen.update(smoothness=smoothness, proposal_policy=gradients.POLICY)
         designs, sampling['gradient_sampling'] = _gradient_designs(frozen, config, lower, upper)
+    else:
+        designs = _sobol_designs(uniform_x, lower, upper, budget, seed, bound)
     if resume_from is not None:
         source_root, saved, saved_input = resume_from
         if config.flags.desktop_hx_v1:
@@ -464,7 +603,7 @@ def _run_multi_condition_optimization(
             frozen['resources_sha256'] = saved_input['resources_sha256']
         _require(saved_input == frozen, 'saved search input or software versions differ from this execution')
         validate_continuous_search(frozen, saved)
-        _check_saved_search(saved, frozen, designs, lower, upper)
+        _check_saved_batches(source_root, frozen, saved)
         from tm1.file_io.file_snapshot import copy_saved_file
         def copy_archive_file(src, dst):
             nonlocal on_output_created
@@ -536,7 +675,7 @@ def _run_multi_condition_optimization(
     def bound_attained():
         if bound is None or cursor != len(history): return False
         for r in history:
-            if r.get('feasible') and r['status'] == 'completed' and np.isclose(r['objectives']['core_mass_kg'], bound['mass_kg'], rtol=1e-12, atol=0.):
+            if _at_mass_bound(r, bound):
                 record.update(status='completed', stage='finished', reason=None, stop_reason='mass_lower_bound'); control.report_progress(100); return True
         return False
     highest_progress = int(100 * sum(r['status'] in ('completed', 'failed') for r in (record['baseline'], *history)) / (budget + 1))

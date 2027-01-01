@@ -35,6 +35,8 @@ def decode_json(payload):
                       parse_int=_integer)
 
 def _check_numbers(value):
+    if isinstance(value, bool):
+        return
     if isinstance(value, (int, float)):
         _finite(value)
     elif isinstance(value, (dict, list, tuple)):

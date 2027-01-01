@@ -689,6 +689,19 @@ mod paraview_tests {
     fn commit(f: &File, p: &Path) -> Reply<()> {
         publish(f, p, false)
     }
+    fn different_volumes(source: &File, target: &Pinned) -> bool {
+        file_identity(source).unwrap()[0] != file_identity(target.file()).unwrap()[0]
+    }
+    #[test]
+    fn stream_fixture_rejects_same_volume_path_aliases() {
+        let target = Pinned::new(std::env::current_dir().unwrap()).unwrap();
+        let relative = Path::new(r"src\..\Cargo.toml");
+        let extended = relative.canonicalize().unwrap();
+        assert!(extended.to_string_lossy().starts_with(r"\\?\"));
+        for path in [relative, extended.as_path()] {
+            assert!(!different_volumes(&File::open(path).unwrap(), &target));
+        }
+    }
     #[test]
     #[ignore = "requires TM1_TEST_STREAM_SOURCE cross-volume fixture"]
     fn stream_cross_volume_from_read_only_fixture() {
@@ -702,9 +715,15 @@ mod paraview_tests {
             .absolute_name()
             .unwrap()
             .join(uuid().unwrap());
-        let size = src.metadata().unwrap().len();
+        let source = File::open(&src).unwrap();
+        let size = source.metadata().unwrap().len();
         assert!((128 << 20..=STREAM_LIMIT).contains(&size));
-        assert_ne!(src.components().next(), dir.components().next());
+        fs::create_dir(&dir).unwrap();
+        let target_dir = Pinned::new(dir.clone()).unwrap();
+        assert!(
+            different_volumes(&source, &target_dir),
+            "TM1_TEST_STREAM_SOURCE must be on a different volume"
+        );
         let digest = |path: &Path| {
             let mut hash = Sha256::new();
             use std::io::Read;
@@ -720,7 +739,6 @@ mod paraview_tests {
             crate::ntop_save::hex(&hash.finalize())
         };
         let expected = digest(&src);
-        fs::create_dir(&dir).unwrap();
         let dst = dir.join("saved.vtr");
         let target = StreamTarget::new(dst.clone(), SaveKind::ParaviewVtr).unwrap();
         let input = Pinned::new(src.parent().unwrap().to_owned()).unwrap();
@@ -737,6 +755,7 @@ mod paraview_tests {
         assert_eq!(digest(&dst), expected);
         eprintln!("streamed {size} bytes across volumes, SHA-256 {expected}");
         fs::remove_file(dst).unwrap();
+        drop(target_dir);
         fs::remove_dir(dir).unwrap();
     }
     #[test]

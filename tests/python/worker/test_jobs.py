@@ -45,9 +45,19 @@ def test_file_submit_retry_conflict_and_early_cancel(tmp_path):
             response = client.response(client.send(method, request))
             assert response['error']['data']['code'] == code
         assert client.call('job.cancel', dict(job_id=jid)) == terminal
-        page = client.call('job.events', dict(job_id=jid, after_seq=0, until_seq=terminal['last_seq'], limit=100))
+        query = dict(job_id=jid, after_seq=0, until_seq=terminal['last_seq'], limit=100)
+        page = client.call('job.events', query)
         assert not page['has_more'] and [event['seq'] for event in page['events']] == list(range(1, terminal['last_seq'] + 1))
         assert sum(event['data'].get('state') in TERMINAL for event in page['events']) == 1
+        for key in ('after_seq', 'until_seq', 'limit'):
+            invalid = (True, False, 1.3, 1., -1)
+            for value in invalid + ((0,) if key == 'limit' else ()):
+                error = client.response(client.send('job.events', {**query, key: value}))['error']
+                assert error['code'] == -32602
+                assert error['data']['details']['path'] == f'params.{key}'
+        for empty in (dict(query, after_seq=terminal['last_seq']), dict(query, until_seq=0)):
+            last = client.call('job.events', empty)
+            assert last['events'] == [] and last['has_more'] is False
 
 @pytest.mark.parametrize('dimension', [2, 3])
 def test_worker_fields_metrics_warnings_and_verdict_equal_direct(tmp_path, dimension):

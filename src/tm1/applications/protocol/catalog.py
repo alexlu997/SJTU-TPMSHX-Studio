@@ -105,6 +105,13 @@ _PRIVATE = {
     'sys.shutdown': (),
 }
 
+def validate_event_page(after_seq, until_seq, limit):
+    for key, value, minimum in (('after_seq', after_seq, 0), ('until_seq', until_seq, 0), ('limit', limit, 1)):
+        if type(value) is not int or value < minimum:
+            path = f'params.{key}'
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{path}: expected integer >= {minimum}', path=path)
+
+
 def _check_finite(value, path):
     if isinstance(value, float) and not isfinite(value):
         raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{path}: nonfinite number', path=path)
@@ -178,6 +185,8 @@ class Catalog:
             for key in self._required.get(name, ()):
                 if key not in value:
                     raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}.{key}: required', path=f'{part}.{key}')
+            if name == 'job.events':
+                validate_event_page(value['after_seq'], value['until_seq'], value['limit'])
             if 'view_id' in self._strict_allowed.get(name, ()) and value.keys() & {'view_id', 'epoch', 'generation'}:
                 view = value.get('view_id')
                 if (not isinstance(view, str) or not 0 < len(view) <= 128
