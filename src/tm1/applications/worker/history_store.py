@@ -729,9 +729,16 @@ def verified_archive_metrics(result_path, metrics_path, attempt, entry):
         raise ProtocolError(-32000, 'result.invalid', '历史索引、指标与计算结果不一致。') from exc
 
 
-def _lifecycle(path, jid):
+def _timestamp(value):
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        raise ValueError('Missing time zone')
+    return stamp
+
+
+def _lifecycle(path, jid, *, sealed_at=None):
     """Read the parent state, bounded warnings and cancellation request."""
-    last, warnings, cancelled_at = {}, [], None
+    last, warnings, cancellation = {}, [], None
     active_at = None
     with path.open('rb') as events:
         frames = iter(lambda: events.readline(MAX_FRAME + 1), b'')
@@ -743,17 +750,20 @@ def _lifecycle(path, jid):
                 raise ValueError('Invalid job event')
             if event['type'] == 'state':
                 last = event['data']
+                if sealed_at is not None:
+                    times = (event['time_utc'], last.get('started_utc'), last.get('ended_utc'))
+                    if any(sealed_at < _timestamp(value) for value in times if value is not None):
+                        raise ValueError('Seal precedes the job event')
                 if last['state'] in ('submitted', 'running'):
                     active_at = event['time_utc']
-                    cancelled_at = None
             elif event['type'] == 'control' and event['data']['action'] == 'cancel_requested':
-                if last.get('state') in ('submitted', 'running') and cancelled_at is None:
-                    requested = datetime.fromisoformat(event['time_utc'])
-                    if requested >= datetime.fromisoformat(active_at):
-                        cancelled_at = requested
+                if last.get('state') in ('submitted', 'running') and cancellation is None:
+                    requested = _timestamp(event['time_utc'])
+                    if requested >= _timestamp(active_at):
+                        cancellation = (last['state'], requested)
             elif event['type'] == 'warning' and event['data'].get('message') and len(warnings) < 256:
                 warnings.append({'message': str(event['data']['message'])[:1024]})
-    return last, warnings, cancelled_at
+    return last, warnings, cancellation
 
 
 def _terminal_summary(outcome, info, now):
@@ -779,6 +789,10 @@ def _indexed_summary(attempt, entry):
         raise ProtocolError(-32000, 'history.invalid', '历史换热量无效。')
     if converged not in (None, 0, 1):
         raise ProtocolError(-32000, 'history.invalid', '收敛标志无效。')
+    if attempt['state'] == 'completed' and any(
+        attempt[key] is not None for key in ('error_code', 'error_message', 'checkpoint_meta_json')
+    ):
+        raise ProtocolError(-32000, 'result.invalid', '完成记录与错误或检查点信息冲突。')
     return dict(
         state=attempt['state'], updated_utc=attempt['updated_utc'],
         converged=None if converged is None else bool(converged),
@@ -798,15 +812,10 @@ def _check_summary(saved, actual, *, partial=False):
             raise ProtocolError(-32000, 'result.invalid', '结果或指标摘要已改变。')
 
 
-def _check_verified_index(attempt, entry, verified):
+def _check_verified_index(attempt, entry, verified, *, pending=False):
     """An interrupted rebuild can leave a complete seal beside a partial legacy index."""
     legacy = attempt['state'] == 'completed' and attempt['metrics_sha256'] is None
-    indexed = _indexed_summary(attempt, entry)
-    if legacy:
-        indexed.update(error_code=attempt['error_code'], error_message=attempt['error_message'])
-        if attempt['checkpoint_meta_json'] is not None:
-            indexed['checkpoint_meta'] = json.loads(attempt['checkpoint_meta_json'])
-    _check_summary(indexed, verified, partial=legacy)
+    _check_summary(_indexed_summary(attempt, entry), verified, partial=pending or legacy)
 
 
 def _checkpoint_evidence(folder, hashes=None):
@@ -1461,19 +1470,58 @@ class HistoryStore:
             return
         publish(path, dict(record, terminal_summary=summary))
 
+    def _seal_events(self, record, stamp):
+        """A seal cannot precede the submission or the parent state it records."""
+        when = _timestamp(stamp)
+        if when < _timestamp(record['created_utc']):
+            raise ValueError('Seal precedes submission')
+        if record.get('terminal_summary', {}).get('state') in ('completed', 'paused'):
+            out = self.run_output_dir(record['session_id'], record['request_id'])
+            run = _read_bounded_json(self.root, out / 'run.json')
+            if when < _timestamp(run['updated_utc']):
+                raise ValueError('Seal precedes run completion')
+        jid = record['job_id']
+        folder = self.job_dir(record['session_id'], jid)
+        with ExitStack() as pins:
+            _pin_members(pins, self.root, self._root_final_path, folder, ('events.jsonl',))
+            return _lifecycle(folder / 'events.jsonl', jid, sealed_at=when)
+
+    def _recover_seal(self, record, summary, terminal_sha, *, provisional):
+        """Only an unfinished attempt can adopt a timestamp from a previous worker."""
+        saved = record.get('terminal_summary')
+        stamp = saved['updated_utc'] if provisional and saved is not None else summary['updated_utc']
+        if summary['state'] in ('completed', 'paused'):
+            if saved is not None:
+                last, _, _ = self._seal_events(record, stamp)
+                if last.get('state') in TERMINAL and last['state'] != summary['state']:
+                    raise ValueError('Conflicting parent outcome')
+            actual = dict(summary, updated_utc=stamp)
+        else:
+            actual = self._verified_stop(record, stamp, summary['state'], terminal_sha)
+            _check_summary(dict(summary, updated_utc=stamp), actual, partial=True)
+        if saved is not None and compact(saved) != compact(actual):
+            raise ValueError('Conflicting terminal summary')
+        return actual
+
     def _queue_missing_seal(self, jid):
         """Verify a legacy entry before adding the missing seal or index digest."""
         conn = self._db()
-        attempt = conn.execute("SELECT * FROM attempts WHERE job_id=? AND state='completed'", (jid,)).fetchone()
+        attempt = conn.execute("SELECT * FROM attempts WHERE job_id=? AND state IN ('completed', 'cancelled')",
+                               (jid,)).fetchone()
         if attempt is None:
             return
         try:
             folder = self.job_dir(attempt['session_id'], jid)
             record = _read_bounded_json(self.root, folder / 'history.json')
-            if 'terminal_summary' in record and attempt['metrics_sha256'] is not None:
+            if 'terminal_summary' in record and (attempt['state'] == 'cancelled' or attempt['metrics_sha256'] is not None):
                 return
             _, record = self._seal_submission(attempt)
             entry = conn.execute('SELECT * FROM entries WHERE number=?', (attempt['number'],)).fetchone()
+            if attempt['state'] == 'cancelled':
+                verified = self._verified_summary(record, attempt)
+                self._publish_seal(folder / 'history.json', record, verified)
+                self._finish_seal(jid, verified)
+                return
             if 'terminal_summary' in record:
                 verified = self._verified_summary(record, attempt)
                 _check_verified_index(attempt, entry, verified)
@@ -1537,19 +1585,16 @@ class HistoryStore:
                         summary = proof.check(record, summary, item['terminal_sha256'])
                         if summary['state'] == 'completed':
                             entry = conn.execute('SELECT * FROM entries WHERE number=?', (attempt['number'],)).fetchone()
-                            _check_summary(_indexed_summary(attempt, entry), summary, partial=True)
+                            _check_verified_index(attempt, entry, summary, pending=True)
                         else:
                             _check_summary({k: attempt[k] for k in ('case_id', 'run_id')}, summary, partial=True)
-                        if provisional and 'terminal_summary' in record:
-                            # Only the timestamp was unknown. _publish_seal compares the entire record.
-                            stamp = record['terminal_summary']['updated_utc']
-                            datetime.fromisoformat(stamp)
-                            summary['updated_utc'] = stamp
-                        else:
-                            # Keep newly verified digests even if history.json still denies replacement.
-                            encoded = compact(summary)
-                            if encoded != item['summary_json']:
-                                conn.execute('UPDATE pending_seals SET summary_json=? WHERE job_id=?', (encoded, jid))
+                    if provisional or summary['state'] == 'cancelled':
+                        summary = self._recover_seal(record, summary, item['terminal_sha256'], provisional=provisional)
+                    if not provisional or 'terminal_summary' not in record:
+                        # Fix the proof and timestamp before publishing a new seal.
+                        encoded = compact(summary)
+                        if encoded != item['summary_json']:
+                            conn.execute('UPDATE pending_seals SET summary_json=? WHERE job_id=?', (encoded, jid))
                     self._publish_seal(path, record, summary)
             except _SEAL_ERRORS:
                 # Do not replace the original digests with a new observation.
@@ -1588,23 +1633,17 @@ class HistoryStore:
             else:
                 info = self._extract_run_summary(attempt_row['session_id'], attempt_row['request_id'], state, None)
             terminal = _terminal_summary(outcome, info, now)
-            record = None
+            if recovering and 'warnings' not in outcome:
+                terminal['warnings'] = None
             try:
                 path, record = self._seal_submission(attempt_row)
-                if 'terminal_summary' in record:
-                    # The previous worker can exit between publication and the index commit.
-                    stamp = record['terminal_summary']['updated_utc']
-                    datetime.fromisoformat(stamp)
-                    terminal['updated_utc'] = stamp
                 if state in ('completed', 'paused'):
                     terminal = prepared.check(record, terminal, terminal_sha)
-            except _SEAL_ERRORS as exc:
-                # A legacy worker could publish history.json before its first SQLite commit.
-                cause = exc.__cause__ if isinstance(exc, ProtocolError) else exc
-                provisional = (recovering and attempt_row['state'] not in TERMINAL and record is None
-                               and state in ('completed', 'paused') and isinstance(cause, OSError)
-                               and not isinstance(cause, FileNotFoundError))
-                self._stage_seal(attempt_row, terminal_sha, terminal, provisional=provisional)
+                if recovering:
+                    terminal = self._recover_seal(record, terminal, terminal_sha, provisional=True)
+            except _SEAL_ERRORS:
+                # No terminal timestamp was committed before this recovery attempt.
+                self._stage_seal(attempt_row, terminal_sha, terminal, provisional=recovering)
                 return None
             # Commit the same timestamp and evidence before history.json can become visible.
             self._stage_seal(attempt_row, terminal_sha, terminal)
@@ -2754,23 +2793,67 @@ class HistoryStore:
         return dict(allowed=True, reason='', mismatches=[], job_id=jid, number=entry['number'],
                     checkpoint_phase=run['checkpoint_phase'])
 
-    def _check_late_cancel(self, out, run, child, saved, last, cancelled_at):
-        """Legacy workers checked for cancellation after they published the outputs."""
-        info = {k: run[k] for k in ('case_id', 'run_id')}
-        if (run['state'] != 'completed' or saved['state'] != 'cancelled' or not cancelled_at
-                or last.get('state') != 'cancelled' or cancelled_at > datetime.fromisoformat(last['ended_utc'])
-                or not child or child['state'] != 'cancelled' or child['summary'] or child['error'] is not None
-                or last.get('exit_code') != 0 or terminal_digest(child) != terminal_digest(last)
-                or compact(_terminal_summary(child, info, saved['updated_utc'])) != compact(saved)
-                or any(Path(child['outputs'][k]) != out / name for k, name in (
-                    ('run', 'run.json'), ('result', 'results.h5'), ('metrics', 'metrics.json')))):
-            raise ProtocolError(-32000, 'history.invalid', '取消事件与作业终态不一致。')
+    def _check_late_cancel(self, pins, out, run, child):
+        """Legacy workers could publish both outputs before they observed cancellation."""
+        if (Path(child['outputs']['result']) != out / 'results.h5'
+                or Path(child['outputs']['metrics']) != out / 'metrics.json'):
+            raise ValueError('Unexpected output paths')
+        _pin_members(pins, self.root, self._root_final_path, out, ('results.h5', 'metrics.json'))
+        result, _ = _verified_outputs(out / 'results.h5', out / 'metrics.json')
+        if (result.case_id != run['case_id'] or result.result_id != run['result_id']
+                or result.run_status['converged'] is not run['converged']):
+            raise ProtocolError(-32000, 'history.invalid', '取消记录与执行结果不一致。')
+
+    def _verified_stop(self, record, stamp, state, terminal_sha=None):
+        """Recreate a stopped job from the parent log, child outcome and run record."""
+        sid = record['session_id']
+        folder = self.job_dir(sid, record['job_id'])
+        out = self.run_output_dir(sid, record['request_id'])
         with ExitStack() as pins:
-            _pin_members(pins, self.root, self._root_final_path, out, ('results.h5', 'metrics.json'))
-            result, _ = _verified_outputs(out / 'results.h5', out / 'metrics.json')
-            if (result.case_id != run['case_id'] or result.result_id != run['result_id']
-                    or result.run_status['converged'] is not run['converged']):
-                raise ProtocolError(-32000, 'history.invalid', '取消记录与执行结果不一致。')
+            _pin_members(pins, self.root, self._root_final_path, folder, ('terminal.json',))
+            child = _read_bounded_json(self.root, folder / 'terminal.json')
+            last, warnings, cancellation = self._seal_events(record, stamp)
+            digest = terminal_digest(child)
+            if child['state'] != state or (terminal_sha is not None and terminal_sha != digest):
+                raise ValueError('Conflicting child outcome')
+            if (state == 'cancelled' or last.get('state') in TERMINAL) and terminal_digest(last) != digest:
+                raise ValueError('Conflicting job outcomes')
+            if state == 'cancelled':
+                # A queued cancellation reaches the child before it creates any outputs.
+                phase, requested = cancellation or (None, None)
+                if (not requested or requested > _timestamp(last['ended_utc'])
+                        or (phase != 'running' and child['outputs'])
+                        or last.get('exit_code') != 0 or child['summary'] or child['error'] is not None):
+                    raise ProtocolError(-32000, 'history.invalid', '取消事件与作业终态不一致。')
+            info = {}
+            if 'run' in child['outputs']:
+                _pin_members(pins, self.root, self._root_final_path, out, ('run.json',))
+                run = _read_bounded_json(self.root, out / 'run.json')
+                if Path(child['outputs']['run']) != out / 'run.json' or _timestamp(run['updated_utc']) > _timestamp(stamp):
+                    raise ValueError('Invalid run record')
+                if state == 'cancelled' and run['state'] == 'completed':
+                    self._check_late_cancel(pins, out, run, child)
+                elif run['state'] != state:
+                    raise ValueError('Conflicting run outcome')
+                info = {k: run[k] for k in ('case_id', 'run_id')}
+            elif _optional_record(self.root, out / 'run.json') is not None or child['outputs']:
+                raise ValueError('Missing run output')
+            return _terminal_summary(dict(child, warnings=warnings), info, stamp)
+
+    def _cancel_summary(self, record, prior, stamp):
+        actual = self._verified_stop(record, stamp, 'cancelled')
+        if 'terminal_summary' in record and compact(record['terminal_summary']) != compact(actual):
+            raise ValueError('Conflicting cancellation summary')
+        if prior is not None:
+            fields = ('state', 'updated_utc', 'case_id', 'run_id', 'result_id', 'result_sha256',
+                      'metrics_sha256', 'error_code', 'error_message')
+            _check_summary({k: prior[k] for k in fields}, actual, partial=True)
+            if prior['checkpoint_meta_json'] is not None:
+                raise ValueError('Unexpected checkpoint on a cancelled attempt')
+            entry = self._db().execute('SELECT * FROM entries WHERE number=?', (prior['number'],)).fetchone()
+            if entry['current_job_id'] == prior['job_id']:
+                _check_summary(_indexed_summary(prior, entry), actual, partial=True)
+        return actual
 
     def _verified_summary(self, record, prior):
         """Check the state before using it to select the evidence for a rebuild."""
@@ -2778,33 +2861,45 @@ class HistoryStore:
         sid, jid = record['session_id'], record['job_id']
         folder = self.job_dir(sid, jid)
         out = self.run_output_dir(sid, record['request_id'])
+        committed = prior is not None and prior['state'] in TERMINAL
+        stamp = prior['updated_utc'] if committed else utc_now()
         if 'terminal_summary' in record:
             state = saved['state']
             if state not in TERMINAL:
                 raise ProtocolError(-32000, 'history.invalid', '无效的作业终态。')
-            if prior is not None and prior['state'] in TERMINAL:
+            if committed:
                 _check_summary({k: prior[k] for k in ('state', 'updated_utc')}, saved)
+            if state == 'cancelled':
+                return self._cancel_summary(record, prior, saved['updated_utc'])
             if state != 'completed':
                 child = _optional_record(self.root, folder / 'terminal.json')
                 run = _optional_record(self.root, out / 'run.json')
-                with ExitStack() as pins:
-                    _pin_members(pins, self.root, self._root_final_path, folder, ('events.jsonl',))
-                    last, warnings, cancelled_at = _lifecycle(folder / 'events.jsonl', jid)
+                last, warnings, _ = self._seal_events(record, saved['updated_utc'])
                 if ((child is not None and child['state'] != state)
-                        or (last.get('state') in TERMINAL and last['state'] != state) or saved['warnings'] != warnings):
+                        or (last.get('state') in TERMINAL and last['state'] != state) or saved['warnings'] != warnings
+                        or (run is not None and run['state'] in TERMINAL and run['state'] != state)):
                     raise ProtocolError(-32000, 'history.invalid', '封存终态与作业记录不一致。')
-                if run is not None and run['state'] in TERMINAL and run['state'] != state:
-                    self._check_late_cancel(out, run, child, saved, last, cancelled_at)
                 return saved
+            if not committed:
+                self._seal_events(record, saved['updated_utc'])
+        else:
+            # Missing child evidence must not turn a recorded cancellation into an interruption.
+            if committed and prior['state'] == 'cancelled':
+                return self._cancel_summary(record, prior, stamp)
+            if (folder / 'events.jsonl').is_file():
+                last, _, _ = self._seal_events(record, stamp)
+                if last.get('state') == 'cancelled':
+                    return self._cancel_summary(record, prior, stamp)
         proof = Settlement(self, record)
         with proof.pins:
             proof.verify()
             if proof.info is None:
                 run = _optional_record(self.root, out / 'run.json')
+                if (proof.terminal or {}).get('state') == 'cancelled' or (run or {}).get('state') == 'cancelled':
+                    return self._cancel_summary(record, prior, stamp)
                 if saved is not None or (run and run.get('state') == 'completed'):
                     raise ProtocolError(-32000, 'history.invalid', '缺少已完成作业的终态证据。')
                 return None
-            stamp = prior['updated_utc'] if prior is not None and prior['state'] in TERMINAL else utc_now()
             summary = saved if saved is not None else _terminal_summary(proof.terminal, proof.info, stamp)
             actual = proof.check(record, summary, terminal_digest(proof.terminal))
             if saved is not None and compact(saved) != compact(actual):
