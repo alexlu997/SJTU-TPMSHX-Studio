@@ -422,18 +422,27 @@ def test_rebuild_compares_seal_and_index_with_fields(tmp_path):
         assert not list(store.v1_dir.glob('history.sqlite3.backup-*'))
 
 
-@pytest.mark.parametrize('metric', ['Q', 'dP_A'])
-def test_read_and_rebuild_recompute_matching_forged_metrics(tmp_path, metric):
+@pytest.mark.parametrize('metric,parent', [('Q', 'bound'), ('dP_A', 'bound'), ('Q', 'legacy'), ('Q', 'running')])
+def test_read_and_rebuild_recompute_matching_forged_metrics(tmp_path, metric, parent):
     from tm1.applications.worker.report_facts import report_facts
     from tm1.file_io.result_io import load_result
     from tm1.postprocess.api import evaluate
 
-    with _hx_terminal(tmp_path) as (service, job, _):
+    with _hx_terminal(tmp_path, legacy=parent == 'legacy') as (service, job, _):
         store = service.history
+        if parent == 'running':
+            # A crash before Job.settle leaves the child outcome and no parent binding.
+            path = job.directory / 'events.jsonl'
+            events = [json.loads(line) for line in path.read_bytes().splitlines()]
+            assert events[-1]['data']['state'] == 'completed'
+            events[-1]['data'] = dict(state='running')
+            path.write_bytes(b''.join((compact(event) + '\n').encode() for event in events))
         store.on_job_settled(job)
         key = dict(job_id=job.job_id, row_version=store._db().execute('SELECT row_version FROM entries').fetchone()[0])
         expected = evaluate(load_result(Path(job.values['outputs']['result']))).metrics[metric].value
         assert report_facts(service, **key)['metrics'][metric]['value'] == expected
+        row, = store.list_entries(visibility='visible')['items']
+        assert row['check_status'] == 'ok' and row['Q']['value'] is not None
         path = job.directory / 'history.json'
         child = job.directory / 'terminal.json'
         metrics = Path(job.values['outputs']['metrics'])
@@ -443,22 +452,51 @@ def test_read_and_rebuild_recompute_matching_forged_metrics(tmp_path, metric):
         changed['metrics'][metric]['value'] += 12345
         publish(metrics, changed)
         stamp = hashlib.sha256(metrics.read_bytes()).hexdigest()
-        outcome['summary']['metrics_sha256'] = stamp
-        publish(child, outcome)
+        if 'metrics_sha256' in outcome['summary']:
+            outcome['summary']['metrics_sha256'] = stamp
+            publish(child, outcome)
         record['terminal_summary']['metrics_sha256'] = stamp
         if metric == 'Q':
             record['terminal_summary']['q_value'] += 12345
             store._db().execute('UPDATE entries SET q_value=q_value+12345')
         publish(path, record)
         store._db().execute('UPDATE attempts SET metrics_sha256=?', (stamp,))
+        for rebuild in (False, True):
+            if rebuild:
+                with pytest.raises(ProtocolError) as err:
+                    store.rebuild()
+                assert err.value.data['code'] == 'history.invalid'
+            row, = store.list_entries(visibility='visible')['items']
+            assert row['check_status'] == 'verifying' and row['converged'] is None
+            assert set(row['Q'].values()) == set(row['eligibility'].values()) == {None}
+            _assert_bad_index(service, key)
+        assert not list(store.v1_dir.glob('history.sqlite3.backup-*'))
+
+
+@pytest.mark.windows_only
+@pytest.mark.skipif(os.name != 'nt', reason='The digest cache requires Windows file pins')
+def test_unbound_list_reuses_verified_pair_but_still_checks_result(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from unittest.mock import Mock
+    from tm1.applications.worker import history_store
+    from tm1.postprocess import api
+
+    with _hx_terminal(tmp_path, legacy=True) as (service, job, _):
+        store = service.history
+        store.on_job_settled(job)
+        result = Path(job.values['outputs']['result'])
+        monkeypatch.setattr(history_store, '_verified_pairs', OrderedDict())
+        monkeypatch.setattr(api, 'evaluate', Mock(wraps=api.evaluate))
+        for _ in range(2):
+            row, = store.list_entries(visibility='visible')['items']
+            assert row['check_status'] == 'ok' and row['Q']['value'] is not None
+        api.evaluate.assert_called_once()
+        with _lock_file(result, 0):
+            row, = store.list_entries(visibility='visible')['items']
+            assert row['check_status'] == 'verifying' and row['Q']['value'] is None
+        result.write_bytes(result.read_bytes() + b' ')
         row, = store.list_entries(visibility='visible')['items']
         assert row['check_status'] == 'verifying' and row['Q']['value'] is None
-        _assert_bad_index(service, key)
-        with pytest.raises(ProtocolError) as err:
-            store.rebuild()
-        assert err.value.data['code'] == 'history.invalid'
-        _assert_bad_index(service, key)
-        assert not list(store.v1_dir.glob('history.sqlite3.backup-*'))
 
 
 @pytest.mark.parametrize('field,value', [('updated_utc', '2000-01-01T00:00:00Z'), ('warnings', [{'message': 'external'}])])
@@ -538,15 +576,24 @@ def test_old_completed_index_repairs_missing_seal_on_first_access(tmp_path, firs
             assert db.execute('SELECT metrics_sha256 FROM attempts').fetchone()[0] == facts['metrics_sha256']
 
 
-def test_rebuild_legacy_late_cancellation_requires_control_and_child_evidence(tmp_path, monkeypatch):
+@pytest.mark.parametrize('before', [False, True])
+def test_rebuild_legacy_late_cancellation_requires_control_and_child_evidence(tmp_path, monkeypatch, before):
     from tm1.applications import recovery
 
     run = recovery.full
+    save = recovery.save_metrics
 
     def late_cancel(args, context):
+        def cancel_during_save(perf, path):
+            save(perf, path)
+            context.emit('control', dict(action='cancel_requested'))
+
+        if before:
+            monkeypatch.setattr(recovery, 'save_metrics', cancel_during_save)
         completed = run(args, context)
         assert completed['state'] == 'completed'
-        context.emit('control', dict(action='cancel_requested'))
+        if not before:
+            context.emit('control', dict(action='cancel_requested'))
         return dict(completed, state='cancelled', summary={})
 
     monkeypatch.setattr(recovery, 'full', late_cancel)
@@ -555,10 +602,16 @@ def test_rebuild_legacy_late_cancellation_requires_control_and_child_evidence(tm
         store.on_job_settled(job)
         events = job.directory / 'events.jsonl'
         raw = events.read_bytes()
-        assert b'cancel_requested' in raw
-        events.write_bytes(raw.replace(b'cancel_requested', b'pause_requested'))
-        with pytest.raises(ProtocolError):
-            store.rebuild()
+        log = [json.loads(line) for line in raw.splitlines()]
+        control, = (e for e in log if e['data'].get('action') == 'cancel_requested')
+        for timestamp in ('1990-01-01T00:00:00Z', '3000-01-01T00:00:00Z', None):
+            if timestamp:
+                control['time_utc'] = timestamp
+                events.write_bytes(b''.join((compact(e) + '\n').encode() for e in log))
+            else:
+                events.write_bytes(raw.replace(b'cancel_requested', b'pause_requested'))
+            with pytest.raises(ProtocolError):
+                store.rebuild()
         events.write_bytes(raw)
         terminal = job.directory / 'terminal.json'
         saved = terminal.read_bytes()
@@ -566,6 +619,17 @@ def test_rebuild_legacy_late_cancellation_requires_control_and_child_evidence(tm
         with pytest.raises(ProtocolError):
             store.rebuild()
         terminal.write_bytes(saved)
+        metrics = Path(job.values['outputs']['metrics'])
+        original = metrics.read_bytes()
+        changed = json.loads(original)
+        changed['metrics']['Q']['value'] += 12345
+        publish(metrics, changed)
+        with pytest.raises(ProtocolError):
+            store.rebuild()
+        metrics.write_bytes(original)
+        assert store.rebuild()['entries'] == 1
+    store.db_path.unlink()
+    with closing(HistoryStore(tmp_path, f'{uuid4()}-2', store.build_fingerprint, hx=True)) as store:
         assert store.rebuild()['entries'] == 1
         item, = store.list_entries(visibility='visible')['items']
         assert item['state'] == 'cancelled' and item['Q']['value'] is None
@@ -606,8 +670,7 @@ def test_legacy_locked_list_hides_unverified_index(tmp_path, bad):
             assert row['check_status'] == 'ok' and row['Q']['value'] == q
 
 
-@pytest.mark.parametrize('missing', ['metrics', 'result', 'run'])
-def test_direct_rebuild_fills_only_missing_legacy_fields(tmp_path, missing):
+def _partial_legacy_index(tmp_path, missing):
     with _hx_terminal(tmp_path, legacy=True) as (service, job, _):
         store = service.history
         path = job.directory / 'history.json'
@@ -627,11 +690,59 @@ def test_direct_rebuild_fills_only_missing_legacy_fields(tmp_path, missing):
             db.execute('UPDATE attempts SET result_sha256=NULL')
         else:
             db.execute('UPDATE attempts SET case_id=NULL, run_id=NULL')
+        return path, build, q
+
+
+@pytest.mark.parametrize('missing', ['metrics', 'result', 'run'])
+def test_direct_rebuild_fills_only_missing_legacy_fields(tmp_path, missing):
+    path, build, q = _partial_legacy_index(tmp_path, missing)
     with closing(HistoryStore(tmp_path, f'{uuid4()}-2', build, hx=True)) as store:
         assert store.rebuild() == dict(entries=1, attempts=1, skipped=0)
         row, = store.list_entries(visibility='visible')['items']
         assert row['check_status'] == 'ok' and row['Q']['value'] == q
         assert json.loads(path.read_bytes())['terminal_summary']['q_value'] == q
+
+
+@pytest.mark.parametrize('first', ['open', 'report_facts', 'rebuild'])
+def test_interrupted_legacy_rebuild_preserves_nonempty_index_fields(tmp_path, monkeypatch, first):
+    from tm1.applications.worker.report_facts import report_facts
+
+    path, build, q = _partial_legacy_index(tmp_path, 'metrics')
+    with closing(HistoryStore(tmp_path, f'{uuid4()}-2', build, hx=True)) as store:
+        replace = os.replace
+
+        def fail_swap(src, dst):
+            if dst == store.db_path:
+                raise PermissionError('index in use')
+            return replace(src, dst)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, 'replace', fail_swap)
+            with pytest.raises(ProtocolError) as error:
+                store.rebuild()
+        assert error.value.data['code'] == 'history.unavailable'
+        assert store._db().execute('SELECT metrics_sha256 FROM attempts').fetchone()[0] is None
+        disk = path.read_bytes()
+        assert json.loads(disk)['terminal_summary']['q_value'] == q
+    with closing(HistoryStore(tmp_path, f'{uuid4()}-3', build, hx=True)) as store:
+        service = SimpleNamespace(history=store)
+        db = store._db()
+        jid, version, value = db.execute('SELECT current_job_id, row_version, q_value FROM entries').fetchone()
+        assert value is None
+        key = dict(job_id=jid, row_version=version)
+        db.execute('UPDATE entries SET q_value=?', (q + 12345,))
+        _assert_bad_index(service, key)
+        with pytest.raises(ProtocolError):
+            store.rebuild()
+        assert db.execute('SELECT q_value FROM entries').fetchone()[0] == q + 12345
+        db.execute('UPDATE entries SET q_value=NULL')
+        if first == 'rebuild':
+            assert store.rebuild()['entries'] == 1
+        elif first == 'report_facts':
+            assert report_facts(service, **key)['metrics']['Q']['value'] == q
+        assert store.open_result(**key)['item']['Q']['value'] == q
+        assert report_facts(service, **key)['metrics']['Q']['value'] == q
+        assert store.rebuild()['entries'] == 1 and path.read_bytes() == disk
 
 
 @pytest.mark.parametrize('keep_index', [True, False])
@@ -818,7 +929,8 @@ def _check_hx_reads(client, jid):
 
 @pytest.mark.windows_only
 @pytest.mark.skipif(os.name != 'nt', reason='CreateFileW requires Windows')
-def test_crash_after_seal_then_exclusive_lock_keeps_settlement_time(tmp_path):
+@pytest.mark.parametrize('legacy', [False, True])
+def test_crash_after_seal_then_exclusive_lock_keeps_settlement_time(tmp_path, legacy):
     env = _worker_hook(tmp_path, '''
 if 'worker' in sys.argv and '--job-child' not in sys.argv:
     from tm1.applications.worker.history_store import HistoryStore
@@ -828,7 +940,10 @@ if 'worker' in sys.argv and '--job-child' not in sys.argv:
         if 'terminal_summary' not in record and summary['state'] == 'completed':
             os._exit(71)
     HistoryStore._publish_seal = crash
-''')
+''' + ('''
+    # Earlier workers wrote history.json while the index still said submitted.
+    HistoryStore._stage_seal = lambda *args, **kwargs: None
+''' if legacy else ''))
     sid = f'{uuid4()}-1'
     with desktop_worker(tmp_path, sid, hx=True, env=env, exit_codes=(71,)) as (client, _):
         client.call('protocol.hello', HELLO)
@@ -840,8 +955,22 @@ if 'worker' in sys.argv and '--job-child' not in sys.argv:
         client.call('protocol.hello', HELLO)
         row, = client.call('history.list', dict(visibility='visible'))['items']
         assert row['check_status'] == 'verifying' and row['Q']['value'] is None
-        assert row['updated_utc'] == json.loads(disk)['terminal_summary']['updated_utc']
+        with closing(sqlite3.connect(tmp_path / 'v1/history.sqlite3')) as db:
+            pending = json.loads(db.execute('SELECT summary_json FROM pending_seals').fetchone()[0])
+        if legacy:
+            assert pending['updated_utc'] is None
+        else:
+            assert row['updated_utc'] == pending['updated_utc'] == json.loads(disk)['terminal_summary']['updated_utc']
         client.call('sys.shutdown', {})
+    if legacy:
+        changed = json.loads(disk)
+        changed['terminal_summary']['q_value'] += 12345
+        publish(path, changed)
+        with desktop_worker(tmp_path, f'{uuid4()}-2', hx=True) as (client, _):
+            client.call('protocol.hello', HELLO)
+            assert 'error' in client.response(client.send('history.rebuild', {}))
+            _assert_pending(tmp_path, jid)
+        path.write_bytes(disk)
     for i in (3, 4):
         with desktop_worker(tmp_path, f'{uuid4()}-{i}', hx=True) as (client, _):
             client.call('protocol.hello', HELLO)

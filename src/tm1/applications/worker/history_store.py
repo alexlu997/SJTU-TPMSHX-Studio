@@ -732,6 +732,7 @@ def verified_archive_metrics(result_path, metrics_path, attempt, entry):
 def _lifecycle(path, jid):
     """Read the parent state, bounded warnings and cancellation request."""
     last, warnings, cancelled_at = {}, [], None
+    active_at = None
     with path.open('rb') as events:
         frames = iter(lambda: events.readline(MAX_FRAME + 1), b'')
         for seq, line in enumerate(frames, 1):
@@ -742,8 +743,14 @@ def _lifecycle(path, jid):
                 raise ValueError('Invalid job event')
             if event['type'] == 'state':
                 last = event['data']
+                if last['state'] in ('submitted', 'running'):
+                    active_at = event['time_utc']
+                    cancelled_at = None
             elif event['type'] == 'control' and event['data']['action'] == 'cancel_requested':
-                cancelled_at = event['time_utc']
+                if last.get('state') in ('submitted', 'running') and cancelled_at is None:
+                    requested = datetime.fromisoformat(event['time_utc'])
+                    if requested >= datetime.fromisoformat(active_at):
+                        cancelled_at = requested
             elif event['type'] == 'warning' and event['data'].get('message') and len(warnings) < 256:
                 warnings.append({'message': str(event['data']['message'])[:1024]})
     return last, warnings, cancelled_at
@@ -789,6 +796,17 @@ def _check_summary(saved, actual, *, partial=False):
             continue
         if key not in actual or compact(value) != compact(actual[key]):
             raise ProtocolError(-32000, 'result.invalid', '结果或指标摘要已改变。')
+
+
+def _check_verified_index(attempt, entry, verified):
+    """An interrupted rebuild can leave a complete seal beside a partial legacy index."""
+    legacy = attempt['state'] == 'completed' and attempt['metrics_sha256'] is None
+    indexed = _indexed_summary(attempt, entry)
+    if legacy:
+        indexed.update(error_code=attempt['error_code'], error_message=attempt['error_message'])
+        if attempt['checkpoint_meta_json'] is not None:
+            indexed['checkpoint_meta'] = json.loads(attempt['checkpoint_meta_json'])
+    _check_summary(indexed, verified, partial=legacy)
 
 
 def _checkpoint_evidence(folder, hashes=None):
@@ -1294,7 +1312,7 @@ class HistoryStore:
                 self._mark_attempt_state(job_id, 'lost', check_status='verifying', check_reason='terminal_unreadable')
                 continue
             if outcome is not None:
-                self._settle_from_files(dict(row), outcome)
+                self._settle_from_files(dict(row), outcome, recovering=True)
                 continue
             self._mark_attempt_terminal(
                 job_id, state='interrupted', error_code='worker.interrupted',
@@ -1456,17 +1474,12 @@ class HistoryStore:
                 return
             _, record = self._seal_submission(attempt)
             entry = conn.execute('SELECT * FROM entries WHERE number=?', (attempt['number'],)).fetchone()
-            summary = _indexed_summary(attempt, entry)
             if 'terminal_summary' in record:
-                # Upgrade an old index only after a full check of the existing seal.
                 verified = self._verified_summary(record, attempt)
-                _check_summary(summary, verified)
-                with conn:
-                    conn.execute('BEGIN IMMEDIATE')
-                    conn.execute('UPDATE attempts SET metrics_sha256=? WHERE job_id=? AND metrics_sha256 IS NULL',
-                                 (verified['metrics_sha256'], jid))
-                    self._bump_revision(conn)
+                _check_verified_index(attempt, entry, verified)
+                self._finish_seal(jid, verified)
                 return
+            summary = _indexed_summary(attempt, entry)
             terminal = _read_bounded_json(self.root, folder / 'terminal.json')
             terminal_sha = terminal_digest(terminal)
         except _SEAL_ERRORS:
@@ -1512,6 +1525,9 @@ class HistoryStore:
                 summary = json.loads(item['summary_json'])
                 if summary['state'] != attempt['state']:
                     raise ProtocolError(-32000, 'result.invalid', '待封存记录与索引不一致。')
+                provisional = summary['updated_utc'] is None
+                if provisional:
+                    summary['updated_utc'] = attempt['updated_utc']
                 job = self.job_store.find(jid) if self.job_store is not None else None
                 with ExitStack() as pins:
                     if summary['state'] in ('completed', 'paused'):
@@ -1524,28 +1540,40 @@ class HistoryStore:
                             _check_summary(_indexed_summary(attempt, entry), summary, partial=True)
                         else:
                             _check_summary({k: attempt[k] for k in ('case_id', 'run_id')}, summary, partial=True)
-                        # Keep newly verified digests even if history.json still denies replacement.
-                        encoded = compact(summary)
-                        if encoded != item['summary_json']:
-                            conn.execute('UPDATE pending_seals SET summary_json=? WHERE job_id=?', (encoded, jid))
+                        if provisional and 'terminal_summary' in record:
+                            # Only the timestamp was unknown. _publish_seal compares the entire record.
+                            stamp = record['terminal_summary']['updated_utc']
+                            datetime.fromisoformat(stamp)
+                            summary['updated_utc'] = stamp
+                        else:
+                            # Keep newly verified digests even if history.json still denies replacement.
+                            encoded = compact(summary)
+                            if encoded != item['summary_json']:
+                                conn.execute('UPDATE pending_seals SET summary_json=? WHERE job_id=?', (encoded, jid))
                     self._publish_seal(path, record, summary)
             except _SEAL_ERRORS:
                 # Do not replace the original digests with a new observation.
                 continue
-            self._finish_seal(jid, summary)
+            self._finish_seal(jid, summary, provisional_time=attempt['updated_utc'] if provisional else None)
             if job is not None:
                 job.mark_ready(summary['result_id'], summary.get('calibration_evidence'))
 
-    def _finish_seal(self, jid, summary):
+    def _finish_seal(self, jid, summary, *, provisional_time=None):
         with self._db() as conn:
             conn.execute('BEGIN IMMEDIATE')
+            if provisional_time is not None and summary['updated_utc'] != provisional_time:
+                conn.execute('UPDATE attempts SET updated_utc=? WHERE job_id=?', (summary['updated_utc'], jid))
+                # Preserve any newer visibility change on the entry.
+                conn.execute('UPDATE entries SET updated_utc=? WHERE current_job_id=? AND updated_utc=?',
+                             (summary['updated_utc'], jid, provisional_time))
             self._index_evidence(conn, jid, summary, sealed=True)
             conn.execute('DELETE FROM pending_seals WHERE job_id=?', (jid,))
             conn.execute("""UPDATE entries SET check_status='ok', check_reason=''
                             WHERE current_job_id=? AND check_reason='seal_pending'""", (jid,))
             self._bump_revision(conn)
 
-    def _settle_from_files(self, attempt_row: dict[str, Any], outcome: dict[str, Any], prepared=None) -> str | None:
+    def _settle_from_files(self, attempt_row: dict[str, Any], outcome: dict[str, Any], prepared=None, *,
+                           recovering=False) -> str | None:
         job_id = attempt_row['job_id']
         state = str(outcome.get('state') or 'failed')
         now = utc_now()
@@ -1560,6 +1588,7 @@ class HistoryStore:
             else:
                 info = self._extract_run_summary(attempt_row['session_id'], attempt_row['request_id'], state, None)
             terminal = _terminal_summary(outcome, info, now)
+            record = None
             try:
                 path, record = self._seal_submission(attempt_row)
                 if 'terminal_summary' in record:
@@ -1569,8 +1598,13 @@ class HistoryStore:
                     terminal['updated_utc'] = stamp
                 if state in ('completed', 'paused'):
                     terminal = prepared.check(record, terminal, terminal_sha)
-            except _SEAL_ERRORS:
-                self._stage_seal(attempt_row, terminal_sha, terminal)
+            except _SEAL_ERRORS as exc:
+                # A legacy worker could publish history.json before its first SQLite commit.
+                cause = exc.__cause__ if isinstance(exc, ProtocolError) else exc
+                provisional = (recovering and attempt_row['state'] not in TERMINAL and record is None
+                               and state in ('completed', 'paused') and isinstance(cause, OSError)
+                               and not isinstance(cause, FileNotFoundError))
+                self._stage_seal(attempt_row, terminal_sha, terminal, provisional=provisional)
                 return None
             # Commit the same timestamp and evidence before history.json can become visible.
             self._stage_seal(attempt_row, terminal_sha, terminal)
@@ -1583,7 +1617,7 @@ class HistoryStore:
                 outcome['calibration_evidence'] = terminal['calibration_evidence']
             return terminal['result_id']
 
-    def _stage_seal(self, attempt_row, terminal_sha, terminal):
+    def _stage_seal(self, attempt_row, terminal_sha, terminal, *, provisional=False):
         job_id, state, now = attempt_row['job_id'], terminal['state'], terminal['updated_utc']
         conn = self._db()
         conn.execute('BEGIN IMMEDIATE')
@@ -1592,7 +1626,9 @@ class HistoryStore:
                WHERE job_id = ?''',
             (state, now, terminal['error_code'], terminal['error_message'], job_id),
         )
-        conn.execute('INSERT INTO pending_seals VALUES (?, ?, ?)', (job_id, terminal_sha, compact(terminal)))
+        # Only the pending proof can have an unknown time. Both index columns require a timestamp.
+        pending = dict(terminal, updated_utc=None) if provisional else terminal
+        conn.execute('INSERT INTO pending_seals VALUES (?, ?, ?)', (job_id, terminal_sha, compact(pending)))
         check, reason = 'verifying', 'seal_pending'
         entry = conn.execute('SELECT * FROM entries WHERE number = ?', (attempt_row['number'],)).fetchone()
         if entry is not None:
@@ -1655,7 +1691,7 @@ class HistoryStore:
             job.mark_ready(result_id, snap.get('calibration_evidence'))
 
     def _listed_evidence(self, row, attempt, policy):
-        """Check the display fields against pinned metrics without loading the field arrays."""
+        """Verify display fields against a parent binding or the original result."""
         jid = row['current_job_id']
         if row['check_status'] == 'verifying':
             return None, False
@@ -1684,19 +1720,30 @@ class HistoryStore:
                     # A completed parent event supplies an independent binding without reading HDF5.
                     _pin_members(pins, self.root, self._root_final_path, folder, ('events.jsonl',))
                     last, _, _ = _lifecycle(folder / 'events.jsonl', jid)
+                    binding = {}
                     if last.get('state') in TERMINAL:
                         if last['state'] != 'completed':
                             return inlet_summary(cfg, res), False
-                        binding = last['summary']
-                        _check_summary({k: binding[k] for k in ('metrics_sha256', 'result_sha256') if k in binding}, indexed)
+                        binding = last.get('summary', {})
                     out = self.run_output_dir(sid, attempt['request_id'])
                     _pin_members(pins, self.root, self._root_final_path, out, ('metrics.json',))
                     path = out / 'metrics.json'
                     if path.stat().st_size > MAX_META_FILE_BYTES or _sha256_file(self.root, path) != attempt['metrics_sha256']:
                         return inlet_summary(cfg, res), False
-                    perf = load_metrics(path)
-                    _check_summary(dict(_metric_fields(perf), result_id=perf.source_result_id), indexed)
-                    policy.update(check_status=row['check_status'], check_reason=row['check_reason'])
+                    if any(k in binding for k in _OUTPUT_DIGESTS):
+                        # A partial parent binding cannot substitute for a complete one.
+                        if not _HEX64_RE.fullmatch(binding['run_sha256']):
+                            return inlet_summary(cfg, res), False
+                        _check_summary({k: binding[k] for k in ('metrics_sha256', 'result_sha256')}, indexed)
+                        perf = load_metrics(path)
+                        _check_summary(dict(_metric_fields(perf), result_id=perf.source_result_id), indexed)
+                    else:
+                        # Legacy children and recovered jobs can lack a terminal parent event.
+                        _pin_members(pins, self.root, self._root_final_path, out, ('results.h5',))
+                        result = out / 'results.h5'
+                        if _sha256_file(self.root, result) != attempt['result_sha256']:
+                            return inlet_summary(cfg, res), False
+                        _, perf = verified_archive_metrics(result, path, attempt, row)
                 if self.hx and not policy['read_only'] and attempt['state'] == 'completed':
                     from tm1.preprocess.desktop_hx import _verify_seal
                     evidence = rec['terminal_summary']['calibration_evidence']
@@ -1705,6 +1752,7 @@ class HistoryStore:
                         raise ValueError('invalid evidence')
                     policy['calibration_summary'] = evidence['overall']
                 inlets = inlet_summary(cfg, res)
+                policy.update(check_status=row['check_status'], check_reason=row['check_reason'])
                 if cfg['flags'].get('desktop_hx_v1') or row['state'] != 'completed':
                     return inlets, False
                 return inlets, (terminal.get('nu_only_applicability', True) is True
@@ -2707,16 +2755,16 @@ class HistoryStore:
                     checkpoint_phase=run['checkpoint_phase'])
 
     def _check_late_cancel(self, out, run, child, saved, last, cancelled_at):
-        """Keep a legacy cancellation only if the parent and child attest to it after publication."""
+        """Legacy workers checked for cancellation after they published the outputs."""
         info = {k: run[k] for k in ('case_id', 'run_id')}
         if (run['state'] != 'completed' or saved['state'] != 'cancelled' or not cancelled_at
-                or datetime.fromisoformat(cancelled_at) < datetime.fromisoformat(run['updated_utc'])
+                or last.get('state') != 'cancelled' or cancelled_at > datetime.fromisoformat(last['ended_utc'])
                 or not child or child['state'] != 'cancelled' or child['summary'] or child['error'] is not None
                 or last.get('exit_code') != 0 or terminal_digest(child) != terminal_digest(last)
                 or compact(_terminal_summary(child, info, saved['updated_utc'])) != compact(saved)
                 or any(Path(child['outputs'][k]) != out / name for k, name in (
                     ('run', 'run.json'), ('result', 'results.h5'), ('metrics', 'metrics.json')))):
-            raise ProtocolError(-32000, 'history.invalid', '缺少完成发布后的取消证据。')
+            raise ProtocolError(-32000, 'history.invalid', '取消事件与作业终态不一致。')
         with ExitStack() as pins:
             _pin_members(pins, self.root, self._root_final_path, out, ('results.h5', 'metrics.json'))
             result, _ = _verified_outputs(out / 'results.h5', out / 'metrics.json')
@@ -2835,9 +2883,7 @@ class HistoryStore:
                 if 'terminal_summary' not in rec and terminal:
                     recovered[jid] = terminal
                 if row is not None and (row['state'] == 'completed' or (terminal or {}).get('state') == 'completed'):
-                    # Old workers could commit a partial index while output files were locked.
-                    legacy_gap = jid in recovered and row['state'] == 'completed' and row['metrics_sha256'] is None
-                    _check_summary(_indexed_summary(row, entry), terminal or {}, partial=legacy_gap)
+                    _check_verified_index(row, entry, terminal or {})
             except _SEAL_ERRORS as exc:
                 raise ProtocolError(-32000, 'history.invalid', '无法核对历史终态与指标，已保留原索引。') from exc
         if prior:
@@ -2955,18 +3001,20 @@ class HistoryStore:
                         self._publish_seal(path, rec, recovered[rec['job_id']])
             new_conn.execute('COMMIT')
             new_conn.close()
-        except Exception:
+            self._replace_index(tmp_db)
+        except Exception as exc:
             new_conn.close()
             try:
                 tmp_db.unlink()
             except OSError:
                 pass
+            if isinstance(exc, OSError):
+                raise ProtocolError(-32000, 'history.unavailable', '历史文件暂不可用，请稍后重试重建。') from exc
             raise
+        return {'entries': len(by_num), 'attempts': len(records), 'skipped': skipped}
 
+    def _replace_index(self, tmp_db):
         # Preserve the prior database before the atomic swap.
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
         if self.db_path.exists():
             _require_local_regular_file(self.root, self.db_path)
             stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
@@ -2977,9 +3025,17 @@ class HistoryStore:
                     dst.write(block)
                 dst.flush()
                 os.fsync(dst.fileno())
-        os.replace(tmp_db, self.db_path)
+        had_index = self._conn is not None
+        if had_index:
+            self._conn.close()
+            self._conn = None
+        try:
+            os.replace(tmp_db, self.db_path)
+        except OSError:
+            if had_index:
+                self._conn = self._open_db(self.db_path)
+            raise
         self._conn = self._open_db(self.db_path)
-        return {'entries': len(by_num), 'attempts': len(records), 'skipped': skipped}
 
 
 class Settlement(HistoryStore):
