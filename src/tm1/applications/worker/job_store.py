@@ -33,6 +33,11 @@ def utc_now():
 def compact(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'), sort_keys=True)
 
+def terminal_digest(outcome):
+    """Bind the child summary and outputs. Exclude parent lifecycle fields."""
+    record = {k: outcome.get(k) for k in ('state', 'outputs', 'summary', 'error')}
+    return hashlib.sha256(compact(record).encode('utf-8')).hexdigest()
+
 def publish(path, value):
     write_text(path, compact(value) + '\n')
 

@@ -172,6 +172,38 @@ def _missing_variant(c, design, config):
             c.call(name, dict(args, dry_run=dry, request_id=uid()), rejected="stale_source")
 
 
+@pytest.mark.parametrize("layout", ["XY", ""])
+def test_phase_counts_on_selected_hx_design(tmp_path, layout):
+    from tests.python.worker.test_desktop_hx_matrix import cfg
+
+    params = study("parametric")
+    params.update(config=cfg(layout=layout).to_dict(), profile="desktop_hx_v1")
+    params["search"]["n_init"] = 1
+    params["parametric_space"].update(
+        variables=["L_dom_m", "H_dom_m"], bounds=[[0.05, 0.08], [0.025, 0.05]], min_cells_per_axis=2
+    )
+    params["parametric_requirements"]["conditions"]["current"].update(dP_A_max_Pa=1e5, dP_B_max_Pa=1e5)
+    with Client(tmp_path / "root") as c:
+        result = c.run("optimize_start", **params)
+        row = result["pareto"][0]
+        fine = c.run(
+            "fine_check", study=result["study"], mode="single", expected_revision=result["revision"],
+            design_index=row["index"], row_sha256=row["row_sha256"], fine_grid=[12, 9, 6],
+        )
+        checked = next(r for r in fine["pareto"] if r["index"] == row["index"])
+        design = dict(study=fine["study"], index=row["index"], row_sha256=checked["row_sha256"],
+                      condition_id="current", grid="coarse")
+        for name, args in _design_calls(design, params["config"])[1:]:
+            if layout:
+                for counts in ([2, 2, 2], [2, 3, 3], [3, 2, 3], [3, 3, 2]):
+                    req = dict(args, sample=dict(PHASE, counts=counts), request_id=uid())
+                    for dry in (True, False):
+                        c.call(name, dict(req, dry_run=dry), rejected="invalid")
+                args["sample"] = dict(PHASE, counts=[4, 4, 4])
+            assert c.call(name, dict(args, request_id=uid(), dry_run=True))["admissible"]
+            assert c.run(name, **args)["variant"] == "rounded"
+
+
 def _check_variants(c, design, config, doc):
     index = design["index"]
     hashes = {}

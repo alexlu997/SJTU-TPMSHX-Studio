@@ -26,6 +26,7 @@ class RouteContext:
     output_directory: Path | None = field(default=None, init=False)
     cause: Exception | None = field(default=None, init=False)
     runtime: Callable[[dict], None] | None = None
+    output_digests: dict[str, str] = field(default_factory=dict, init=False)
     phase_cancel: object | None = None
 
     def lock_output(self, directory, *, new):

@@ -125,9 +125,28 @@ def parametric_design(folder, original, design, current):
     return resolve_design(folder, original, pick, current)
 
 
-def _source(args):
+def phase_design(folder, original, design, report):
+    """Select the same control field for admission and execution."""
     from tm1.applications.optimization.optimization_job import load_design
     from tm1.applications.optimization.study_view import batch_conditions
+
+    index = design["index"]
+    row = report["history"][index]
+    if digest(row) != design["row_sha256"] or index not in report["pareto_indices"]:
+        raise ValueError
+    if original["kind"] == "continuous":
+        config = load_design(folder, index, original["config"])["config"]
+        cid = report["conditions"][0]["condition_id"]
+        artifact = next((a for r, a, _ in batch_conditions(folder, row["directory"])
+                         if r["condition_id"] == cid), None)
+        if artifact is None:
+            raise ValueError("Missing design condition")
+    else:
+        config, artifact, _ = parametric_design(folder, original, design, original["config"])
+    return config, artifact
+
+
+def _source(args):
     from tm1.file_io.case_io import load_case_header
 
     if "config" in args:
@@ -140,18 +159,8 @@ def _source(args):
         design = args["design"]
         index = design["index"]
         report = read(folder / "optimization.json", 256 << 20)
-        row = report["history"][index]
-        if digest(row) != design["row_sha256"] or index not in report["pareto_indices"]:
-            raise ValueError
         original = args["original"]
-        if original["kind"] == "continuous":
-            config = load_design(folder, index, original["config"])["config"]
-            cid = report["conditions"][0]["condition_id"]
-            _, artifact, _ = next(
-                r for r in batch_conditions(folder, row["directory"]) if r[0]["condition_id"] == cid
-            )
-        else:
-            config, artifact, _ = parametric_design(folder, original, design, original["config"])
+        config, artifact = phase_design(folder, original, design, report)
         case, run, case_id, result_id = artifact
         hashes.update(row_sha256=design["row_sha256"])
         accepted.update(index=index, original=original)

@@ -925,13 +925,7 @@ fn consume_approval(
     recovered: bool,
 ) -> Result<policy::ApprovedIntent, Value> {
     if !recovered {
-        if token.is_empty()
-            || !gate
-                .peek(row, generation)
-                .is_some_and(|card| card.proposal_hash == proposal_hash)
-        {
-            return Err(policy::DENIED.into());
-        }
+        gate.validate(row, generation, proposal_hash, token, false)?;
         return Err(json!({
             "code": "approval_unconsumed",
             "generation": generation,

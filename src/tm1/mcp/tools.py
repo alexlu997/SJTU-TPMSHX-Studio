@@ -787,13 +787,20 @@ class Tools:
                     output_sha256=parent["output_sha256"],
                 )
                 job["revision"] = parent["summary"]["revision"]
-            if not csv and "design" not in source:
+            two_points = min(sample["counts"]) < 3
+            if not csv and ("design" not in source or two_points):
                 from tm1.applications.optimization import phase_bundle
+                from tm1.physical_models.tpms_phase import _varying
+                from .routes import phase_design
 
                 try:
-                    phase_bundle.domain(
-                        arguments.get("config") or arguments["run_config"], sample.get("extrusion_depth_mm")
-                    )
+                    if "design" in source:
+                        config, _ = phase_design(directory, parent["original"], design, report)
+                    else:
+                        config = arguments.get("config") or arguments["run_config"]
+                    phase_bundle.domain(config, sample.get("extrusion_depth_mm"))
+                    if two_points and _varying(phase_bundle.field(config).L_ctrl):
+                        raise Rejected("invalid")
                 except phase_bundle.BundleError as exc:
                     raise Rejected(exc.code) from None
         else:

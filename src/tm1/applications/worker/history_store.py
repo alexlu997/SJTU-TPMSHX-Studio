@@ -26,7 +26,7 @@ from tm1.applications.worker.case_config import decode_archived, decode_desktop_
 from tm1.applications.worker.compute_settings import (
     MAX_THREADS, POLICY_VERSION, available_threads, freeze_compute, valid_meta,
 )
-from tm1.applications.worker.job_store import TERMINAL, compact, publish, utc_now
+from tm1.applications.worker.job_store import TERMINAL, compact, publish, terminal_digest, utc_now
 from tm1.applications.worker.nu_policy import is_nu_only_applicability
 from tm1.file_io.output_lock import LockBusy, hold_lock
 
@@ -640,21 +640,40 @@ def _digest(value):
     return hashlib.sha256(compact(value).encode('utf-8')).hexdigest()
 
 
-def _terminal_digest(outcome):
-    return _digest({k: outcome.get(k) for k in ('state', 'outputs', 'summary', 'error')})
-
-
 def _terminal_summary(outcome, info, now):
     error = outcome.get('error') or {}
     return dict(
         state=outcome['state'], updated_utc=now, warnings=outcome.get('warnings', []),
         converged=outcome.get('summary', {}).get('converged'),
         error_code=error.get('code'), error_message=error.get('message'),
-        nu_only_applicability=info.get('nu_only_applicability', False),
+        nu_only_applicability=info.get('nu_only_applicability') if outcome['state'] == 'completed' else False,
         **{k: info.get(k) for k in (
             'case_id', 'run_id', 'result_id', 'result_sha256', 'metrics_sha256', 'checkpoint_meta',
             'q_value', 'q_unit', 'q_status', 'physical', 'applicability', 'design')},
     )
+
+
+def _indexed_summary(attempt, entry):
+    if entry['current_job_id'] != attempt['job_id'] or entry['state'] != attempt['state']:
+        raise ProtocolError(-32000, 'history.invalid', '终态与原索引不一致。')
+    converged = entry['converged']
+    if converged not in (None, 0, 1):
+        raise ProtocolError(-32000, 'history.invalid', '收敛标志无效。')
+    return dict(
+        state=attempt['state'], converged=None if converged is None else bool(converged),
+        **{k: attempt[k] for k in ('case_id', 'run_id', 'result_id', 'result_sha256')},
+        **{k: entry[k] for k in ('q_value', 'q_unit', 'q_status')},
+        **{k: entry[k + '_status'] for k in ('physical', 'applicability', 'design')},
+    )
+
+
+def _check_summary(saved, actual, *, partial=False):
+    """Fill only gaps in pending evidence. A sealed value must match exactly."""
+    for key, value in saved.items():
+        if partial and value is None:
+            continue
+        if key not in actual or compact(value) != compact(actual[key]):
+            raise ProtocolError(-32000, 'result.invalid', '结果或指标摘要已改变。')
 
 
 def _checkpoint_evidence(folder, hashes=None):
@@ -1211,6 +1230,8 @@ class HistoryStore:
                 if isinstance(rd, dict):
                     info['case_id'] = rd.get('case_id')
                     info['run_id'] = rd.get('run_id')
+                    if state == 'completed':
+                        info['run_sha256'] = _sha256_file(self.root, run_json)
                     if state == 'paused':
                         with ExitStack() as pins:
                             _pin_members(pins, self.root, self._root_final_path, out_dir, _CHECKPOINT_FILES)
@@ -1222,8 +1243,8 @@ class HistoryStore:
             try:
                 from tm1.file_io.metrics_io import load_metrics
                 _ensure_local_subtree(self.root, metrics_json)
-                perf = load_metrics(metrics_json)
                 info['metrics_sha256'] = _sha256_file(self.root, metrics_json)
+                perf = load_metrics(metrics_json)
                 info['result_id'] = perf.source_result_id
                 q = perf.metrics.get('Q')
                 if q is not None:
@@ -1280,9 +1301,56 @@ class HistoryStore:
             return
         publish(path, dict(record, terminal_summary=summary))
 
+    def _queue_missing_seal(self, jid):
+        """Recover a completed entry from a worker that did not track failed seals."""
+        conn = self._db()
+        attempt = conn.execute("SELECT * FROM attempts WHERE job_id=? AND state='completed'", (jid,)).fetchone()
+        if attempt is None:
+            return
+        try:
+            folder = self.job_dir(attempt['session_id'], jid)
+            record = _read_bounded_json(self.root, folder / 'history.json')
+            if 'terminal_summary' in record:
+                return
+            self._seal_submission(attempt)
+            terminal = _read_bounded_json(self.root, folder / 'terminal.json')
+            entry = conn.execute('SELECT * FROM entries WHERE number=?', (attempt['number'],)).fetchone()
+            summary = _indexed_summary(attempt, entry)
+            summary.update(updated_utc=attempt['updated_utc'], warnings=terminal.get('warnings', []))
+            terminal_sha = terminal_digest(terminal)
+        except _SEAL_ERRORS:
+            return
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('INSERT INTO pending_seals VALUES (?, ?, ?)', (jid, terminal_sha, compact(summary)))
+            conn.execute("""UPDATE entries SET check_status='verifying', check_reason='seal_pending'
+                            WHERE current_job_id=?""", (jid,))
+            self._bump_revision(conn)
+
+    @staticmethod
+    def _index_evidence(conn, jid, summary, *, sealed):
+        checkpoint = summary.get('checkpoint_meta')
+        conn.execute(
+            '''UPDATE attempts SET case_id=?, run_id=?, result_id=?, result_sha256=?, checkpoint_meta_json=?
+               WHERE job_id=?''',
+            (summary['case_id'], summary['run_id'], summary['result_id'], summary['result_sha256'],
+             compact(checkpoint) if checkpoint is not None else None, jid),
+        )
+        if summary['state'] == 'completed':
+            # Do not display unverified metrics while an output or submission is locked.
+            values = summary if sealed else {}
+            conn.execute(
+                '''UPDATE entries SET q_value=?, q_unit=?, q_status=?, converged=?,
+                   physical_status=?, applicability_status=?, design_status=? WHERE current_job_id=?''',
+                (values.get('q_value'), values.get('q_unit'), values.get('q_status'), summary['converged'],
+                 values.get('physical'), values.get('applicability'), values.get('design'), jid),
+            )
+
     def retry_pending_seals(self, job_id=None):
         """Retry on the writer. Keep the original result and metrics digests until publication succeeds."""
         conn = self._db()
+        if job_id is not None and not conn.execute('SELECT 1 FROM pending_seals WHERE job_id=?', (job_id,)).fetchone():
+            self._queue_missing_seal(job_id)
         pending = conn.execute('SELECT * FROM pending_seals WHERE ? IS NULL OR job_id=?',
                                (job_id, job_id)).fetchall()
         for item in pending:
@@ -1291,8 +1359,7 @@ class HistoryStore:
             try:
                 path, record = self._seal_submission(attempt)
                 summary = json.loads(item['summary_json'])
-                if (summary['state'] != attempt['state']
-                        or any(summary[k] != attempt[k] for k in ('case_id', 'run_id', 'result_id', 'result_sha256'))):
+                if summary['state'] != attempt['state']:
                     raise ProtocolError(-32000, 'result.invalid', '待封存记录与索引不一致。')
                 job = self.job_store.find(jid) if self.job_store is not None else None
                 with ExitStack() as pins:
@@ -1300,13 +1367,23 @@ class HistoryStore:
                         proof = Settlement(self, attempt)
                         pins.enter_context(proof.pins)
                         proof.verify()
-                        proof.check(record, summary, item['terminal_sha256'])
+                        summary = proof.check(record, summary, item['terminal_sha256'])
+                        if summary['state'] == 'completed':
+                            entry = conn.execute('SELECT * FROM entries WHERE number=?', (attempt['number'],)).fetchone()
+                            _check_summary(_indexed_summary(attempt, entry), summary, partial=True)
+                        else:
+                            _check_summary({k: attempt[k] for k in ('case_id', 'run_id')}, summary, partial=True)
+                        # Keep newly verified digests even if history.json still denies replacement.
+                        encoded = compact(summary)
+                        if encoded != item['summary_json']:
+                            conn.execute('UPDATE pending_seals SET summary_json=? WHERE job_id=?', (encoded, jid))
                     self._publish_seal(path, record, summary)
             except _SEAL_ERRORS:
                 # Do not replace the original digests with a new observation.
                 continue
             with conn:
                 conn.execute('BEGIN IMMEDIATE')
+                self._index_evidence(conn, jid, summary, sealed=True)
                 conn.execute('DELETE FROM pending_seals WHERE job_id=?', (jid,))
                 conn.execute("""UPDATE entries SET check_status='ok', check_reason=''
                                 WHERE current_job_id=? AND check_reason='seal_pending'""", (jid,))
@@ -1316,47 +1393,39 @@ class HistoryStore:
 
     def _settle_from_files(self, attempt_row: dict[str, Any], outcome: dict[str, Any], prepared=None) -> str | None:
         job_id = attempt_row['job_id']
-        session_id = attempt_row['session_id']
-        request_id = attempt_row['request_id']
         state = str(outcome.get('state') or 'failed')
-        summary = outcome.get('summary') if isinstance(outcome.get('summary'), dict) else {}
         err = outcome.get('error') if isinstance(outcome.get('error'), dict) else None
-        converged = summary.get('converged') if isinstance(summary.get('converged'), bool) else None
-        if prepared and prepared.matches(attempt_row, state, converged):
-            info = prepared.info
-        else:
-            info = self._extract_run_summary(session_id, request_id, state, converged)
         now = utc_now()
-
-        terminal = _terminal_summary(outcome, info, now)
-        terminal_sha = _terminal_digest(outcome)
-        try:
-            path, record = self._seal_submission(attempt_row)
-            with ExitStack() as pins:
+        terminal_sha = terminal_digest(outcome)
+        with ExitStack() as pins:
+            if state in ('completed', 'paused'):
+                if prepared is None or prepared.row != attempt_row:
+                    prepared = Settlement(self, attempt_row)
+                    pins.enter_context(prepared.pins)
+                    prepared.capture()
+                info = prepared.info or prepared.partial
+            else:
+                info = self._extract_run_summary(attempt_row['session_id'], attempt_row['request_id'], state, None)
+            terminal = _terminal_summary(outcome, info, now)
+            try:
+                path, record = self._seal_submission(attempt_row)
                 if state in ('completed', 'paused'):
-                    if not prepared or info is not prepared.info:
-                        prepared = Settlement(self, attempt_row)
-                        pins.enter_context(prepared.pins)
-                        prepared.verify()
-                    prepared.check(record, terminal, terminal_sha)
+                    terminal = prepared.check(record, terminal, terminal_sha)
                 self._publish_seal(path, record, terminal)
-        except _SEAL_ERRORS:
-            sealed = False
-        else:
-            sealed = True
-            if 'calibration_evidence' in terminal:
-                outcome['calibration_evidence'] = terminal['calibration_evidence']
+            except _SEAL_ERRORS:
+                sealed = False
+            else:
+                sealed = True
+                if 'calibration_evidence' in terminal:
+                    outcome['calibration_evidence'] = terminal['calibration_evidence']
 
         conn = self._db()
         conn.execute('BEGIN IMMEDIATE')
         conn.execute(
-            '''UPDATE attempts SET state = ?, updated_utc = ?, case_id = ?, run_id = ?, result_id = ?,
-               result_sha256 = ?, checkpoint_meta_json = ?, error_code = ?, error_message = ?
+            '''UPDATE attempts SET state = ?, updated_utc = ?, error_code = ?, error_message = ?
                WHERE job_id = ?''',
             (
-                state, now, info['case_id'], info['run_id'], info['result_id'],
-                info['result_sha256'],
-                compact(info['checkpoint_meta']) if info['checkpoint_meta'] is not None else None,
+                state, now,
                 err.get('code') if err else None,
                 err.get('message') if err else None,
                 job_id,
@@ -1370,14 +1439,10 @@ class HistoryStore:
             if state == 'completed':
                 conn.execute(
                     '''UPDATE entries SET current_job_id = ?, last_paused_job_id = NULL, state = ?,
-                       updated_utc = ?, q_value = ?, q_unit = ?, q_status = ?, converged = ?,
-                       physical_status = ?, applicability_status = ?, design_status = ?,
-                       check_status = ?, check_reason = ?, build_fingerprint_json = ?,
+                       updated_utc = ?, check_status = ?, check_reason = ?, build_fingerprint_json = ?,
                        row_version = row_version + 1 WHERE number = ?''',
                     (
-                        job_id, state, now, info['q_value'], info['q_unit'], info['q_status'],
-                        None if converged is None else int(converged),
-                        info['physical'], info['applicability'], info['design'],
+                        job_id, state, now,
                         check, reason, attempt_row['build_fingerprint_json'], attempt_row['number'],
                     ),
                 )
@@ -1400,9 +1465,10 @@ class HistoryStore:
                        row_version = row_version + 1 WHERE number = ?''',
                     (state, now, check, reason, attempt_row['number']),
                 )
+        self._index_evidence(conn, job_id, terminal, sealed=sealed)
         self._bump_revision(conn)
         conn.execute('COMMIT')
-        return info['result_id'] if sealed else None
+        return terminal['result_id'] if sealed else None
 
     def on_job_settled(self, job: Any, prepared=None) -> None:
         pins = self._resume_pins.pop(job.job_id, None)
@@ -1441,13 +1507,16 @@ class HistoryStore:
                 cfg, res, _, _ = self._verify_record_binding(self._db(), row, attempt, rec, jid=jid)
                 if self.hx:
                     policy.update(physics_label=physics_label(cfg), read_only=not cfg['flags'].get('desktop_hx_v1', False))
-                    if not policy['read_only'] and attempt['state'] == 'completed':
-                        from tm1.preprocess.desktop_hx import _verify_seal
-                        evidence = rec['terminal_summary']['calibration_evidence']
-                        _verify_seal(evidence)
-                        if evidence['stage'] != 'solved' or evidence['resources_sha256'] != rec['physics']['resources_sha256']:
-                            raise ValueError('invalid evidence')
-                        policy['calibration_summary'] = evidence['overall']
+                if attempt['state'] == 'completed' and 'terminal_summary' not in rec:
+                    policy.update(check_status='verifying', check_reason='seal_pending')
+                    return inlet_summary(cfg, res), False
+                if self.hx and not policy['read_only'] and attempt['state'] == 'completed':
+                    from tm1.preprocess.desktop_hx import _verify_seal
+                    evidence = rec['terminal_summary']['calibration_evidence']
+                    _verify_seal(evidence)
+                    if evidence['stage'] != 'solved' or evidence['resources_sha256'] != rec['physics']['resources_sha256']:
+                        raise ValueError('invalid evidence')
+                    policy['calibration_summary'] = evidence['overall']
                 inlets = inlet_summary(cfg, res)
                 if cfg['flags'].get('desktop_hx_v1'):
                     return inlets, False
@@ -1512,8 +1581,8 @@ class HistoryStore:
             'state': row['state'],
             'hidden': bool(row['hidden']),
             'row_version': int(row['row_version']),
-            'check_status': row['check_status'],
-            'check_reason': row['check_reason'],
+            'check_status': policy.get('check_status', row['check_status']),
+            'check_reason': policy.get('check_reason', row['check_reason']),
             'same_build': not mismatches,
             'build_mismatches': mismatches,
         }
@@ -2102,6 +2171,13 @@ class HistoryStore:
 
         canon_cfg = cfg_obj.to_dict()
         canon_res = res_obj.to_dict()
+        if rec.get('physics') is not None:
+            from .query import preview_grid
+            shape = preview_grid(canon_cfg)['actual_shape']
+            grid = rec.get('grid_summary')
+            if (not isinstance(grid, dict) or compact(grid.get('actual_shape')) != compact(shape)
+                    or entry['actual_shape_json'] != compact(shape)):
+                raise ProtocolError(-32000, 'history.invalid', '历史网格与算例或索引不一致。', job_id=jid)
         inlets = [float(rec['inlets_k'][0]), float(rec['inlets_k'][1])]
         expected_inlets = [float(canon_res['fluid_A']['T_in_K']), float(canon_res['fluid_B']['T_in_K'])]
         if inlets != expected_inlets:
@@ -2456,27 +2532,19 @@ class HistoryStore:
         return dict(allowed=True, reason='', mismatches=[], job_id=jid, number=entry['number'],
                     checkpoint_phase=run['checkpoint_phase'])
 
-    def _missing_summary(self, record):
-        """Recover a complete run if its index or its original seal was lost."""
+    def _verified_summary(self, record):
+        """Recompute completed results before rebuilding the index."""
         proof = Settlement(self, record)
         with proof.pins:
-            proof.verify()
+            proof.verify(recompute=True)
             if proof.info is None:
                 return None
-            summary = _terminal_summary(proof.terminal, proof.info, utc_now())
-            proof.check(record, summary, _terminal_digest(proof.terminal))
-            if proof.state == 'completed':
-                # Without a pending digest, check the metrics against the actual fields.
-                from tm1.file_io.metrics_io import load_metrics
-                from tm1.file_io.result_io import load_result
-                from tm1.postprocess.api import evaluate
-
-                out = self.run_output_dir(record['session_id'], record['request_id'])
-                actual = evaluate(load_result(out / 'results.h5'))
-                saved = load_metrics(out / 'metrics.json')
-                if actual.metrics != saved.metrics or actual.qualification != saved.qualification:
-                    raise ProtocolError(-32000, 'result.invalid', '未封存指标与结果不一致。')
-            return summary
+            saved = record.get('terminal_summary')
+            summary = saved if saved is not None else _terminal_summary(proof.terminal, proof.info, utc_now())
+            actual = proof.check(record, summary, terminal_digest(proof.terminal))
+            if saved is not None and compact(saved) != compact(actual):
+                raise ProtocolError(-32000, 'result.invalid', '封存摘要与计算结果不一致。')
+            return actual
 
     def rebuild(self) -> dict[str, Any]:
         """Rebuild history.sqlite3 from per-attempt history.json and visibility.json records."""
@@ -2539,17 +2607,19 @@ class HistoryStore:
                 if entry is None:
                     raise ProtocolError(-32000, 'history.invalid', 'Missing history entry.')
                 self._verify_record_binding(self._conn, entry, row, rec, jid=jid)
-            if 'terminal_summary' not in rec:
-                try:
-                    if summary := self._missing_summary(rec):
-                        recovered[jid] = summary
-                except _SEAL_ERRORS as exc:
-                    raise ProtocolError(-32000, 'history.invalid', '无法核对未封存的计算结果，已保留原索引。') from exc
-            if row is not None and row['state'] == 'completed':
-                terminal = rec.get('terminal_summary', recovered.get(jid))
-                if (not terminal or terminal.get('state') != 'completed'
-                        or any(row[k] != terminal.get(k) for k in ('case_id', 'run_id', 'result_id', 'result_sha256'))):
-                    raise ProtocolError(-32000, 'history.invalid', '终态与原索引不一致，已保留原索引。')
+            try:
+                if 'terminal_summary' not in rec:
+                    terminal = self._verified_summary(rec)
+                    if terminal:
+                        recovered[jid] = terminal
+                else:
+                    terminal = rec['terminal_summary']
+                    if terminal['state'] == 'completed' and self._verified_summary(rec) is None:
+                        raise ValueError('Missing terminal evidence')
+                if row is not None and (row['state'] == 'completed' or (terminal or {}).get('state') == 'completed'):
+                    _check_summary(_indexed_summary(row, entry), terminal or {})
+            except _SEAL_ERRORS as exc:
+                raise ProtocolError(-32000, 'history.invalid', '无法核对历史终态与指标，已保留原索引。') from exc
         if prior:
             raise ProtocolError(-32000, 'history.invalid', 'A recorded submission is missing. The index was preserved.')
 
@@ -2706,8 +2776,26 @@ class Settlement(HistoryStore):
         self.hx = store.hx
         self.pins = ExitStack()
         self.info = self.header = None
+        self.partial = {}
+        self.terminal = None
 
-    def verify(self):
+    def capture(self):
+        """Retain evidence for a later retry without trusting an incomplete read."""
+        try:
+            self.verify()
+        except _SEAL_ERRORS:
+            if not isinstance(self.terminal, dict) or self.terminal.get('state') not in ('completed', 'paused'):
+                return
+            binding = self.terminal.get('summary')
+            if not isinstance(binding, dict):
+                return
+            if 'result_sha256' in binding or 'metrics_sha256' in binding:
+                self.partial = {k: binding.get(k) for k in ('result_sha256', 'metrics_sha256')}
+            else:
+                self.partial = self._extract_run_summary(
+                    self.row['session_id'], self.row['request_id'], self.state, self.converged)
+
+    def verify(self, *, recompute=False):
         sid, rid = self.row['session_id'], self.row['request_id']
         folder = self.job_dir(sid, self.row['job_id'])
         if not (folder / 'terminal.json').exists():
@@ -2721,13 +2809,35 @@ class Settlement(HistoryStore):
         folder = self.run_output_dir(sid, rid)
         members = ('run.json', 'results.h5', 'metrics.json') if self.state == 'completed' else _CHECKPOINT_FILES
         _pin_members(self.pins, self.root, self._root_final_path, folder, members)
-        self.info = self._extract_run_summary(sid, rid, self.state, self.converged)
+        info = self._extract_run_summary(sid, rid, self.state, self.converged)
         if self.state == 'completed':
-            from tm1.file_io.result_io import load_result_header
-            self.header = load_result_header(folder / 'results.h5', include_model_parameters=False)
+            from tm1.file_io.result_io import load_result, load_result_header
+
+            binding = terminal['summary']
+            keys = ('result_sha256', 'metrics_sha256')
+            bound = any(key in binding for key in keys)
+            if bound and any(not info.get(k) or info[k] != binding.get(k) for k in keys):
+                raise ProtocolError(-32000, 'result.invalid', '结果或指标与子进程终态摘要不一致。')
+            if 'run_sha256' in binding and binding['run_sha256'] != info.get('run_sha256'):
+                raise ProtocolError(-32000, 'result.invalid', '执行记录与子进程终态摘要不一致。')
+            if recompute or not bound:
+                from tm1.data_types.portable_data import mutable_data
+                from tm1.file_io.metrics_io import load_metrics
+                from tm1.postprocess.api import evaluate
+
+                result = load_result(folder / 'results.h5')
+                actual = evaluate(result)
+                saved = load_metrics(folder / 'metrics.json')
+                if (actual.metrics != saved.metrics
+                        or compact(mutable_data(actual.qualification)) != compact(mutable_data(saved.qualification))):
+                    raise ProtocolError(-32000, 'result.invalid', '封存指标与计算结果不一致。')
+                self.header = result
+            else:
+                self.header = load_result_header(folder / 'results.h5', include_model_parameters=False)
+        self.info = info
 
     def check(self, record, summary, terminal_sha):
-        if self.info is None or _terminal_digest(self.terminal) != terminal_sha:
+        if self.info is None or terminal_digest(self.terminal) != terminal_sha:
             raise ProtocolError(-32000, 'result.invalid', '计算终态与结算记录不一致。')
         actual = _terminal_summary(self.terminal, self.info, summary['updated_utc'])
         actual['warnings'] = summary['warnings']
@@ -2737,28 +2847,28 @@ class Settlement(HistoryStore):
         else:
             out = self.run_output_dir(self.row['session_id'], self.row['request_id'])
             run = _read_bounded_json(self.root, out / 'run.json')
-            if (not actual['result_sha256'] or not actual['metrics_sha256']
+            if (not actual['result_sha256'] or not actual['metrics_sha256'] or not actual['result_id']
                     or run['state'] != 'completed' or not actual['run_id']
-                    or any(actual[k] != run[k] for k in ('case_id', 'run_id', 'result_id', 'converged'))
+                    or any(actual[k] != run[k] for k in ('case_id', 'run_id', 'result_id'))
+                    or run['converged'] is not actual['converged']
                     or self.header.case_id != actual['case_id'] or self.header.result_id != actual['result_id']
                     or self.header.run_status['converged'] is not actual['converged']
                     or any(Path(self.terminal['outputs'][role]) != out / name for role, name in (
                         ('result', 'results.h5'), ('metrics', 'metrics.json'), ('run', 'run.json')))):
                 raise ProtocolError(-32000, 'result.invalid', '计算结果或指标与终态记录不一致。')
             if record.get('physics') is not None:
+                grid = self.header.grid
+                shape = [len(grid['d' + axis]) for axis in grid['axis_order']]
+                if compact(record['grid_summary']['actual_shape']) != compact(shape):
+                    raise ProtocolError(-32000, 'result.invalid', '封存网格与计算结果不一致。')
                 evidence = solved_evidence(self.header, record['resolved'], record['physics'], actual['result_id'])
                 if (run['desktop_hx_v1']['prepared_sha256'] != record['physics']['evidence_sha256']
                         or run['desktop_hx_v1']['solved_sha256'] != evidence['overall']['evidence_sha256']
                         or run['desktop_hx_v1']['resources_sha256'] != evidence['resources_sha256']):
                     raise ProtocolError(-32000, 'result.invalid', '标定证据与执行记录不一致。')
                 actual.update(calibration_evidence=evidence, nu_only_applicability=False)
-                summary.setdefault('calibration_evidence', evidence)
-                summary['nu_only_applicability'] = False
-        if compact(summary) != compact(actual):
-            raise ProtocolError(-32000, 'result.invalid', '结果或指标摘要已改变。')
-
-    def matches(self, row, state, converged):
-        return (self.info is not None and self.row == row and state == self.state and converged == self.converged)
+        _check_summary(summary, actual, partial=True)
+        return actual
 
 
 class HistoryRead(HistoryStore):

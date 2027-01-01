@@ -1,6 +1,7 @@
 from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -123,6 +124,7 @@ def _execute(config, directory, *, checkpoint_interval_s, case_id, control, prog
         extra = {} if mid_solve_checkpoint else {'mid_solve_checkpoint': False}
         if getattr(context, 'runtime', None) is not None:
             extra['runtime_event'] = context.runtime
+            extra['output_digests'] = context.output_digests
         return _execute_locked(config, directory, checkpoint_interval_s, case_id, control, progress_cb,
                                pause_check, gui_provenance, saved_case, saved_state, resumed_from, evaluate, library,
                                **extra)
@@ -135,7 +137,7 @@ def _make_output(directory, *, new):
 
 def _execute_locked(config, directory, checkpoint_interval_s, case_id, control, progress_cb,
                     pause_check, gui_provenance, saved_case, saved_state, resumed_from, evaluate, library,
-                    *, mid_solve_checkpoint=True, runtime_event=None):
+                    *, mid_solve_checkpoint=True, runtime_event=None, output_digests=None):
     checkpoint_file = directory / 'checkpoint.h5'
     recorded_interval = checkpoint_interval_s if mid_solve_checkpoint else None
     record = dict(format='native_run_v1', run_id=str(uuid4()), case_id=case_id,
@@ -238,10 +240,18 @@ def _execute_locked(config, directory, checkpoint_interval_s, case_id, control, 
         with staged_files([directory / 'results.h5', directory / 'metrics.json']) as stage:
             save_result(result, stage / 'results.h5')
             save_metrics(performance, stage / 'metrics.json')
+            if output_digests is not None:
+                # Bind the child output before the files become visible in the run directory.
+                for role in ('result', 'metrics'):
+                    with (stage / RUN_FILES[role]).open('rb') as stream:
+                        output_digests[role + '_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
         if 'desktop_hx_v1' in record:
             record['desktop_hx_v1']['solved_sha256'] = result.metadata['execution_record']['desktop_hx_v1']
         publish_status('completed', result_id=result.result_id,
                        converged=bool(result.run_status['converged']))
+        if output_digests is not None:
+            with (directory / 'run.json').open('rb') as stream:
+                output_digests['run_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
         return case, result, performance
     except BaseException as error:
         if completed_result is not None and not (directory / 'results.h5').exists():
@@ -320,6 +330,8 @@ def _run_route(args, context, *, resume):
         summary = dict(converged=bool(result.run_status['converged']),
                        missing_metrics=[name for name in CORE_METRICS if performance.metrics[name].status != 'available'],
                        design=performance.qualification.get('design', {}).get('status', 'unverified'))
+        if getattr(context, 'runtime', None) is not None:
+            summary.update(context.output_digests)
         if emit:
             for message in result.metadata['diagnostics']['warnings_list']:
                 emit('warning', dict(code=None, message=message, details={}))

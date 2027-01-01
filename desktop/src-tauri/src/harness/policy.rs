@@ -149,14 +149,14 @@ impl Gate {
             })
             .map(|p| &p.card)
     }
-    pub fn consume(
-        &mut self,
+    pub fn validate(
+        &self,
         row: &Summary,
         generation: u32,
         hash: &str,
         token: &str,
         auto: bool,
-    ) -> Reply<ApprovedIntent> {
+    ) -> Reply<()> {
         let p = self.peek(row, generation).ok_or(DENIED)?;
         if token.is_empty()
             || p.proposal_hash != hash
@@ -165,6 +165,17 @@ impl Gate {
         {
             return Err(DENIED.into());
         }
+        Ok(())
+    }
+    pub fn consume(
+        &mut self,
+        row: &Summary,
+        generation: u32,
+        hash: &str,
+        token: &str,
+        auto: bool,
+    ) -> Reply<ApprovedIntent> {
+        self.validate(row, generation, hash, token, auto)?;
         let p = self.cases.remove(&row.id).ok_or(DENIED)?;
         Ok(ApprovedIntent {
             request: p.request,

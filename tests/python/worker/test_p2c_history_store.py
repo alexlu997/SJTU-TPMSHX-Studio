@@ -67,7 +67,7 @@ def _hx_request():
 
 
 @contextmanager
-def _hx_terminal(workspace, *, pause=False):
+def _hx_terminal(workspace, *, pause=False, legacy=False):
     """Run the child route and stop before the parent seals the submission."""
     from .test_desktop_hx_matrix import control
     from tm1.applications.recovery import full
@@ -89,7 +89,8 @@ def _hx_terminal(workspace, *, pause=False):
         request = _hx_request()
         job = jobs.get(store.submit(service, **request)['job']['job_id'])
         with ExitStack() as locks:
-            context = RouteContext(control(), lambda: pause, job.event, locks, runtime=job.runtime_update)
+            context = RouteContext(control(), lambda: pause, job.event, locks,
+                                   runtime=None if legacy else job.runtime_update)
             outcome = full(job.record['args'], context)
         assert outcome['state'] == ('paused' if pause else 'completed'), outcome
         publish(job.directory / 'terminal.json', outcome)
@@ -97,23 +98,33 @@ def _hx_terminal(workspace, *, pause=False):
         yield service, job, request
 
 
-def _assert_pending(workspace, jid):
+def _assert_pending(workspace, jid, *, result_bound=True):
     with closing(sqlite3.connect((workspace / 'v1/history.sqlite3').as_uri() + '?mode=ro', uri=True)) as db:
         row, = db.execute('''SELECT a.state, e.state, e.check_status, e.check_reason, e.row_version,
                                     length(a.result_sha256) FROM attempts a JOIN entries e USING(number)
                              JOIN pending_seals p ON p.job_id=a.job_id WHERE a.job_id=?''', (jid,))
         assert row[:4] == ('completed', 'completed', 'verifying', 'seal_pending')
-        assert row[5] == 64
+        assert row[5] == (64 if result_bound else None)
         return dict(job_id=jid, row_version=row[4])
+
+
+@contextmanager
+def _lock_file(path, share):
+    import ctypes
+    from tm1.applications.worker.history_store import _CreateFileW, _CloseHandle, _INVALID_HANDLE_VALUE
+
+    handle = _CreateFileW(str(path), 0x80000000, share, None, 3, 0, None)
+    assert handle not in (None, _INVALID_HANDLE_VALUE), ctypes.get_last_error()
+    try:
+        yield
+    finally:
+        assert _CloseHandle(handle)
 
 
 @pytest.mark.windows_only
 @pytest.mark.skipif(os.name != 'nt', reason='CreateFileW requires Windows')
 @pytest.mark.parametrize('share', [3, 0])
 def test_locked_history_retries_on_restart(tmp_path, share):
-    import ctypes
-    from tm1.applications.worker.history_store import _CreateFileW, _CloseHandle, _INVALID_HANDLE_VALUE
-
     sid = f'{uuid4()}-1'
     request = _hx_request()
     with desktop_worker(tmp_path, sid, hx=True) as (client, _):
@@ -121,9 +132,7 @@ def test_locked_history_retries_on_restart(tmp_path, share):
         jid = client.call('history.submit', request)['job']['job_id']
         path = tmp_path / 'v1/runs' / sid / 'jobs' / jid / 'history.json'
         initial = path.read_bytes()
-        handle = _CreateFileW(str(path), 0x80000000, share, None, 3, 0, None)
-        assert handle not in (None, _INVALID_HANDLE_VALUE), ctypes.get_last_error()
-        try:
+        with _lock_file(path, share):
             job = client.wait_state(jid, {'completed', 'failed', 'interrupted'})
             assert job['state'] == 'completed' and 'calibration_evidence' not in job
             assert 'ready_age_ms' not in job['runtime']
@@ -132,8 +141,6 @@ def test_locked_history_retries_on_restart(tmp_path, share):
                 assert client.response(client.send(op, key))['error']['data']['code'] == 'result.not_ready'
             assert 'error' in client.response(client.send('history.rebuild', {}))
             assert _assert_pending(tmp_path, jid) == key
-        finally:
-            assert _CloseHandle(handle)
         assert path.read_bytes() == initial
         client.call('sys.shutdown', {})
     with desktop_worker(tmp_path, f'{uuid4()}-2', hx=True) as (client, _):
@@ -154,6 +161,203 @@ def test_locked_history_retries_on_restart(tmp_path, share):
         assert client.call('history.open', key) == opened
         assert client.call('history.report_facts', key) == facts
         assert path.read_bytes() == sealed
+
+
+def _assert_unverified(store, key):
+    from tm1.applications.worker.report_facts import report_facts
+
+    row, = store.list_entries(visibility='visible')['items']
+    assert row['check_status'] == 'verifying' and row['check_reason'] == 'seal_pending'
+    assert row['Q']['value'] is None
+    with pytest.raises(ProtocolError) as err:
+        store.open_result(**key)
+    assert err.value.data['code'] == 'result.not_ready'
+    with pytest.raises(ProtocolError) as err:
+        report_facts(SimpleNamespace(history=store), **key)
+    assert err.value.data['code'] == 'result.not_ready'
+    with pytest.raises(ProtocolError) as err:
+        store.rebuild()
+    assert err.value.data['code'] == 'history.invalid'
+
+
+@pytest.mark.parametrize('legacy,field', [(False, 'Q'), (True, 'Q'), (True, 'qualification')])
+def test_first_settlement_rejects_changed_metrics(tmp_path, legacy, field):
+    with _hx_terminal(tmp_path, legacy=legacy) as (service, job, _):
+        build = service.history.build_fingerprint
+        terminal = json.loads((job.directory / 'terminal.json').read_bytes())
+        for role in ('metrics', 'result', 'run'):
+            path = Path(job.values['outputs'][role])
+            expected = None if legacy else hashlib.sha256(path.read_bytes()).hexdigest()
+            assert terminal['summary'].get(role + '_sha256') == expected
+        metrics = Path(job.values['outputs']['metrics'])
+        record = json.loads(metrics.read_bytes())
+        if field == 'Q':
+            record['metrics']['Q']['value'] += 12345
+        else:
+            record['qualification']['design']['requirements']['physical'] = False
+        publish(metrics, record)
+    with closing(HistoryStore(tmp_path, f'{uuid4()}-2', build, hx=True)) as store:
+        _assert_unverified(store, _assert_pending(tmp_path, job.job_id))
+
+
+@pytest.mark.windows_only
+@pytest.mark.skipif(os.name != 'nt', reason='CreateFileW requires Windows')
+@pytest.mark.parametrize('member', ['metrics', 'result', 'run'])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_double_lock_preserves_evidence_and_fills_gaps(tmp_path, member, legacy):
+    with _hx_terminal(tmp_path, legacy=legacy) as (service, job, _):
+        build = service.history.build_fingerprint
+        hist = job.directory / 'history.json'
+        outputs = {k: Path(v) for k, v in job.values['outputs'].items()}
+        q = json.loads(outputs['metrics'].read_bytes())['metrics']['Q']['value']
+    with _lock_file(hist, 3):
+        with _lock_file(outputs[member], 0), closing(HistoryStore(tmp_path, f'{uuid4()}-2', build, hx=True)) as store:
+            key = _assert_pending(tmp_path, job.job_id, result_bound=not (legacy and member == 'result'))
+            pending = store._db().execute('SELECT summary_json FROM pending_seals').fetchone()[0]
+        # Test the child binding or a digest that the old worker could read under the lock.
+        changed = outputs[member if not legacy else ('result' if member == 'metrics' else 'metrics')]
+        original = changed.read_bytes()
+        changed.write_bytes(original + b' ')
+    with closing(HistoryStore(tmp_path, f'{uuid4()}-3', build, hx=True)) as store:
+        _assert_unverified(store, key)
+        assert store._db().execute('SELECT summary_json FROM pending_seals').fetchone()[0] == pending
+        assert 'terminal_summary' not in json.loads(hist.read_bytes())
+    changed.write_bytes(original)
+    with desktop_worker(tmp_path, f'{uuid4()}-4', hx=True, engine_commit='a' * 40) as (client, _):
+        client.call('protocol.hello', HELLO)
+        opened = client.call('history.open', key)
+        facts = client.call('history.report_facts', key)
+        assert opened['item']['state'] == 'completed' and opened['item']['check_status'] == 'ok'
+        assert opened['item']['Q']['value'] == facts['metrics']['Q']['value'] == q
+        summary = json.loads(hist.read_bytes())['terminal_summary']
+        for name in ('metrics_sha256', 'result_sha256', 'result_id'):
+            assert summary[name] == opened[name] == facts[name]
+        assert client.call('history.rebuild', {}) == dict(entries=1, attempts=1, skipped=0)
+        assert client.call('history.open', key) == opened
+        assert client.call('history.report_facts', key) == facts
+
+
+@pytest.mark.windows_only
+@pytest.mark.skipif(os.name != 'nt', reason='CreateFileW requires Windows')
+def test_retry_keeps_new_digest_while_history_is_still_locked(tmp_path):
+    with _hx_terminal(tmp_path, legacy=True) as (service, job, _):
+        store = service.history
+        hist = job.directory / 'history.json'
+        metrics = Path(job.values['outputs']['metrics'])
+        before = metrics.read_bytes()
+        with _lock_file(hist, 3):
+            with _lock_file(metrics, 0):
+                store.on_job_settled(job)
+            key = _assert_pending(tmp_path, job.job_id)
+            store.retry_pending_seals()
+            pending = json.loads(store._db().execute('SELECT summary_json FROM pending_seals').fetchone()[0])
+            assert pending['metrics_sha256'] == hashlib.sha256(before).hexdigest()
+            metrics.write_bytes(before + b' ')
+        _assert_unverified(store, key)
+        metrics.write_bytes(before)
+        assert store.open_result(**key)['metrics_sha256'] == pending['metrics_sha256']
+
+
+@pytest.mark.windows_only
+@pytest.mark.skipif(os.name != 'nt', reason='CreateFileW requires Windows')
+def test_pending_seal_rejects_changed_hx_shape(tmp_path):
+    with _hx_terminal(tmp_path) as (service, job, _):
+        hist = job.directory / 'history.json'
+        with _lock_file(hist, 0):
+            service.history.on_job_settled(job)
+        key = _assert_pending(tmp_path, job.job_id)
+        record = json.loads(hist.read_bytes())
+        record['grid_summary']['actual_shape'] = [991, 999]
+        publish(hist, record)
+        _assert_unverified(service.history, key)
+        assert json.loads(hist.read_bytes()) == record
+
+
+def test_rebuild_compares_seal_and_index_with_fields(tmp_path):
+    with _hx_terminal(tmp_path) as (service, job, _):
+        store = service.history
+        store.on_job_settled(job)
+        path = job.directory / 'history.json'
+        original = path.read_bytes()
+        seal = json.loads(original)['terminal_summary']
+        db = store._db()
+        row = db.execute('SELECT * FROM entries').fetchone()
+        for name, value in dict(q_value=seal['q_value'] + 12345, q_unit='W', q_status='missing',
+                                converged=not seal['converged'], physical='changed', applicability='changed',
+                                design='changed', nu_only_applicability=True).items():
+            changed = json.loads(original)
+            changed['terminal_summary'][name] = value
+            publish(path, changed)
+            with pytest.raises(ProtocolError) as err:
+                store.rebuild()
+            assert err.value.data['code'] == 'history.invalid'
+            assert db.execute('SELECT * FROM entries').fetchone() == row
+            path.write_bytes(original)
+            if name == 'nu_only_applicability':
+                continue
+            column = name + '_status' if name in ('physical', 'applicability', 'design') else name
+            db.execute(f'UPDATE entries SET {column}=?', (value,))
+            with pytest.raises(ProtocolError):
+                store.rebuild()
+            assert db.execute(f'SELECT {column} FROM entries').fetchone()[0] == value
+            db.execute(f'UPDATE entries SET {column}=?', (row[column],))
+        changed = json.loads(original)
+        changed['grid_summary']['actual_shape'] = [991, 999]
+        publish(path, changed)
+        db.execute('UPDATE entries SET actual_shape_json=?', (compact([991, 999]),))
+        with pytest.raises(ProtocolError):
+            store.rebuild()
+        assert not list(store.v1_dir.glob('history.sqlite3.backup-*'))
+
+
+def test_rebuild_recomputes_even_if_all_saved_q_values_agree(tmp_path):
+    with _hx_terminal(tmp_path) as (service, job, _):
+        store = service.history
+        store.on_job_settled(job)
+        path = job.directory / 'history.json'
+        child = job.directory / 'terminal.json'
+        metrics = Path(job.values['outputs']['metrics'])
+        record = json.loads(path.read_bytes())
+        outcome = json.loads(child.read_bytes())
+        changed = json.loads(metrics.read_bytes())
+        changed['metrics']['Q']['value'] += 12345
+        publish(metrics, changed)
+        stamp = hashlib.sha256(metrics.read_bytes()).hexdigest()
+        outcome['summary']['metrics_sha256'] = stamp
+        publish(child, outcome)
+        record['terminal_summary']['metrics_sha256'] = stamp
+        record['terminal_summary']['q_value'] += 12345
+        publish(path, record)
+        store._db().execute('UPDATE entries SET q_value=q_value+12345')
+        with pytest.raises(ProtocolError) as err:
+            store.rebuild()
+        assert err.value.data['code'] == 'history.invalid'
+        assert not list(store.v1_dir.glob('history.sqlite3.backup-*'))
+
+
+@pytest.mark.parametrize('first', ['open', 'report_facts'])
+def test_old_completed_index_repairs_missing_seal_on_first_access(tmp_path, first):
+    with _hx_terminal(tmp_path, legacy=True) as (service, job, _):
+        hist = job.directory / 'history.json'
+        original = hist.read_bytes()
+        store = service.history
+        store.on_job_settled(job)
+        # Restore the v0.5.0 state after a failed replacement, including the original index.
+        hist.write_bytes(original)
+        store._db().execute('DROP TABLE pending_seals')
+        state, status, version = store._db().execute('SELECT state, check_status, row_version FROM entries').fetchone()
+        assert (state, status) == ('completed', 'ok')
+        key = dict(job_id=job.job_id, row_version=version)
+    with desktop_worker(tmp_path, f'{uuid4()}-2', hx=True, engine_commit='a' * 40) as (client, _):
+        client.call('protocol.hello', HELLO)
+        row, = client.call('history.list', dict(visibility='visible'))['items']
+        assert row['check_status'] == 'verifying'
+        assert client.call('history.' + first, key)['result_id']
+        opened = client.call('history.open', key)
+        facts = client.call('history.report_facts', key)
+        assert opened['item']['check_status'] == 'ok'
+        assert opened['item']['Q']['value'] == facts['metrics']['Q']['value']
+        assert json.loads(hist.read_bytes())['terminal_summary']['metrics_sha256'] == facts['metrics_sha256']
 
 
 @pytest.mark.parametrize('keep_index', [True, False])

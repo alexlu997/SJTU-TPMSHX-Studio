@@ -870,6 +870,12 @@ fn deferred_resume_approval_retries_once_and_rejects_replay() {
     let offer = gate.offer(&row, 7, card.clone()).unwrap();
     let token = offer["token"].as_str().unwrap();
     let hash = &card.proposal_hash;
+    for ready in [false, true] {
+        assert_eq!(
+            consume_approval(&mut gate, &row, 7, hash, "wrong", ready).err(),
+            Some(policy::DENIED.into())
+        );
+    }
     let deferred = consume_approval(&mut gate, &row, 7, hash, token, false)
         .err()
         .unwrap();
@@ -895,6 +901,15 @@ fn deferred_resume_approval_retries_once_and_rejects_replay() {
             .err()
             .unwrap();
         assert_eq!(err, policy::DENIED);
+    }
+    let offer = gate.offer(&row, 7, card.clone()).unwrap();
+    let token = offer["token"].as_str().unwrap();
+    gate.invalidate(&row.id);
+    for ready in [false, true] {
+        assert_eq!(
+            consume_approval(&mut gate, &row, 7, hash, token, ready).err(),
+            Some(policy::DENIED.into())
+        );
     }
 }
 

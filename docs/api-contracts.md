@@ -51,6 +51,9 @@ persisted job. Poll by `job_id` or `request_id`. Follow the session cursor for
 Select `legacy` or `desktop_hx_v1` to match the input configuration.
 Preview a bundle before you write it. Only a sealed `phase_v2` bundle can
 start a build. Use `csv_v1` for a continuous study archive.
+For `phase_v2`, set each value in `sample.counts` to at least 3 if the cell
+size varies. A constant cell size permits 2 points per axis. Both `dry_run`
+and submission check the selected field for QC and bundle export.
 
 Use the same `design` for `tm1_study_load_design` and the `source.design` of
 `tm1_lattice_qc` and `tm1_export_ntop_bundle`. Supply `study`, `index` and
@@ -108,6 +111,12 @@ The host starts the Worker with `--desktop-physics hx-v1`. Check `connect.hello`
 canonical case from the host, including `flags.desktop_hx_v1`, `df_mode="experimental"`,
 `extrap.allow=true` and `sco2_nu`. Discard responses from a different generation or draft
 revision. Use `preview.grid.actual_shape` for the cell counts.
+
+While a result has `check_status="verifying"` and `check_reason="seal_pending"`,
+wait for the output files to become available. Retry `history.open` or
+`history.report_facts` to verify the result. These calls also recover a missing
+seal from an earlier Worker. A conflict between the saved results, metrics,
+summary or index stops `history.rebuild` and preserves the existing index.
 
 `CalibrationEvidence/v1` identifies the stage as `prepared`, `screening` or `solved`.
 Only a measured overall status with both measured matches, two nonempty campaign record

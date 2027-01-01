@@ -546,7 +546,7 @@ class Service:
             prepared = self.history.prepare_settlement(job_id)
             if prepared:
                 self.settlements[job_id] = prepared
-                future = self.reads.io.submit(prepared.verify)
+                future = self.reads.io.submit(prepared.capture)
                 future.add_done_callback(lambda f: self.incoming.put(('archive_done', (job_id, f))))
                 return
         self._settle(job_id)

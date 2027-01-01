@@ -356,25 +356,7 @@ pub(crate) fn reclaim_stream_intents_in(intents_dir: &Path) {
         let entry_path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str
-            .strip_prefix('.')
-            .and_then(|s| s.strip_suffix(".part"))
-            .is_some_and(crate::study::id)
-        {
-            if let Ok(file) = OpenOptions::new()
-                .access_mode(FILE_GENERIC_READ | DELETE)
-                .share_mode(0)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&entry_path)
-            {
-                if file.metadata().is_ok_and(|m| {
-                    m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                }) {
-                    discard_temp(&file);
-                }
-            }
-            continue;
-        }
+        // Only a published intent can identify a file for recovery.
         let Some(stem) = name_str
             .strip_suffix(".json")
             .filter(|id| crate::study::id(id))
@@ -898,6 +880,8 @@ mod paraview_tests {
                 .path();
             let mut intent: StreamIntent =
                 serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+            let part = intents.join(format!(".{}.part", uuid().unwrap()));
+            fs::write(&part, b"external marker").unwrap();
             let tmp = out.join(&intent.tmp_name);
             let file = if mode == "after_rename" { &dst } else { &tmp };
             let len = if mode == "after_chunk" {
@@ -929,7 +913,9 @@ mod paraview_tests {
                 File::create_new(&tmp).unwrap();
             }
             reclaim_stream_intents_in(&intents);
-            assert!(fs::read_dir(&intents).unwrap().next().is_none());
+            assert_eq!(fs::read(&part).unwrap(), b"external marker");
+            assert_eq!(fs::read_dir(&intents).unwrap().count(), 1);
+            assert!(!journal.exists());
             assert_eq!(fs::read(&neighbor).unwrap(), b"unrelated");
             assert_eq!(dst.exists(), mode == "after_rename");
             match mode {
