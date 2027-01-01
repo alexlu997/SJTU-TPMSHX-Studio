@@ -2,12 +2,58 @@
 import copy
 import hashlib
 import json
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 from .client import HELLO, ROOT
-from .test_p2c_history_store import desktop_worker
+from .test_p2c_history_store import _hx_terminal, desktop_worker
+from tm1.applications.protocol.framing import ProtocolError
+from tm1.applications.worker.job_store import publish
+from tm1.applications.worker.report_facts import report_facts
+
+
+@pytest.mark.parametrize('change', ['pressure', 'missing', 'index', 'child', 'partial', 'both'])
+def test_readers_require_independent_metrics_digest(tmp_path, change):
+    with _hx_terminal(tmp_path) as (service, job, _):
+        store = service.history
+        store.on_job_settled(job)
+        seal = job.directory / 'history.json'
+        child = job.directory / 'terminal.json'
+        metrics = Path(job.values['outputs']['metrics'])
+        db = store._db()
+        key = dict(job_id=job.job_id, row_version=db.execute('SELECT row_version FROM entries').fetchone()[0])
+        stamp = hashlib.sha256(metrics.read_bytes()).hexdigest()
+        assert db.execute('SELECT metrics_sha256 FROM attempts').fetchone()[0] == stamp
+        assert report_facts(service, **key)['metrics_sha256'] == stamp
+        if change == 'index':
+            db.execute('UPDATE attempts SET metrics_sha256=?', ('0' * 64,))
+        if change in ('pressure', 'both', 'missing'):
+            record = json.loads(seal.read_bytes())
+            if change == 'missing':
+                del record['terminal_summary']['metrics_sha256']
+            else:
+                saved = json.loads(metrics.read_bytes())
+                saved['metrics']['dP_A']['value'] += 12345
+                publish(metrics, saved)
+                record['terminal_summary']['metrics_sha256'] = hashlib.sha256(metrics.read_bytes()).hexdigest()
+            publish(seal, record)
+        if change in ('child', 'partial', 'both'):
+            terminal = json.loads(child.read_bytes())
+            if change == 'partial':
+                del terminal['summary']['run_sha256']
+            else:
+                terminal['summary']['metrics_sha256'] = '0' * 64 if change == 'child' else hashlib.sha256(metrics.read_bytes()).hexdigest()
+            publish(child, terminal)
+        before = db.execute('SELECT * FROM attempts').fetchone()
+        for read in (lambda: store.open_result(**key), lambda: report_facts(service, **key), store.rebuild,
+                     lambda: report_facts(service, **key)):
+            with pytest.raises(ProtocolError):
+                read()
+        assert db.execute('SELECT * FROM attempts').fetchone() == before
+        assert store.authorized_snapshot(job.job_id) is None
+        assert not list(store.v1_dir.glob('history.sqlite3.backup-*'))
 
 
 @pytest.mark.parametrize('index,gas', [(0, False), (1, False), (2, False), (0, True)])

@@ -39,7 +39,7 @@ function Inlets({row}:{row:Entry}){
 function Summary({row}:{row:Entry}){
   const {eligibility:s,converged,Q}=row
   const {ok:good,notice}=displayGate(row.nu_only_applicability,converged,s.physical==='passed',
-    s.applicability==='failed'?false:s.applicability==='passed'?true:null,s.design)
+    s.applicability==='failed'?false:s.applicability==='passed'?true:null,s.design??'unverified')
   return <>
     <span className="run-title"><b>#{row.number}</b><strong>{row.label}</strong></span>
     <small>{row.topology} · {fluidNames[row.fluid_A]}–{fluidNames[row.fluid_B]}</small>
@@ -47,12 +47,12 @@ function Summary({row}:{row:Entry}){
     <small data-testid="history-physics">{row.physics_label||'口径未核实'}{row.read_only&&' · 只读'}</small>
     {row.calibration_summary&&<small title={row.calibration_summary.evidence_sha256}>{summaryLabel(row.calibration_summary)}</small>}
     <Inlets row={row}/>
-    {row.state==='completed'?<>
+    {row.check_status==='verifying'?<span className="caution">待核验</span>:row.state==='completed'?<>
       <span className="quantity" data-q={Q.value} title={Q.value==null?undefined:Q.value+' '+Q.unit}>Q {heat(Q.value)} {Q.unit}</span>
       <span className="run-badges">
         <small className={converged?'ok':'caution'}>{converged==null?'未核实':converged?'已收敛':'未收敛'}</small>
         <small title={notice} className={good?'ok':'caution'}>{good?'资格通过':s.applicability==='failed'?'适用范围未通过':
-          s.design==='eligible'?'未核实':qualification(s.design)}</small>
+          s.design==='eligible'?'未核实':qualification(s.design??'unverified')}</small>
       </span>
     </>:<span>{states[row.state]??'暂无结果'}</span>}
   </>

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from time import monotonic_ns, perf_counter
 from uuid import uuid4
@@ -149,7 +150,11 @@ def _execute_locked(config, directory, checkpoint_interval_s, case_id, control, 
 
     def publish_status(state, **changes):
         record.update(state=state, updated_utc=datetime.now(timezone.utc).isoformat(), **changes)
-        write_text(directory / 'run.json', json.dumps(record_value(record), ensure_ascii=False, allow_nan=False, indent=2) + '\n')
+        text = json.dumps(record_value(record), ensure_ascii=False, allow_nan=False, indent=2) + '\n'
+        if state == 'completed' and output_digests is not None:
+            # Match the UTF-8 text stream and its native newline translation before publication.
+            output_digests['run_sha256'] = hashlib.sha256(text.replace('\n', os.linesep).encode('utf-8')).hexdigest()
+        write_text(directory / 'run.json', text)
 
     next_save = 0.
     completed_result = None
@@ -249,9 +254,6 @@ def _execute_locked(config, directory, checkpoint_interval_s, case_id, control, 
             record['desktop_hx_v1']['solved_sha256'] = result.metadata['execution_record']['desktop_hx_v1']
         publish_status('completed', result_id=result.result_id,
                        converged=bool(result.run_status['converged']))
-        if output_digests is not None:
-            with (directory / 'run.json').open('rb') as stream:
-                output_digests['run_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
         return case, result, performance
     except BaseException as error:
         if completed_result is not None and not (directory / 'results.h5').exists():

@@ -1,15 +1,32 @@
 import {fileURLToPath} from 'node:url'
 import {after,test} from 'node:test'
 import assert from 'node:assert/strict'
+import {createElement} from 'react'
+import {renderToStaticMarkup} from 'react-dom/server'
 import {createServer} from 'vite'
 import templates from '../fixtures/templates.json' with {type:'json'}
 
 const root=fileURLToPath(new URL('../',import.meta.url))
-const server=await createServer({root,configFile:false,server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
+const server=await createServer({root,configFile:false,esbuild:{jsx:'automatic'},server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}})
 after(()=>server.close())
 const {appendPage,empty,sameEntry,historySource,submissionSource}=await server.ssrLoadModule('/frontend/workbench/historyState.ts')
 const row=(n,v=1)=>({number:n,row_version:v,root_job_id:'root'+n,job_id:'job'+n+'-'+v,label:'算例 '+n})
 const head={...empty,items:[row(32),row(31)],total:32,next_cursor:'visible:31',index_revision:9,other:2}
+
+test('show verification status and hide stale heat duty and qualification until the seal is ready',async t=>{
+  globalThis.window=new EventTarget()
+  t.after(()=>{delete globalThis.window})
+  const {HistoryRail}=await server.ssrLoadModule('/frontend/workbench/HistoryRail.tsx')
+  const render=(check_status,value)=>{
+    const item={...row(1),state:'completed',check_status,Q:{value,unit:'W/m'},converged:true,
+      eligibility:{physical:'passed',applicability:'passed',design:'eligible'}}
+    return renderToStaticMarkup(createElement(HistoryRail,{state:{list:{...empty,total:1,items:[item]}}}))
+  }
+  const pending=render('verifying',17370.49)
+  assert.match(pending,/待核验/)
+  assert.doesNotMatch(pending,/17370|data-q=|资格通过|已收敛/)
+  assert.match(render('ok',5025.49),/data-q="5025.49"/)
+})
 
 test('deduplicate attempts by logical root, select a specific job and version',()=>{
   const page=appendPage(head,{items:[row(30),row(31,2)],index_revision:9,next_cursor:'visible:30'},head.next_cursor)

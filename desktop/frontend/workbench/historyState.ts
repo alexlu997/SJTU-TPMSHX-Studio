@@ -4,10 +4,12 @@ export type Visibility = 'visible' | 'hidden'
 export type Entry = {
   physics_label?:string;read_only?:boolean;calibration_summary?:import('../calibration').Overall|null;legacy_co2?:import('../calibration').LegacyCO2
   number:number; root_job_id:string; job_id:string; row_version:number; hidden:boolean; state:string
+  check_status?:string
   label:string; dimension:2|3; topology:Topology; actual_shape:number[]; same_build:boolean
   fluid_A:Case['fluid_A']['type']; fluid_B:Case['fluid_B']['type']
   inlet_summary?:Record<'A'|'B',{T_in_K:number;u_mps:number;control:'velocity'|'mass';mass_flow_kg_s:number|null}>|null
-  Q:Metric; nu_only_applicability:boolean; converged:boolean|null; eligibility:{physical:string;applicability:string;design:string}
+  Q:Metric|{value:null;unit:null;status:null}; nu_only_applicability:boolean; converged:boolean|null
+  eligibility:{physical:string|null;applicability:string|null;design:string|null}
 }
 export type Page = {items:Entry[];total:number;index_revision:number;next_cursor:string|null}
 export type Listing = Page & {visibility:Visibility;other:number}

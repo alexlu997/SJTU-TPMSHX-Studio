@@ -112,11 +112,13 @@ canonical case from the host, including `flags.desktop_hx_v1`, `df_mode="experim
 `extrap.allow=true` and `sco2_nu`. Discard responses from a different generation or draft
 revision. Use `preview.grid.actual_shape` for the cell counts.
 
-While a result has `check_status="verifying"` and `check_reason="seal_pending"`,
-wait for the output files to become available. Retry `history.open` or
-`history.report_facts` to verify the result. These calls also recover a missing
-seal from an earlier Worker. A conflict between the saved results, metrics,
-summary or index stops `history.rebuild` and preserves the existing index.
+While `check_status="verifying"`, `history.list` returns null for convergence
+and each field in `Q` and `eligibility`. For `check_reason="seal_pending"`,
+retry `history.open` or `history.report_facts` when the files become available.
+These calls also verify and seal records from an earlier Worker. For
+`check_reason="terminal_unreadable"`, restart the Worker after the lock clears.
+A conflict between the saved results, metrics, summary or index stops
+`history.rebuild` and preserves the existing index.
 
 `CalibrationEvidence/v1` identifies the stage as `prepared`, `screening` or `solved`.
 Only a measured overall status with both measured matches, two nonempty campaign record

@@ -103,7 +103,7 @@ def _flip_tail(path):
     assert (path.stat().st_size, path.stat().st_mtime_ns) == (st.st_size, st.st_mtime_ns)
 
 
-@pytest.mark.parametrize("trigger", ["rejected_open", "report_facts", "set_hidden", "rebuild"])
+@pytest.mark.parametrize("trigger", ["rejected_open", "report_facts", "set_hidden", "rebuild", "invalid_rebuild"])
 def test_revocation_before_first_open_blocks_live_exports(tmp_path, trigger):
     with desktop_worker(tmp_path, f"{uuid4()}-1") as (client, exchange):
         client.call("protocol.hello", HELLO)
@@ -119,7 +119,7 @@ def test_revocation_before_first_open_blocks_live_exports(tmp_path, trigger):
         live = client.call(block, dict(job_id=jid))
         assert client.call("result.release_block", dict(resource_id=live["resource_id"]))["released"]
         source = dict(job_id=jid, expected_result_id=live["result_id"])
-        tampered = trigger in ("report_facts", "rebuild")
+        tampered = trigger in ("report_facts", "invalid_rebuild")
         if tampered:
             _flip_tail(path)
         if trigger == "rejected_open":
@@ -132,6 +132,10 @@ def test_revocation_before_first_open_blocks_live_exports(tmp_path, trigger):
             hidden = client.call("history.set_hidden", dict(key, hidden=True))
             assert hidden["item"]["hidden"]
             key["row_version"] = hidden["row_version"]
+        elif trigger == "invalid_rebuild":
+            request = client.send("history.rebuild", {})
+            assert client.response(request)["error"]["data"]["code"] == "history.invalid"
+            assert client.call("history.list", dict(visibility="visible"))["items"] == [item]
         else:
             assert client.call("history.rebuild", {})["attempts"] == 1
             item, = client.call("history.list", dict(visibility="visible"))["items"]

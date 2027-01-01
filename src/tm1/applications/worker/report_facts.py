@@ -7,7 +7,7 @@ import re
 from tm1.applications.protocol.framing import ProtocolError
 from .history_store import (
     _digest, _pin_members, inlet_summary, _read_bounded_json, _require_pos_int, _require_uuid,
-    open_verified_archive_outputs, solved_evidence,
+    _result_warnings, open_verified_archive_outputs, solved_evidence,
 )
 
 
@@ -115,7 +115,7 @@ def report_facts(service, *, job_id, row_version, expected_result_id=None, expec
     entry = db.execute('SELECT * FROM entries WHERE number=?', (attempt['number'],)).fetchone()
     if not entry or entry['row_version'] != version or entry['current_job_id'] != jid:
         raise ProtocolError(-32000, 'history.conflict', '历史记录已变更。')
-    if entry['check_reason'] == 'seal_pending':
+    if entry['check_status'] == 'verifying':
         raise ProtocolError(-32000, 'result.not_ready', '历史封存待核验，请稍后重试。')
     if attempt['state'] != 'completed' or entry['state'] != 'completed':
         raise ProtocolError(-32000, 'result.not_ready', '计算尚未完成。')
@@ -129,20 +129,18 @@ def report_facts(service, *, job_id, row_version, expected_result_id=None, expec
             _pin_members(pins, store.root, store._root_final_path, folder, ('history.json',))
             rec = _read_bounded_json(store.root, folder/'history.json')
             config, resolved, _, _ = store._verify_record_binding(db, entry, attempt, rec, jid=jid)
-            terminal = rec['terminal_summary']
+            terminal = store._archive_summary(attempt, rec)
             _require(config['geometry']['tpms'] == entry['topology'])
             _require(all(config['fluid_'+side]['type'] == entry['fluid_'+side.lower()] for side in 'AB'))
-            _require(terminal['state'] == 'completed' and all(
-                terminal[k] == attempt[k] for k in ('result_id', 'case_id', 'result_sha256')))
             arc = dict(root=store.root, root_final_path=store._root_final_path, session_id=sid, request_id=rid,
-                       result_sha256=attempt['result_sha256'], metrics_sha256=terminal['metrics_sha256'],
+                       result_sha256=attempt['result_sha256'], metrics_sha256=attempt['metrics_sha256'],
                        revoke=lambda: store.revoke_authorization(jid))
-            _require(all(re.fullmatch('[a-f0-9]{64}', arc[k]) for k in ('result_sha256', 'metrics_sha256')))
             with open_verified_archive_outputs(dict(job_id=jid, _archive=arc)) as (result, metrics):
                 header = load_result_header(result, include_model_parameters=False)
+                _require(terminal.get('warnings') == _result_warnings(header))
                 perf = load_metrics(metrics)
                 item = store._entry_summary(entry, qualification=perf.qualification, inlets=inlet_summary(config, resolved))
-                facts = _facts(item, config, resolved, attempt, header, perf, terminal['metrics_sha256'])
+                facts = _facts(item, config, resolved, attempt, header, perf, attempt['metrics_sha256'])
                 if config['flags'].get('desktop_hx_v1'):
                     record = solved_evidence(header, resolved, rec['physics'], attempt['result_id'])
                     _require(record == terminal.get('calibration_evidence'))
