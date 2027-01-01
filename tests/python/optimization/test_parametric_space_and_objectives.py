@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from tm1.applications.optimization import parametric_objectives as po, parametric_space as ps
+from tm1.applications.optimization.pareto_metrics import compute_hypervolume
 from tm1.data_types.compute_config import (
     ComputeConfig, ExtrapPolicy, FeatureFlags, FluidConfig, GeometryConfig, PartialBCConfig, SolverConfig,
 )
@@ -21,6 +22,27 @@ _PARTIAL_SHANGHAI_TPL = {
     'side_B': {'dir': 3, 'in_ctr_frac': 154.0 / 182.0, 'out_ctr_frac': 28.0 / 182.0,
                'in_w_frac': 42.0 / 182.0, 'out_w_frac': 42.0 / 182.0},
 }
+
+@pytest.mark.parametrize('points', [[1., 2.], [[1, 2, 3], [4, 5, 6]], np.empty((0, 3)), np.ones((1, 1, 2))])
+def test_hypervolume_rejects_non_pair_matrices(points):
+    with pytest.raises(ValueError, match='Y_obj'):
+        compute_hypervolume(points, [0, 0])
+
+
+@pytest.mark.parametrize('mask', [True, [True], [True, False, True], [[True], [False]]])
+def test_hypervolume_rejects_misaligned_mask(mask):
+    with pytest.raises(ValueError, match='feasible_mask'):
+        compute_hypervolume([[1, 1], [5, 6]], [0, 0], feasible_mask=mask)
+
+
+def test_hypervolume_empty_and_masked_inputs():
+    assert compute_hypervolume([], [0, 0], feasible_mask=[]) == 0.
+    assert compute_hypervolume(np.empty((0, 2)), [0, 0]) == 0.
+    with pytest.raises(ValueError, match='feasible_mask'):
+        compute_hypervolume([], [0, 0], feasible_mask=[True])
+    assert compute_hypervolume([[1, 1], [5, 6]], [0, 0], feasible_mask=[True, False]) == 1.
+    assert compute_hypervolume([[2, 3], [3, 2]], [0, 0]) == 8.
+
 
 def _full_bc(direction: int, span: float, Lz_m: float) -> PartialBCConfig:
     return PartialBCConfig(

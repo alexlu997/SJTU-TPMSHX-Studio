@@ -18,7 +18,10 @@ def error_reply(request_id, number, data):
                 error=dict(code=number, message=data['message'], data=data))
 
 def _finite(value):
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError('JSON number must be finite') from exc
     if not math.isfinite(number):
         raise ValueError('JSON number must be finite')
     return number
@@ -31,7 +34,15 @@ def decode_json(payload):
     return json.loads(payload.decode('utf-8'), parse_constant=_finite, parse_float=_finite,
                       parse_int=_integer)
 
+def _check_numbers(value):
+    if isinstance(value, (int, float)):
+        _finite(value)
+    elif isinstance(value, (dict, list, tuple)):
+        for item in value.values() if isinstance(value, dict) else value:
+            _check_numbers(item)
+
 def json_bytes(message):
+    _check_numbers(message)
     return json.dumps(message, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode(
         'utf-8', 'backslashreplace')
 

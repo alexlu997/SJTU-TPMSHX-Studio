@@ -1,7 +1,9 @@
 from collections.abc import Mapping
 import math, os, sys
 import numpy as np
-from tm1.data_types.compute_config import validate_enthalpy_algorithm, validate_simple_velocity_relaxation
+from tm1.data_types.compute_config import (
+    validate_enthalpy_algorithm, validate_positive_solver_controls, validate_simple_velocity_relaxation,
+)
 from tm1.run_control.run_environment import require_f2_mode, run_environment
 from .._native_values import _normalize_float64 as array, bounded_index, count, geometry_topology, real_scalar
 from ..preparation_host import validate_saved_resources
@@ -108,6 +110,7 @@ def _uses_coupled_model_h(cfg, options):
     return not true_h
 
 def run_controls(options, cfg):
+    validate_positive_solver_controls(cfg)
     prepared = cfg['prepared']
     if (v := prepared['max_outer']) is not None: options['max_outer_ltne'] = _iteration_count(v)
     if (v := cfg.get('max_iter_simple')) is not None: options['max_iter_simple'] = _iteration_count(v)

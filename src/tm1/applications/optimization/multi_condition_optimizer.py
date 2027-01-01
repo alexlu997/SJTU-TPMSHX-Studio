@@ -12,7 +12,7 @@ from scipy.stats import qmc
 
 from tm1.applications.optimization import field_smoothness as gradients
 from tm1.applications.optimization.mass_design import (
-    constraint_keys, mass_lower_bound, mass_observation, model_observation, validate_mass_requirements,
+    _LIMIT_METRICS, constraint_keys, mass_lower_bound, mass_observation, model_observation, validate_mass_requirements,
 )
 from tm1.applications.optimization.multi_condition import (
     DEFAULT_MAX_LOW_RE_HEAT_SHARE, condition_worker_count, evaluate_compact_condition_batch,
@@ -46,6 +46,14 @@ def _pareto_mask_max(Y: np.ndarray, *, valid=None) -> np.ndarray:
         v = Y[idx]
         mask[idx[(np.all(v[:, None, :] >= v[None, :, :], axis=2) & np.any(v[:, None, :] > v[None, :, :], axis=2)).any(axis=0)]] = False
     return mask
+
+
+def _continuous_front(rows, values, *, constrained):
+    valid = np.all(values[:, 1:] <= 0, axis=1) if constrained else None
+    mask = _pareto_mask_max(values[:, :1] if constrained else values, valid=valid)
+    indices = [r['index'] for r, keep in zip(rows, mask, strict=True) if keep]
+    return indices, int(np.count_nonzero(valid)) if constrained else len(rows)
+
 
 def _domain(cfg):
     g = cfg.geometry
@@ -152,6 +160,7 @@ def check_gradient_budget(spec, q):
 
 
 def _propose_bo(X, Y, lower, upper, ref_point, *, method, q_batch, seed, on_stage=None, gradient=None):
+    from .bo_failure_model import _torch_seed
     import torch
     from botorch.acquisition.multi_objective.logei import qLogNoisyExpectedHypervolumeImprovement
     from botorch.acquisition.multi_objective.parego import qLogNParEGO
@@ -166,8 +175,7 @@ def _propose_bo(X, Y, lower, upper, ref_point, *, method, q_batch, seed, on_stag
     train_X = torch.as_tensor((X[:, active] - lower[active]) / (upper[active] - lower[active]), dtype=torch.float64, device='cpu')
     train_Y = torch.as_tensor(Y, dtype=torch.float64, device='cpu')
     bounds = torch.stack((torch.zeros(int(active.sum()), dtype=torch.float64), torch.ones(int(active.sum()), dtype=torch.float64)))
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(seed)
+    with _torch_seed(seed):
         if on_stage is not None: on_stage('model_fit')
         model = SingleTaskGP(train_X, train_Y, outcome_transform=Standardize(m=Y.shape[1]))
         fit_gpytorch_mll(ExactMarginalLogLikelihood(model.likelihood, model))
@@ -213,11 +221,9 @@ def _propose_bo(X, Y, lower, upper, ref_point, *, method, q_batch, seed, on_stag
     full[:, active] += cands.detach().cpu().numpy() * (upper[active] - lower[active])
     return full
 
-def _check_saved_search(record, frozen, designs, lower, upper):
-    for key in ('allow_low_re_corners', 'max_low_re_heat_share'):
+def _check_saved_input(record, frozen):
+    for key in ('allow_low_re_corners', 'max_low_re_heat_share', 'mass_requirements'):
         _require((key in record) == (key in frozen), f'saved search {key} differs from the fixed input')
-    has_mass = 'mass_requirements' in frozen
-    keys = constraint_keys(frozen['mass_requirements']) if has_mass else ()
     for key, value in frozen.items():
         if key == 'conditions':
             curr, saved = deepcopy(record[key]), deepcopy(value)
@@ -226,6 +232,78 @@ def _check_saved_search(record, frozen, designs, lower, upper):
                     for side in 'AB': row['config']['fluid_' + side].update(u_mps=None, mass_flow_kg_s=None)
             _require(curr == saved, 'saved search conditions differ from the fixed input')
         else: _require(record.get(key) == value, f'saved search {key} differs from the fixed input')
+
+
+def _saved_observation(row, keys):
+    objectives, values = row.get('objectives'), row.get('model_y')
+    names = ('core_mass_kg', *keys) if keys else ('heat_gain_percent', 'pressure_ratio')
+    _require(isinstance(objectives, dict) and isinstance(values, list)
+             and all(type(objectives.get(k)) in (int, float) for k in names)
+             and all(type(v) in (int, float) for v in values), 'invalid saved observation')
+    expected = model_observation(objectives, constrained=bool(keys), constraint_names=keys)
+    _require(values == expected and bool(np.isfinite(expected).all()), 'saved objectives differ from the model observations')
+    if keys:
+        _require(objectives['core_mass_kg'] > 0 and row.get('feasible') is all(v <= 0 for v in expected[1:]),
+                 'saved feasibility differs from the constraint observations')
+    return expected
+
+
+def _check_mass_limits(row, requirements):
+    checks = row.get('constraint_checks')
+    _require(isinstance(checks, dict) and checks.keys() == requirements['conditions'].keys(),
+             'saved constraint checks differ from the fixed conditions')
+    worst = {}
+    for cid, limits in requirements['conditions'].items():
+        check = checks[cid]
+        _require(isinstance(check, dict), 'invalid saved constraint check')
+        residuals = []
+        for key, (metric, unit, name, minimum) in _LIMIT_METRICS.items():
+            if key not in limits:
+                continue
+            value = check.get('Q_W' if metric == 'Q_B' else f'{metric}_{unit}')
+            _require(type(value) in (int, float) and np.isfinite(value), 'invalid saved constraint observation')
+            ratio = value / limits[key]
+            residual = 1. - ratio if minimum else ratio - 1.
+            residuals.append(residual)
+            worst[name] = max(worst.get(name, residual), residual)
+        _require(check.get('residuals') == residuals and check.get('feasible') is all(v <= 0 for v in residuals),
+                 'saved constraint checks differ from the frozen limits')
+    _require(all(row['objectives'][k] == v for k, v in worst.items()), 'saved constraint objectives differ from the checks')
+
+
+def validate_continuous_selection(frozen, record, design_index):
+    """Rebuild the front from completed observations before loading a design."""
+    _require(frozen.get('format') == 'optimization_v1', 'invalid continuous study input')
+    history, indices = record.get('history'), record.get('pareto_indices')
+    _require(type(design_index) is int and isinstance(history, list) and 0 <= design_index < len(history)
+             and isinstance(indices, list) and all(type(i) is int for i in indices) and design_index in indices,
+             '所选连续场不属于已完成的 Pareto 方案')
+    validate_continuous_search(frozen, record)
+    _check_saved_input(record, frozen)
+    mass = None
+    if 'mass_requirements' in frozen:
+        mass = validate_mass_requirements(frozen['mass_requirements'], [r['condition_id'] for r in frozen['conditions']])
+    keys = constraint_keys(mass) if mass else ()
+    rows, observations = [], []
+    for i, row in enumerate(history):
+        _require(isinstance(row, dict) and type(row.get('index')) is int and row['index'] == i
+                 and row.get('directory') == f'design_{i:04d}', 'saved design index or directory differs')
+        if row.get('status') != 'completed':
+            _require(row.get('objectives') is None and row.get('model_y') is None, 'unfinished design has observations')
+            continue
+        observations.append(_saved_observation(row, keys))
+        if mass:
+            _check_mass_limits(row, mass)
+        rows.append(row)
+    _require(history[design_index].get('status') == 'completed' and history[design_index].get('feasible', True) is True,
+             '所选连续场不属于已完成的可行 Pareto 方案')
+    expected, _ = _continuous_front(rows, np.asarray(observations), constrained=bool(mass))
+    _require(indices == expected, '归档 Pareto 索引与可行方案的目标观测不一致')
+
+
+def _check_saved_search(record, frozen, designs, lower, upper):
+    _check_saved_input(record, frozen)
+    keys = constraint_keys(frozen['mass_requirements']) if 'mass_requirements' in frozen else ()
     n_init, q_batch = frozen['n_init'], frozen['q_batch']
     _require(record['design_budget'] == n_init + frozen['n_iter'] * q_batch and record['baseline']['directory'] == 'baseline'
              and record['initial_designs'] == designs[:n_init].tolist(), 'saved search budget, baseline or initial designs differ')
@@ -243,9 +321,7 @@ def _check_saved_search(record, frozen, designs, lower, upper):
         _require(row['index'] == idx and row['directory'] == f'design_{idx:04d}' and row['iteration'] == it
                  and row['x_decision'] == dec and row['status'] in states, 'saved history differs from the proposed design sequence')
         if row['status'] == 'completed':
-            y = model_observation(row['objectives'], constrained=has_mass, constraint_names=keys)
-            if has_mass: _require(row.get('feasible') == all(v <= 0 for v in y[1:]), 'saved feasibility differs from the constraint observations')
-            _require(row['model_y'] == y and bool(np.isfinite(y).all()), 'saved objectives differ from the model observations')
+            _saved_observation(row, keys)
         else: _require(row['objectives'] is None and row['model_y'] is None, 'unfinished or failed design has usable observations')
     if record['ref_point'] is not None:
         vals = np.asarray([r['model_y'] for r in record['history'][:n_init] if r['status'] == 'completed'])
@@ -441,9 +517,8 @@ def _run_multi_condition_optimization(
     def publish(primary_error=None):
         try:
             _, values, rows = observations()
-            valid = np.all(values[:, 1:] <= 0, axis=1) if constrained else None
-            record['pareto_indices'] = [r['index'] for r, keep in zip(rows, _pareto_mask_max(values[:, :1] if constrained else values, valid=valid)) if keep]
-            if constrained: record['n_feasible'] = int(np.count_nonzero(valid))
+            record['pareto_indices'], n_feasible = _continuous_front(rows, values, constrained=constrained)
+            if constrained: record['n_feasible'] = n_feasible
             record.update(n_evaluated=sum(r['status'] in ('completed', 'failed') for r in history), n_usable=len(rows), elapsed_s=prior_elapsed + perf_counter() - started)
             _write_json(root / 'optimization.json', record)
         except Exception as err:

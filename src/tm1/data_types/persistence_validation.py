@@ -213,8 +213,17 @@ def audit_result_rule_c(metadata, grid=None) -> tuple[bool, bool, list[str]]:
 
 
 def validate_case(case):
+    from tm1.data_types.compute_config import validate_positive_solver_controls
+
     shape = validate_grid(case.grid)
     validate_case_air_pressures(case)
+    validate_positive_solver_controls(case.config_snapshot.get('solver', {}))
+    if 'run_settings' in case.parameters:
+        settings = case.parameters['run_settings']
+        if not isinstance(settings, Mapping):
+            raise ValueError('prepared run_settings must be a mapping')
+        validate_positive_solver_controls(settings.get('solver', {}))
+    validate_positive_solver_controls(case.parameters)
     if 'thermal_geometry' in case.parameters:
         validate_thermal_geometry(case.parameters['thermal_geometry'], shape)
     for key, value in case.design_fields.items():
@@ -245,7 +254,7 @@ def validate_result_declarations(result):
         name = key.removesuffix('_display')
         units = (('K',) if name in ('Ta', 'Tb', 'Ts') else
                  ('Pa',) if name.startswith('P_') else
-                 ('m/s',) if name in ('ucA', 'vcA', 'wcA', 'ucB', 'vcB', 'wcB') else
+                 ('m/s',) if name in ('ucA', 'vcA', 'wcA', 'ucB', 'vcB', 'wcB', 'vmag_A', 'vmag_B') else
                  ('W/(m3 K)', 'W/(m^3 K)') if name.startswith('h_v') else
                  ('W/(m K)',) if name in ('K_ss', 'K_ss_arr', 'K_ffA_arr', 'K_ffB_arr') else
                  ('1',) if name == 'eps_arr' else None)

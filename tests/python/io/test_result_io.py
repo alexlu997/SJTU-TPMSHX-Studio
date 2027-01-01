@@ -25,6 +25,31 @@ from tests.python.io.io_support import sample_case
 from tests.python.io.test_result_declarations import archived_native_result
 from tm1.postprocess.api import evaluate
 
+@pytest.mark.parametrize('name', ['vmag_A', 'vmag_B'])
+def test_velocity_magnitude_units_across_result_readers(tmp_path, name):
+    result = archived_native_result(3)
+    values = result.fields['Ta']
+    meta = dict(result.field_metadata['Ta'], unit='m/s')
+    result = replace(result, fields={name: values}, field_metadata={name: meta})
+    path = tmp_path / 'velocity.h5'
+    save_result(result, path)
+    assert load_result_field(path, name).unit == 'm/s'
+    with open_result_fields(path) as reader:
+        assert list(reader.iter_cell_slabs([name], 'm/s'))
+
+    invalid = replace(result, field_metadata={name: dict(meta, unit='Pa')})
+    error = f'field {name} unit'
+    with pytest.raises(ValueError, match=error):
+        save_result(invalid, path)
+    write_record(path, invalid, 'FieldResult')
+    with pytest.raises(ValueError, match=error):
+        load_result(path)
+    with pytest.raises(ValueError, match=error):
+        load_result_field(path, name)
+    with pytest.raises(ValueError, match=error), open_result_fields(path) as reader:
+        next(reader.iter_cell_slabs([name], 'm/s'))
+
+
 @pytest.mark.parametrize('change', ['temperature_unit', 'dimension', 'mode'])
 def test_result_file_rejects_conflicting_physical_declarations(tmp_path, change):
     result = FieldResult('result', 'case', 'fixture', grid=sample_case().grid,

@@ -141,13 +141,15 @@ def compute(tpms_type: str,
             k_s: float,
             fluid_type: str = 'air', *, sco2_nu=None, co2_geometry=False,
             df_mode='cfd_smooth') -> dict:
+    from tm1.data_types.compute_config import is_positive_real, validate_air_inlet_pressure
     from .df_surrogate.experimental_correction import DF_MODES, EXPERIMENTAL
     from .fluid_props import check_water_state
 
     if df_mode not in DF_MODES:
         raise ValueError(f'Unsupported D-F mode {df_mode!r}')
+    if not is_positive_real(k_s):
+        raise ValueError('k_s must be a finite positive real number')
     if isinstance(fluid_type, str) and fluid_type.strip().lower() == 'air':
-        from tm1.data_types.compute_config import validate_air_inlet_pressure
         validate_air_inlet_pressure(P_in_Pa, field='P_in_Pa')
     check_water_state(fluid_type, T_in_K, P_in_Pa, where='compute inlet')
     # Production V2 closure is fluid-independent and fixed for a TPMS/L/t

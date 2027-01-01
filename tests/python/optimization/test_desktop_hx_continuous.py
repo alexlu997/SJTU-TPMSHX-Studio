@@ -42,6 +42,59 @@ def test_original_controls(dimension, layout, tmp_path):
     assert ("n_ctrl_z" in loaded["zones"]["config"]) == (layout == "XYZ")
 
 
+@pytest.mark.parametrize("q_min,excluded", [(140., 1), (1., 0), (None, 0)])
+def test_load_design_rebuilds_continuous_front(tmp_path, q_min, excluded):
+    config = cfg(layout="")
+    folder = tmp_path / "study"
+    mass = None
+    if q_min is not None:
+        mass = dict(solid_density_kg_m3=8000., conditions=dict(
+            one=dict(Q_min_W=q_min, dP_A_max_Pa=1e6, dP_B_max_Pa=1e6, T_out_B_min_K=300.)))
+    report = run(conditions(config), output_dir=folder, method="sobol", n_init=2, n_iter=0,
+                 field_spec=dict(n_ctrl_x=2, n_ctrl_y=2, symmetric_y=False, spline_order=1,
+                                 L_bounds=[4., 8.], t_bounds=[.3, .6]),
+                 mass_requirements=mass, workers=1, control=control())
+    chosen = 1 - excluded
+    assert report["pareto_indices"] == [chosen]
+    assert all(row["status"] == "completed" for row in report["history"])
+    assert load_design(folder, chosen, config.to_dict())["config"]["zones"]["enabled"]
+    if mass:
+        assert report["history"][excluded]["feasible"] is (q_min == 1.)
+
+    def reject(changed, index, message):
+        (folder / "optimization.json").write_text(json.dumps(changed), encoding="utf-8")
+        with pytest.raises(ValueError, match=message):
+            load_design(folder, index, config.to_dict())
+
+    reject(dict(report, pareto_indices=[excluded]), excluded, "Pareto")
+    reject(dict(report, pareto_indices=[bool(chosen)]), chosen, "Pareto")
+    reject(report, bool(chosen), "Pareto")
+    damaged = deepcopy(report)
+    damaged["history"][chosen]["index"] = excluded
+    reject(damaged, chosen, "index")
+    damaged = deepcopy(report)
+    damaged["history"][excluded]["model_y"][0] += 1.
+    reject(damaged, chosen, "observations")
+    if mass:
+        damaged = deepcopy(report)
+        damaged["mass_requirements"]["conditions"]["one"]["Q_min_W"] *= 2
+        reject(damaged, chosen, "mass_requirements")
+        damaged = deepcopy(report)
+        damaged["history"][chosen]["feasible"] = False
+        reject(damaged, chosen, "feasibility")
+        damaged = deepcopy(report)
+        damaged["history"][chosen]["constraint_checks"]["one"]["T_out_B_K"] = 299.
+        reject(damaged, chosen, "frozen limits")
+    if q_min == 140.:
+        damaged = deepcopy(report)
+        damaged["pareto_indices"] = [excluded]
+        row = damaged["history"][excluded]
+        check = row["constraint_checks"]["one"]
+        row["feasible"] = check["feasible"] = True
+        row["objectives"]["heat_shortfall"] = row["model_y"][1] = check["residuals"][0] = 0.
+        reject(damaged, excluded, "frozen limits")
+
+
 def exercise_search(tmp_path, method, q):
     config = cfg(layout="")
     spec = dict(n_ctrl_x=2, n_ctrl_y=2, symmetric_y=False, spline_order=1,

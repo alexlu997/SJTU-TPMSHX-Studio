@@ -16,6 +16,7 @@ from .bo_failure_model import (
     _evaluate_pool_failure_log_prob,
     _fit_failure_models_from_prefix,
     _fit_usability_gp,
+    _torch_seed,
 )
 from .candidate_sampling import (
     DEFAULT_DEDUPE_TOL,
@@ -268,8 +269,7 @@ def _propose_parametric_bo(
     pool_p_usable_summary: dict[str, Any] | None = None
     guarded_result: dict[str, Any] | None = None
 
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(seed)
+    with _torch_seed(seed):
         if on_stage is not None:
             on_stage('model_fit')
         t_fit0 = perf_counter()

@@ -526,10 +526,11 @@ def load_design(study_dir, design_index, current_config, *, condition_id=None, g
         return _load_parametric_design(directory, report, design_index, current_config, condition_id=condition_id, grid=grid)
     if grid is not None or condition_id is not None:
         raise ValueError('condition_id and grid selectors apply only to optimization_parametric_v1')
-    from .multi_condition_optimizer import validate_continuous_search
+    from .multi_condition_optimizer import validate_continuous_selection
     fixed = directory / 'optimization-input.json'
-    if fixed.is_file() or 'smoothness' in report:
-        validate_continuous_search(read_json(fixed), report)
+    if not fixed.is_file():
+        raise ValueError('连续场优化缺少冻结输入 optimization-input.json')
+    validate_continuous_selection(read_json(fixed), report, design_index)
     current, row = _form_config(current_config), report['conditions'][0]
     source = ComputeConfig.from_dict(row['config'])
     geom = replace(current.geometry, Lz_m=source.geometry.Lz_m) if not source.is_3d and not current.is_3d else current.geometry
@@ -537,8 +538,6 @@ def load_design(study_dir, design_index, current_config, *, condition_id=None, g
         raise ValueError('当前算例与优化来源不同，请先恢复原几何、端口和求解设置')
     if (source.fluid_A.type, source.fluid_B.type) != (current.fluid_A.type, current.fluid_B.type):
         raise ValueError('当前流体类型与优化来源不同')
-    if design_index not in report['pareto_indices'] or report['history'][design_index]['status'] != 'completed':
-        raise ValueError('所选连续场不属于已完成的 Pareto 方案')
     cand = report['history'][design_index]
     zones = ZoneInputConfig(enabled=True, axis='continuous', config=dict(deepcopy(report['field_spec']), x_decision=deepcopy(cand['x_decision']))).validate()
     cdir = directory / cand['directory']

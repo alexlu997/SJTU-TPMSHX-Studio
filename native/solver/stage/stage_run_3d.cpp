@@ -222,8 +222,11 @@ struct Controls3D {
         c.coarse_bootstrap = choice(r.coarse_bootstrap, cells >= 32768 ? 1u : 0u);
         c.coarse_iterations = count(r.coarse_iterations, 200);
         c.envelope_mode = choice(r.envelope_mode, 0, 2);
-        flag(r.solid_seed_K.present); c.has_initial_solid_temperature = r.solid_seed_K.present;
         c.initial_solid_temperature = number(r.solid_seed_K, 0.);
+        c.has_initial_solid_temperature = r.solid_seed_K.present;
+        if (c.has_initial_solid_temperature &&
+                (!std::isfinite(c.initial_solid_temperature) || c.initial_solid_temperature <= 0.))
+            throw std::invalid_argument("solid_seed_K must be positive and finite");
         c.simple = {2000, 1, 100, number(r.simple_velocity_relaxation, .5), .2, .3, 0.,
             tpmshx::model_coefficients::envelope_r_air, .05, 1, 1, 0,
             choice(r.adaptive_pressure_tolerance, 1), choice(r.track_momentum, 0),

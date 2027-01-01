@@ -10,6 +10,75 @@ from tm1.data_types.performance_result import MetricValue, PerformanceResult
 from tm1.data_types.portable_data import mutable_data
 from tm1.postprocess.api import evaluate_qualification
 
+@pytest.mark.bo
+@pytest.mark.parametrize('interrupt', [False, True])
+def test_overlapping_bo_proposals_restore_torch_state(monkeypatch, interrupt):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    pytest.importorskip('botorch')
+    import torch
+    from tm1.applications.optimization import bo_failure_model as failure
+    from tm1.applications.optimization.multi_condition_optimizer import _propose_bo
+
+    entered, waiting = Event(), Event()
+    lock = failure._TORCH_LOCK
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                waiting.set()
+                lock.acquire()
+
+        def __exit__(self, *args):
+            lock.release()
+
+    monkeypatch.setattr(failure, '_TORCH_LOCK', ObservedLock())
+    stages = []
+    initial = torch.get_default_dtype(), torch.get_num_threads()
+
+    def propose(seed):
+        def check(stage):
+            stages.append((seed, stage))
+            assert torch.initial_seed() == seed
+            assert torch.get_default_dtype() == initial[0]
+            if seed == 101 and stage == 'model_fit':
+                entered.set()
+                assert waiting.wait(30)
+                with failure._single_thread_torch(), failure._double_dtype_torch():
+                    assert torch.initial_seed() == seed
+                    assert torch.get_num_threads() == 1
+                    assert torch.get_default_dtype() == torch.float64
+                    torch.rand(4)
+                    if interrupt:
+                        raise RuntimeError('stop model fit')
+
+        return _propose_bo(
+            np.array([[0.], [.5], [1.]]), np.array([[1., 3.], [2., 2.], [3., 1.]]),
+            np.array([0.]), np.array([1.]), np.zeros(2), method='qlognehvi',
+            q_batch=1, seed=seed, on_stage=check,
+        )
+
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(909)
+        torch.rand(7)
+        before = torch.get_rng_state()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(propose, 101)
+            assert entered.wait(30)
+            second = pool.submit(propose, 202)
+            if interrupt:
+                with pytest.raises(RuntimeError, match='stop model fit'):
+                    first.result()
+            else:
+                assert first.result().shape == (1, 1)
+            assert second.result().shape == (1, 1)
+        expected = [(101, 'model_fit')] if interrupt else [(101, 'model_fit'), (101, 'proposal')]
+        assert stages == [*expected, (202, 'model_fit'), (202, 'proposal')]
+        assert torch.equal(before, torch.get_rng_state())
+        assert (torch.get_default_dtype(), torch.get_num_threads()) == initial
+
+
 def _row(condition_id, q=100.0, dp_a=20.0, dp_b=40.0, **run_status):
     from tests.python.postprocess.test_qualification import qualified_result, required_metrics
     field = replace(qualified_result(), result_id=f'field-{condition_id}', case_id=f'design-case-{condition_id}',

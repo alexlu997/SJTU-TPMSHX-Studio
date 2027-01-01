@@ -107,6 +107,20 @@ def test_compute_returns_geometry_keys_plus_more():
     assert g_keys.issubset(res_keys)
     assert {'Re', 'Nu', 'H_sf', 'K_ff'} <= res_keys
 
+@pytest.mark.parametrize('k_s', [-1., 0., np.nan, np.inf, -np.inf, True, np.bool_(True), '16', 16j])
+def test_compute_rejects_invalid_solid_conductivity_before_cache(k_s):
+    before = compute.cache_info()
+    with pytest.raises(ValueError, match='k_s'):
+        compute('Gyroid', 7.25, .48, 1., 320., 2e6, k_s)
+    assert compute.cache_info() == before
+
+
+@pytest.mark.parametrize('k_s', [np.float32(16), np.float64(16), np.int64(16)])
+def test_compute_accepts_numpy_solid_conductivity(k_s):
+    args = ('Gyroid', 7.25, .48, 1., 320., 2e6)
+    assert compute(*args, k_s)['K_ss'] == compute(*args, 16.)['K_ss'] > 0.
+
+
 def test_compute_caches_repeated_call():
     compute.cache_clear()
     a = compute('Diamond', 6.0, 0.4, 5.0, 350.0, 101325.0, 16.0)

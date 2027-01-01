@@ -2,13 +2,22 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json, tempfile
+import os
 from pathlib import Path
+import subprocess
+import sys
 import numpy as np
 import pytest
 
 from tm1.data_types.compute_config import (
     ComputeConfig, ExtrapPolicy, FeatureFlags, FluidConfig, GeometryConfig, PartialBCConfig, SolverConfig, ZoneInputConfig,
 )
+from tm1.run_control.module_ports import RunControl
+
+
+@pytest.fixture
+def control():
+    return RunControl(native_library=os.environ.get('TPMSHX_NATIVE_SOLVER_EXTENSION'))
 
 def _from_tmp_json(src: ComputeConfig | dict) -> ComputeConfig:
     with tempfile.TemporaryDirectory() as tmp:
@@ -92,21 +101,105 @@ def _small_2d_cfg(**solver_kw):
         solver=SolverConfig(Nx=8, Ny=8, **solver_kw), extrap=ExtrapPolicy(allow=True), flags=FeatureFlags(),
     )
 
+@pytest.mark.parametrize('side', ['A', 'B'])
+@pytest.mark.parametrize('port', [
+    dict(in_z_ctr=.01), dict(in_z_w=.01), dict(out_z_ctr=.01), dict(out_z_w=.01),
+    dict(in_z_ctr=.01, in_z_w=.01), dict(out_z_ctr=.01, out_z_w=.01), dict(in_z_w=0.),
+])
+def test_2d_rejects_z_ports_before_preparation(side, port):
+    from tm1.preprocess.api import prepare_case
+    from tm1.preprocess.grid_preview import preview_grid_config
+
+    config = _small_2d_cfg()
+    setattr(config, f'bc_{side}', PartialBCConfig(**port))
+    error = f'bc_{side} z-axis port coordinates are not supported in 2D'
+    with pytest.raises(ValueError, match=error):
+        ComputeConfig.from_dict(config.to_dict())
+    with pytest.raises(ValueError, match=error):
+        preview_grid_config(config.to_dict())
+    with pytest.raises(ValueError, match=error):
+        prepare_case(config, case_id='invalid-port')
+
+
+def test_2d_accepts_explicit_null_z_ports():
+    from tm1.preprocess.api import prepare_case
+    from tm1.preprocess.grid_preview import preview_grid_config
+
+    data = _small_2d_cfg().to_dict()
+    for side in 'AB':
+        data[f'bc_{side}'].update(in_z_ctr=None, in_z_w=None, out_z_ctr=None, out_z_w=None)
+    assert preview_grid_config(data)['dimension'] == 2
+    assert prepare_case(ComputeConfig.from_dict(data), case_id='no-z').grid['dimension'] == 2
+
+
+@pytest.mark.parametrize('name', ['mom_tol', 'mass_local_tol', 'mass_global_tol', 'outer_tol_K', 'T_s_init_K'])
+@pytest.mark.parametrize('value', [False, True, np.bool_(True), 0., -1., np.inf, np.nan])
+def test_positive_solver_controls(name, value):
+    with pytest.raises(ValueError, match=name):
+        _small_2d_cfg(**{name: value}).validate_static_inputs()
+
+
+@pytest.mark.parametrize('nz', [1, 4])
+@pytest.mark.parametrize('name,value', [('mom_tol', True), ('outer_tol_K', True), ('T_s_init_K', -1)])
+def test_solver_controls_at_cli_archive_and_run_boundaries(tmp_path, nz, name, value, control):
+    from tm1.data_types.portable_data import mutable_data
+    from tm1.file_io.case_io import load_case, save_case
+    from tm1.file_io.hdf5_data import write_record
+    from tm1.preprocess.api import prepare_case
+    from tm1.solvers.api import run_case
+
+    config = _small_2d_cfg(Nz=nz, T_s_init_K=320.)
+    config.geometry.Lz_m = .03
+    config.bc_B.dir = 3
+    path = tmp_path / 'case.h5'
+    save_case(prepare_case(config, case_id='controls'), path)
+    case = load_case(path)
+    assert case.parameters['T_s_init'] == 320.
+
+    setattr(config.solver, name, value)
+    source = tmp_path / 'input.json'
+    config.to_json(source)
+    cli = subprocess.run(
+        [sys.executable, '-X', 'utf8', '-B', 'main.py', 'summary', str(source), '--dry-run', '--json'],
+        cwd=Path(__file__).resolve().parents[3], capture_output=True, encoding='utf-8', check=False,
+    )
+    assert cli.returncode != 0 and name in cli.stderr
+    with pytest.raises(ValueError, match=name):
+        prepare_case(config, case_id='invalid-controls')
+
+    params = mutable_data(case.parameters)
+    if nz == 1:
+        params['run_settings']['solver'][name] = value
+    if nz > 1 or name == 'T_s_init_K':
+        params['T_s_init' if name == 'T_s_init_K' else name] = value
+    invalid = replace(case, parameters=params)
+    label = 'T_s_init' if name == 'T_s_init_K' else name
+    with pytest.raises(ValueError, match=label):
+        save_case(invalid, path)
+    with pytest.raises(ValueError, match=label):
+        save_case(replace(case, config_snapshot=config.to_dict()), path)
+    write_record(path, invalid, 'CaseData')
+    with pytest.raises(ValueError, match=label):
+        load_case(path)
+    with pytest.raises(ValueError, match=label):
+        run_case(invalid, control=control)
+
+
 @pytest.mark.slow
-def test_2d_max_outer_knob_turns():
+def test_2d_max_outer_knob_turns(control):
     from tm1.applications.result_adapter import compute_result
-    Ta_def, Ta_capped, Ta_capped2 = (compute_result(_small_2d_cfg(**kw)).fields['Ta'] for kw in ({}, {'max_outer_ltne': 2}, {'max_outer_ltne': 2}))
+    Ta_def, Ta_capped, Ta_capped2 = (compute_result(_small_2d_cfg(**kw), control=control).fields['Ta'] for kw in ({}, {'max_outer_ltne': 2}, {'max_outer_ltne': 2}))
     assert np.array_equal(Ta_capped, Ta_capped2), "determinism control failed — cannot attribute differences to the knob"
     assert not np.array_equal(Ta_def, Ta_capped), "max_outer_ltne=2 produced a bit-identical field to the default run — the knob is decorative again"
 
 @pytest.mark.slow
-def test_3d_knobs_turn():
+def test_3d_knobs_turn(control):
     from tests.python.support.cases_3d import air_air_config
     from tm1.preprocess.api import prepare_case
     from tm1.solvers.api import run_case
     base = air_air_config()
     base.solver = replace(base.solver, Nx=8, Ny=6, Nz=6)
-    r_def = run_case(prepare_case(base, case_id='outer-default')).metadata['diagnostics']
+    r_def = run_case(prepare_case(base, case_id='outer-default'), control=control).metadata['diagnostics']
     base.solver.max_outer_ltne = 2
-    r_knob = run_case(prepare_case(base, case_id='outer-cap')).metadata['diagnostics']
+    r_knob = run_case(prepare_case(base, case_id='outer-cap'), control=control).metadata['diagnostics']
     assert len(r_knob['convergence_detail']['outer_dT']) == 2 and len(r_def['convergence_detail']['outer_dT']) > 2

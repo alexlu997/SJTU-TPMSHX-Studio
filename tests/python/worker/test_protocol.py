@@ -1,3 +1,4 @@
+import json
 import struct
 
 import pytest
@@ -6,6 +7,20 @@ from tm1.applications.protocol.framing import FrameDecoder, MAX_FRAME, ProtocolE
 from tm1.data_types import compute_config as configs
 
 from .client import HELLO, worker
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_integer_range_is_identical_on_both_ends(sign):
+    message = {'jsonrpc': '2.0', 'id': 'a', 'result': [{'count': sign * 10**308}]}
+    reply, = FrameDecoder().feed(encode(message))
+    assert reply == message and type(reply['result'][0]['count']) is int
+
+    message['result'][0]['count'] = sign * 10**309
+    with pytest.raises(ValueError, match='JSON number must be finite'):
+        encode(message)
+    payload = json.dumps(message).encode('utf-8')
+    with pytest.raises(ProtocolError, match='JSON number must be finite'):
+        list(FrameDecoder().feed(struct.pack('>I', len(payload)) + payload))
+
 
 def test_fragmented_and_maximum_frame():
     frame = encode('a' * (MAX_FRAME - 2))

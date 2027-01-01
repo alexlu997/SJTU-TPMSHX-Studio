@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 import math
 from math import fsum, isfinite
+from numbers import Real
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional, Union
 import warnings
@@ -44,6 +45,26 @@ def validate_enthalpy_algorithm(algorithm, temperature_tolerance):
 def validate_simple_velocity_relaxation(value):
     if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or not 0. < value <= 1.):
         raise ValueError('simple_velocity_relaxation must be in (0, 1]')
+
+
+def is_positive_real(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return False
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return isfinite(number) and number > 0.
+
+
+def validate_positive_solver_controls(settings: Mapping[str, Any]) -> None:
+    if not isinstance(settings, Mapping):
+        raise ValueError('solver controls must be a mapping')
+    # Prepared cases store the solid temperature as T_s_init.
+    for name in ('outer_tol_K', 'mom_tol', 'mass_local_tol', 'mass_global_tol', 'T_s_init_K', 'T_s_init'):
+        value = settings.get(name)
+        if value is not None and not is_positive_real(value):
+            raise ValueError(f'ComputeConfig.solver.{name} must be finite and > 0')
 
 
 def reject_removed_grid_options(settings, *, prefix=''):
@@ -99,7 +120,7 @@ class SolverConfig:
     Nx: int = field(default=30, metadata=_quantity('N_x', '1'))
     Ny: int = field(default=60, metadata=_quantity('N_y', '1'))
     Nz: int = field(default=1, metadata=_quantity('N_z', '1'))
-    T_s_init_K: Optional[float] = field(default=None, metadata=_quantity('T_s,0', 'K', 'native/solver/full_2d.cpp:validate (2D)'))
+    T_s_init_K: Optional[float] = field(default=None, metadata=_quantity('T_s,0', 'K'))
     convergence_mode: Optional[str] = None
     mom_tol: Optional[float] = None
     mass_local_tol: Optional[float] = None
@@ -556,6 +577,8 @@ def _validate_static_settings(values, is_3d, *, _native_preparation=False, port_
         raise ValueError(f'ComputeConfig.geometry.Lz_m is None but solver.Nz={solver.Nz} >= 2 requires explicit Lz_m')
 
     for side, bc in (('A', bc_a), ('B', bc_b)):
+        if not is_3d() and any(v is not None for v in (bc.in_z_ctr, bc.in_z_w, bc.out_z_ctr, bc.out_z_w)):
+            raise ValueError(f'bc_{side} z-axis port coordinates are not supported in 2D')
         if not isinstance(bc.uniform_inlet_2d, bool):
             raise ValueError(f'ComputeConfig.bc_{side}.uniform_inlet_2d must be boolean')
         if (bc.in_w <= 0.0) != (bc.out_w <= 0.0):
@@ -579,15 +602,7 @@ def _validate_static_settings(values, is_3d, *, _native_preparation=False, port_
         if errs:
             raise ValueError(f'ComputeConfig.bc_{side} is invalid: ' + '; '.join(errs))
 
-    for gname, gval in (('solver.outer_tol_K', solver.outer_tol_K), ('solver.mom_tol', solver.mom_tol),
-                        ('solver.mass_local_tol', solver.mass_local_tol), ('solver.mass_global_tol', solver.mass_global_tol)):
-        if gval is not None:
-            try:
-                fv = float(gval)
-            except (TypeError, ValueError):
-                _bad(gname, gval)
-            if not math.isfinite(fv) or fv <= 0.0:
-                _bad(gname, gval)
+    validate_positive_solver_controls(vars(solver))
     from tm1.run_control.run_environment import require_f2_mode
     require_f2_mode(solver.convergence_mode)
     if solver.max_iter_simple is not None and solver.max_iter_simple < 1:

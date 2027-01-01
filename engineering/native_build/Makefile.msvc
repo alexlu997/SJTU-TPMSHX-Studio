@@ -10,26 +10,28 @@ TPMSHX_EIGEN_INCLUDE = .cache\native-deps\src\Eigen-5.0.1
 !ERROR Missing Eigen/SparseLU; set TPMSHX_EIGEN_INCLUDE to the existing locked Eigen headers.
 !ENDIF
 EIGEN_CPPFLAGS = /DEIGEN_MPL2_ONLY /external:I"$(TPMSHX_EIGEN_INCLUDE)" /external:W0
-CXXFLAGS = /nologo /std:c++17 /O2 /W4 /WX /EHsc /MD /I native\include
+CXXFLAGS = /nologo /std:c++17 /O2 /W4 /WX /EHsc /MD /I native\include /I native\solver
+THERMAL = native\solver\thermal
+ENERGY_HEADERS = $(THERMAL)\energy_fv_rows.hpp native\include\tpmshx\conservative_energy.hpp native\include\tpmshx\enthalpy_sweeps.hpp native\include\tpmshx\finite_volume.hpp
 
 all: $(BUILD_DIR)\tpmshx_thermal.lib
 
-$(BUILD_DIR)\enthalpy_sweeps.obj: native\solver\enthalpy_sweeps.cpp native\solver\energy_fv_rows.hpp native\include\tpmshx\conservative_energy.hpp native\include\tpmshx\enthalpy_sweeps.hpp native\include\tpmshx\finite_volume.hpp
+$(BUILD_DIR)\enthalpy_sweeps.obj: $(THERMAL)\enthalpy_sweeps.cpp $(ENERGY_HEADERS) native\include\tpmshx\thread_pool.hpp
 	@if not exist "$(BUILD_DIR)" mkdir "$(BUILD_DIR)"
-	cl $(CXXFLAGS) /c native\solver\enthalpy_sweeps.cpp /Fo$@
+	cl $(CXXFLAGS) /c $(THERMAL)\enthalpy_sweeps.cpp /Fo$@
 
-$(BUILD_DIR)\temperature_driver.obj: native\solver\temperature_driver.cpp native\solver\temperature_run_state.hpp native\solver\temperature_active_line.hpp native\solver\quick_coupled_temperature.hpp native\solver\temperature_faces.hpp native\solver\energy_fv_rows.hpp native\include\tpmshx\temperature_driver.hpp native\include\tpmshx\conservative_energy.hpp native\include\tpmshx\enthalpy_sweeps.hpp native\include\tpmshx\finite_volume.hpp
+$(BUILD_DIR)\temperature_driver.obj: $(THERMAL)\temperature_driver.cpp $(THERMAL)\temperature_run_state.hpp $(THERMAL)\temperature_active_line.hpp native\solver\quick_design\quick_coupled_temperature.hpp $(THERMAL)\temperature_faces.hpp $(ENERGY_HEADERS) native\include\tpmshx\temperature_driver.hpp native\include\tpmshx\thermal_types.hpp
 	@if not exist "$(BUILD_DIR)" mkdir "$(BUILD_DIR)"
-	cl $(CXXFLAGS) $(EIGEN_CPPFLAGS) /c native\solver\temperature_driver.cpp /Fo$@
+	cl $(CXXFLAGS) $(EIGEN_CPPFLAGS) /c $(THERMAL)\temperature_driver.cpp /Fo$@
 
-$(BUILD_DIR)\conservative_energy.obj: native\solver\conservative_energy.cpp native\solver\energy_fv_rows.hpp native\include\tpmshx\conservative_energy.hpp native\include\tpmshx\enthalpy_sweeps.hpp native\include\tpmshx\finite_volume.hpp
+$(BUILD_DIR)\conservative_energy.obj: $(THERMAL)\conservative_energy.cpp $(ENERGY_HEADERS) native\include\tpmshx\thread_pool.hpp
 	@if not exist "$(BUILD_DIR)" mkdir "$(BUILD_DIR)"
-	cl $(CXXFLAGS) /c native\solver\conservative_energy.cpp /Fo$@
+	cl $(CXXFLAGS) /c $(THERMAL)\conservative_energy.cpp /Fo$@
 
 $(BUILD_DIR)\tpmshx_thermal.lib: $(BUILD_DIR)\enthalpy_sweeps.obj $(BUILD_DIR)\temperature_driver.obj $(BUILD_DIR)\conservative_energy.obj
 	lib /nologo /OUT:$@ $**
 
-$(BUILD_DIR)\conservative_energy_smoke.exe: tests\cpp\conservative_energy_smoke.cpp $(BUILD_DIR)\tpmshx_thermal.lib native\include\tpmshx\conservative_energy.hpp
+$(BUILD_DIR)\conservative_energy_smoke.exe: tests\cpp\conservative_energy_smoke.cpp $(BUILD_DIR)\tpmshx_thermal.lib $(THERMAL)\temperature_faces.hpp $(ENERGY_HEADERS) native\include\tpmshx\thread_pool.hpp
 	cl $(CXXFLAGS) tests\cpp\conservative_energy_smoke.cpp $(BUILD_DIR)\tpmshx_thermal.lib /Fo$(BUILD_DIR)\conservative_energy_smoke.obj /Fe$@
 
 check: $(BUILD_DIR)\conservative_energy_smoke.exe

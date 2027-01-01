@@ -30,17 +30,23 @@ def compute_hypervolume(
     *,
     feasible_mask: Sequence[bool] | np.ndarray | None = None,
 ) -> float | None:
+    pts = np.asarray(Y_obj, dtype=np.float64)
+    if pts.shape == (0,):
+        pts = np.empty((0, 2), dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 2:
+        raise ValueError(f'Y_obj must have shape (N, 2), got {pts.shape}')
+    if feasible_mask is not None:
+        feasible_mask = np.asarray(feasible_mask, dtype=bool)
+        if feasible_mask.shape != (len(pts),):
+            raise ValueError(f'feasible_mask must have shape ({len(pts)},), got {feasible_mask.shape}')
     if ref_point is None:
         return None
     ref = np.asarray(ref_point, dtype=np.float64)
     if ref.shape != (2,) or not np.all(np.isfinite(ref)):
         raise ValueError(f'ref_point must be a finite length-2 sequence, got {ref_point!r}')
-    pts = np.asarray(Y_obj, dtype=np.float64).reshape(-1, 2)
-    if pts.shape[0] == 0:
-        return 0.0
     valid = np.all(np.isfinite(pts), axis=1) & (pts[:, 0] > ref[0]) & (pts[:, 1] > ref[1])
     if feasible_mask is not None:
-        valid &= np.asarray(feasible_mask, dtype=bool)
+        valid &= feasible_mask
     pts = pts[valid]
     if pts.shape[0] == 0:
         return 0.0

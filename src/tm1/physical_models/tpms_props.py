@@ -30,11 +30,6 @@ _WATER_T_RANGE = tuple(_MODEL_PARAMETERS['water']['temperature_range_K'])
 _AIR_CP_COEFFICIENTS = tuple(_MODEL_PARAMETERS['air']['cp_coefficients'])
 _WATER_CP = _MODEL_PARAMETERS['water']['cp']
 _MODEL_H_REFERENCE = _MODEL_PARAMETERS['constants']['model_h_reference_K']
-_AIR_SUTHERLAND = tuple(_MODEL_PARAMETERS['air']['sutherland'])
-_AIR_CONDUCTIVITY = tuple(_MODEL_PARAMETERS['air']['conductivity'])
-_WATER_DENSITY = tuple(_MODEL_PARAMETERS['water']['density'])
-_WATER_VISCOSITY = tuple(_MODEL_PARAMETERS['water']['viscosity'])
-_WATER_CONDUCTIVITY = tuple(_MODEL_PARAMETERS['water']['conductivity'])
 
 def model_h_coefficients(fluid):
     if fluid == 'air':

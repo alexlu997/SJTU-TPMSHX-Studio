@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from importlib import import_module
 import math
 from pathlib import Path
+from threading import RLock
 from time import perf_counter
 from typing import Any
 
@@ -440,33 +441,48 @@ def _extract_failure_channels_from_prefix(
         'n_failed': n_failed,
     }
 
+# A proposal can fit another GP while it holds the process-wide Torch lock.
+_TORCH_LOCK = RLock()
+
+
+@contextmanager
+def _torch_seed(seed):
+    import torch
+
+    with _TORCH_LOCK, torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(int(seed))
+        yield
+
+
 @contextmanager
 def _single_thread_torch():
     import torch
 
-    orig_threads = int(torch.get_num_threads())
-    if orig_threads == 1:
-        yield
-        return
-    torch.set_num_threads(1)
-    try:
-        yield
-    finally:
-        torch.set_num_threads(orig_threads)
+    with _TORCH_LOCK:
+        orig_threads = torch.get_num_threads()
+        if orig_threads == 1:
+            yield
+            return
+        torch.set_num_threads(1)
+        try:
+            yield
+        finally:
+            torch.set_num_threads(orig_threads)
 
 @contextmanager
 def _double_dtype_torch():
     import torch
 
-    orig_dtype = torch.get_default_dtype()
-    if orig_dtype == torch.float64:
-        yield
-        return
-    torch.set_default_dtype(torch.float64)
-    try:
-        yield
-    finally:
-        torch.set_default_dtype(orig_dtype)
+    with _TORCH_LOCK:
+        orig_dtype = torch.get_default_dtype()
+        if orig_dtype == torch.float64:
+            yield
+            return
+        torch.set_default_dtype(torch.float64)
+        try:
+            yield
+        finally:
+            torch.set_default_dtype(orig_dtype)
 
 def _fit_margin_gp(train_X_unit, margin_y, *, seed: int, channel_index: int = 0):
     import torch
@@ -489,8 +505,7 @@ def _fit_margin_gp(train_X_unit, margin_y, *, seed: int, channel_index: int = 0)
 
     train_X_unit = train_X_unit.to(dtype=torch.float64)
     margin_y = margin_y.to(dtype=torch.float64)
-    with _single_thread_torch(), _double_dtype_torch(), torch.random.fork_rng(devices=[]):
-        torch.manual_seed(int(seed) + _MARGIN_MODEL_SEED_OFFSET + int(channel_index))
+    with _torch_seed(int(seed) + _MARGIN_MODEL_SEED_OFFSET + int(channel_index)), _single_thread_torch(), _double_dtype_torch():
         model = SingleTaskGP(
             train_X_unit,
             margin_y,
@@ -551,8 +566,7 @@ def _fit_usability_gp(train_X_ok, train_X_fail, *, seed: int):
         dim=0,
     )
     dim = int(X_all.shape[1])
-    with _single_thread_torch(), _double_dtype_torch(), torch.random.fork_rng(devices=[]):
-        torch.manual_seed(int(seed) + _FAILURE_MODEL_SEED_OFFSET)
+    with _torch_seed(int(seed) + _FAILURE_MODEL_SEED_OFFSET), _single_thread_torch(), _double_dtype_torch():
         covar = ScaleKernel(
             base_kernel=MaternKernel(
                 nu=2.5,
