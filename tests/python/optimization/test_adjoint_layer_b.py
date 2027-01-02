@@ -9,14 +9,17 @@ import sys
 import numpy as np
 import pytest
 
-from tm1.applications.optimization import phase_bundle
+from tm1.applications.optimization import adjoint_design, field_smoothness, phase_bundle
 from tm1.applications.optimization.adjoint_design import (
-    DOMAIN_M, DesignProblem, Merit, Settings, certify_adjoint_design, compute_config, optimize_design,
+    DOMAIN_M, DesignCancel, DesignProblem, Merit, Settings, adjoint_certification, certify_adjoint_design,
+    compute_config, official_recompute, optimize_design,
 )
 from tm1.applications.optimization.adjoint_surrogate import (
     HelmholtzFilter, TensorLinear, coarea_audit, geometry_surrogate_v1,
 )
 from tm1.cpp_interface import _native_df
+from tm1.data_types.compute_config import FluidConfig, PartialBCConfig, ZoneInputConfig
+from tm1.run_control.cancellation import CancelledError
 from tm1.solvers.adjoint import FIELDS, METRICS
 
 
@@ -153,6 +156,371 @@ def test_tensor_sampling_exact_replay_clip_and_transpose():
     raw, _ = op.apply(x, (1., 3.))
     np.testing.assert_array_equal(np.clip(raw, 1.8, 2.2), clipped)
     assert abs(np.vdot(op.transpose(g, mask), x) - np.vdot(g, mask * raw)) < 1e-13
+
+
+@pytest.mark.parametrize("topology", ["Gyroid", "Diamond"])
+@pytest.mark.parametrize("fluids", [("air", "sco2"), ("water", "co2"), ("sco2", "air"), ("co2", "water")])
+def test_nonuniform_domain_full_chain_duality(topology, fluids):
+    rng = np.random.default_rng(9107)
+    domain, shape, grid = (.073, .022, .014), (4, 3, 2), (7, 5, 3)
+    widths = [rng.dirichlet(np.ones(n)) * d for n, d in zip(grid, domain, strict=True)]
+    sampler = TensorLinear(shape, domain, widths)
+    filters = [HelmholtzFilter(shape, domain, r) for r in (.005, .003)]
+    controls = [rng.uniform(lo, hi, shape) for lo, hi in ((5.1, 6.9), (.36, .54))]
+    sampled = [sampler.apply(f.apply(x), bound)[0] for f, x, bound in
+               zip(filters, controls, ((4., 8.), (.3, .6)), strict=True)]
+    g = geometry_surrogate_v1(topology, *sampled, fluids=fluids, k_s_W_mK=33.5)
+    for label, fluid in zip("AB", fluids, strict=True):
+        np.testing.assert_array_equal(g.fields["scale_F_" + label],
+                                      _native_df.resolve_hx_v1(topology, fluid, *sampled))
+        np.testing.assert_array_equal(g.fields["scale_K_" + label], np.ones(grid))
+        assert not g.derivatives["scale_K_" + label].any()
+        assert bool(g.derivatives["scale_F_" + label].any()) == (fluid == "air")
+    reference = geometry_surrogate_v1(topology, *sampled, k_s=16.75)
+    np.testing.assert_allclose(g.fields["k_ss"], 2 * reference.fields["k_ss"], rtol=1e-13)
+
+    def dual(a, b):
+        assert abs(a - b) / max(1, abs(a), abs(b)) <= 1e-12
+
+    direction = rng.normal(size=(2, *shape))
+    tangent, masks = [], []
+    for f, dx in zip(filters, direction, strict=True):
+        y, z = f.apply(dx), rng.normal(size=shape)
+        dual(np.vdot(y, z), np.vdot(dx, f.transpose(z)))
+        # The native sampler requires positive physical bounds. Cancel the common offset.
+        plus, minus = (sampler.apply(4. + k * y, (.01, 8.))[0] for k in (1, -1))
+        dy = (plus - minus) / 2
+        bar, mask = rng.normal(size=grid), rng.random(grid) > .15
+        dual(np.vdot(dy * mask, bar), np.vdot(y, sampler.transpose(bar, mask)))
+        tangent.append(dy * mask)
+        masks.append(mask)
+    bars, lhs = {}, 0.
+    for key, derivative in g.derivatives.items():
+        bar = rng.normal(size=grid) / g.fields[key]
+        bars["d_" + key if key.startswith("scale_") else key] = bar
+        lhs += np.vdot(bar, np.sum(derivative * tangent, axis=0))
+    pulled = g.vjp(bars)
+    dual(lhs, np.vdot(pulled, tangent))
+    gradient = [f.transpose(sampler.transpose(v, mask)) for f, v, mask in zip(filters, pulled, masks, strict=True)]
+    dual(lhs, np.vdot(gradient, direction))
+
+
+def mass_case():
+    settings = Settings(grid=(6, 4, 4), shape=(2, 2, 2), pressure_factor=(1.03, 1.03))
+    base = compute_config(settings, np.repeat(settings.initial_mm, 8))
+    return settings, replace(
+        base, zones=ZoneInputConfig(),
+        geometry=replace(base.geometry, L_dom_m=.054, H_dom_m=.026, Lz_m=.024, k_s_W_mK=22.),
+        fluid_A=replace(base.fluid_A, mass_flow_kg_s=.004), fluid_B=replace(base.fluid_B, mass_flow_kg_s=.06),
+        bc_A=PartialBCConfig(dir=0), bc_B=PartialBCConfig(dir=3),
+    )
+
+
+@pytest.mark.parametrize("fluid", ["sco2", "co2"])
+def test_eos_design_preparation_without_native_eos_adjoint(fluid):
+    s, base = mass_case()
+    cfg = replace(base, fluid_A=FluidConfig(type=fluid, u_mps=.1, T_in_K=335., P_in_Pa=8e6))
+    problem = DesignProblem(base_config=cfg, field_spec=s.spec)
+    assert problem.case.controls["fixed_mass"] == (False, True)
+    _, _, sampled, g = problem._geometry(problem.x0)
+    np.testing.assert_array_equal(g.fields["scale_F_A"],
+                                  _native_df.resolve_hx_v1(s.topology, fluid, *(v for v, _ in sampled)))
+    assert not g.derivatives["scale_F_A"].any()
+
+
+def test_frozen_domain_fixed_mass_gradient_and_scalar_df():
+    s, base = mass_case()
+    p = DesignProblem(s, base_config=base)
+    assert p.domain_m == (.054, .026, .024) and p.actual_grid == s.grid
+    assert p.config.bc_B == base.bc_B and p.case.controls["fixed_mass"] == (True, True)
+    assert p.filters[0].mass.sum() == pytest.approx(np.prod(p.domain_m), rel=1e-13)
+    base.geometry.k_s_W_mK = 37.
+    assert p.config.geometry.k_s_W_mK == 22.
+    rng = np.random.default_rng(368)
+    x = p.x0 + rng.uniform(-.025, .025, p.x0.size)
+    d = rng.uniform(-1, 1, x.size)
+    v = p.evaluate(x)
+    for h in (1e-4, 3e-5):
+        a, b = (p.evaluate(x + k * h * d, values_only=True) for k in (1, -1))
+        assert len({pt.diagnostics["active_fingerprint_str"] for pt in (v, a, b)}) == 1
+        np.testing.assert_allclose((a.values - b.values) / (2*h), v.jacobian @ d, rtol=1e-5)
+        assert (a.smooth - b.smooth) / (2*h) == pytest.approx(v.smooth_gradient @ d, rel=1e-6)
+    assert a.diagnostics["u_in_A"] != b.diagnostics["u_in_A"]
+    penalty, _ = field_smoothness.slope_penalty(v.controls, DOMAIN_M, s.limits)
+    assert v.smooth != pytest.approx(s.smooth_weight * penalty)
+    cfd = replace(base, df_mode="cfd_smooth", flags=replace(base.flags, desktop_hx_v1=False))
+    smooth = DesignProblem(s, base_config=cfd).evaluate(x)
+    for label in "AB":
+        assert np.all(smooth.geometry.fields["scale_F_" + label] == 1.)
+        assert not smooth.geometry.derivatives["scale_F_" + label].any()
+
+
+def test_invalid_frozen_design():
+    s, base = mass_case()
+    with pytest.raises(ValueError, match="delta_levelset"):
+        DesignProblem(s, base_config=replace(base, geometry=replace(base.geometry, delta_levelset=.01)))
+    for spec in (dict(s.spec, n_ctrl_z=1), dict(s.spec, n_ctrl_y=5), dict(s.spec, symmetric_y=True),
+                 dict(s.spec, spline_order=2), dict(s.spec, n_ctrl_z=True), dict(s.spec, t_bounds=[.51, .54])):
+        with pytest.raises(ValueError):
+            DesignProblem(s, base_config=base, field_spec=spec)
+
+
+def test_cumulative_callbacks_pause_and_restart(monkeypatch):
+    settings, base = mass_case()
+    frozen = base.to_dict()
+    events, counts, accepted, calls = [], [], [], []
+    evaluate = DesignProblem.evaluate
+
+    def counted(self, x, **kwargs):
+        assert counts[-1] == len(calls) + 1
+        calls.append((x.copy(), kwargs["values_only"]))
+        return evaluate(self, x, **kwargs)
+
+    def commit(summary, controls, checkpoint):
+        assert "controls_mm" not in summary and "x" not in summary and "result_id" not in summary
+        assert summary["control_sha256"] == phase_bundle.digest(controls)
+        assert checkpoint["controls_mm"] == controls
+        assert summary["evaluation"] == counts[-1] == checkpoint["evaluations"]
+        assert all(type(summary[k]) is str for k in ("active_fingerprint", "branch_fingerprint"))
+        assert all(f"{k}_{u}" in summary for k, u in adjoint_design._UNITS.items())
+        assert set(summary["iterations_by_rhs"]) == set(adjoint_design.OBJECTIVES)
+        accepted.append((summary, checkpoint))
+
+    monkeypatch.setattr(DesignProblem, "evaluate", counted)
+    options = dict(base_config=base, on_stage=events.append, on_evaluation=counts.append, on_accepted=commit)
+    paused = optimize_design(settings, **options, steps=2, max_evaluations=24, pause_check=lambda: len(accepted) == 2)
+    assert paused.termination == "paused" and not paused.curvature_reset
+    assert len(accepted) == 2 and paused.checkpoint == accepted[-1][1]
+    parent = json.dumps(paused.checkpoint, allow_nan=False)
+    state = json.loads(parent)
+    n = paused.evaluations
+    start = len(events)
+    resumed = optimize_design(settings, **options, resume_state=state)
+    assert json.dumps(state, allow_nan=False) == parent
+    assert resumed.termination == "step_budget" and resumed.curvature_reset
+    assert resumed.checkpoint["restart_count"] == 1 and resumed.checkpoint["curvature_reset"] is True
+    np.testing.assert_array_equal(calls[n][0], paused.best.x)
+    assert not calls[n][1] and any(values_only for _, values_only in calls)
+    assert events[start]["last_committed_seq"] == 2 and events[start]["evaluations"] == n
+    assert [e["seq"] for e in events[start:]] == list(range(1, len(events) - start + 1))
+    assert all(a["evaluations"] <= b["evaluations"] for a, b in zip(events, events[1:]))
+    assert all(a["elapsed_ms"] <= b["elapsed_ms"] for a, b in zip(events[start:], events[start+1:]))
+    assert resumed.checkpoint["solver_policy"]["coarea"]["version"] == "geometry_surrogate_v1"
+    assert len(resumed.checkpoint["solver_policy"]["solver_sha256"]) == 64
+    assert [(row["seq"], row["step"]) for row, _ in accepted] == [(1, 0), (2, 1), (3, 2)]
+    assert all(k in {e["stage"] for e in events} for k in
+               ("preparing", "primal", "replay", "adjoint", "line_search", "checkpoint"))
+    assert events[-1]["last_committed_seq"] == 3 and events[-1]["curvature_reset"] is True
+    assert counts == list(range(1, resumed.evaluations + 1)) and len(calls) == resumed.evaluations <= 24
+    assert resumed.checkpoint["used_budget"] == resumed.evaluations
+    for key in ("Q_ref", "limits", "multipliers", "penalty", "max_steps", "max_evaluations"):
+        assert resumed.checkpoint[key] == state[key]
+    assert resumed.first.metrics == paused.first.metrics and resumed.best.metrics != paused.best.metrics
+    assert_history(resumed.history)
+    assert base.to_dict() == frozen
+    with pytest.raises(ValueError, match="checkpoint"):
+        optimize_design(settings, **options, resume_state=dict(state, evaluations=0))
+    with pytest.raises(ValueError, match="frozen"):
+        optimize_design(settings, **options, resume_state=state, cpu_threads=2)
+
+    def drift(self, x, **kwargs):
+        point = evaluate(self, x, **kwargs)
+        point.diagnostics["active_fingerprint_str"] = "1"
+        return point
+
+    monkeypatch.setattr(DesignProblem, "evaluate", drift)
+    with pytest.raises(ValueError, match="replay mismatch"):
+        optimize_design(settings, base_config=base, resume_state=state)
+
+
+def test_trial_pause_budget_and_cancel_priority():
+    s, base = mass_case()
+    counts = []
+    paused = optimize_design(s, base_config=base, steps=1, max_evaluations=3, on_evaluation=counts.append,
+                             pause_check=lambda: len(counts) == 2)
+    assert paused.termination == "paused" and paused.checkpoint["step"] == 0
+    assert paused.checkpoint["used_budget"] == 2 and paused.history[0]["evaluation"] == 1
+    resumed = optimize_design(s, base_config=base, resume_state=paused.checkpoint, on_evaluation=counts.append)
+    assert resumed.termination == "evaluation_budget" and counts == [1, 2, 3]
+    assert resumed.candidate_config is None
+    token = DesignCancel()
+
+    def pause():
+        token.cancel()
+        return True
+
+    with pytest.raises(CancelledError):
+        optimize_design(s, base_config=base, cancel_token=token, pause_check=pause)
+    with pytest.raises(CancelledError):
+        optimize_design(s, base_config=base, cancel_token=token.native)
+
+
+def test_no_feasible_ascent_has_no_official_candidate(tmp_path):
+    s, base = mass_case()
+    run = optimize_design(replace(s, pressure_factor=(1., 1.)), base_config=base, steps=1)
+    assert run.termination == "no_feasible_ascent" and run.candidate_config is None
+    result = official_recompute(run.baseline_config, run.candidate_config, tmp_path)
+    assert result["termination"] == "no_feasible_ascent"
+    assert result["candidate"] is None and result["comparison"]["status"] == "unavailable"
+    assert result["certification"]["states"]["handoff"] == "disabled" and not list(tmp_path.iterdir())
+
+
+def test_official_recompute_independent_archives_and_research_gate(tmp_path, monkeypatch):
+    from tm1.file_io.metrics_io import load_metrics
+    from tm1.applications.worker.study_protocol import validate
+
+    s, base = mass_case()
+    run = optimize_design(s, base_config=base, steps=1)
+    stages = []
+    root = tmp_path / "official"
+    monkeypatch.setattr(adjoint_design, "_quality", lambda *a: pytest.fail("unexpected QC"))
+    monkeypatch.setattr(phase_bundle, "write_phase_bundle", lambda *a: pytest.fail("unexpected bundle"))
+    result = official_recompute(run.baseline_config, run.candidate_config, root,
+                                pressure_factor=s.pressure_factor, smoothness=s.limits,
+                                points=(run.first, run.best), progress_cb=stages.append)
+    assert {event["stage"] for event in stages} == {"official_baseline", "official_candidate"}
+    assert [v["stage"] for v in stages if v["percent"] == 100] == ["official_baseline", "official_candidate"]
+    assert {p.name for p in root.iterdir()} == {"baseline", "candidate"}
+    comparison = result["comparison"]
+    assert comparison["status"] == "improved" and comparison["improvement_W"] > 0
+    for i, role in enumerate(("baseline", "candidate")):
+        row = result[role]
+        assert row["role"] == role and row["source"] == "official" and row["index"] == i
+        assert row["source_step"] == i and row["actual_grid"] == list(s.grid)
+        assert row["control_sha256"] == run.history[i]["control_sha256"]
+        assert row["sampled_sha256"] == run.history[i]["sampled_sha256"]
+        assert row["row_sha256"] == phase_bundle.digest({k: v for k, v in row.items() if k != "row_sha256"})
+        assert set(row["metrics"]) == set(METRICS[:6])
+        assert row["inlet_mass_kg_s"] == pytest.approx(dict(A=.004, B=.06), rel=1e-8)
+        assert set(row["smoothness"]) == {"L", "t"}
+        assert row["config"]["fluid_A"]["u_mps"] == row["inlet_velocity_m_s"]["A"]
+        assert row["config"]["fluid_A"]["mass_flow_kg_s"] == base.fluid_A.mass_flow_kg_s
+        assert {f["name"] for f in row["files"]} == {"case.yaml", "case.h5", "results.h5", "metrics.json"}
+        for f in row["files"]:
+            assert phase_bundle.file_info(root / role / f["name"]) == f
+        assert row["result_id"] == load_metrics(root / role / "metrics.json").source_result_id
+        assert row["qualification"]["physical"]["passed"] and not row["qualification"]["design"]["eligible"]
+        assert row["calibration_evidence"]["overall"]["status"] == "extrapolated"
+        assert phase_bundle.verify_result(
+            row["config"], phase_bundle.field(row["config"]),
+            (root / role, root / role, row["case_id"], row["result_id"]),
+        )["converged"]
+    assert result["baseline"]["inlet_velocity_m_s"] != result["candidate"]["inlet_velocity_m_s"]
+    assert result["baseline"]["result_id"] != result["candidate"]["result_id"]
+    cert = result["certification"]
+    validate(cert["states"], "AdjointStates", "certification.states")
+    assert cert["states"] == dict(recompute="passed", comparison="improved", physical="passed", design="rejected",
+                                  qc="not_run", handoff="disabled")
+    assert cert["handoff_if_qc_passes"] == "research_only"
+    assert cert["watermark"] == "research_unqualified"
+    assert "calibration_transfer" in cert["design"]["reasons"]
+    for role in ("baseline", "candidate"):
+        assert cert["design_by_role"][role] == result[role]["qualification"]["design"]
+    checked = adjoint_certification(result["baseline"], result["candidate"], pressure_factor=s.pressure_factor, qc="warn")
+    assert checked["states"]["handoff"] == "research_only"
+    assert checked["design"]["eligible"] is False
+    with pytest.raises(FileExistsError):
+        official_recompute(run.baseline_config, run.candidate_config, root)
+
+    # Recompute the report from the saved fields. Detect a changed unit and a changed accepted sample.
+    folder = root / "candidate"
+    row = result["candidate"]
+    metrics = json.loads((folder / "metrics.json").read_text(encoding="utf-8"))
+    args = folder, run.candidate_config, row["case_id"], row["result_id"], metrics["result_id"]
+    bad = replace(run.best, sampled_mm=(run.best.sampled_mm[0] + .001, run.best.sampled_mm[1]))
+    with pytest.raises(RuntimeError, match="sampling"):
+        adjoint_design._read_official(*args, bad)
+    metrics["metrics"]["dP_A"]["spec"]["unit"] = "kPa"
+    (folder / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+    with pytest.raises(ValueError, match="dP must use"):
+        adjoint_design._read_official(*args, run.best)
+    metrics["metrics"]["dP_A"]["spec"]["unit"] = "Pa"
+    metrics["metrics"]["dP_A"]["value"] += .1
+    (folder / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="official metrics"):
+        adjoint_design._read_official(*args, run.best)
+
+
+@pytest.mark.parametrize("outcome,comparison,design,handoff", [
+    ("eligible", "improved", "eligible", "ready"),
+    ("baseline_rejected", "improved", "rejected", "research_only"),
+    ("candidate_rejected", "improved", "rejected", "research_only"),
+    ("no_reasons", "improved", "unverified", "disabled"),
+    ("physical_failure", "improved", "eligible", "disabled"),
+    ("missing_calibration", "improved", "eligible", "disabled"),
+    ("unresolved_calibration", "improved", "eligible", "disabled"),
+    ("no_gain", "no_gain", "eligible", "disabled"),
+    ("pressure", "constraint_failed", "eligible", "disabled"),
+])
+def test_four_decisions_on_verified_fixture(tmp_path, monkeypatch, outcome, comparison, design, handoff):
+    s, base = mass_case()
+    base = replace(base, fluid_A=FluidConfig(type="sco2", u_mps=.1, T_in_K=335., P_in_Pa=8e6))
+    first = compute_config(s, np.repeat(s.initial_mm, 8), base_config=base)
+    last = compute_config(s, np.repeat((7.24, .48), 8), base_config=base)
+    roles = []
+
+    def fixture(request, point, folder, *, solver_path):
+        roles.append(folder.name)
+        candidate = folder.name == "candidate"
+        metrics = dict.fromkeys(METRICS[:6], 100.)
+        if candidate:
+            metrics.update(Q_adv_A=100. if outcome == "no_gain" else 101.,
+                           dP_B=104. if outcome == "pressure" else 103.)
+        rejected = outcome == folder.name + "_rejected" or (candidate and outcome == "no_reasons")
+        physical = dict(passed=not (candidate and outcome == "physical_failure"))
+        gate = dict(status="rejected" if rejected else "eligible", eligible=not rejected,
+                    reasons=["model_scope", "speed_extrapolation"] if rejected and outcome != "no_reasons" else [])
+        status = "extrapolated" if rejected or outcome == "unresolved_calibration" else "measured"
+        calibration = dict(overall=dict(status=status, evidence_sha256="a" * 64))
+        return dict(metrics=metrics, qualification=dict(physical=physical, design=gate),
+                    calibration_evidence={} if outcome == "missing_calibration" else calibration)
+
+    monkeypatch.setattr(adjoint_design, "_official", fixture)
+    result = official_recompute(first, last, tmp_path, pressure_factor=s.pressure_factor, source_step=3)
+    assert roles == ["baseline", "candidate"]
+    assert result["candidate"]["source_step"] == 3 and result["candidate"]["index"] == 1
+    assert result["comparison"]["status"] == comparison
+    cert = result["certification"]
+    assert cert["states"]["design"] == design and cert["handoff_if_qc_passes"] == handoff
+    assert cert["states"]["physical"] == ("failed" if outcome == "physical_failure" else "passed")
+    if design == "rejected":
+        assert cert["design"]["reasons"] == ["model_scope", "speed_extrapolation"]
+        assert cert["watermark"] == "research_unqualified"
+    for qc in ("not_run", "fail", "unresolved", "pass", "warn"):
+        cert = adjoint_certification(result["baseline"], result["candidate"], pressure_factor=s.pressure_factor, qc=qc)
+        assert cert["states"]["handoff"] == (handoff if qc in ("pass", "warn") else "disabled")
+
+
+def test_official_rejects_changed_baseline_and_cancellation(tmp_path):
+    s, base = mass_case()
+    first = compute_config(s, np.repeat(s.initial_mm, 8), base_config=base)
+    for last in (replace(first, fluid_A=replace(first.fluid_A, mass_flow_kg_s=.005)),
+                 replace(first, geometry=replace(first.geometry, k_s_W_mK=27.)),
+                 replace(first, bc_B=PartialBCConfig(dir=2))):
+        with pytest.raises(ValueError, match="frozen baseline"):
+            official_recompute(first, last, tmp_path)
+    token = DesignCancel()
+    with pytest.raises(CancelledError):
+        official_recompute(first, first, tmp_path, cancel=token, progress_cb=lambda info: token.cancel())
+    assert not list(tmp_path.iterdir())
+
+
+def test_cancel_while_verifying_keeps_unfinished_role_private(tmp_path, monkeypatch):
+    s, base = mass_case()
+    first = compute_config(s, np.repeat(s.initial_mm, 8), base_config=base)
+    token = DesignCancel()
+    read = adjoint_design._read_official
+
+    def interrupt(*args):
+        assert not (tmp_path / "baseline").exists()
+        row = read(*args)
+        token.cancel()
+        return row
+
+    monkeypatch.setattr(adjoint_design, "_read_official", interrupt)
+    with pytest.raises(CancelledError):
+        official_recompute(first, first, tmp_path, cancel=token)
+    assert not list(tmp_path.iterdir())
 
 
 def assert_history(history):

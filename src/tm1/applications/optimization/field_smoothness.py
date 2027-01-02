@@ -150,6 +150,32 @@ def gradient_certificate(field, name):
     return upper, list(map(int, worst[:ndim]))
 
 
+def slope_penalty(controls_mm, domain_m, smoothness):
+    """Return the sum of mean squared edge slopes and its control gradient."""
+    limits = normalize_smoothness(smoothness)
+    controls = np.asarray(reject_boolean(controls_mm), dtype=float)
+    lengths = np.asarray(reject_boolean(domain_m), dtype=float)
+    if (controls.ndim not in (3, 4) or controls.shape[0] != 2 or lengths.shape != (controls.ndim - 1,)
+            or not np.all(np.isfinite(lengths) & (lengths > 0))):
+        raise ValueError("invalid control domain")
+    gradient = np.zeros_like(controls)
+    value = 0.0
+    for name, row, g in zip(("max_grad_L", "max_grad_t"), controls, gradient, strict=True):
+        if name not in limits:
+            continue
+        for axis, length in enumerate(lengths):
+            if row.shape[axis] == 1:
+                continue
+            scale = (row.shape[axis] - 1) / (1000 * length * limits[name])
+            diff = np.diff(row, axis=axis) * scale
+            value += np.mean(diff**2)
+            delta = (2 * scale / diff.size) * np.moveaxis(diff, axis, 0)
+            target = np.moveaxis(g, axis, 0)
+            target[1:] += delta
+            target[:-1] -= delta
+    return float(value), gradient
+
+
 def _measure(x, spec, domain_m, smoothness):
     settings = normalize_smoothness(smoothness)
     edges = control_edges(spec, domain_m, settings)

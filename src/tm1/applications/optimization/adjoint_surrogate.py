@@ -17,6 +17,7 @@ from scipy.sparse.linalg import splu
 
 from tm1.cpp_interface import _native_df, _native_geometry
 from tm1.data_types.compute_config import GeometryConfig
+from tm1.data_types.numeric_inputs import reject_boolean
 from tm1.model_configs.df_domain import TRAIN_L, TRAIN_L_NODES, TRAIN_T, TRAIN_T_NODES
 from tm1.model_configs.model_parameters import load_model_parameters, load_preparation_df_parameters
 from tm1.physical_models.continuous_field import _cell_centres, control_axis
@@ -56,6 +57,11 @@ def _coarea(topology):
     return CubicSpline(levels, table[1:].T), sha256(table).hexdigest()
 
 
+def coarea_identity(topology):
+    """Identify the exact table that defines the proxy geometry."""
+    return dict(version=VERSION, topology=topology, table_sha256=_coarea(topology)[1])
+
+
 def coarea_audit(topology):
     """Compare the surrogate with PhiIndex(128) on the fixed 161 by 121 grid."""
     length, wall = np.meshgrid(np.linspace(*TRAIN_L, 161), np.linspace(*TRAIN_T, 121), indexing="ij")
@@ -66,22 +72,24 @@ def coarea_audit(topology):
                        ("D_h", fields["Dh_A"]), ("K_ss", fields["k_ss"])):
         diff = value / ref[key] - 1
         errors[key] = dict(max_abs=float(np.max(np.abs(diff))), rms=float(np.sqrt(np.mean(diff**2))))
-    spline, digest = _coarea(topology)
+    spline, _ = _coarea(topology)
     limits = _native_geometry.threshold(topology, np.array([TRAIN_T[0] / TRAIN_L[1], TRAIN_T[1] / TRAIN_L[0]]))
     slopes = spline(np.linspace(*limits, 50000), 1)
-    return dict(version=VERSION, topology=topology, table_sha256=digest, knots=513, delta=0,
+    return dict(**coarea_identity(topology), knots=513, delta=0,
                 generator="phi_grid(192), 512 bins, reflected tent 10, not-a-knot cubic",
                 L_bounds_mm=TRAIN_L, t_bounds_mm=TRAIN_T, level_bounds=limits.tolist(),
                 slope_samples=len(slopes), nonpositive_volume_slopes=int(np.sum(slopes[:, 0] <= 0)),
                 positive_area_slopes=int(np.sum(slopes[:, 1] > 0)), relative_to_phi128=errors)
 
 
-@lru_cache(maxsize=2)
-def _node_values(topology):
+@lru_cache(maxsize=3)
+def _node_values(topology, per_cell):
     # The native values at the grid corners also define the HX bilinear
     # patches. The air clamp limits are a subset of these knots.
     length, wall = np.meshgrid(*_NODES, indexing="ij")
-    return (*_native_df.fixed(topology, length, wall), _native_df.resolve_hx_v1(topology, "air", length, wall))
+    air = (_native_df.gyroid_air_hx_sf(length, wall) if per_cell
+           else _native_df.resolve_hx_v1(topology, "air", length, wall))
+    return (*_native_df.fixed(topology, length, wall), air)
 
 
 def _bracket(x, nodes, side):
@@ -120,16 +128,31 @@ class Geometry:
 
 
 def geometry_surrogate_v1(topology, L_mm, t_mm, *, fluids=("air", "water"),
-                          k_s=GeometryConfig.k_s_W_mK, delta=0.0, side="right"):
+                          k_s=GeometryConfig.k_s_W_mK, delta=0.0, side="right",
+                          k_s_W_mK=None, desktop_hx_v1=True, df_scales=None, per_cell_hx_transfer=False):
     """Evaluate one consistent smooth coarea map and exact piecewise DF/HX laws.
 
     At grid nodes, side selects the adjacent patch outside the DF snap band.
     In the open snap band the snapped coordinate has zero DF derivative.
+    Supply the prepared (K, F) factors per side for scalar DF corrections.
+    The desktop resolver returns F only. Desktop K stays at unity.
     """
+    if k_s_W_mK is not None:
+        k_s = k_s_W_mK
+    reject_boolean((k_s, delta, L_mm, t_mm))
     if topology not in ("Gyroid", "Diamond") or delta != 0 or not np.isfinite(k_s) or k_s <= 0:
         raise ValueError("expected Gyroid or Diamond at zero offset and positive conductivity")
-    if len(fluids) != 2 or set(fluids) - {"air", "water"} or side not in ("left", "right"):
+    if len(fluids) != 2 or set(fluids) - {"air", "water", "sco2", "co2"} or side not in ("left", "right"):
         raise ValueError("invalid fluids or knot side")
+    if per_cell_hx_transfer and (desktop_hx_v1 or topology != "Gyroid" or tuple(fluids) != ("air", "water")):
+        raise ValueError("invalid per-cell HX policy")
+    if df_scales is None:
+        df_scales = ((1., 1.), (1., 1.))
+    scales = np.asarray(reject_boolean(df_scales), dtype=float)
+    if scales.shape != (2, 2) or not np.all(np.isfinite(scales) & (scales > 0)):
+        raise ValueError("invalid prepared DF scales")
+    if desktop_hx_v1 and np.any(scales != 1):
+        raise ValueError("desktop HX uses field factors and unit scalar scales")
     L, t = np.broadcast_arrays(np.asarray(L_mm, dtype=float), np.asarray(t_mm, dtype=float))
     for x, (lo, hi) in zip((L, t), (TRAIN_L, TRAIN_T), strict=True):
         if not x.size or not np.all((x >= lo) & (x <= hi)):
@@ -161,7 +184,7 @@ def geometry_surrogate_v1(topology, L_mm, t_mm, *, fluids=("air", "water"),
     K, cF = _native_df.fixed(topology, L, t)
     fields.update(K=K, cF=cF)
     slopes = {}
-    for key, table in zip(("K", "cF", "air"), _node_values(topology), strict=True):
+    for key, table in zip(("K", "cF", "air"), _node_values(topology, per_cell_hx_transfer), strict=True):
         p, q, r, s = table[i, j], table[i + 1, j], table[i, j + 1], table[i + 1, j + 1]
         x, y = (u, v) if key == "air" else (np.where(snap_l, 1, u), np.where(snap_t, 1, v))
         derivative = np.stack([((1 - y) * (q - p) + y * (s - r)) / dl,
@@ -170,12 +193,17 @@ def geometry_surrogate_v1(topology, L_mm, t_mm, *, fluids=("air", "water"),
             derivative *= ~np.stack([snap_l, snap_t])
         slopes[key] = derivative
     jac.update(K=slopes["K"], cF=slopes["cF"])
-    for label, fluid in zip("AB", fluids, strict=True):
+    for label, fluid, (sk, sf) in zip("AB", fluids, scales, strict=True):
+        factor = np.full_like(L, sf)
+        if desktop_hx_v1:
+            factor = _native_df.resolve_hx_v1(topology, fluid, L, t)
+        elif per_cell_hx_transfer and fluid == "air":
+            factor = _native_df.gyroid_air_hx_sf(L, t)
+        air_patch = fluid == "air" and (desktop_hx_v1 or per_cell_hx_transfer)
         for key, value, derivative in (
             ("eps", eps / 2, deps / 2), ("A0", area, darea), ("Dh", diameter, ddiameter),
-            ("scale_F", _native_df.resolve_hx_v1(topology, fluid, L, t),
-             slopes["air"] if fluid == "air" else np.zeros_like(dlevel)),
-            ("scale_K", np.ones_like(L), np.zeros_like(dlevel)),
+            ("scale_F", factor, slopes["air"] if air_patch else np.zeros_like(dlevel)),
+            ("scale_K", np.full_like(L, sk), np.zeros_like(dlevel)),
         ):
             fields[key + "_" + label] = value
             jac[key + "_" + label] = derivative
@@ -190,7 +218,7 @@ class HelmholtzFilter:
     def __init__(self, shape, domain_m, radius_m):
         if not np.isfinite(radius_m) or radius_m < 0 or min(shape) < 2:
             raise ValueError("invalid filter radius or control counts")
-        if not np.all(np.isfinite(domain_m)) or min(domain_m) <= 0:
+        if len(domain_m) != len(shape) or not np.all(np.isfinite(domain_m)) or min(domain_m) <= 0:
             raise ValueError("invalid domain")
         self.shape = tuple(shape)
         self.mass = np.ones(shape)
@@ -220,7 +248,11 @@ class HelmholtzFilter:
         return offset + self._lu.solve((self.mass * (x - offset)).ravel()).reshape(self.shape)
 
     def transpose(self, g):
-        return self.mass * self._lu.solve(np.asarray(g).ravel(), trans="T").reshape(self.shape)
+        g = np.asarray(g, dtype=float)
+        result = self.mass * self._lu.solve(g.ravel(), trans="T").reshape(self.shape)
+        # Transpose the offset in apply, including the finite solve error.
+        result.flat[0] += np.sum(g - result)
+        return result
 
 
 class TensorLinear:
