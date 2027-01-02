@@ -144,6 +144,76 @@ struct Fixture {
     }
 };
 
+void contract() {
+    Fixture fixture;
+    Options options;
+    check(options.preconditioner == "frozen" && options.valid_preconditioner(), "frozen default");
+    check(options.flow_dof_limit == 14000 && options.total_dof_limit == 38000 && options.cell_limit == 3456 &&
+              options.max_flow_dof_per_side == 0., "default budget");
+    options.preconditioner = "shift";
+    check(!options.valid_preconditioner(), "unknown preconditioner");
+    options.preconditioner = "continuity_shift";
+    check(options.valid_preconditioner(), "reserved preconditioner");
+    const auto pending = solve(fixture.data, Full3DControl{}, options);
+    check(pending.status == "unsupported_mode" && pending.gradients.empty(), "no implicit substitution");
+    options.preconditioner = "frozen";
+
+    const std::array<View, 2> exits{view(fixture.opening_a), view(fixture.opening_b)};
+    const std::array<bool, 2> borders{true, false};
+    check(options.check_budget(fixture.grid, exits, borders) == 352 && options.max_flow_dof_per_side == 124.,
+          "MAC count with pressure border");
+    auto reject = [&](Options limited, const GridView &grid, const char *reason) {
+        try {
+            limited.check_budget(grid, exits, borders);
+            check(false, "budget exceeded");
+        } catch (const Failure &error) {
+            check(error.status == "resource_limit" && error.reason == reason, error.reason);
+        }
+    };
+    auto limited = options;
+    limited.flow_dof_limit = 123;
+    reject(limited, fixture.grid, "flow DOF limit");
+    limited = options;
+    limited.total_dof_limit = 351;
+    reject(limited, fixture.grid, "total DOF limit");
+    const GridView large{24, 12, 13, {}, {}, {}};
+    limited = options;
+    limited.cell_limit = 27000;
+    reject(limited, large, "cell limit");
+    limited.benchmark = true;
+    limited.check_budget(large, exits, borders);
+    reject(limited, {32, 16, 16, {}, {}, {}}, "flow DOF limit");
+
+    auto state = fixture.state(false, false);
+    const auto &water = state.sides[1];
+    check(!water.uses_true_h && !water.has_pressure_border && !water.local_pressure_transport &&
+              water.h.empty() && water.cp.empty() && water.kf_actual.empty() && water.mass_flow_set == 0. &&
+              water.energy_relation == "integral_cp_T" && water.pressure_source_flow == "inlet" &&
+              water.pressure_source_nu == "inlet" && water.pressure_source_h == "local" &&
+              water.eos_backend == "model" && water.exact_final, "ordinary side defaults");
+    Output out;
+    System sys(state, options, out);
+    check(!sys.uses_true_h() && sys.has_pressure_border(0) && !sys.has_pressure_border(1), "air border");
+    check(!sys.uses_continuity_shift(), "frozen thermal preconditioner");
+    options.preconditioner = "continuity_shift";
+    check(sys.uses_continuity_shift(), "shift request");
+    state.sides[1].uses_true_h = state.sides[1].has_pressure_border = true;
+    check(sys.uses_true_h() && sys.has_pressure_border(1), "explicit pressure border");
+
+    out.branches = 18446744073709551615ULL;
+    out.active = 9007199254740993ULL;
+    out.meta["phase"] = "test";
+    out.gradients["a"]["K"] = {1.};
+    out.partial["a"] = {1., 2.};
+    out.partial_reference["a"]["L_ref"] = 1.;
+    out.has_partial_gradient = true;
+    out.prepare_for_export(false);
+    check(out.status == "linear_failed" && !out.has_partial_gradient && out.gradients.empty() &&
+              out.partial.empty() && out.partial_reference.empty(), "incomplete gradient");
+    check(out.meta.at("phase") == "test" && out.meta.at("branch_fingerprint_str") == "18446744073709551615" &&
+              out.meta.at("active_fingerprint_str") == "9007199254740993", "exact fingerprint strings");
+}
+
 void residual_dot(bool plane, bool sou) {
     Fixture fixture;
     const State state = fixture.state(plane, sou);
@@ -248,7 +318,9 @@ int main(int argc, char **argv) {
         if (argc != 2)
             return 2;
         const std::string suite = argv[1];
-        if (suite == "lu")
+        if (suite == "contract")
+            contract();
+        else if (suite == "lu")
             factor_reuse();
         else if (suite == "vjp") {
             residual_dot(true, true);

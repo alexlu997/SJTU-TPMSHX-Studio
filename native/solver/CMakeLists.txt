@@ -182,8 +182,13 @@ target_compile_options(tpmshx_solver_stage PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
 include("${TPMSHX_ROOT}/native/bindings/nanobind.cmake")
 tpmshx_bind_stage(solver)
 add_library(tpmshx_adjoint STATIC
+    adjoint/state.hpp adjoint/residual.hpp
     adjoint/state.cpp adjoint/residual.cpp adjoint/flow_rows.cpp
     adjoint/thermal_vjp.cpp adjoint/objectives.cpp adjoint/linear.cpp adjoint/verify.cpp)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/adjoint/true_h_vjp.cpp")
+    target_sources(tpmshx_adjoint PRIVATE adjoint/true_h_vjp.cpp)
+    target_compile_definitions(tpmshx_adjoint PUBLIC TPMSHX_ADJOINT_TRUE_H_ROWS)
+endif()
 target_link_libraries(tpmshx_adjoint PUBLIC tpmshx_solver_stage tpmshx_capture_math SuperLU::LU)
 target_compile_options(tpmshx_adjoint PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
 target_link_libraries(_tm1_solver PRIVATE tpmshx_adjoint)
@@ -313,6 +318,18 @@ target_compile_options(adjoint_unit PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
 add_test(NAME adjoint_colamd_reuse COMMAND adjoint_unit lu)
 add_test(NAME adjoint_residual_vjp COMMAND adjoint_unit vjp)
 add_test(NAME adjoint_sou_schur COMMAND adjoint_unit schur)
+add_test(NAME adjoint_contract COMMAND adjoint_unit contract)
+
+# Register each solver test when its translation unit joins the build.
+foreach(suite IN ITEMS adjoint_eos adjoint_flow_replay adjoint_enthalpy adjoint_real_schur)
+    if(EXISTS "${TPMSHX_ROOT}/tests/cpp/${suite}.cpp")
+        add_executable(${suite} "${TPMSHX_ROOT}/tests/cpp/${suite}.cpp")
+        target_link_libraries(${suite} PRIVATE tpmshx_adjoint)
+        target_compile_options(${suite} PRIVATE ${TPMSHX_SOLVER_FP_OPTIONS})
+        add_test(NAME ${suite} COMMAND ${suite})
+        list(APPEND warning_targets ${suite})
+    endif()
+endforeach()
 
 list(APPEND warning_targets tpmshx_adjoint adjoint_unit conservative_energy_smoke simple_2d_smoke simple_3d_unit
     simple_3d_axis_parity simple_3d_axis_parity_scalar tpmshx_simd_kernels_scalar

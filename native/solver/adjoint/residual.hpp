@@ -69,6 +69,7 @@ struct Flow {
     std::array<std::vector<int>, 3> index;
     std::array<Row, 3> velocity, mass;
     Row rho, mu, eps, permeability, drag, hv, k;
+    Row h, cp, kf_actual;
     Scalar mean_ratio;
 };
 struct System {
@@ -78,12 +79,19 @@ struct System {
     std::array<Flow, 2> flow;
     int thermal{}, variables{}, inputs{};
     std::vector<Triplet> entries;
-    Matrix jacobian_t, design_t, inner_t;
+    Matrix jacobian_t, design_t;
+    Matrix inner_t; // Keep the thermal preconditioner separate from the exact transpose.
     Vector x, residual;
     std::array<Scalar, 7> metrics;
     bool initialized = false;
     explicit System(const State &, const Options &, Output &);
     void assemble();
+    bool uses_true_h() const { return state.sides[0].uses_true_h || state.sides[1].uses_true_h; }
+    bool uses_continuity_shift() const { return options.preconditioner == "continuity_shift"; }
+    bool has_pressure_border(size_t j) const {
+        const auto &side = state.sides[j];
+        return side.air() || side.has_pressure_border;
+    }
     Scalar variable(int col) const { return {x[col], col}; }
     Scalar field(size_t id, size_t cell) const {
         return variable(variables + static_cast<int>(id * state.count() + cell));
@@ -99,6 +107,9 @@ struct System {
     void properties(size_t);
     void momentum(size_t);
     void thermal_rows();
+#ifdef TPMSHX_ADJOINT_TRUE_H_ROWS
+    void true_h_rows();
+#endif
     void objectives(size_t, const model_h_coupled::CoupledSideView &, const Values &);
 };
 void linear(System &);

@@ -27,7 +27,7 @@ void validate(bool test, const char *message) {
 }
 void read_options(ad::Options &o, nb::dict options, nb::list objectives, bool plane) {
     const std::set<std::string> known{"backend",       "rtol",       "max_steps",    "memory_bytes",
-                                      "return_fields", "replay_tol", "branch_policy"};
+                                      "return_fields", "replay_tol", "branch_policy", "preconditioner"};
     for (auto item : options)
         validate(known.count(nb::cast<std::string>(item.first)) != 0, "unknown adjoint option");
     o.backend = get(options, "backend", o.backend);
@@ -37,6 +37,9 @@ void read_options(ad::Options &o, nb::dict options, nb::list objectives, bool pl
     o.memory_bytes = get(options, "memory_bytes", o.memory_bytes);
     o.return_fields = get(options, "return_fields", false);
     o.branch_policy = get(options, "branch_policy", o.branch_policy);
+    if (options.contains("preconditioner"))
+        validate(nb::try_cast(options["preconditioner"], o.preconditioner, false) && o.valid_preconditioner(),
+                 "invalid adjoint preconditioner");
     validate(o.backend == "auto" || o.backend == "fgmres" || o.backend == "lu", "invalid adjoint backend");
     validate(o.branch_policy == "one_sided" || o.branch_policy == "reject", "invalid branch policy");
     validate(o.replay_tol > 0. && o.replay_tol <= 1.e-10 && o.rtol > 0. && o.rtol <= 1.e-10 && o.max_steps >= 1 &&
@@ -126,6 +129,7 @@ nb::dict call(nb::dict prepared, nb::dict controls, nb::list objectives, nb::dic
     const auto settings = identity(nb::make_tuple(controls, objectives, options));
     const auto primal = identity(nb::make_tuple(prepared, controls));
     ad::Output result;
+    size_t variables = 0;
     try {
         if (cancel && cancel->flag.load()) {
             result.status = "cancelled";
@@ -151,6 +155,8 @@ nb::dict call(nb::dict prepared, nb::dict controls, nb::list objectives, nb::dic
                     o.plane_sf[j] = {drag.scale_forchheimer};
             }
             nb::gil_scoped_release release;
+            variables = o.check_budget(data.grid, {data.sides[0].outlet_geometry, data.sides[1].outlet_geometry},
+                                       {data.sides[0].fluid == Fluid::air, data.sides[1].fluid == Fluid::air});
             result = ad::solve(data, c, o);
         } else {
             VolumeInputHolder holder(prepared, controls);
@@ -160,8 +166,13 @@ nb::dict call(nb::dict prepared, nb::dict controls, nb::list objectives, nb::dic
             Full3DControl c{};
             stage.adjoint_input(data, c);
             nb::gil_scoped_release release;
+            variables = o.check_budget(data.geometry.grid, {data.a.outlet_opening, data.b.outlet_opening},
+                                       {data.a.fluid == Fluid::air, data.b.fluid == Fluid::air});
             result = ad::solve(data, c, o);
         }
+    } catch (const ad::Failure &e) {
+        result.status = e.status;
+        result.reason = e.reason;
     } catch (const std::bad_alloc &) {
         result.status = "resource_limit";
     } catch (const stages::PlaneError &e) {
@@ -170,6 +181,12 @@ nb::dict call(nb::dict prepared, nb::dict controls, nb::list objectives, nb::dic
     } catch (const stages::VolumeError &e) {
         result.status = "unsupported_mode";
         result.reason = e.what();
+    }
+    result.prepare_for_export(o.values_only);
+    result.meta["preconditioner"] = o.preconditioner;
+    if (variables && result.diagnostics.count("dof_B")) {
+        result.diagnostics["max_flow_dof_per_side"] = o.max_flow_dof_per_side;
+        result.diagnostics["variables"] = static_cast<double>(variables);
     }
     nb::dict answer, gradients, units;
     const auto extent = nb::tuple(nb::cast(shape));
@@ -181,6 +198,8 @@ nb::dict call(nb::dict prepared, nb::dict controls, nb::list objectives, nb::dic
     answer["settings_sha256"] = settings;
     answer["primal_id"] = primal;
     answer["values"] = result.values;
+    answer["meta"] = result.meta;
+    answer["has_partial_gradient"] = result.has_partial_gradient;
     for (const auto &obj : o.objectives)
         units[obj.id.c_str()] = obj.unit;
     answer["units"] = units;

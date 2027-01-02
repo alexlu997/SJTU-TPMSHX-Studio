@@ -6,6 +6,7 @@
 #include <nanobind/stl/unique_ptr.h>
 #include <nanobind/stl/vector.h>
 #include "common/ndarray.hpp"
+#include "adjoint/state.hpp"
 #include "../solver/quick_design/quick_design_stage.hpp"
 #include "native_state_build.hpp"
 #include <exception>
@@ -140,6 +141,27 @@ void bind_solver(nb::module_& module) {
     bind_volume(module);
     bind_adjoint(module);
     module.attr("ADJOINT_INTERFACE_VERSION") = 1;
+    const auto version = nb::cast<int>(module.attr("ADJOINT_INTERFACE_VERSION"));
+    module.def("adjoint_capabilities", [version]() {
+        const adjoint::Options defaults;
+        nb::dict caps, limits;
+        limits["cell_limit"] = defaults.cell_limit;
+        limits["flow_dof_limit"] = defaults.flow_dof_limit;
+        limits["total_dof_limit"] = defaults.total_dof_limit;
+        limits["memory_bytes"] = defaults.memory_bytes;
+        caps["interface_version"] = version;
+        caps["dimensions"] = nb::make_tuple(2, 3);
+        caps["fluids"] = nb::make_tuple("air", "water");
+        caps["energy_models"] = nb::make_tuple("integral_cp_T");
+        caps["flow_pressure_modes"] = nb::make_tuple("inlet", "local");
+        caps["df_policies"] = nb::make_tuple("cfd_smooth", "experimental");
+        caps["momentum_orders"] = nb::make_tuple("fou", "sou");
+        caps["preconditioners"] = nb::make_tuple(defaults.preconditioner);
+        caps["objectives"] = nb::tuple(nb::cast(adjoint::metric_names));
+        caps["limits"] = limits;
+        caps["supports_cancel"] = true;
+        return caps;
+    });
     module.attr("A1_INTERFACE_VERSION") = 1;
     module.attr("INTERFACE_VERSION") = 3;
     module.attr("BUILD_ID") = TPMSHX_STATE_BUILD_ID;
