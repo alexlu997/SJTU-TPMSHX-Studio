@@ -182,6 +182,8 @@ pub async fn report_profiles(
         })
         .await
         .map_err(|_| super::IO)??;
+        drop(_dialog);
+        actor.invalidate_adjoint().await;
     }
     Ok(json!({"profiles":Settings::load(root)?.legacy_view(root)?,"transport":transport::counts()}))
 }
@@ -231,7 +233,11 @@ pub async fn report_settings(
         return Err(BUSY.into());
     }
     let root = &paths().v1;
-    tauri::async_runtime::spawn_blocking(move || {
+    let changed = matches!(
+        action,
+        SettingsAction::Save { .. } | SettingsAction::Remove { .. }
+    );
+    let view = tauri::async_runtime::spawn_blocking(move || {
         let mut state = Settings::load(root)?;
         match action {
             SettingsAction::Read => {}
@@ -245,7 +251,11 @@ pub async fn report_settings(
         state.view(root)
     })
     .await
-    .map_err(|_| super::IO)?
+    .map_err(|_| super::IO)??;
+    if changed {
+        actor.invalidate_adjoint().await;
+    }
+    Ok(view)
 }
 struct Slot<'a>(&'a HarnessActor, Abort, (String, u32));
 impl Drop for Slot<'_> {
@@ -255,6 +265,18 @@ impl Drop for Slot<'_> {
     }
 }
 impl HarnessActor {
+    async fn invalidate_adjoint(&self) {
+        // Keep the profiles guard until all threads drop their old approvals.
+        let threads = self
+            .registry
+            .recover_lock()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for thread in threads {
+            thread.turn.lock().await.study.invalidate_adjoint();
+        }
+    }
     fn thread(&self, id: &str) -> Reply<Arc<ThreadActor>> {
         if !super::valid_id(id) {
             return Err(super::IO.into());
@@ -486,6 +508,7 @@ impl Turn<'_> {
             let scope = json!({"selected_studies":(1..=msg.selected_studies.len()).map(|i|format!("study{i}")).collect::<Vec<_>>(),
                 "selected_picks":msg.selected_picks.iter().enumerate().map(|(i,p)|json!({"alias":format!("pick{}",i+1),"grid":p["pick"]["grid"],"variant":p["pick"]["variant"],"row":p["pick"]["key"]["index"]})).collect::<Vec<_>>()});
             prompt.instructions.push_str(&format!("\n本轮研究授权 {scope}。研究指标用 [[fact:s序号c列号:指标]]，几何核查用 [[fact:q序号:指标]]，只使用工具或台账授予的别名。筛选仅作初筛，禁止跨组排名。仅处理明确的研究提案，格式为快速选型 study1、参数化优化 study1、连续优化 study1、精网格复核 pick1、离线预览 pick1，后接完整赋值，如 初始点=4、精网格=24×12×12、采样=12×12×12、工况1 A侧入口温度=350 K。所有提案由用户人工确认。"));
+            prompt.instructions.push_str("\n伴随优化 study1 仅可按原伴随研究提案，mode=adjoint，changes=[]，必须人工批准。用 get_study_summary 核对正式基线 0 和候选 1，代理步只说明来源，禁止作为正式指标引用。分别说明复算与比较、物理、设计及几何核查资格，批准不授予交接、发送或恢复权限。");
             prompt.estimated_tokens =
                 compaction::estimate_tokens(&prompt.instructions, &prompt.messages);
         }
@@ -659,6 +682,7 @@ impl Turn<'_> {
                             self.generation,
                             p,
                             json!([msg.selected_studies, msg.selected_picks]),
+                            &self.entry,
                         );
                     }
                 };
@@ -2992,53 +3016,63 @@ pub async fn report_study_approve(
 ) -> Reply<Value> {
     use super::{study_report as facts, study_tools};
     let thread = actor.thread(&id)?;
+    let profiles = actor.profiles.try_lock().map_err(|_| BUSY)?;
     let mut gate = thread.command()?;
     let root = paths().v1.join("threads");
-    let mut row = current(&root, &id, &hash)?;
-    stable(&session, generation, &id)?;
     let selection = json!([selected_studies, selected_picks]);
-    let pending = gate
-        .study
-        .peek(&row, generation, &token, &study_proposal_hash, &selection)?;
-    let p = &pending.proposal;
-    let mut w = session.current(generation).await?;
-    if !crate::study::try_complete_deferred_recovery(&session, &mut w).await?
-        || w.close_prompt().is_some()
-    {
-        return Err(BUSY.into());
-    }
-    for r in &selected_picks {
-        facts::read(&mut w, r).await?;
-    }
-    for r in &selected_studies {
-        let b = facts::rpc(&mut w, json!({"v":1,"op":"report_basis","ref":r})).await?;
-        facts::require(b["ref"] == *r)?;
-        if p["source_refs"][0] == *r {
-            let mut base = b["original"].clone();
-            if base["kind"] == "quick" {
-                base["based_on_sha256"] = Value::Null;
-            }
-            facts::require(facts::digest(&base)? == p["base_sha256"])?;
+    let prepared: Reply<_> = async {
+        let row = current(&root, &id, &hash)?;
+        stable(&session, generation, &id)?;
+        let pending =
+            gate.study
+                .peek(&row, generation, &token, &study_proposal_hash, &selection)?;
+        let p = &pending.proposal;
+        if p["kind"] == "adjoint" {
+            let settings = Settings::load(&paths().v1)?;
+            pending.check_model(settings.find(&settings.active)?)?;
+            facts::require(selected_studies.contains(&p["source_refs"][0]))?;
         }
-    }
-    let task = study_tools::executable(&p["task"])?;
-    let info = study_tools::plan(&mut w, &task).await?;
-    facts::require(
-        [
-            "compute_sha256",
-            "resources_sha256",
-            "engine_sha256",
-            "task_sha256",
-        ]
-        .iter()
-        .all(|k| info[*k] == p[*k]),
-    )?;
-    let a = json!({"proposal_seq":row.seq,"request_id":pending.request,"automatic":false,
+        let mut w = session.current(generation).await?;
+        if !crate::study::try_complete_deferred_recovery(&session, &mut w).await?
+            || w.close_prompt().is_some()
+        {
+            return Err(BUSY.into());
+        }
+        for r in &selected_picks {
+            facts::read(&mut w, r).await?;
+        }
+        for r in &selected_studies {
+            let b = study_tools::basis(&mut w, r).await?;
+            if p["source_refs"][0] == *r {
+                let mut base = b["original"].clone();
+                if base["kind"] == "quick" {
+                    base["based_on_sha256"] = Value::Null;
+                }
+                facts::require(
+                    b["read_only"] == false
+                        && base["kind"] == p["kind"]
+                        && facts::digest(&base)? == p["base_sha256"],
+                )?;
+            }
+        }
+        let task = study_tools::executable(&p["task"])?;
+        let info = study_tools::plan(&mut w, &task).await?;
+        study_tools::check_plan(p, &task, &info)?;
+        let a = json!({"proposal_seq":row.seq,"request_id":pending.request,"automatic":false,
         "study_proposal_hash":study_proposal_hash,"task_sha256":p["task_sha256"]});
-    let req = json!({"v":1,"op":"report_submit","request_id":pending.request,"task":task,
+        let req = json!({"v":1,"op":"report_submit","request_id":pending.request,"task":task,
         "compute_sha256":p["compute_sha256"],"origin":submission::study_origin(&row.id,&a)});
-    drop(w);
+        Ok((row, req, a, w))
+    }
+    .await;
+    let (mut row, req, a, worker) = prepared.map_err(|e| {
+        if e != BUSY && gate.study.invalidate_adjoint_token(&token) {
+            return format!("{e}。伴随优化提案已失效，请重新提案。");
+        }
+        e
+    })?;
     let lease = crate::study::reserve_report(&session, generation, &req, &row.id)?;
+    drop(worker);
     let commit = gate
         .study
         .consume(&row, generation, &token, &study_proposal_hash, &selection)
@@ -3048,20 +3082,19 @@ pub async fn report_study_approve(
         return Err(e);
     }
     let seq = row.seq;
-    let reply = crate::study::start_owned(app, generation, req.clone(), None, lease).await?;
+    let reply = crate::study::start_owned(app, generation, req.clone(), None, lease).await;
+    drop(profiles);
     let mut w = session.current(generation).await?;
-    let hit = facts::rpc(
-        &mut w,
-        json!({"v":1,"op":"report_lookup","request_id":req["request_id"]}),
-    )
-    .await?;
+    let hit = submission::study_lookup(&mut w, &req["request_id"]).await?;
     if hit["found"] != true {
         return Err("未证实提交。请重新打开报告核对，系统不会自动重试。".into());
     }
     facts::require(
-        reply["ok"] == true
-            && hit["job"] == reply["data"]["job"]
-            && crate::study::generation_ok(&session, generation),
+        crate::study::generation_ok(&session, generation)
+            && match reply {
+                Ok(v) => v["ok"] == true && hit["job"] == v["data"]["job"],
+                Err(_) => true,
+            },
     )?;
     submission::study_receipt(&root, &mut row, seq, &hit)?;
     Ok(

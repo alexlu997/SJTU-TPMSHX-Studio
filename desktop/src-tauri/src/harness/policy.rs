@@ -196,10 +196,32 @@ pub struct StudyPermit {
     generation: u32,
     token: String,
     selection: Value,
+    model_digest: String,
     pub request: String,
     pub proposal: Value,
 }
+impl StudyPermit {
+    pub fn check_model(&self, entry: &super::profile::Entry) -> Reply<()> {
+        if self.model_digest != digest(&json!(entry))? {
+            return Err(DENIED.into());
+        }
+        Ok(())
+    }
+}
 impl StudyGate {
+    #[cfg(test)]
+    pub(super) fn expire_for_test(&mut self) {
+        self.0.as_mut().unwrap().issued =
+            std::sync::Arc::new(Instant::now() - Duration::from_secs(901));
+    }
+    pub fn invalidate_adjoint(&mut self) {
+        self.0.take_if(|p| p.proposal["kind"] == "adjoint");
+    }
+    pub fn invalidate_adjoint_token(&mut self, token: &str) -> bool {
+        self.0
+            .take_if(|p| p.token == token && p.proposal["kind"] == "adjoint")
+            .is_some()
+    }
     pub fn discard(&mut self, token: &str) {
         self.0.take_if(|p| p.token == token);
     }
@@ -212,10 +234,26 @@ impl StudyGate {
         generation: u32,
         proposal: Value,
         selection: Value,
+        entry: &super::profile::Entry,
     ) -> Reply<Value> {
         use std::sync::{Arc, Mutex, OnceLock, Weak};
         static LIVE: OnceLock<Mutex<Vec<(u32, Weak<Instant>)>>> = OnceLock::new();
         self.forget(&row.id);
+        if proposal["kind"] == "adjoint" {
+            let saved = super::study_report::previous(
+                row,
+                &json!(row.seq),
+                super::events::Kind::StudyProposal,
+            )?;
+            if saved != proposal
+                || !selection[0]
+                    .as_array()
+                    .is_some_and(|refs| refs.contains(&proposal["source_refs"][0]))
+            {
+                return Err(DENIED.into());
+            }
+        }
+        let model_digest = digest(&json!(entry))?;
         let issued = Arc::new(Instant::now());
         {
             let mut live = LIVE
@@ -241,9 +279,20 @@ impl StudyGate {
             generation,
             request,
             proposal["study_proposal_hash"],
+            model_digest,
             selection
         ]))?;
-        let view = json!({"format":"StudyCard/v1","hash":row.hash,"study_proposal":proposal,"token":token});
+        let mut view = json!({"format":"StudyCard/v1","hash":row.hash,"study_proposal":proposal,"token":token});
+        if proposal["kind"] == "adjoint" {
+            view["provider_id"] = json!(entry.service.provider_id);
+            view["model"] = json!(entry.service.model);
+            view["expires_utc_ms"] = json!(row
+                .events
+                .last()
+                .ok_or(DENIED)?
+                .utc_ms
+                .saturating_add(900_000));
+        }
         self.0 = Some(StudyPermit {
             issued,
             workspace: crate::workspace::paths().v1.clone(),
@@ -252,6 +301,7 @@ impl StudyGate {
             generation,
             token,
             selection,
+            model_digest,
             request,
             proposal,
         });

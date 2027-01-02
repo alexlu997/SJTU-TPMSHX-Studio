@@ -43,11 +43,11 @@ pub fn schemas(responses: bool) -> Vec<Value> {
             "required":["field","quote"]}});
         let (description, properties, required): (&str, Value, Vec<&str>) = match name {
             "list_studies"=>("仅列出本轮选择的研究别名",json!({}),vec![]),
-            "get_study_summary"=>("读取所选研究的类别和记录数",json!({"study_alias":base}),vec!["study_alias"]),
+            "get_study_summary"=>("读取所选研究的类别和记录数。伴随研究仅核对已封存的官方基线和候选，代理步不能作为指标引用",json!({"study_alias":base}),vec!["study_alias"]),
             "get_study_candidate"|"inspect_geometry_qc"=>("读取一个已选候选或其已有几何核查，不执行计算",json!({"pick_alias":pick}),vec!["pick_alias"]),
             "compare_study_candidates"=>("按选择顺序分组核对候选，仅同组可比较",json!({"pick_aliases":{"type":"array","items":pick,"minItems":2,"maxItems":4,"uniqueItems":true}}),vec!["pick_aliases"]),
             "propose_quick_design"=>("以已选快速选型研究为基准，仅提案，quote 为本轮完整赋值原话",json!({"base_alias":base,"changes":changes}),vec!["base_alias","changes"]),
-            "propose_study_optimization"=>("以同类研究为基准提出优化方案，逐项引用本轮原话",json!({"base_alias":base,"mode":{"type":"string","enum":["continuous","parametric"]},"changes":changes}),vec!["base_alias","mode","changes"]),
+            "propose_study_optimization"=>("仅提议与所选研究同类的优化，逐项引用本轮原话。伴随优化仅可沿用整份原任务，changes 为空，须单独人工批准",json!({"base_alias":base,"mode":{"type":"string","enum":["continuous","parametric","adjoint"]},"changes":changes}),vec!["base_alias","mode","changes"]),
             "propose_fine_verify"|"propose_ntop_preview"=>("仅提案，单行精网格复核或离线 phase_v2 预览。quote 为本轮完整赋值原话",json!({"pick_alias":pick,"changes":changes}),vec!["pick_alias","changes"]),
             "list_presets" => ("列出本机四个预设", json!({}), vec![]),
             "propose_case" => (

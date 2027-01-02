@@ -6,8 +6,8 @@ import math
 import re
 import struct
 
-from .study_protocol import reject
-from .study_security import digest, pinned_tree
+from .study_protocol import ADJOINT_REPORT_FORMAT, reject
+from .study_security import digest, pinned_tree, read
 
 
 def canonical(value):
@@ -47,6 +47,7 @@ def units(dim):
 SCREEN = dict(Q_W="W", Q_cold_W="W", dP_hot_frac="1", dP_cold_frac="1",
               T_out_hot_K="K", T_out_cold_K="K", dP_A_Pa="Pa", dP_B_Pa="Pa")
 WALL = ("min_normal_mm", "min_clearance_mm", "clearance_lower_mm", "min_required_mm")
+ADJOINT_UNITS = dict(Q_adv_A="W", Q_adv_B="W", dP_A="Pa", dP_B="Pa", T_out_A="K", T_out_B="K")
 
 
 def metric(value, unit, status=None):
@@ -131,6 +132,85 @@ def _solved(column, run, cfg, row, stamp, evidence):
         require("calibration_evidence" not in header.metadata and "calibration_evidence" not in row)
 
 
+def adjoint_cost(task):
+    """Bound the work for one new attempt. Do not charge a restart."""
+    settings = task["adjoint"]
+    evaluations = settings["max_evaluations"]
+    grid = [task["base"]["config"]["solver"]["N" + a] for a in "xyz"]
+    controls = [task["field_spec"]["n_ctrl_" + a] for a in "xyz"]
+    return dict(evaluations=evaluations, steps=settings["steps"], grid=grid,
+                control_dim=2 * math.prod(controls), solves_bound=4 * evaluations + 2,
+                official_recomputes=2, qc=settings["qc"])
+
+
+def _trace(report):
+    rows = report["history"]
+    require(rows and all(r["source"] == "geometry_surrogate_v1" for r in rows))
+    return dict(source="geometry_surrogate_v1", accepted_steps=len(rows) - 1,
+                evaluations=report["budget"]["evaluations"],
+                max_replay_defect=max(r["replay_defect"] for r in rows),
+                max_linear_residual=max(r["linear_residual"] for r in rows))
+
+
+def _adjoint_basis(view, original, report):
+    """Expose only committed roles. A paused attempt has no result references."""
+    refs = []
+    for i, role in enumerate(("baseline", "candidate")):
+        item = report["official"][role]
+        if item is None:
+            continue
+        pick = view["details"][i]["choices"][0]["pick"]
+        require(pick == dict(key=dict(ref=view["ref"], index=i, row_sha256=item["row_sha256"]),
+                             condition_id="base", grid="coarse", variant="field"))
+        refs.append(dict(kind="study", pick=pick, result_id=item["result_id"],
+                         **select(item["source_hashes"], "config_sha256", "result_sha256", "metrics_sha256")))
+    require(len(refs) == len(view["details"]) and len(refs) in (0, 2))
+    return dict(format=ADJOINT_REPORT_FORMAT, references=refs, trace=_trace(report),
+                states=report["certification"]["states"], cost=adjoint_cost(original))
+
+
+def _adjoint_column(column, original, report):
+    # resolve_design has verified both archives and the committed prefix under the same pin.
+    pick = column["reference"]["pick"]
+    role = ("baseline", "candidate")[pick["key"]["index"]]
+    row = report["official"][role]
+    require(report["format"] == ADJOINT_REPORT_FORMAT and row["source"] == "official"
+            and row["role"] == role and row["row_sha256"] == pick["key"]["row_sha256"]
+            and row["units"] == ADJOINT_UNITS and row["result_id"] == column["reference"]["result_id"])
+    require(column["metrics"]["Q"] == metric(abs(row["metrics"]["Q_adv_A"]), "W"))
+    for key, unit in ADJOINT_UNITS.items():
+        value = metric(row["metrics"][key], unit)
+        if key in column["metrics"]:
+            require(column["metrics"][key] == value)
+        column["metrics"][key] = value
+    for side in "AB":
+        column["metrics"]["mass_flow_" + side] = metric(row["inlet_mass_kg_s"][side], "kg/s")
+    spec = original["field_spec"]
+    shape = [spec["n_ctrl_" + a] for a in "xyz"]
+    n = math.prod(shape)
+    controls = row["config"]["zones"]["config"]["x_decision"]
+    require(len(controls) == 2 * n)
+    cert = report["certification"]
+    qc = (report["quality"] or {}).get("qc", {})
+    official = {}
+    for name, item in report["official"].items():
+        q = item["qualification"]
+        official[name] = dict(**select(item, "row_sha256", "result_id", "metrics", "inlet_mass_kg_s"),
+                              qualification=dict(physical=select(q["physical"], "passed", "status"),
+                                                 design=select(q["design"], "status", "eligible", "reasons")),
+                              calibration_evidence=dict(overall=select(item["calibration_evidence"]["overall"],
+                                                                       "status", "evidence_sha256")))
+    column["adjoint"] = dict(
+        format=ADJOINT_REPORT_FORMAT, task_sha256=seal(original), role=role, official=official,
+        **select(row, "source", "source_step", "control_sha256", "sampled_sha256", "sampled_ranges_mm"),
+        control_shape=shape, control_ranges_mm=[[min(c), max(c)] for c in (controls[:n], controls[n:])],
+        states=cert["states"], comparison=cert["comparison"], design_reasons=cert["design"]["reasons"],
+        calibration_warnings=sorted({r["code"] for r in row["calibration_evidence"]["overall"]["reasons"]}),
+        qc_warnings=qc.get("warnings", []), qc_failures=qc.get("failures", []),
+        qc_unresolved=qc.get("unresolved", []), trace=_trace(report),
+    )
+
+
 def report_read(store, request):
     from tm1.applications.design.record import FILE_NAME
     from tm1.applications.optimization import ntop_mapping as nt
@@ -141,20 +221,32 @@ def report_read(store, request):
     ref = pick["key"]["ref"] if pick else request["ref"]
     sid, aid = ref["study_id"], ref["attempt_id"]
     view, accepted = store.view(sid, aid, ref["revision"], ref["evidence_sha256"])
-    if view["partial"] or view["ref"] != ref:
-        reject("not_ready")
     original = accepted["original"]
+    adjoint = original["kind"] == "adjoint"
+    if view["ref"] != ref or view["partial"] and (not adjoint or pick):
+        reject("not_ready")
+    folder = store.base / sid / "attempts" / aid
+    source = folder / "out"
     if not pick:
-        return dict(ref=ref, original=original, count=len(view["details"]), read_only=view["read_only"],
-                    recommendation_revision=view.get("recommendation_revision"))
+        basis = dict(ref=ref, original=original, count=len(view["details"]), read_only=view["read_only"],
+                     recommendation_revision=view.get("recommendation_revision"))
+        if adjoint:
+            from tm1.applications.optimization.adjoint_study import checked_report
+
+            commit, a, evidence, _ = checked_view(store.root, store.final, folder, ref["evidence_sha256"])
+            require(a == accepted and a["study_id"] == sid and a["attempt_id"] == aid
+                    and evidence["format"] == ADJOINT_REPORT_FORMAT)
+            with pinned_tree(store.root, source, evidence["files"]):
+                report = checked_report(source, original, commit["state"])
+                basis["adjoint"] = _adjoint_basis(view, original, report)
+            basis["read_only"] |= view["partial"] or view["item"]["head"] != ref
+        return basis
     detail = store._detail(view, pick["key"])
     if not any(c["pick"] == pick and c["load"]["enabled"] for c in detail["choices"]):
         reject("stale_source")
     row, = (r for r in detail["metrics"] if all(r[k] == pick[k] for k in ("grid", "variant", "condition_id")))
-    folder = store.base / sid / "attempts" / aid
     commit, a, evidence, _ = checked_view(store.root, store.final, folder, ref["evidence_sha256"])
     require(a == accepted and commit["state"] == "completed" and a["study_id"] == sid and a["attempt_id"] == aid)
-    source = folder / "out"
     with pinned_tree(store.root, source, evidence["files"]):
         cfg, artifact, _ = resolve_design(source, original, pick)
         screening = pick["grid"] == "screening"
@@ -199,5 +291,8 @@ def report_read(store, request):
             for name, key in (("results.h5", "result_sha256"), ("metrics.json", "metrics_sha256")):
                 require(files[(run / name).relative_to(source).as_posix()] == stamp[key])
             _solved(column, run, cfg, row, stamp, evidence)
+            if adjoint:
+                require(evidence["format"] == ADJOINT_REPORT_FORMAT)
+                _adjoint_column(column, original, read(source / record))
         return dict(format="StudyFacts/v1", column=column, quality=quality,
                     verify=detail["verify"]["enabled"], recommendation_revision=view.get("recommendation_revision"))

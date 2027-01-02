@@ -45,6 +45,7 @@ fn label(kind: &str) -> Reply<&'static str> {
     match kind {
         "quick" => Ok("快速选型"),
         "continuous" => Ok("连续优化"),
+        "adjoint" => Ok("伴随优化"),
         "parametric" => Ok("参数化优化"),
         "quick_verify" | "fine" => Ok("精网格复核"),
         "preview" => Ok("离线预览"),
@@ -96,24 +97,97 @@ pub fn executable(projection: &Value) -> Reply<Value> {
 pub fn allowed(task: &Value) -> bool {
     let kind = task["kind"].as_str().unwrap_or("");
     label(kind).is_ok() && study::validate(&json!({"v":1,"op":"submit","request_id":"10000000-1111-4111-8111-111111111111","task":task}),"Request").is_ok()
+        && (kind!="adjoint"||adjoint_cost(task).is_ok())
         && (kind!="preview"||task["sample"]["route"]=="phase_v2"&&task["source"]["kind"]=="candidate")
         && (kind!="quick"||task["desktop_hx_v1"]==true&&task["based_on_sha256"].is_null())
         && (task.get("base").is_none()||task["base"]["config"]["flags"]["desktop_hx_v1"]==true)
 }
-async fn basis(w: &mut Worker, r: &Value) -> Reply<Value> {
+fn adjoint_cost(task: &Value) -> Reply<Value> {
+    let cfg = &task["base"]["config"];
+    let spec = &task["field_spec"];
+    let opts = &task["adjoint"];
+    let steps = opts["steps"].as_u64().ok_or(DENY)?;
+    let evaluations = opts["max_evaluations"].as_u64().ok_or(DENY)?;
+    let axes = ["x", "y", "z"];
+    let grid = json!(axes.map(|axis| &cfg["solver"][format!("N{axis}")]));
+    let controls = json!(axes.map(|axis| &spec[format!("n_ctrl_{axis}")]));
+    let dim = facts::adjoint_dimension(&controls, &grid)?;
+    require(
+        (1..=20).contains(&steps)
+            && steps < evaluations
+            && evaluations <= 128
+            && spec["symmetric_y"] == false
+            && spec["spline_order"] == 1
+            && cfg["geometry"]["tpms"] == task["topology"]
+            && cfg["geometry"]
+                .get("delta_levelset")
+                .is_none_or(|v| v.as_f64() == Some(0.))
+            && opts["pressure_factor"]
+                .as_array()
+                .is_some_and(|v| v.iter().all(|x| x.as_f64().is_some_and(|x| x >= 1.)))
+            && opts["filter_radius_m"]
+                .as_array()
+                .is_some_and(|v| v.iter().all(|x| valid(x, "P")))
+            && opts["smooth_weight"].as_f64().is_some_and(|x| x >= 0.),
+    )?;
+    Ok(
+        json!({"evaluations":evaluations,"steps":steps,"grid":grid,"control_dim":dim,
+        "solves_bound":4*evaluations+2,"official_recomputes":2,"qc":opts["qc"]}),
+    )
+}
+pub(super) async fn basis(w: &mut Worker, r: &Value) -> Reply<Value> {
     let b = facts::rpc(w, json!({"op":"report_basis","v":1,"ref":r})).await?;
     require(
         b["ref"] == *r
             && valid(&b["count"], "I")
-            && valid(&b["original"]["kind"], "quick|parametric|continuous"),
+            && valid(
+                &b["original"]["kind"],
+                "quick|parametric|continuous|adjoint",
+            ),
     )?;
+    if b["original"]["kind"] == "adjoint" {
+        let a = &b["adjoint"];
+        let refs = a["references"].as_array().ok_or(DENY)?;
+        require(
+            a["format"] == "optimization_adjoint_v1"
+                && valid(&a["states"], "AdjointStates")
+                && a["cost"] == adjoint_cost(&b["original"])?
+                && b["count"] == refs.len()
+                && matches!(refs.len(), 0 | 2)
+                && refs.iter().enumerate().all(|(i, x)| {
+                    facts::reference(x)
+                        && x["pick"]["key"]["ref"] == *r
+                        && x["pick"]["key"]["index"] == i
+                }),
+        )?;
+    }
     Ok(b)
 }
 pub async fn plan(w: &mut Worker, task: &Value) -> Reply<Value> {
     require(allowed(task))?;
     let p = facts::rpc(w, json!({"v":1,"op":"report_plan","task":task})).await?;
-    require(p["task_sha256"] == digest(task)?)?;
+    require(
+        p["task_sha256"] == digest(task)?
+            && valid(&p["threads"], "N")
+            && ["compute_sha256", "resources_sha256", "engine_sha256"]
+                .iter()
+                .all(|k| valid(&p[*k], "H")),
+    )?;
     Ok(p)
+}
+pub(super) fn check_plan(p: &Value, task: &Value, info: &Value) -> Reply<()> {
+    require(
+        [
+            "compute_sha256",
+            "resources_sha256",
+            "engine_sha256",
+            "task_sha256",
+        ]
+        .iter()
+        .all(|k| info[*k] == p[*k])
+            && p["task_sha256"] == digest(task)?
+            && p["cost"] == cost(task, &info["threads"])?,
+    )
 }
 fn pick_template(kind: &str, pick: &Value, revision: &Value) -> Reply<Value> {
     match kind {
@@ -128,6 +202,14 @@ fn pick_template(kind: &str, pick: &Value, revision: &Value) -> Reply<Value> {
         ),
         _ => Err(DENY.into()),
     }
+}
+pub(super) fn optimization_basis(b: &Value, args: &Value) -> Reply<()> {
+    require(
+        b["read_only"] == false
+            && valid(&args["mode"], "continuous|parametric|adjoint")
+            && args["mode"] == b["original"]["kind"]
+            && (args["mode"] != "adjoint" || args["changes"] == json!([])),
+    )
 }
 pub async fn execute(
     w: &mut Worker,
@@ -148,13 +230,28 @@ pub async fn execute(
         }
         "get_study_summary" if exact(a, "study_alias") => {
             let b = basis(w, resolve(&a["study_alias"], studies, "study")?).await?;
+            if b["original"]["kind"] == "adjoint" {
+                let mut cols = Vec::new();
+                for r in b["adjoint"]["references"].as_array().ok_or(DENY)? {
+                    cols.push(facts::read(w, r).await?["column"].clone());
+                }
+                return Ok(if cols.is_empty() {
+                    ResultData::Summary(
+                        json!({"kind":"adjoint","count":0,"revision":b["ref"]["revision"],
+                        "states":b["adjoint"]["states"],"read_only":b["read_only"]}),
+                    )
+                } else {
+                    ResultData::Evidence(cols, None)
+                });
+            }
             return Ok(ResultData::Summary(
                 json!({"kind":b["original"]["kind"],"count":b["count"],"read_only":b["read_only"]}),
             ));
         }
         "get_study_candidate" | "inspect_geometry_qc" if exact(a, "pick_alias") => {
             let v = facts::read(w, resolve(&a["pick_alias"], picks, "pick")?).await?;
-            if name == "inspect_geometry_qc" {
+            // The adjoint archive has its own QC verdict. It grants no preview or export.
+            if name == "inspect_geometry_qc" && v["column"]["kind"] != "adjoint" {
                 return Ok(if v["quality"].is_null() {
                     ResultData::Summary(json!({"state":"not_checked"}))
                 } else {
@@ -188,22 +285,18 @@ pub async fn execute(
             let r = resolve(&a["base_alias"], studies, "study")?;
             let b = basis(w, r).await?;
             let mut task = b["original"].clone();
-            require(
-                b["read_only"] == false
-                    && if quick {
-                        task["kind"] == "quick"
-                    } else {
-                        valid(&a["mode"], "continuous|parametric") && a["mode"] == task["kind"]
-                    },
-            )?;
             if quick {
+                require(b["read_only"] == false && task["kind"] == "quick")?;
                 task["based_on_sha256"] = Value::Null;
+            } else {
+                optimization_basis(&b, a)?;
             }
             (r, &a["base_alias"], task)
         }
         "propose_fine_verify" | "propose_ntop_preview" if exact(a, "pick_alias changes") => {
             let r = resolve(&a["pick_alias"], picks, "pick")?;
             let v = facts::read(w, r).await?;
+            require(v["column"]["kind"] != "adjoint")?;
             let pick = &r["pick"];
             let kind = if name == "propose_ntop_preview" {
                 require(v["column"]["dimension"] == 3)?;
@@ -241,28 +334,34 @@ pub async fn execute(
         "user_sha256":facts::hex(text.as_bytes())?,"source_refs":[source],"base_sha256":base,
         "kind":kind,"task":task_projection(&task)?,"task_sha256":info["task_sha256"],"grounding":grounding,
         "compute_sha256":info["compute_sha256"],"engine_sha256":info["engine_sha256"],"resources_sha256":info["resources_sha256"],
-        "cost":{"threads":info["threads"],"evaluations":evaluations(&task)},"warnings":["未列出的参数沿用所选研究，请逐项核对。"]});
+        "cost":cost(&task,&info["threads"])?,"warnings":["未列出的参数沿用所选研究，请逐项核对。"]});
     p["study_proposal_hash"] = json!(digest(&p)?);
     Ok(ResultData::Proposal(p))
 }
-fn evaluations(task: &Value) -> Value {
+pub(super) fn cost(task: &Value, threads: &Value) -> Reply<Value> {
+    if task["kind"] == "adjoint" {
+        let mut c = adjoint_cost(task)?;
+        c["threads"] = threads.clone();
+        return Ok(c);
+    }
     let s = &task["search"];
-    if s.is_object() {
-        let total = s["n_init"]
+    let evaluations = if s.is_object() {
+        s["n_init"]
             .as_u64()
             .zip(s["n_iter"].as_u64())
-            .and_then(|(i, n)| s["q_batch"].as_u64()?.checked_mul(n)?.checked_add(i));
-        json!(total)
+            .and_then(|(i, n)| s["q_batch"].as_u64()?.checked_mul(n)?.checked_add(i))
     } else {
-        Value::Null
-    }
+        None
+    };
+    Ok(json!({"threads":threads,"evaluations":evaluations}))
 }
 pub fn validate_proposal(row: &Summary, p: &Value) -> Reply<()> {
     let input = executable(&p["task"])?;
     require(exact(p,"format thread_id user_seq user_sha256 source_refs base_sha256 kind task task_sha256 grounding compute_sha256 engine_sha256 resources_sha256 cost warnings study_proposal_hash")
         &&p["format"]=="StudyProposal/v1"&&p["thread_id"]==row.id&&p["kind"]==p["task"]["kind"]&&allowed(&input)
         &&["base_sha256","compute_sha256","engine_sha256","resources_sha256"].iter().all(|k|valid(&p[*k],"H"))
-        &&exact(&p["cost"],"threads evaluations")&&valid(&p["cost"]["threads"],"N")&&p["cost"]["evaluations"]==evaluations(&p["task"])
+        &&valid(&p["cost"]["threads"],"N")&&p["cost"]==cost(&input,&p["cost"]["threads"])?
+        &&(p["kind"]!="adjoint" || p["grounding"]==json!([]) && p["base_sha256"]==p["task_sha256"])
         &&p["warnings"]==json!(["未列出的参数沿用所选研究，请逐项核对。"])
         &&p["source_refs"].as_array().is_some_and(|a|a.len()==1))?;
     let u = facts::previous(row, &p["user_seq"], Kind::User)?;
@@ -326,9 +425,37 @@ pub fn projection(set: &Value, aliases: Vec<String>) -> Value {
     if set["format"] == "QcFactSet/v1" {
         return json!({"alias":aliases[0],"state":set["state"],"coverage":set["coverage"],"metrics":set["metrics"],"certified":set["wall"]["certified"],"failures":set["failures"],"unresolved":set["unresolved"]});
     }
-    let columns=set["columns"].as_array().into_iter().flatten().zip(aliases).map(|(c,alias)|json!({
-        "alias":alias,"kind":c["kind"],"grid":c["grid"],"variant":c["variant"],"dimension":c["dimension"],
-        "actual_shape":c["actual_shape"],"topology":c["topology"],"geometry":c["geometry"],"inlets":c["inlets"],
-        "eligibility":c["eligibility"],"calibration":c["calibration_evidence"]["status"],"metrics":c["metrics"]})).collect::<Vec<_>>();
+    let mut columns = Vec::new();
+    for (c, alias) in set["columns"].as_array().into_iter().flatten().zip(aliases) {
+        let mut col = json!({
+            "alias":alias,"kind":c["kind"],"grid":c["grid"],"variant":c["variant"],"dimension":c["dimension"],
+            "actual_shape":c["actual_shape"],"topology":c["topology"],"geometry":c["geometry"],"inlets":c["inlets"],
+            "eligibility":c["eligibility"],"calibration":c["calibration_evidence"]["status"],"metrics":c["metrics"]
+        });
+        if c["kind"] == "adjoint" {
+            let a = &c["adjoint"];
+            col["revision"] = c["reference"]["pick"]["key"]["ref"]["revision"].clone();
+            col["reasons"] = c["reasons"].clone();
+            for k in [
+                "role",
+                "source",
+                "source_step",
+                "control_shape",
+                "control_ranges_mm",
+                "sampled_ranges_mm",
+                "states",
+                "comparison",
+                "design_reasons",
+                "calibration_warnings",
+                "qc_warnings",
+                "qc_failures",
+                "qc_unresolved",
+                "trace",
+            ] {
+                col[k] = a[k].clone();
+            }
+        }
+        columns.push(col);
+    }
     json!({"columns":columns,"comparison":set["comparison"]})
 }

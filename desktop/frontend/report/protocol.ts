@@ -1,4 +1,4 @@
-import type {StudyReference,Ref,Task} from '../study/types'
+import type {StudyReference,Ref,Task,Base,FieldSpec,Grid,Range,Smoothness} from '../study/types'
 import type {Evidence,Physics} from '../calibration'
 import type {Case,Job,Metric} from '../data'
 import type {Entry} from '../workbench/historyState'
@@ -41,17 +41,38 @@ export type SweepRuntimeSnapshot={
 }
 export type Card={proposal:ProposalData;token:string;hash:string;memory_warning?:string}
 export type Accepted={job:Job&{number:number};request_id:string;hash:string;proposal_hash:string}
-export type StudyColumn={reference:StudyReference;kind:string;condition:string;dimension:2|3;topology:string;actual_shape:number[]|null;policy:string
-  eligibility:string;converged:boolean|null;calibration_evidence:{status:string}|null;metrics:Record<string,Metric>;reasons:string[]}
+type AdjointTask={kind:'adjoint';base:Base;topology:Case['geometry']['tpms'];field_spec:FieldSpec&{n_ctrl_z:number};smoothness:Smoothness
+  adjoint:{initial_mm:Range;min_wall_mm:number;filter_radius_m:Range;smooth_weight:number;penalty:number;pressure_factor:Range
+    steps:number;max_evaluations:number;branch_policy:'reject'|'one_sided';qc:'on_demand'|'after_solve'}}
+type AdjointMetric='Q_adv_A'|'Q_adv_B'|'dP_A'|'dP_B'|'T_out_A'|'T_out_B'
+type Role='baseline'|'candidate'
+export type AdjointEvidence={
+  format:'optimization_adjoint_v1';role:Role;source:'official';source_step:number;task_sha256:string
+  control_shape:Grid;control_sha256:string;sampled_sha256:string;control_ranges_mm:[Range,Range];sampled_ranges_mm:[Range,Range]
+  official:Record<Role,{row_sha256:string;result_id:string;metrics:Record<AdjointMetric,number>;inlet_mass_kg_s:Record<'A'|'B',number>}>
+  states:{recompute:'passed';comparison:'improved'|'no_gain'|'constraint_failed';physical:'passed'|'failed'|'unverified'
+    design:'eligible'|'rejected'|'unverified';qc:'not_run'|'pass'|'warn'|'fail'|'unresolved';handoff:'disabled'|'ready'|'research_only'}
+  comparison:{difference:Record<AdjointMetric,number>;relative:Record<AdjointMetric,number|null>
+    inlet_mass_change_kg_s:Record<'A'|'B',number>;margin_Pa:Record<'dP_A'|'dP_B',number>}
+  design_reasons:string[];calibration_warnings:string[];qc_warnings:string[];qc_failures:string[];qc_unresolved:string[]
+  trace:{source:'geometry_surrogate_v1';accepted_steps:number;evaluations:number;max_replay_defect:number;max_linear_residual:number}
+}
+export type StudyColumn={reference:StudyReference;condition:string;dimension:2|3;topology:string;actual_shape:number[]|null;policy:string
+  eligibility:string;converged:boolean|null;calibration_evidence:{status:string}|null;metrics:Record<string,Metric>;reasons:string[]}&(
+  {kind:'quick'|'parametric'|'continuous';adjoint?:never}|{kind:'adjoint';adjoint:AdjointEvidence})
 type Sealed={id:string;seq:number;origin:string;thread_id:string}
 export type StudySet=Sealed&{format:'StudyFactSet/v1';columns:StudyColumn[];comparison:null|{grouped_only:boolean;changed_factors:string[]
   baseline:number|null;design_eligible:boolean;rows:{column:number;delta:Record<string,number|null>;pec:Record<'A'|'B',Metric>|null}[]}}
 export type QcSet=Sealed&{format:'QcFactSet/v1';reference:StudyReference;qc_sha256:string;state:string;coverage:string;wall:{certified:boolean|null}
   metrics:Record<string,Metric>;failures:string[];unresolved:string[];export_allowed:boolean}
 export type EvidenceSet=FactSet|StudySet|QcSet
-export type StudyProposal={format:'StudyProposal/v1';study_proposal_hash:string;kind:'quick'|'parametric'|'continuous'|'quick_verify'|'fine'|'preview'
-  source_refs:(StudyReference|Ref)[];grounding:{quote:string}[];task:Task;task_sha256:string;cost:{threads:number;evaluations:number|null};warnings:string[]}
-export type StudyCard={format:'StudyCard/v1';hash:string;token:string;study_proposal:StudyProposal}
+export type StudyProposal={format:'StudyProposal/v1';study_proposal_hash:string;source_refs:(StudyReference|Ref)[]
+  grounding:{quote:string}[];task_sha256:string;warnings:string[]}&(
+  {kind:'quick'|'parametric'|'continuous'|'quick_verify'|'fine'|'preview';task:Task;cost:{threads:number;evaluations:number|null}}|
+  {kind:'adjoint';task:AdjointTask;cost:{threads:number;evaluations:number;steps:number;grid:Grid;control_dim:number
+    solves_bound:number;official_recomputes:2;qc:AdjointTask['adjoint']['qc']}})
+export type StudyCard={format:'StudyCard/v1';hash:string;token:string;study_proposal:StudyProposal
+  provider_id?:string;model?:string;expires_utc_ms?:number}
 export type StudyApproval={proposal_seq:number;study_proposal_hash:string;task_sha256:string;request_id:string;automatic:false}
 export type StudyBinding={format:'StudyBinding/v1';approval_seq:number;job_id:string;request_id:string;kind:string;study_id:string|null;attempt_id:string|null;task_sha256:string;study_proposal_hash:string}
 export type StudyReceipt={hash:string;study_job:{job_id:string;request_id:string};state:string;settled:boolean}
@@ -110,11 +131,25 @@ export function computePec(base:Record<string,Metric>|undefined,cand:Record<stri
   const val=(cNu.value/bNu.value)/Math.cbrt(cF.value/bF.value)
   return Number.isFinite(val)&&val>0?{value:val,unit:'1',status:'available',reason:''}:bad('PEC 溢出')
 }
+function officialRole(c:StudyColumn){
+  if(c.kind!=='adjoint')return !c.adjoint
+  const a=c.adjoint,p=c.reference.pick,role=p.key.index===0?'baseline':p.key.index===1?'candidate':undefined
+  if(!role||a?.format!=='optimization_adjoint_v1'||a.source!=='official'||a.role!==role||a.states?.recompute!=='passed'||
+    p.condition_id!=='base'||p.grid!=='coarse'||p.variant!=='field'||a.trace?.source!=='geometry_surrogate_v1'||
+    a.source_step!==(role==='baseline'?0:a.trace.accepted_steps)||!c.reference.result_id)return false
+  const item=a.official?.[role]
+  return item?.result_id===c.reference.result_id&&item.row_sha256===p.key.row_sha256&&
+    c.metrics.Q?.value===Math.abs(item.metrics.Q_adv_A)&&
+    (['Q_adv_A','Q_adv_B','dP_A','dP_B','T_out_A','T_out_B'] as const).every(k=>
+      Number.isFinite(item.metrics[k])&&item.metrics[k]===c.metrics[k]?.value)&&
+    (['A','B'] as const).every(s=>item.inlet_mass_kg_s[s]===c.metrics['mass_flow_'+s]?.value)
+}
 export function resolveFact(set:EvidenceSet,ref:FactRef):Metric|undefined{
   if(!Number.isSafeInteger(ref.column)||ref.column<0||set.seq!==ref.seq||set.id!==ref.fact_set_id)return
   if(set.format==='StudyFactSet/v1'||set.format==='QcFactSet/v1'){
     const c=set.format==='StudyFactSet/v1'?set.columns[ref.column]:ref.column===0?set:undefined
     if(!c||!Object.hasOwn(c.metrics,ref.metric))return
+    if('kind' in c&&!officialRole(c))return
     const m=c.metrics[ref.metric],k=ref.metric
     const qc:Record<string,string>={min_normal_mm:'mm',min_clearance_mm:'mm',clearance_lower_mm:'mm',min_required_mm:'mm',unresolved_boxes:'1'}
     const screen:Record<string,string>={screening_Q_W:'W',screening_Q_cold_W:'W',screening_T_out_hot_K:'K',screening_T_out_cold_K:'K',
@@ -122,6 +157,7 @@ export function resolveFact(set:EvidenceSet,ref:FactRef):Metric|undefined{
     const dim='dimension' in c?c.dimension:3
     const solved:Record<string,string>={Q:dim===2?'W/m':'W',dP_A:'Pa',dP_B:'Pa',T_out_A:'K',T_out_B:'K',energy_imbalance_rel:'1',
       LMTD:'K',UA:dim===2?'W/(m K)':'W/K',U:'W/(m2 K)',h_v_A:'W/(m3 K)',h_v_B:'W/(m3 K)',h_A_A:'W/(m2 K)',h_A_B:'W/(m2 K)'}
+    if('kind' in c&&c.kind==='adjoint')Object.assign(solved,{Q_adv_A:'W',Q_adv_B:'W',mass_flow_A:'kg/s',mass_flow_B:'kg/s'})
     const expected=set.format==='QcFactSet/v1'?qc[k]:c.reference.pick.grid==='screening'?screen[k]:solved[k]??(H30_FACT_KEYS.has(k)?'1':undefined)
     if(expected&&m.unit===expected&&m.status==='available'&&Number.isFinite(m.value))return m
     return
@@ -172,10 +208,29 @@ export function project(events:Event[]):Block[]{
       if(schema_version!==5)throw Error('研究记录版本无效')
       if(kind==='study_evidence'||kind==='qc_evidence'){
         if(data.seq!==seq||data.thread_id!==thread_id||data.format!==(kind==='study_evidence'?'StudyFactSet/v1':'QcFactSet/v1'))throw Error('研究证据身份无效')
+        if(kind==='study_evidence'){
+          for(const c of data.columns as StudyColumn[]){
+            if(!officialRole(c))throw Error('伴随研究正式角色或来源无效')
+            if(c.kind!=='adjoint')continue
+            const r=c.reference.pick.key.ref
+            const bound=blocks.some(b=>b.kind==='study_proposal'&&b.data.kind==='adjoint'&&b.data.task_sha256===c.adjoint.task_sha256&&
+              b.binding?.study_id===r.study_id&&b.binding.attempt_id===r.attempt_id)
+            if(data.origin==='binding'&&!bound)throw Error('伴随研究证据与审批回执不符')
+          }
+        }
         blocks.push({seq,kind,set:data})
       }
       if(kind==='study_proposal'){
         if(data.thread_id!==thread_id||data.format!=='StudyProposal/v1'||data.user_seq>=seq||data.kind!==data.task.kind)throw Error('研究提案身份无效')
+        if(data.kind==='adjoint'){
+          const {task,cost}=data as Extract<StudyProposal,{kind:'adjoint'}>
+          const spec=task.field_spec,grid=task.base.config.solver
+          if(data.source_refs.length!==1||!data.source_refs[0].study_id||!data.source_refs[0].attempt_id||
+            data.base_sha256!==data.task_sha256||data.grounding.length||cost.official_recomputes!==2||
+            cost.steps!==task.adjoint.steps||cost.evaluations!==task.adjoint.max_evaluations||cost.qc!==task.adjoint.qc||
+            cost.solves_bound!==4*cost.evaluations+2||cost.control_dim!==2*spec.n_ctrl_x*spec.n_ctrl_y*spec.n_ctrl_z||
+            cost.grid.join()!==[grid.Nx,grid.Ny,grid.Nz].join())throw Error('伴随研究任务或预算不一致')
+        }
         blocks.push({seq,kind,data})
       }
       if(kind==='study_approved'||kind==='study_binding'){
@@ -186,6 +241,10 @@ export function project(events:Event[]):Block[]{
           target.approval={...data,seq}
         }else{
           if(!target.approval||target.binding||data.kind!==target.data.kind||data.format!=='StudyBinding/v1'||target.approval.seq>=seq||target.approval.seq!==data.approval_seq||target.approval.request_id!==data.request_id)throw Error('研究回执身份无效')
+          if(data.kind==='adjoint'){
+            const source=target.data.source_refs[0]
+            if(!data.study_id||!data.attempt_id||'pick' in source||data.study_id===source.study_id)throw Error('伴随研究回执未指向新研究')
+          }
           target.binding=data
         }
       }

@@ -1,4 +1,6 @@
+from copy import deepcopy
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import sqlite3
@@ -9,7 +11,8 @@ import pytest
 
 from tm1.applications.protocol.framing import ProtocolError
 from tm1.applications.worker.history_store import _resolve_root_final_path
-from tm1.applications.worker.thread_index import list_threads, open_thread
+from tm1.applications.worker.study_report_facts import seal
+from tm1.applications.worker.thread_index import _compact, _scan, list_threads, open_thread
 
 
 def _record(ident, seq=1, previous='0'*64, kind='created'):
@@ -37,6 +40,92 @@ def _list(root):
 def _open(root, ident, expected=None):
     history = SimpleNamespace(root=root, _root_final_path=_resolve_root_final_path(root))
     return open_thread(SimpleNamespace(history=history), id=ident, expected_hash=expected)
+
+
+@pytest.mark.parametrize("name", ["legacy", "mixed"])
+def test_harness_frozen_index_rebuild_does_not_rewrite(tmp_path, name):
+    source = Path(__file__).resolve().parents[3] / "desktop/tests/fixtures/harness_v2" / (name + ".jsonl")
+    data = source.read_bytes()
+    ident = json.loads(data.splitlines()[0])["event"]["thread_id"]
+    path = tmp_path / "v1/threads" / ident / "thread.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(data)
+    stamp = path.stat().st_mtime_ns
+    for _ in range(2):
+        row, = _list(tmp_path)["items"]
+        assert row["health"] == "ok" and _open(tmp_path, ident, row["hash"]) == row
+        assert path.read_bytes() == data and path.stat().st_mtime_ns == stamp
+
+
+def _study_journal(ident, entries):
+    buf, previous = _record(ident)
+    for seq, (kind, payload) in enumerate(entries, 2):
+        event = dict(schema_version=5 if kind.startswith("study_") or kind == "compaction_v2" else 1,
+                     thread_id=ident, seq=seq, utc_ms=124, kind=kind, prev_hash=previous,
+                     payload=_compact(payload).decode())
+        previous = hashlib.sha256(_compact(event)).hexdigest()
+        buf += _compact(dict(event=event, hash=previous)) + b"\n"
+    return buf
+
+
+def check_adjoint_replay(root, text, p, req, hit, columns):
+    """Replay an actual Worker receipt and reject mutations with fresh outer hashes."""
+    ident = p["thread_id"]
+    approval = dict(proposal_seq=3, automatic=False, request_id=req["request_id"],
+                    study_proposal_hash=p["study_proposal_hash"], task_sha256=p["task_sha256"])
+    binding = dict(format="StudyBinding/v1", approval_seq=4, job_id=hit["job"]["job_id"],
+                   request_id=req["request_id"], kind="adjoint", study_id=hit["study_id"], attempt_id=hit["attempt_id"],
+                   study_proposal_hash=p["study_proposal_hash"], task_sha256=p["task_sha256"])
+    facts = dict(format="StudyFactSet/v1", thread_id=ident, seq=6, origin="binding", columns=[columns[1]], comparison=None)
+    facts["id"] = seal(facts)
+    link = dict(seq=6, fact_set_id=facts["id"], column=0, metric="Q_adv_A")
+    events = [("user", dict(text=text, references=[])), ("study_proposal", p), ("study_approved", approval),
+              ("study_binding", binding), ("study_evidence", facts), ("assistant", dict(segments=[dict(reference=link)]))]
+    path = root / "v1/threads" / ident / "thread.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = _study_journal(ident, events)
+    path.write_bytes(data)
+    assert _open(root, ident)["seq"] == 7
+    assert _list(root)["items"][0]["health"] == "ok"
+    assert path.read_bytes() == data
+
+    def deny(entries):
+        with pytest.raises(ValueError):
+            _scan(BytesIO(_study_journal(ident, entries)), ident)
+
+    deny(events[:2] + [events[3]])
+    deny(events[:3] + [events[2]])
+    deny(events[:4] + [events[3]])
+    deny(events[:2] + [("study_approved", dict(approval, automatic=True))])
+    deny(events[:3] + [("study_binding", dict(binding, kind="continuous"))])
+    deny(events[:3] + [("study_binding", dict(binding, request_id=str(uuid4())))])
+    deny(events[:3] + [("study_binding", dict(binding, attempt_id=str(uuid4()))), events[4]])
+    for key, value in (("kind", "continuous"), ("base_sha256", "1"*64),
+                       ("cost", dict(p["cost"], evaluations=1)), ("source_refs", []),
+                       ("grounding", [dict(field="n_init")])):
+        bad = dict(p, **{key: value})
+        bad.pop("study_proposal_hash")
+        bad["study_proposal_hash"] = seal(bad)
+        deny([events[0], ("study_proposal", bad)])
+    for field in ("source_step", "max_replay_defect", "linear_residual", "Q_adv_A_W", "trace"):
+        deny(events[:5] + [("assistant", dict(segments=[dict(reference=dict(link, metric=field))]))])
+    for route, value in (
+        ("adjoint.role", "baseline"), ("adjoint.source", "geometry_surrogate_v1"), ("adjoint.source_step", 1),
+        ("reference.pick.key.index", 2), ("adjoint.states.design", "eligible"), ("adjoint.states.handoff", "ready"),
+        ("adjoint.task_sha256", "2"*64), ("adjoint.comparison.relative.dP_B", 1.0),
+        ("adjoint.comparison.inlet_mass_change_kg_s.A", 1.0), ("adjoint.trace.result_id", str(uuid4())),
+        ("adjoint.trace.controls_mm", [1.0]*100), ("metrics.Q_adv_A.value", 12.0), ("metrics.Q.value", 12.0),
+        ("metrics.linear_residual", dict(status="available", unit="1", value=0.0)),
+    ):
+        forged = deepcopy(facts)
+        node = forged["columns"][0]
+        *keys, field = route.split(".")
+        for k in keys:
+            node = node[k]
+        node[field] = value
+        forged.pop("id")
+        forged["id"] = seal(forged)
+        deny(events[:4] + [("study_evidence", forged)])
 
 
 def test_open_verifies_only_the_target(tmp_path, monkeypatch):

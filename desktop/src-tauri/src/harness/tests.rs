@@ -5010,7 +5010,9 @@ fn b3_grouping_identity_and_manual_gate() {
     let p = journal::data(&row.events[16]).unwrap();
     let selection = json!([r]);
     let mut gate = policy::StudyGate::default();
-    let card = gate.offer(&row, 4, p.clone(), selection.clone()).unwrap();
+    let card = gate
+        .offer(&row, 4, p.clone(), selection.clone(), &service())
+        .unwrap();
     let token = card["token"].as_str().unwrap();
     let hash = p["study_proposal_hash"].as_str().unwrap();
     assert!(gate.peek(&row, 5, token, hash, &selection).is_err());
@@ -5563,4 +5565,291 @@ fn b3_proposal_config_is_closed_before_restore() {
         edited["base"]["config"]["solver"][k] = v;
         assert!(executable(&edited).is_err());
     }
+}
+
+fn adjoint_proposal(root: &std::path::Path, row: &mut journal::Summary) -> Value {
+    use crate::harness::{study_report as facts, study_tools};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../tests/python/worker/fixtures/study_v1/continuous_hx_request.json"
+    ))
+    .unwrap();
+    let mut base = fixture["request"]["task"]["base"].clone();
+    base["config"]["geometry"]["delta_levelset"] = json!(0.0);
+    let mut task = json!({"kind":"adjoint","topology":"Gyroid","base":base,
+        "field_spec":{"n_ctrl_x":2,"n_ctrl_y":2,"n_ctrl_z":2,"spline_order":1,"symmetric_y":false,
+            "L_bounds":[7.02,7.60],"t_bounds":[0.405,0.499]},
+        "smoothness":{"kind":"spline_gradient_v1","max_grad_L":0.035,"max_grad_t":0.005},
+        "adjoint":{"steps":2,"max_evaluations":32,"initial_mm":[7.251,0.48],"min_wall_mm":0.405,
+            "filter_radius_m":[0.008,0.006],"smooth_weight":0.002,"penalty":2,"pressure_factor":[1.03,1.03],
+            "branch_policy":"one_sided","qc":"after_solve"}});
+    let source = json!({"study_id":uuid().unwrap(),"attempt_id":uuid().unwrap(),"revision":2,"evidence_sha256":"b".repeat(64)});
+    let text = "伴随优化 study1";
+    journal::record(root, row, Kind::User, json!({"text":text,"references":[]})).unwrap();
+    let task_hash = facts::digest(&task).unwrap();
+    for k in ["source", "applicability"] {
+        task["base"]["config"]["sco2_nu"]
+            .as_object_mut()
+            .unwrap()
+            .remove(k);
+    }
+    let mut p = json!({"format":"StudyProposal/v1","kind":"adjoint","thread_id":row.id,
+        "user_seq":row.seq,"user_sha256":facts::hex(text.as_bytes()).unwrap(),"source_refs":[source],
+        "grounding":[],"base_sha256":task_hash,"task_sha256":task_hash,"task":task,
+        "compute_sha256":"c".repeat(64),"engine_sha256":"d".repeat(64),"resources_sha256":"e".repeat(64),
+        "cost":study_tools::cost(&task,&json!(1)).unwrap(),"warnings":["未列出的参数沿用所选研究，请逐项核对。"]});
+    p["study_proposal_hash"] = json!(facts::digest(&p).unwrap());
+    p
+}
+
+#[test]
+fn adjoint_requires_exact_kind_task_and_fresh_manual_consent() {
+    use crate::harness::{study_report as facts, study_tools as tools};
+    let (root, mut row) = b3_open(13);
+    let p = adjoint_proposal(&root, &mut row);
+    let task = tools::executable(&p["task"]).unwrap();
+    assert!(tools::allowed(&task));
+    assert_eq!(p["cost"]["control_dim"], 16);
+    assert_eq!(p["cost"]["solves_bound"], 130);
+    let basis = json!({"read_only":false,"original":task});
+    let args = json!({"mode":"adjoint","changes":[]});
+    tools::optimization_basis(&basis, &args).unwrap();
+    for kind in [
+        "quick",
+        "parametric",
+        "continuous",
+        "resume",
+        "export",
+        "ntop_build",
+        "research_handoff",
+    ] {
+        let mut other = basis.clone();
+        other["original"]["kind"] = json!(kind);
+        assert!(tools::optimization_basis(&other, &args).is_err());
+        assert!(tools::optimization_basis(&basis, &json!({"mode":kind,"changes":[]})).is_err());
+        assert!(!tools::allowed(&other["original"]));
+    }
+    assert!(tools::optimization_basis(
+        &basis,
+        &json!({"mode":"adjoint","changes":[{"field":"n_iter"}]})
+    )
+    .is_err());
+    let mut plan = p.clone();
+    plan["threads"] = json!(1);
+    tools::check_plan(&p, &task, &plan).unwrap();
+    for k in [
+        "engine_sha256",
+        "compute_sha256",
+        "task_sha256",
+        "resources_sha256",
+        "threads",
+    ] {
+        let mut bad = plan.clone();
+        bad[k] = json!("a".repeat(64));
+        assert!(tools::check_plan(&p, &task, &bad).is_err());
+    }
+    for (path, value) in [
+        ("/task/adjoint/steps", json!(3)),
+        ("/cost/solves_bound", json!(1)),
+        ("/base_sha256", json!("f".repeat(64))),
+        ("/kind", json!("continuous")),
+    ] {
+        let mut bad = p.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        bad.as_object_mut().unwrap().remove("study_proposal_hash");
+        bad["study_proposal_hash"] = json!(facts::digest(&bad).unwrap());
+        assert!(journal::record(&root, &mut row, Kind::StudyProposal, bad).is_err());
+    }
+    journal::record(&root, &mut row, Kind::StudyProposal, p.clone()).unwrap();
+    let selection = json!([p["source_refs"], []]);
+    let entry = service();
+    let mut gate = policy::StudyGate::default();
+    let hash = p["study_proposal_hash"].as_str().unwrap();
+    assert!(gate
+        .offer(&row, 7, p.clone(), json!([[], []]), &entry)
+        .is_err());
+    let card = gate
+        .offer(&row, 7, p.clone(), selection.clone(), &entry)
+        .unwrap();
+    let token = card["token"].as_str().unwrap();
+    assert!(gate.peek(&row, 8, token, hash, &selection).is_err());
+    assert!(gate.peek(&row, 7, token, hash, &json!([[], []])).is_err());
+    let permit = gate.peek(&row, 7, token, hash, &selection).unwrap();
+    permit.check_model(&entry).unwrap();
+    let mut other = entry.clone();
+    other.service.model = "another".into();
+    assert!(permit.check_model(&other).is_err());
+    assert!(!gate.invalidate_adjoint_token("invalid"));
+    assert!(gate.invalidate_adjoint_token(token));
+    assert!(gate.consume(&row, 7, token, hash, &selection).is_err());
+    let card = gate
+        .offer(&row, 7, p.clone(), selection.clone(), &entry)
+        .unwrap();
+    gate.expire_for_test();
+    assert!(gate
+        .consume(&row, 7, card["token"].as_str().unwrap(), hash, &selection)
+        .is_err());
+    assert!(row.events.last().unwrap().kind == Kind::StudyProposal);
+}
+
+#[test]
+fn adjoint_only_official_results_grant_fact_links() {
+    use crate::harness::{study_report as facts, study_tools};
+    let (root, mut row) = b3_open(14);
+    let mut c = journal::data(&row.events[13]).unwrap()["columns"][0].clone();
+    c["kind"] = json!("adjoint");
+    c["condition"] = json!("base");
+    c["reference"]["pick"]["condition_id"] = json!("base");
+    let metrics = json!({"Q_adv_A":100.0,"Q_adv_B":-100.0,"dP_A":10.0,"dP_B":20.0,"T_out_A":330.0,"T_out_B":320.0});
+    let mut delta = json!({});
+    for (key, v) in metrics.as_object().unwrap() {
+        delta[key] = json!(0.0);
+        c["metrics"][key] = json!({"value":v,"unit":facts::metric_unit(key,3,false,false).unwrap(),"status":"available"});
+    }
+    for k in ["mass_flow_A", "mass_flow_B"] {
+        c["metrics"][k] = json!({"value":0.01,"unit":"kg/s","status":"available"});
+    }
+    c["metrics"]["Q"]["value"] = json!(100.0);
+    let r = &c["reference"];
+    let base = json!({"row_sha256":r["pick"]["key"]["row_sha256"],"result_id":r["result_id"],
+        "metrics":metrics,"inlet_mass_kg_s":{"A":0.01,"B":0.01},
+        "qualification":{"physical":{"status":"passed","passed":true},
+            "design":{"status":"rejected","eligible":false,"reasons":c["reasons"]}},
+        "calibration_evidence":{"overall":{"status":"extrapolated","evidence_sha256":c["calibration_evidence"]["evidence_sha256"]}}});
+    let mut candidate = base.clone();
+    candidate["result_id"] = json!(uuid().unwrap());
+    candidate["row_sha256"] = json!("f".repeat(64));
+    let h = "a".repeat(64);
+    c["adjoint"] = json!({"format":"optimization_adjoint_v1","role":"baseline","source":"official",
+        "source_step":0,"task_sha256":h,"control_sha256":h,"sampled_sha256":h,"control_shape":[2,2,2],
+        "control_ranges_mm":[[7.2,7.2],[0.45,0.45]],"sampled_ranges_mm":[[7.2,7.2],[0.45,0.45]],
+        "states":{"recompute":"passed","comparison":"no_gain","physical":"passed","design":"rejected",
+            "qc":"warn","handoff":"disabled"},
+        "comparison":{"status":"no_gain","pressure_factor":[1.0,1.0],"limits_Pa":{"dP_A":10.0,"dP_B":20.0},
+            "margin_Pa":{"dP_A":0.0,"dP_B":0.0},"improvement_W":0.0,"difference":delta,"relative":delta,
+            "inlet_mass_change_kg_s":{"A":0.0,"B":0.0}},
+        "trace":{"source":"geometry_surrogate_v1","accepted_steps":2,"evaluations":9,
+            "max_replay_defect":1e-11,"max_linear_residual":1e-12},
+        "official":{"baseline":base,"candidate":candidate},"design_reasons":c["reasons"],
+        "calibration_warnings":["continuous_field"],"qc_warnings":["wall"],"qc_failures":[],"qc_unresolved":[]});
+    assert!(facts::record(&root, &mut row, "binding", vec![c.clone()], None).is_err());
+    let set = facts::record(
+        &root,
+        &mut row,
+        "inspect_geometry_qc",
+        vec![c.clone()],
+        None,
+    )
+    .unwrap();
+    let mut claims = Claims::default();
+    let aliases = claims.grant_study(&set);
+    let alias = &aliases[0];
+    let prompt = study_tools::projection(&set, aliases.clone()).to_string();
+    assert!(prompt.contains("max_linear_residual") && prompt.contains("warn"));
+    for name in [
+        "attempt_id",
+        "study_id",
+        "row_sha256",
+        "result_id",
+        "task_sha256",
+        "study_token",
+        "x_decision",
+    ] {
+        assert!(!prompt.contains(name));
+    }
+    for key in [
+        "Q_adv_A",
+        "mass_flow_B",
+        "Q_adv_A_W",
+        "max_linear_residual",
+        "source_step",
+        "improvement_W",
+    ] {
+        let parsed = claims.parse(&format!("[[fact:{alias}:{key}]]"));
+        assert_eq!(
+            parsed["segments"][1]["reference"].is_object(),
+            matches!(key, "Q_adv_A" | "mass_flow_B")
+        );
+    }
+    for (path, value) in [
+        ("/adjoint/role", json!("candidate")),
+        ("/adjoint/source", json!("geometry_surrogate_v1")),
+        ("/reference/pick/key/index", json!(2)),
+        ("/adjoint/comparison/difference/Q_adv_A", json!(1.0)),
+        ("/adjoint/states/handoff", json!("ready")),
+        ("/metrics/Q/value", json!(99.0)),
+        ("/metrics/Q_adv_A/value", json!(99.0)),
+    ] {
+        let mut bad = c.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(facts::column(&bad).is_err(), "{path}");
+    }
+    c["metrics"]["Q_adv_A_W"] = c["metrics"]["Q_adv_A"].clone();
+    assert!(facts::column(&c).is_err());
+}
+
+#[test]
+fn adjoint_lease_precedes_approval_and_receipt_replays_once() {
+    use crate::{harness::study_tools, study};
+    let (root, mut row) = b3_open(13);
+    let p = adjoint_proposal(&root, &mut row);
+    journal::record(&root, &mut row, Kind::StudyProposal, p.clone()).unwrap();
+    let selection = json!([p["source_refs"], []]);
+    let mut gate = policy::StudyGate::default();
+    let card = gate
+        .offer(&row, 7, p.clone(), selection.clone(), &service())
+        .unwrap();
+    let token = card["token"].as_str().unwrap();
+    let hash = p["study_proposal_hash"].as_str().unwrap();
+    let permit = gate.peek(&row, 7, token, hash, &selection).unwrap();
+    let mut approval = json!({"proposal_seq":row.seq,"request_id":permit.request,"automatic":true,
+        "study_proposal_hash":hash,"task_sha256":p["task_sha256"]});
+    assert!(journal::record(&root, &mut row, Kind::StudyApproved, approval.clone()).is_err());
+    approval["automatic"] = json!(false);
+    let req = json!({"v":1,"op":"report_submit","request_id":approval["request_id"],
+        "task":study_tools::executable(&p["task"]).unwrap(),"compute_sha256":p["compute_sha256"],
+        "origin":submission::study_origin(&row.id,&approval)});
+    let session = Session::default();
+    session
+        .active_generation
+        .store(7, std::sync::atomic::Ordering::Release);
+    let lease = study::reserve_report(&session, 7, &req, &row.id).unwrap();
+    assert!(study::reserve_report(&session, 7, &req, &row.id).is_err());
+    gate.consume(&row, 7, token, hash, &selection).unwrap();
+    assert!(gate.consume(&row, 7, token, hash, &selection).is_err());
+    journal::record(&root, &mut row, Kind::StudyApproved, approval.clone()).unwrap();
+    assert!(journal::record(&root, &mut row, Kind::StudyApproved, approval.clone()).is_err());
+    let seq = row.seq;
+    study::release_report(&session, &lease);
+    let hit = json!({"found":true,"kind":"adjoint","origin":req["origin"],"state":"completed","settled":true,
+        "quality":null,"study_id":uuid().unwrap(),"attempt_id":uuid().unwrap(),
+        "job":{"request_id":approval["request_id"],"job_id":uuid().unwrap()}});
+    let mut reopened = journal::open_latest(&root, &row.id).unwrap();
+    for (path, value) in [
+        ("/origin/task_sha256", json!("0".repeat(64))),
+        ("/origin/thread_id", json!(uuid().unwrap())),
+        ("/kind", json!("continuous")),
+        ("/study_id", p["source_refs"][0]["study_id"].clone()),
+        ("/quality", json!({})),
+    ] {
+        let mut bad = hit.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(submission::study_receipt(&root, &mut reopened, seq, &bad).is_err());
+    }
+    for _ in 0..2 {
+        submission::study_receipt(&root, &mut reopened, seq, &hit).unwrap();
+        reopened = journal::open_latest(&root, &row.id).unwrap();
+    }
+    assert_eq!(reopened.seq, seq + 1);
+    assert_eq!(
+        reopened
+            .events
+            .iter()
+            .filter(|e| e.kind == Kind::StudyBinding)
+            .count(),
+        1
+    );
+    assert_eq!(
+        journal::data(reopened.events.last().unwrap()).unwrap()["attempt_id"],
+        hit["attempt_id"]
+    );
 }

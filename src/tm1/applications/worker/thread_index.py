@@ -285,7 +285,7 @@ def _scan(file, ident):
     title = None
     evidence_seqs = set()
     evidence, proposals, approvals = {}, {}, {}
-    study_requests, study_jobs, receipts, study_attempts = set(), set(), set(), set()
+    study_requests, study_jobs, receipts, study_attempts = set(), set(), set(), {}
     evidence_jobs = set()
     last_user = None
     prev_kept = 2
@@ -334,6 +334,17 @@ def _scan(file, ident):
                 try:
                     if kind in ('study_evidence', 'qc_evidence'):
                         _evidence(kind, payload, ident, seq + 1)
+                        if kind == 'study_evidence':
+                            for col in payload['columns']:
+                                ref = col['reference']['pick']['key']['ref']
+                                binding = study_attempts.get((ref['study_id'], ref['attempt_id']))
+                                if col['kind'] == 'adjoint':
+                                    _ensure(binding is not None or payload['origin'] != 'binding')
+                                    if binding:
+                                        _ensure(binding['kind'] == 'adjoint'
+                                                and binding['task_sha256'] == col['adjoint']['task_sha256'])
+                                elif binding:
+                                    _ensure(binding['kind'] != 'adjoint')
                         evidence[seq + 1] = (kind, payload)
                     elif kind == 'compaction_v2':
                         _ensure(payload['format'] == 'Compaction/v2' and 'evidence_seqs' not in payload)
@@ -365,13 +376,15 @@ def _scan(file, ident):
                         temp = payload['kind'] == 'preview'
                         job = payload['job_id']
                         _ensure(payload['kind'] == proposals[a['proposal_seq']]['kind']
+                                and (payload['kind'] != 'adjoint'
+                                     or payload['study_id'] != proposals[a['proposal_seq']]['source_refs'][0]['study_id'])
                                 and all(payload[k] == a[k] for k in ('request_id', 'task_sha256', 'study_proposal_hash'))
                                 and all((payload[k] is None) == temp for k in ('study_id', 'attempt_id'))
                                 and job not in bound_jobs | evidence_jobs | study_jobs and payload['approval_seq'] not in receipts)
                         if not temp:
                             attempt = (payload["study_id"], payload["attempt_id"])
                             _ensure(attempt not in study_attempts)
-                            study_attempts.add(attempt)
+                            study_attempts[attempt] = payload
                         study_jobs.add(job)
                         receipts.add(payload['approval_seq'])
                 except (ProtocolError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError) as exc:
@@ -629,15 +642,99 @@ def _metrics(c, expected, qc=False):
             _ensure(x == c["continuous_topology" if k == "unresolved_boxes" else "wall"][k])
 
 
+def _codes(values):
+    _ensure(type(values) is list and len(values) <= 64)
+    for code in values:
+        _ensure(type(code) is str and re.fullmatch("[a-zA-Z0-9_]{1,64}", code))
+
+
+def _adjoint_column(c):
+    import math
+    from tm1.applications.optimization.adjoint_design import adjoint_certification
+    from .study_protocol import ADJOINT_REPORT_FORMAT, LIMITS
+    from .study_report_facts import ADJOINT_UNITS, seal
+
+    a, ref = c["adjoint"], c["reference"]
+    key = ref["pick"]["key"]
+    _keys(a, "format role source source_step task_sha256 control_sha256 sampled_sha256 control_shape "
+          "control_ranges_mm sampled_ranges_mm states comparison trace official design_reasons "
+          "calibration_warnings qc_warnings qc_failures qc_unresolved")
+    _ensure(a["format"] == ADJOINT_REPORT_FORMAT and a["source"] == "official"
+            and c["dimension"] == 3 and c["policy"] == "desktop_hx_v1"
+            and (c["condition"], c["grid"], c["variant"]) == ("base", "coarse", "field")
+            and key["index"] in (0, 1) and a["role"] == ("baseline", "candidate")[key["index"]]
+            and all(_is_hex64(a[k + "_sha256"]) for k in ("task", "control", "sampled")))
+    _schema(a["control_shape"], "Grid")
+    _ensure(all(2 <= n <= min(m, LIMITS["control_axis"]) for n, m in zip(a["control_shape"], c["actual_shape"]))
+            and 2 * math.prod(a["control_shape"]) <= LIMITS["decision_dim"]
+            and math.prod(c["actual_shape"]) <= LIMITS["adjoint_max_cells"])
+    for ranges in (a["control_ranges_mm"], a["sampled_ranges_mm"]):
+        _schema(ranges, "Range[]")
+        _ensure(len(ranges) == 2 and all(0 < lo <= hi for lo, hi in ranges))
+    trace = a["trace"]
+    _keys(trace, "source accepted_steps evaluations max_replay_defect max_linear_residual")
+    _schema(a["source_step"], "I")
+    _ensure(trace["source"] == "geometry_surrogate_v1"
+            and _is_safe_pos_int(trace["accepted_steps"]) and trace["accepted_steps"] <= LIMITS["adjoint_max_steps"]
+            and _is_safe_pos_int(trace["evaluations"])
+            and trace["accepted_steps"] < trace["evaluations"] <= LIMITS["adjoint_max_evaluations"]
+            and a["source_step"] == (trace["accepted_steps"] if key["index"] else 0))
+    for k in ("max_replay_defect", "max_linear_residual"):
+        _schema(trace[k], "F")
+        _ensure(trace[k] >= 0)
+    _schema(a["states"], "AdjointStates")
+    for k in ("calibration_warnings", "qc_warnings", "qc_failures", "qc_unresolved"):
+        _codes(a[k])
+    qc = a["states"]["qc"]
+    _ensure(bool(a["qc_failures"]) == (qc == "fail")
+            and (qc in ("fail", "unresolved") or not a["qc_unresolved"] and bool(a["qc_warnings"]) == (qc == "warn")))
+    pair = a["official"]
+    _keys(pair, "baseline candidate")
+    _ensure(pair["baseline"]["result_id"] != pair["candidate"]["result_id"])
+    for item in pair.values():
+        _keys(item, "row_sha256 result_id metrics inlet_mass_kg_s qualification calibration_evidence")
+        _schema(item["row_sha256"], "H")
+        _schema(item["result_id"], "ID")
+        _schema(item["metrics"], dict.fromkeys(ADJOINT_UNITS, "F"))
+        _schema(item["inlet_mass_kg_s"], dict(A="P", B="P"))
+        _schema(item["calibration_evidence"], dict(overall=dict(status="unverified|measured|extrapolated",
+                                                               evidence_sha256="H")))
+        q = item["qualification"]
+        _keys(q, "physical design")
+        _schema(q["physical"], dict(passed="B", status="passed|failed"))
+        _ensure(q["physical"]["passed"] is (q["physical"]["status"] == "passed"))
+        design = q["design"]
+        _keys(design, "status eligible reasons")
+        _schema(design["status"], "eligible|rejected|unverified")
+        _codes(design["reasons"])
+        _ensure(design["eligible"] is (design["status"] == "eligible")
+                and (design["status"] == "unverified" or bool(design["reasons"]) != design["eligible"]))
+    selected = pair[a["role"]]
+    cal = selected["calibration_evidence"]["overall"]
+    gate = selected["qualification"]["design"]
+    _ensure(selected["row_sha256"] == key["row_sha256"] and selected["result_id"] == ref["result_id"]
+            and all(c["calibration_evidence"][k] == v for k, v in cal.items())
+            and c["reasons"] == gate["reasons"] and c["eligibility"] == gate["status"]
+            and c["physics_ok"] is selected["qualification"]["physical"]["passed"])
+    expected = dict(selected["metrics"], Q=abs(selected["metrics"]["Q_adv_A"]),
+                    **{"mass_flow_" + s: n for s, n in selected["inlet_mass_kg_s"].items()})
+    _ensure(all(c["metrics"][k]["value"] == n for k, n in expected.items()))
+    cert = adjoint_certification(**pair, pressure_factor=a["comparison"]["pressure_factor"], qc=qc)
+    _ensure(a["states"] == cert["states"] and a["design_reasons"] == cert["design"]["reasons"]
+            and seal(a["comparison"]) == seal(cert["comparison"]))
+
+
 def _column(c):
-    from .study_report_facts import SCREEN, units
+    from .study_report_facts import ADJOINT_UNITS, SCREEN, units
+    adjoint = c["kind"] == "adjoint"
     _keys(c, "reference integrity kind condition grid variant dimension actual_shape axes_sha256 topology geometry "
           "ports inlets policy resources_sha256 formula_version settings_sha256 build_sha256 converged physics_ok "
-          "applicability_ok eligibility calibration_evidence smoothness_checks metrics reasons")
+          "applicability_ok eligibility calibration_evidence smoothness_checks metrics reasons"
+          + (" adjoint" if adjoint else ""))
     screen = _reference(c["reference"])
     pick = c["reference"]["pick"]
     _ensure(c["condition"] == pick["condition_id"] and c["grid"] == pick["grid"] and c["variant"] == pick["variant"])
-    for k, ty in (("kind", "quick|parametric|continuous"), ("topology", "Topo"), ("geometry", "ReportGeometry"),
+    for k, ty in (("kind", "quick|parametric|continuous|adjoint"), ("topology", "Topo"), ("geometry", "ReportGeometry"),
                   ("ports", "ReportPorts"), ("inlets", "ReportInlets"), ("settings_sha256", "H"), ("build_sha256", "H"),
                   ("smoothness_checks", "ReportSmoothness?"), ("policy", "desktop_hx_v1|cfd_smooth")):
         _schema(c[k], ty)
@@ -645,7 +742,7 @@ def _column(c):
     for reason in c["reasons"]:
         _schema(reason, "S")
     if c["smoothness_checks"] is not None:
-        _ensure(c["kind"] == "continuous" and c["smoothness_checks"])
+        _ensure(c["kind"] in ("continuous", "adjoint") and c["smoothness_checks"])
     for inlet in c["inlets"].values():
         _ensure((inlet["control"] == "mass") == (inlet["mass_flow_kg_s"] is not None))
     flags = [c[k] for k in ("converged", "physics_ok", "applicability_ok")]
@@ -660,7 +757,10 @@ def _column(c):
                 and all(x is None or type(x) is bool for x in flags)
                 and c["eligibility"] in ("eligible", "unverified", "rejected")
                 and (c["eligibility"] != "eligible" or all(flags)))
-        _metrics(c, units(c["dimension"]))
+        expected = units(c["dimension"])
+        if adjoint:
+            expected.update(ADJOINT_UNITS, mass_flow_A="kg/s", mass_flow_B="kg/s")
+        _metrics(c, expected)
         _ensure({"Q", "dP_A", "dP_B", "T_out_A", "T_out_B", "energy_imbalance_rel"} <= c["metrics"].keys())
     cal = c["calibration_evidence"]
     if screen or c["policy"] != "desktop_hx_v1":
@@ -677,6 +777,8 @@ def _column(c):
             _ensure((cal["status"] == "measured") == s["measured_match"])
             if cal["status"] == "measured":
                 _ensure(measurement_index_available() and s["measured_match"] and not s["reason_count"])
+    if adjoint:
+        _adjoint_column(c)
 
 
 def _comparison(diff, columns):
@@ -740,12 +842,23 @@ def _evidence(kind, p, ident, seq):
         for i, c in enumerate(cols):
             _column(c)
             _ensure(all(c["reference"] != x["reference"] for x in cols[:i]))
-        if p["origin"] == "compare_study_candidates":
+        if p["origin"] == "get_study_summary":
+            _ensure(len(cols) == 2 and [c["adjoint"]["role"] for c in cols] == ["baseline", "candidate"]
+                    and cols[0]["reference"]["pick"]["key"]["ref"] == cols[1]["reference"]["pick"]["key"]["ref"])
+        if p["origin"] in ("compare_study_candidates", "get_study_summary"):
             _ensure(2 <= len(cols) <= 4)
+            for i, c in enumerate(cols):
+                for other in cols[:i]:
+                    if (c["kind"] == "adjoint"
+                            and c["reference"]["pick"]["key"]["ref"] == other["reference"]["pick"]["key"]["ref"]):
+                        _ensure(c["adjoint"]["role"] != other["adjoint"]["role"]
+                                and all(c["adjoint"][k] == other["adjoint"][k] for k in (
+                                    "task_sha256", "official", "states", "comparison", "trace", "control_shape")))
             _comparison(p["comparison"], cols)
         else:
-            _ensure(p["origin"] in ("binding", "promotion", "get_study_candidate")
-                    and len(cols) == 1 and p["comparison"] is None)
+            _ensure(len(cols) == 1 and p["comparison"] is None
+                    and (p["origin"] in ("binding", "promotion", "get_study_candidate")
+                         or p["origin"] == "inspect_geometry_qc" and cols[0]["kind"] == "adjoint"))
         return
     _keys(p, "format id thread_id seq origin reference source_sha256 phase_plan_sha256 plan_sha256 qc_sha256 "
           "policy_sha256 domain_mm sample coverage state wall continuous_topology distortion openings failures "
@@ -824,7 +937,7 @@ def _study_assignment(g, kind):
 
 
 def _proposal(p, ident, last_user):
-    from .study_report_facts import seal
+    from .study_report_facts import adjoint_cost, seal
     from .study_protocol import report_task
     # Restore bundled release notes only for executable validation and the task digest.
     from copy import deepcopy
@@ -848,11 +961,16 @@ def _proposal(p, ident, last_user):
             and p["warnings"] == ["未列出的参数沿用所选研究，请逐项核对。"])
     _schema(task, "Task")
     report_task(task)
-    _keys(p["cost"], "threads evaluations")
+    _ensure(_is_safe_pos_int(p["cost"]["threads"]))
     search = task.get("search")
-    _ensure(_is_safe_pos_int(p["cost"]["threads"]) and (p["cost"]["evaluations"] is None if not search else
-            _is_safe_pos_int(p["cost"]["evaluations"]) and p["cost"]["evaluations"]
-            == search["n_init"] + search["n_iter"] * search["q_batch"]))
+    if p["kind"] == "adjoint":
+        _ensure(p["grounding"] == [] and p["base_sha256"] == p["task_sha256"]
+                and seal(p["cost"]) == seal(dict(adjoint_cost(task), threads=p["cost"]["threads"])))
+    else:
+        _keys(p["cost"], "threads evaluations")
+        _ensure(p["cost"]["evaluations"] is None if not search else
+                _is_safe_pos_int(p["cost"]["evaluations"]) and p["cost"]["evaluations"]
+                == search["n_init"] + search["n_iter"] * search["q_batch"])
     _ensure(type(p["source_refs"]) is list and len(p["source_refs"]) == 1)
     source = p["source_refs"][0]
     if p["kind"] in ("fine", "quick_verify", "preview"):
@@ -901,7 +1019,7 @@ def _proposal(p, ident, last_user):
             value = row[dict(temperature=f"T_in_{side}_K", pressure=f"P_in_{side}_Pa",
                              mass_flow=f"mass_flow_{side}_kg_s")[field]]
         _ensure(seal(value) == seal(g["value"]))
-    label = dict(quick="快速选型", continuous="连续优化", parametric="参数化优化", fine="精网格复核",
+    label = dict(quick="快速选型", continuous="连续优化", parametric="参数化优化", adjoint="伴随优化", fine="精网格复核",
                  quick_verify="精网格复核", preview="离线预览")[p["kind"]]
     prefix = "pick" if p["kind"] in ("preview", "fine", "quick_verify") else "study"
     if prefix == "pick":

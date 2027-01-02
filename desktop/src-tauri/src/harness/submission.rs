@@ -431,9 +431,14 @@ fn five_fault_boundaries() {
 pub fn study_origin(thread: &str, a: &Value) -> Value {
     json!({"thread_id":thread,"proposal_seq":a["proposal_seq"],"study_proposal_hash":a["study_proposal_hash"],"task_sha256":a["task_sha256"]})
 }
+pub(super) async fn study_lookup(w: &mut Worker, request: &Value) -> Reply<Value> {
+    super::study_report::rpc(w, json!({"v":1,"op":"report_lookup","request_id":request})).await
+}
 fn study_matches(row: &Summary, a: &Value, p: &Value, hit: &Value) -> bool {
     let temp = p["kind"] == "preview";
     hit["found"] == true
+        && a["automatic"] == false
+        && (p["kind"] != "adjoint" || hit["study_id"] != p["source_refs"][0]["study_id"])
         && hit["origin"] == study_origin(&row.id, a)
         && hit["kind"] == p["kind"]
         && hit["job"]["request_id"] == a["request_id"]
@@ -507,8 +512,7 @@ pub async fn study_reconcile(
     }
     let mut studies = vec![];
     for (seq, a) in pending.into_iter().take(32) {
-        let req = json!({"v":1,"op":"report_lookup","request_id":a["request_id"]});
-        let hit = super::study_report::rpc(w, req)
+        let hit = study_lookup(w, &a["request_id"])
             .await
             .unwrap_or(Value::Null);
         let p = super::study_report::previous(row, &a["proposal_seq"], Kind::StudyProposal)?;
