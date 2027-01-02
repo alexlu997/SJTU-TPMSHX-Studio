@@ -1,9 +1,11 @@
 import {call} from '../bridge'
-import {isId, ntopPhases, phases, sameKey, sameRef, sampleCount, sha, validTarget} from './projection'
+import {checkAdjoint, researchDigest, samePick, isId, ntopPhases, phases, sameKey, sameRef, sampleCount, sha, validTarget} from './projection'
 import type {Code, NtopBuild, NtopCheck, NtopConfigure, NtopProfile, NtopRecover, NtopRecoverView, ProbeMetric, StagingHint, VolumeCondition} from './types'
-import type {Err, JobKey, Key, Pick, Ref, Reply, Request, Responses, Save, Snap, Task, Template, Tiny, View} from './types'
+import type {Certification, Err, JobKey, Key, Pick, Ref, Reply, Request, Responses, ResearchSave, Row, Save, Snap, Task, Template, Tiny, View} from './types'
 
 export const ntopErrors:Record<Code,string>={
+  adjoint_unsupported:'当前计算服务不支持此伴随研究操作。',research_ack_required:'请单独确认研究级实验交接限制。',
+  handoff_disabled:'当前方案不满足交接条件，请检查官方复算、设计资格和几何检查。',
   invalid:'请核对建模选项。',unsupported:'当前计算服务不支持此操作。',missing_dependency:'缺少所需组件，请检查安装。',
   busy:'已有任务进行中，请稍后再试。',closing:'工作台正在关闭。',stale_generation:'会话已更换，请重新核对任务。',
   stale_revision:'研究版本已更新，请重新选择。',stale_source:'来源或预览已失效，请重新预览。',request_conflict:'请求编号已被占用，请核对原任务。',
@@ -201,6 +203,12 @@ function validateTask(t:Task) {
       }
       return
     }
+    case 'adjoint':
+      exact(t,'kind base topology field_spec smoothness adjoint')
+      exact(t.field_spec,'n_ctrl_x n_ctrl_y n_ctrl_z symmetric_y spline_order L_bounds t_bounds')
+      exact(t.smoothness,'kind'+optionalKeys(t.smoothness,'max_grad_L max_grad_t'))
+      exact(t.adjoint,'initial_mm min_wall_mm filter_radius_m smooth_weight penalty pressure_factor steps max_evaluations branch_policy qc')
+      return checkAdjoint(t)
     case 'continuous':
     case 'parametric':{
       const {n_init,n_iter,q_batch,seed,method}=t.search
@@ -275,6 +283,14 @@ function validate(request:Request){
     case 'open':
       exact(request,'op study_id revision attempt_id limit cursor')
       return requireValue(isId(request.study_id)&&count(request.revision)&&(request.attempt_id===null||isId(request.attempt_id)),'研究身份')
+    case 'open_design':
+      exact(request,'op pick')
+      pick(request.pick)
+      return requireValue(request.pick.grid!=='screening','只读预览来源')
+    case 'trace':
+      exact(request,'op after_seq limit '+(request.job?'job':'ref'))
+      requireValue(count(request.after_seq,0)&&count(request.limit,1,64),'接受步分页')
+      return request.job?job(request.job):ref(request.ref)
     case 'detail':exact(request,'op key');return key(request.key)
     case 'lookup':return exact(request,'op request_id')
     case 'status':exact(request,'op job');return job(request.job)
@@ -302,6 +318,11 @@ async function send<T>(name:'study'|'ntop_save'|'ntop_reveal'|'ntop_configure'|'
   if(!reply.ok)throw new StudyError(reply.error)
   return reply.data
 }
+function officialRow(row:Row,cert?:Certification){
+  requireValue(row.source==='official'&&count(row.key.index,0,1)&&row.role===['baseline','candidate'][row.key.index]&&
+    count(row.source_step!,0,20)&&sha(row.config_sha256)&&sha(row.control_sha256)&&sha(row.sampled_sha256)&&
+    isId(row.result_id)&&cert?.evidence_sha256[row.role!]===row.key.row_sha256,'官方复算来源')
+}
 export async function study<R extends Request>(generation:number,request:R):Promise<Responses[R['op']]> {
   validate(request)
   const value=await send<Responses[R['op']]>('study',request,generation)
@@ -312,20 +333,71 @@ export async function study<R extends Request>(generation:number,request:R):Prom
       count(caps.check_ttl_s)&&Array.isArray(caps.pending_request_ids)&&caps.pending_request_ids.length<=100&&
       caps.pending_request_ids.every(isId),'建模能力')
   }
+  if(request.op==='open_design'){
+    requireValue(value&&'study_token' in value,'只读票据')
+    exact(value,'study_token pick config_sha256 result_id expires_utc read_capabilities')
+    pick(value.pick)
+    const reads=value.read_capabilities
+    exact(reads,'export_field_block export_field_group cached_quality export_study_mesh')
+    requireValue(sha(value.study_token)&&sha(value.config_sha256)&&isId(value.result_id)&&samePick(value.pick,request.pick)&&
+      typeof value.expires_utc==='string'&&Date.parse(value.expires_utc)>Date.now()&&
+      Object.values(reads).every(b=>typeof b==='boolean'),'只读票据身份或有效期')
+  }
+  if(request.op==='trace'){
+    requireValue(value&&'watermark' in value&&isId(value.attempt_id)&&(!request.ref||value.attempt_id===request.ref.attempt_id)&&
+      count(value.watermark,request.after_seq,21)&&value.last_committed_seq===value.watermark&&
+      typeof value.has_more==='boolean'&&Array.isArray(value.rows)&&value.rows.length<=request.limit,'接受步水位')
+    exact(value,'attempt_id watermark last_committed_seq rows has_more')
+    for(const row of value.rows){
+      exact(row,'seq step evaluation source elapsed_ms control_sha256 sampled_sha256 Q_adv_A_W Q_adv_B_W dP_A_Pa dP_B_Pa '+
+        'T_out_A_K T_out_B_K metrics merit heat_objective feasible pressure_residuals penalties max_grad_L max_grad_t '+
+        'df_patches node_distance_mm df_crossings snap_changes backtracks replay_defect linear_residual iterations_by_rhs '+
+        'active_fingerprint branch_fingerprint')
+      requireValue(count(row.seq,1,value.watermark)&&row.step===row.seq-1&&row.source==='geometry_surrogate_v1'&&
+        count(row.evaluation,1,128)&&sha(row.control_sha256)&&sha(row.sampled_sha256)&&
+        Array.isArray(row.pressure_residuals)&&row.pressure_residuals.length===2&&row.pressure_residuals.every(Number.isFinite)&&
+        [row.Q_adv_A_W,row.Q_adv_B_W,row.dP_A_Pa,row.dP_B_Pa,row.T_out_A_K,row.T_out_B_K,row.max_grad_L,row.max_grad_t,
+          row.replay_defect,row.linear_residual,row.merit,row.penalties?.smooth,row.penalties?.pressure].every(Number.isFinite)&&
+        Array.isArray(row.node_distance_mm)&&row.node_distance_mm.length===2&&row.node_distance_mm.every(Number.isFinite)&&
+        Number.isFinite(row.heat_objective)&&[row.df_crossings,row.snap_changes,row.backtracks].every(n=>count(n,0))&&
+        row.iterations_by_rhs&&Object.values(row.iterations_by_rhs).every(n=>count(n,0))&&
+        Array.isArray(row.df_patches)&&row.df_patches.every(p=>count(p.cells)&&[p.L_mm,p.t_mm].every(pair=>
+          Array.isArray(pair)&&pair.length===2&&pair.every(Number.isFinite))),'代理接受行')
+    }
+  }
   if(value&&'job' in value){
     job(value.job)
     requireValue(count(value.seq,0)&&typeof value.settled==='boolean'&&
       (!('request_id' in request)||value.job.request_id===request.request_id)&&
-      (!('job' in request)||value.job.request_id===request.job.request_id&&value.job.job_id===request.job.job_id)&&
+      (!('job' in request)||!!request.job&&value.job.request_id===request.job.request_id&&value.job.job_id===request.job.job_id)&&
       (request.op!=='submit'||value.kind===request.task.kind),'研究作业身份')
+    const p=value.progress
+    if(p&&'last_committed_seq' in p)requireValue((value.kind==='adjoint'||value.kind==='resume')&&
+      p.attempt_id===value.attempt_id&&p.job?.job_id===value.job.job_id&&p.job.request_id===value.job.request_id&&
+      count(p.last_committed_seq,0,21)&&count(p.accepted_steps,0,20)&&count(p.evaluations,0,128),'伴随作业进度')
     if(value.kind==='ntop_check'||value.kind==='ntop_build')ntopSnap(value,value.kind)
   }
-  if(request.op==='detail')requireValue(value&&'row' in value&&sameKey(value.row.key,request.key)&&
-    value.choices.every(c=>sameKey(c.pick.key,request.key)),'候选证据')
+  if(request.op==='detail'){
+    requireValue(value&&'row' in value&&sameKey(value.row.key,request.key)&&
+      value.choices.every(c=>sameKey(c.pick.key,request.key)),'候选证据')
+    if(value.certification||value.row.source==='official'){
+      officialRow(value.row,value.certification)
+      if(value.quality)requireValue(value.row.role==='candidate'&&value.quality.row_sha256===value.row.key.row_sha256&&
+        sha(value.quality.qc_sha256)&&sha(value.quality.phase_plan_sha256),'封存几何检查')
+      const p=value.choices[0]?.pick
+      requireValue(value.choices.length===1&&p.condition_id==='base'&&p.variant==='field'&&p.grid==='coarse'&&
+        value.metrics.length===1&&value.metrics[0].result_id===value.row.result_id,'官方构型与结果')
+    }
+  }
   return value
 }
-export async function save(generation:number,request:Save) {
-  exact(request,'request_id plan_sha256 preview_token'+optionalKeys(request,'confirmed_warning_sha256'))
+export async function save(generation:number,request:Save|ResearchSave) {
+  const research='research_handoff' in request
+  exact(request,'request_id plan_sha256 preview_token'+optionalKeys(request,'confirmed_warning_sha256')+
+    (research?' route research_handoff research_acknowledgment_sha256':''))
+  if(research)requireValue(request.route==='phase_v2'&&request.research_handoff===true&&
+    request.research_acknowledgment_sha256!==request.confirmed_warning_sha256&&
+    request.research_acknowledgment_sha256===await researchDigest(request.plan_sha256),'研究级实验交接确认')
   if('confirmed_warning_sha256' in request)requireValue(sha(request.confirmed_warning_sha256!),'警告确认')
   requireValue(isId(request.request_id)&&sha(request.preview_token)&&sha(request.plan_sha256),'预览凭据')
   const result=await send<Snap|null>('ntop_save',request,generation)
@@ -421,13 +493,19 @@ export async function readView(
     if(!live())return
     const projection=page.projection_ref
     ref(projection)
-    requireValue(page.item.study_id===item.study_id&&page.item.revision===item.revision&&
+    requireValue(page.item.study_id===item.study_id&&page.item.revision===item.revision&&page.item.family===item.family&&
       (!attempt_id||attempt_id===page.attempt_id)&&projection.study_id===item.study_id&&
       projection.attempt_id===page.attempt_id&&projection.revision===item.revision&&
       (page.ref?sameRef(page.ref,projection):page.partial&&!page.can_resume&&page.attempt_state!=='completed')&&
       page.points.every(dot=>sameRef(dot.key.ref,projection)&&dot.layers&&
         (['raw','rounded','fine'] as const).every(layer=>!dot[layer]||dot.layers[layer])),'研究证据')
+    if(page.item.family==='adjoint'){
+      requireValue(!page.search&&!page.points.length&&(!page.input||page.input.kind==='adjoint')&&
+        (!page.format||page.format==='optimization_adjoint_v1')&&(!page.ref||page.certification&&
+          count(page.last_committed_seq!,0,21)&&sha(page.trace_sha256)),'伴随研究记录')
+    }
     for(const row of page.rows.items){
+      if(page.item.family==='adjoint')officialRow(row,page.certification)
       key(row.key)
       requireValue(!indices.has(row.key.index)&&sameRef(row.key.ref,projection),'研究证据')
       indices.add(row.key.index)

@@ -1,14 +1,16 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {CircleCheck, CircleX, FolderOpen} from 'lucide-react'
 import {GeometryQuality} from './GeometryQuality'
+import {QualificationBadges} from './AdjointStudy'
 import {BuildFailure, BuildProgress, BuildReceipt, NtopBuild} from './NtopBuild'
 import {message, ntopMessage, recoverable, reveal, StudyError} from './api'
-import {canBuild, checks, choiceLabel, format, integer, canPublish, samePreview, numberInput, phases, sampleCount, supportsBuild, tracks, warningDigest} from './projection'
+import {canBuild, checks, choiceLabel, format, integer, canPublish, isResearch, researchDigest, samePreview, numberInput, phases, sampleCount, supportsBuild, tracks, warningDigest} from './projection'
 import {Modal} from './StudyHistory'
 import type {Study} from './state'
-import type {Grid, NtopBuildReceipt, Port, Preview, Receipt, Sample, Source} from './types'
+import type {Certification, Grid, NtopBuildReceipt, Port, Preview, Receipt, Sample, Source} from './types'
 
 export type ExportTarget={
+  certification?:Certification;minWall?:number
   source:Source;label:string;qualification:string;dimension:2|3;shape?:number[]|null;needsDepth?:boolean
 }
 const checklist=[
@@ -43,8 +45,14 @@ function Summary({p}:{p:Preview}){
         {checkNames[k]}{p.checks[k]?'通过':'未通过'}</span>)}</div>
     {stamp.converged===false&&<p className="st-warn">求解未收敛，仅可核对几何。</p>}
     <p>{[stamp.check&&checks[stamp.check],stamp.track&&tracks[stamp.track]].filter(Boolean).join(' · ')}</p>
+    {p.certification&&<>
+      <h3>本次采样的资格与交接状态</h3>
+      <QualificationBadges cert={p.certification}/>
+      <small>此处显示当前采样计划的几何检查，已封存的研究记录保持原状。</small>
+    </>}
     <GeometryQuality plan={p}/>
     <dl>
+      {p.sample.min_wall_mm!=null&&<div><dt>工艺最小壁厚 / mm</dt><dd>{format(p.sample.min_wall_mm,7)}</dd></div>}
       <div><dt>总采样点</dt><dd>{p.point_count.toLocaleString('zh-CN')}</dd></div>
       <div><dt>实际控制点</dt><dd>{p.control_count.toLocaleString('zh-CN')}</dd></div>
       <div><dt>预计文件体积</dt><dd>{p.estimated_bytes.toLocaleString('zh-CN')} 字节</dd></div>
@@ -69,6 +77,8 @@ function Summary({p}:{p:Preview}){
 export function SavedPackage({receipt,generation}:{receipt:Receipt;generation:number}){
   const [error,fail]=useState('')
   return <div className="st-summary">
+    {receipt.watermark&&<p className="st-research"><b>{receipt.watermark}</b> · {receipt.disclaimer_zh}
+      <br/>设计拒绝原因 · {receipt.design?.reasons.join('、')}</p>}
     <h3>已发布 {receipt.files.length} 个文件</h3><p>{receipt.folder_label}</p>
     <ul>{receipt.files.map(f=><li key={f.name} title={'SHA-256 '+f.sha256}>{f.name} · {f.bytes.toLocaleString('zh-CN')} 字节 · SHA-256 <code className="st-hash">{f.sha256}</code></li>)}</ul>
     <p>来源记录摘要　<code className="st-hash">{receipt.provenance_sha256}</code></p>
@@ -78,16 +88,28 @@ export function SavedPackage({receipt,generation}:{receipt:Receipt;generation:nu
     {error&&<p role="alert">{error}</p>}
   </div>
 }
+export function ResearchNotice({plan}:{plan:Preview}){
+  return <div className="st-research">
+    <strong>research_unqualified · 设计资格未通过</strong>
+    <p>{plan.disclaimer_zh}</p>
+    <p>设计拒绝原因</p>
+    <ul>{plan.design?.reasons.map((reason,i)=><li key={i}><code>{reason}</code></li>)}</ul>
+    <p>离线包保留此水印与免责声明。</p>
+  </div>
+}
+
 export function NtopDialog({study,target,close}:{study:Study;target:ExportTarget;close:()=>void}){
   return <PlanDialog key={study.state.generation+JSON.stringify(target)} study={study} target={target} close={close}/>
 }
 function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:()=>void}){
-  const {dimension,source,shape}=target
+  const {dimension,source,shape,certification}=target
   const [counts,change]=useState(()=>[0,1,2].map(i=>String(Math.max(2,shape?.[i]??2))))
   const [extra,include]=useState(false),[implicit,resize]=useState(['','',''])
-  const [needDepth,requireDepth]=useState(!!target.needsDepth),[depth,extrude]=useState(''),[wall,setWall]=useState('')
+  const [needDepth,requireDepth]=useState(!!target.needsDepth),[depth,extrude]=useState(''),[wall,setWall]=useState(String(target.minWall??''))
   const [plan,ready]=useState<Preview>(),[receipt,saved]=useState<Receipt>()
   const [modeling,model]=useState(false)
+  const [offline,chooseOffline]=useState(false),[second,askAgain]=useState(false),[ack,acknowledge]=useState(false)
+  function resetConsent(){askAgain(false);acknowledge(false)}
   const [built,delivered]=useState<{receipt:NtopBuildReceipt;template:string}>()
   const [buildError,showFailure]=useState<StudyError>()
   const [confirmed,confirm]=useState<string>()
@@ -99,12 +121,15 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
   const building=busy==='check'||busy==='build'
   const done=!!receipt||!!built
   const notebook=caps?.ntop_build_v1
-  const supports=supportsBuild(notebook)&&!(source.kind==='candidate'&&source.pick.grid==='screening')
+  const research=!!plan&&isResearch(plan)
+  const researchEnabled=caps?.adjoint?.research_handoff===true&&caps.adjoint.phase_v2===true
+  const supports=!research&&(!certification||certification.handoff_if_qc_passes==='ready')&&supportsBuild(notebook)&&!(source.kind==='candidate'&&source.pick.grid==='screening')
   const modeSwitch=useRef<HTMLDivElement>(null)
   const enabled=caps?.features.phase_v2.enabled&&caps.features.phase_qc.enabled
   const max=caps?.limits.max_phase_points
   function invalidate(){
     ticket.current++
+    resetConsent();chooseOffline(false)
     ready(undefined);model(false);confirm(undefined);fail('');notify('');showFailure(undefined)
   }
   useLayoutEffect(()=>()=>{ticket.current++},[])
@@ -130,14 +155,29 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
         ...(wall.trim()?{min_wall_mm:numberInput(wall,'工艺最小壁厚')}:{}),
         ...(needDepth?{extrusion_depth_mm:numberInput(depth,'建模拉伸深度')}:{}),
         ...(extra?{implicit_counts:grid(implicit,caps.limits.max_implicit_points)}:{})}
+      if(target.minWall!==undefined&&(sample.min_wall_mm===undefined||sample.min_wall_mm<target.minWall))
+        throw Error('工艺最小壁厚不得低于伴随研究约束 '+target.minWall+' mm。')
       notify('正在核验来源和芯体几何…')
       const result=await study.run({kind:'preview',source,sample})
       if(current!==ticket.current)return
-      if(result?.type!=='preview'||!samePreview(result.value,source,sample,dimension,max))
-        throw Error('预览与当前来源或采样不一致，请重新预览。')
+      if(result?.type!=='preview')throw Error('预览未完成。')
       const p=result.value
+      // The Worker applies the archived minimum when the locked view omits it.
+      if(certification){
+        if(p.stamp.role!=='candidate'||p.certification?.evidence_sha256.candidate!==certification.evidence_sha256.candidate||
+          p.design?.eligible!==certification.design.eligible||p.design?.status!==certification.design.status||
+          JSON.stringify(p.design.reasons)!==JSON.stringify(certification.design.reasons))
+          throw Error('候选来源或设计资格已变化，请重新打开研究记录。')
+      }
+      if(p.stamp.role==='candidate'&&source.kind==='candidate'&&source.pick.key.index===1&&
+        p.certification?.evidence_sha256.candidate===source.pick.key.row_sha256&&
+        sample.min_wall_mm===undefined&&p.sample.min_wall_mm&&p.sample.min_wall_mm>0)
+        sample.min_wall_mm=p.sample.min_wall_mm
+      if(!samePreview(p,source,sample,dimension,max))throw Error('预览与当前来源或采样不一致，请重新预览。')
       const expectedWarn=await warningDigest(p.plan_sha256,p.warnings_zh)
+      const ackDigest=p.export_allowed&&isResearch(p)?await researchDigest(p.plan_sha256):undefined
       if(current!==ticket.current)return
+      if(ackDigest&&p.research_acknowledgment_sha256!==ackDigest)throw Error('研究级实验交接摘要不一致，请重新预览。')
       if(p.warning_sha256!==expectedWarn)throw Error('警告摘要与警告内容不一致，请重新预览。')
       ready(p);notify('')
       if(!canPublish(p))fail(p.reason_zh||'质检、预览凭据或文件清单不符合要求，请核对后重新预览。')
@@ -156,7 +196,7 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
     void study.control('cancel')
   }
   const allowed=!!plan&&canPublish(plan)&&(!plan.warning_sha256||confirmed===plan.warning_sha256)&&
-    !!enabled&&!busy&&!study.blocked&&!unknown&&!modeling
+    !!enabled&&!busy&&!study.blocked&&!unknown&&!modeling&&(!research||researchEnabled&&offline)
   function rejectBuild(e:unknown){
     invalidate()
     if(e instanceof StudyError&&e.requestId&&(e.issue.recovery_code||recoverable(e.issue.code))){
@@ -165,16 +205,19 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
     else fail(ntopMessage(e))
   }
   async function publish(){
-    if(!allowed||!plan||active.current)return
+    if(!allowed||!plan||active.current||research&&(!second||!ack))return
     const current=ticket.current
     active.current=true
     working('save');fail('');notify('请选择已有的本地父文件夹…')
     try{
-      const result=await study.run({kind:'export',preview:plan,confirmed})
+      const acknowledgment=research?await researchDigest(plan.plan_sha256):undefined
+      if(current!==ticket.current)return
+      resetConsent()
+      const result=await study.run({kind:'export',preview:plan,confirmed,research:acknowledgment})
       if(current!==ticket.current)return
       if(!result){notify('已取消选择，未生成文件。');return}
       if(result.type!=='export')throw Error('回执不完整，请核对发布状态。')
-      saved(result.value);ready(undefined);notify('已发布')
+      saved(result.value);ready(undefined);notify(research?'研究级离线包已发布':'已发布')
     }catch(e){
       if(current!==ticket.current)return
       if(e instanceof StudyError&&e.issue.code==='publish_unknown')block(true)
@@ -189,7 +232,7 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
     snap.state==='publishing'?'正在发布，完成前请勿关闭':'正在生成，完成前请勿关闭 · '+(snap.progress?.stage_zh||phases[snap.state]):status
   return <Modal label={supports?'导出与 nTop 建模':'导出 nTop 逆向包'} variant="export" close={close} frozen={!!busy}>
     <div className="st-scroll">
-      <p><b>{target.label}</b> · {dimension}D{source.kind==='candidate'&&' · '+choiceLabel(source.pick)}</p>
+      <p><b>{target.label}</b> · {dimension}D{source.kind==='candidate'&&' · '+choiceLabel(source.pick,!!certification||!!plan?.certification)}</p>
       <p className="st-warn">{target.qualification}</p>
       {buildError&&<BuildFailure error={buildError}/>}
       {built?<BuildReceipt study={study} {...built} recheck={e=>{
@@ -208,10 +251,17 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
           {dimension===2&&'二维场沿 +z 拉伸，热工性能仍为二维结果。'}</small>
         {!enabled&&<p role="alert">当前计算服务不支持相位建模与芯体质检。</p>}
         {plan&&<>
+          {research&&plan.watermark==='research_unqualified'&&<>
+            <ResearchNotice plan={plan}/>
+            {!researchEnabled&&<p role="alert">计算服务未启用研究级实验交接。</p>}
+            <label className="st-checkbox"><input type="checkbox" data-testid="research-offline" checked={offline}
+              disabled={!!busy||!researchEnabled||!canPublish(plan)}
+              onChange={e=>{resetConsent();chooseOffline(e.target.checked)}}/>研究级实验交接（离线 phase_v2 建模包）</label>
+          </>}
           {supports&&(canBuild(plan)||modeling)?<div className="ntop-choice ntop-route" ref={modeSwitch} tabIndex={-1} role="group" aria-label="交付内容">
             <button aria-pressed={!modeling} disabled={!!busy} onClick={()=>model(false)}>仅保存逆向包（{plan.ordered_names.length} 件）</button>
             <button data-testid="ntop-build-mode" aria-pressed={modeling} disabled={!!busy} onClick={()=>model(true)}>生成并保存 .ntop（含逆向包）</button>
-          </div>:notebook&&canPublish(plan)&&<p className="st-warn">当前来源或几何证据不满足建模条件，仅可保存逆向包。</p>}
+          </div>:!research&&notebook&&canPublish(plan)&&<p className="st-warn">当前来源或几何证据不满足建模条件，仅可保存逆向包。</p>}
           {modeling?<details><summary>查看采样与几何质检 · {plan.topology} · {plan.ordered_names.length} 件</summary><Summary p={plan}/></details>:<Summary p={plan}/>}
           {!!plan.warnings_zh.length&&<section className="st-warn" aria-label="全部几何警告">
             <h3>全部几何警告（{plan.warnings_zh.length}）</h3>
@@ -237,7 +287,20 @@ function PlanDialog({study,target,close}:{study:Study;target:ExportTarget;close:
       {!done&&!checking&&<button data-testid="ntop-preview" disabled={!!busy||study.blocked||!enabled||unknown} onClick={preview}>检查几何并预览</button>}
       {checking&&<button data-testid="cancel-preview" disabled={!cancellable} onClick={cancel}>取消预览</button>}
       <button disabled={!!busy} onClick={close}>{done?'完成':'关闭'}</button>
-      {!done&&!modeling&&<button className="primary" data-testid="ntop-save" disabled={!allowed} onClick={publish}>选择文件夹并保存</button>}
+      {!done&&!modeling&&<button className="primary" data-testid="ntop-save" disabled={!allowed}
+        onClick={()=>research?askAgain(true):void publish()}>{research?'核对研究级交接声明':'选择文件夹并保存'}</button>}
     </div>
+    {second&&research&&plan&&<Modal label="再次确认研究级实验交接" close={resetConsent} frozen={!!busy}>
+      <div className="st-scroll">
+        <ResearchNotice plan={plan}/>
+        <p>离线 phase_v2 计划　<code className="st-hash">{plan.plan_sha256}</code></p>
+        <label className="st-checkbox"><input type="checkbox" data-testid="research-ack" checked={ack} disabled={!!busy}
+          onChange={e=>acknowledge(e.target.checked)}/>我已核对拒绝原因，理解设计资格未通过，仅作离线研究。</label>
+      </div>
+      <div className="st-actions">
+        <button disabled={!!busy} onClick={resetConsent}>返回</button>
+        <button className="primary" data-testid="research-save" disabled={!ack||!allowed} onClick={publish}>选择文件夹并保存研究包</button>
+      </div>
+    </Modal>}
   </Modal>
 }

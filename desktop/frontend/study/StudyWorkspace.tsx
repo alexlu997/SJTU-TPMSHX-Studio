@@ -6,14 +6,15 @@ import {TopBar} from '../TopBar'
 import {JobStatus, StopCalculation} from '../StopCalculation'
 import type {AppMode, Job} from '../data'
 import {message} from './api'
-import {type Study, type Tab} from './state'
-import {canResume, canUse, checks, choiceForLayer, choiceLabel, columns, format, frontOrder, goals, gridInput, labels, layers, methods, pct,
+import {viewerTarget,type Study, type Tab} from './state'
+import {adjointGoal, diagnosticOnly, canResume, canUse, checks, choiceForLayer, choiceLabel, columns, format, frontOrder, goals, gridInput, labels, layers, methods, pct,
   canCancel, ntopProgress, phases, projectDots, quickValue, rankRows, sameKey, samePick, sameRef, supportsBuild, tasks, tracks, type Layer, type Sort} from './projection'
 import {Modal, StudyHistory} from './StudyHistory'
 import {QuickDesign, templateNames, type SeedDraft} from './QuickDesign'
 import {Optimization} from './Optimization'
 import {ParetoChart, pointLabel} from './ParetoChart'
-import {StudyLattice} from './StudyLattice'
+import {AdjointStudy,QualificationBadges} from './AdjointStudy'
+import {ControlSlices,DesignViewer,StudyLattice} from './StudyLattice'
 import {Paraview} from './Paraview'
 import {designIdentity} from './designFields'
 import {PortTable, SavedPackage, type ExportTarget} from './NtopDialog'
@@ -39,20 +40,24 @@ export function StudyBar({study,back}:{study:Study;back?:()=>void}){
   const {snap:s,pending,control,caps,live}=study.state
   const kind=pending??s?.kind
   const notebook=kind==='ntop_check'||kind==='ntop_build'
+  const beat=study.beat
+  const counts=beat?'已接受 '+beat.accepted_steps+'/'+beat.max_steps+' 步 · 已评估 '+beat.evaluations+'/'+beat.max_evaluations+' 次':''
   const p=!notebook&&s?.progress&&'conditions_visible' in s.progress?s.progress:null
-  const stage=notebook&&s?ntopProgress(s):s?.cancel_requested&&!s.settled?'正在停止':s?.pause_requested&&!s.settled?'正在暂停':s&&!s.settled&&s.state==='running'&&p?p.stage_zh:
+  const stage=notebook&&s?ntopProgress(s):(control==='cancel'||s?.cancel_requested)&&!s?.settled?'正在停止':
+    (control==='pause'||s?.pause_requested)&&!s?.settled?beat?'等待安全检查点':'正在暂停':
+    s&&!s.settled&&s.state==='running'&&(p||beat)?beat?.message_zh??p?.stage_zh:
     s?phases[s.state]:pending?'正在提交':caps?owners[caps.owner]:'正在读取能力…'
   const label=[kind&&tasks[kind],stage].filter(Boolean).join(' · ')
   return <div className={'st-bar'+(back?' st-global':'')}>
     <strong role="status" title={label}>{label}</strong>
-    {study.busy&&<progress aria-label="任务进度" max="100" value={p?.percent??undefined}/>}
-    <span title={p?progressText(p):undefined}>{p?progressText(p):!study.busy&&caps?.owner==='idle'?'本地研究 · 结果与普通运行分开保存':''}</span>
+    {study.busy&&<progress aria-label="任务进度" max="100" value={beat?.percent??p?.percent??undefined}/>}
+    <span title={counts||(p?progressText(p):undefined)}>{counts||(p?progressText(p):!study.busy&&caps?.owner==='idle'?'本地研究 · 结果与普通运行分开保存':'')}</span>
     {!!study.pendingBuilds.length&&<button data-testid="ntop-pending" disabled={study.busy}
       onClick={()=>study.patch({recoveryId:study.pendingBuilds[0]})}>核对建模结果（{study.pendingBuilds.length}）</button>}
     {!study.busy&&(notebook||!!study.pendingBuilds.length)&&<button onClick={()=>void study.refreshCaps()}>刷新状态</button>}
     {!notebook&&s&&!s.settled&&s.actions.includes('pause')&&<button disabled={!!control||s.pause_requested||s.cancel_requested}
       onClick={()=>void study.control('pause')}><Pause/>暂停</button>}
-    {s&&(notebook?canCancel(s):!s.settled&&s.actions.includes('cancel'))&&<button className="stop-action" disabled={!!control||s.cancel_requested}
+    {s&&(notebook?canCancel(s):!s.settled&&s.actions.includes('cancel'))&&<button className="stop-action" disabled={control==='cancel'||s.cancel_requested}
       onClick={()=>void study.control('cancel')}><Square/>{notebook?kind==='ntop_check'?'取消检查':'取消建模':'停止'}</button>}
     {back&&study.busy||(!live&&!notebook&&(study.busy||s?.result?.type==='record'))?<button onClick={back??study.returnToTask}>返回任务<ArrowRight/></button>:null}
   </div>
@@ -154,6 +159,8 @@ function StudyResult({study,tab}:{study:Study;tab:Tab}){
   const {snap,live,opening}=study.state
   const reading=study.state[tab],v=reading.view,loadingRows=!!reading.loadingRows
   const p=snap?.progress&&'conditions_visible' in snap.progress?snap.progress:null
+  if(live&&study.busy&&(study.beat||study.state.liveAdjoint||snap?.kind==='adjoint'))
+    return <div className="st-pane st-results"><AdjointStudy study={study}/></div>
   if(live&&study.busy)return <div className="st-pane st-scroll st-padded" role="status">
     <h2>{p?.stage_zh??'正在准备任务…'}</h2>
     {p&&<><p>{progressText(p)}</p>
@@ -173,6 +180,7 @@ function StudyResult({study,tab}:{study:Study;tab:Tab}){
     </>:<>
       <p>先带入已应用的工作台基准。同一研究使用一种拓扑，条件与求解设置随研究保存。</p>
       <dl><dt>参数化 3D</dt><dd>外域 m、胞元与壁厚 mm、窗口分数</dd><dt>连续梯度场</dt><dd>XY 或 XYZ 控制点、L 与 t 范围 mm</dd>
+        <dt>伴随优化</dt><dd>代理迭代与原网格官方复算，限制双侧压降</dd>
         <dt>约束</dt><dd>双侧压降 Pa、换热下限 W</dd></dl>
       <p>研究完成后，在图表或点表中选择方案，核对各工况的指标与裕量。</p>
     </>}
@@ -186,9 +194,9 @@ function StudyResult({study,tab}:{study:Study;tab:Tab}){
           {v.attempts.map(a=><option key={a.attempt_id} value={a.attempt_id}>{tasks[a.kind]} · {a.attempt_id.slice(0,8)} · {phases[a.state]}</option>)}
         </select>
       </div>
-      <p>版本 {v.item.revision} · {phases[v.attempt_state]}{v.partial&&' · 搜索未完成'}
+      <p>版本 {v.item.revision} · {phases[v.attempt_state]}{v.partial&&v.item.family!=='adjoint'&&' · 搜索未完成'}
         {v.item.integrity!=='valid'&&' · 证据待核验'}
-        {v.item.mode&&' · '+goals[v.item.mode]}{v.track&&' · '+tracks[v.track]}
+        {v.item.mode&&' · '+(v.item.mode==='adjoint_q_dp'?adjointGoal:goals[v.item.mode])}{v.track&&' · '+tracks[v.track]}
         {v.input&&v.input.kind!=='quick'&&' · '+v.input.topology+' · 基准版本 '+v.input.base.revision}</p>
       <p>{v.physics_label}{v.read_only&&' · 只读，不能续算或复核'}
         {v.input?.kind==='quick'&&(v.input.mode==='full_3d'?' · 全三维实算':' · 均匀胞元筛选')}</p>
@@ -197,9 +205,10 @@ function StudyResult({study,tab}:{study:Study;tab:Tab}){
         {' · 可用 '+c.usable+' · 失败 '+c.failed+' · 原始粗网格前沿 '+c.front}</p>}
       {loadingRows&&<p role="status">正在分页加载已核验构型（已加载 {v.rows.items.length} / {c.total}）…</p>}
       {v.warnings_zh.map((w,i)=><p className="st-warn" key={i}>{w}</p>)}
-      {canResume(v)&&<button disabled={study.blocked} onClick={()=>void study.submit({kind:'resume',ref:v.ref!})}>继续优化</button>}
+      {canResume(v)&&<button disabled={study.blocked||v.item.family==='adjoint'&&!study.state.caps?.adjoint?.enabled} onClick={()=>void study.submit({kind:'resume',ref:v.ref!})}>继续优化</button>}
     </div>
-    {tab==='quick'?<QuickTable view={v} study={study} loadingRows={loadingRows}/>:<OptimizationResults key={v.attempt_id} view={v} study={study} loadingRows={loadingRows}/>}
+    {v.item.family==='adjoint'?<AdjointStudy key={v.attempt_id+v.projection_ref.evidence_sha256} study={study} view={v}/>:
+      tab==='quick'?<QuickTable view={v} study={study} loadingRows={loadingRows}/>:<OptimizationResults key={v.attempt_id} view={v} study={study} loadingRows={loadingRows}/>}
   </div>
 }
 
@@ -216,9 +225,9 @@ export function MetricList({items,rounded=[]}:{items:Metric[];rounded?:Metric[]}
     </div>
   })}</dl>
 }
-export function EvidenceList({items}:{items:Evidence[]}){
+export function EvidenceList({items,official=false}:{items:Evidence[];official?:boolean}){
   return <>{items.map((e,i)=><div key={i} className="st-group">
-    <h3>{choiceLabel(e)}</h3>
+    <h3>{choiceLabel(e,official)}</h3>
     <small>{e.shape?.join(' × ')} · {e.eligible===null?'原生设计资格未定':e.eligible?'原生设计资格通过':'原生设计资格未通过'}</small>
     {e.calibration_evidence&&<CalibrationBadge calibration_evidence={e.calibration_evidence}
       exploration_eligible={e.exploration_eligible} formal_eligible={e.eligible}/>}
@@ -228,6 +237,11 @@ export function EvidenceList({items}:{items:Evidence[]}){
 }
 const matches=(e:Evidence,p:Pick)=>e.grid===p.grid&&e.variant===p.variant&&e.condition_id===p.condition_id
 export function qualification(d:Detail,p:Pick){
+  if(d.row.source==='official'){
+    const cert=d.certification
+    return d.row.label_zh+' · '+(cert?.design.eligible?'设计资格通过，交接前须复核几何。':
+      '设计资格未通过 · '+(cert?.design.reasons.join('、')||'证据待核实'))
+  }
   const m=d.row.mark
   if(p.grid==='screening')return '筛选构型，未做三维复核。端口由研究模板生成。'
   if(m.check==='flipped')return '复核未通过，请检查翻转原因。'
@@ -240,7 +254,7 @@ function Candidate({study,load,ntop,close,promote}:{study:Study;promote:Promote;
   const features=study.state.caps!.features
   if(!d)return <p role="status">正在核验方案…</p>
   const {row}=d,m=row.mark
-  const quick=v.item.family==='quick',continuous=v.item.family==='continuous'
+  const quick=v.item.family==='quick',continuous=v.item.family==='continuous',adjoint=v.item.family==='adjoint'
   const feature=quick?features.quick_verify:continuous?features.continuous_fine:features.fine
   const index=option??choiceForLayer(d.choices,study.reading.layer,continuous)
   const choice=d.choices[index],pick=choice?.pick
@@ -249,7 +263,7 @@ function Candidate({study,load,ntop,close,promote}:{study:Study;promote:Promote;
   const layerLabel=layerName(layer,continuous)
   const enabled=canUse(v)&&row.status==='completed'
   const ready=enabled&&!study.blocked&&!loading
-  const verify=!v.read_only&&!v.item.read_only&&!d.read_only&&feature.enabled&&d.verify.enabled&&(quick?m.feasible:sameRef(v.ref,v.item.head)&&(continuous||v.recommendation_revision!=null))
+  const verify=!adjoint&&!v.read_only&&!v.item.read_only&&!d.read_only&&feature.enabled&&d.verify.enabled&&(quick?m.feasible:sameRef(v.ref,v.item.head)&&(continuous||v.recommendation_revision!=null))
   const evidence=pick&&d.metrics.find(e=>matches(e,pick))
   const template=v.input?.kind==='quick'?v.input.port_template:v.input?.kind==='parametric'?v.input.parametric_space.port_template:null
   function check(){
@@ -263,15 +277,20 @@ function Candidate({study,load,ntop,close,promote}:{study:Study;promote:Promote;
   function exportPoint(){
     const sourceBase=v.input&&'base' in v.input?v.input.base.config:undefined
     const two=evidence?.shape?evidence.shape[2]===1:sourceBase?.solver.Nz===1&&pick.grid!=='fine'
-    ntop({source:{kind:'candidate',pick},dimension:two?2:3,shape:evidence?.shape,
+    ntop({source:{kind:'candidate',pick},certification:d?.certification,
+      minWall:v.input?.kind==='adjoint'?v.input.adjoint.min_wall_mm:undefined,dimension:two?2:3,shape:d?.quality?.counts??evidence?.shape,
       needsDepth:two&&!!sourceBase&&!sourceBase.geometry.Lz_m,
       label:row.label_zh+' · 行 '+row.key.index+' · 版本 '+v.item.revision,qualification:qualification(d!,pick)})
   }
   return <>
     <div className="st-line"><h2>{row.label_zh} · 行 {row.key.index}</h2>
       <button aria-label="关闭候选详情" onClick={close}><X/></button></div>
-    {quick?<Status row={row}/>:<p>{layerLabel} · {dot?pointLabel(projectDots([dot],layer)[0]):'此层无有效值'}</p>}
+    {adjoint&&d.certification?<QualificationBadges cert={d.certification}/>:quick?<Status row={row}/>:<p>{layerLabel} · {dot?pointLabel(projectDots([dot],layer)[0]):'此层无有效值'}</p>}
     <p>{d.physics_label}{d.read_only&&' · 只读'}</p>
+    {d.quality&&<details><summary>求解后几何检查 · {d.quality.counts.join(' × ')} 点</summary>
+      <p>工艺最小壁厚 {format(d.quality.sample.min_wall_mm)} mm</p>
+      <p>质检 SHA-256　<code className="st-hash">{d.quality.qc_sha256}</code></p>
+    </details>}
     {Object.entries(d.smoothness_checks??{}).map(([field,x])=><section key={field} data-testid="gradient-check">
       <h3>{field} 梯度 · {x.feasible?'可行':'不可行'}</h3>
       <p>最大邻边斜率 {x.max_edge_slope} · 梯度上界 {x.grad_upper} · 限值 {x.limit} mm/mm</p>
@@ -287,18 +306,26 @@ function Candidate({study,load,ntop,close,promote}:{study:Study;promote:Promote;
     {!!d.choices.length&&<div className="st-group st-stack">
       <label>操作所用证据<select value={index} onChange={e=>{fail('');setOption(+e.target.value)}}>
         {!choice&&<option value={-1} disabled>此层无证据，请明确选择</option>}
-        {d.choices.map((c,i)=><option key={i} value={i}>{choiceLabel(c.pick)}</option>)}
+        {d.choices.map((c,i)=><option key={i} value={i}>{choiceLabel(c.pick,adjoint)}</option>)}
       </select></label>
       {choice&&<><small>{qualification(d,pick)}{evidence?.shape&&<> · <span className="st-nowrap">{evidence.shape.join(' × ')}</span></>}</small>
+      {pick.grid!=='screening'&&study.state.caps?.adjoint?.readonly_design&&
+        <button className="primary" disabled={!enabled||!evidence?.result_id||choice.read?.enabled===false||study.state.opening}
+          onClick={()=>{
+            try{void study.previewDesign([viewerTarget(d,pick)])}catch(e){fail(message(e))}
+          }}>只读预览热场与晶格</button>}
       <button disabled={!ready||!choice.load.enabled} onClick={async()=>{
         wait(true);fail('')
         try{await load(pick,d)}catch(e){fail(message(e))}finally{wait(false)}
-      }}>{quick?'载入工作台做 3D 复核':'载入到工作台'}</button>
+      }}>{quick?'载入工作台做 3D 复核':adjoint?'载入工作台与导出 VTR':'载入到工作台'}</button>
       {!choice.load.enabled&&<small>{choice.load.reason_zh}</small>}
-      <button data-report-candidate disabled={!enabled||!choice.load.enabled||loading}
+      <button data-report-candidate disabled={!ready||!choice.load.enabled}
         onClick={()=>{wait(true);fail('');void promote(pick).catch(e=>fail(String(e))).finally(()=>wait(false))}}>发送到报告</button>
-      <button data-export-ntop disabled={!ready||!choice.export.enabled||!features.ntop.enabled||!features.phase_v2.enabled||!features.phase_qc.enabled} onClick={exportPoint}>
-        {supportsBuild(study.state.caps?.ntop_build_v1)&&pick.grid!=='screening'?'导出与 nTop 建模':'导出 nTop 逆向包'}</button>
+      {(!adjoint||row.role==='candidate')&&<button data-export-ntop disabled={!ready||!choice.export.enabled||!features.ntop.enabled||!features.phase_v2.enabled||!features.phase_qc.enabled} onClick={exportPoint}>
+        {adjoint?'运行几何检查与交接':supportsBuild(study.state.caps?.ntop_build_v1)&&pick.grid!=='screening'?'导出与 nTop 建模':'导出 nTop 逆向包'}</button>}
+      {adjoint&&study.state.editorBinding&&samePick(study.state.editorBinding.source.pick,pick)&&
+        <ControlSlices binding={study.state.editorBinding}/>}
+      {adjoint&&study.busy&&<small>求解期间可只读浏览。载入与导出需等待当前任务结束。</small>}
       {(!features.ntop.enabled||!choice.export.enabled)&&<small>{features.ntop.reason_zh||choice.export.reason_zh}</small>}
       </>}
     </div>}
@@ -307,16 +334,16 @@ function Candidate({study,load,ntop,close,promote}:{study:Study;promote:Promote;
         {quick&&<label>粗网格（可选）<input value={coarse} placeholder="nx × ny × nz" onChange={e=>setCoarse(e.target.value)}/></label>}
         <label>精网格{continuous?'（严格加密，必填）':'（可选）'}<input value={fine} placeholder="nx × ny × nz" onChange={e=>setFine(e.target.value)}/></label>
       </>}
-      <button className="primary" disabled={!ready||!verify} onClick={check}>
+      {!adjoint&&<button className="primary" disabled={!ready||!verify} onClick={check}>
         {quick?'直接 3D 复核（选中行）':continuous?'连续场三维复算':'触发 3D 精细复核'}
-      </button>
-      {!verify&&<small>{feature.reason_zh||d.verify.reason_zh||'请打开当前有效版本，选择可复核的方案。'}</small>}
+      </button>}
+      {!adjoint&&!verify&&<small>{feature.reason_zh||d.verify.reason_zh||'请打开当前有效版本，选择可复核的方案。'}</small>}
       {error&&<p role="alert">{error}</p>}
       {study.state.error&&<p role="alert">{study.state.error}</p>}
     </div>
     {d.params.length>0&&<><h3>{d.rounded_params.length?'参数 · 原始 → 取整':'设计参数'}</h3><MetricList items={d.params} rounded={d.rounded_params}/></>}
     {d.low_re_share.some(n=>n!=null)&&<p>低 Re 热份额 A / B　{d.low_re_share.map(pct).join(' / ')}</p>}
-    <EvidenceList items={d.metrics}/>
+    <EvidenceList items={d.metrics} official={adjoint}/>
   </>
 }
 
@@ -331,24 +358,26 @@ export function LockedDesign({promote,load,detail,change,exit,ntop,reason,genera
     <TopBar mode="workbench" change={change}><h2>研究构型 · 已锁定</h2><div className="grow"/>
       <button onClick={exit}><ArrowLeft/>退出并恢复草稿</button></TopBar>
     <div className="st-scroll st-locked-body">
-      <h2>{label} · {choiceLabel(pick)}</h2>
+      <h2>{label} · {choiceLabel(pick,!!detail.certification)}</h2>
       <p>只读研究构型 · 版本 {pick.key.ref.revision} · 原行 {pick.key.index}。原草稿已保留。</p>
       <p>{load.topology} · 尺寸 {load.domain_mm.join(' × ')} mm · 网格 {load.shape.join(' × ')}</p>
       <p>胞元长度 {load.L_range_mm.join(' 至 ')} mm · 壁厚 {load.t_range_mm.join(' 至 ')} mm</p>
       {load.warnings_zh.map((w,i)=><p className="st-warn" key={i}>{w}</p>)}
       <button data-report-locked disabled={sending} onClick={()=>{send(true);reportFail('');void promote(pick).catch(e=>reportFail(String(e))).finally(()=>send(false))}}>发送到报告</button>
       {reportError&&<p role="alert">{reportError}</p>}
-      <button className="primary" disabled={!!reason||!availability?.enabled} onClick={()=>ntop({
-        source:{kind:'candidate',pick},label:label+' · 版本 '+pick.key.ref.revision,qualification:qualification(detail,pick),
-        dimension:load.shape[2]===1?2:3,shape:load.shape
-      })}>{build&&pick.grid!=='screening'?'导出与 nTop 建模':'导出 nTop 逆向包'}</button>
+      {detail.certification&&<><QualificationBadges cert={detail.certification}/><ControlSlices binding={load}/></>}
+      {(!detail.certification||detail.row.role==='candidate')&&<button className="primary" disabled={!!reason||!availability?.enabled} onClick={()=>ntop({
+        source:{kind:'candidate',pick},certification:detail.certification,label:label+' · 版本 '+pick.key.ref.revision,qualification:qualification(detail,pick),
+        dimension:load.shape[2]===1?2:3,shape:detail.quality?.counts??load.shape,minWall:detail.quality?.sample.min_wall_mm
+      })}>{detail.certification?'运行几何检查与交接':build&&pick.grid!=='screening'?'导出与 nTop 建模':'导出 nTop 逆向包'}</button>}
       <p>{reason??availability?.reason_zh}</p>
       {fields&&load.result_id&&<Paraview key={load.study_token} generation={generation} is3D={load.shape[2]>1}
+        official={detail.row.role} diagnostic_only={detail.certification&&diagnosticOnly(detail.certification,detail.row.role)}
         source={{kind:'study',...designIdentity(load),expected_result_id:load.result_id}}/>}
       {pick.grid==='screening'&&(!mesh||load.shape[2]<=1)&&<p>筛选结果没有三维求解场</p>}
       {mesh&&load.shape[2]>1&&<StudyLattice fields={fields} qcRevision={qcRevision} key={generation+load.study_token} load={load} generation={generation}
         reload={()=>{exit();change('study')}}/>}
-      <PortTable ports={load.ports}/><EvidenceList items={detail.metrics}/>
+      <PortTable ports={load.ports}/><EvidenceList items={detail.metrics} official={!!detail.certification}/>
     </div>
   </div>
 }
@@ -395,6 +424,8 @@ export function StudyWorkspace({promote,study,change,activity,job,control,seed,b
       <button disabled={!caps} onClick={()=>{show(true);void study.history()}}><History/>研究记录</button>
     </div>
     <StudyBar study={study}/>
+    {study.state.viewerSelection&&<DesignViewer key={study.state.viewerSelection.viewerEpoch} study={study}
+      controls={study.busy&&<StudyBar study={study}/>}/>}
     {history&&<StudyHistory study={study} close={()=>show(false)}/>}
     {hasDetail&&!wide&&<Modal label="候选详情" close={close} variant="drawer">{detail}</Modal>}
     {error&&<div className="st-alert" role="alert"><span>{error}</span>

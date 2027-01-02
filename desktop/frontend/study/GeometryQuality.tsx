@@ -34,7 +34,7 @@ function Topology({graph:g,ports}:{graph:NonNullable<Quality['continuous_topolog
   const leaves=Object.values(g.leaf_counts)
   const failed=!!g.failures?.length
   return <details open data-testid="continuous-topology">
-    <summary>整盒全域连续拓扑 · <span className={g.certified?'st-ok':'st-warn'}>{g.certified?'已认证':failed?'未通过':'未决'}</span></summary>
+    <summary>整盒全域连续拓扑 · <span className={g.certified?'st-ok':'st-warn'}>{g.certified?'拓扑通过':failed?'未通过':'未决'}</span></summary>
     <p>{label(g.scope)}（{g.scope}） · 体叶盒数 {leaves.length?leaves.reduce((n,x)=>n+x,0).toLocaleString('zh-CN'):'未提供'}
       {g.represented_leaves!=null&&' · 平铺后 '+g.represented_leaves.toLocaleString('zh-CN')} · 最大深度 {g.max_depth} · 未决盒 {g.unresolved_boxes}</p>
     {g.volume_boxes!=null&&<p>体盒总数 {g.volume_boxes.toLocaleString('zh-CN')} · 总评估盒数 {g.boxes_evaluated.toLocaleString('zh-CN')}</p>}

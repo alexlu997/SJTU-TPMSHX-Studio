@@ -1,7 +1,7 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {FolderOpen} from 'lucide-react'
 import {ntopConfigure, ntopErrors, ntopMessage, ntopRecover, recoverable, reveal, stagingMessage, StudyError} from './api'
-import {canBuild, canCancel, format, ntopProgress, numberInput, phases} from './projection'
+import {canBuild, isResearch, canCancel, format, ntopProgress, numberInput, phases} from './projection'
 import {Modal} from './StudyHistory'
 import type {Study} from './state'
 import type {NtopBuildReceipt, NtopCaps, NtopCheckResult, NtopConfigure, NtopMode, NtopProfile, NtopRecoverView, NtopTarget, Preview} from './types'
@@ -85,10 +85,17 @@ export function BuildProgress({study,checking=false}:{study:Study;checking?:bool
   </>
 }
 
-export function NtopBuild({study,caps,plan,confirmed,busy,lock,done,rejected}:{
+type BuildProps={
   study:Study;caps:NtopCaps;plan:Preview;confirmed?:string;busy:boolean;lock:(op?:Operation)=>void
   done:(receipt:NtopBuildReceipt,template:string)=>void;rejected:(e:unknown)=>void
-}){
+}
+
+export function NtopBuild(props:BuildProps){
+  if(isResearch(props.plan))return <p className="st-warn">研究级实验交接仅限离线 phase_v2 建模包。</p>
+  return <BuildForm {...props}/>
+}
+
+function BuildForm({study,caps,plan,confirmed,busy,lock,done,rejected}:BuildProps){
   const [mode,choose]=useState<NtopMode>('local')
   const [stage,select]=useState<NtopTarget['stage']>(caps.stages.includes('shell_ntop')?'shell_ntop':'phase_ntop')
   const [thickness,edit]=useState('1.5')

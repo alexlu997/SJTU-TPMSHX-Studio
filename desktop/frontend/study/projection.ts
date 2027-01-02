@@ -1,3 +1,4 @@
+import type {Adjoint, AdjointCaps, AdjointStates, Base, Certification, ResearchSave, Role, Save, TraceRow} from './types'
 import type {Check, Choice, Dot, Grid, Key, Kind, Mode, Pick, Preview, Receipt, Ref, Row, Sample, Search, Source, State, Track, View, XY} from './types'
 import type {NtopBuildReceipt, NtopCaps, NtopCheck, NtopCheckResult, NtopPhase, NtopTarget, Snap} from './types'
 
@@ -6,7 +7,7 @@ export const phases:Record<State,string> = {
   completed:'已完成',paused:'已暂停',cancelled:'已取消',failed:'失败',interrupted:'已中断',lost:'待核对'
 }
 export const tasks:Record<Kind,string> = {
-  seed:'读取基准',quick:'快速选型',quick_verify:'选型复核',parametric:'参数化优化',continuous:'连续场优化',
+  seed:'读取基准',quick:'快速选型',quick_verify:'选型复核',parametric:'参数化优化',continuous:'连续场优化',adjoint:'伴随优化',
   fine:'三维复核',resume:'继续优化',load:'载入构型',preview:'预览逆向包',export:'生成逆向包',
   ntop_check:'检查 nTop 环境',ntop_build:'nTop 建模'
 }
@@ -24,6 +25,7 @@ export function ntopProgress(s:Snap){
 export const canCancel=(s:Snap)=>!s.settled&&!s.cancel_requested&&s.actions.includes('cancel')&&
   (s.state==='submitted'||s.state==='running')&&s.progress?.phase!=='publishing'
 export const goals:Record<Mode,string> = {pareto_q_dp:'换热与压降',min_mass:'最小质量',min_volume:'最小体积'}
+export const adjointGoal='提高 A 侧放热，限制双侧压降'
 export const methods:Record<Search['method'],string> = {sobol:'Sobol 采样',qlognehvi:'qLogNEHVI',qlognei:'qLogNEI'}
 export const checks:Record<Check,string> = {
   pending_fine_check:'待精细复核',passed_formal:'正式复核通过',passed_exploration:'探索复核通过',
@@ -43,7 +45,8 @@ export function choiceForLayer(choices:Choice[],layer:Layer|undefined,continuous
   return choices.findIndex(({pick})=>pick.grid===(layer==='fine'?'fine':'coarse')&&
     pick.variant===(continuous?'field':layer==='raw'?'raw':'rounded'))
 }
-export const choiceLabel = (p:{condition_id:string;grid:Pick['grid'];variant:Pick['variant']}) =>
+export const choiceLabel = (p:{condition_id:string;grid:Pick['grid'];variant:Pick['variant']},official=false) =>
+  official?'基准工况 · 连续场 · 原网格':
   (p.condition_id==='current'?'当前工况':'工况 '+p.condition_id)+' · '+variants[p.variant]+(p.grid==='screening'?'':' · '+grids[p.grid])
 export function format(n:number|null|undefined,digits=5){
   if(n==null||!Number.isFinite(n))return '无有效值'
@@ -91,6 +94,80 @@ export function integer(raw:string,label:string,min=1,max=Number.MAX_SAFE_INTEGE
     throw Error(label+'请填写'+(max===Number.MAX_SAFE_INTEGER?(min?'正':'非负'):min+' 至 '+max+' 的')+'整数。')
   return value
 }
+export function adjointInput(d:AdjointCaps['default_settings']){
+  const {adjoint:a,field_spec:f,smoothness:g}=d
+  const inputs={
+    n_ctrl_x:f.n_ctrl_x,n_ctrl_y:f.n_ctrl_y,n_ctrl_z:f.n_ctrl_z,L_min:f.L_bounds[0],L_max:f.L_bounds[1],
+    t_min:f.t_bounds[0],t_max:f.t_bounds[1],min_wall_mm:a.min_wall_mm,pressure_A:a.pressure_factor[0],
+    pressure_B:a.pressure_factor[1],steps:a.steps,initial_L:a.initial_mm[0],initial_t:a.initial_mm[1],
+    radius_L:a.filter_radius_m[0],radius_t:a.filter_radius_m[1],max_grad_L:g.max_grad_L,max_grad_t:g.max_grad_t,
+    smooth_weight:a.smooth_weight,penalty:a.penalty,max_evaluations:a.max_evaluations,branch_policy:a.branch_policy,qc:a.qc
+  }
+  return Object.fromEntries(Object.entries(inputs).map(([k,v])=>[k,String(v??'')]))
+}
+export function adjointTask(raw:Record<string,string>,base:Base,caps?:AdjointCaps):Adjoint{
+  if(caps?.enabled!==true)throw Error(caps?.reason_zh||'当前服务不支持伴随优化。')
+  if(!closed(raw,Object.keys(adjointInput(caps.default_settings)).join(' '))||
+    Object.values(raw).some(v=>typeof v!=='string'))throw Error('请核对伴随优化输入字段。')
+  const n=(key:string,label:string)=>numberInput(raw[key],label)
+  const count=(axis:string)=>integer(raw['n_ctrl_'+axis],axis+' 轴控制点',2,32)
+  const a:Adjoint={
+    kind:'adjoint',base,topology:base.config.geometry.tpms,
+    field_spec:{n_ctrl_x:count('x'),n_ctrl_y:count('y'),n_ctrl_z:count('z'),symmetric_y:false,spline_order:1,
+      L_bounds:[n('L_min','L 下界'),n('L_max','L 上界')],t_bounds:[n('t_min','t 下界'),n('t_max','t 上界')]},
+    smoothness:{kind:'spline_gradient_v1',...(raw.max_grad_L.trim()?{max_grad_L:n('max_grad_L','L 梯度上限')}:{}),
+      ...(raw.max_grad_t.trim()?{max_grad_t:n('max_grad_t','t 梯度上限')}:{})},
+    adjoint:{initial_mm:[n('initial_L','L 初值'),n('initial_t','t 初值')],min_wall_mm:n('min_wall_mm','最小壁厚'),
+      filter_radius_m:[n('radius_L','L 滤波半径'),n('radius_t','t 滤波半径')],
+      pressure_factor:[n('pressure_A','A 压降倍数'),n('pressure_B','B 压降倍数')],
+      smooth_weight:numberInput(raw.smooth_weight,'平滑权重',false),penalty:n('penalty','罚系数'),
+      steps:integer(raw.steps,'步数',1,20),max_evaluations:integer(raw.max_evaluations,'评估预算',2,128),
+      branch_policy:raw.branch_policy as Adjoint['adjoint']['branch_policy'],qc:raw.qc as Adjoint['adjoint']['qc']}
+  }
+  checkAdjoint(a,caps)
+  return a
+}
+export function checkAdjoint(task:Adjoint,caps?:AdjointCaps){
+  const {base,topology,field_spec:f,smoothness:g,adjoint:a}=task
+  const {solver,geometry,fluid_A,fluid_B,flags}=base.config
+  const grid=[solver.Nx,solver.Ny,solver.Nz],ctrl=[f.n_ctrl_x,f.n_ctrl_y,f.n_ctrl_z]
+  const product=(v:number[])=>v.reduce((p,x)=>p*x,1)
+  const limit=(key:keyof AdjointCaps['limits'],max:number)=>Math.min(max,caps?.limits[key]??max)
+  const positive=(v:number)=>Number.isFinite(v)&&v>0
+  if(!['Gyroid','Diamond'].includes(topology)||geometry.tpms!==topology||(geometry.delta_levelset??0)!==0||
+    flags?.desktop_hx_v1!==true||caps&&!caps.topologies.includes(topology))
+    throw Error('请在工作台选择支持的三维拓扑，等值面偏置须为 0。')
+  for(const side of [fluid_A,fluid_B]){
+    const mass=side.mass_flow_kg_s!=null
+    if(!['air','water','sco2','co2'].includes(side.type)||!positive(mass?side.mass_flow_kg_s!:side.u_mps)||
+      caps&&(!caps.fluids.includes(side.type)||!caps.inlet_modes.includes(mass?'mass':'velocity')))
+      throw Error('请核对基准流体与入口质量流量或速度，当前求解器不支持此工况。')
+  }
+  const cells=limit('adjoint_max_cells',3456),dimensions=limit('decision_dim',1024)
+  if(!grid.every(v=>Number.isSafeInteger(v)&&v>=2)||product(grid)>cells)
+    throw Error('请在工作台设置三维网格，最多 '+cells.toLocaleString('zh-CN')+' 个单元，再带入基准。')
+  if(f.symmetric_y!==false||f.spline_order!==1||ctrl.some((n,i)=>!Number.isSafeInteger(n)||n<2||n>Math.min(grid[i],limit('control_axis',32))))
+    throw Error('请使用一阶无镜像控制场，各轴控制点须为 2 至 32 的整数，且不超过对应网格轴。')
+  if(2*product(ctrl)>dimensions)throw Error('L 和 t 合计不能超过 '+dimensions.toLocaleString('zh-CN')+' 维。')
+  const pair=(v:number[])=>Array.isArray(v)&&v.length===2&&positive(v[0])&&positive(v[1])
+  if(![f.L_bounds,f.t_bounds,a.initial_mm,a.filter_radius_m,a.pressure_factor].every(pair)||
+    !positive(a.min_wall_mm)||!positive(a.penalty)||!Number.isFinite(a.smooth_weight)||a.smooth_weight<0)
+    throw Error('范围、初值、壁厚、滤波半径、压降倍数和罚系数须为正数，平滑权重须非负。')
+  if(Math.min(...a.pressure_factor)<1)throw Error('两侧压降倍数均须至少为 1。')
+  const [L,t]=a.initial_mm,lo=Math.max(f.t_bounds[0],a.min_wall_mm)
+  if(!(4<=f.L_bounds[0]&&f.L_bounds[0]<L&&L<f.L_bounds[1]&&f.L_bounds[1]<=8))
+    throw Error('L 范围须在 4–8 mm 内，初值须严格位于上下界之间。')
+  if(!(0.3<=lo&&lo<t&&t<f.t_bounds[1]&&f.t_bounds[1]<=0.6))
+    throw Error('有效壁厚范围须在 0.3–0.6 mm 内，初值须高于下界与最小壁厚，且低于上界。')
+  if(g.kind!=='spline_gradient_v1'||!('max_grad_L' in g||'max_grad_t' in g)||
+    'max_grad_L' in g&&!positive(g.max_grad_L!)||'max_grad_t' in g&&!positive(g.max_grad_t!))
+    throw Error('至少填写一项正的梯度上限。')
+  if(!Number.isSafeInteger(a.steps)||a.steps<1||a.steps>limit('adjoint_max_steps',20)||
+    !Number.isSafeInteger(a.max_evaluations)||a.max_evaluations<=a.steps||a.max_evaluations>limit('adjoint_max_evaluations',128))
+    throw Error('步数须为 1–20，评估预算须大于步数且不超过 128。')
+  if(!['reject','one_sided'].includes(a.branch_policy)||!['on_demand','after_solve'].includes(a.qc)||
+    caps&&!caps.phase_v2&&a.qc==='after_solve')throw Error('请核对分支策略和几何检查能力。')
+}
 export function gridInput(raw:string,required=false):Grid|null {
   if(!required&&!raw.trim())return null
   const parts=raw.trim().split(/[,，×xX\s]+/)
@@ -124,9 +201,53 @@ export function samePreview(p:Preview,source:Source,s:Sample,dimension:2|3,max:n
     actual.min_wall_mm===s.min_wall_mm&&equal(actual.counts,s.counts)&&equal(actual.implicit_counts,s.implicit_counts)&&
     p.point_count===sampleCount(s.counts,s.sampling,3,max)&&p.implicit.requested===!!s.implicit_counts
 }
+export function qualificationLayers(cert:Certification){
+  const s=cert.states
+  const recompute={pending:'待复算',running:'复算中',passed:'通过',failed:'失败'}[s.recompute]
+  const comparison={improved:'增热且压降达标',no_gain:'未增热',constraint_failed:'压降超限',unavailable:'暂无可比结果'}[s.comparison]
+  const physical={passed:'通过',failed:'失败',unverified:'未核实'}[s.physical]
+  const design={eligible:'通过',rejected:'拒绝',unverified:'未核实'}[s.design]
+  const qc={not_run:'未检查',pass:'通过',warn:'警告',fail:'失败',unresolved:'未决'}[s.qc]
+  const handoff={disabled:'已禁用',ready:'可正式交接',research_only:'仅限研究级实验交接',pending:'待核对',unknown:'待核对',published:'已发布'}[s.handoff]
+  return [
+    {label:'官方复算',value:recompute+' · '+comparison,warn:s.recompute==='failed'||['constraint_failed','no_gain'].includes(s.comparison)},
+    {label:'物理与设计资格',value:'物理'+physical+' · 设计'+design,warn:s.physical==='failed'||s.design==='rejected'},
+    {label:'几何检查',value:qc,warn:['warn','fail','unresolved'].includes(s.qc)},
+    {label:'交接状态',value:handoff,warn:['research_only','pending','unknown'].includes(s.handoff)}
+  ]
+}
+export function pressureRatios(row:TraceRow){
+  return row.pressure_residuals.map(r=>1+r)
+}
+export function diagnosticOnly(cert:Certification,role?:Role){
+  return cert.states.design!=='eligible'||cert.design.eligible!==true||role!=null&&cert.design_by_role?.[role]?.eligible!==true
+}
+export function isResearch(p:Preview){
+  return p.states?.handoff==='research_only'||p.watermark==='research_unqualified'||p.design?.eligible===false||
+    p.research_acknowledgment_sha256!=null
+}
 const publishableQc=(s:unknown)=>s==='pass'||s==='warn'
+function validHandoff(p:Preview){
+  if(!p.states&&!p.certification&&!p.design&&!p.stamp.role&&!isResearch(p))return true
+  const {states:s,design:d,certification:c,stamp}=p
+  if(!s||!d||!c?.states||!c.design||!c.evidence_sha256||p.route!=='phase_v2'||p.sample.route!=='phase_v2'||stamp.role!=='candidate'||
+    stamp.source.kind!=='candidate'||stamp.integrity!=='result_verified'||stamp.converged!==true)return false
+  const pick=stamp.source.pick
+  if(pick.key.index!==1||pick.condition_id!=='base'||pick.grid!=='coarse'||pick.variant!=='field'||
+    c.evidence_sha256.candidate!==pick.key.row_sha256||!c.calibration_verified||
+    (['recompute','comparison','physical','design','qc','handoff'] as (keyof AdjointStates)[]).some(k=>s[k]!==c.states[k])||
+    c.handoff_if_qc_passes!==s.handoff||p.qc.state!==s.qc||
+    c.design.status!==d.status||c.design.eligible!==d.eligible||!equal(c.design.reasons,d.reasons)||
+    s.recompute!=='passed'||s.comparison!=='improved'||s.physical!=='passed'||!publishableQc(s.qc)||
+    s.qc==='warn'&&!sha(p.warning_sha256)||s.design!==d.status||c.watermark!==p.watermark)return false
+  if(isResearch(p))return s.handoff==='research_only'&&s.design==='rejected'&&d.eligible===false&&
+    Array.isArray(d.reasons)&&d.reasons.length>0&&d.reasons.every(r=>typeof r==='string'&&!!r.trim())&&
+    p.watermark==='research_unqualified'&&!!p.disclaimer_zh?.trim()&&sha(p.research_acknowledgment_sha256)&&
+    p.research_acknowledgment_sha256!==p.warning_sha256
+  return s.handoff==='ready'&&s.design==='eligible'&&d.eligible===true&&d.reasons.length===0
+}
 export function canPublish(p:Preview):p is Preview&{preview_token:string}{
-  return p.export_allowed===true&&sha(p.preview_token)&&sha(p.plan_sha256)&&sha(p.phase_plan_sha256)&&
+  return p.export_allowed===true&&validHandoff(p)&&sha(p.preview_token)&&sha(p.plan_sha256)&&sha(p.phase_plan_sha256)&&
     p.qc.export_allowed===true&&publishableQc(p.qc.state)&&publishableQc(p.qc.core)&&
     !!p.qc.wall&&publishableQc(p.qc.wall.state)&&
     Array.isArray(p.qc.failures)&&p.qc.failures.length===0&&
@@ -140,7 +261,7 @@ export function canPublish(p:Preview):p is Preview&{preview_token:string}{
 }
 export function canBuild(p:Preview):p is Preview&{preview_token:string}{
   const source=p.stamp.source
-  return p.sample.route==='phase_v2'&&!(source.kind==='candidate'&&source.pick.grid==='screening')&&
+  return !isResearch(p)&&p.sample.route==='phase_v2'&&!(source.kind==='candidate'&&source.pick.grid==='screening')&&
     canPublish(p)&&p.qc.coverage==='full_voxel'&&p.qc.wall?.certified===true&&
     (!Object.hasOwn(p.qc,'continuous_topology')||p.qc.continuous_topology?.certified===true)
 }
@@ -213,21 +334,38 @@ export function validBuildReceipt(r:NtopBuildReceipt,id:string,plan?:string,expe
       Number.isFinite(r.t_shell_mm)&&r.t_shell_mm>0.2&&r.volumes_mm3[1]>=r.volumes_mm3[0])&&
     bounded(r.closure_rel,0.005)&&validProbes(r.probes)
 }
-export async function warningDigest(planSha:string,warnings:string[]):Promise<string|null>{
-  if(!warnings.length)return null
-  const bytes=new TextEncoder().encode(JSON.stringify([planSha,warnings]))
+async function digestList(values:unknown[]){
+  const bytes=new TextEncoder().encode(JSON.stringify(values))
   const buf=await crypto.subtle.digest('SHA-256',bytes)
   return Array.from(new Uint8Array(buf),b=>b.toString(16).padStart(2,'0')).join('')
+}
+export async function warningDigest(planSha:string,warnings:string[]):Promise<string|null>{
+  return warnings.length?digestList([planSha,warnings]):null
+}
+export function researchDigest(planSha:string){
+  if(!sha(planSha))throw Error('研究级实验交接计划摘要无效。')
+  return digestList(['research_unqualified','phase_v2',planSha])
 }
 export function matchesPlan(p:Preview,source:Source,s:Sample,dimension:2|3,max:number){
   return samePreview(p,source,s,dimension,max)&&canPublish(p)
 }
-export function saveRequest(p:Preview,request_id:string,confirmed?:string){
+export function saveRequest(p:Preview,request_id:string,confirmed?:string,research?:string):Save|ResearchSave{
   if(!canPublish(p)||p.warning_sha256!==(confirmed??null))throw Error('请重新预览，并确认当前方案的全部警告。')
-  return {request_id,plan_sha256:p.plan_sha256,preview_token:p.preview_token,
+  const common={request_id,plan_sha256:p.plan_sha256,preview_token:p.preview_token,
     ...(p.warning_sha256?{confirmed_warning_sha256:p.warning_sha256}:{})}
+  if(isResearch(p)){
+    if(!research||research!==p.research_acknowledgment_sha256||research===confirmed)
+      throw Error('请单独确认当前计划的研究级实验交接限制。')
+    return {...common,route:'phase_v2',research_handoff:true,research_acknowledgment_sha256:research}
+  }
+  if(research!==undefined)throw Error('正式交接不能包含研究确认。')
+  return common
 }
 export function validReceipt(r:Receipt,id:string,plan:string,preview?:Preview) {
+  if(preview&&isResearch(preview)&&(r.states&&(!['research_only','published'].includes(r.states.handoff)||r.states.design!=='rejected')||
+      r.watermark!==undefined&&r.watermark!==preview.watermark||
+      r.design&&(r.design.eligible!==false||!equal(r.design.reasons,preview.design?.reasons))||
+      r.disclaimer_zh!==undefined&&r.disclaimer_zh!==preview.disclaimer_zh))return false
   const v2=r.format==='tm1.ntop-reverse-mapping/2'
   if(v2?typeof r.include_implicit!=='boolean':r.format!=null||r.include_implicit!=null)return false
   const names=v2?phaseFiles(!!r.include_implicit):packageNames

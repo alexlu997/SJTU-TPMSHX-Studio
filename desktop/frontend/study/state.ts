@@ -1,7 +1,8 @@
-import {useEffect, useLayoutEffect, useReducer, useRef} from 'react'
+import {useEffect, useLayoutEffect, useReducer, useRef, useState} from 'react'
 import {message, ntopBuild, ntopCheck, ntopMessage, ntopRecover, readView, recoverable, save, study, StudyError} from './api'
 import {buildEvidence, canBuild, canCancel, sameKey, samePick, sameRef, saveRequest, validBuildReceipt, validCheckResult, validReceipt, type BuildEvidence, type Layer} from './projection'
 import type {Code, NtopBuildReceipt, NtopCheck, NtopCheckResult, NtopMode, NtopRecoverView, NtopTarget, StagingHint} from './types'
+import type {Adjoint, DesignTicket, TracePage, TraceRow, TraceSource} from './types'
 import type {Action, Caps, Detail, JobKey, Key, Kind, Load, Page, Pick, Preview, Receipt, Ref, Result, Snap, Task, Tiny, View} from './types'
 
 export type Tab='quick'|'optimization'
@@ -12,13 +13,21 @@ export const newer=(job:JobKey,old:Snap|undefined,next:Snap)=>sameJob(job,next.j
     next.kind===old.kind&&next.original_request_id===old.original_request_id)
 type Recovery={code?:Code;receipt?:NtopBuildReceipt;expected?:BuildEvidence;staging?:StagingHint}
 type Reading={view?:View;openSeq?:number;selected?:Key;detail?:Detail;layer?:Layer;loadingRows?:boolean}
+export type ViewerTarget={pick:Pick;result_id:string;config_sha256?:string;detail:Detail}
+type ViewerSelection={viewerEpoch:number;targets:ViewerTarget[];tickets?:DesignTicket[];error?:string}
 type Model={
+  liveJob?:JobKey;liveAdjoint?:Adjoint
+  historySelection?:{tab:Tab;openSeq:number;ref:Ref}
+  viewerSelection?:ViewerSelection;editorBinding?:Load
   generation:number;tab:Tab;caps?:Caps;list:Page<Tiny>;snap?:Snap;pending?:Kind;control?:Action
   quick:Reading;optimization:Reading;error:string;opening:boolean;listing:boolean;live:boolean;recovered?:Receipt
   recoveries:Record<string,Recovery>;recoveryId?:string
 }
 type Event = {type:'reset';generation:number}|{type:'patch';generation:number;value:Partial<Model>}|
   {type:'frame';generation:number;job:JobKey;value:Snap}|
+  {type:'viewer';generation:number;viewerEpoch:number;targets:ViewerTarget[]}|
+  {type:'tickets';generation:number;viewerEpoch:number;tickets:DesignTicket[]}|
+  {type:'viewer_error';generation:number;viewerEpoch:number;error:string}|
   {type:'recovery';generation:number;id:string;value?:Recovery}|
   {type:'start_open';generation:number;tab:Tab}|
   {type:'view';generation:number;tab:Tab;openSeq:number;view:View;loadingRows:boolean;continuation:boolean}|
@@ -37,6 +46,19 @@ export function reducer(state:Model,e:Event):Model{
   if(e.type==='reset')return {...initial,tab:state.tab,generation:e.generation}
   if(e.generation!==state.generation)return state
   if(e.type==='patch')return {...state,...e.value}
+  if(e.type==='viewer'){
+    if(!e.targets.length)return {...state,viewerSelection:undefined}
+    const h=state.historySelection
+    if(!h||h.tab!==state.tab||state.opening||e.targets.some(t=>!sameRef(h.ref,t.pick.key.ref)))return state
+    return {...state,viewerSelection:{viewerEpoch:e.viewerEpoch,targets:e.targets}}
+  }
+  if(e.type==='tickets'||e.type==='viewer_error'){
+    const selection=state.viewerSelection
+    if(!selection||e.viewerEpoch!==selection.viewerEpoch)return state
+    if(e.type==='viewer_error')return {...state,viewerSelection:{...selection,error:e.error}}
+    if(e.tickets.length!==selection.targets.length||!e.tickets.every((t,i)=>matchesTicket(t,selection.targets[i])))return state
+    return {...state,viewerSelection:{...selection,tickets:e.tickets}}
+  }
   if(e.type==='recovery'){
     const recoveries={...state.recoveries}
     if(e.value)recoveries[e.id]={expected:recoveries[e.id]?.expected,...e.value}
@@ -46,7 +68,7 @@ export function reducer(state:Model,e:Event):Model{
   if(e.type==='start_open'){
     const other:Tab=e.tab==='quick'?'optimization':'quick'
     return {
-      ...state,opening:true,
+      ...state,opening:true,viewerSelection:undefined,
       ...(state[e.tab].loadingRows?{[e.tab]:{}}:{}),
       ...(state[other].loadingRows?{[other]:{}}:{}),
     }
@@ -59,7 +81,7 @@ export function reducer(state:Model,e:Event):Model{
       return {...state,tab:e.tab,[e.tab]:{...prev,view:e.view,loadingRows:e.loadingRows},opening:false,live:false,recovered:undefined}
     }
     return {
-      ...state,tab:e.tab,
+      ...state,tab:e.tab,historySelection:{tab:e.tab,openSeq:e.openSeq,ref:e.view.projection_ref},viewerSelection:undefined,
       [e.tab]:{view:e.view,openSeq:e.openSeq,loadingRows:e.loadingRows},
       ...(state[other].loadingRows?{[other]:{}}:{}),
       opening:false,error:'',live:false,recovered:undefined,
@@ -68,18 +90,18 @@ export function reducer(state:Model,e:Event):Model{
   if(e.type==='clear_view'){
     const prev=state[e.tab]
     const shouldClear=e.openSeq==null||prev.openSeq===e.openSeq||!!prev.loadingRows
-    const next:Model={...state,opening:false,...(shouldClear?{[e.tab]:{}}:{})}
+    const next:Model={...state,opening:false,...(shouldClear?{[e.tab]:{},historySelection:undefined,viewerSelection:undefined}:{})}
     if(e.error!==undefined)next.error=e.error
     return next
   }
   if(e.type==='select'){
     const prev=state[e.tab]
     if(!e.key){
-      return {...state,[e.tab]:{...prev,selected:undefined,layer:undefined,detail:undefined},error:'',live:false}
+      return {...state,viewerSelection:undefined,[e.tab]:{...prev,selected:undefined,layer:undefined,detail:undefined},error:'',live:false}
     }
     if(state.opening||!prev.view||prev.openSeq!==e.openSeq||!e.ref||
       !sameRef(prev.view.projection_ref,e.ref)||!sameRef(e.key.ref,prev.view.projection_ref))return state
-    return {...state,[e.tab]:{...prev,selected:e.key,layer:e.layer,detail:undefined},opening:false,error:'',live:false}
+    return {...state,viewerSelection:undefined,[e.tab]:{...prev,selected:e.key,layer:e.layer,detail:undefined},opening:false,error:'',live:false}
   }
   if(e.type==='detail'){
     const prev=state[e.tab]
@@ -90,18 +112,108 @@ export function reducer(state:Model,e:Event):Model{
   if(e.type==='detail_error'){
     const prev=state[e.tab]
     if(!prev.view||prev.openSeq!==e.openSeq||!prev.selected||!sameKey(prev.selected,e.key))return state
-    return {...state,[e.tab]:{...prev,selected:undefined,detail:undefined},error:e.error}
+    return {...state,viewerSelection:undefined,[e.tab]:{...prev,selected:undefined,detail:undefined},error:e.error}
   }
   if(e.type==='switch_tab'){
     const prev=state[state.tab]
-    return {...state,tab:e.tab,...(prev.loadingRows?{[state.tab]:{}}:{}),opening:false,live:false,error:'',recovered:undefined}
+    const active=state[e.tab]
+    const historySelection=active.view&&active.openSeq!=null?{tab:e.tab,openSeq:active.openSeq,ref:active.view.projection_ref}:undefined
+    return {...state,tab:e.tab,historySelection,viewerSelection:undefined,...(prev.loadingRows?{[state.tab]:{}}:{}),opening:false,live:false,error:'',recovered:undefined}
   }
   if(e.type==='return_to_task'){
     const prev=state[state.tab]
-    return {...state,tab:e.tab,...(prev.loadingRows?{[state.tab]:{}}:{}),opening:false,live:true}
+    const active=state[e.tab]
+    const historySelection=active.view&&active.openSeq!=null?{tab:e.tab,openSeq:active.openSeq,ref:active.view.projection_ref}:undefined
+    return {...state,tab:e.tab,historySelection,viewerSelection:undefined,...(prev.loadingRows?{[state.tab]:{}}:{}),opening:false,live:true}
   }
   if(!newer(e.job,state.snap,e.value))return state
-  return {...state,snap:e.value,pending:undefined,control:e.value.settled?undefined:state.control}
+  return {...state,liveJob:e.value.settled?undefined:e.job,snap:e.value,pending:undefined,control:e.value.settled?undefined:state.control}
+}
+function matchesTicket(t:DesignTicket,target:ViewerTarget){
+  return samePick(t.pick,target.pick)&&t.result_id===target.result_id&&
+    (!target.config_sha256||target.config_sha256===t.config_sha256)
+}
+export function viewerTarget(detail:Detail,pick:Pick):ViewerTarget{
+  const ev=detail.metrics.find(e=>e.condition_id===pick.condition_id&&e.grid===pick.grid&&e.variant===pick.variant)
+  const choice=detail.choices.find(c=>samePick(c.pick,pick))
+  if(!sameKey(detail.row.key,pick.key)||!ev?.result_id||pick.grid==='screening'||!choice||choice.read?.enabled===false||
+    (detail.row.result_id&&detail.row.result_id!==ev.result_id))throw Error('当前方案没有可核对的正式结果。')
+  return {pick,result_id:ev.result_id,config_sha256:detail.row.config_sha256,detail}
+}
+export async function readTickets(generation:number,targets:ViewerTarget[],live:()=>boolean){
+  if(!targets.length||targets.length>2)throw Error('请选择一项或两项正式结果。')
+  const tickets:DesignTicket[]=[]
+  for(const target of targets){
+    if(!live())return
+    const ticket=await study(generation,{op:'open_design',pick:target.pick})
+    if(!live())return
+    if(!matchesTicket(ticket,target))throw Error('只读票据与所选构型或结果不一致，请重新打开。')
+    tickets.push(ticket)
+  }
+  return tickets
+}
+
+export type Trace={attempt_id:string;rows:TraceRow[];through:number;watermark:number}
+export const emptyTrace=(attempt_id:string):Trace=>({attempt_id,rows:[],through:0,watermark:0})
+export function mergeTrace(old:Trace,page:TracePage):Trace{
+  if(page.attempt_id!==old.attempt_id)throw Error('接受轨迹不属于当前尝试。')
+  const bySeq=new Map(old.rows.map(row=>[row.seq,row]))
+  for(const row of page.rows){
+    const prior=bySeq.get(row.seq)
+    if(!Number.isSafeInteger(row.seq)||row.seq<1||row.seq>page.watermark||row.step!==row.seq-1||
+      row.source!=='geometry_surrogate_v1'||prior&&JSON.stringify(prior)!==JSON.stringify(row))
+      throw Error('接受点序号或内容不一致，请重新核验。')
+    bySeq.set(row.seq,row)
+  }
+  let through=old.through
+  while(bySeq.has(through+1))through++
+  return {attempt_id:old.attempt_id,rows:[...bySeq.values()].sort((a,b)=>a.seq-b.seq),through,
+    watermark:Math.max(old.watermark,page.watermark)}
+}
+// A heartbeat can skip several commits. Advance only over contiguous accepted rows.
+export async function readTracePages(start:Trace,goal:number,read:(after_seq:number)=>Promise<TracePage>,
+  live:()=>boolean,show:(trace:Trace)=>void){
+  let trace=start,stalled=0
+  while(live()){
+    const page=await read(trace.through)
+    if(!live())return
+    const next=mergeTrace(trace,page)
+    if(next.through>=Math.max(goal,next.watermark)&&!page.has_more){show(next);return}
+    stalled=next.through===trace.through?stalled+1:0
+    if(stalled>=3)throw Error('接受轨迹有断层，将从最后连续点重新读取。')
+    trace=next
+    show(trace)
+  }
+}
+function useTrace(generation:number,attempt:string|null|undefined,source:TraceSource|undefined,watermark:number){
+  const key=source&&attempt?JSON.stringify([generation,attempt,source]):''
+  const [state,set]=useState<{key:string;trace:Trace;error?:string}>()
+  const update=useRef<((goal:number)=>void)|undefined>(undefined)
+  useLayoutEffect(()=>{
+    if(!key||!source||!attempt){set(undefined);return}
+    let trace=emptyTrace(attempt),goal=0,active=true,running=false,timer:ReturnType<typeof setTimeout>|undefined
+    set({key,trace})
+    const show=(next:Trace)=>{trace=next;set({key,trace})}
+    const pump=async(target:number)=>{
+      goal=Math.max(goal,target)
+      if(running||!active||trace.through>=Math.max(goal,trace.watermark))return
+      running=true
+      clearTimeout(timer)
+      try{
+        do{
+          await readTracePages(trace,goal,after_seq=>study(generation,{op:'trace',...source,after_seq,limit:16}),()=>active,show)
+        }while(active&&trace.through<goal)
+      }catch(e){
+        if(!active)return
+        set({key,trace,error:message(e)})
+        if(!(e instanceof StudyError)||e.issue.retryable||e.issue.code==='not_ready')timer=setTimeout(()=>void pump(goal),1000)
+      }finally{running=false}
+    }
+    update.current=pump
+    return ()=>{active=false;clearTimeout(timer);update.current=undefined}
+  },[key])
+  useEffect(()=>{update.current?.(watermark)},[key,watermark])
+  return state?.key===key?{rows:state.trace.rows.slice(0,state.trace.through),error:state.error}: {rows:[]}
 }
 export type LoadGuard={workspace?:string;generation?:number;revision:number;editing:boolean;ticket:number;active:boolean}
 export function checkLoad(before:LoadGuard,after:LoadGuard,pick:Pick,loaded?:Load) {
@@ -168,7 +280,7 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
   const ownerRef=useRef<Caps['owner']|undefined>(undefined)
   ownerRef.current=state.caps?.owner
   const inStudy=useRef(visible),flight=useRef<Flight|undefined>(undefined)
-  const controlling=useRef(false)
+  const controlling=useRef<Action|undefined>(undefined),viewerEpoch=useRef(0)
   const storage='tm1.study.request.'+session?.workspace_id
   const alive=()=>gen!==0&&current.current===gen
   const patch=(value:Partial<Model>)=>dispatch({type:'patch',generation:gen,value})
@@ -184,8 +296,22 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     patch({recoveryId:r.request_id})
   }
   const fail=(error:unknown)=>patch({error:message(error)})
+  const viewerIsCurrent=(epoch:number)=>alive()&&viewerEpoch.current===epoch
+  async function previewDesign(targets:ViewerTarget[]){
+    const epoch=++viewerEpoch.current
+    dispatch({type:'viewer',generation:gen,viewerEpoch:epoch,targets})
+    if(!targets.length||!alive())return
+    const live=()=>viewerIsCurrent(epoch)
+    try{
+      const tickets=await readTickets(gen,targets,live)
+      if(live()&&tickets)dispatch({type:'tickets',generation:gen,viewerEpoch:epoch,tickets})
+    }catch(e){
+      if(live())dispatch({type:'viewer_error',generation:gen,viewerEpoch:epoch,error:message(e)})
+    }
+  }
   function switchTab(tab:Tab){
     if(tab===state.tab)return
+    viewerEpoch.current++
     ticket.current++
     openId.current++
     openingOpenId.current=null
@@ -193,6 +319,7 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
   }
   async function open(item:Tiny,attempt:string|null=null,restoring=false,refresh=true):Promise<boolean>{
     ticket.current++
+    viewerEpoch.current++
     const query=++openId.current
     openingOpenId.current=query
     const live=()=>alive()&&openId.current===query
@@ -257,6 +384,7 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     finally{if(live())patch({listing:false})}
   }
   async function select(key?:Key,layer?:Layer){
+    viewerEpoch.current++
     const {tab}=state,reading=state[tab],view=reading.view
     if(!key){
       ticket.current++
@@ -295,9 +423,9 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
   function release(f:Flight){
     if(f!==flight.current||!alive())return
     flight.current=undefined
-    controlling.current=false
+    controlling.current=undefined
     sessionStorage.removeItem(storage)
-    patch({pending:undefined,control:undefined,live:false})
+    patch({pending:undefined,liveJob:undefined,control:undefined,live:false})
     void refreshCaps(false,true,!!f.snap?.settled)
   }
   async function follow(f:Flight,first:Snap):Promise<Result|null>{
@@ -365,6 +493,10 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     if(ephemeral(kind)&&(phase!=='completed'||result?.type!==kind))throw Error('未取得有效结果，请重新核对任务。')
     if(result?.type==='export'&&!validReceipt(result.value,f.request,f.preview?.plan_sha256??result.value.plan_sha256,f.preview))
       throw Error('导出回执不完整，请核对发布状态。')
+    if(result?.type==='export'&&f.preview?.watermark==='research_unqualified'){
+      const {watermark,design,disclaimer_zh}=f.preview
+      return {type:'export',value:{...result.value,watermark,design,disclaimer_zh}}
+    }
     return result
   }
   function refreshCaps(recover=true,force=false,settled=false):Promise<void>{
@@ -390,24 +522,26 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
         const frame=previous&&!previous.settled?previous:caps.active?await study(gen,{op:'status',job:caps.active}):previous
         if(!alive()||capsCoalescer.current.current()!==query||flight.current||!frame)return
         const original=frame.original_request_id
-        const f:Flight={generation:gen,job:frame.job,kind:frame.kind,request:frame.job.request_id,ticket:ticket.current,original,
+        const f:Flight={generation:gen,job:frame.job,kind:frame.kind,request:frame.job.request_id,ticket:state.historySelection?-1:ticket.current,original,
           expected:original?state.recoveries[original]?.expected:undefined}
         flight.current=f
-        patch({snap:undefined})
+        patch({snap:undefined,liveAdjoint:undefined,live:!frame.settled&&!ephemeral(frame.kind)&&!state.historySelection})
         const result=await follow(f,frame)
         if(result?.type==='export')patch({recovered:result.value})
         if(result?.type==='ntop_build')recovery(result.value.request_id,{receipt:result.value,expected:f.expected})
       }catch(e){if(alive()&&capsCoalescer.current.current()===query)fail(e)}
     })
   }
-  async function run(task:Task|{kind:'export';preview:Preview;confirmed?:string}|NotebookTask|RecoveryTask){
+  async function run(task:Task|{kind:'export';preview:Preview;confirmed?:string;research?:string}|NotebookTask|RecoveryTask){
     if(!alive()||flight.current||externalBusy)throw Error('当前任务尚未结束，请稍后重试。')
     if(task.kind==='fine'||task.kind==='quick_verify'||task.kind==='resume'){
       const view=state[state.tab].view
       if(view?.read_only||view?.item.read_only||state[state.tab].detail?.read_only)throw Error('旧研究只读，不能跨口径续算或复核。')
     }
     const request=task.kind==='ntop_recover'?task.view.request_id:crypto.randomUUID()
-    const publication=task.kind==='export'?saveRequest(task.preview,request,task.confirmed):undefined
+    const publication=task.kind==='export'?saveRequest(task.preview,request,task.confirmed,task.research):undefined
+    if(publication&&'research_handoff' in publication&&(!state.caps?.adjoint?.research_handoff||!state.caps.adjoint.phase_v2))
+      throw Error('计算服务未启用研究级实验交接。')
     const kind=task.kind==='ntop_recover'?'ntop_build':task.kind
     const f:Flight={generation:gen,kind,request,ticket:ticket.current,preview:'preview' in task?task.preview:undefined,
       original:kind==='ntop_build'?request:undefined,expected:state.recoveries[request]?.expected}
@@ -435,6 +569,9 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
     sessionStorage.setItem(storage,request)
     patch({
       snap:undefined,pending:kind,error:'',live:record,opening:false,recovered:undefined,
+      liveAdjoint:task.kind==='adjoint'?task:task.kind==='resume'&&state.optimization.view?.input?.kind==='adjoint'?
+        state.optimization.view.input:undefined,
+      ...(record||task.kind==='load'?{editorBinding:undefined}:{}),
       ...(record&&state.quick.loadingRows?{quick:{}}:{}) ,
       ...(record&&state.optimization.loadingRows?{optimization:{}}:{}) ,
     })
@@ -484,22 +621,33 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
       if(!first||first.kind!==kind||f.original&&first.original_request_id!==f.original){release(f);throw e}
     }
     if(!first){release(f);return null}
-    return follow(f,first)
+    const result=await follow(f,first)
+    if(task.kind==='load'&&result?.type==='load'){
+      const value=result.value
+      const selected=state[state.tab].detail?.row
+      if(!alive()||f.ticket!==ticket.current||!samePick(task.pick,value.source.pick)||value.base_revision!==task.base.revision||
+        selected?.source==='official'&&(!sameKey(selected.key,task.pick.key)||selected.config_sha256!==value.source.config_sha256||
+          value.mode==='locked'&&value.result_id!==selected.result_id))
+        throw Error('工作台或选中的构型已变更，请重新载入。')
+      patch({editorBinding:value})
+    }
+    return result
   }
   async function submit(task:Task){
     try{await run(task)}catch(e){if(alive())fail(e)}
   }
   async function control(action:Action){
     const f=flight.current
-    if(!f?.job||!f.snap?.actions.includes(action)||controlling.current||f.snap.settled)return
+    if(!f?.job||!f.snap?.actions.includes(action)||controlling.current==='cancel'||controlling.current===action||f.snap.settled)return
     if((f.kind==='ntop_check'||f.kind==='ntop_build')&&(action!=='cancel'||!canCancel(f.snap)))return
-    controlling.current=true
+    controlling.current=action
     patch({control:action,error:''})
     try{accept(f,await study(gen,{op:'control',job:f.job,action}))}
-    catch(e){if(flight.current===f)fail(f.kind==='ntop_check'||f.kind==='ntop_build'?ntopMessage(e):e)}
-    finally{if(flight.current===f){controlling.current=false;patch({control:undefined})}}
+    catch(e){if(flight.current===f&&controlling.current===action)fail(f.kind==='ntop_check'||f.kind==='ntop_build'?ntopMessage(e):e)}
+    finally{if(flight.current===f&&controlling.current===action){controlling.current=undefined;patch({control:undefined})}}
   }
   function returnToTask(){
+    viewerEpoch.current++
     const s=state.snap
     if(s?.settled&&s.result?.type==='record'){void open(s.result.item,s.attempt_id);return}
     const family=s?.kind??state.pending
@@ -512,13 +660,14 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
   useLayoutEffect(()=>{
     current.current=gen
     flight.current=undefined
-    controlling.current=visited.current=false
+    controlling.current=undefined
+    visited.current=false
     ownerRef.current=undefined
     openingOpenId.current=null
     capsCoalescer.current.reset()
     prevCapsContext.current={gen:0,visible:false,externalBusy:false}
     dispatch({type:'reset',generation:gen})
-    return ()=>{current.current=0;ticket.current++;openId.current++;openingOpenId.current=null;capsCoalescer.current.reset()}
+    return ()=>{current.current=0;viewerEpoch.current++;ticket.current++;openId.current++;openingOpenId.current=null;capsCoalescer.current.reset()}
   },[gen])
   useLayoutEffect(()=>{inStudy.current=visible},[visible])
   useEffect(()=>{
@@ -533,10 +682,22 @@ export function useStudy(session:Session|undefined,visible:boolean,externalBusy:
       void history(true)
     }
   },[gen,visible,externalBusy])
+  const {snap,liveJob}=state
+  const beat=snap?.progress&&'last_committed_seq' in snap.progress?snap.progress:undefined
+  const readable=state.caps?.adjoint?.trace===true&&state.generation===gen
+  const sealed=snap?.settled&&snap.result?.type==='record'&&snap.result.item.family==='adjoint'?
+    snap.result.item.head:null
+  const active=readable&&liveJob&&(beat||snap?.kind==='adjoint'||state.liveAdjoint)?liveJob:undefined
+  const v=state.optimization.view
+  const ref=readable&&v?.item.family==='adjoint'?v.ref:null
+  const final=readable&&sealed&&sealed.attempt_id===snap?.attempt_id&&!sameRef(sealed,ref)?sealed:null
+  const liveTrace=useTrace(gen,snap?.attempt_id,active?{job:active}:final?{ref:final}:undefined,
+    final?1:beat?.last_committed_seq??0)
+  const historyTrace=useTrace(gen,ref?.attempt_id,ref?{ref}:undefined,v?.last_committed_seq??0)
   const busy=!!state.pending||!!state.snap&&!state.snap.settled
   const owner=state.caps?.owner
   const blocked=busy||!gen||externalBusy||!state.caps||owner!=='idle'
-  return {state,patch,fail,recovery,recheckDelivery,pendingBuilds:pendingBuildIds(state),select,switchTab,open,history,control,run,submit,visible,busy,blocked,
+  return {state,patch,fail,previewDesign,viewerIsCurrent,liveTrace,historyTrace,beat,recovery,recheckDelivery,pendingBuilds:pendingBuildIds(state),select,switchTab,open,history,control,run,submit,visible,busy,blocked,
     reading:state[state.tab],returnToTask,refreshCaps:()=>refreshCaps(true,true),selectionTicket:()=>ticket.current}
 }
 export type Study=ReturnType<typeof useStudy>

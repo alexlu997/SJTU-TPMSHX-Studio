@@ -1,4 +1,5 @@
 import {useState} from 'react'
+import {AdjointForm} from './AdjointStudy'
 import {ArrowDownToLine, Plus, X} from 'lucide-react'
 import type {Topology} from '../data'
 import type {Study} from './state'
@@ -160,14 +161,21 @@ export function Optimization({study,caps,base,seed}:{study:Study;caps:Caps;base:
   }
   const budget=Number(raw.n_init)+Number(raw.n_iter)*Number(raw.q_batch)
   const unavailable=(!feature.enabled&&feature.reason_zh)||(!algorithm.enabled&&algorithm.reason_zh)
+  const adjoint=caps.adjoint
+  const choose=<div className="st-grid st-space">
+    <Select edit={edit} name="kind" label="设计空间" wide
+      items={{parametric:'参数化 3D 优化',continuous:'连续梯度场优化',adjoint:'伴随优化（Adjoint）'}}
+      disabled={[!f.parametric.enabled?'parametric':'',!f.continuous.enabled?'continuous':'',adjoint?.enabled===true?'':'adjoint']}/>
+    {adjoint?.enabled!==true&&<small className="st-span st-warn">伴随优化 · {adjoint?.reason_zh||'当前计算服务未提供此能力。'}</small>}
+  </div>
+  if(raw.kind==='adjoint'&&adjoint)return <AdjointForm key={study.state.generation} study={study} caps={adjoint} base={base} choose={choose}/>
   return <div className="st-form st-pane">
     <div className="st-form-head"><h3>优化设置</h3>
       <button disabled={working||study.blocked} onClick={bring}><ArrowDownToLine/>{locked?'重新带入基准':'带入工作台基准'}</button></div>
     <div className="st-scroll">
       <fieldset disabled={working}>
+        {choose}
         <div className="st-grid">
-          <Select edit={edit} name="kind" label="设计空间" wide items={{parametric:'参数化 3D 优化',continuous:'连续梯度场优化'}}
-            disabled={['parametric','continuous'].filter(k=>!f[k as 'parametric'|'continuous'].enabled)}/>
           <Select edit={edit} name="goal" label="研究目标" items={param?goals:{pareto_q_dp:goals.pareto_q_dp,min_mass:goals.min_mass}}/>
           <Select edit={edit} name="method" label="方法" items={{bo:'贝叶斯优化',sobol:'Sobol 采样'}} disabled={[!f.bo.enabled?'bo':'',!f.sobol.enabled?'sobol':'']}/>
           {!f.bo.enabled&&raw.method!=='sobol'&&<p className="st-warn st-span">贝叶斯优化不可用，请明确选择 Sobol 采样。</p>}

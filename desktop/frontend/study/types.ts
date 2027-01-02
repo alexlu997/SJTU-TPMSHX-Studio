@@ -1,7 +1,7 @@
 import type {Evidence as Calibration,Overall} from '../calibration'
 import type {Case, Topology, fluidNames} from '../data'
 
-export type Code = 'invalid'|'unsupported'|'missing_dependency'|'busy'|'closing'|'stale_generation'|
+export type Code = 'adjoint_unsupported'|'research_ack_required'|'handoff_disabled'|'invalid'|'unsupported'|'missing_dependency'|'busy'|'closing'|'stale_generation'|
   'stale_revision'|'stale_source'|'request_conflict'|'action_unsupported'|'not_found'|'not_ready'|
   'build_changed'|'capacity'|'evidence_invalid'|'point_limit'|'depth_required'|'path_denied'|
   'destination_exists'|'disk_full'|'io'|'publish_unknown'|'internal'
@@ -16,7 +16,7 @@ export type StagingHint='unverified'|'none'|`.tm1-${string}`
 export type Err = {code:Code; message_zh:string; field:string|null; retryable:boolean; current_revision:number|null
   details?:AuditDetails;recovery_code?:Code;staging?:StagingHint}
 export type Reply<T> = {v:1;ok:true;data:T}|{v:1;ok:false;error:Err}
-export type Family = 'quick'|'parametric'|'continuous'
+export type Family = 'quick'|'parametric'|'continuous'|'adjoint'
 export type Mode = 'pareto_q_dp'|'min_mass'|'min_volume'
 export type Action = 'pause'|'cancel'
 export type Kind = Task['kind']|'export'|'ntop_check'|'ntop_build'
@@ -31,14 +31,14 @@ export type XY = {x:number;y:number}
 type Policy={physics_label?:string;read_only?:boolean}
 type HX={desktop_hx_v1:true;parameter_version:string;resources_sha256:string}
 export type Tiny = Policy & {
-  study_id:string;family:Family;mode:Mode|null;revision:number;updated_utc:string;state:State
+  study_id:string;family:Family;mode:Mode|'adjoint_q_dp'|null;revision:number;updated_utc:string;state:State
   head:Ref|null;last_attempt_id:string;label_zh:string;integrity:'unchecked'|'valid'|'invalid';diagnostic_zh?:string
 }
 export type Page<T> = {items:T[];next_cursor:string|null}
 export type Availability = {enabled:boolean;reason_zh:string|null}
 export type Caps = {
   contract:'tm1.desktop-study/1';owner:Owner;active:JobKey|null
-  ntop_build_v1?:NtopCaps
+  adjoint?:AdjointCaps;ntop_build_v1?:NtopCaps
   features:Record<'quick'|'quick_verify'|'parametric'|'continuous'|'bo'|'sobol'|'fine'|'continuous_fine'|'ntop'|'phase_v2'|'phase_qc'|'study_mesh'|'study_fields'|'implicit'|'desktop_hx_v1'|'spline_gradient_v1'|'full_3d',Availability>
   limits:Record<'max_export_points'|'quick_combinations'|'design_budget'|'conditions'|'control_axis'|'decision_dim'|'max_phase_points'|'max_package_bytes'|'max_implicit_points'|'max_qc_voxels'|'token_ttl_s',number>
   defaults:Defaults|null
@@ -106,6 +106,64 @@ export type Smoothness={kind:'spline_gradient_v1';max_grad_L?:number;max_grad_t?
 type GradientCheck={max_edge_slope:number;grad_upper:number;worst_span:number[];limit:number;reduction_factor:number;feasible:boolean}
 export type Continuous = Common & {kind:'continuous';field_spec:FieldSpec;smoothness?:Smoothness} & (
   {objective_mode:'pareto_q_dp';mass_requirements:null}|{objective_mode:'min_mass';mass_requirements:Mass})
+export type AdjointSettings = {
+  initial_mm:Range;min_wall_mm:number;filter_radius_m:Range;smooth_weight:number;penalty:number
+  pressure_factor:Range;steps:number;max_evaluations:number;branch_policy:'reject'|'one_sided';qc:'on_demand'|'after_solve'
+}
+type AdjointInputs={
+  field_spec:FieldSpec&{n_ctrl_z:number;symmetric_y:false;spline_order:1}
+  smoothness:Smoothness;adjoint:AdjointSettings
+}
+export type Adjoint=AdjointInputs&{kind:'adjoint';base:Base;topology:Topology}
+export type AdjointCaps=Availability&{
+  interface_version:number|null;fluids:Fluid[];energy_models:string[];preconditioners:string[];dimensions:number[]
+  topologies:Topology[];inlet_modes:('mass'|'velocity')[]
+  limits:Record<'max_cells'|'max_flow_dof_per_side'|'max_total_dof'|'memory_bytes'|
+    'control_axis'|'decision_dim'|'adjoint_max_cells'|'adjoint_max_flow_dof_per_side'|'adjoint_max_total_dof'|
+    'adjoint_max_steps'|'adjoint_max_evaluations'|'adjoint_trace_page_limit',number>
+  default_settings:AdjointInputs&{grid:Grid;inlet_mode:'mass'|'velocity'}
+  trace:boolean;readonly_design:boolean;certification:boolean;research_handoff:boolean;phase_v2:boolean
+}
+export type AdjointStates={
+  recompute:'pending'|'running'|'passed'|'failed'
+  comparison:'improved'|'no_gain'|'constraint_failed'|'unavailable'
+  physical:'passed'|'failed'|'unverified';design:'eligible'|'rejected'|'unverified'
+  qc:'not_run'|'pass'|'warn'|'fail'|'unresolved'
+  handoff:'disabled'|'ready'|'research_only'|'pending'|'published'|'unknown'
+}
+export type Role='baseline'|'candidate'
+export type DesignGate={status:AdjointStates['design'];eligible:boolean;reasons:string[]}
+type Sides={A:number;B:number}
+export type Certification={
+  states:AdjointStates;design:DesignGate;watermark:'research_unqualified'|null
+  comparison:{status:AdjointStates['comparison'];improvement_W?:number;limits_Pa?:Record<string,number>
+    margin_Pa?:Record<string,number>;difference?:Record<string,number>;relative?:Record<string,number|null>
+    inlet_mass_change_kg_s?:Sides;pressure_factor?:Range}
+  handoff_if_qc_passes:'disabled'|'research_only'|'ready';calibration_verified:boolean
+  physical:Record<Role,{passed?:boolean;status?:string;reasons?:string[]}>;design_by_role:Record<Role,Partial<DesignGate>>
+  calibration:Record<Role,Partial<Overall>>;evidence_sha256:Record<Role,string|null>;qc_sha256?:string
+}
+export type AdjointStage='preparing'|'primal'|'replay'|'adjoint'|'line_search'|'checkpoint'|'official_baseline'|'official_candidate'|'qc'|'sealing'
+type Budget={accepted_steps:number;max_steps:number;evaluations:number;max_evaluations:number}
+export type AdjointProgress=Budget&{
+  phase?:never;job:JobKey;attempt_id:string;seq:number;stage:AdjointStage;stage_zh:string;message_zh:string
+  last_committed_seq:number;supported_actions:Action[];elapsed_ms:number;restart_count:number;curvature_reset:boolean;percent:number|null
+}
+export type TraceRow={
+  seq:number;step:number;evaluation:number;source:'geometry_surrogate_v1';elapsed_ms:number
+  control_sha256:string;sampled_sha256:string;Q_adv_A_W:number;Q_adv_B_W:number;dP_A_Pa:number;dP_B_Pa:number
+  T_out_A_K:number;T_out_B_K:number;metrics:Record<string,number>;merit:number;heat_objective:number
+  feasible:boolean;pressure_residuals:Range;penalties:{smooth:number;pressure:number};max_grad_L:number;max_grad_t:number
+  df_patches:{L_mm:Range;t_mm:Range;cells:number}[];node_distance_mm:Range;df_crossings:number;snap_changes:number
+  backtracks:number;replay_defect:number;linear_residual:number;iterations_by_rhs:Record<string,number>
+  active_fingerprint:string;branch_fingerprint:string
+}
+export type TracePage={attempt_id:string;watermark:number;last_committed_seq:number;rows:TraceRow[];has_more:boolean}
+export type TraceSource={job:JobKey;ref?:never}|{ref:Ref;job?:never}
+export type DesignTicket={
+  study_token:string;pick:Pick;config_sha256:string;result_id:string;expires_utc:string
+  read_capabilities:Record<'export_field_block'|'export_field_group'|'cached_quality'|'export_study_mesh',boolean>
+}
 export type StudyReference = {kind:'study';pick:Pick;config_sha256:string}&(
   {result_id:null;result_sha256:null;metrics_sha256:null}|{result_id:string;result_sha256:string;metrics_sha256:string})
 export type Pick = {
@@ -114,7 +172,7 @@ export type Pick = {
 export type RunRef = {kind:'run';job_id:string;row_version:number;result_id:string}
 export type Source = RunRef|{kind:'candidate';pick:Pick}
 export type Sample = {route:'phase_v2';counts:Grid;sampling:'boundaries';extrusion_depth_mm?:number;implicit_counts?:Grid;min_wall_mm?:number}
-export type Task = {kind:'seed';base:Base}|Quick|Param|Continuous
+export type Task = {kind:'seed';base:Base}|Quick|Param|Continuous|Adjoint
   | {kind:'quick_verify';key:Key;coarse_grid:Grid|null;fine_grid:Grid|null}
   | {kind:'resume';ref:Ref}
   | {kind:'fine';key:Key;recommendation_revision:number|null;fine_grid:Grid|null}
@@ -135,7 +193,7 @@ export type Progress = {
 export type Snap = {
   job:JobKey;kind:Kind;study_id:string|null;attempt_id:string|null;revision:number|null;state:State;settled:boolean
   seq:number;last_seq:number;actions:Action[];pause_requested:boolean;cancel_requested:boolean;cpu_limit:number|null
-  effective_threads:number|null;progress:Progress|{phase:NtopPhase;stage_zh?:never;percent?:never}|null
+  effective_threads:number|null;progress:Progress|AdjointProgress|{phase:NtopPhase;stage_zh?:never;percent?:never}|null
   original_request_id?:string;warnings_zh:string[];error:Err|null;result:Result|null
 }
 export type Result = {type:'record';item:Tiny}|{type:'seed';value:Seed}|{type:'load';value:Load}
@@ -160,15 +218,20 @@ export type Rank = {
   best:boolean;tags:('min-V'|'min-wt'|'min-dP')[]
 }
 export type Row = {
+  role?:Role;source?:'official';source_step?:number;states?:AdjointStates;config_sha256?:string
+  control_sha256?:string;sampled_sha256?:string;result_id?:string
   calibration?:{condition_id:string;grid:Pick['grid'];variant:Pick['variant'];calibration_evidence:Overall|null;exploration_eligible:boolean|null}[]
   key:Key;label_zh:string;status:'completed'|'failed'|'rejected'|'partial';topology:Topology
   domain_mm:Vec|null;L_mm:number|null;t_mm:number|null;volume_m3:number|null;mass_kg:number|null
   dp_hot_frac:number|null;dp_cold_frac:number|null;rank:Rank|null;mark:Mark;reason_zh:string|null
 }
 export type View = Policy & {
+  format?:'optimization_adjoint_v1';mode?:'adjoint_q_dp';certification?:Certification;budget?:Budget&{used_budget:number}
+  termination?:string;reason?:string|null;restart_count?:number;curvature_reset?:boolean;selected_index?:1|null
+  last_committed_seq?:number;trace_sha256?:string
   smoothness?:Smoothness;proposal_policy?:string
   item:Tiny;attempt_id:string;ref:Ref|null;projection_ref:Ref;attempt_state:State;can_resume:boolean;partial:boolean
-  input:Quick|Param|Continuous|null;conditions:string[];search:Search|null;recommendation_revision:number|null
+  input:Quick|Param|Continuous|Adjoint|null;conditions:string[];search:Search|null;recommendation_revision:number|null
   track:Track|null;coverage:'none'|'partial'|'complete'|null;verified_scope:'checked_subset_only'|null
   counts:{total:number;usable:number;feasible:number|null;failed:number;front:number;checked:number}
   axes:[Axis,Axis]|null;points:Dot[];front_order:number[];verified_order:number[];rows:Page<Row>
@@ -182,8 +245,12 @@ export type Evidence = {
   condition_id:string;grid:Pick['grid'];variant:Pick['variant'];shape:Grid|null;case_id:string|null
   result_id:string|null;eligible:boolean|null;metrics:Metric[];reasons_zh:string[]
 }
-export type Choice = {pick:Pick;load:Availability;export:Availability}
+export type Choice = {pick:Pick;read?:Availability;handoff?:AdjointStates['handoff'];load:Availability;export:Availability}
 export type Detail = Policy & {
+  certification?:Certification;inlet_mass_kg_s?:Sides;inlet_velocity_m_s?:Sides
+  qualification?:{convergence:{passed:boolean};physical:Certification['physical'][Role];design:DesignGate}
+  quality?:{qc:Quality;sample:Sample;qc_sha256:string;row_sha256:string;phase_plan_sha256:string;plan_sha256:string|null
+    counts:Grid;domain_mm:Vec;depth_source:'archive';ports:Port[]}|null
   smoothness_checks?:{L?:GradientCheck;t?:GradientCheck}
   row:Row;params:Metric[];rounded_params:Metric[];metrics:Evidence[];choices:Choice[];verify:Availability
   flip_reasons_zh:string[];rounding_applied:boolean|null;low_re_share:[number|null,number|null];warnings_zh:string[]
@@ -199,6 +266,7 @@ export type Port = {
   flow:Vec;center_mm:Vec;ranges_mm:[Range,Range,Range];full_face:boolean
 }
 export type Stamp = {
+  role?:Role;source_step?:number
   source:Source;config_sha256:string;source_sha256:string;result_sha256:string|null;metrics_sha256:string|null
   case_id:string|null;result_id:string|null;integrity:'result_verified'|'screening_verified'
   converged:boolean|null;check:Check|null;track:Track|null;warnings_zh:string[]
@@ -233,7 +301,9 @@ export type Quality={
 }
 export type Implicit={requested:boolean;eligible:boolean;required_counts:(number|string)[]|null;required_points:number|string|null
   over_limit:boolean;allowed_step_mm:number|null;actual_step_mm:Vec|null;reasons_zh:string[];qc?:{state?:string;reason_zh?:string}|null}
-export type Preview = {
+type HandoffEvidence={states?:AdjointStates;design?:DesignGate;watermark?:'research_unqualified'|null;disclaimer_zh?:string}
+export type Preview = HandoffEvidence & {
+  route?:'phase_v2';certification?:Certification;research_acknowledgment_sha256?:string
   export_allowed:boolean;warning_sha256:string|null;reason_zh?:string;ordered_names:string[];qc:Quality;implicit:Implicit
   phase_plan_sha256:string;source_dimension:2|3;control_dimension:2|3;geometry_dimension:3
   preview_token:string|null;plan_sha256:string;expires_utc:string;stamp:Stamp;dimension:2|3
@@ -243,7 +313,7 @@ export type Preview = {
   checks:Record<'source'|'domain'|'coordinates'|'fields'|'ports'|'geometry',boolean>;warnings_zh:string[]
 }
 export type File = {name:string;bytes:number;sha256:string}
-export type Receipt = {
+export type Receipt = HandoffEvidence & {
   format?:string|null;include_implicit?:boolean|null;warning_sha256?:string|null
   request_id:string;folder_label:string;plan_sha256:string;provenance_sha256:string;files:File[]
   reveal_token:string|null;warnings_zh:string[]
@@ -251,9 +321,11 @@ export type Receipt = {
 
 export type Request = {op:'caps'}|{op:'list';limit:number;cursor:string|null}
   | {op:'open';study_id:string;revision:number;attempt_id:string|null;limit:number;cursor:string|null}
+  | ({op:'trace';after_seq:number;limit:number}&TraceSource)|{op:'open_design';pick:Pick}
   | {op:'detail';key:Key}|{op:'submit';request_id:string;task:Task}
   | {op:'lookup';request_id:string}|{op:'status';job:JobKey}|{op:'control';job:JobKey;action:Action}
 export type Save = {confirmed_warning_sha256?:string;preview_token:string;plan_sha256:string;request_id:string}
+export type ResearchSave=Save&{route:'phase_v2';research_handoff:true;research_acknowledgment_sha256:string}
 export type NtopMode='local'|'remote'
 export type NtopTarget={stage:'phase_ntop'}|{stage:'shell_ntop';t_shell_mm:number}
 export type NtopCaps={
@@ -287,4 +359,4 @@ export type NtopBuildReceipt=NtopTarget & {
     max_xyz_mm:number;max_phase_rad:number;max_grad_rel:number;max_surface_frac:number
     max_error_rows:Record<'xyz'|'gradient'|'phase'|'surface',number>}
 }
-export type Responses = {caps:Caps;list:Page<Tiny>;open:View;detail:Detail;submit:Snap;lookup:Snap|null;status:Snap;control:Snap}
+export type Responses = {caps:Caps;list:Page<Tiny>;open:View;detail:Detail;trace:TracePage;open_design:DesignTicket;submit:Snap;lookup:Snap|null;status:Snap;control:Snap}

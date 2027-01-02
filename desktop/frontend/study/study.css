@@ -298,3 +298,44 @@
   .st-summary dl {grid-template-columns:minmax(0,1fr)}
   .st-export .st-actions {gap:4px}
 }
+
+/* Adjoint settings, accepted steps and independent qualification gates. */
+.st-triple {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.st-base {font-variant-numeric:tabular-nums}
+.st-base p {font-size:12px}
+.st-adjoint {padding:12px 14px 18px;flex:1}
+.st-adjoint .st-line,.st-viewer .st-line,.st-view-tools,.st-view-tools .st-layer {flex-wrap:wrap}
+.st-trace,.st-official {border-top:1px solid var(--border-divider);padding-top:14px;margin-top:14px}
+.st-adjoint .st-table-wrap {margin-block:8px;max-height:305px}
+.st-results .st-adjoint tbody tr {cursor:auto}
+.st-adjoint .st-row-actions {justify-content:flex-start}
+.st-qualifications {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,158px),1fr));gap:10px 16px;margin-block:12px}
+.st-qualifications dt {font-size:12px;color:var(--text-muted)}
+.st-qualifications dd {margin:2px 0 0;font-size:13px;font-weight:600;color:var(--text-primary)}
+.st-curves,.st-maps {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,322px),1fr));gap:16px;margin-block:12px}
+.st-curve,.st-maps figure {min-width:0;margin:0}
+.st-curve figcaption,.st-maps figcaption {font-size:13px;font-weight:600}
+.st-curve figcaption {display:flex;align-items:center;justify-content:space-between}
+.st-curve svg,.st-maps canvas {width:100%;height:auto;display:block}
+.st-curve svg {fill:var(--text-secondary);font-size:12px;font-variant-numeric:tabular-nums}
+.st-series-0 {color:#18658c}
+.st-series-1 {color:#aa4a0d}
+.st-curve i {display:inline-block;width:16px;border-top:2px solid #18658c;vertical-align:middle}
+.st-curve i+i {border-top:2px dashed #aa4a0d}
+
+/* Both result windows share one scale and slice position. */
+.st-modal.st-viewer {width:min(1100px,100vw - 32px);max-height:calc(100dvh - 32px)}
+.st-viewer>main.st-scroll {height:auto;display:block;background:var(--surface-input)}
+.st-viewer .st-bar {--st-gutter:14px}
+.st-viewer .scene label {display:inline-flex;align-items:center;gap:5px}
+.st-viewer [data-ports=false] .port-switch {display:none}
+.st-view-tools {margin-block:8px}
+:is(.st-modal,.st-locked) .st-view-tools label {display:flex;flex-wrap:wrap;align-items:center;gap:12px;font-variant-numeric:tabular-nums}
+:is(.st-modal,.st-locked) .st-view-tools input[type=range] {border:0;max-width:100%;width:155px;height:24px;padding:0}
+.st-maps canvas {background:var(--bg-rail)}
+.st-maps figcaption {margin-bottom:6px}
+.st-ramp {display:grid;grid-template-columns:auto minmax(24px,1fr) auto;align-items:center;gap:10px;font-size:12px;font-variant-numeric:tabular-nums}
+.st-ramp>div {height:10px}
+.st-modal .st-research {margin-block:12px;padding:10px 14px;border-left:3px solid var(--warn);color:var(--warn);background:var(--bg-rail)}
+.st-research code {overflow-wrap:anywhere}
+.st-research+.st-checkbox {font-weight:600}
