@@ -996,6 +996,26 @@ def assert_research_bundle_offline(folder, tmp_path, monkeypatch):
             with pytest.raises(ValueError, match='Remote delivery denied'):
                 module.main([*submit, '--template', receipt['template'], '--inputs', receipt['inputs_json'],
                              '--bundle-dir', str(degraded)])
+            missing_both = tmp_path / (module.__name__ + '_missing_both')
+            shutil.copytree(Path(receipt['upload_dir']), missing_both)
+            for name in ('ntop_mapping.json', 'provenance.json'):
+                (missing_both / name).unlink()
+            inputs_doc = json.loads(Path(receipt['inputs_json']).read_text(encoding='utf-8'))
+            with pytest.raises(ValueError, match='Remote delivery denied: missing bundle metadata'):
+                module.main([*submit, '--template', receipt['template'], '--inputs', receipt['inputs_json'],
+                             '--bundle-dir', str(missing_both)])
+            with pytest.raises(ValueError, match='Remote delivery denied: missing bundle metadata'):
+                module.submit_remote_build(
+                    server, token='tok123456', template=receipt['template'],
+                    inputs_payload=inputs_doc, bundle_dir=missing_both,
+                )
+            same_bytes = module._pack_bundle_with_inputs(missing_both, inputs_doc)
+            with pytest.raises(ValueError, match='Remote delivery denied: missing bundle metadata'):
+                module.remote_submit(
+                    server, template=receipt['template'], template_sha256=receipt['template_sha256'],
+                    request_id='12345678-1234-4123-8123-123456789abc', stage='phase_ntop',
+                    archive=io.BytesIO(same_bytes), token='tok123456',
+                )
             assert calls == []
 
 
@@ -1098,7 +1118,20 @@ def test_adjoint_remote_requires_two_identical_positive_certificates(tmp_path, m
                     request_id='12345678-1234-4123-8123-123456789abc', stage='phase_ntop',
                     archive=good_zip, token='tok123456',
                 )
-        assert posted == [('POST', 'http://127.0.0.1:1/v1/jobs'), ('POST', 'https://127.0.0.1:1/v1/jobs')]
+            custom_dir = tmp_path / (mod.__name__ + '_custom')
+            custom_dir.mkdir()
+            (custom_dir / 'plate.csv').write_text('x,y\n0,1\n', encoding='utf-8')
+            with pytest.raises(RuntimeError, match='stop at transport'):
+                mod.submit_remote_build(
+                    'http://127.0.0.1:1', token='tok123456', template='custom_plate.ntop',
+                    inputs_payload={'inputs': [{'name': 'plate_csv', 'type': 'file_path', 'value': '{{INPUT_DIR}}/plate.csv'}]},
+                    bundle_dir=custom_dir,
+                )
+        assert posted == [
+            ('POST', 'http://127.0.0.1:1/v1/jobs'),
+            ('POST', 'https://127.0.0.1:1/v1/jobs'),
+            ('POST', 'http://127.0.0.1:1/v1/jobs'),
+        ]
 
 
 def test_verify_sealed_v2_bundle_accepts_valid_and_rejects_a06_a07_counterexamples(tmp_path: Path):

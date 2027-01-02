@@ -473,16 +473,23 @@ def test_grid_aliases_must_agree(key, alias):
         cfg.validate()
 
 
-@pytest.mark.parametrize("present", [{"L_cell_mm": 7.25}, {"t_wall_mm": 0.48}, {}])
-def test_legacy_grid_missing_dimension_rejected_at_preflight_and_submit(tmp_path, present):
+@pytest.mark.parametrize("with_2d_vector", [False, True])
+@pytest.mark.parametrize("present", [{"L_cell_mm": 7.25}, {"t_wall_mm": 0.48}, {}, {"L": 7.25, "t_wall_mm": 0.48}])
+def test_legacy_grid_missing_dimension_rejected_at_preflight_and_submit(tmp_path, present, with_2d_vector):
     from .test_jobs import cube
 
+    if not with_2d_vector and len(present) == 2:
+        return
     cfg = cube()
     cell = dict(x0=0., x1=.65, y0=0., y1=.55, **present)
-    cfg["zones"] = dict(enabled=True, axis="grid", grid=dict(cells=[cell]))
+    zones = dict(enabled=True, axis="grid", grid=dict(cells=[cell]))
+    if with_2d_vector:
+        zones["pareto_x_decision"] = [v for pair in zip([5.5] * 18, [0.45] * 18) for v in pair]
+    cfg["zones"] = zones
     with Client(tmp_path / "root") as c:
         c.call("simulate", dict(request_id=uid(), profile="legacy", config=cfg, dry_run=True), rejected="invalid")
         c.call("simulate", dict(request_id=uid(), profile="legacy", config=cfg), rejected="invalid")
+        assert list((c.root / "jobs").glob("*.json")) == []
 
 
 def test_paraview_run_and_closed_destination(tmp_path):

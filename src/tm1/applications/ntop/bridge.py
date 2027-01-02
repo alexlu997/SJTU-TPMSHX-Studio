@@ -2567,6 +2567,56 @@ def _delivery_metadata(paths):
     return metadata
 
 
+_ROUTE2_BUNDLE_FILES = frozenset({
+    'phase_x.csv', 'phase_y.csv', 'phase_z.csv',
+    'grad_phase_x.csv', 'grad_phase_y.csv', 'grad_phase_z.csv',
+    'lfield.csv', 'tfield.csv', 'geometry.csv', 'controls.csv', 'ports.csv',
+    'job_probes.csv', 'ntop_formula_zh.md',
+    'ntop_mapping.json', 'provenance.json',
+})
+_ROUTE2_INPUT_MARKERS = frozenset({
+    'phase_x_csv', 'phase_y_csv', 'phase_z_csv',
+    'grad_phase_x_csv', 'grad_phase_y_csv', 'grad_phase_z_csv',
+    'probe_in_csv', 'probe_out_csv', 'tfield_csv',
+})
+
+
+def _is_route2_submission(
+    template: str,
+    inputs_payload: dict[str, Any],
+    payload: bytes,
+    *,
+    has_bundle_dir: bool,
+) -> bool:
+    names: set[str] = set()
+    if isinstance(inputs_payload, dict) and isinstance(inputs_payload.get('inputs'), list):
+        names = {
+            str(entry.get('name'))
+            for entry in inputs_payload['inputs']
+            if isinstance(entry, dict) and isinstance(entry.get('name'), str)
+        }
+        if (names & _ROUTE2_INPUT_MARKERS) or any(names == expected for expected in _EXACT_INPUTS_BY_STAGE.values()):
+            return True
+    phase_templates = {
+        name.casefold()
+        for (stage, _), name in _STAGE_TEMPLATE_MAP.items()
+        if stage != 'implicit'
+    }
+    if isinstance(template, str) and template.strip().casefold() in phase_templates and (has_bundle_dir or names):
+        return True
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload), 'r') as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                leaf = info.filename.replace('\\', '/').split('/')[-1].casefold()
+                if leaf in _ROUTE2_BUNDLE_FILES:
+                    return True
+    except zipfile.BadZipFile:
+        return True
+    return False
+
+
 def _assert_archive_delivery_eligible(archive) -> None:
     """Verify actual bundle metadata inside a ZIP archive before any remote submit."""
     pos = archive.tell()
@@ -3106,6 +3156,8 @@ def submit_remote_build(
     opts = {'allow_tailscale_http': True} if allow_tailscale_http else {}
     # Single-read verify-and-pack prevents TOCTOU tampering between verification and ZIP creation.
     payload = _pack_bundle_with_inputs(bundle_dir, inputs_payload, upload_manifest=upload_manifest)
+    if _is_route2_submission(template, inputs_payload, payload, has_bundle_dir=bundle_dir is not None):
+        _assert_archive_delivery_eligible(io.BytesIO(payload))
     headers = {
         'Content-Type': 'application/zip',
         'X-TM1-Template': quote(template, safe=''),

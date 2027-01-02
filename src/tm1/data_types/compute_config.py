@@ -252,7 +252,7 @@ class ZoneInputConfig:
             cells.append(cell)
         return cells
 
-    def validate(self) -> 'ZoneInputConfig':
+    def validate(self, *, is_3d: bool | None = None) -> 'ZoneInputConfig':
         if not self.enabled:
             return self
         if self.axis not in ('x', 'y', 'grid', 'continuous'):
@@ -266,6 +266,8 @@ class ZoneInputConfig:
             return self
         if self.axis != 'grid':
             return self
+        if is_3d is True and self.pareto_x_decision is not None:
+            raise ValueError('Zone pareto_x_decision is supported only for 2D grid zones')
         if not isinstance(self.grid, dict) or not self.grid.get('cells'):
             raise ValueError('Enabled grid zones require non-empty grid cells')
         for idx, cell in enumerate(self.grid_cells(), 1):
@@ -277,7 +279,7 @@ class ZoneInputConfig:
                     ok = False
                 if not ok:
                     raise ValueError(f'Zone grid cell {idx}: {axis} coordinates must be finite and satisfy 0 <= start < end <= 1')
-            if self.pareto_x_decision is None:
+            if is_3d is True or self.pareto_x_decision is None:
                 for key, alias in (('L', 'L_cell_mm'), ('t', 't_wall_mm')):
                     val = cell.get(key)
                     if not (_is_finite_real(val) and float(val) > 0):
@@ -547,7 +549,7 @@ def _validate_static_settings(values, is_3d, *, _native_preparation=False, port_
             raise ValueError(f'ComputeConfig.solver.{name}={v!r} must be an integer')
     if flags.fixed_port_x_cells is not None:
         validate_fixed_port_grid(flags.fixed_port_x_cells, nx=solver.Nx, is_3d=is_3d())
-    zones.validate()
+    zones.validate(is_3d=is_3d())
     if zones.enabled and zones.axis in ('x', 'y', 'grid'):
         src = zones.grid if zones.axis == 'grid' else zones.config
         for k, exp in (('tpms_type', ge.tpms), ('k_s', ge.k_s_W_mK)):
