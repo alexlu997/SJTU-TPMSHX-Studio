@@ -653,7 +653,8 @@ MESH = {'geometry.export_lattice_mesh', 'geometry.export_study_mesh', 'result.ex
 FIELDS = {'result.export_field_block', 'result.export_field_group'}
 ARCHIVE = {'history.open', 'history.report_facts', 'history.resume_check', 'history.parameters',
            'history.list', 'history.batch'}
-STUDY_READ = {'study.list', 'study.open', 'study.detail', 'study.report_facts', 'study.report_basis'}
+STUDY_READ = {'study.list', 'study.open', 'study.detail', 'study.open_design', 'study.trace',
+              'study.report_facts', 'study.report_basis'}
 DESIGN_READ = {'study.export_field_block', 'study.export_field_group', 'study.cached_quality', 'study.export_paraview'}
 PARAVIEW = {'result.export_paraview', 'study.export_paraview'}
 
@@ -686,12 +687,11 @@ class Stage:
         self.pins.close()
 
     def write(self, job, result, metrics, expected, *, exchange, cache, stamp, design=None):
-        from hashlib import sha256
         import shutil
 
         from tm1.file_io.result_io import load_result_header
-        from tm1.file_io.vtk_export import write_vtk, ExportError
-        from .study_security import digest
+        from tm1.file_io.vtk_export import ExportError, stream_sha256, write_study_vtr, write_vtk
+        from .study_security import digest, read
         from .surface_mesh import config_lattice, result_lattice
 
         self.check()
@@ -728,14 +728,24 @@ class Stage:
             try:
                 with stream:
                     budget = shutil.disk_usage(tmp.parent).free - (1 << 30)
-                    info = write_vtk(stream, reader, self.options, source, mesh=mesh, cancel=self.check, budget=budget)
+                    if design and self.options['format'] == 'vtr':
+                        official = None
+                        if design['role']:
+                            from tm1.applications.optimization.adjoint_study import REPORT
+
+                            official = read(result.parents[2] / REPORT)['official'][design['role']]
+                        info = write_study_vtr(stream, reader, self.options, design=design, metrics=report,
+                                               official=official, calibration_sha256=source.get('calibration_sha256'),
+                                               cancel=self.check, budget=budget)
+                        if not design['role']:
+                            # Keep the original desktop receipt for pre-adjoint studies.
+                            for key in ('role', 'grid', 'diagnostic_only', 'limitation_zh'):
+                                info.pop(key, None)
+                    else:
+                        info = write_vtk(stream, reader, self.options, source, mesh=mesh, cancel=self.check, budget=budget)
+                        info.update(source_sha256=source['source_sha256'], sha256=stream_sha256(stream, self.check))
                     stream.flush()
                     os.fsync(stream.fileno())
-                    stream.seek(0)
-                    checksum = sha256()
-                    while chunk := stream.read(128 << 10):
-                        self.check()
-                        checksum.update(chunk)
                 self.check()
                 if os.name == 'nt':
                     tmp.rename(self.path)
@@ -746,7 +756,7 @@ class Stage:
                 raise ProtocolError(-32000, 'paraview.' + str(exc), '请核对网格及所选物理场。') from exc
             finally:
                 tmp.unlink(missing_ok=True)
-        return dict(info, request_id=self.request_id, source_sha256=source['source_sha256'], sha256=checksum.hexdigest())
+        return dict(info, request_id=self.request_id)
 
 
 def export_paraview(stage, *, job_snapshot, expected_result_id, result_sha256, metrics_sha256, export, **_):
@@ -805,6 +815,42 @@ def _cancelled():
     return ProtocolError(-32000, 'mesh.cancelled', '晶格预览已取消。')
 
 
+def _study_reader(service, method, request):
+    from .study_protocol import reject
+    from .study_store import StudyRead
+
+    store = service.studies
+    active = store.active
+    if method != 'study.trace' or not active or request.get('job', {}).get('request_id') != active['request_id']:
+        return StudyRead(store)
+    if request['job'] != active:
+        reject('not_found')
+    job = service.store.jobs.get(active['job_id'])
+    if job is None:
+        return StudyRead(store)
+    args = dict(job.record['args'])
+    if not args.get('adjoint_study'):
+        reject('unsupported')
+
+    class LiveTrace(StudyRead):
+        def request(self, rid):
+            # A Windows pin on the mutable request prevents status and control from replacing it.
+            # Use the same immutable acceptance record and digest as the active child.
+            from .history_store import _pin_members, _sha256_file_raw
+            from .study_security import read
+
+            if rid in self.invalid_requests or rid != args['request_id']:
+                reject('evidence_invalid')
+            folder = self.folder(args)
+            with ExitStack() as pins:
+                _pin_members(pins, self.root, self.final, folder, ('accepted.json',))
+                if _sha256_file_raw(folder / 'accepted.json') != args['accepted_sha256']:
+                    reject('evidence_invalid')
+                return read(folder / 'accepted.json')
+
+    return LiveTrace(store)
+
+
 class Reads:
     """The service loop owns admission, snapshots, completion and cancellation."""
 
@@ -858,10 +904,9 @@ class Reads:
 
             read.work = history_read
         elif method in STUDY_READ | DESIGN_READ or method == 'geometry.export_study_mesh':
-            from .study_store import StudyRead
             if not self.hx and method in MESH:
                 raise ProtocolError(-32601, 'protocol.invalid_arguments', '研究晶格需要桌面相位能力。')
-            read.studies = StudyRead(service.studies)
+            read.studies = _study_reader(service, method, params.get('request'))
             if method in STUDY_READ:
                 read.work = partial(service.catalog.handler(method), SimpleNamespace(studies=read.studies), **params)
         if method in FIELDS or method in ('result.export_surface_mesh', 'result.export_paraview'):
@@ -892,7 +937,13 @@ class Reads:
             self._next()
             return
         if method in DESIGN_READ:
-            read.work = partial(service.catalog.handler(method), read.studies, **params, exchange=service.exchange)
+            handler = service.catalog.handler(method)
+
+            def design_read():
+                with service.exchange.study_read(params['request']):
+                    return handler(read.studies, **params, exchange=service.exchange)
+
+            read.work = design_read
         if method not in MESH:
             self._start(self.io, read)
             return
@@ -919,11 +970,15 @@ class Reads:
             handler = service.catalog.handler(method)
 
             def study_mesh():
-                snapshot = read.studies.study_mesh(**params)
-                if read.cancel.cancelled():
-                    raise _cancelled()
-                return handler(service.exchange, service.mesh_cache, snapshot=snapshot, phase=params['phase'],
-                               detail=params['detail'], cancel=read.cancel)
+                studies = read.studies
+                token = params['study_token']
+                resolve = studies.resolve_read_ticket if token in studies.read_tickets else studies.with_resolved_design
+                with service.exchange.study_read(params), resolve(token, params['pick'], params['config_sha256']) as design:
+                    if read.cancel.cancelled():
+                        raise _cancelled()
+                    snapshot = dict(design, quality=studies.quality_for(design))
+                    return handler(service.exchange, service.mesh_cache, snapshot=snapshot, phase=params['phase'],
+                                   detail=params['detail'], cancel=read.cancel)
 
             read.work = study_mesh
         elif method == 'geometry.export_lattice_mesh':
@@ -948,10 +1003,26 @@ class Reads:
         service = self.service
         result = None
         try:
+            success = False
             try:
                 result = future.result()
+                if self.closing or read.cancel is not None and read.cancel.cancelled():
+                    raise _cancelled()
+                if read.method == 'study.open_design':
+                    from datetime import datetime, timezone
+                    from .study_protocol import reject
+                    if read.studies.pending_ticket[1]['expires'] <= datetime.now(timezone.utc):
+                        reject('stale_source')
+                if read.method in MESH and read.view and read.view[0] and result.get('resource_id') is None:
+                    # The desktop transport accepts handles only on a successful mesh response.
+                    raise ProtocolError(-32000, 'mesh.empty_phase', '所选相为空。')
+                # Do not issue a ticket or evict a live selection if the reply cannot be encoded.
+                frame = encode(dict(jsonrpc='2.0', id=read.identifier, result=result))
+                if read.method in DESIGN_READ and len(frame) > 2 << 20:
+                    from .study_protocol import reject
+                    reject("capacity")
+                success = True
             finally:
-                success = not self.closing and not future.cancelled() and future.exception() is None
                 if read.history:
                     read.history.finish(service.history, success)
                 if read.authorization is not None:
@@ -963,15 +1034,6 @@ class Reads:
                         raise ProtocolError(-32000, 'history.conflict', 'The archive authorization changed.')
                 if read.studies and not self.closing:
                     read.studies.finish(service.studies, mesh=read.method in MESH | DESIGN_READ, success=success)
-            if self.closing or read.cancel is not None and read.cancel.cancelled():
-                raise _cancelled()
-            if read.method in MESH and read.view and read.view[0] and result.get('resource_id') is None:
-                # The desktop transport accepts handles only on a successful mesh response.
-                raise ProtocolError(-32000, 'mesh.empty_phase', '所选相为空。')
-            frame = encode(dict(jsonrpc='2.0', id=read.identifier, result=result))
-            if read.method in DESIGN_READ and len(frame) > 2 << 20:
-                from .study_protocol import reject
-                reject("capacity")
             if read.method in PARAVIEW:
                 self.stage.ready = True
         except Exception as error:
@@ -984,10 +1046,7 @@ class Reads:
                     pass  # Keep the registration so the owner can retry release.
             desc = result.get('descriptor', result) if isinstance(result, dict) else None
             if isinstance(desc, dict) and isinstance(desc.get('resource_id'), str):
-                try:
-                    service.exchange.release(desc['resource_id'])
-                except ProtocolError:
-                    pass  # The exchange retains the reservation and retries on the next allocation.
+                service.exchange.discard(desc['resource_id'])
             if self.closing:
                 return
             failure = _cancelled() if read.cancel is not None and read.cancel.cancelled() else error

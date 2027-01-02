@@ -34,6 +34,13 @@ _HEX32_RE = re.compile(r'^[0-9a-f]{32}$')
 _ENV_ROOT = 'TM1_FIELD_EXCHANGE_ROOT'
 
 
+def study_evidence(selection, result_id):
+    """Bind the cache to the committed row and selection, independent of the token."""
+    from .study_security import digest
+
+    return digest(selection['pick']), selection['config_sha256'], result_id
+
+
 def write_array(stream, arr: np.ndarray) -> int:
     """Write a little-endian array in C order. Reject short writes."""
     if not arr.nbytes:
@@ -64,7 +71,8 @@ class FieldExchange:
         self._reserved_bytes = 0
         self._closed = False
         self._blocks: dict[str, _BlockEntry] = {}
-        self._header_cache: OrderedDict[str, ResultFieldIndex] = OrderedDict()
+        self._header_cache: OrderedDict[tuple, ResultFieldIndex] = OrderedDict()
+        self._read = threading.local()
         self.session_token: str | None = None
         self.session_dir: Path | None = None
         self._lock_cm = None
@@ -83,6 +91,18 @@ class FieldExchange:
     @property
     def enabled(self) -> bool:
         return self.session_dir is not None and self.session_token is not None
+
+    @contextmanager
+    def study_read(self, request):
+        """Roll back only this read if the pinned archive or ticket fails its exit checks."""
+        with ExitStack() as rollback:
+            self._read.evidence = study_evidence(request, request.get('expected_result_id'))
+            self._read.rollback = rollback
+            try:
+                yield
+                rollback.pop_all()
+            finally:
+                del self._read.rollback, self._read.evidence
 
     def _reserve(self, nbytes: int, *, block_cap_bytes: int | None = None, oversize_code: str = 'block.too_large') -> Path:
         effective_cap = self.cap_bytes if block_cap_bytes is None else min(self.cap_bytes, int(block_cap_bytes))
@@ -182,6 +202,9 @@ class FieldExchange:
                     paths=[final_path], byte_length=total_bytes, job_id=job_id, result_id=result_id,
                 )
             reserved = False
+            rollback = getattr(self._read, 'rollback', None)
+            if rollback is not None:
+                rollback.callback(self.discard, resource_id)
             return resource_id
         finally:
             if reserved:
@@ -242,19 +265,20 @@ class FieldExchange:
         return not remaining
 
     def _lookup_cached_index(self, desc_sha256: str) -> ResultFieldIndex | None:
+        key = getattr(self._read, 'evidence', None), desc_sha256
         with self._lock:
             if self._closed:
                 return None
-            hit = self._header_cache.get(desc_sha256)
+            hit = self._header_cache.get(key)
             if hit is not None:
-                self._header_cache.move_to_end(desc_sha256)
+                self._header_cache.move_to_end(key)
             return hit
 
     def _put_cached_index(self, index: ResultFieldIndex) -> None:
         with self._lock:
             if self._closed or self.session_dir is None:
                 return
-            key = index.descriptor_sha256
+            key = getattr(self._read, 'evidence', None), index.descriptor_sha256
             self._header_cache[key] = index
             self._header_cache.move_to_end(key)
             while len(self._header_cache) > _HEADER_CACHE_MAX:
@@ -512,6 +536,8 @@ class FieldExchange:
 
     def verified_group(self, job_id, result_path, metrics_path, expected_result_id, group):
         """Use the caller's verified, pinned output pair."""
+        if group not in FIELD_GROUPS:
+            raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Invalid field group.', path='params.group')
         metrics = self._load_metrics(job_id, metrics_path)
         with self.open_fields(result_path, job_id) as reader:
             header = reader.header
@@ -655,6 +681,13 @@ class FieldExchange:
         if not isinstance(resource_id, str) or not _HEX32_RE.match(resource_id):
             raise ProtocolError(-32602, 'protocol.invalid_arguments', 'params.resource_id: expected 32 lowercase hex digits', path='params.resource_id')
         return {'released': self._unlink(resource_id, retry=False)}
+
+    def discard(self, resource_id: str) -> None:
+        """Keep a failed unlink charged for retry. Preserve the original read error."""
+        try:
+            self.release(resource_id)
+        except ProtocolError:
+            pass
 
     def close(self) -> None:
         with self._lock:

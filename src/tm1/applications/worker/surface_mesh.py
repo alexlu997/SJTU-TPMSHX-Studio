@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 
 from tm1.applications.protocol.framing import ProtocolError
-from tm1.applications.worker.field_exchange import SURFACE_MESH_CAP_BYTES
+from tm1.applications.worker.field_exchange import SURFACE_MESH_CAP_BYTES, study_evidence
 from tm1.applications.worker.history_store import open_verified_archive_outputs
 from tm1.data_types.compute_config import ComputeConfig, _decode_canonical_settings
 from tm1.data_types.numeric_inputs import non_boolean_float
@@ -177,7 +177,7 @@ def _extract_cached(
     phase: str,
     detail: str,
     centers_m: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
-    phase_plan=None, cancel=None, use_phase=False,
+    phase_plan=None, cancel=None, use_phase=False, evidence=None,
 ) -> LatticeMesh:
     cell_arr = np.asarray(L_mm, dtype=np.float64)
     if cell_arr.size == 0 or not np.isfinite(cell_arr).all() or float(cell_arr.min()) <= 0.0:
@@ -216,6 +216,7 @@ def _extract_cached(
         )
 
     geometry = (
+        evidence,
         topology,
         _array_digest(L_mm),
         phase_plan.phase_plan_sha256 if phase_plan else None,
@@ -365,6 +366,7 @@ def config_lattice(cache, config, phase, detail, *, hx=False, study=None, cancel
         cache,
         topology=geom.tpms,
         phase_plan=plan, cancel=cancel,
+        evidence=study_evidence(study, study['study_result_id']) if study else None,
         domain_m=domain_m,
         L_mm=L_mm,
         t_mm=t_mm,
@@ -383,7 +385,9 @@ def export_lattice_mesh(exchange, cache: GeometryCache | None, *, config: Any, p
     if exchange is None or not exchange.enabled:
         raise ProtocolError(-32000, 'block.unavailable', 'Field exchange session is not enabled.')
     mesh, topology, delta = config_lattice(cache, config, phase, detail, hx=hx, study=study, cancel=cancel)
-    resource_id, byte_length = _publish_mesh_bytes(exchange, mesh, scalars=None)
+    resource_id, byte_length = _publish_mesh_bytes(
+        exchange, mesh, scalars=None, result_id=study['study_result_id'] if study else '',
+    )
     if cache is not None:
         cache.activate(mesh)
     desc = _build_descriptor(

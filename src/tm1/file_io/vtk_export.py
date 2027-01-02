@@ -155,7 +155,7 @@ def _triangles(mesh):
         yield ids
 
 
-def _provenance(source, reader, edges, fields, mesh, options):
+def _provenance(source, reader, edges, fields, mesh, options, study):
     # Never serialize arbitrary metadata, input settings, paths or free-form messages.
     info = {"schema": "tm1.paraview/1", "version": __version__, "result_id": str(reader.header.result_id),
             "source": source["source"], "dimension": len(edges), "length_unit": "m",
@@ -179,6 +179,8 @@ def _provenance(source, reader, edges, fields, mesh, options):
         info["converged"] = source["converged"]
     if source.get("eligibility") in ("accepted", "rejected", "unknown", "eligible", "ineligible"):
         info["eligibility"] = source["eligibility"]
+    if study is not None:
+        info.update(study)
     if len(edges) == 2:
         info["velocity_z"] = "zero_2d"
         info["speed"] = "hypot_uc_vc"
@@ -191,6 +193,91 @@ def _provenance(source, reader, edges, fields, mesh, options):
 
 def write_vtk(stream, reader, options, source, *, mesh=None, cancel=lambda: None, budget=MAX_BYTES):
     """Write one validated field result. Return the public array inventory."""
+    return _write_vtk(stream, reader, options, source, mesh, cancel, budget, None)
+
+
+def stream_sha256(stream, cancel):
+    """Hash the final XML and appended data after the writer patches the offsets."""
+    stream.seek(0)
+    checksum = sha256()
+    while chunk := stream.read(128 << 10):
+        cancel()
+        checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def _digest(value):
+    return sha256(json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+                             sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _check_official(design, official, gate, shape):
+    from tm1.data_types.portable_data import mutable_data
+
+    pick, role, stamp = design["pick"], design.get("role"), design["verified"]
+    cert = design.get("certification") or {}
+    key = pick["key"]
+    if (not isinstance(official, dict) or (role, key["index"]) not in (("baseline", 0), ("candidate", 1))
+            or (pick["condition_id"], pick["grid"], pick["variant"]) != ("base", "coarse", "field")
+            or cert.get("states", {}).get("recompute") != "passed" or stamp.get("converged") is not True
+            or cert.get("evidence_sha256", {}).get(role) != key["row_sha256"]
+            or cert.get("design_by_role", {}).get(role) != mutable_data(gate)):
+        raise ExportError("invalid_source")
+    expected = dict(source="official", role=role, index=key["index"], case_id=stamp["case_id"],
+                    result_id=stamp["result_id"], actual_grid=shape, config_sha256=design["config_sha256"],
+                    row_sha256=key["row_sha256"])
+    if (any(official.get(k) != v for k, v in expected.items())
+            or any(official.get("source_hashes", {}).get(k) != stamp[k] for k in ("result_sha256", "metrics_sha256"))
+            or _digest({k: v for k, v in official.items() if k != "row_sha256"}) != key["row_sha256"]):
+        raise ExportError("invalid_source")
+
+
+def write_study_vtr(stream, reader, options, *, design, metrics, official=None, calibration_sha256=None,
+                    cancel=lambda: None, budget=MAX_BYTES):
+    """Write a verified Study selection to an empty, readable stage.
+
+    The caller authorizes the save and pins the verified result and metrics.
+    For adjoint results, supply the official row from the checked Study report.
+    """
+    from tm1.data_types.performance_result import PerformanceResult
+    from tm1.file_io.result_io import ResultFieldReader
+
+    if (not isinstance(reader, ResultFieldReader) or not isinstance(metrics, PerformanceResult)
+            or not isinstance(design, dict) or not isinstance(design.get("verified"), dict)
+            or design["verified"].get("integrity") != "result_verified"):
+        raise ExportError("invalid_source")
+    if options.get("format") != "vtr" or stream.tell() or stream.seek(0, 2):
+        raise ExportError("invalid_options")
+    stamp = design["verified"]
+    result_id = reader.header.result_id
+    pick = design["pick"]
+    key = pick["key"]
+    gate = metrics.qualification.get("design", {})
+    role = "design" if design.get("role") is None else design["role"]
+    if (stamp.get("result_id") != result_id or design.get("study_result_id") != result_id
+            or metrics.source_result_id != result_id
+            or pick["grid"] == "screening" or type(key["index"]) is not int or key["index"] < 0):
+        raise ExportError("invalid_source")
+    grid = reader.header.grid
+    shape = [len(grid["d" + axis]) for axis in grid["axis_order"]]
+    diagnostic = gate.get("eligible") is not True
+    if role != "design" or official is not None or design.get("certification") is not None:
+        _check_official(design, official, gate, shape)
+        diagnostic |= design["certification"]["design"].get("eligible") is not True
+    study = dict(role=role, grid=shape, diagnostic_only=diagnostic)
+    if diagnostic:
+        study["limitation_zh"] = "设计资格未通过或未核实。仅限诊断，禁止用于设计放行或制造。"
+    source = dict(source="study", result_sha256=stamp["result_sha256"], metrics_sha256=stamp["metrics_sha256"],
+                  converged=stamp["converged"], eligibility=gate.get("status", "unknown"),
+                  pick_sha256=_digest(pick), config_sha256=design["config_sha256"])
+    if calibration_sha256 is not None:
+        source["calibration_sha256"] = calibration_sha256
+    source["source_sha256"] = _digest(dict(source, **study))
+    info = _write_vtk(stream, reader, options, source, None, cancel, budget, study)
+    return dict(info, **study, source_sha256=source["source_sha256"], sha256=stream_sha256(stream, cancel))
+
+
+def _write_vtk(stream, reader, options, source, mesh, cancel, budget, study):
     fmt = options["format"]
     compression = options.get("compression", "none")
     surface = fmt == "vtu"
@@ -256,7 +343,7 @@ def write_vtk(stream, reader, options, source, *, mesh=None, cancel=lambda: None
         inventory.append(dict(name=name, components=components, tuples=count, unit=unit))
         chunks = (_samples(reader, name, unit, centers, mesh) if surface else _volume(reader, name, unit, dim))
         data.append(_Array(name, "Float64", count, components, chunks))
-    raw = _provenance(source, reader, edges, inventory, mesh, options)
+    raw = _provenance(source, reader, edges, inventory, mesh, options, study)
     meta = _Array("tm1_json", "UInt8", len(raw), 1, (raw,))
     arrays = [meta, *(a for group in pieces.values() for a in group)]
     compressed = compression == "zlib"

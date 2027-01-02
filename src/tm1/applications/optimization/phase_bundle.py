@@ -81,6 +81,9 @@ class PhaseReceipt(TypedDict):
     plan_sha256: str
     files: list[FileRecord]
     provenance_sha256: str
+    watermark: NotRequired[Literal["research_unqualified"]]
+    design: NotRequired[dict]
+    disclaimer_zh: NotRequired[str]
 
 
 class ResultArchive(TypedDict):
@@ -970,6 +973,57 @@ def _seal(obj, cancel):
             obj.preview["implicit"]["reasons_zh"].append(obj.preview["reason_zh"])
 
 
+def _validate_adjoint_handoff(plan):
+    """Keep the preview, both sealed documents and both original decisions consistent."""
+    docs = plan.preview, plan.mapping, plan.provenance
+    if plan.provenance.get("source_format") != "optimization_adjoint_v1":
+        if any("watermark" in doc or "certification" in doc for doc in docs):
+            reject("evidence_invalid")
+        return
+    cert = plan.mapping.get("certification")
+    if not isinstance(cert, dict) or not isinstance(cert.get("design_by_role"), dict):
+        reject("evidence_invalid")
+    source = plan.mapping["source"]
+    if (source != plan.provenance.get("source") or source.get("role") != "candidate"
+            or source.get("integrity") != "result_verified" or source.get("converged") is not True
+            or cert.get("evidence_sha256", {}).get("candidate") != plan.provenance.get("row_sha256")
+            or any(source.get(k) != plan.provenance.get(k) for k in ("config_sha256", "result_sha256", "metrics_sha256"))):
+        reject("evidence_invalid")
+    reasons = []
+    for role in ("baseline", "candidate"):
+        gate = cert["design_by_role"].get(role)
+        if not isinstance(gate, dict):
+            reject("evidence_invalid")
+        why = gate.get("reasons")
+        if gate.get("eligible") is True and gate.get("status") == "eligible" and why == []:
+            continue
+        if (gate.get("eligible") is not False or gate.get("status") != "rejected" or not isinstance(why, list)
+                or not why or not all(isinstance(s, str) and s.strip() for s in why)):
+            reject("evidence_invalid")
+        reasons.extend(why)
+    status = "rejected" if reasons else "eligible"
+    handoff = "research_only" if reasons else "ready"
+    design = dict(status=status, eligible=not reasons, reasons=list(dict.fromkeys(reasons)))
+    states = dict(recompute="passed", comparison="improved", physical="passed", design=status,
+                  qc="warn" if plan.mapping["qc"]["warnings"] else "pass", handoff=handoff)
+    watermark = "research_unqualified" if reasons else None
+    terms = dict(states=states, design=design, watermark=watermark)
+    if (cert.get("calibration_verified") is not True or cert.get("handoff_if_qc_passes") != handoff
+            or any(compact(cert.get(k)) != compact(v) for k, v in terms.items())):
+        reject("evidence_invalid")
+    terms["certification"] = cert
+    if reasons:
+        note = plan.mapping.get("disclaimer_zh")
+        if not isinstance(note, str) or not note.strip():
+            reject("evidence_invalid")
+        terms["disclaimer_zh"] = note
+    if any(k not in doc or compact(doc[k]) != compact(value) for doc in docs for k, value in terms.items()):
+        reject("evidence_invalid")
+    expected = digest([watermark, "phase_v2", plan.preview["plan_sha256"]]) if reasons else None
+    if plan.preview.get("research_acknowledgment_sha256") != expected:
+        reject("stale_source")
+
+
 def _validate_seal(obj):
     if obj.phase is None or obj.mapping["source"].get("source_kind") == "config":
         reject("evidence_invalid")
@@ -997,6 +1051,7 @@ def _validate_seal(obj):
         or obj.preview["estimated_bytes"] > PACKAGE_LIMIT
     ):
         reject("evidence_invalid")
+    _validate_adjoint_handoff(obj)
     verify_ports(m["ports"], m["domain_mm"])
 
 
@@ -1089,6 +1144,10 @@ def write_phase_bundle(
             (stage / name).write_bytes(content)
         files = verify_phase_bundle(stage, plan=plan, expected_created_utc=created, cancel=cancel)
         _check_cancel(cancel)
-    return dict(
+    receipt: PhaseReceipt = dict(
         plan_sha256=plan.preview["plan_sha256"], files=files, provenance_sha256=files[-1]["sha256"]
     )
+    if plan.mapping.get("watermark") == "research_unqualified":
+        receipt.update(watermark="research_unqualified", design=deepcopy(plan.mapping["design"]),
+                       disclaimer_zh=plan.mapping["disclaimer_zh"])
+    return receipt
