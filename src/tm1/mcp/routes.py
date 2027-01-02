@@ -1,10 +1,13 @@
-"""Run the four isolated Worker routes. Only the MCP host constructs these arguments."""
+"""Run isolated jobs. Only the MCP host constructs these arguments."""
 
+from contextlib import ExitStack
+import os
 from pathlib import Path
 
-from tm1.applications.worker.study_security import digest, file_info, read
+from tm1.applications.worker.study_security import digest, file_info, private_folder, read
 from tm1.applications.worker.job_store import failed
 
+from .protocol import Rejected
 from .workspace import atomic
 
 
@@ -113,16 +116,25 @@ def continuous_fine(args, context):
         return failed("failed", "invalid", "Cannot recompute the selected design.")
 
 
-def parametric_design(folder, original, design, current):
-    from tm1.applications.worker.study_api import resolve_design
-
-    pick = dict(
+def selection(design):
+    return dict(
         key=dict(index=design["index"], row_sha256=design["row_sha256"]),
         condition_id=design["condition_id"],
         grid=design["grid"],
         variant=design["variant"],
     )
-    return resolve_design(folder, original, pick, current)
+
+
+def resolve_selection(folder, original, design, current):
+    from tm1.applications.worker.study_api import resolve_design
+
+    return resolve_design(folder, original, selection(design), current)
+
+
+def adjoint_task(original):
+    """Use the same canonical task as the standalone Study executor."""
+    task = {k: v for k, v in original.items() if k not in ("config", "profile")}
+    return dict(task, base=dict(config=original["config"], revision=0))
 
 
 def phase_design(folder, original, design, report):
@@ -131,6 +143,9 @@ def phase_design(folder, original, design, report):
     from tm1.applications.optimization.study_view import batch_conditions
 
     index = design["index"]
+    if original["kind"] == "adjoint":
+        config, artifact, _ = resolve_selection(folder, adjoint_task(original), design, None)
+        return config, artifact
     row = report["history"][index]
     if digest(row) != design["row_sha256"] or index not in report["pareto_indices"]:
         raise ValueError
@@ -142,7 +157,7 @@ def phase_design(folder, original, design, report):
         if artifact is None:
             raise ValueError("Missing design condition")
     else:
-        config, artifact, _ = parametric_design(folder, original, design, original["config"])
+        config, artifact, _ = resolve_selection(folder, original, design, original["config"])
     return config, artifact
 
 
@@ -178,6 +193,30 @@ def _source(args):
         metrics_sha256=file_info(run / "metrics.json")["sha256"],
     )
     return dict(config=config, source_kind=kind, source_hashes=hashes, accepted=accepted, report=report)
+
+
+def _artifact(inputs):
+    archive = inputs["accepted"]["archive"]
+    return tuple(archive[k] for k in ("case_dir", "directory", "case_id", "result_id"))
+
+
+def _adjoint_phase(args, inputs, cancel):
+    from tm1.applications.optimization.adjoint_study import INPUT, phase_plan
+    from tm1.applications.worker.study_protocol import validate_adjoint_export
+
+    folder = Path(args["source_dir"])
+    pick = selection(args["design"])
+    pick["key"]["ref"] = args["study_ref"]
+    task = dict(source=dict(kind="candidate", pick=pick), sample=args["sample"])
+    plan = phase_plan(inputs["config"], task, read(folder / INPUT), folder, _artifact(inputs), cancel)
+    if args.get("op") == "write":
+        consent = args["consent"]
+        validate_adjoint_export(consent, dict(plan.preview, preview_token=consent["preview_token"]))
+        from datetime import datetime, timezone
+
+        if datetime.now(timezone.utc) >= datetime.fromisoformat(args["expires_utc"]):
+            raise Rejected("stale_source")
+    return plan
 
 
 def _bundle(args, context):
@@ -217,7 +256,11 @@ def _bundle(args, context):
             summary.update(export_standalone_csv_bundle(inputs["report"], index, dest, counts))
         return summary
 
-    plan = core.build_standalone_phase_plan(**inputs, sample=sample, cancel=context.phase_cancel, workers=1)
+    adjoint = args.get("original", {}).get("kind") == "adjoint"
+    if adjoint:
+        plan = _adjoint_phase(args, inputs, context.phase_cancel)
+    else:
+        plan = core.build_standalone_phase_plan(**inputs, sample=sample, cancel=context.phase_cancel, workers=1)
     pre = plan.preview
     qc = pre["qc"]
     summary = {
@@ -245,6 +288,12 @@ def _bundle(args, context):
     )
     if summary["include_implicit"]:
         summary["implicit_check"] = pre["implicit"]
+    if adjoint:
+        for key in ("states", "design", "watermark", "disclaimer_zh", "research_acknowledgment_sha256", "reason_zh"):
+            if key in pre:
+                summary[key] = pre[key]
+        summary["design_by_role"] = pre["certification"]["design_by_role"]
+        summary["result_id"] = pre["stamp"]["result_id"]
     if write:
         if not pre["export_allowed"] or args.get("plan_sha256") != pre["plan_sha256"]:
             raise core.BundleError("stale_source")
@@ -265,3 +314,161 @@ def lattice_qc(args, context):
 
 def phase_bundle(args, context):
     return _execute(args, context, _bundle)
+
+
+def export_paraview(args, context):
+    """Stream a verified official result to one exclusive workspace file."""
+    from tm1.applications.optimization import phase_bundle as core
+    from tm1.applications.worker.field_exchange import FieldExchange
+    from tm1.file_io.metrics_io import load_metrics
+    from tm1.file_io.result_io import open_result_fields
+    from tm1.file_io.vtk_export import write_study_vtr
+
+    inputs = _source(args)
+    cfg = inputs["config"]
+    artifact = _artifact(inputs)
+    _, run, _, result_id = artifact
+    stamp = core.verify_result(cfg, core.field(cfg), artifact)
+    if any(stamp[k] != inputs["source_hashes"][k] for k in ("metrics_sha256", "result_sha256")):
+        raise Rejected("evidence_invalid")
+    selected = args.get("design")
+    official = None
+    if selected and args["original"]["kind"] == "adjoint":
+        from tm1.applications.optimization.adjoint_study import ROLES
+
+        pick = selection(selected)
+        official = inputs["report"]["official"][ROLES[selected["index"]]]
+    elif selected:
+        pick = dict(key=dict(index=selected["index"], row_sha256=selected["row_sha256"]),
+                    condition_id=selected.get("condition_id", inputs["report"]["conditions"][0]["condition_id"]),
+                    grid=selected.get("grid", "coarse"), variant=selected["variant"])
+    else:
+        pick = dict(key=dict(index=0), grid="run")
+    pick["key"]["output_sha256"] = args["output_sha256"]
+    design = dict(verified=stamp, study_result_id=result_id, config_sha256=digest(cfg), pick=pick)
+    if official:
+        design.update(role=official["role"], certification=inputs["report"]["certification"])
+    check = context.control.check_cancelled
+    options = args["options"]
+    metrics = load_metrics(run / "metrics.json")
+    dest = Path(args["output_dir"])
+    target = dest / "result.vtr"
+    stage = dest / ".result.vtr.part"
+    with ExitStack() as stack:
+        private_folder(stack, dest.parent.parent, dest)
+        with open_result_fields(run / "results.h5", include_model_parameters=False) as reader:
+            if len(reader.header.grid["axis_order"]) == 3:
+                for side in "AB":
+                    FieldExchange.validate_speed(reader, result_id, side, check)
+            calibration = (official or reader.header.metadata).get("calibration_evidence")
+            with stage.open("x+b") as stream:
+                stack.callback(stage.unlink, missing_ok=True)
+                info = write_study_vtr(
+                    stream, reader, options, design=design, metrics=metrics, official=official,
+                    calibration_sha256=calibration["overall"]["evidence_sha256"] if calibration else None,
+                    cancel=check, budget=args["budget_bytes"],
+                )
+                stream.flush()
+                os.fsync(stream.fileno())
+        check()
+        if os.name == "nt":
+            stage.rename(target)
+        else:
+            os.link(stage, target)
+    return dict(info, filename=target.name, artifact_id=dest.name, limitation_zh=info.get("limitation_zh"))
+
+
+def _local_job(request, reader, send):
+    """Keep Study control and consent out of the generic job.submit channel."""
+    from threading import Event, Lock, Thread
+    from tm1.applications.optimization import optimization_job
+    from tm1.applications.worker.job_child import RouteContext
+    from tm1.file_io.output_lock import hold_lock
+    from tm1.physical_models.tpms_phase import cancel_flag
+    from tm1.run_control.module_ports import RunControl
+
+    cancel, pause, lock = Event(), Event(), Lock()
+    phase = cancel_flag()
+    token, interrupt_trial = None, False
+
+    def register(value, *, trial=False):
+        nonlocal token, interrupt_trial
+        with lock:
+            token, interrupt_trial = value, trial
+            if token and (cancel.is_set() or trial and pause.is_set()):
+                token.cancel()
+
+    def control():
+        while True:
+            action = reader.read(1)
+            with lock:
+                if action == b"p":
+                    pause.set()
+                    if interrupt_trial and token:
+                        token.cancel()
+                else:
+                    cancel.set()
+                    if token:
+                        token.cancel()
+                    phase.cancel()
+                    return
+
+    def emit(kind, data):
+        if kind == "update":
+            send(dict(update=data))
+
+    Thread(target=control, daemon=True).start()
+    args, route = request["args"], request["route"]
+    run = RunControl(cpu_threads=request["threads"], cancel_check=cancel.is_set)
+    with ExitStack() as stack:
+        if route in ("optimization.study", "optimization.resume"):
+            out = Path(args["output_dir"])
+            stack.enter_context(hold_lock(out.parent.parent / "tmp" / (out.name + ".lock")))
+        ctx = RouteContext(run, pause.is_set, emit, stack, phase_cancel=phase, set_design_cancel=register)
+        try:
+            if route == "optimization.study":
+                result = optimization_job.study(args, ctx)
+            elif route == "optimization.resume":
+                result = optimization_job.resume(args, ctx)
+            else:
+                handler = {"geometry.lattice_qc": _bundle, "geometry.phase_bundle": _bundle,
+                           "result.paraview": export_paraview}[route]
+                result = dict(state="completed", summary=handler(args, ctx))
+        except Exception:
+            if not cancel.is_set():
+                raise
+        if cancel.is_set():
+            return dict(state="cancelled")
+        return dict(state=result["state"], summary=result["summary"])
+
+
+def _main():
+    import json
+    from .protocol import encode
+    from .stdio_guard import private_pipes, write_all
+
+    reader, writer = private_pipes()
+
+    def send(data):
+        write_all(writer, encode(data) + b"\n")
+
+    try:
+        send(dict(pid=os.getpid()))
+        size = int.from_bytes(reader.read(4))
+        if not 0 < size <= 4 << 20:
+            return
+        data = bytearray()
+        while len(data) < size:
+            block = reader.read(size - len(data))
+            if not block:
+                return
+            data.extend(block)
+        result = _local_job(json.loads(data), reader, send)
+    except Exception as exc:
+        code = getattr(exc, "code", None) or getattr(exc, "data", {}).get("code", "compute_failed")
+        result = dict(state="failed", error=dict(code=code.removeprefix("study.")))
+    send(result)
+
+
+if __name__ == "__main__":
+    _main()

@@ -32,7 +32,8 @@ def test_handshake_versions_and_resources(tmp_path, version):
         c.request("bad", error=-32601)
         c.request("initialize", error=-32600)
         listing = c.request("tools/list")["tools"]
-        assert len(listing) == 14 and not any(t["name"].startswith("tm1_ntop_") for t in listing)
+        assert len(listing) == 15 and not any(t["name"].startswith("tm1_ntop_") for t in listing)
+        assert "tm1_export_paraview" in {t["name"] for t in listing}
         status = next(t for t in listing if t["name"] == "tm1_job_status")
         usage = status["inputSchema"]["properties"]["after_seq"]["description"]
         assert "events" in usage and "cursor" in usage
@@ -222,7 +223,7 @@ def test_all_input_objects_are_closed():
                 check(v)
 
     definitions = catalog("local")
-    assert len(definitions) == 17
+    assert len(definitions) == 18
     check(list(definitions.values()))
     assert "token" not in str(definitions).lower()
 

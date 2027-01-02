@@ -27,7 +27,7 @@ from .protocol import Rejected, encode
 from .schemas import LIMITS
 
 INSTALL = Path(__file__).resolve().parents[3]
-DIRECTORIES = ("jobs", "runs", "studies", "bundles", "ntop", "tmp")
+DIRECTORIES = ("jobs", "runs", "studies", "bundles", "ntop", "tmp", "exports")
 ACTIVE = {"accepted", "running", "pause_requested", "cancel_requested"}
 
 
@@ -145,6 +145,7 @@ def _manifest(files):
             "optimization.json": "study",
             "case.yaml": "case",
             "provenance.json": "provenance",
+            "result.vtr": "paraview",
         }.get(name, "member")
 
     return sorted(
@@ -272,9 +273,35 @@ class Workspace:
             return
         pending = job["kind"] == "tm1_ntop_build" and self.intent(job).is_file()
         state = "pending_remote" if pending else "interrupted"
+        if job.get("frozen_sha256") and job["state"] != "cancel_requested":
+            job["recover_prefix"] = True
         if pending:
             job["summary"] = dict(recovery_id=job["request_id"], delivery_state="unverified")
         self.change(job, state, error=dict(code=state))
+
+    def recover_adjoint(self, job):
+        """Seal only the last committed prefix after loss of the MCP host or child."""
+        from tm1.applications.optimization import adjoint_study as study
+        from tm1.applications.optimization.adjoint_design import _reclaim_abandoned_stages
+        from tm1.applications.worker.study_security import publish_document
+        from .routes import adjoint_task
+
+        out = self.folder(job)
+        with hold_lock(self.root / "tmp" / (job["job_id"] + ".lock")):
+            _reclaim_abandoned_stages(out)
+            with pinned_tree(self.root, out):
+                frozen = read(out / study.INPUT)
+                if (digest(frozen) != job["frozen_sha256"]
+                        or frozen["original"] != adjoint_task(job["original"])):
+                    raise Rejected("evidence_invalid")
+                report = study._report(out, frozen, state="paused", termination="paused", reason="interrupted")
+            seq = len(report["history"]) + 1
+            for path in (out / "official", out / "trace" / f"step_{seq:04d}.json",
+                         out / "trace" / f"checkpoint_{seq:04d}.json"):
+                if path.exists():
+                    path.rename(self.root / "tmp" / f"uncommitted-{uuid4()}")
+            publish_document(out / study.REPORT, report, staging=out.parent)
+            self.capacity(job=job)
 
     def delivery(self, job):
         from tm1.applications.ntop import build
@@ -370,6 +397,18 @@ class Workspace:
             job["output_sha256"] = digest(manifest)
             job["manifest"] = manifest
             return dict(job_id=job["job_id"], output_sha256=job["output_sha256"])
+
+    def freeze_vtr(self, job, summary):
+        frozen = job.copy()
+        self.freeze(frozen)
+        if (
+            frozen["manifest"] != [dict(role="paraview", name="result.vtr", bytes=summary["bytes"], sha256=summary["sha256"])]
+            or summary["filename"] != "result.vtr"
+            or summary["artifact_id"] != job["job_id"]
+            or summary["result_id"] != job["result_id"]
+        ):
+            raise Rejected("evidence_invalid")
+        job.update(manifest=frozen["manifest"], output_sha256=frozen["output_sha256"])
 
     @contextmanager
     def source(self, ref, area, states=("completed",)):

@@ -122,7 +122,13 @@ DESIGN = obj(
         description="参数化粗网格默认优先取整，有原始证据时可选 raw。精网格仅支持 rounded。连续场仅支持 field。",
     ),
 )
-SOURCE = dict(oneOf=[obj({k: v}) for k, v in dict(run=REF, design=DESIGN, config=C).items()])
+ARCHIVE = dict(oneOf=[obj(dict(run=REF)), obj(dict(design=DESIGN))])
+SOURCE = dict(oneOf=[*ARCHIVE["oneOf"], obj(dict(config=C))])
+VTR = obj(
+    format=enum("vtr"),
+    compression=enum("none", "zlib"),
+    fields=array(study("VolumeField"), 1, len(SCHEMA["VolumeField"].split("|"))),
+)
 PHASE = study(dict(SCHEMA["Sample"]["@route?"]["phase_v2"], route="=phase_v2"))
 CSV = obj(dict(counts=array(integer(2), 2, 3)), sampling=enum("boundaries"))
 SAMPLE = dict(oneOf=[PHASE, CSV])
@@ -153,9 +159,10 @@ LIMITS = dict(
 )
 RECEIPT = "job_id request_id state last_seq supported_actions deadline_utc"
 AFTER_SEQ_USAGE = "after_seq 仅用于 events（默认分区）。其他分区请使用 cursor 翻页。"
-DRY = "admissible normalized_sha256 cells solves cell_solves estimated_peak_bytes requires limits approval_sha256"
+DRY = ("admissible normalized_sha256 cells solves cell_solves estimated_peak_bytes requires limits approval_sha256"
+       " solves_bound cell_solves_bound grid")
 PUBLIC_FIELDS = {
-    "capabilities": "server_version protocol engine_version native profiles bo ntop_mode schemas limits tools",
+    "capabilities": "server_version protocol engine_version native profiles bo ntop_mode schemas limits tools adjoint paraview_export",
     "validate_config": "valid dimension grid config_sha256 errors warnings evidence",
     "preview_grid": "counts grid_kind nonuniform issues dimension domain_m ports mesh_risk suggested_grid",
     "tpms_point": (
@@ -165,7 +172,7 @@ PUBLIC_FIELDS = {
     ),
     "job_control": RECEIPT + " accepted",
     "job_status": RECEIPT
-    + " kind progress timings events artifacts summary error output_sha256 next quality metrics pareto",
+    + " kind progress timings events artifacts summary error output_sha256 next quality metrics pareto trace watermark last_committed_seq",
     "ntop_recover": RECEIPT + " " + DRY + " code pending allowed_actions delivery_state",
 }
 
@@ -231,11 +238,11 @@ def catalog(mode):
     ]
     status = add(
         "job_status",
-        "按作业编号或请求编号分页读取进度与证据。",
+        "按作业编号或请求编号分页读取进度与证据。trace 只含已提交的伴随代理步，按固定水位用 cursor 翻页。",
         {},
         job_id=ID,
         request_id=ID,
-        section=enum("events", "pareto", "quality", "metrics"),
+        section=enum("events", "pareto", "quality", "metrics", "trace"),
         after_seq=dict(integer(), description=AFTER_SEQ_USAGE),
         limit=integer(1, 20),
         cursor=NAME,
@@ -278,25 +285,33 @@ def catalog(mode):
     quick["oneOf"] = [dict(required=[k]) for k in ("nodes", "cell")]
     opt = add(
         "optimize_start",
-        "启动参数或连续场优化。基础环境支持 Sobol。",
+        "启动参数、连续场或三维伴随优化。基础环境支持 Sobol 和伴随。伴随使用 desktop_hx_v1，禁止基准超限。",
         dict(
             **BASE,
-            kind=enum("parametric", "continuous"),
+            kind=enum("parametric", "continuous", "adjoint"),
             topology=study("Topo"),
-            conditions=nullable(array(study("Cond"), 1, 4)),
-            search=study("Search"),
         ),
         job=True,
+        conditions=nullable(array(study("Cond"), 1, 4)),
+        search=study("Search"),
         parametric_space=study("Space"),
         parametric_requirements=study("Requirements"),
         field_spec=study("FieldSpec"),
         objective_mode=enum("pareto_q_dp", "min_mass"),
         mass_requirements=nullable(study("Mass")),
         smoothness=study("Smoothness"),
+        adjoint=study("AdjointConfig"),
     )
+    def branch(kind, required, *optional):
+        keys = [*opt["required"], *required]
+        fields = {k: opt["properties"][k] for k in keys}
+        fields["kind"] = enum(kind)
+        return obj(fields, **{k: opt["properties"][k] for k in (*optional, "dry_run", "timeout_s", "wait_s")})
+
     opt["oneOf"] = [
-        dict(required=["parametric_space", "parametric_requirements"]),
-        dict(required=["field_spec", "objective_mode"]),
+        branch("parametric", ["conditions", "search", "parametric_space", "parametric_requirements"]),
+        branch("continuous", ["conditions", "search", "field_spec", "objective_mode"], "mass_requirements", "smoothness"),
+        branch("adjoint", ["field_spec", "smoothness", "adjoint"]),
     ]
     add("optimize_resume", "从已核验的研究恢复优化。", dict(study=REF), job=True)
     add(
@@ -311,14 +326,24 @@ def catalog(mode):
         max_extra_after_flips=integer(0, 4),
     )
     add("study_load_design", "核验归档并载入指定设计。", dict(design=DESIGN, current_config=C), job=True)
+    add(
+        "export_paraview",
+        "从已封存的正式结果或设计向工作区写出 VTR。仅返回摘要，诊断件不得用于放行。",
+        dict(source=ARCHIVE),
+        job=True,
+        options=VTR,
+    )
     add("lattice_qc", "执行连续场几何检查并返回质量证据。", dict(source=SOURCE, sample=PHASE), job=True)
     add(
         "export_ntop_bundle",
-        "预览或写入相位包或旧版 CSV 归档。",
+        "预览或写入相位包或旧版 CSV 归档。研究级仅限离线 phase_v2，须由用户独立确认研究限制和警告，"
+        "并由宿主批准写出。模型禁止自行确认或转发。",
         dict(op=enum("preview", "write"), route=enum("csv_v1", "phase_v2"), source=SOURCE, sample=SAMPLE),
         job=True,
         plan_sha256=SHA,
         confirmed_warning_sha256=SHA,
+        research_handoff=BOOL,
+        research_acknowledgment_sha256=SHA,
     )
     if mode != "none":
         add(

@@ -36,8 +36,9 @@ def create_tools(args, workspace, token):
     from tm1.applications.worker.compute_settings import available_threads
     from tm1.applications.worker.control import worker_env
     from .ntop_runner import Host
+    from .protocol import Rejected
     from .tools import Tools
-    from .workspace import INSTALL
+    from .workspace import INSTALL, local
 
     if not 1 <= args.threads <= min(4, available_threads()):
         raise ValueError
@@ -72,7 +73,22 @@ def create_tools(args, workspace, token):
     ):
         if value:
             command.extend([flag, str(Path(value).resolve(strict=True))])
-    return Tools(workspace, Host(args, token, workspace), env, command, args.threads)
+    if library:
+        # The standalone adjoint executor resolves the selected library by environment.
+        env["TPMSHX_NATIVE_SOLVER_EXTENSION"] = os.environ["TPMSHX_NATIVE_SOLVER_EXTENSION"] = str(
+            Path(library).resolve(strict=True)
+        )
+    host = Host(args, token, workspace)
+    if host.mode == "none" and args.ntop_approval_mode == "file":
+        # An offline host can approve research handoff without enabling a workstation.
+        directory = local(args.ntop_approval_dir)
+        if not directory.is_dir() or any(
+            directory.is_relative_to(d) or d.is_relative_to(directory)
+            for d in (workspace.root, *workspace.reads.values(), *workspace.exports.values())
+        ):
+            raise Rejected("path_denied")
+        host.approvals = directory
+    return Tools(workspace, host, env, command, args.threads)
 
 
 async def serve(reader, writer, tools):

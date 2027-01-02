@@ -289,6 +289,10 @@ def test_sobol_load_fine_and_csv(tmp_path, kind):
         loaded = c.run("study_load_design", design=design, current_config=params["config"])
         assert loaded["config_sha256"] == digest(loaded["config"])
         assert loaded["variant"] == ("raw" if kind == "parametric" else "field")
+        volume = c.run("export_paraview", source=dict(design=design), options=dict(fields=["Ta"]))
+        assert volume["role"] == "design" and volume["arrays"][0]["name"] == "Ta"
+        saved = c.root / "exports" / volume["artifact_id"] / "result.vtr"
+        assert file_info(saved)["sha256"] == volume["sha256"]
         if kind == "continuous":
             args = dict(route="csv_v1", source=dict(design=design), sample=dict(counts=[5, 5, 5]))
             pre = c.run("export_ntop_bundle", **args, op="preview")

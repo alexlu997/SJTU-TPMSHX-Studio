@@ -39,7 +39,7 @@ def test_root_permissions_and_limits(tmp_path):
     export.mkdir()
     with Workspace(root, [f"in={read}"], [f"out={export}"]) as store:
         assert store.reads == {"in": read} and store.exports == {"out": export}
-        assert all((root / path).is_dir() for path in ("jobs", "runs", "studies", "ntop", "tmp", "bundles"))
+        assert all((root / path).is_dir() for path in ("jobs", "runs", "studies", "ntop", "tmp", "bundles", "exports"))
         with pytest.raises(LockBusy), Workspace(root):
             pass
         for name, limit in (("root_bytes", 1), ("job_bytes", 1), ("jobs", 0), ("free_bytes", 2**62)):
@@ -64,6 +64,26 @@ def test_workspace_link(tmp_path):
         pytest.skip("Links are unavailable.")
     with pytest.raises((ValueError, Rejected)):
         Workspace(tmp_path / "link" / "child")
+
+
+def test_export_receipt_must_match_the_only_workspace_member(tmp_path):
+    from tm1.applications.worker.study_security import file_info
+
+    with Workspace(tmp_path / "root") as store:
+        job = dict(area="exports", job_id=uid(), result_id=uid())
+        folder = store.folder(job)
+        folder.mkdir()
+        path = folder / "result.vtr"
+        path.write_bytes(b"verified bytes")
+        expected = file_info(path)
+        info = dict(artifact_id=job["job_id"], result_id=job["result_id"], filename=expected.pop("name"), **expected)
+        for patch in (dict(bytes=0), dict(sha256="0"*64), dict(result_id=uid()), dict(filename="../other.vtr")):
+            with pytest.raises(Rejected, match="evidence_invalid"):
+                store.freeze_vtr(job, dict(info, **patch))
+        store.freeze_vtr(job, info)
+        (folder / ".result.vtr.part").write_bytes(b"partial")
+        with pytest.raises(Rejected, match="evidence_invalid"):
+            store.freeze_vtr(job, info)
 
 
 def test_cross_process_lock(tmp_path):

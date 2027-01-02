@@ -401,7 +401,7 @@ def test_approval_disconnect_and_recovery(tmp_path, behavior):
         try:
             c.init()
             tools = c.request("tools/list")
-            assert len(tools["tools"]) == 17 and origin not in str(tools)
+            assert len(tools["tools"]) == 18 and origin not in str(tools)
             assert not requests
             result = bundle(c, archive(c))
             check = dict(
