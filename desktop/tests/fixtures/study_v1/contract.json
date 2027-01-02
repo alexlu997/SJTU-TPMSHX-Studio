@@ -172,6 +172,27 @@
     "max_grad_L?": "P",
     "max_grad_t?": "P"
   },
+  "AdjointConfig": {
+    "initial_mm": "Range",
+    "min_wall_mm": "P",
+    "filter_radius_m": "Range",
+    "smooth_weight": "F",
+    "penalty": "P",
+    "pressure_factor": "Range",
+    "steps": "N",
+    "max_evaluations": "N",
+    "branch_policy": "reject|one_sided",
+    "qc": "on_demand|after_solve"
+  },
+  "AdjointStage": "preparing|primal|replay|adjoint|line_search|checkpoint|official_baseline|official_candidate|qc|sealing",
+  "AdjointStates": {
+    "recompute": "pending|running|passed|failed",
+    "comparison": "improved|no_gain|constraint_failed|unavailable",
+    "physical": "passed|failed|unverified",
+    "design": "eligible|rejected|unverified",
+    "qc": "not_run|pass|warn|fail|unresolved",
+    "handoff": "disabled|ready|research_only|pending|published|unknown"
+  },
   "Envelope": "P[]",
   "Origin": {
     "kind": "=study",
@@ -233,6 +254,13 @@
         "objective_mode": "pareto_q_dp|min_mass",
         "mass_requirements": "Mass?"
       },
+      "adjoint": {
+        "base": "Base",
+        "topology": "Topo",
+        "field_spec": "FieldSpec",
+        "smoothness": "Smoothness",
+        "adjoint": "AdjointConfig"
+      },
       "quick_verify": {
         "key": "Key",
         "coarse_grid": "Grid?",
@@ -257,7 +285,14 @@
       "export": {
         "preview_token": "H",
         "plan_sha256": "H",
-        "confirmed_warning_sha256?": "H"
+        "confirmed_warning_sha256?": "H",
+        "@route?": {
+          "": {},
+          "phase_v2": {
+            "research_handoff": "B",
+            "research_acknowledgment_sha256": "H"
+          }
+        }
       },
       "ntop_check": {
         "preview_token": "H",
@@ -297,6 +332,15 @@
       "detail": {
         "key": "Key"
       },
+      "trace": {
+        "job?": "Job",
+        "ref?": "Ref",
+        "after_seq": "I",
+        "limit": "N"
+      },
+      "open_design": {
+        "pick": "Pick"
+      },
       "submit": {
         "request_id": "ID",
         "task": "Task"
@@ -325,6 +369,16 @@
     "request_id": "ID",
     "preview_token": "H",
     "plan_sha256": "H",
+    "confirmed_warning_sha256?": "H"
+  },
+  "ResearchSave": {
+    "v": "Version",
+    "request_id": "ID",
+    "preview_token": "H",
+    "plan_sha256": "H",
+    "route": "=phase_v2",
+    "research_handoff": "B",
+    "research_acknowledgment_sha256": "H",
     "confirmed_warning_sha256?": "H"
   },
   "Reveal": {
@@ -386,6 +440,20 @@
   "NtopError": "invalid|stale_source|build_changed|engine_untrusted|engine_unavailable|template_missing|template_mismatch|schema_mismatch|credential_required|untrusted_transport|remote_unreachable|submit_unknown|cancel_unknown|cancelled|save_cancelled|download_pending|build_timeout|output_invalid|volume_failed|probe_failed|request_conflict|capacity|path_denied|disk_full|io|publish_unknown",
   "NtopProbeMetric": "xyz|phase|gradient|surface|foot_points|diagnostics|schema",
   "NtopVolumeCondition": "count|shape|outer_box|closure|ordering|non_positive",
+  "DesignTicket": {
+    "study_token": "H",
+    "pick": "Pick",
+    "config_sha256": "H",
+    "result_id": "ID",
+    "expires_utc": "S",
+    "read_capabilities": "DesignReadCapabilities"
+  },
+  "DesignReadCapabilities": {
+    "export_field_block": "B",
+    "export_field_group": "B",
+    "cached_quality": "B",
+    "export_study_mesh": "B"
+  },
   "DesignRead": {
     "v": "Version",
     "@op": {
@@ -494,7 +562,7 @@
     "approval_seq": "N",
     "request_id": "ID",
     "job_id": "ID",
-    "kind": "quick|parametric|continuous|quick_verify|fine|preview",
+    "kind": "quick|parametric|continuous|adjoint|quick_verify|fine|preview",
     "study_id": "ID?",
     "attempt_id": "ID?",
     "study_proposal_hash": "H",

@@ -105,6 +105,21 @@ _PRIVATE = {
     'sys.shutdown': (),
 }
 
+
+def _study_dispatch(service, request):
+    """Block new requests until the Worker can enforce their contracts."""
+    from tm1.applications.worker.study_protocol import reject
+
+    task = request.get('task', {})
+    if request['op'] in ('trace', 'open_design') or task.get('kind') == 'adjoint':
+        reject('adjoint_unsupported')
+    if 'research_handoff' in task:
+        reject('handoff_disabled')
+    from tm1.applications.worker.study_api import dispatch
+
+    return dispatch(service, request)
+
+
 def validate_event_page(after_seq, until_seq, limit):
     for key, value, minimum in (('after_seq', after_seq, 0), ('until_seq', until_seq, 0), ('limit', limit, 1)):
         if type(value) is not int or value < minimum:
@@ -142,7 +157,7 @@ class Catalog:
                     args += ('job_id', 'expected_result_id', 'result_sha256', 'metrics_sha256', 'options')
                 ops['result.' + op] = ('tm1.applications.worker.control.' + op, args)
                 strict['result.' + op] = set(args)
-            for op in ('report_facts', 'report_basis', 'report_plan', 'report_submit', 'report_lookup'):
+            for op in ('report_facts', 'report_basis', 'report_lookup'):
                 ops['study.' + op] = ('tm1.applications.worker.study_api.dispatch', ('request',))
                 strict['study.' + op] = {'request'}
             for op in ('ntop_bind', 'ntop_publish_ack', 'ntop_recover'):
@@ -151,8 +166,12 @@ class Catalog:
         if desktop_history:
             ops.pop('job.submit', None)
             ops.pop('optimization.load_design')
-            for op in ('caps', 'list', 'open', 'detail', 'submit', 'status', 'lookup', 'control', 'publish_ack'):
+            for op in ('caps', 'list', 'open', 'detail', 'status', 'lookup', 'control', 'publish_ack'):
                 ops['study.' + op] = ('tm1.applications.worker.study_api.dispatch', ('request',))
+                strict['study.' + op] = {'request'}
+            hx_ops = ('trace', 'open_design', 'report_plan', 'report_submit') if desktop_hx else ()
+            for op in ('submit', *hx_ops):
+                ops['study.' + op] = ('tm1.applications.protocol.catalog._study_dispatch', ('request',))
                 strict['study.' + op] = {'request'}
             ops.update(_DESKTOP_OPERATIONS)
             strict.update(_DESKTOP_STRICT_ALLOWED)
@@ -175,12 +194,21 @@ class Catalog:
             raise ProtocolError(-32602, 'protocol.invalid_arguments', f'{part}: expected object', path=part)
         if part == 'args' or (part == 'params' and name == 'job.submit'):
             args = value if part == 'args' else value.get('args')
+            route = name if part == 'args' else value.get('route')
+            task = args.get('task') if isinstance(args, dict) else None
+            research = {'research_handoff', 'research_acknowledgment_sha256'}
             kinds = ('ntop_check', 'ntop_build')
             if isinstance(args, dict) and (
                     args.keys() & {'desktop_study', 'ntop_action', 'ntop_private', 'desktop_plan'}
+                    or args.keys() & research
                     or args.get('kind') in kinds
-                    or isinstance(args.get('task'), dict) and args['task'].get('kind') in kinds):
+                    or isinstance(task, dict) and (task.get('kind') in kinds or task.keys() & research)):
                 raise ProtocolError(-32602, 'protocol.invalid_arguments', 'Private desktop operation', path='params.args')
+            if route == 'optimization.study' and isinstance(args, dict):
+                from tm1.applications.worker.study_protocol import ADJOINT_REPORT_FORMAT, reject, validate_adjoint_job
+                if args.get('kind') == 'adjoint' or 'adjoint' in args or args.get('format') == ADJOINT_REPORT_FORMAT:
+                    validate_adjoint_job(args)
+                    reject('adjoint_unsupported')
         if part == 'params':
             for key in self._required.get(name, ()):
                 if key not in value:

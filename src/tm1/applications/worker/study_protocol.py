@@ -13,6 +13,11 @@ CONTRACT = "tm1.desktop-study/1"
 SCHEMA = json.loads(
     Path(__file__).with_name("study_v1.json").read_text(encoding="utf-8")
 )
+ADJOINT_REPORT_FORMAT = "optimization_adjoint_v1"
+ADJOINT_STAGES = tuple(SCHEMA["AdjointStage"].split("|"))
+ADJOINT_CERTIFICATION_STATES = {
+    name: tuple(values.split("|")) for name, values in SCHEMA["AdjointStates"].items()
+}
 LIMITS = dict(
     max_export_points=1_000_000,
     quick_combinations=1024,
@@ -20,10 +25,33 @@ LIMITS = dict(
     conditions=4,
     control_axis=32,
     decision_dim=1024,
+    adjoint_max_cells=3456,
+    adjoint_max_flow_dof_per_side=14_000,
+    adjoint_max_total_dof=38_000,
+    adjoint_max_steps=20,
+    adjoint_max_evaluations=128,
+    adjoint_trace_page_limit=64,
+)
+ADJOINT_DEFAULTS = dict(
+    grid=[12, 8, 8],
+    inlet_mode="mass",
+    field_spec=dict(
+        n_ctrl_x=4, n_ctrl_y=4, n_ctrl_z=4, symmetric_y=False, spline_order=1,
+        L_bounds=[7.02, 7.60], t_bounds=[0.405, 0.499],
+    ),
+    smoothness=dict(kind="spline_gradient_v1", max_grad_L=0.035, max_grad_t=0.005),
+    adjoint=dict(
+        initial_mm=[7.251, 0.48], min_wall_mm=0.405, filter_radius_m=[0.008, 0.006],
+        smooth_weight=0.002, penalty=2, pressure_factor=[1, 1], steps=3,
+        max_evaluations=32, branch_policy="reject", qc="on_demand",
+    ),
 )
 MESSAGES = dict(
     invalid="请核对输入、单位及字段范围。",
     unsupported="此构型不支持该操作。",
+    adjoint_unsupported="当前计算服务不支持此伴随研究操作。",
+    research_ack_required="请单独确认设计资格拒绝原因及研究级实验交接限制。",
+    handoff_disabled="当前方案不满足交接条件，请核对官方复算、设计资格和几何检查结果。",
     missing_dependency="缺少离线优化依赖，请安装完整版本或明确选择 Sobol 采样。",
     busy="计算资源正在使用，请稍后重试。",
     stale_revision="研究结果已更新，请刷新后重新选择方案。",
@@ -111,6 +139,12 @@ def validate(value, spec, path):
                 reject(field=path + "." + key)
         return
     if spec in SCHEMA:
+        if spec in ("Task", "ResearchSave") and isinstance(value, dict) and "research_handoff" in value:
+            ack = value.get("research_acknowledgment_sha256")
+            if (value["research_handoff"] is not True or not ack
+                    or ack == value.get("confirmed_warning_sha256")
+                    or ack != research_acknowledgment_sha256(value.get("plan_sha256"))):
+                reject("research_ack_required", path + ".research_acknowledgment_sha256")
         return validate(value, SCHEMA[spec], path)
     if spec.endswith("?"):
         if value is not None:
@@ -290,6 +324,13 @@ def validate_request(method, req):
             reject()
         if op == "submit":
             _task(req["task"])
+        if op == "trace":
+            if ("job" in req) == ("ref" in req):
+                reject(field="request.job")
+            if req["limit"] > LIMITS["adjoint_trace_page_limit"]:
+                reject(field="request.limit")
+        if op == "open_design" and "screening" in (req["pick"]["grid"], req["pick"]["variant"]):
+            reject("unsupported", "request.pick")
     except ProtocolError:
         raise
     except (ValueError, TypeError, OverflowError, RecursionError, KeyError):
@@ -298,7 +339,7 @@ def validate_request(method, req):
 
 def report_task(task):
     kind = task["kind"]
-    if kind not in ("quick", "parametric", "continuous", "fine", "quick_verify", "preview"):
+    if kind not in ("quick", "parametric", "continuous", "adjoint", "fine", "quick_verify", "preview"):
         reject()
     if kind == "preview" and (task["source"]["kind"] != "candidate"
                               or task["sample"].get("route") != "phase_v2"):
@@ -310,6 +351,124 @@ def report_task(task):
     _task(task)
 
 
+def _adjoint_grid(grid, field):
+    dims = [field.get("n_ctrl_" + axis, 0) for axis in "xyz"]
+    if min(dims) < 2 or field["symmetric_y"] or field["spline_order"] != 1:
+        reject(field="task.field_spec")
+    if math.prod(grid) > LIMITS["adjoint_max_cells"]:
+        reject("capacity", "task.base.config.solver")
+    if (max(dims) > LIMITS["control_axis"] or 2 * math.prod(dims) > LIMITS["decision_dim"]
+            or any(n > cells for n, cells in zip(dims, grid, strict=True))):
+        reject("capacity", "task.field_spec")
+
+
+def validate_adjoint_resources(field_spec, actual_grid, flow_dof_per_side, total_dof):
+    """Check the prepared grid and the native counts before factorization."""
+    validate(field_spec, "FieldSpec", "task.field_spec")
+    validate(actual_grid, "Grid", "actual_grid")
+    _adjoint_grid(actual_grid, field_spec)
+    validate(flow_dof_per_side, "N[]", "flow_dof_per_side")
+    validate(total_dof, "N", "total_dof")
+    if len(flow_dof_per_side) != 2:
+        reject(field="flow_dof_per_side")
+    if max(flow_dof_per_side) > LIMITS["adjoint_max_flow_dof_per_side"]:
+        reject("capacity", "flow_dof_per_side")
+    if total_dof > LIMITS["adjoint_max_total_dof"]:
+        reject("capacity", "total_dof")
+
+
+def _adjoint(t):
+    from tm1.applications.optimization.field_smoothness import normalize_smoothness
+    from tm1.model_configs.df_domain import TRAIN_L, TRAIN_T
+
+    cfg, field, settings = t["base"]["config"], t["field_spec"], t["adjoint"]
+    if cfg["geometry"]["tpms"] != t["topology"] or cfg["geometry"].get("delta_levelset", 0) != 0:
+        reject(field="task.base.config.geometry")
+    _adjoint_grid([cfg["solver"]["N" + axis] for axis in "xyz"], field)
+    try:
+        normalize_smoothness(t["smoothness"])
+    except ValueError:
+        reject(field="task.smoothness")
+    if min(settings["filter_radius_m"]) <= 0:
+        reject(field="task.adjoint.filter_radius_m")
+    if min(settings["pressure_factor"]) < 1:
+        reject(field="task.adjoint.pressure_factor")
+    if settings["smooth_weight"] < 0:
+        reject(field="task.adjoint.smooth_weight")
+    if settings["steps"] > LIMITS["adjoint_max_steps"]:
+        reject("capacity", "task.adjoint.steps")
+    if not settings["steps"] < settings["max_evaluations"] <= LIMITS["adjoint_max_evaluations"]:
+        reject("capacity", "task.adjoint.max_evaluations")
+    length, wall = settings["initial_mm"]
+    lo, hi = field["L_bounds"]
+    if not TRAIN_L[0] <= lo < length < hi <= TRAIN_L[1]:
+        reject(field="task.field_spec.L_bounds")
+    lo, hi = field["t_bounds"]
+    if lo <= 0 or not TRAIN_T[0] <= max(lo, settings["min_wall_mm"]) < wall < hi <= TRAIN_T[1]:
+        reject(field="task.field_spec.t_bounds")
+
+
+def validate_adjoint_job(args):
+    """Apply the same closed task to the optimization.study job arguments."""
+    if not isinstance(args, dict):
+        reject(field="args")
+    task = dict(args)
+    output = task.pop("output_dir", None)
+    if not isinstance(output, str) or not output.strip():
+        reject(field="args.output_dir")
+    workers = task.pop("workers", None)
+    if type(workers) is not int or workers != 1:
+        reject(field="args.workers")
+    if task.get("kind") != "adjoint" or "base" in task:
+        reject(field="args")
+    task["base"] = dict(revision=0, config=task.pop("config", None))
+    validate(task, "Task", "args")
+    _adjoint(task)
+
+
+def research_acknowledgment_sha256(plan_sha256):
+    """Bind consent to the sealed phase plan and its qualification evidence."""
+    from .study_security import digest
+
+    validate(plan_sha256, "H", "plan_sha256")
+    return digest(["research_unqualified", "phase_v2", plan_sha256])
+
+
+def validate_adjoint_export(task, preview):
+    """Check an export against a verified, unexpired official preview."""
+    validate(task, "Task", "task")
+    if (task["kind"] != "export" or not isinstance(preview, dict)
+            or preview.get("route") != "phase_v2" or preview.get("export_allowed") is not True):
+        reject("handoff_disabled")
+    if any(task[key] != preview.get(key) for key in ("preview_token", "plan_sha256")):
+        reject("stale_source")
+    states = preview.get("states")
+    validate(states, "AdjointStates", "preview.states")
+    if (states["recompute"] != "passed" or states["comparison"] != "improved"
+            or states["physical"] != "passed" or states["qc"] not in ("pass", "warn")):
+        reject("handoff_disabled")
+    design = preview.get("design")
+    if not isinstance(design, dict) or design.get("status") != states["design"]:
+        reject("evidence_invalid")
+    warning = preview.get("warning_sha256")
+    if (states["qc"] == "warn" and not warning) or task.get("confirmed_warning_sha256") != warning:
+        reject(field="task.confirmed_warning_sha256")
+    if states["handoff"] == "research_only" and states["design"] == "rejected":
+        reasons = design.get("reasons")
+        if (design.get("eligible") is not False or not isinstance(reasons, list) or not reasons
+                or not all(isinstance(s, str) and s.strip() for s in reasons)
+                or preview.get("watermark") != "research_unqualified"):
+            reject("evidence_invalid")
+        if (task.get("research_handoff") is not True
+                or task["research_acknowledgment_sha256"] != preview.get("research_acknowledgment_sha256")):
+            reject("research_ack_required", "task.research_acknowledgment_sha256")
+    elif (states["handoff"] != "ready" or states["design"] != "eligible"
+          or design.get("eligible") is not True or "research_handoff" in task
+          or preview.get("research_acknowledgment_sha256") is not None
+          or preview.get("watermark") == "research_unqualified"):
+        reject("handoff_disabled")
+
+
 def _task(t):
     kind = t["kind"]
     if kind in ("ntop_check", "ntop_build"):
@@ -319,6 +478,8 @@ def _task(t):
             reject(field="task.confirmed_transfer_sha256")
     if "base" in t and t["base"]["revision"] >= 2**32:
         reject(field="task.base.revision")
+    if kind == "adjoint":
+        return _adjoint(t)
     for key in ("coarse_grid", "fine_grid"):
         if t.get(key) and (min(t[key]) < 2 or math.prod(t[key]) > 10_000_000):
             reject("capacity", "task." + key)
