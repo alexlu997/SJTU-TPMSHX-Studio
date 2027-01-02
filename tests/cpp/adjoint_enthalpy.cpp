@@ -494,11 +494,28 @@ void rejections(const System &base, const Columns &col) {
         throw std::runtime_error("missing rejection " + reason);
     };
     reject(base.state, "unsupported_mode", "true-h property rows not assembled", [](System &, Options &) {});
-    reject(base.state, "nonsmooth", "enthalpy_minmod", [&](System &sys, Options &options) {
+    {
+        Output out;
+        Options options = base.options;
+        options.branch_policy = "reject";
+        System sys(base.state, options, out);
+        sys.branch(0, "enthalpy_minmod", 0, 0., false);
+        sys.branch(0, "enthalpy_minmod", 1, .25, true);
+        check(out.diagnostics.at("enthalpy_minmod_margin") == 0. &&
+                  out.diagnostics.at("enthalpy_minmod_active_margin") == .25 &&
+                  out.diagnostics.at("enthalpy_minmod_roundoff") == 1.,
+              "roundoff contaminated the active margin");
+    }
+    reject(base.state, "nonsmooth", "enthalpy_minmod side=A active_margin=0", [&](System &sys, Options &options) {
         options.branch_policy = "reject";
         populate(sys, col, false);
-        for (auto &value : sys.flow[0].h)
-            value.v = sys.flow[0].h.front().v;
+        // At the second internal x face the upstream slope is zero and the next is nonzero.
+        const Mesh mesh(sys.state.grid);
+        const auto dx = mesh.stride[0];
+        auto &f = sys.flow[0];
+        f.h[dx].v = f.h[0].v;
+        check(f.h[2 * dx].v != f.h[dx].v && f.mass[0][mesh.face(0, dx, 1)].v > 1.e-12,
+              "expected an active limiter kink");
     });
     reject(base.state, "nonsmooth", "unknown enthalpy inflow", [&](System &sys, Options &) {
         populate(sys, col, false);

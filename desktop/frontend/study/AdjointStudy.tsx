@@ -61,6 +61,10 @@ export function AdjointForm({study,caps,base,choose}:FormProps){
           {inputs({L_min:'L 下界 / mm',L_max:'L 上界 / mm',t_min:'t 下界 / mm',t_max:'t 上界 / mm',
             min_wall_mm:'最小壁厚 / mm',steps:'接受步数（1–20）',pressure_A:'A 压降倍数 ≥ 1',pressure_B:'B 压降倍数 ≥ 1'})}
           <small className="st-span">两侧压降上限分别按对应基线压降的倍数计算。</small>
+          <Select edit={edit} label="分支策略" name="branch_policy" wide items={{reject:'严格拒绝',one_sided:'显式单侧'}}/>
+          <small className="st-span st-warn">{raw.branch_policy==='reject'
+            ?'严格拒绝时，遇到 DF 或活动通量尖点即停止求导，不取单侧导数，不跨 DF 分片。'
+            :'显式单侧记录 DF 右单侧导数，允许跨片并重置曲率。请核对分片切换和官方复算。'}</small>
         </div>
         <details className="st-group">
           <summary>高级设置 · 滤波、梯度、预算与检查</summary>
@@ -68,8 +72,6 @@ export function AdjointForm({study,caps,base,choose}:FormProps){
             {inputs({initial_L:'L 初值 / mm',initial_t:'t 初值 / mm',radius_L:'L 滤波半径 / m',radius_t:'t 滤波半径 / m'})}
             <small className="st-span">Helmholtz 滤波。下列梯度上限至少填写一项。</small>
             {inputs({max_grad_L:'L 梯度 / mm/mm',max_grad_t:'t 梯度 / mm/mm',smooth_weight:'平滑权重',penalty:'罚系数',max_evaluations:'评估预算（≤128）'})}
-            <Select edit={edit} label="分支策略" name="branch_policy" items={{reject:'拒绝跨分支',one_sided:'允许单侧导数'}}/>
-            {raw.branch_policy==='one_sided'&&<small className="st-span st-warn">跨分支时使用单侧导数，需核对 DF 分片切换。</small>}
             <Select edit={edit} label="候选几何检查" name="qc" wide items={{on_demand:'按需检查',after_solve:'求解结束后检查'}}
               disabled={caps.phase_v2?[]:['after_solve']}/>
             <small className="st-span">网格上限 {caps.limits.adjoint_max_cells.toLocaleString('zh-CN')} 个单元，单侧流动自由度上限 {caps.limits.adjoint_max_flow_dof_per_side}，总状态量上限 {caps.limits.adjoint_max_total_dof}。启动后核验实际规模与内存。</small>
@@ -160,7 +162,7 @@ export function AcceptedTrace({rows,error,task,restarts,reset,finished=false}:{
     <details><summary>梯度、分支与求解诊断 · 步 {row.step}</summary>
       <p>最大梯度 L / t　{format(row.max_grad_L)} / {format(row.max_grad_t)} mm/mm
         {task&&' · 上限 '+(task.smoothness.max_grad_L??'未设')+' / '+(task.smoothness.max_grad_t??'未设')}</p>
-      <p>DF 分片切换 {row.df_crossings} · 节点吸附变化 {row.snap_changes} · 距节点 L / t　{row.node_distance_mm.map(x=>format(x)).join(' / ')} mm</p>
+      <p>{row.df_side==='right'?'DF 右单侧导数':'严格拒绝'} · DF 分片切换 {row.df_crossings} · 节点吸附变化 {row.snap_changes} · 距节点 L / t　{row.node_distance_mm.map(x=>format(x)).join(' / ')} mm</p>
       <p>回放缺陷 {format(row.replay_defect)} · 线性残差 {format(row.linear_residual)} · 重启 {restarts??0} 次{reset?' · 曲率已重置':''}</p>
       <p>线性迭代次数　{Object.entries(row.iterations_by_rhs).map(([k,v])=>k+' '+v).join(' · ')}</p>
       <p>代理控制量摘要　<code className="st-hash">{row.control_sha256}</code></p>
@@ -260,7 +262,7 @@ export function AdjointStudy({study,view}:{study:Study;view?:View}){
     {live&&<h2>{beat?.message_zh??'正在准备伴随优化…'}</h2>}
     <div className="st-line">
       {budget&&<b>已接受 {budget.accepted_steps}/{budget.max_steps} 步 · 已评估 {budget.evaluations}/{budget.max_evaluations} 次</b>}
-      {task&&<small>{adjointGoal} · {task.adjoint.branch_policy==='one_sided'?'单侧导数':'拒绝跨分支'}</small>}
+      {task&&<small>{adjointGoal} · {task.adjoint.branch_policy==='one_sided'?'显式单侧':'严格拒绝'}</small>}
     </div>
     {live&&study.state.snap?.warnings_zh.map((w,i)=><p className="st-warn" key={i}>{w}</p>)}
     {cert&&<QualificationBadges cert={cert}/>}

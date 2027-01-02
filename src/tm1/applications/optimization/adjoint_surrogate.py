@@ -15,6 +15,7 @@ from scipy import sparse
 from scipy.interpolate import CubicSpline
 from scipy.sparse.linalg import splu
 
+from tm1.applications.worker.study_protocol import NonsmoothError
 from tm1.cpp_interface import _native_df, _native_geometry
 from tm1.data_types.compute_config import GeometryConfig
 from tm1.data_types.numeric_inputs import reject_boolean
@@ -103,6 +104,51 @@ def _bracket(x, nodes, side):
     return i, width, weight, snap
 
 
+def _df_slopes(topology, L, t, side, per_cell_hx_transfer, *, snap=True):
+    i, dl, u, snap_l = _bracket(L, _NODES[0], side)
+    j, dt, v, snap_t = _bracket(t, _NODES[1], side)
+    if not snap:
+        snap_l, snap_t = np.zeros_like(L, dtype=bool), np.zeros_like(t, dtype=bool)
+    slopes = {}
+    for key, table in zip(("K", "cF", "air"), _node_values(topology, per_cell_hx_transfer), strict=True):
+        p, q, r, s = table[i, j], table[i + 1, j], table[i, j + 1], table[i + 1, j + 1]
+        x, y = (u, v) if key == "air" else (np.where(snap_l, 1, u), np.where(snap_t, 1, v))
+        derivative = np.stack([((1 - y) * (q - p) + y * (s - r)) / dl,
+                               ((1 - x) * (r - p) + x * (s - q)) / dt])
+        if key != "air":
+            derivative *= ~np.stack([snap_l, snap_t])
+        slopes[key] = derivative
+    return slopes, np.stack([i, j, snap_l, snap_t])
+
+
+def _check_df_kinks(topology, L, t, slopes, branches, per_cell, air):
+    # At a node compare the adjacent bilinear pieces, including the clamped air table.
+    # In a snap band compare the flat fixed-DF law with its unsnapped continuation.
+    snaps = branches[2:].astype(bool)
+    knots = [np.isin(x, nodes[1:-1]) for x, nodes in zip((L, t), _NODES, strict=True)]
+    if not (np.any(snaps) or np.any(knots)):
+        return
+    left, _ = _df_slopes(topology, L, t, "left", per_cell, snap=False)
+    right, _ = _df_slopes(topology, L, t, "right", per_cell)
+    affected = np.zeros_like(L, dtype=bool)
+    witness = None
+    for axis, (x, nodes) in enumerate(zip((L, t), _NODES, strict=True)):
+        for key in ("K", "cF", "air") if air else ("K", "cF"):
+            lo = left[key][axis]
+            hi = np.where(snaps[axis], slopes[key][axis], right[key][axis])
+            changed = (knots[axis] | snaps[axis]) & ~np.isclose(lo, hi, rtol=1e-8, atol=1e-16)
+            affected |= changed
+            if witness is None and np.any(changed):
+                index = np.flatnonzero(changed)[0]
+                distance = float(np.min(abs(nodes - x.flat[index])))
+                witness = dict(branch="df_snap" if snaps[axis].flat[index] else "df_knot",
+                               axis=("L", "t")[axis], coefficient=key, node_distance_mm=distance,
+                               left_derivative=float(lo.flat[index]), right_derivative=float(hi.flat[index]),
+                               jump=float(abs(hi.flat[index] - lo.flat[index])))
+    if witness:
+        raise NonsmoothError(stage="geometry", branch_policy="reject", affected_cells=int(affected.sum()), **witness)
+
+
 @dataclass
 class Geometry:
     fields: dict
@@ -128,7 +174,7 @@ class Geometry:
 
 
 def geometry_surrogate_v1(topology, L_mm, t_mm, *, fluids=("air", "water"),
-                          k_s=GeometryConfig.k_s_W_mK, delta=0.0, side="right",
+                          k_s=GeometryConfig.k_s_W_mK, delta=0.0, side="right", branch_policy="one_sided",
                           k_s_W_mK=None, desktop_hx_v1=True, df_scales=None, per_cell_hx_transfer=False):
     """Evaluate one consistent smooth coarea map and exact piecewise DF/HX laws.
 
@@ -144,6 +190,8 @@ def geometry_surrogate_v1(topology, L_mm, t_mm, *, fluids=("air", "water"),
         raise ValueError("expected Gyroid or Diamond at zero offset and positive conductivity")
     if len(fluids) != 2 or set(fluids) - {"air", "water", "sco2", "co2"} or side not in ("left", "right"):
         raise ValueError("invalid fluids or knot side")
+    if branch_policy not in ("one_sided", "reject"):
+        raise ValueError("invalid DF branch policy")
     if per_cell_hx_transfer and (desktop_hx_v1 or topology != "Gyroid" or tuple(fluids) != ("air", "water")):
         raise ValueError("invalid per-cell HX policy")
     if df_scales is None:
@@ -179,19 +227,12 @@ def geometry_surrogate_v1(topology, L_mm, t_mm, *, fluids=("air", "water"),
     fields = dict(L=length, k_ss=material["K_ss"])
     jac = dict(L=dlength, k_ss=dk)
 
-    i, dl, u, snap_l = _bracket(L, _NODES[0], side)
-    j, dt, v, snap_t = _bracket(t, _NODES[1], side)
     K, cF = _native_df.fixed(topology, L, t)
     fields.update(K=K, cF=cF)
-    slopes = {}
-    for key, table in zip(("K", "cF", "air"), _node_values(topology, per_cell_hx_transfer), strict=True):
-        p, q, r, s = table[i, j], table[i + 1, j], table[i, j + 1], table[i + 1, j + 1]
-        x, y = (u, v) if key == "air" else (np.where(snap_l, 1, u), np.where(snap_t, 1, v))
-        derivative = np.stack([((1 - y) * (q - p) + y * (s - r)) / dl,
-                               ((1 - x) * (r - p) + x * (s - q)) / dt])
-        if key != "air":
-            derivative *= ~np.stack([snap_l, snap_t])
-        slopes[key] = derivative
+    slopes, branches = _df_slopes(topology, L, t, side, per_cell_hx_transfer)
+    if branch_policy == "reject":
+        air = "air" in fluids and (desktop_hx_v1 or per_cell_hx_transfer)
+        _check_df_kinks(topology, L, t, slopes, branches, per_cell_hx_transfer, air)
     jac.update(K=slopes["K"], cF=slopes["cF"])
     for label, fluid, (sk, sf) in zip("AB", fluids, scales, strict=True):
         factor = np.full_like(L, sf)
@@ -207,7 +248,6 @@ def geometry_surrogate_v1(topology, L_mm, t_mm, *, fluids=("air", "water"),
         ):
             fields[key + "_" + label] = value
             jac[key + "_" + label] = derivative
-    branches = np.stack([i, j, snap_l, snap_t])
     distances = tuple(float(np.min(abs(x[..., None] - nodes))) for x, nodes in zip((L, t), _NODES, strict=True))
     return Geometry({k: np.asarray(v, order="C") for k, v in fields.items()}, jac, branches, distances)
 

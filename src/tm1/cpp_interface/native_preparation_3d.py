@@ -123,7 +123,7 @@ def pack_input(config, targets, inlet_speed, max_cells):
         }
         source = _ContinuousInput3D('continuous', base, explicit, controls)
     else:
-        rows = config.zones.grid['cells'] if config.zones.enabled and config.zones.axis == 'grid' else []
+        rows = config.zones.grid_cells() if config.zones.enabled and config.zones.axis == 'grid' else []
         bounds_list = [tuple(_real(row[key], 'grid cell ' + key) for key in ('x0', 'x1', 'y0', 'y1'))
                        for row in rows]
         cell_l = [0.] * len(rows)

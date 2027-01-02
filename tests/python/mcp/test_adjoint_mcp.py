@@ -109,6 +109,35 @@ def live_trace(c, job, minimum):
         sleep(0.04)
 
 
+def test_nonsmooth_job_preserves_physical_reason(tmp_path):
+    with Client(tmp_path / "root") as c:
+        args = request(initial_mm=[7., .5], branch_policy="reject", steps=1)
+        args["field_spec"].update(L_bounds=[6., 8.], t_bounds=[.405, .6])
+        failed = c.wait(c.call("optimize_start", args), state="failed")
+        error = failed["error"]
+        assert error["code"] == "nonsmooth" and "df_knot" in error["message_zh"]
+        assert "严格拒绝" in error["message_zh"] and "单侧" in error["message_zh"]
+        details = error["nonsmooth"]
+        assert details["stage"] == "geometry" and details["affected_cells"] == 72
+        assert details["node_distance_mm"] == 0 and details["jump"] > 0
+        assert "output_sha256" not in failed
+
+
+def test_native_minmod_reason_reaches_job_status(tmp_path):
+    settings = Settings(grid=(12, 8, 8), shape=(4, 4, 4))
+    config = replace(sco2_case(settings, fixed=True), zones=ZoneInputConfig())
+    args = dict(request(), config=config.to_dict(),
+                **{k: ADJOINT_DEFAULTS[k] for k in ("field_spec", "smoothness", "adjoint")})
+    with Client(tmp_path / "root") as c:
+        failed = c.wait(c.call("optimize_start", args), state="failed")
+        error = failed["error"]
+        assert error["code"] == "nonsmooth" and "enthalpy_minmod" in error["message_zh"]
+        assert "B 侧" in error["message_zh"] and "活动裕量" in error["message_zh"] and "单侧" in error["message_zh"]
+        info = error["nonsmooth"]
+        assert info["side"] == "B" and info["stage"] == "enthalpy" and info["active_margin"] == 0
+        assert abs(info["flux_kg_s"]) > info["roundoff_kg_s"] > 0
+
+
 def test_cancel_active_adjoint(tmp_path):
     with Client(tmp_path / "root") as c:
         job = c.call("optimize_start", request())
@@ -407,6 +436,41 @@ def test_sco2_pause_resume_vtr_offline_and_denied_station(tmp_path):
             ("ntop_build", dict(check_id=uid(), execution_sha256="0" * 64)),
         ):
             c.call(name, dict(request_id=uid(), bundle=bundle, **args), rejected="handoff_disabled")
+
+
+@pytest.mark.parametrize("names", [("L_cell_mm", "t_wall_mm"), ("L", "t")])
+def test_legacy_grid_simulation_and_vtr(tmp_path, names):
+    from .test_jobs import cube
+
+    cfg = cube()
+    cell = dict(x0=0., x1=.65, y0=0., y1=.55)
+    cell.update(zip(names, (7.25, .48), strict=True))
+    cfg["zones"].update(enabled=True, axis="grid", grid=dict(cells=[cell]))
+    with Client(tmp_path / "grid_run") as c:
+        request = dict(request_id=uid(), config=cfg, profile="legacy")
+        dry = c.call("simulate", dict(request, dry_run=True))
+        assert dry["admissible"] and dry["cells"] == 60
+        status = c.wait(c.call("simulate", request))
+        ref = status["summary"]["run"]
+        archive = c.root / "runs" / ref["job_id"] / "results.h5"
+        result = load_result(archive)
+        assert result.run_status["converged"] is True
+        zones = result.metadata["parameters"]["zone_grid_cells"]
+        assert zones[0]["L_m"] == pytest.approx(.00725) and zones[0]["t_m"] == pytest.approx(.00048)
+        assert np.ptp(result.metadata["design_fields"]["L_field_m"]) > 0
+        export = c.call("export_paraview", dict(request_id=uid(), source=dict(run=ref),
+                                               options=dict(fields=["Ta", "Tb", "Ts"])))
+        read_vtr(c, c.wait(export)["summary"], archive)
+
+
+@pytest.mark.parametrize("key,alias", [("L", "L_cell_mm"), ("t", "t_wall_mm")])
+def test_grid_aliases_must_agree(key, alias):
+    cell = dict(x0=0., x1=.65, y0=0., y1=.55, L=7.25, t=.48, L_cell_mm=7.25, t_wall_mm=.48)
+    cfg = ZoneInputConfig(enabled=True, axis="grid", grid=dict(cells=[cell]))
+    assert cfg.validate().grid_cells()[0][key] == cell[key] and alias in cell
+    cell[key] += .01
+    with pytest.raises(ValueError, match=key + " conflicts with " + alias):
+        cfg.validate()
 
 
 def test_paraview_run_and_closed_destination(tmp_path):

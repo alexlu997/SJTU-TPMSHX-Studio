@@ -19,7 +19,7 @@ from .history_store import (
     open_verified_archive_outputs,
 )
 from .job_store import compact, failed, publish
-from .study_protocol import ADJOINT_DEFAULTS, ADJOINT_REPORT_FORMAT, CONTRACT, LIMITS, reject
+from .study_protocol import ADJOINT_DEFAULTS, ADJOINT_REPORT_FORMAT, CONTRACT, LIMITS, NonsmoothError, reject
 from .study_security import (
     check_hdf,
     desktop_copies,
@@ -603,7 +603,9 @@ def helper(root, folder, a, source, stack, cancel=None, context=None):
     from tm1.applications.optimization.export_ntop_csv import export_ntop
 
     receipt = export_ntop(dict(desktop_plan=plan, output_dir=folder / "out",
-                               confirmed_warning_sha256=task.get("confirmed_warning_sha256")), None)
+                               confirmed_warning_sha256=task.get("confirmed_warning_sha256"),
+                               research_handoff=task.get("research_handoff", False),
+                               research_acknowledgment_sha256=task.get("research_acknowledgment_sha256")), None)
     if plan.phase is not None:
         receipt.update(format=plan.mapping["format"], include_implicit=plan.implicit_grid is not None,
                        warnings_zh=plan.preview["warnings_zh"], warning_sha256=plan.preview["warning_sha256"])
@@ -650,6 +652,8 @@ def execute(job, context, build, private=None):
         cancel = getattr(context, "phase_cancel", None)
         if cancel is not None and cancel.cancelled():
             return dict(state="cancelled", outputs={}, summary={}, error=None)
+        if isinstance(exc, NonsmoothError):
+            return failed("failed", "study.nonsmooth", str(exc), **exc.details)
         traceback.print_exc()
         code = "study.invalid"
         if isinstance(exc, OSError) and exc.errno == 28:

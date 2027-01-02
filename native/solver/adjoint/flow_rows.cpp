@@ -3,25 +3,25 @@
 
 namespace tpmshx::adjoint {
 namespace {
-Scalar increment(System &s, const Scalar &x, const Scalar &y, const Scalar &z, double dx, double dy,
+Scalar increment(System &s, size_t j, const Scalar &x, const Scalar &y, const Scalar &z, double dx, double dy,
                  double offset, double flux, double scale, double velocity) {
     auto a = (y - x) / dx, b = (z - y) / dy;
     const auto l = std::abs(a.v), r = std::abs(b.v);
     const int choice = a.v * b.v <= 0. ? 0 : l <= r ? 1 : 2;
     const bool active = std::abs(flux) > scale && std::max(l * dx, r * dy) > 1.e-13 * velocity;
-    s.branch("momentum_minmod", choice, choice ? std::min({l, r, std::abs(l - r)}) : std::min(l, r), active);
+    s.branch(j, "momentum_minmod", choice, choice ? std::min({l, r, std::abs(l - r)}) : std::min(l, r), active);
     if (!choice)
         return 0.;
     return offset * (choice == 1 ? a : b);
 }
-Scalar correction(System &s, const Mesh &m, const Flow &f, size_t p, size_t d, size_t axis, const Scalar &lo,
+Scalar correction(System &s, const Mesh &m, size_t j, size_t p, size_t d, size_t axis, const Scalar &lo,
                   const Scalar &hi, double scale, double velocity) {
     const auto w = m.width[axis];
     const size_t i = m.coord(p)[axis], n = w.size;
     const bool staggered = d == axis;
     const auto face = m.face(d, p, -1);
     const size_t stride = m.stride[axis] + (d > axis ? m.stride[axis] / m.count[d] : 0);
-    const auto &v = f.velocity[d];
+    const auto &v = s.flow[j].velocity[d];
     const auto width = [&](int delta) {
         return w[std::clamp(static_cast<int>(i) + delta, 0, static_cast<int>(n) - 1)];
     };
@@ -32,18 +32,18 @@ Scalar correction(System &s, const Mesh &m, const Flow &f, size_t p, size_t d, s
     Scalar left, right;
     if (lo.v >= 0.) {
         if (i > (staggered ? 2u : 1u))
-            left = increment(s, v[face - 2 * stride], v[face - stride], v[face], distance(-2), distance(-1),
+            left = increment(s, j, v[face - 2 * stride], v[face - stride], v[face], distance(-2), distance(-1),
                              .5 * width(-1), lo.v, scale, velocity);
     } else if (staggered ? i > 1 : both) {
-        left = increment(s, v[face - stride], v[face], v[face + stride], distance(-1), distance(0),
+        left = increment(s, j, v[face - stride], v[face], v[face + stride], distance(-1), distance(0),
                          -.5 * width(staggered ? -1 : 0), lo.v, scale, velocity);
     }
     if (hi.v >= 0.) {
         if (both)
-            right = increment(s, v[face - stride], v[face], v[face + stride], distance(-1), distance(0),
+            right = increment(s, j, v[face - stride], v[face], v[face + stride], distance(-1), distance(0),
                               .5 * width(0), hi.v, scale, velocity);
     } else if (staggered ? i + 2 <= n : i + 2 < n) {
-        right = increment(s, v[face], v[face + stride], v[face + 2 * stride], distance(0), distance(1),
+        right = increment(s, j, v[face], v[face + stride], v[face + 2 * stride], distance(0), distance(1),
                           -.5 * width(staggered ? 0 : 1), hi.v, scale, velocity);
     }
     return lo * left - hi * right;
@@ -157,14 +157,14 @@ void System::momentum(size_t j) {
                         }
                     }
                     if (!F.terms.empty())
-                        branch("momentum_upwind", F.v >= 0., std::abs(F.v), std::abs(F.v) > roundoff);
+                        branch(j, "momentum_upwind", F.v >= 0., std::abs(F.v), std::abs(F.v) > roundoff);
                     const auto &upwind = sign * F.v >= 0. ? q : neighbor;
                     eq += diff * (q - neighbor) + sign * F * upwind;
                     scale += coupled ? std::abs(diff.v * (q.v - neighbor.v)) + std::abs(F.v * upwind.v)
                                      : (diff.v + std::abs(F.v)) * a.u;
                 }
                 if (state.sou) {
-                    const auto sou = correction(*this, m, f, p, d, b, flux[0], flux[1], roundoff, a.u);
+                    const auto sou = correction(*this, m, j, p, d, b, flux[0], flux[1], roundoff, a.u);
                     eq -= sou;
                     if (coupled)
                         scale += std::abs(sou.v);
@@ -172,7 +172,7 @@ void System::momentum(size_t j) {
             }
             const Scalar speed = root(speed2);
             Scalar drag = (f.mu[l] + f.mu[p]) / (f.permeability[l] + f.permeability[p]);
-            branch("darcy_only", speed.v < 1.e-10, std::abs(speed.v - 1.e-10));
+            branch(j, "darcy_only", speed.v < 1.e-10, std::abs(speed.v - 1.e-10));
             if (speed.v >= 1.e-10)
                 drag += .25 * (f.rho[l] + f.rho[p]) * (f.drag[l] + f.drag[p]) * speed;
             const double volume = (wl + wr) * area;

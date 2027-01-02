@@ -85,7 +85,8 @@ def compute(typ):
                 props[key] = nullable(study(dict(SCHEMA["FieldSpec"], x_decision="F[]")))
             elif key == "grid":
                 cell = obj(
-                    dict(x0=NUMBER, x1=NUMBER, y0=NUMBER, y1=NUMBER), L_cell_mm=POSITIVE, t_wall_mm=POSITIVE
+                    dict(x0=NUMBER, x1=NUMBER, y0=NUMBER, y1=NUMBER),
+                    L_cell_mm=POSITIVE, t_wall_mm=POSITIVE, L=POSITIVE, t=POSITIVE,
                 )
                 props[key] = nullable(obj(dict(cells=array(cell))))
             elif key == "pareto_x_decision":

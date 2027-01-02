@@ -357,11 +357,13 @@ def verify_package(plan, folder, *, expected_files=None):
 
 
 @_as_study
-def write_package(plan, folder, *, confirmed_warning_sha256=None, cancel=None):
+def write_package(plan, folder, *, confirmed_warning_sha256=None, research_handoff=False,
+                  research_acknowledgment_sha256=None, cancel=None):
     folder = Path(folder)
     if plan.phase is not None:
         receipt = phase.write_phase_bundle(
-            plan, folder, confirmed_warning_sha256=confirmed_warning_sha256, cancel=cancel
+            plan, folder, confirmed_warning_sha256=confirmed_warning_sha256, cancel=cancel,
+            research_handoff=research_handoff, research_acknowledgment_sha256=research_acknowledgment_sha256,
         )
         return dict(plan_sha256=receipt["plan_sha256"], files=receipt["files"])
     if shutil.disk_usage(folder.parent).free < plan.preview["estimated_bytes"]:

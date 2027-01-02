@@ -127,10 +127,9 @@ void System::thermal_rows() {
                         throw Failure{"nonsmooth", "unknown inflow"};
                     if (m.inside(c, d, sign)) {
                         const auto &a = state.sides[j];
-                        const bool active = std::abs(flux.v) > 1.e-13 * a.u * a.inlet.rho * m.face_area(d, c);
-                        branch("thermal_upwind", flux.v >= 0., std::abs(flux.v), active);
-                        if (face.limiter >= 0)
-                            branch("thermal_minmod", face.limiter, face.limiter_margin, active);
+                        const double roundoff = 1.e-13 * a.u * a.inlet.rho * m.face_area(d, c);
+                        branch(j, "thermal_upwind", flux.v >= 0., std::abs(flux.v), std::abs(flux.v) > roundoff);
+                        limiter(j, "thermal_minmod", face, flux.v, roundoff);
                         ++out.diagnostics[face.count > 1 ? "thermal_reconstructed" : "thermal_first_order"];
                     }
                     const double enthalpy = model_enthalpy(face.temperature, *side.cp);

@@ -94,6 +94,10 @@ def test_fixed_utc_desktop_and_core(
     with monkeypatch.context() as patch:
         patch.setattr(phase, "datetime", _Clock)
         receipt = desktop.write_package(old, first, confirmed_warning_sha256=confirmation)
+    for extra in (dict(research_handoff=True), dict(research_acknowledgment_sha256="1"*64)):
+        with pytest.raises(phase.BundleError, match="invalid"):
+            phase.write_phase_bundle(new, second, confirmed_warning_sha256=confirmation, **extra)
+        assert not second.exists()
     other = phase.write_phase_bundle(new, second, confirmed_warning_sha256=confirmation, created_utc=UTC)
     files = receipt["files"]
     assert other == dict(receipt, provenance_sha256=files[-1]["sha256"])

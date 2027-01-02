@@ -40,7 +40,7 @@ function row(seq){
   return {source:'geometry_surrogate_v1',seq,step:seq-1,evaluation:seq*2-1,backtracks:seq-1,
     control_sha256:sha(String(seq%10)),sampled_sha256:sha('a'),Q_adv_A_W:95+seq,Q_adv_B_W:-95-seq,
     T_out_A_K:326,T_out_B_K:320,dP_A_Pa:3600,dP_B_Pa:310,pressure_residuals:[-.02,.03],
-    max_grad_L:.02,max_grad_t:.002,node_distance_mm:[.125,.02],df_crossings:1,snap_changes:2,
+    max_grad_L:.02,max_grad_t:.002,node_distance_mm:[.125,.02],df_side:'right',df_crossings:1,snap_changes:2,
     df_patches:[{L_mm:[7,8],t_mm:[.4,.5],cells:768}],elapsed_ms:1234,replay_defect:1e-10,
     iterations_by_rhs:{Q_adv_A:6,dP_A:5,dP_B:7},linear_residual:1e-12,merit:-1,heat_objective:-1,
     penalties:{smooth:0,pressure:0},active_fingerprint:'4',branch_fingerprint:'5',metrics:{},feasible:false}
@@ -109,7 +109,21 @@ test('adjoint is independent of BO and discloses a disabled capability without s
   assert.match(form,/代理迭代优化 \+ 两次官方全求解复算/)
   assert.match(form,/128 \/ 1,024 维/)
   assert.match(form,/32 次/)
+  assert.match(form,/严格拒绝时.*不取单侧导数，不跨 DF 分片/)
+  const explicit=render(UI.AdjointForm,{study,caps:{...caps,default_settings:{...defaults,
+    adjoint:{...defaults.adjoint,branch_policy:'one_sided'}}}})
+  assert.match(explicit,/DF 右单侧导数，允许跨片并重置曲率/)
   assert.doesNotMatch(form,/Sobol|Pareto|qLog|PyTorch|n_init|q_batch/)
+})
+
+test('nonsmooth terminal retains the physical reason and explicit policy hint',async()=>{
+  const reason='焓重构阶段 B 侧在 enthalpy_minmod 遇到非光滑分支，活动裕量 0。请显式选择单侧分支策略。'
+  const issue={code:'nonsmooth',message_zh:reason,field:null,retryable:false,current_revision:null,
+    nonsmooth:{stage:'enthalpy',branch:'enthalpy_minmod',side:'B',active_margin:0,branch_policy:'reject'}}
+  await connect(()=>ok({kind:'adjoint',job,seq:2,settled:true,state:'failed',error:issue}))
+  const snap=await API.study(generation,{op:'status',job})
+  assert.deepEqual(snap.error,issue)
+  assert.equal(API.message(new API.StudyError(snap.error)),'nonsmooth · '+reason)
 })
 
 test('study API rejects stray branch fields before dispatching a valid adjoint task',async()=>{
@@ -158,7 +172,8 @@ test('study.trace accepts job or ref exclusively and keeps proxy rows out of off
   assert.equal((await trace({job})).rows.length,2)
   assert.equal((await trace({ref})).last_committed_seq,2)
   for(const bad of [{job,ref},{ref,limit:65},{ref,after_seq:-1},{job,x_decision:[]},{}])await assert.rejects(trace(bad))
-  for(const bad of [{attempt_id:randomUUID()},{last_committed_seq:3},{rows:[{...row(1),result_id:randomUUID()}]},
+  for(const bad of [{attempt_id:randomUUID()},{last_committed_seq:3},{rows:[{...row(1),df_side:'left'}]},
+    {rows:[{...row(1),df_side:null}]},{rows:[{...row(1),result_id:randomUUID()}]},
     {rows:[{...row(1),x_decision:[1]}]},{rows:[{...row(1),source:'official'}]},{rows:[{...row(1),iterations_by_rhs:null}]}]){
     response={...page([1],1),...bad}
     await assert.rejects(trace({ref}))

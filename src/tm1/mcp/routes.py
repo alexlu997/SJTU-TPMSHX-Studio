@@ -6,6 +6,7 @@ from pathlib import Path
 
 from tm1.applications.worker.study_security import digest, file_info, private_folder, read
 from tm1.applications.worker.job_store import failed
+from tm1.applications.worker.study_protocol import NonsmoothError
 
 from .protocol import Rejected
 from .workspace import atomic
@@ -303,6 +304,8 @@ def _bundle(args, context):
                 dest,
                 cancel=context.phase_cancel,
                 confirmed_warning_sha256=args.get("confirmed_warning_sha256"),
+                research_handoff=args.get("consent", {}).get("research_handoff", False),
+                research_acknowledgment_sha256=args.get("consent", {}).get("research_acknowledgment_sha256"),
             )
         )
     return summary
@@ -328,7 +331,9 @@ def export_paraview(args, context):
     cfg = inputs["config"]
     artifact = _artifact(inputs)
     _, run, _, result_id = artifact
-    stamp = core.verify_result(cfg, core.field(cfg), artifact)
+    zones = cfg.get("zones", {})
+    grid_run = inputs["source_kind"] == "run" and zones.get("enabled") and zones["axis"] == "grid"
+    stamp = core.verify_result(cfg, None if grid_run else core.field(cfg), artifact)
     if any(stamp[k] != inputs["source_hashes"][k] for k in ("metrics_sha256", "result_sha256")):
         raise Rejected("evidence_invalid")
     selected = args.get("design")
@@ -464,6 +469,8 @@ def _main():
                 return
             data.extend(block)
         result = _local_job(json.loads(data), reader, send)
+    except NonsmoothError as exc:
+        result = dict(state="failed", error=dict(code=exc.code, nonsmooth=exc.details))
     except Exception as exc:
         code = getattr(exc, "code", None) or getattr(exc, "data", {}).get("code", "compute_failed")
         result = dict(state="failed", error=dict(code=code.removeprefix("study.")))

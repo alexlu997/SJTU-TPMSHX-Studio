@@ -104,6 +104,11 @@ and maximum cell temperature (K) and absolute pressure (Pa) for each side.
 The raw fingerprint includes roundoff signs.
 The active fingerprint ignores fluxes below the relative roundoff threshold
 of 1e-13 and slopes with only roundoff variation. Both use the same Jacobian.
+Check `<branch>_margin` for all observations and `<branch>_active_margin`
+for the minimum over active observations only. With `branch_policy="reject"`,
+a zero active margin returns `nonsmooth` with `meta.branch` and `meta.side`.
+For a limiter, compare the absolute `branch_flux_kg_s` with
+`branch_roundoff_kg_s`. Inactive ties update the raw diagnostics only.
 
 ## Binding and loading rules
 

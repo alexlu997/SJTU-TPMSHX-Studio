@@ -48,6 +48,7 @@ ADJOINT_DEFAULTS = dict(
 )
 MESSAGES = dict(
     invalid="请核对输入、单位及字段范围。",
+    nonsmooth="伴随求导遇到非光滑分支。",
     unsupported="此构型不支持该操作。",
     adjoint_unsupported="当前计算服务不支持此伴随研究操作。",
     research_ack_required="请单独确认设计资格拒绝原因及研究级实验交接限制。",
@@ -99,6 +100,38 @@ def problem(code, field=None, revision=None):
         retryable=code
         in ("busy", "stale_revision", "stale_source", "not_ready", "disk_full"),
     )
+
+
+def nonsmooth_problem(details):
+    """Render only the bounded physical diagnostics from a solver or DF failure."""
+    validate(details, "AdjointNonsmooth", "nonsmooth")
+    stage = {"geometry": "几何代理", "flow": "流动残差", "thermal": "温度重构",
+             "enthalpy": "焓重构", "replay": "物理回放"}[details["stage"]]
+    side = details.get("side")
+    text = f"{stage}阶段" + (f" {side} 侧" if side else "") + f"在 {details['branch']} 遇到非光滑分支"
+    if "active_margin" in details:
+        text += f"，活动裕量 {details['active_margin']:.4g}"
+    if "flux_kg_s" in details:
+        text += f"，面通量 {details['flux_kg_s']:.4g} kg/s"
+    if details["stage"] == "geometry":
+        text += (f"，{details['axis']} 距节点 {details['node_distance_mm']:.4g} mm，"
+                 f"影响 {details['affected_cells']} 个单元，{details['coefficient']} 左右偏导数"
+                 f" {details['left_derivative']:.5g} 和 {details['right_derivative']:.5g}"
+                 f"（跳变 {details['jump']:.5g}）")
+    text += "。未返回梯度。"
+    if details["branch_policy"] == "reject":
+        text += "当前策略为严格拒绝，如需单侧导数请显式选择单侧分支策略。"
+    return dict(problem("nonsmooth"), nonsmooth=details, message_zh=text)
+
+
+class NonsmoothError(RuntimeError):
+    """Stop differentiation at a physical or geometric kink."""
+
+    code = "nonsmooth"
+
+    def __init__(self, **details):
+        self.details = details
+        super().__init__("nonsmooth: " + nonsmooth_problem(details)["message_zh"])
 
 
 def reject(code="invalid", field=None, revision=None):

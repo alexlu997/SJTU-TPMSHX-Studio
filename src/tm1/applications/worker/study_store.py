@@ -26,7 +26,7 @@ from .history_store import (
     _sha256_file_raw,
 )
 from .job_store import compact, TERMINAL
-from .study_protocol import CONTRACT, is_id, problem, reject, validate
+from .study_protocol import CONTRACT, is_id, nonsmooth_problem, problem, reject, validate
 from .study_security import digest, pinned_tree, read
 
 ROUTES = dict(
@@ -1665,7 +1665,7 @@ class StudyStore:
         error = (data.get("error") or {}).get("code", "")
         if state in ("failed", "interrupted"):
             code = error.removeprefix("study.")
-            r["error"] = problem(
+            r["error"] = nonsmooth_problem(data["error"]["details"]) if code == "nonsmooth" else problem(
                 code
                 if code
                 in (

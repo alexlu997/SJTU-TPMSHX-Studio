@@ -4,7 +4,7 @@ import type {Code, NtopBuild, NtopCheck, NtopConfigure, NtopProfile, NtopRecover
 import type {Certification, Err, JobKey, Key, Pick, Ref, Reply, Request, Responses, ResearchSave, Row, Save, Snap, Task, Template, Tiny, View} from './types'
 
 export const ntopErrors:Record<Code,string>={
-  adjoint_unsupported:'当前计算服务不支持此伴随研究操作。',research_ack_required:'请单独确认研究级实验交接限制。',
+  nonsmooth:'伴随求导遇到非光滑分支。',adjoint_unsupported:'当前计算服务不支持此伴随研究操作。',research_ack_required:'请单独确认研究级实验交接限制。',
   handoff_disabled:'当前方案不满足交接条件，请检查官方复算、设计资格和几何检查。',
   invalid:'请核对建模选项。',unsupported:'当前计算服务不支持此操作。',missing_dependency:'缺少所需组件，请检查安装。',
   busy:'已有任务进行中，请稍后再试。',closing:'工作台正在关闭。',stale_generation:'会话已更换，请重新核对任务。',
@@ -27,7 +27,7 @@ export const ntopErrors:Record<Code,string>={
 export const recoverable=(code:Code)=>['submit_unknown','cancel_unknown','download_pending','save_cancelled','publish_unknown','delivery_unverified'].includes(code)
 export class StudyError extends Error {
   constructor(readonly issue:Err,readonly requestId?:string,readonly accepted=false){
-    super((issue.field?issue.field+' · ':'')+issue.message_zh+(issue.code==='publish_unknown'?
+    super((issue.code==='nonsmooth'?'nonsmooth · ':issue.field?issue.field+' · ':'')+issue.message_zh+(issue.code==='publish_unknown'?
       ` 请先核验原请求${requestId?' '+requestId:''}和目标文件夹，切勿重复发布。`:''))
   }
 }
@@ -351,7 +351,7 @@ export async function study<R extends Request>(generation:number,request:R):Prom
     for(const row of value.rows){
       exact(row,'seq step evaluation source elapsed_ms control_sha256 sampled_sha256 Q_adv_A_W Q_adv_B_W dP_A_Pa dP_B_Pa '+
         'T_out_A_K T_out_B_K metrics merit heat_objective feasible pressure_residuals penalties max_grad_L max_grad_t '+
-        'df_patches node_distance_mm df_crossings snap_changes backtracks replay_defect linear_residual iterations_by_rhs '+
+        'df_side df_patches node_distance_mm df_crossings snap_changes backtracks replay_defect linear_residual iterations_by_rhs '+
         'active_fingerprint branch_fingerprint')
       requireValue(count(row.seq,1,value.watermark)&&row.step===row.seq-1&&row.source==='geometry_surrogate_v1'&&
         count(row.evaluation,1,128)&&sha(row.control_sha256)&&sha(row.sampled_sha256)&&
@@ -359,6 +359,7 @@ export async function study<R extends Request>(generation:number,request:R):Prom
         [row.Q_adv_A_W,row.Q_adv_B_W,row.dP_A_Pa,row.dP_B_Pa,row.T_out_A_K,row.T_out_B_K,row.max_grad_L,row.max_grad_t,
           row.replay_defect,row.linear_residual,row.merit,row.penalties?.smooth,row.penalties?.pressure].every(Number.isFinite)&&
         Array.isArray(row.node_distance_mm)&&row.node_distance_mm.length===2&&row.node_distance_mm.every(Number.isFinite)&&
+        (row.df_side==='right'||row.df_side===null&&row.df_crossings===0&&row.snap_changes===0)&&
         Number.isFinite(row.heat_objective)&&[row.df_crossings,row.snap_changes,row.backtracks].every(n=>count(n,0))&&
         row.iterations_by_rhs&&Object.values(row.iterations_by_rhs).every(n=>count(n,0))&&
         Array.isArray(row.df_patches)&&row.df_patches.every(p=>count(p.cells)&&[p.L_mm,p.t_mm].every(pair=>

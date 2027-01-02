@@ -120,7 +120,12 @@ def _prefix(out, frozen):
     rows, history = [], []
     previous = None
     for seq, entry in enumerate(head["entries"], 1):
-        rows.append(_step(out / "trace", seq, entry))
+        row = _step(out / "trace", seq, entry)
+        strict = opts["branch_policy"] == "reject"
+        if (row["df_side"] != (None if strict else "right")
+                or strict and (row["df_crossings"] or row["snap_changes"])):
+            reject("evidence_invalid")
+        rows.append(row)
         cp = design._read_checkpoint(read(out / "trace" / f"checkpoint_{seq:04d}.json"))
         last = cp["history"][-1]
         history.append(last)
@@ -258,7 +263,6 @@ def _quality(config, sample, cancel):
 
 def phase_plan(cfg, task, accepted, source, artifact, cancel):
     """Bind candidate QC and the original qualification of both roles to the offline plan."""
-    from tm1.applications.worker.study_protocol import research_acknowledgment_sha256
     from . import phase_bundle as phase
     from .adjoint_design import adjoint_certification
 
@@ -298,20 +302,7 @@ def phase_plan(cfg, task, accepted, source, artifact, cancel):
     preview = plan.preview
     cert = adjoint_certification(**roles, pressure_factor=original["adjoint"]["pressure_factor"],
                                  qc=_qc_state(preview["qc"]))
-    terms = dict(states=cert["states"], design=cert["design"], watermark=cert["watermark"], certification=cert)
-    if cert["watermark"]:
-        terms["disclaimer_zh"] = "研究级实验交接。设计资格未通过。仅限离线研究，禁止直接用于制造或远端建模。"
-    preview.update(terms, route="phase_v2")
-    if not preview["export_allowed"] or cert["states"]["handoff"] not in ("ready", "research_only"):
-        preview.update(export_allowed=False, preview_token=None)
-        return plan
-    for doc in (plan.mapping, plan.provenance):
-        doc.pop("plan_sha256")
-        doc.update(terms)
-    phase._seal(plan, cancel)
-    if preview["export_allowed"] and cert["states"]["handoff"] == "research_only":
-        preview["research_acknowledgment_sha256"] = research_acknowledgment_sha256(preview["plan_sha256"])
-    return plan
+    return phase.bind_adjoint_certification(plan, cert, cancel=cancel)
 
 
 def _report(out, frozen, *, state, termination, checkpoint=None, official=None, quality=None, reason=None):

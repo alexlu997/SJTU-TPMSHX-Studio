@@ -72,20 +72,46 @@ reading search fields. One request UUID and normalized intent identify one
 job. On a lost response, call `study.lookup` with the same UUID.
 Reject a changed intent as `study.request_conflict`.
 
+Use `reject` by default. Ignore inactive flux ties at the roundoff limit.
+Stop differentiation at a zero active margin or a material jump in a DF
+partial derivative at a knot, snap band or air clamp. Never switch policy
+after a failure. For a DF boundary trial, halve the step up to eight times.
+Accept only feasible improvements on the same DF patches with unchanged
+snap flags. Stop with `no_feasible_ascent` if none pass within budget.
+With explicit `one_sided`, use the right DF derivative at interior knots
+and the inward derivative at endpoints. Reset the optimizer curvature
+after a patch or snap change.
+
 ## Status and trace
 
 Use `Job={request_id, job_id}` for `study.status` and `study.control`.
-The heartbeat carries `job, attempt_id, seq, stage, accepted_steps, max_steps,
-evaluations, max_evaluations, last_committed_seq, supported_actions,
-elapsed_ms, message_zh`. Use the stages in `AdjointStage`. Clients can
-coalesce heartbeats. A trial changes the evaluation count only.
+The public heartbeat carries `job, attempt_id, seq, stage, stage_zh,
+accepted_steps, max_steps, evaluations, max_evaluations, last_committed_seq,
+restart_count, curvature_reset, supported_actions, percent, elapsed_ms,
+message_zh`. Use the stages in `AdjointStage`. The Worker sets `stage_zh`
+from `message_zh`. Allow a null `percent` when the stage has no estimate.
+`restart_count` counts resumed attempts. A resume sets `curvature_reset`
+to true. A line search can also reset curvature within an attempt.
+Clients can coalesce heartbeats. A trial does not advance the trace.
+
+For a terminal branch failure, return `state="failed"` and
+`error.code="nonsmooth"`. Show `error.message_zh` with the stage, branch,
+available physical evidence and the explicit policy choice. Preserve
+`error.nonsmooth={stage, branch, branch_policy, ...}` in the job status.
+For a native branch, use `flow`, `thermal`, `enthalpy` or `replay` as the
+stage. Include `side` and `active_margin` for an active tie. A limiter also
+reports `flux_kg_s` and `roundoff_kg_s`. For `geometry`, require `df_knot`
+or `df_snap` as the branch and include `axis`, `coefficient`,
+`node_distance_mm`, `affected_cells`, `left_derivative`, `right_derivative`
+and `jump`. Use the first coefficient with a jump as the witness and count
+each affected cell once. A failed point has no gradient or trace row.
 
 Send `study.trace` with `{v:1, op:"trace", after_seq, limit}` and exactly
 one of `job:Job` for a live job or `ref:Ref` for a sealed attempt.
 Omit the other key. Start at integer `after_seq=0`. Use a nonnegative
 cursor and an integer limit from 1 through 64. Return
-`{attempt_id, last_committed_seq, rows, has_more}` at one committed
-watermark. Return only consecutive rows above the cursor up to that
+`{attempt_id, last_committed_seq, watermark, rows, has_more}` from one
+committed head. Require `watermark == last_committed_seq`. Return only consecutive rows above the cursor up to that
 watermark and page limit. Return an empty array at the watermark.
 Set `has_more` if the page ends before the watermark. Reject an invalid
 source or a cursor beyond its prefix. Advance to the last row, merge by
@@ -93,12 +119,19 @@ source or a cursor beyond its prefix. Advance to the last row, merge by
 
 The initial row has `seq=1, step=0`. Increment both once per accepted step.
 Each row carries `seq, step, evaluation, source="geometry_surrogate_v1",
-control_sha256, Q_adv_A_W, Q_adv_B_W, dP_A_Pa, dP_B_Pa, T_out_A_K,
-T_out_B_K, merit, heat_objective, penalties{smooth,pressure},
+control_sha256, sampled_sha256, Q_adv_A_W, Q_adv_B_W, dP_A_Pa, dP_B_Pa,
+T_out_A_K, T_out_B_K, metrics, merit, heat_objective, penalties{smooth,pressure},
 pressure_residuals[2], feasible, max_grad_L, max_grad_t, replay_defect,
-linear_residual, iterations_by_rhs, df_patches, node_distance_mm,
-df_crossings, snap_changes, active_fingerprint, backtracks, elapsed_ms`.
-Send fingerprints as strings. Keep control vectors in the local archive.
+linear_residual, iterations_by_rhs, df_side, df_patches, node_distance_mm,
+df_crossings, snap_changes, active_fingerprint, branch_fingerprint,
+backtracks, elapsed_ms`. Send both fingerprints as strings. Use
+`metrics={Q_adv_A, Q_adv_B, dP_A, dP_B, T_out_A, T_out_B}` with the same
+values and units as the six flat fields. Use `Q_adv_A, dP_A, dP_B` as
+the keys in `iterations_by_rhs`. Each DF patch holds `L_mm[2], t_mm[2],
+cells`. Give the two minimum node distances in L, t order. Use
+`df_side=null` for strict steps and require `df_crossings == snap_changes == 0`.
+For explicit one-sided steps, record `df_side="right"`.
+Keep control vectors in the local archive.
 Label thumbnails as proxy geometry. Never issue an official ID, Pick,
 export source or official fact link for a proxy step.
 
@@ -158,7 +191,15 @@ confirmation digests before admission and publication. Match
 warnings exist. Omit it otherwise. Never substitute either digest for
 the other. Return `study.research_ack_required` for missing or mismatched
 research consent. Invalidate the preview on any evidence or policy change.
-A research package retains the rejection after publication.
+Require both research fields again at the package writer, even with an
+empty warning list. Reject research fields on an ordinary export.
+Both `ntop_mapping.json` and `provenance.json` carry
+`source_format="optimization_adjoint_v1"`, `certification`, `states`,
+`design`, `design_by_role` and `watermark`. A rejected design retains
+the reasons and `disclaimer_zh` in each file. Permit offline integrity
+checks. Before any schema request or job submission, require the same
+positive qualification in both documents, verified calibration, eligible
+roles with empty reasons, a null watermark and `handoff="ready"`.
 
 ## Read tickets and ownership
 

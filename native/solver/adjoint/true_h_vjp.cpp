@@ -111,16 +111,15 @@ void System::true_h_rows() {
                     const bool interior = mesh.inside(c, d, sign);
                     if (!interior && !flux.v)
                         throw Failure{"nonsmooth", "zero boundary mass flow"};
-                    const bool active = std::abs(flux.v) > 1.e-13 * a.u * a.inlet.rho * mesh.face_area(d, c);
-                    branch("enthalpy_upwind", flux.v >= 0., std::abs(flux.v), active);
+                    const double roundoff = 1.e-13 * a.u * a.inlet.rho * mesh.face_area(d, c);
+                    branch(j, "enthalpy_upwind", flux.v >= 0., std::abs(flux.v), std::abs(flux.v) > roundoff);
                     Index fc = c;
                     fc[d] += sign > 0;
                     const auto face = model_h_coupled::reconstruct_face_derivative(
                         mesh, sides[j], view(h[j]), d, fc, flux.v);
                     if (face.unknown_inflow)
                         throw Failure{"nonsmooth", "unknown enthalpy inflow"};
-                    if (face.limiter >= 0)
-                        branch("enthalpy_minmod", face.limiter, face.limiter_margin, active);
+                    limiter(j, "enthalpy_minmod", face, flux.v, roundoff);
                     Scalar hf(face.temperature);
                     for (int b = 0; b < face.count; ++b)
                         hf.add(f.h[face.cells[b]], face.weights[b]);

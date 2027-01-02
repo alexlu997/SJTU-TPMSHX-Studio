@@ -332,7 +332,35 @@ def test_research_bundle_and_official_source_checks(tmp_path):
                    sample=dict(route="phase_v2", counts=[9, 5, 5], sampling="boundaries"))
     plan = adjoint_study.phase_plan(cfg, request, accepted, source, artifact, None)
     target = tmp_path / "research"
-    receipt = phase.write_phase_bundle(plan, target, confirmed_warning_sha256=plan.preview["warning_sha256"])
+    warning, ack = plan.preview["warning_sha256"], plan.preview["research_acknowledgment_sha256"]
+    sha = plan.preview["plan_sha256"]
+    assert len({warning, ack, sha}) == 3
+    for handoff, consent, confirmed in ((False, None, warning), (True, None, warning), (False, ack, warning),
+                                        (True, sha, warning), (True, warning, ack), (True, ack, sha)):
+        with pytest.raises(phase.BundleError, match="research_ack_required|invalid"):
+            phase.write_phase_bundle(plan, target, confirmed_warning_sha256=confirmed,
+                                     research_handoff=handoff, research_acknowledgment_sha256=consent)
+        assert not target.exists()
+    # A warning-free QC fixture retains the real candidate's original rejection evidence.
+    quiet = replace(plan, preview=deepcopy(plan.preview), mapping=deepcopy(plan.mapping),
+                    provenance=deepcopy(plan.provenance))
+    for doc in (quiet.preview, quiet.mapping, quiet.provenance):
+        doc.pop("plan_sha256")
+        doc["warnings_zh"] = []
+        doc["states"]["qc"] = doc["certification"]["states"]["qc"] = "pass"
+        if "qc" in doc:
+            doc["qc"].update(state="pass", warnings=[])
+    phase._seal(quiet, None)
+    quiet_ack = research_acknowledgment_sha256(quiet.preview["plan_sha256"])
+    quiet.preview["research_acknowledgment_sha256"] = quiet_ack
+    assert quiet.preview["warning_sha256"] is None
+    for handoff, consent in ((False, None), (True, None), (False, quiet_ack), (True, ack)):
+        with pytest.raises(phase.BundleError, match="research_ack_required"):
+            phase.write_phase_bundle(quiet, target, research_handoff=handoff, research_acknowledgment_sha256=consent)
+        assert not target.exists()
+    phase.write_phase_bundle(quiet, tmp_path / "quiet", research_handoff=True, research_acknowledgment_sha256=quiet_ack)
+    receipt = phase.write_phase_bundle(plan, target, confirmed_warning_sha256=warning,
+                                       research_handoff=True, research_acknowledgment_sha256=ack)
     assert receipt["watermark"] == "research_unqualified" and receipt["disclaimer_zh"]
     assert receipt["design"] == report["certification"]["design"] and receipt["design"]["eligible"] is False
     files = phase.verify_phase_bundle(target, plan=plan, expected_files=receipt["files"])

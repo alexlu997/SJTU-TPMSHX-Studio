@@ -46,7 +46,7 @@ def _axis_data(axes, widths, lengths):
 def _parameters(config, uniform, context):
     geometry, solver = config.geometry, config.solver
     continuous = config.zones.enabled and config.zones.axis == 'continuous'
-    cells = config.zones.grid['cells'] if config.zones.enabled and not continuous else None
+    cells = config.zones.grid_cells() if config.zones.enabled and not continuous else None
     params = dict(L=geometry.L_dom_m, H=geometry.H_dom_m, Lz=float(geometry.Lz_m),
         Nx=solver.Nx, Ny=solver.Ny, Nz=solver.Nz,
         u_A=config.fluid_A.u_mps, u_B=config.fluid_B.u_mps,

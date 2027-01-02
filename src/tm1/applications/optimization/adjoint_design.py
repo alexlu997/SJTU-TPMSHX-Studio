@@ -222,7 +222,7 @@ class DesignProblem:
         smooth, gradient = field_smoothness.slope_penalty(controls, self.domain_m, self.settings.limits)
         return float(smooth * self.settings.smooth_weight), self._pullback(gradient * self.settings.smooth_weight)
 
-    def _geometry(self, x):
+    def _geometry(self, x, *, values_only=False):
         ctrl = self.filtered(x)
         field = phase_bundle.field(_with_controls(self.config, ctrl).to_dict())
         maxima = tuple(field_smoothness.gradient_certificate(field, k)[0] for k in ("L", "t"))
@@ -231,18 +231,32 @@ class DesignProblem:
         geometry = geometry_surrogate_v1(self.settings.topology, *sampled_mm,
                                          fluids=(self.config.fluid_A.type, self.config.fluid_B.type),
                                          k_s_W_mK=self.config.geometry.k_s_W_mK,
+                                         branch_policy="one_sided" if values_only else self.policy["branch_policy"],
                                          desktop_hx_v1=self.config.flags.desktop_hx_v1,
                                          df_scales=[s["scales"][:2] for s in self.case.prepared["sides"]],
                                          per_cell_hx_transfer=self.config.flags.per_cell_hx_transfer)
         return ctrl, maxima, sampled, geometry
 
     def evaluate(self, x, *, values_only=False, cancel=None, on_stage=None):
-        ctrl, maxima, sampled, geometry = self._geometry(x)
+        ctrl, maxima, sampled, geometry = self._geometry(x, values_only=values_only)
         result = self.case.solve(OBJECTIVES, surrogate_fields=geometry.fields, values_only=values_only,
                                  options={"branch_policy": self.policy["branch_policy"]}, cancel=cancel)
         if result["status"] == "cancelled":
             raise CancelledError("Adjoint cancelled")
-        diag = dict(result["diagnostics"], **result["meta"])
+        policy = self.policy["branch_policy"]
+        diag = dict(result["diagnostics"], **result["meta"], df_side="right" if policy == "one_sided" else None)
+        if result["status"] == "nonsmooth":
+            branch = diag.get("branch", result["reason"])
+            stage = ("enthalpy" if "enthalpy" in branch else "thermal" if "thermal" in branch
+                     else "flow" if "branch" in diag else "replay")
+            details = {}
+            if "side" in diag:
+                details["side"] = diag["side"]
+            if branch + "_active_margin" in diag:
+                details["active_margin"] = diag[branch + "_active_margin"]
+            if "branch_flux_kg_s" in diag:
+                details.update(flux_kg_s=diag["branch_flux_kg_s"], roundoff_kg_s=diag["branch_roundoff_kg_s"])
+            raise study_protocol.NonsmoothError(stage=stage, branch=branch, branch_policy=policy, **details)
         if result["status"] != "ok" or result["source"] != "geometry_surrogate_v1":
             raise RuntimeError((result["status"], result["reason"], diag))
         if on_stage:
@@ -371,6 +385,7 @@ def _record(point, merit, settings, previous, backtracks, step, evaluation, elap
     diag = dict(point.diagnostics)
     for key in ("active_fingerprint", "branch_fingerprint"):
         diag[key] = diag[key + "_str"]
+    study_protocol.validate(diag["df_side"], "AdjointDFSide?", "trace.df_side")
     controls = point.controls.ravel().tolist()
     return dict(seq=step + 1, step=step, evaluation=evaluation, source=VERSION, elapsed_ms=elapsed_ms,
                 control_sha256=phase_bundle.digest(controls), sampled_sha256=_sample_hash(point.sampled_mm),
@@ -383,7 +398,8 @@ def _record(point, merit, settings, previous, backtracks, step, evaluation, elap
                 penalties=dict(smooth=point.smooth, pressure=merit.value(point) + point.values[0] / merit.Q_ref
                                - point.smooth),
                 max_grad_L=point.max_grad[0], max_grad_t=point.max_grad[1],
-                df_patches=point.geometry.df_patches(), node_distance_mm=point.geometry.node_distance_mm,
+                df_side=diag["df_side"], df_patches=point.geometry.df_patches(),
+                node_distance_mm=point.geometry.node_distance_mm,
                 df_crossings=int(branches[:2].sum()), snap_changes=int(branches[2:].sum()),
                 backtracks=backtracks, diagnostics=diag, controls_mm=controls, x=point.x.tolist())
 
@@ -612,7 +628,14 @@ def optimize_design(settings=None, *, method="L-BFGS-B", steps=None, progress=No
         nonlocal cached
         boundary()
         if not np.array_equal(x, cached.x):
-            cached = solve(x)
+            try:
+                cached = solve(x)
+            except study_protocol.NonsmoothError as exc:
+                if exc.details["stage"] != "geometry":
+                    raise
+                # A trial on a DF kink has no gradient for the line search.
+                accept(x, skip_first=True)
+                raise _Restart
             boundary()
         return cached
 
@@ -624,14 +647,25 @@ def optimize_design(settings=None, *, method="L-BFGS-B", steps=None, progress=No
         return (merit.feasible(point, settings) and merit.value(point) < merit.value(current)
                 and point.values[0] > current.values[0])
 
-    def accept(x):
+    def accept(x, *, skip_first=False):
         nonlocal current, cached
-        trial = evaluate(x)
         if np.array_equal(x, current.x):
             return
-        for backtracks in range(9):
+        for backtracks in range(int(skip_first), 9):
+            boundary()
+            trial_x = current.x + (x - current.x) * 0.5**backtracks if backtracks else x
+            trial = cached if np.array_equal(trial_x, cached.x) else solve(trial_x, values_only=True)
+            boundary()
+            if branch_policy == "reject" and not np.array_equal(trial.geometry.branches, current.geometry.branches):
+                continue
             if trial.jacobian is None and improves(trial):
-                trial = evaluate(trial.x)
+                try:
+                    trial = solve(trial.x)
+                except study_protocol.NonsmoothError as exc:
+                    if exc.details["stage"] != "geometry":
+                        raise
+                    continue
+                boundary()
             if improves(trial):
                 commit(trial, current, backtracks)
                 current = cached = trial
@@ -640,10 +674,8 @@ def optimize_design(settings=None, *, method="L-BFGS-B", steps=None, progress=No
                 if len(history) > steps or backtracks or row["df_crossings"] or row["snap_changes"]:
                     raise _Restart
                 return
-            if backtracks < 8:
-                boundary()
-                trial = solve(current.x + (x - current.x) * 0.5**(backtracks + 1), values_only=True)
-                boundary()
+        if branch_policy == "reject":
+            raise _Stop("no_feasible_ascent")
         raise _Restart
 
     constraints = ()
@@ -970,7 +1002,8 @@ def _quality(config, sample):
     plan = from_control_field(field, sample["counts"], delta=config["geometry"]["delta_levelset"], workers=1)
     ports = phase_bundle.ports(config, list(plan.domain_mm))
     qc = quality_check(plan, ports=ports, min_wall_mm=sample["min_wall_mm"],
-                       refinement=check_refinement(plan, field))
+                       refinement=check_refinement(plan, field),
+                       calibrated=phase_bundle.tpms(config, field)["geometry_model"] != "co2")
     if not phase_bundle._certified(qc):
         raise RuntimeError(("full-voxel QC rejected", qc["failures"], qc["unresolved"]))
     return qc
@@ -998,8 +1031,8 @@ def _write_manifest(path, manifest):
     verified = json.loads(path.read_text(encoding="utf-8"))
     if (
         verified.get("software_digests") != manifest["software_digests"]
-        or verified.get("bundle_receipt", {}).get("provenance_sha256")
-        != manifest["bundle_receipt"]["provenance_sha256"]
+        or verified.get("bundle_receipt") != manifest["bundle_receipt"]
+        or verified.get("certification") != manifest["certification"]
     ):
         raise RuntimeError("manifest readback mismatch")
 
@@ -1075,11 +1108,32 @@ def _reclaim_abandoned_stages(root: Path) -> None:
             continue
 
 
-def certify_adjoint_design(optimization, output, *, accept_research_warnings=False):
-    """Replay both designs, check the continuous solids and verify an offline Route 2 handoff.
+def _offline_phase_plan(candidate, directory, sample, certification, software, policy, settings):
+    cfg = candidate["config"]
+    field = phase_bundle.field(cfg)
+    hashes = dict(candidate["source_hashes"])
+    archive = dict(directory=directory, case_dir=directory, case_id=candidate["case_id"],
+                   result_id=candidate["result_id"])
+    stamp = phase_bundle._archived_result(cfg, field, archive, hashes)
+    stamp.update(source_kind="adjoint", role="candidate", source_step=candidate["source_step"],
+                 source_sha256=candidate["row_sha256"], config_sha256=hashes["config_sha256"], warnings_zh=[])
+    hashes.update(row_sha256=candidate["row_sha256"], sampled_sha256=candidate["sampled_sha256"],
+                  control_sha256=candidate["control_sha256"], smoothness=settings.limits,
+                  smoothness_check=candidate["smoothness"], solver_policy=policy)
+    plan = phase_bundle.build_phase_plan(
+        cfg, field, *phase_bundle.domain(cfg, None), sample, stamp, study_protocol.ADJOINT_REPORT_FORMAT,
+        dict(original=dict(kind="adjoint", field_spec=settings.spec), software=software), hashes,
+    )
+    return phase_bundle.bind_adjoint_certification(plan, certification)
 
-    Warning acceptance here applies only to this local research package.
-    It does not authorize a build, manufacture or a workstation transfer.
+
+def certify_adjoint_design(optimization, output, *, accept_research_warnings=False, research_handoff=False,
+                           research_acknowledgment_sha256=None):
+    """Replay both designs before any offline handoff.
+
+    A rejected design defaults to a report only. To request the offline package, set research_handoff
+    and supply a digest or a callback that obtains the user's digest from the sealed preview.
+    Geometric warning acceptance is separate.
     """
     from tm1.applications.ntop.bridge import verify_sealed_v2_bundle
     from tm1.file_io.output_lock import hold_lock
@@ -1134,25 +1188,41 @@ def certify_adjoint_design(optimization, output, *, accept_research_warnings=Fal
             baseline_qc = _quality(official["baseline"]["config"], sample)
             candidate = official["candidate"]
             qc = _quality(candidate["config"], sample)
-            directory = stage / "candidate"
-            archive = dict(directory=directory, case_dir=directory, case_id=candidate["case_id"],
-                           result_id=candidate["result_id"])
-            plan = phase_bundle.build_standalone_phase_plan(
-                candidate["config"], sample=sample, source_kind="run", source_hashes=candidate["source_hashes"],
-                accepted=dict(archive=archive), workers=1,
-            )
-            preview = plan.preview
-            if (not preview["export_allowed"] or preview["stamp"]["integrity"] != "result_verified"
-                    or preview["qc"] != qc):
-                raise RuntimeError(("archive QC did not reproduce the certificate", preview["qc"]["unresolved"]))
-            if preview["warnings_zh"] and not accept_research_warnings:
-                raise RuntimeError(("offline research warning acceptance required", preview["warnings_zh"]))
-            bundle = stage / "phase_v2"
-            receipt = phase_bundle.write_phase_bundle(plan, bundle, confirmed_warning_sha256=preview["warning_sha256"])
-            files = phase_bundle.verify_phase_bundle(bundle, plan=plan, expected_files=receipt["files"])
-            sealed = verify_sealed_v2_bundle(bundle, expected_provenance_sha256=receipt["provenance_sha256"])
-            if len(files) != 14 or sealed["mapping"]["plan_sha256"] != receipt["plan_sha256"]:
-                raise RuntimeError("invalid Route 2 receipt")
+            certification = adjoint_certification(**official, pressure_factor=settings.pressure_factor,
+                                                  qc=qc.get("state", "unresolved"))
+            software = _software(loaded)
+            handoff = certification["states"]["handoff"]
+            receipt = None
+            reason = None
+            preview = dict(warning_sha256=None, warnings_zh=[])
+            ack = research_acknowledgment_sha256
+            if handoff != "research_only" and (research_handoff is not False or ack is not None):
+                raise phase_bundle.BundleError("invalid", "research_handoff")
+            if handoff == "disabled":
+                reason = "handoff_disabled"
+            else:
+                plan = _offline_phase_plan(candidate, stage / "candidate", sample, certification,
+                                           software, policy, settings)
+                preview = plan.preview
+                if (not preview["export_allowed"] or preview["stamp"]["integrity"] != "result_verified"
+                        or preview["qc"] != qc):
+                    raise RuntimeError(("archive QC did not reproduce the certificate", preview["qc"]["unresolved"]))
+                if handoff == "research_only" and research_handoff is False and ack is None:
+                    reason = "research_ack_required"
+                else:
+                    if preview["warnings_zh"] and accept_research_warnings is not True:
+                        raise RuntimeError(("offline research warning acceptance required", preview["warnings_zh"]))
+                    if research_handoff is True and callable(ack):
+                        ack = ack(deepcopy(preview))
+                    bundle = stage / "phase_v2"
+                    receipt = phase_bundle.write_phase_bundle(
+                        plan, bundle, confirmed_warning_sha256=preview["warning_sha256"],
+                        research_handoff=research_handoff, research_acknowledgment_sha256=ack,
+                    )
+                    files = phase_bundle.verify_phase_bundle(bundle, plan=plan, expected_files=receipt["files"])
+                    sealed = verify_sealed_v2_bundle(bundle, expected_provenance_sha256=receipt["provenance_sha256"])
+                    if len(files) != 14 or sealed["mapping"]["plan_sha256"] != receipt["plan_sha256"]:
+                        raise RuntimeError("invalid Route 2 receipt")
 
             discrepancy = {}
             for name, point in (("baseline", optimization.first), ("candidate", best)):
@@ -1162,8 +1232,6 @@ def certify_adjoint_design(optimization, output, *, accept_research_warnings=Fal
                     for key, value in official[name]["metrics"].items()
                 }
             merit = optimization.merit
-            certification = adjoint_certification(**official, pressure_factor=settings.pressure_factor,
-                                                  qc=qc.get("state", "unresolved"))
             manifest = dict(
                 settings=asdict(settings), config=candidate["config"], controls=best.controls.tolist(),
                 method=optimization.method, termination=optimization.termination, history=optimization.history,
@@ -1174,7 +1242,9 @@ def certify_adjoint_design(optimization, output, *, accept_research_warnings=Fal
                 improvement_W=comparison["improvement_W"], surrogate_vs_official=discrepancy,
                 sample=sample, baseline_qc=baseline_qc, qc=qc, bundle_receipt=receipt,
                 warning_sha256=preview["warning_sha256"], warnings_zh=preview["warnings_zh"],
-                research_warning_acceptance=accept_research_warnings, software_digests=_software(loaded),
+                bundle_reason=reason, plan_sha256=preview.get("plan_sha256"), research_handoff=research_handoff,
+                research_acknowledgment_sha256=ack, disclaimer_zh=preview.get("disclaimer_zh"),
+                research_warning_acceptance=accept_research_warnings, software_digests=software,
             )
             _write_manifest(stage / "manifest.json", manifest)
             _reclaim_abandoned_stages(root)
@@ -1209,25 +1279,37 @@ def certify_adjoint_design(optimization, output, *, accept_research_warnings=Fal
         raise
 
 
+def _confirm_research(preview):
+    print(preview["disclaimer_zh"], preview["design"]["reasons"], flush=True)
+    print("Research acknowledgment SHA-256:", preview["research_acknowledgment_sha256"], flush=True)
+    return input("Enter the research digest to confirm this offline handoff: ").strip()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Optimize and certify a local 3D air/water research design.",
-        epilog="For the benchmark, use --output RUN --accept-research-warnings. "
-               "Expect cut fragments and exposed ports. Inspect manifest.json before any further use.",
+        epilog="For a rejected design, the default output contains only the archives and the report. "
+               "To export a marked offline bundle, use --research-handoff and confirm the separate digest.",
     )
-    parser.add_argument("--output", type=Path, required=True, help="New directory for both archives and the bundle")
+    parser.add_argument("--output", type=Path, required=True, help="New directory for the archives, report and any authorized bundle")
     parser.add_argument("--steps", type=int, default=3, help="Maximum accepted iterations")
     parser.add_argument("--accept-research-warnings", action="store_true",
                         help="Accept recorded geometric warnings for offline research export only")
+    parser.add_argument("--research-handoff", action="store_true",
+                        help="Prompt for the independent digest of a rejected design. Offline use only.")
     args = parser.parse_args(argv)
     _reclaim_abandoned_stages(args.output)
     if args.output.exists() or args.steps < 1:
         parser.error("use a new output directory and a positive step budget")
     _resolve_extensions()
     run = optimize_design(steps=args.steps, progress=lambda row: print(row["metrics"], flush=True))
-    manifest = certify_adjoint_design(run, args.output, accept_research_warnings=args.accept_research_warnings)
+    manifest = certify_adjoint_design(
+        run, args.output, accept_research_warnings=args.accept_research_warnings,
+        research_handoff=args.research_handoff,
+        research_acknowledgment_sha256=_confirm_research if args.research_handoff else None,
+    )
     print(json.dumps(dict(manifest=str(args.output / "manifest.json"), improvement_W=manifest["improvement_W"],
-                          warnings=manifest["warnings_zh"]), ensure_ascii=False))
+                          bundle_reason=manifest["bundle_reason"], warnings=manifest["warnings_zh"]), ensure_ascii=False))
 
 
 if __name__ == "__main__":

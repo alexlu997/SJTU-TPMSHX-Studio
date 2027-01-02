@@ -657,6 +657,53 @@ def test_real_small_comparison_and_pressure_boundary():
         certify_adjoint_design(replace(primary, best=first), "unused")
 
 
+@pytest.mark.parametrize("grid", [(4, 3, 2), (5, 3, 3), (7, 4, 3)])
+def test_strict_df_knot_and_one_sided_directions(grid):
+    from tm1.applications.worker.study_protocol import NonsmoothError
+
+    settings, base = mass_case()
+    settings = replace(settings, grid=grid, initial_mm=(7., .5), L_bounds=(6., 8.), t_bounds=(.35, .6))
+    base = replace(base, solver=replace(base.solver, Nx=grid[0], Ny=grid[1], Nz=grid[2]))
+    strict = DesignProblem(settings, base_config=base, branch_policy="reject")
+    with pytest.raises(NonsmoothError, match="df_knot") as failure:
+        strict.evaluate(strict.x0)
+    details = failure.value.details
+    assert details["node_distance_mm"] == 0 and details["affected_cells"] == np.prod(grid)
+    assert details["jump"] > 0 and details["left_derivative"] != details["right_derivative"]
+
+    problem = DesignProblem(settings, base_config=base, branch_policy="one_sided")
+    point = problem.evaluate(problem.x0)
+    assert point.diagnostics["df_side"] == "right"
+    direction = np.repeat([0., 1.], 8)
+    dp = (point.jacobian @ direction)[1:]
+    for h in (1.e-4, 3.e-5):
+        def difference(delta):
+            a, b = [problem.evaluate(problem.x0 + i * delta * direction, values_only=True) for i in (1, 2)]
+            assert a.diagnostics["active_fingerprint"] == b.diagnostics["active_fingerprint"] == point.diagnostics["active_fingerprint"]
+            return (4 * a.values[1:] - b.values[1:] - 3 * point.values[1:]) / (2 * delta)
+
+        np.testing.assert_allclose(difference(h), dp, rtol=1.e-5)
+        np.testing.assert_allclose((difference(-h) - dp) / dp, [.5103, .4685], atol=.005)
+    run = optimize_design(settings, base_config=base, branch_policy="one_sided", steps=1)
+    assert len(run.history) == 2 and all(row["df_side"] == "right" for row in run.history)
+    assert run.history[-1]["df_crossings"] == np.prod(grid)
+    smooth = replace(settings, initial_mm=(7.25, .48))
+    run = optimize_design(smooth, base_config=base, branch_policy="reject", steps=3)
+    assert len(run.history) == 4 and run.termination == "step_budget"
+    assert_history(run.history)
+    assert all(row["df_side"] is None and row["df_crossings"] == row["snap_changes"] == 0
+               for row in run.history)
+
+
+@pytest.mark.parametrize("L,t", [(7. - 5.e-13, .48), (7.25, .5 - 5.e-13)])
+def test_strict_df_snap(L, t):
+    from tm1.applications.worker.study_protocol import NonsmoothError
+
+    with pytest.raises(NonsmoothError, match="df_snap") as failure:
+        geometry_surrogate_v1("Gyroid", L, t, branch_policy="reject")
+    assert failure.value.details["affected_cells"] == 1 and failure.value.details["jump"] > 0
+
+
 def test_knot_crossing_restarts_on_the_new_patch():
     settings = Settings(shape=(2, 2, 2), grid=(4, 3, 2), initial_mm=(7.251, .401),
                         t_bounds=(.35, .49), t_min=.36)
@@ -666,6 +713,13 @@ def test_knot_crossing_restarts_on_the_new_patch():
     assert run.history[1]["df_patches"][0]["t_mm"] == (.3, .4)
     assert run.history[1]["df_crossings"] == np.prod(settings.grid)
     assert run.history[2]["df_crossings"] == 0
+    strict = optimize_design(settings, steps=2, branch_policy="reject")
+    assert all(row["df_crossings"] == row["snap_changes"] == 0 for row in strict.history)
+    assert len(strict.history) == 3 and all(row["backtracks"] for row in strict.history[1:])
+    near = replace(settings, initial_mm=(7.251, .4000001))
+    stopped = optimize_design(near, steps=2, branch_policy="reject")
+    assert stopped.termination == "no_feasible_ascent" and stopped.candidate_config is None
+    assert len(stopped.history) == 1 and stopped.evaluations == 1 + 1 + 8
 
 
 @pytest.mark.slow
@@ -722,7 +776,7 @@ def test_1024_directions_on_regular_volume(tmp_path):
 
 
 @pytest.mark.slow
-def test_real_1024_optimization_official_and_route2(tmp_path):
+def test_real_1024_optimization_official_and_route2(tmp_path, monkeypatch):
     from tm1.applications.ntop.bridge import verify_sealed_v2_bundle
 
     root = tmp_path / "research"
@@ -733,7 +787,21 @@ def test_real_1024_optimization_official_and_route2(tmp_path):
     assert np.ptp(run.best.controls[0]) > .05 and np.ptp(run.best.controls[1]) > .01
     assert run.best.x.size == 1024
     assert all(row["diagnostics"]["sou"] == 0 for row in run.history)
-    certify_adjoint_design(run, root, accept_research_warnings=True)
+    from shutil import copytree
+    from tests.python.core.test_ntop_remote import assert_research_bundle_offline
+
+    report = certify_adjoint_design(run, tmp_path / "report", accept_research_warnings=True)
+    assert report["certification"]["design"]["eligible"] is False
+    assert report["bundle_receipt"] is None and report["bundle_reason"] == "research_ack_required"
+    assert not (tmp_path / "report" / "phase_v2").exists()
+
+    def confirm(preview):
+        assert preview["watermark"] == "research_unqualified" and preview["disclaimer_zh"]
+        assert preview["design"]["reasons"] == report["certification"]["design"]["reasons"]
+        return preview["research_acknowledgment_sha256"]
+
+    certify_adjoint_design(run, root, accept_research_warnings=True, research_handoff=True,
+                           research_acknowledgment_sha256=confirm)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["config"]["zones"]["config"]["x_decision"] == run.best.controls.ravel().tolist()
     np.testing.assert_array_equal(manifest["controls"], run.best.controls)
@@ -759,7 +827,14 @@ def test_real_1024_optimization_official_and_route2(tmp_path):
         assert qc["refinement"]["passed"] and qc["failures"] == qc["unresolved"] == []
     receipt = manifest["bundle_receipt"]
     assert len(receipt["files"]) == 14
-    bundle = root / "phase_v2"
+    bundle = copytree(root / "phase_v2", tmp_path / "isolated")
+    assert_research_bundle_offline(bundle, tmp_path, monkeypatch)
+    for name in ("ntop_mapping.json", "provenance.json"):
+        doc = json.loads((bundle / name).read_text(encoding="utf-8"))
+        assert doc["source_format"] == "optimization_adjoint_v1" and doc["disclaimer_zh"]
+        assert doc["certification"] == manifest["certification"] and doc["watermark"] == "research_unqualified"
+        assert doc["design_by_role"] == doc["certification"]["design_by_role"]
+        assert doc["design"]["reasons"] and doc["states"]["handoff"] == "research_only"
     assert {p.name for p in bundle.iterdir()} == set(phase_bundle.V2_NAMES)
     mapped = verify_sealed_v2_bundle(bundle, expected_provenance_sha256=receipt["provenance_sha256"])["mapping"]
     assert mapped["plan_sha256"] == receipt["plan_sha256"]
@@ -793,7 +868,9 @@ def test_adjoint_design_resolves_solver_consistently_across_deployments(tmp_path
         p1 = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", probe], env=env_clean,
                             text=True, encoding="utf-8", capture_output=True, check=True)
         out1 = json.loads(p1.stdout)
-        assert out1["exts"]["solver"] == loaded_default.sha256
+        from hashlib import sha256
+        published = extensions.PUBLISHED_LIBRARY_DIR / "windows-x64" / "_tm1_solver.pyd"
+        assert out1["exts"]["solver"] == sha256(published.read_bytes()).hexdigest()
 
     # Deployment 2: linked worktree with ONLY the 4 documented vars (no TPMSHX_SOLVER_EXTENSION, no local lib dir).
     probe_linked = (
@@ -849,10 +926,12 @@ def test_adjoint_design_resolves_solver_consistently_across_deployments(tmp_path
         (folder / "metrics.json").write_text("{}", encoding="utf-8")
         return dict(
             config={}, case_id="c", result_id="r", metrics=point.metrics,
+            qualification=dict(physical=dict(passed=True), design=dict(status="eligible", eligible=True, reasons=[])),
+            calibration_evidence=dict(overall=dict(status="measured", evidence_sha256="a"*64)),
             source_hashes=dict(config_sha256="0" * 64, result_sha256="1" * 64, metrics_sha256="2" * 64),
         )
 
-    fake_qc = dict(export_allowed=True, coverage="full_voxel", failures=[], unresolved=[])
+    fake_qc = dict(state="pass", export_allowed=True, coverage="full_voxel", failures=[], unresolved=[])
     fake_plan = types.SimpleNamespace(
         preview=dict(export_allowed=True, stamp=dict(integrity="result_verified"), qc=fake_qc,
                      warnings_zh=[], warning_sha256=None),
@@ -866,7 +945,7 @@ def test_adjoint_design_resolves_solver_consistently_across_deployments(tmp_path
     monkeypatch.setattr(adjoint_design, "_official", fake_official)
     monkeypatch.setattr(adjoint_design, "_quality", lambda cfg, sample: fake_qc)
     monkeypatch.setattr(adjoint_design, "coarea_audit", lambda topo: {})
-    monkeypatch.setattr(phase_bundle, "build_standalone_phase_plan", lambda *a, **kw: fake_plan)
+    monkeypatch.setattr(adjoint_design, "_offline_phase_plan", lambda *a, **kw: fake_plan)
     monkeypatch.setattr(phase_bundle, "write_phase_bundle", fake_write_bundle)
     monkeypatch.setattr(phase_bundle, "verify_phase_bundle", lambda *a, **kw: [{}] * 14)
     from tm1.applications.ntop import bridge as ntop_bridge
@@ -960,8 +1039,10 @@ def test_certify_reclaims_abandoned_stage_but_preserves_live_and_unmarked(tmp_pa
         "opt = types.SimpleNamespace(settings=adjoint_design.Settings(grid=(6,4,4), shape=(2,2,2)), method='L-BFGS-B', merit=merit, first=p0, best=p1, history=[], termination='step_budget')",
         "def fake_off(s, pt, folder, *, solver_path):",
         "    folder.mkdir(); (folder / 'results.h5').write_bytes(b'h5'); (folder / 'metrics.json').write_text('{}', encoding='utf-8')",
-        "    return dict(config={}, case_id='c', result_id='r', metrics=pt.metrics, source_hashes=dict(config_sha256='0'*64, result_sha256='1'*64, metrics_sha256='2'*64))",
-        "qc = dict(export_allowed=True, coverage='full_voxel', failures=[], unresolved=[])",
+        "    return dict(config={}, case_id='c', result_id='r', metrics=pt.metrics,",
+        "                qualification=dict(physical=dict(passed=True), design=dict(status='eligible', eligible=True, reasons=[])),",
+        "                calibration_evidence=dict(overall=dict(status='measured', evidence_sha256='a'*64)))",
+        "qc = dict(state='pass', export_allowed=True, coverage='full_voxel', failures=[], unresolved=[])",
         "plan = types.SimpleNamespace(preview=dict(export_allowed=True, stamp=dict(integrity='result_verified'), qc=qc, warnings_zh=[], warning_sha256=None))",
         "def fake_wb(pl, b, **kw):",
         "    b.mkdir(); (b / 'provenance.json').write_text('{}', encoding='utf-8')",
@@ -969,7 +1050,7 @@ def test_certify_reclaims_abandoned_stage_but_preserves_live_and_unmarked(tmp_pa
         "adjoint_design._official = fake_off",
         "adjoint_design._quality = lambda c, s: qc",
         "adjoint_design.coarea_audit = lambda t: {}",
-        "phase_bundle.build_standalone_phase_plan = lambda *a, **kw: plan",
+        "adjoint_design._offline_phase_plan = lambda *a, **kw: plan",
         "phase_bundle.write_phase_bundle = fake_wb",
         "phase_bundle.verify_phase_bundle = lambda *a, **kw: [{}] * 14",
         "ntop_bridge.verify_sealed_v2_bundle = lambda *a, **kw: dict(mapping=dict(plan_sha256='b'*64))",
@@ -1075,8 +1156,10 @@ def test_certify_reclaim_retains_marker_under_windows_read_handle(tmp_path):
         "opt = types.SimpleNamespace(settings=adjoint_design.Settings(grid=(6,4,4), shape=(2,2,2)), method='L-BFGS-B', merit=merit, first=p0, best=p1, history=[], termination='step_budget')",
         "def fake_off(s, pt, folder, *, solver_path):",
         "    folder.mkdir(); (folder / 'results.h5').write_bytes(b'h5'); (folder / 'metrics.json').write_text('{}', encoding='utf-8')",
-        "    return dict(config={}, case_id='c', result_id='r', metrics=pt.metrics, source_hashes=dict(config_sha256='0'*64, result_sha256='1'*64, metrics_sha256='2'*64))",
-        "qc = dict(export_allowed=True, coverage='full_voxel', failures=[], unresolved=[])",
+        "    return dict(config={}, case_id='c', result_id='r', metrics=pt.metrics,",
+        "                qualification=dict(physical=dict(passed=True), design=dict(status='eligible', eligible=True, reasons=[])),",
+        "                calibration_evidence=dict(overall=dict(status='measured', evidence_sha256='a'*64)))",
+        "qc = dict(state='pass', export_allowed=True, coverage='full_voxel', failures=[], unresolved=[])",
         "plan = types.SimpleNamespace(preview=dict(export_allowed=True, stamp=dict(integrity='result_verified'), qc=qc, warnings_zh=[], warning_sha256=None))",
         "def fake_wb(pl, b, **kw):",
         "    b.mkdir(); (b / 'provenance.json').write_text('{}', encoding='utf-8')",
@@ -1084,7 +1167,7 @@ def test_certify_reclaim_retains_marker_under_windows_read_handle(tmp_path):
         "adjoint_design._official = fake_off",
         "adjoint_design._quality = lambda c, s: qc",
         "adjoint_design.coarea_audit = lambda t: {}",
-        "phase_bundle.build_standalone_phase_plan = lambda *a, **kw: plan",
+        "adjoint_design._offline_phase_plan = lambda *a, **kw: plan",
         "phase_bundle.write_phase_bundle = fake_wb",
         "phase_bundle.verify_phase_bundle = lambda *a, **kw: [{}] * 14",
         "ntop_bridge.verify_sealed_v2_bundle = lambda *a, **kw: dict(mapping=dict(plan_sha256='b'*64))",

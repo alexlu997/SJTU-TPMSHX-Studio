@@ -2478,6 +2478,79 @@ def fetch_verified_file(origin, job_id, member, dest_path, *, token, max_bytes, 
     return dest_path
 
 
+def _assert_remote_delivery_eligible(verified: dict[str, Any]) -> None:
+    """Require positive qualification on both copies of an adjoint certificate."""
+    docs = verified['mapping'], verified['provenance']
+    message = 'Remote delivery denied: research or unqualified adjoint bundle'
+    adjoint = 'optimization_adjoint_v1'
+
+    def check_flags(doc):
+        if not isinstance(doc, dict):
+            raise ValueError(message)
+        states = doc.get('states', {})
+        design = doc.get('design', {})
+        if (doc.get('watermark') not in (None, '') or doc.get('research_handoff') or 'disclaimer_zh' in doc
+                or not isinstance(states, dict) or not isinstance(design, dict)
+                or ('states' in doc and (states.get('handoff') != 'ready' or states.get('design') != 'eligible'))
+                or ('design' in doc and design.get('eligible') is not True)
+                or doc.get('calibration_verified', True) is not True):
+            raise ValueError(message)
+
+    for doc in docs:
+        check_flags(doc)
+    if not any(doc.get('source_format') == adjoint or 'certification' in doc for doc in docs):
+        return
+    cert = docs[0].get('certification')
+    check_flags(cert)
+    states = cert.get('states', {})
+    design = cert.get('design', {})
+    roles = cert.get('design_by_role', {})
+    required = dict(recompute='passed', comparison='improved', physical='passed', design='eligible', handoff='ready')
+    if (cert.get('calibration_verified') is not True or cert.get('handoff_if_qc_passes') != 'ready'
+            or any(states.get(k) != v for k, v in required.items()) or states.get('qc') not in ('pass', 'warn')
+            or cert.get('watermark', '') is not None or not isinstance(roles, dict)):
+        raise ValueError(message)
+    for gate in (design, roles.get('baseline'), roles.get('candidate')):
+        if (not isinstance(gate, dict) or gate.get('status') != 'eligible'
+                or gate.get('eligible') is not True or gate.get('reasons') != []):
+            raise ValueError(message)
+    if 'comparison' in cert and (not isinstance(cert['comparison'], dict)
+                                 or cert['comparison'].get('status') != 'improved'):
+        raise ValueError(message)
+    for key, status in (('physical', 'passed'), ('calibration', 'measured')):
+        if key in cert:
+            evidence = cert[key]
+            for role in ('baseline', 'candidate'):
+                row = evidence.get(role) if isinstance(evidence, dict) else None
+                if (not isinstance(row, dict) or row.get('status') != status
+                        or key == 'physical' and row.get('passed') is not True):
+                    raise ValueError(message)
+    terms = dict(source_format=adjoint, certification=cert, states=states, design=design,
+                 design_by_role=roles, watermark=None)
+    for doc in docs:
+        if any(k not in doc or _canonical_json_sha256(doc[k]) != _canonical_json_sha256(v)
+               for k, v in terms.items()):
+            raise ValueError(message)
+
+
+def _delivery_metadata(paths):
+    """Check the exact metadata bytes that will enter the upload."""
+    metadata = {}
+    documents = {}
+    for path in paths:
+        key = {'ntop_mapping.json': 'mapping', 'provenance.json': 'provenance'}.get(path.name.casefold())
+        if key:
+            pair = documents.setdefault(path.parent, {})
+            if key in pair or not _ordinary(path) or path.stat().st_size > DEFAULT_MAX_UPLOAD_BYTES:
+                raise ValueError('Invalid upload metadata')
+            raw = path.read_bytes()
+            metadata[path] = raw
+            pair[key] = read_json(raw)
+    for pair in documents.values():
+        _assert_remote_delivery_eligible(dict(mapping={}, provenance={}) | pair)
+    return metadata
+
+
 def pack_verified_upload(stream, directory, manifest, inputs, *, cancel=None):
     """Check and compress the same bytes in a single pass."""
     names = sorted(m['name'] for m in manifest)
@@ -2485,6 +2558,7 @@ def pack_verified_upload(stream, directory, manifest, inputs, *, cancel=None):
             or len(set(n.casefold() for n in names)) != len(names) or '_bridge_inputs.json' in names
             or any(not _is_safe_filename(name) for name in names)):
         raise ValueError('Upload directory contents changed since prepare')
+    metadata = _delivery_metadata(directory / name for name in names)
     total = 0
     with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         for member in sorted(manifest, key=lambda m: m['name']):
@@ -2494,7 +2568,7 @@ def pack_verified_upload(stream, directory, manifest, inputs, *, cancel=None):
             if not _ordinary(path) or path.stat().st_size != size or total > DEFAULT_MAX_UPLOAD_BYTES * 2:
                 raise ValueError('Upload size changed since prepare')
             digest = hashlib.sha256()
-            with path.open('rb') as src, archive.open(path.name, 'w') as dst:
+            with (io.BytesIO(metadata[path]) if path in metadata else path.open('rb')) as src, archive.open(path.name, 'w') as dst:
                 remaining = size
                 while True:
                     checkpoint(cancel)
@@ -2530,9 +2604,14 @@ def _pack_bundle_with_inputs(
             root = bundle_dir.resolve()
             if not root.is_dir():
                 raise FileNotFoundError(f'Bundle directory not found: {root}')
-            for path in sorted(root.rglob('*')):
-                if path.is_file():
-                    archive.write(path, arcname=path.relative_to(root).as_posix())
+            paths = [path for path in sorted(root.rglob('*')) if path.is_file()]
+            metadata = _delivery_metadata(paths)
+            for path in paths:
+                name = path.relative_to(root).as_posix()
+                if path in metadata:
+                    archive.writestr(name, metadata[path])
+                else:
+                    archive.write(path, arcname=name)
         archive.writestr(
             '_bridge_inputs.json',
             (json.dumps(inputs_payload, ensure_ascii=False, indent=2) + '\n').encode('utf-8'),
@@ -4282,6 +4361,7 @@ def prepare_remote_job(
         raise ValueError(f'mesh_tol_mm must be positive finite, got {mesh_tol_mm!r}')
 
     verified = verify_sealed_v2_bundle(bundle_dir, expected_provenance_sha256=expected_provenance_sha256, cancel=cancel)
+    _assert_remote_delivery_eligible(verified)
     mapping = verified['mapping']
     qc_coverage = (mapping.get('qc') or {}).get('coverage')
     if qc_coverage != 'full_voxel':
@@ -4434,6 +4514,7 @@ def verify_preparation(receipt, *, expected_provenance_sha256='', schema_doc=Non
     if not _is_sha256_hex(anchor) or receipt['provenance_sha256'] != anchor:
         raise ValueError('Invalid preparation anchor')
     verified = verify_sealed_v2_bundle(Path(receipt['bundle_dir']), expected_provenance_sha256=anchor, cancel=cancel)
+    _assert_remote_delivery_eligible(verified)
     mapping = verified['mapping']
     topology = mapping['tpms']['topology']
     if (_resolve_stage_template(stage, topology, template) != template or topology != receipt['topology']

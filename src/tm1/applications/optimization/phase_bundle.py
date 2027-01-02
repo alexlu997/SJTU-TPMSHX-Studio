@@ -123,6 +123,10 @@ def digest(value: object) -> str:
     return hashlib.sha256(compact(value).encode("utf-8")).hexdigest()
 
 
+def _research_ack(plan_sha256: str) -> str:
+    return digest(["research_unqualified", "phase_v2", plan_sha256])
+
+
 def _read_json(path: Path) -> dict:
     def unique(pairs):
         data = dict(pairs)
@@ -336,10 +340,17 @@ def verify_result(cfg, fc, artifact, *, verified_result_sha256=None):
         ):
             reject("evidence_invalid")
         centers.append((edges[1:] + edges[:-1]) / 2)
+    names = ("L_field_m", "t_field_m")
+    if fc is None:
+        # A grid run stores the smoothed SI fields in its pinned case. It has no continuous controls.
+        zones = cfg.get("zones", {})
+        if not case_dir or not zones.get("enabled") or zones.get("axis") != "grid":
+            reject("evidence_invalid")
+        expected_fields = [saved.design_fields[name] for name in names]
+    else:
+        expected_fields = fc.evaluate_box(*centers)
     with open_result_fields(path) as reader:
-        for name, expected in zip(
-            ("L_field_m", "t_field_m"), fc.evaluate_box(*centers)
-        ):
+        for name, expected in zip(names, expected_fields, strict=True):
             sel = reader.load_design_field(name)
             if (
                 sel.source_result_id != result_id
@@ -347,7 +358,8 @@ def verify_result(cfg, fc, artifact, *, verified_result_sha256=None):
                 or sel.association != "cell"
                 or list(sel.axes) != axes
                 or tuple(sel.shape) != expected.shape
-                or not np.allclose(sel.values * 1000, expected, rtol=1e-10, atol=1e-12)
+                or (not np.array_equal(sel.values, expected) if fc is None
+                    else not np.allclose(sel.values * 1000, expected, rtol=1e-10, atol=1e-12))
             ):
                 reject("evidence_invalid")
     return dict(
@@ -973,15 +985,39 @@ def _seal(obj, cancel):
             obj.preview["implicit"]["reasons_zh"].append(obj.preview["reason_zh"])
 
 
+def bind_adjoint_certification(plan, cert, *, cancel=None):
+    """Seal the candidate with the original qualification of both official designs."""
+    preview = plan.preview
+    terms = dict(states=cert["states"], design=cert["design"], watermark=cert["watermark"], certification=cert)
+    if cert["watermark"]:
+        terms["disclaimer_zh"] = "研究级实验交接。设计资格未通过。仅限离线研究，禁止直接用于制造或远端建模。"
+    preview.update(terms, route="phase_v2")
+    if not preview["export_allowed"] or cert["states"]["handoff"] not in ("ready", "research_only"):
+        preview.update(export_allowed=False, preview_token=None)
+        return plan
+    for doc in (plan.mapping, plan.provenance):
+        doc.pop("plan_sha256")
+        doc.update(terms, source_format="optimization_adjoint_v1", design_by_role=cert["design_by_role"])
+    _seal(plan, cancel)
+    if preview["export_allowed"] and cert["states"]["handoff"] == "research_only":
+        preview["research_acknowledgment_sha256"] = _research_ack(preview["plan_sha256"])
+    return plan
+
+
 def _validate_adjoint_handoff(plan):
     """Keep the preview, both sealed documents and both original decisions consistent."""
     docs = plan.preview, plan.mapping, plan.provenance
     if plan.provenance.get("source_format") != "optimization_adjoint_v1":
-        if any("watermark" in doc or "certification" in doc for doc in docs):
+        if any(doc.get("source_format") == "optimization_adjoint_v1"
+               or doc.keys() & {"watermark", "certification", "disclaimer_zh", "design_by_role", "research_handoff"}
+               or doc.get("states", {}).get("handoff") == "research_only" for doc in docs):
             reject("evidence_invalid")
         return
     cert = plan.mapping.get("certification")
-    if not isinstance(cert, dict) or not isinstance(cert.get("design_by_role"), dict):
+    if (not isinstance(cert, dict) or not isinstance(cert.get("design_by_role"), dict)
+            or plan.mapping.get("source_format") != "optimization_adjoint_v1"
+            or any(compact(doc.get("design_by_role")) != compact(cert["design_by_role"])
+                   for doc in (plan.mapping, plan.provenance))):
         reject("evidence_invalid")
     source = plan.mapping["source"]
     if (source != plan.provenance.get("source") or source.get("role") != "candidate"
@@ -1019,7 +1055,7 @@ def _validate_adjoint_handoff(plan):
         terms["disclaimer_zh"] = note
     if any(k not in doc or compact(doc[k]) != compact(value) for doc in docs for k, value in terms.items()):
         reject("evidence_invalid")
-    expected = digest([watermark, "phase_v2", plan.preview["plan_sha256"]]) if reasons else None
+    expected = _research_ack(plan.preview["plan_sha256"]) if reasons else None
     if plan.preview.get("research_acknowledgment_sha256") != expected:
         reject("stale_source")
 
@@ -1117,12 +1153,22 @@ def write_phase_bundle(
     folder: str | Path,
     *,
     confirmed_warning_sha256: str | None = None,
+    research_handoff: bool = False,
+    research_acknowledgment_sha256: str | None = None,
     cancel: PhaseCancel | None = None,
     created_utc: str | None = None,
 ) -> PhaseReceipt:
     """Write a new bundle. Reuse the original UTC for a byte-identical retry."""
     folder = Path(folder)
     _validate_seal(plan)
+    if (plan.mapping.get("watermark") == "research_unqualified"
+            or plan.mapping.get("states", {}).get("handoff") == "research_only"):
+        expected_ack = _research_ack(plan.mapping["plan_sha256"])
+        if (research_handoff is not True or research_acknowledgment_sha256 != expected_ack
+                or expected_ack in (plan.mapping["plan_sha256"], confirmed_warning_sha256)):
+            reject("research_ack_required")
+    elif research_handoff is not False or research_acknowledgment_sha256 is not None:
+        reject("invalid", "research_handoff")
     warnings = plan.mapping["warnings_zh"]
     expected = digest([plan.mapping["plan_sha256"], warnings]) if warnings else None
     if confirmed_warning_sha256 != expected or plan.preview["warning_sha256"] != expected:

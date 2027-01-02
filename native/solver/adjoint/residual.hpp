@@ -103,7 +103,8 @@ struct System {
     Scalar temperature(size_t s, size_t p) const { return variable(thermal + static_cast<int>(3 * p + s)); }
     void add(int row, const Scalar &value, double scale = 1.);
     void defect(const std::string &, double, double);
-    void branch(const char *, int, double, bool active = true);
+    void branch(size_t side, const char *, int, double, bool active = true);
+    void limiter(size_t side, const char *, const model_h_coupled::FaceDerivative &, double flux, double roundoff);
     void properties(size_t);
     void momentum(size_t);
     void thermal_rows();

@@ -1,7 +1,7 @@
 import type {Evidence as Calibration,Overall} from '../calibration'
 import type {Case, Topology, fluidNames} from '../data'
 
-export type Code = 'adjoint_unsupported'|'research_ack_required'|'handoff_disabled'|'invalid'|'unsupported'|'missing_dependency'|'busy'|'closing'|'stale_generation'|
+export type Code = 'nonsmooth'|'adjoint_unsupported'|'research_ack_required'|'handoff_disabled'|'invalid'|'unsupported'|'missing_dependency'|'busy'|'closing'|'stale_generation'|
   'stale_revision'|'stale_source'|'request_conflict'|'action_unsupported'|'not_found'|'not_ready'|
   'build_changed'|'capacity'|'evidence_invalid'|'point_limit'|'depth_required'|'path_denied'|
   'destination_exists'|'disk_full'|'io'|'publish_unknown'|'internal'
@@ -14,6 +14,9 @@ export type AuditDetails=({metric:ProbeMetric;row_index?:number}|{condition:Volu
   {observed?:number;limit?:number}
 export type StagingHint='unverified'|'none'|`.tm1-${string}`
 export type Err = {code:Code; message_zh:string; field:string|null; retryable:boolean; current_revision:number|null
+  nonsmooth?:{stage:'geometry'|'flow'|'thermal'|'enthalpy'|'replay';branch:string;branch_policy:'reject'|'one_sided'
+    side?:'A'|'B';active_margin?:number;flux_kg_s?:number;roundoff_kg_s?:number;axis?:'L'|'t';coefficient?:'K'|'cF'|'air'
+    node_distance_mm?:number;affected_cells?:number;left_derivative?:number;right_derivative?:number;jump?:number}
   details?:AuditDetails;recovery_code?:Code;staging?:StagingHint}
 export type Reply<T> = {v:1;ok:true;data:T}|{v:1;ok:false;error:Err}
 export type Family = 'quick'|'parametric'|'continuous'|'adjoint'
@@ -154,7 +157,7 @@ export type TraceRow={
   control_sha256:string;sampled_sha256:string;Q_adv_A_W:number;Q_adv_B_W:number;dP_A_Pa:number;dP_B_Pa:number
   T_out_A_K:number;T_out_B_K:number;metrics:Record<string,number>;merit:number;heat_objective:number
   feasible:boolean;pressure_residuals:Range;penalties:{smooth:number;pressure:number};max_grad_L:number;max_grad_t:number
-  df_patches:{L_mm:Range;t_mm:Range;cells:number}[];node_distance_mm:Range;df_crossings:number;snap_changes:number
+  df_side:'right'|null;df_patches:{L_mm:Range;t_mm:Range;cells:number}[];node_distance_mm:Range;df_crossings:number;snap_changes:number
   backtracks:number;replay_defect:number;linear_residual:number;iterations_by_rhs:Record<string,number>
   active_fingerprint:string;branch_fingerprint:string
 }

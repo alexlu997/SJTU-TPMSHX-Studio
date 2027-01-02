@@ -88,6 +88,56 @@ def test_capability_projection_tracks_the_selected_native_library(monkeypatch):
     assert not caps["enabled"] and not caps["research_handoff"]
 
 
+@pytest.mark.parametrize("grid", [(4, 3, 2), (5, 3, 3), (7, 4, 3)])
+def test_strict_knot_preserves_the_physical_error(tmp_path, grid):
+    request = task(initial_mm=[7., .5], branch_policy="reject")
+    request["base"]["config"]["solver"].update(Nx=grid[0], Ny=grid[1], Nz=grid[2])
+    request["field_spec"].update(L_bounds=[6., 8.], t_bounds=[.405, .6])
+    with desktop_worker(tmp_path, f"{uuid4()}-1", hx=True) as (client, _):
+        failed = wait(client, submit(client, request), "failed")
+        error = failed["error"]
+        assert error["code"] == "nonsmooth" and "df_knot" in error["message_zh"]
+        assert "严格拒绝" in error["message_zh"] and "单侧" in error["message_zh"]
+        info = error["nonsmooth"]
+        assert info["stage"] == "geometry" and info["affected_cells"] == np.prod(grid)
+        assert info["jump"] > 0 and info["node_distance_mm"] == 0
+        head = read(attempt(tmp_path, failed) / "out/trace/head.json")
+        assert head["used_budget"] == 1 and head["entries"] == []
+        request["adjoint"]["initial_mm"] = [7.25, .48]
+        done = wait(client, submit(client, request))
+        rows = call(client, "trace", ref=view(client, done)["ref"], after_seq=0, limit=2)["rows"]
+        assert len(rows) == 2 and all(row["df_crossings"] == row["snap_changes"] == 0 for row in rows)
+
+
+@pytest.mark.slow
+def test_m3_desktop_defaults_reject_active_tie_then_explicit_one_sided_completes(tmp_path):
+    from tests.python.optimization.test_adjoint_layer_b import sco2_case
+    from tm1.applications.optimization.adjoint_design import Settings
+
+    settings = Settings(grid=(12, 8, 8), shape=(4, 4, 4))
+    base = replace(sco2_case(settings, fixed=True), zones=ZoneInputConfig())
+    request = dict(kind="adjoint", topology="Gyroid", base=dict(revision=1, config=base.to_dict()),
+                   **{k: ADJOINT_DEFAULTS[k] for k in ("field_spec", "smoothness", "adjoint")})
+    assert request["adjoint"]["branch_policy"] == "reject"
+    with desktop_worker(tmp_path, f"{uuid4()}-1", hx=True, env=_worker_hook(tmp_path, NO_BO)) as (client, _):
+        failed = wait(client, submit(client, request), "failed")
+        error = failed["error"]
+        assert error["code"] == "nonsmooth" and "enthalpy_minmod" in error["message_zh"]
+        info = error["nonsmooth"]
+        assert info["side"] == "B" and info["stage"] == "enthalpy" and info["active_margin"] == 0
+        assert abs(info["flux_kg_s"]) > info["roundoff_kg_s"] > 0
+        assert read(attempt(tmp_path, failed) / "out/trace/head.json")["entries"] == []
+        explicit = dict(request, adjoint=dict(request["adjoint"], branch_policy="one_sided"))
+        done = wait(client, submit(client, explicit))
+        result = read(attempt(tmp_path, done) / "out/optimization.json")
+        assert [row["step"] for row in result["history"]] == [0, 1, 2, 3]
+        assert all(row["df_side"] == "right" for row in result["history"])
+        assert result["certification"]["states"]["recompute"] == "passed"
+        assert result["certification"]["states"]["comparison"] == "improved"
+        assert all(result["official"][role]["qualification"]["physical"]["passed"]
+                   for role in ("baseline", "candidate"))
+
+
 def test_real_pause_restart_and_official_roles(tmp_path):
     from tm1.solvers.adjoint import adjoint_capabilities
 
@@ -124,11 +174,17 @@ if '--job-child' in sys.argv:
         release = _wait_barrier(tmp_path)
         try:
             live = call(client, "trace", job=job, after_seq=0, limit=1)
+            assert set(live) == {"attempt_id", "last_committed_seq", "watermark", "rows", "has_more"}
             assert live["watermark"] == live["last_committed_seq"] == 1 and not live["has_more"]
             row = live["rows"][0]
             assert row["seq"] == 1 and row["step"] == 0 and row["source"] == "geometry_surrogate_v1"
             assert not row.keys() & {"controls_mm", "x", "key", "pick", "result_id", "diagnostics"}
             beat = call(client, "status", job=job)["progress"]
+            assert row["df_side"] == "right" and len(row["sampled_sha256"]) == 64
+            assert isinstance(row["branch_fingerprint"], str) and isinstance(row["active_fingerprint"], str)
+            assert set(row["metrics"]) == {"Q_adv_A", "Q_adv_B", "dP_A", "dP_B", "T_out_A", "T_out_B"}
+            assert beat["restart_count"] == 0 and beat["curvature_reset"] is False
+            assert "percent" in beat and beat["stage_zh"] == beat["message_zh"]
             assert beat["job"] == job and beat["attempt_id"] == active["attempt_id"]
             assert beat["seq"] > 0 and beat["evaluations"] == 1 and "pause" in beat["supported_actions"]
             assert rejected(client, "trace", job=job, after_seq=2, limit=1) == "invalid"
@@ -504,7 +560,8 @@ def test_expiry_release_and_generation():
         store._read_ticket("active")
 
 
-def test_research_consent_is_offline_and_bound_to_the_plan(tmp_path):
+def test_research_consent_is_offline_and_bound_to_the_plan(tmp_path, monkeypatch):
+    from tests.python.core.test_ntop_remote import assert_research_bundle_offline
     from tm1.applications.ntop.bridge import verify_sealed_v2_bundle
 
     sid = f"{uuid4()}-1"
@@ -547,6 +604,7 @@ def test_research_consent_is_offline_and_bound_to_the_plan(tmp_path):
             assert doc["states"] == result["states"] and doc["design"] == result["design"]
             assert doc["certification"]["design_by_role"] == opened["certification"]["design_by_role"]
             assert "calibration_transfer" in doc["design"]["reasons"] and doc["disclaimer_zh"]
+        assert_research_bundle_offline(folder, tmp_path, monkeypatch)
         ack = dict(v=1, job=staged["job"], outcome="published", plan_sha256=plan, provenance_sha256=files[-1]["sha256"])
         assert client.call("study.publish_ack", dict(request=ack))["settled"]
         assert deny(client, export) == "stale_source"

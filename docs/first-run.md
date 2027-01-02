@@ -45,6 +45,18 @@ $env:PYTHONPATH = (Resolve-Path .\src).Path
 & (Get-Content .venv-path -TotalCount 1) -B -X utf8 -m tm1.mcp --workspace E:\TM1-MCP
 ```
 
+The default adjoint Study uses strict branch checks. A fixed-flow
+dual-sCO₂ case can stop on an active enthalpy limiter at the first point.
+Read the branch and margin in the job error. Select `one_sided` explicitly
+only if the study permits directional derivatives and DF patch changes.
+
+The offline `python -m tm1.applications.optimization.adjoint_design` command
+keeps the official archives and report for a rejected design. Use
+`--research-handoff` and enter the displayed plan-specific consent digest
+for a marked offline package. If geometry warnings apply, review them and
+supply `--accept-research-warnings` separately. Do not send that package
+to a modeling workstation.
+
 Three-stage Python entry (`src/tm1/compute.py`):
 
 ```python

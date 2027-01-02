@@ -96,6 +96,7 @@ pub fn error(code: &str) -> Value {
         "stale_source" => "来源已变化，请重新选择。",
         "request_conflict" => "请求编号已用于其他操作。",
         "unsupported" => "当前计算服务不支持此操作。",
+        "nonsmooth" => "伴随求导遇到非光滑分支，请核对分支策略。",
         "research_ack_required" => "请单独确认设计资格拒绝原因及研究级实验交接限制。",
         "handoff_disabled" => "此方案不允许直接建模或交接。",
         "path_denied" => "请选择本地普通文件夹，避开安装目录、工作区和链接。",
@@ -1594,6 +1595,16 @@ mod tests {
         task: Value,
         parent: Option<ntop_save::Destination>,
     ) -> Value {
+        run_until(s, g, task, parent, "completed").await
+    }
+
+    async fn run_until(
+        s: &Session,
+        g: u32,
+        task: Value,
+        parent: Option<ntop_save::Destination>,
+        state: &str,
+    ) -> Value {
         let q =
             json!({"v":1,"op":"submit","request_id":crate::workspace::uuid().unwrap(),"task":task});
         if parent.is_none() {
@@ -1629,7 +1640,7 @@ mod tests {
         .await
         .unwrap();
         ntop_save::merge(s, g, &mut result);
-        assert_eq!(result["data"]["state"], "completed", "{result}");
+        assert_eq!(result["data"]["state"], state, "{result}");
         assert!(result["data"].get("staged").is_none());
         result["data"].take()
     }
@@ -2383,6 +2394,16 @@ mod tests {
             .await
             .unwrap();
         task["base"] = json!({"revision":2,"config":preview["config"]});
+        let mut strict = task.clone();
+        strict["adjoint"]["branch_policy"] = json!("reject");
+        strict["adjoint"]["initial_mm"] = json!([7.0, 0.5]);
+        strict["field_spec"]["L_bounds"] = json!([6.0, 8.0]);
+        strict["field_spec"]["t_bounds"] = json!([0.405, 0.6]);
+        let failed = run_until(s, g, strict, None, "failed").await;
+        let issue = &failed["error"];
+        assert_eq!(issue["code"], "nonsmooth");
+        assert_eq!(issue["nonsmooth"]["branch"], "df_knot");
+        assert!(issue["message_zh"].as_str().unwrap().contains("严格拒绝"));
         let snap = run(s, g, task.clone(), None).await;
         let out = crate::workspace::paths()
             .v1
@@ -2417,6 +2438,8 @@ mod tests {
         .await;
         assert_eq!(first["has_more"], true);
         assert_eq!(last["rows"][0]["seq"], 2);
+        assert_eq!(last["rows"][0]["df_side"], "right");
+        assert_eq!(last["watermark"], last["last_committed_seq"]);
         assert_eq!(last["has_more"], false);
         let pick = json!({"key":opened["rows"]["items"][1]["key"],"condition_id":"base","grid":"coarse","variant":"field"});
         let ticket = read_data(s, g, json!({"v":1,"op":"open_design","pick":pick})).await;

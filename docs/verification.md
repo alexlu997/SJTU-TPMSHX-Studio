@@ -69,6 +69,19 @@ one late reply, release all handles and GPU objects, reload history, and reprodu
 ray picks and local recoloring. Check native save, cancel, reveal and recovery with
 the actual host. Record visible desktop and performance evidence separately.
 
+## Adjoint branch and handoff checks
+
+Run `tests/python/models/test_adjoint_layer_a.py` with the current solver.
+Check the active margin and the absence of gradients at a rejected tie.
+Run `tests/python/optimization/test_adjoint_layer_b.py` including slow cases.
+Compare both step sizes on each side of the DF knot on all three grids.
+Check the isolated 14-file research package against both remote clients.
+Use `tests/python/worker/test_adjoint_study.py` to check the default
+12 × 8 × 8 dual-sCO₂ job. Expect the strict B-side enthalpy tie on this
+case. With explicit one-sided derivatives, require three accepted steps
+and two successful official solves. Run `tests/python/mcp/test_adjoint_mcp.py`
+to check both failure summaries and VTK readback of a legacy grid run.
+
 ## CI workflows
 
 - `.github/workflows/ci.yml`: fast push/PR gate on `main` (runs `lint & route` on all commits, including docs-only edits). `lint & route` installs constrained `ruff` and `markdown-it-py` from `engineering/requirements/base.txt`, runs `ruff`, generated header and standalone bridge checks, `ci_classify.py check-hygiene` (BO marker and minimal-postprocess import guard, five-place version parity, native ABI parity across loader/bindings/stubs/`docs/native-stages.md`, tracked Markdown link validation, `ci_daily.txt`/`notice-files.tsv`/`MANIFEST.in` path checks, and desktop packaging pin/lock/license checks), and path classification on Ubuntu, then dispatches only affected lanes in parallel (docs-only commits skip all heavy lanes). PR runs cancel superseded runs on the same PR; `main` pushes use independent concurrency groups so a docs push never cancels an in-progress code check:

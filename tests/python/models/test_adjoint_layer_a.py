@@ -600,6 +600,30 @@ def test_legacy_weak_absolute_pressure(delta, evidence):
              replay=replay, results=rows)]))
 
 
+def test_strict_minmod_ignores_roundoff_and_rejects_an_active_face():
+    from tests.python.optimization.test_adjoint_layer_b import mass_case
+    from tm1.applications.optimization.adjoint_design import DesignProblem
+
+    settings, base = mass_case()
+    for grid in ((4, 3, 2), (8, 6, 4)):
+        cfg = replace(base, solver=replace(base.solver, Nx=grid[0], Ny=grid[1], Nz=grid[2]))
+        problem = DesignProblem(replace(settings, grid=grid), base_config=cfg, branch_policy='reject')
+        geometry = problem._geometry(problem.x0)[-1]
+        result = problem.case.solve(surrogate_fields=geometry.fields, options={'branch_policy': 'reject'})
+        d = result['diagnostics']
+        if grid[0] == 4:
+            assert result['status'] == 'ok' and result['gradients']
+            assert d['thermal_upwind_roundoff'] > 0
+            assert d['thermal_upwind_active_margin'] > d['thermal_upwind_margin']
+            assert d['thermal_minmod_active_margin'] > 0
+        else:
+            assert result['status'] == 'nonsmooth' and 'thermal_minmod side=A active_margin=0' in result['reason']
+            assert d['thermal_minmod_active_margin'] == 0 and d['thermal_minmod_roundoff'] > 0
+            assert abs(d['branch_flux_kg_s']) > d['branch_roundoff_kg_s'] > 0
+            assert not result['gradients'] and not result['partial_u_in'] and not result['partial_reference']
+            assert result['has_partial_gradient'] is False
+
+
 @pytest.mark.parametrize('dim', (2, 3))
 def test_fail_closed(dim):
     c = config_for((dim, True), 'air', 'water', False, 'UU', True)

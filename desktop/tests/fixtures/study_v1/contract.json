@@ -185,6 +185,32 @@
     "qc": "on_demand|after_solve"
   },
   "AdjointStage": "preparing|primal|replay|adjoint|line_search|checkpoint|official_baseline|official_candidate|qc|sealing",
+  "AdjointDFSide": "right",
+  "AdjointNonsmooth": {
+    "branch": "Name",
+    "branch_policy": "reject|one_sided",
+    "side?": "A|B",
+    "active_margin?": "F",
+    "flux_kg_s?": "F",
+    "roundoff_kg_s?": "P",
+    "@stage": {
+      "geometry": {
+        "branch": "df_knot|df_snap",
+        "branch_policy": "=reject",
+        "axis": "L|t",
+        "coefficient": "K|cF|air",
+        "node_distance_mm": "F",
+        "affected_cells": "N",
+        "left_derivative": "F",
+        "right_derivative": "F",
+        "jump": "P"
+      },
+      "flow": {},
+      "thermal": {},
+      "enthalpy": {},
+      "replay": {}
+    }
+  },
   "AdjointStates": {
     "recompute": "pending|running|passed|failed",
     "comparison": "improved|no_gain|constraint_failed|unavailable",

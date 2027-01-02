@@ -70,6 +70,17 @@ revision via `tm1_optimize_resume`. Official recompute roles map index `0` to
 `tm1_export_ntop_bundle` (`phase_v2` only; `fine_check`, `csv_v1`, and baseline
 modeling handoff are rejected).
 
+For `branch_policy="reject"`, accept only steps on the same DF patches.
+A genuine active tie or an initial DF derivative jump can stop the job.
+Read `error.code="nonsmooth"`, `error.message_zh`, and `error.nonsmooth`
+in `tm1_job_status`. The [Study contract](desktop-contracts/06-adjoint-study.md)
+defines the physical evidence and the explicit `one_sided` policy.
+
+For `profile="legacy"` with `zones.enabled=true` and `zones.axis="grid"`,
+supply `L_cell_mm` and `t_wall_mm` per cell. The aliases `L` and `t` also
+use mm. Duplicate values for the same dimension must agree. Use the archived
+grid case and its verified design fields for a run export.
+
 `tm1_export_paraview` streams a single verified RectilinearGrid (`vtr`,
 compression `none` or `zlib`, up to 11 unique fields: `Ta`, `Tb`, `Ts`,
 `P_report_A`, `P_report_B`, `vmag_A`, `vmag_B`, `velocity_A`, `velocity_B`,
@@ -83,7 +94,9 @@ A port can align with an equally spaced grid.
 
 Select `legacy` or `desktop_hx_v1` to match the input configuration.
 Preview a bundle before you write it. Only a sealed `phase_v2` bundle can
-start a build. Use `csv_v1` for a continuous study archive.
+start a build. The bridge checks both metadata files before the remote
+schema request and again before upload. A watermarked research package
+can pass offline verification only. Use `csv_v1` for a continuous study archive.
 For `phase_v2`, set each value in `sample.counts` to at least 3 if the cell
 size varies. A constant cell size permits 2 points per axis. Both `dry_run`
 and submission check the selected field for QC and bundle export.

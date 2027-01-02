@@ -19,7 +19,7 @@ from tm1.applications.worker.client import WorkerClient, WorkerError
 from tm1.applications.worker.compute_settings import available_threads
 from tm1.applications.worker.job_store import TERMINAL, supported_actions
 from tm1.applications.worker.study_protocol import (
-    ADJOINT_REPORT_FORMAT, SCHEMA, _task, validate as study_validate, validate_adjoint_export,
+    ADJOINT_REPORT_FORMAT, SCHEMA, _task, nonsmooth_problem, validate as study_validate, validate_adjoint_export,
 )
 from tm1.applications.worker.study_security import digest, read
 from tm1.data_types.compute_config import ComputeConfig
@@ -1457,6 +1457,10 @@ class Tools:
                 self._failed(job, stopping or "cancelled")
             else:
                 code = (status.get("error") or {}).get("code")
+                if code == "nonsmooth":
+                    issue = nonsmooth_problem(status["error"]["nonsmooth"])
+                    self.ws.change(job, "failed", error=pick(issue, "code", "message_zh", "nonsmooth"))
+                    return
                 self._failed(
                     job,
                     code

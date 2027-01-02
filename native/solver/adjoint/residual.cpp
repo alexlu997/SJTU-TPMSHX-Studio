@@ -73,7 +73,7 @@ void System::defect(const std::string &key, double value, double scale) {
     }
     ++count;
 }
-void System::branch(const char *name, int choice, double margin, bool active) {
+void System::branch(size_t side, const char *name, int choice, double margin, bool active) {
     auto &d = out.diagnostics;
     const std::string key(name);
     ++d[key + "_" + std::to_string(choice)];
@@ -81,12 +81,31 @@ void System::branch(const char *name, int choice, double margin, bool active) {
     if (!d.count(min_key) || d[min_key] > margin)
         d[min_key] = margin;
     out.branches = (out.branches ^ static_cast<unsigned>(choice + 1)) * 1099511628211ULL;
-    if (active)
-        out.active = (out.active ^ static_cast<unsigned>(choice + 1)) * 1099511628211ULL;
-    else
+    if (!active) {
         ++d[key + "_roundoff"];
-    if (margin == 0. && options.branch_policy == "reject")
-        throw Failure{"nonsmooth", key};
+        return;
+    }
+    out.active = (out.active ^ static_cast<unsigned>(choice + 1)) * 1099511628211ULL;
+    const auto active_key = key + "_active_margin";
+    if (!d.count(active_key) || d[active_key] > margin)
+        d[active_key] = margin;
+    if (margin == 0. && options.branch_policy == "reject") {
+        out.meta["branch"] = key;
+        out.meta["side"] = side ? "B" : "A";
+        throw Failure{"nonsmooth", key + " side=" + out.meta["side"] + " active_margin=0"};
+    }
+}
+void System::limiter(size_t side, const char *name, const model_h_coupled::FaceDerivative &face, double flux,
+                     double roundoff) {
+    if (face.limiter < 0)
+        return;
+    const bool active = std::abs(flux) > roundoff;
+    if (active && face.limiter_margin == 0. && options.branch_policy == "reject") {
+        out.diagnostics["branch_flux_kg_s"] = flux;
+        out.diagnostics["branch_roundoff_kg_s"] = roundoff;
+        out.diagnostics["branch_choice"] = face.limiter;
+    }
+    branch(side, name, face.limiter, face.limiter_margin, active);
 }
 namespace {
 Scalar viscosity(Fluid fluid, const Scalar &t, double value) {
@@ -109,15 +128,15 @@ Scalar property(double value, const Scalar &t, double dt, const Scalar &p = {}, 
 }
 } // namespace
 
-Scalar nusselt(System &sys, Fluid fluid, const Scalar &re, const Scalar &pr, const Scalar &dh,
+Scalar nusselt(System &sys, size_t j, Fluid fluid, const Scalar &re, const Scalar &pr, const Scalar &dh,
                const Scalar &L, double multiplier) {
     const auto t = sys.state.topology;
     const auto row = t == Topology::diamond ? 0 : 1;
     const double r = std::max(re.v, 1.);
     const double raw = fluid_nusselt(fluid, t, r, pr.v, L.v, dh.v, multiplier);
     const double floor = nusselt_floor(fluid);
-    sys.branch("Re_floor", re.v < 1., std::abs(re.v - 1.));
-    sys.branch("Nu_floor", raw < floor, std::abs(raw - floor));
+    sys.branch(j, "Re_floor", re.v < 1., std::abs(re.v - 1.));
+    sys.branch(j, "Nu_floor", raw < floor, std::abs(raw - floor));
     if (raw <= floor)
         return floor;
     // Logarithmic slopes of the same correlation that supplied the value.
@@ -190,7 +209,7 @@ full3d_detail::Faces replay_projection(System &sys, size_t j, const std::string 
     d["mac_skipped" + suffix] = result.info.skipped;
     d["mac_flux_scale" + suffix] = result.flux_scale;
     d["mac_divergence" + suffix] = result.max_divergence;
-    sys.branch("mac_projection", !result.info.skipped,
+    sys.branch(j, "mac_projection", !result.info.skipped,
                std::abs(result.max_divergence / result.flux_scale - mac_projection_skip_tolerance));
     if (!result.info.skipped)
         throw Failure{"primal_not_stationary", "active MAC projection" + suffix};
@@ -395,7 +414,7 @@ void System::properties(size_t j) {
             if (!state.plane && diameter.v < 1.e-12)
                 diameter = 1.e-12;
             const Scalar re = a.inlet.rho * u * diameter / a.inlet.mu;
-            return area * nusselt(*this, a.fluid, re, a.inlet.pr, diameter, reference(0), multiplier) / diameter;
+            return area * nusselt(*this, j, a.fluid, re, a.inlet.pr, diameter, reference(0), multiplier) / diameter;
         };
         const auto den = reduced(2);
         if (den.v > 0.)
@@ -434,7 +453,7 @@ void System::properties(size_t j) {
         const auto dh = field(6 + j, q);
         const auto re = a.uses_true_h ? nu_rho[q] * speed * dh / nu_mu[q]
                                      : (state.plane ? f.mean_ratio : f.rho[p] / f.mu[p]) * speed * dh;
-        const auto nu = nusselt(*this, a.fluid, re, pr[q], dh, field(9, q), multiplier);
+        const auto nu = nusselt(*this, j, a.fluid, re, pr[q], dh, field(9, q), multiplier);
         const auto area = field(4 + j, q);
         f.hv[q] = (a.uses_true_h && !state.plane ? area * (nu * kf[q] / dh) : area * nu * kf[q] / dh) * correction;
         if (a.uses_true_h)

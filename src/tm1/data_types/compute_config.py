@@ -237,6 +237,21 @@ class ZoneInputConfig:
     pareto_y_trans_inlet: float = field(default=0.2, metadata=_quantity('y_in/H', '1', None, dimensions=(2,)))
     pareto_y_trans_outlet: float = field(default=0.2, metadata=_quantity('y_out/H', '1', None, dimensions=(2,)))
 
+    def grid_cells(self):
+        """Resolve the public millimetre names without changing the archived input."""
+        cells = []
+        for idx, row in enumerate(self.grid['cells'], 1):
+            cell = dict(row)
+            for key, alias in (('L', 'L_cell_mm'), ('t', 't_wall_mm')):
+                if alias in cell:
+                    value = cell.pop(alias)
+                    if key in cell and (not _is_finite_real(value) or not _is_finite_real(cell[key])
+                                        or cell[key] != value):
+                        raise ValueError(f'Zone grid cell {idx}: {key} conflicts with {alias}')
+                    cell[key] = value
+            cells.append(cell)
+        return cells
+
     def validate(self) -> 'ZoneInputConfig':
         if not self.enabled:
             return self
@@ -253,7 +268,7 @@ class ZoneInputConfig:
             return self
         if not isinstance(self.grid, dict) or not self.grid.get('cells'):
             raise ValueError('Enabled grid zones require non-empty grid cells')
-        for idx, cell in enumerate(self.grid['cells'], 1):
+        for idx, cell in enumerate(self.grid_cells(), 1):
             for axis in ('x', 'y'):
                 try:
                     s, e = cell[f'{axis}0'], cell[f'{axis}1']

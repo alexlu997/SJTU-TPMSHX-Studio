@@ -23,7 +23,7 @@ def _spatial_rows(config):
         model = dict(k_s=config.geometry.k_s_W_mK) if sigmoid else zones.grid
         rows = [('', [cell[key] for key in ('x0', 'x1', 'y0', 'y1')],
                  config.geometry.L_cell_mm if sigmoid else cell['L'],
-                 config.geometry.t_wall_mm if sigmoid else cell['t']) for cell in zones.grid['cells']]
+                 config.geometry.t_wall_mm if sigmoid else cell['t']) for cell in zones.grid_cells()]
     else:
         model = asdict(zones.config) if hasattr(zones.config, '__dataclass_fields__') else zones.config
         if isinstance(zones.config, dict):
@@ -86,7 +86,7 @@ def _case(result, copy_metadata, config, case_id, extrap_reasons=(), targets=Non
                     'r_h': result.region_hydraulic_radii_m[zone_index]})
             design['zone_params'] = _zone_data_si(zone_params)
         elif result.kind == 1:
-            cells = config.zones.grid['cells']
+            cells = config.zones.grid_cells()
             design['grid_cells'] = _zone_data_si(dict(grid_cells=cells))['grid_cells']
             for axis in 'xy':
                 design[axis + '_bounds'] = sorted({cell[axis + end] for cell in cells for end in ('0', '1')} - {0., 1.})

@@ -12,7 +12,7 @@
 namespace tpmshx::adjoint {
 Output capture(Full2DProblem, Full2DControl, const Options &, State *);
 Output capture(Full3DInput, Full3DControl, const Options &, State *);
-Scalar nusselt(System &, Fluid, const Scalar &, const Scalar &, const Scalar &, const Scalar &, double);
+Scalar nusselt(System &, size_t, Fluid, const Scalar &, const Scalar &, const Scalar &, const Scalar &, double);
 void verify_replay(const Options &, Output &);
 } // namespace tpmshx::adjoint
 
@@ -48,7 +48,7 @@ void correlations() {
             };
             for (double re : {4200., 38000.}) {
                 const std::array<double, 4> x{re, 1.45, .0032, .006};
-                const auto nu = nusselt(sys, fluid, {x[0], 0}, {x[1], 1}, {x[2], 2}, {x[3], 3}, alpha);
+                const auto nu = nusselt(sys, 0, fluid, {x[0], 0}, {x[1], 1}, {x[2], 2}, {x[3], 3}, alpha);
                 check(nu.v == value(x), "Nu value");
                 for (int col = 0; col < 4; ++col)
                     for (double h : {1e-5, 5e-6}) {
@@ -61,11 +61,11 @@ void correlations() {
                         worst = std::max(worst, error);
                     }
             }
-            const auto floor = nusselt(sys, fluid, {.5, 0}, {.5, 1}, {.003, 2}, {.006, 3}, 1.);
+            const auto floor = nusselt(sys, 0, fluid, {.5, 0}, {.5, 1}, {.003, 2}, {.006, 3}, 1.);
             check(floor.v == nusselt_floor(fluid) && floor.terms.empty(), "Nu floor");
         }
     }
-    const auto limited = nusselt(sys, Fluid::sco2, {.5, 0}, {1.5, 1}, {.003, 2}, {.006, 3}, 50.);
+    const auto limited = nusselt(sys, 0, Fluid::sco2, {.5, 0}, {1.5, 1}, {.003, 2}, {.006, 3}, 50.);
     check(!derivative(limited, 0) && derivative(limited, 1) > 0. && out.diagnostics.at("Re_floor_1") > 0. &&
           out.diagnostics.at("Nu_floor_1") > 0., "Re floor blocked Pr");
     std::cout << "Nu partials=" << worst << std::endl;

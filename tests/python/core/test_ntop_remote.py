@@ -910,6 +910,153 @@ def _write_sealed_bundle(
     return _seal_bundle_docs(dest, base_names, mapping_base, prov_base)
 
 
+def _phase_ntop_schema(mod):
+    inputs = []
+    for name in sorted(mod._EXACT_INPUTS_BY_STAGE['phase_ntop']):
+        if name in mod._FILE_PATH_KEYS:
+            inputs.append(dict(name=name, type='file_path', value=''))
+        elif name in mod._LENGTH_SCALAR_KEYS:
+            inputs.append(dict(name=name, type='real', units='mm', value=1.))
+        elif name in mod._POINT_KEYS:
+            inputs.append(dict(name=name, type='point', units='mm', value=[0., 0., 0.]))
+        else:
+            inputs.append(dict(name=name, type='real', value=0.))
+    return dict(exit_code=0, template='tpms_phase_gyroid_ntop.ntop', template_sha256='c' * 64,
+                input_template=dict(title='phase_ntop', inputs=inputs))
+
+
+def assert_research_bundle_offline(folder, tmp_path, monkeypatch):
+    """Replay an original bundle and a receipt made before the remote gate existed."""
+    from engineering.scripts import ntop_remote
+    from tm1.applications.ntop import bridge
+
+    calls = []
+
+    def forbid(url, **options):
+        calls.append((url, options.get('method')))
+        pytest.fail('Unexpected HTTP request')
+
+    anchor = hashlib.sha256((folder / 'provenance.json').read_bytes()).hexdigest()
+    server = 'http://127.0.0.1:1'
+    submit = ['submit', '--server', server, '--token', 'tok123456']
+    for module in (bridge, ntop_remote):
+        verified = module.verify_sealed_v2_bundle(folder, expected_provenance_sha256=anchor)
+        assert len(verified['ordered_names']) == 14
+        assert all(verified[key]['watermark'] == 'research_unqualified' for key in ('mapping', 'provenance'))
+        run = tmp_path / module.__name__
+        options = dict(bundle_dir=folder, stage='phase_ntop', run_dir=run, expected_provenance_sha256=anchor)
+        with monkeypatch.context() as mp:
+            mp.setattr(module, '_http_request', forbid)
+            with pytest.raises(ValueError, match='Remote delivery denied'):
+                module.prepare_remote_job(**options, server_url=server, token='tok123456')
+            assert not run.exists()
+            with mp.context() as old:
+                old.setattr(module, '_assert_remote_delivery_eligible', lambda verified: None)
+                receipt = module.prepare_remote_job(**options, schema_doc=_phase_ntop_schema(module))
+                module.verify_preparation(receipt)
+            with pytest.raises(ValueError, match='Remote delivery denied'):
+                module.verify_preparation(receipt)
+            with pytest.raises(SystemExit, match='Remote delivery denied'):
+                module.main([*submit, '--receipt', str(run / 'build_receipt.json')])
+            with pytest.raises(ValueError, match='Remote delivery denied'):
+                module.main([*submit, '--template', receipt['template'], '--inputs', receipt['inputs_json'],
+                             '--bundle-dir', str(folder)])
+            with pytest.raises(ValueError, match='Remote delivery denied'):
+                module.submit_remote_build(server, token='tok123456', template=receipt['template'], inputs_payload={},
+                                           bundle_dir=Path(receipt['upload_dir']), upload_manifest=receipt['upload_manifest'])
+            assert calls == []
+
+
+def test_real_hx_research_bundle_stays_offline(tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    from tests.python.worker.test_adjoint_study import _pick, task
+    from tests.python.worker.test_p2c_history_store import desktop_worker
+    from tests.python.worker.test_study import submit, view, wait
+
+    sid = f'{uuid4()}-1'
+    with desktop_worker(tmp_path, sid, hx=True) as (client, _):
+        done = wait(client, submit(client, task(qc='after_solve')))
+        source = dict(kind='candidate', pick=_pick(client, view(client, done)))
+        sample = dict(route='phase_v2', counts=[11, 7, 5], sampling='boundaries')
+        preview = wait(client, submit(client, dict(kind='preview', source=source, sample=sample)))['result']['value']
+        assert preview['states']['handoff'] == 'research_only' and preview['design']['eligible'] is False
+        export = dict(kind='export', route='phase_v2', preview_token=preview['preview_token'],
+                      plan_sha256=preview['plan_sha256'], research_handoff=True,
+                      research_acknowledgment_sha256=preview['research_acknowledgment_sha256'])
+        if preview['warning_sha256']:
+            export['confirmed_warning_sha256'] = preview['warning_sha256']
+        staged = wait(client, submit(client, export), 'publishing')
+        folder = tmp_path / 'v1/tmp' / sid / staged['job']['request_id'] / 'out'
+        assert_research_bundle_offline(folder, tmp_path, monkeypatch)
+        ack = dict(v=1, job=staged['job'], outcome='published', plan_sha256=export['plan_sha256'],
+                   provenance_sha256=staged['staged']['files'][-1]['sha256'])
+        assert client.call('study.publish_ack', dict(request=ack))['settled']
+
+
+def test_adjoint_remote_requires_two_identical_positive_certificates(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from engineering.scripts import ntop_remote
+    from tm1.applications.ntop import bridge
+
+    states = dict(recompute='passed', comparison='improved', physical='passed', design='eligible',
+                  handoff='ready', qc='pass')
+    design = dict(status='eligible', eligible=True, reasons=[])
+    roles = dict(baseline=design, candidate=design)
+    cert = dict(calibration_verified=True, states=states, design=design, design_by_role=roles,
+                watermark=None, handoff_if_qc_passes='ready')
+    terms = dict(source_format='optimization_adjoint_v1', certification=cert, watermark=None,
+                 states=states, design=design, design_by_role=roles)
+
+    def qualify(doc):
+        doc.update(terms)
+
+    bundle = _write_sealed_bundle(tmp_path / 'positive', mutate_mapping=qualify, mutate_prov=qualify)
+    for mod in (bridge, ntop_remote):
+        checked = mod.verify_sealed_v2_bundle(bundle)
+        for key in ('mapping', 'provenance'):
+            for field in terms:
+                broken = deepcopy(checked)
+                broken[key].pop(field)
+                with pytest.raises(ValueError, match='Remote delivery denied'):
+                    mod._assert_remote_delivery_eligible(broken)
+            for field, value in (('watermark', 'draft'), ('research_handoff', True), ('disclaimer_zh', ''),
+                                 ('states', dict(states, handoff='research_only')), ('design', dict(design, eligible=False))):
+                broken = deepcopy(checked)
+                broken[key][field] = value
+                with pytest.raises(ValueError, match='Remote delivery denied'):
+                    mod._assert_remote_delivery_eligible(broken)
+        for change in (dict(calibration_verified=1), dict(comparison={'status': 'no_gain'}),
+                       dict(physical={'candidate': {'passed': False}}), dict(calibration={'baseline': {}}),
+                       dict(design_by_role={'candidate': design}),
+                       dict(design_by_role=dict(roles, baseline=dict(design, reasons=['rejected']))),
+                       dict(states=dict(states, comparison='no_gain')), dict(states=dict(states, physical='failed')),
+                       dict(states=dict(states, recompute='pending'))):
+            broken = deepcopy(checked)
+            for key in ('mapping', 'provenance'):
+                broken[key]['certification'].update(change)
+                broken[key]['states'] = broken[key]['certification']['states']
+            with pytest.raises(ValueError, match='Remote delivery denied'):
+                mod._assert_remote_delivery_eligible(broken)
+        run = tmp_path / mod.__name__
+        receipt = mod.prepare_remote_job(bundle_dir=bundle, stage='phase_ntop', run_dir=run,
+                                         schema_doc=_phase_ntop_schema(mod))
+        assert len(receipt['upload_manifest']) == 15
+        assert mod.verify_preparation(receipt)['mapping']['certification'] == cert
+        posted = []
+
+        def capture(url, *, method, **kwargs):
+            posted.append((method, url))
+            raise RuntimeError('stop at transport')
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mod, '_http_request', capture)
+            with pytest.raises(RuntimeError, match='stop at transport'):
+                mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456',
+                          '--receipt', str(run / 'build_receipt.json')])
+        assert posted == [('POST', 'http://127.0.0.1:1/v1/jobs')]
+
+
 def test_verify_sealed_v2_bundle_accepts_valid_and_rejects_a06_a07_counterexamples(tmp_path: Path):
     b14 = _write_sealed_bundle(tmp_path / 'b14')
     verified = verify_sealed_v2_bundle(b14)

@@ -56,6 +56,20 @@ def vectors():
     return golden_vectors()
 
 
+def test_branch_diagnostics_require_a_complete_geometry_witness():
+    validate(None, "AdjointDFSide?", "df_side")
+    validate("right", "AdjointDFSide?", "df_side")
+    with pytest.raises(ProtocolError):
+        validate("left", "AdjointDFSide?", "df_side")
+    geometry = dict(stage="geometry", branch="df_snap", branch_policy="reject", axis="L",
+                    coefficient="K", node_distance_mm=1e-12, affected_cells=24,
+                    left_derivative=1., right_derivative=0., jump=1.)
+    validate(geometry, "AdjointNonsmooth", "nonsmooth")
+    for field in geometry:
+        with pytest.raises(ProtocolError):
+            validate({k: v for k, v in geometry.items() if k != field}, "AdjointNonsmooth", "nonsmooth")
+
+
 def test_shared_golden_vectors(vectors):
     catalog = Catalog(desktop_history=True, desktop_hx=True)
     for key in ("submit", "trace", "history", "open_design", "export"):
