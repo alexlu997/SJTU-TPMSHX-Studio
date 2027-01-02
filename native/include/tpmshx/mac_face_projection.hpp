@@ -7,6 +7,8 @@
 
 namespace tpmshx {
 
+inline constexpr double mac_projection_skip_tolerance = 1e-9;
+
 struct MacProjectionInfo {
     bool skipped = false, used_bordered_lu = false;
     std::size_t cg_iterations = 0;
@@ -16,7 +18,27 @@ struct MacProjectionResult {
     std::array<std::vector<double>, 3> velocity;
     std::vector<double> potential;
     MacProjectionInfo info;
+    double max_divergence = 0., flux_scale = 0.;
 };
+
+// Use positive rates along the flow direction. Require two fully open ports.
+struct MacOutflow {
+    double inlet = 0., outlet = 0.;
+    double scale() const { return inlet / outlet; }
+};
+MacOutflow mac_outflow(const GridView& grid, int direction, ArrayView<const double> coefficient,
+                       const std::array<std::vector<double>, 3>& velocity);
+
+struct MacMassVjp {
+    std::array<std::vector<double>, 3> velocity;
+    std::vector<double> coefficient;
+};
+// Differentiate final mass with respect to raw velocity and cell epsilon*rho.
+// The projection must use the same grid and the balanced copy of this velocity.
+MacMassVjp mac_mass_vjp(const GridView& grid, int direction, ArrayView<const double> coefficient,
+                        const std::array<std::vector<double>, 3>& velocity,
+                        const MacProjectionResult& projection,
+                        const std::array<std::vector<double>, 3>& mass_seed);
 
 // Mean-zero Neumann fallback [[L,1],[1^T,0]] [phi,mu]=[D,0] using SuperLU.
 std::vector<double> solve_mac_neumann_bordered(

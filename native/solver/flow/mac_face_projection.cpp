@@ -16,6 +16,7 @@ namespace {
 using Vector = std::vector<double>;
 using Coordinate = std::array<std::size_t, 3>;
 using Faces = std::array<Vector, 3>;
+constexpr double capacity_shift = 1e-30;
 
 template <class T> ArrayView<const double> view(const T& x) { return {x.data(), x.size()}; }
 
@@ -237,7 +238,9 @@ struct MacFaceProjector::Impl {
         }
         result.potential.assign(mesh.n, 0.);
         result.info.rhs_mean = std::accumulate(rhs.begin(), rhs.end(), 0.0) / static_cast<double>(mesh.n);
-        if (maximum <= 1e-9 * scale) { result.info.skipped = true; return result; }
+        result.max_divergence = maximum;
+        result.flux_scale = scale;
+        if (maximum <= mac_projection_skip_tolerance * scale) { result.info.skipped = true; return result; }
 
         Vector b = rhs;
         for (double& v : b) v -= result.info.rhs_mean;
@@ -294,7 +297,7 @@ struct MacFaceProjector::Impl {
                     if (c[axis] == 0) continue;
                     const auto pcell = mesh.cell(c), f = mesh.face(axis, c);
                     result.velocity[axis][f] += (result.potential[pcell] - result.potential[pcell - mesh.strides[axis]])
-                        / (capacity[axis][f] + 1e-30);
+                        / (capacity[axis][f] + capacity_shift);
                     if (!std::isfinite(result.velocity[axis][f]))
                         throw std::domain_error("nonfinite MAC projected velocity");
                 }
@@ -310,6 +313,107 @@ Vector solve_mac_neumann_bordered(const GridView& grid, ArrayView<const double> 
     const Mesh mesh(grid);
     check(divergence, mesh.n);
     return bordered(Laplacian(mesh), divergence);
+}
+
+MacOutflow mac_outflow(const GridView& grid, int direction, ArrayView<const double> cell,
+                       const Faces& velocity) {
+    const Mesh mesh(grid);
+    coefficient(cell, mesh.n, true);
+    if (direction < 0 || direction >= 6) throw std::invalid_argument("invalid MAC direction");
+    const auto axis = static_cast<std::size_t>(direction / 2);
+    const bool reverse = direction % 2 != 0;
+    check(view(velocity[axis]), mesh.face_size(axis));
+    MacOutflow rates;
+    for (std::size_t p = 0; p < mesh.n; ++p) {
+        const auto c = mesh.point(p);
+        for (bool high : {false, true}) {
+            if (c[axis] != (high ? mesh.counts[axis] - 1 : 0)) continue;
+            auto face = c;
+            face[axis] += high;
+            const double u = velocity[axis][mesh.face(axis, face)];
+            const double rate = (reverse ? -u : u) * cell[p] * mesh.area(axis, c);
+            if (!(rate > 0.)) throw std::domain_error("closed or reversed MAC port");
+            (high == reverse ? rates.inlet : rates.outlet) += rate;
+        }
+    }
+    if (rates.outlet < 1e-12 * (rates.inlet + 1e-30) || !std::isfinite(rates.scale()) || rates.scale() <= 0.)
+        throw std::domain_error("invalid MAC outflow scale");
+    return rates;
+}
+
+MacMassVjp mac_mass_vjp(const GridView& grid, int direction, ArrayView<const double> cell,
+                        const Faces& velocity, const MacProjectionResult& projection, const Faces& seed) {
+    const auto rates = mac_outflow(grid, direction, cell, velocity);
+    const auto axis = static_cast<std::size_t>(direction / 2);
+    const bool reverse = direction % 2 != 0;
+    const Mesh mesh(grid);
+    check(view(projection.potential), mesh.n);
+    MacMassVjp bar;
+    bar.coefficient.assign(mesh.n, 0.);
+    Vector psi(mesh.n, 0.);
+    for (std::size_t d = 0; d < 3; ++d) {
+        check(view(velocity[d]), mesh.face_size(d));
+        check(view(seed[d]), mesh.face_size(d));
+        bar.velocity[d].resize(mesh.face_size(d));
+    }
+    if (!projection.info.skipped) {
+        // Apply G^T to the velocity correction. The bordered solve also removes the mean.
+        for (std::size_t p = 0; p < mesh.n; ++p) {
+            const auto c = mesh.point(p);
+            for (std::size_t d = 0; d < 3; ++d) {
+                if (!c[d]) continue;
+                const auto l = p - mesh.strides[d];
+                const double cap = .5 * (cell[l] + cell[p]) * mesh.area(d, c);
+                const double v = seed[d][mesh.face(d, c)] * cap / (cap + capacity_shift);
+                psi[p] += v;
+                psi[l] -= v;
+            }
+        }
+        psi = solve_mac_neumann_bordered(grid, view(psi));
+    }
+    // The outlet velocities share gamma = I/O. Include the boundary part of D^T psi.
+    const double sign = reverse ? -1. : 1.;
+    double gamma_bar = 0.;
+    for (std::size_t p = 0; p < mesh.n; ++p) {
+        auto c = mesh.point(p);
+        if (c[axis] != (reverse ? 0 : mesh.counts[axis] - 1)) continue;
+        c[axis] += !reverse;
+        const auto f = mesh.face(axis, c);
+        gamma_bar += (seed[axis][f] + sign * psi[p]) * cell[p] * mesh.area(axis, c) * velocity[axis][f];
+    }
+    for (std::size_t p = 0; p < mesh.n; ++p) {
+        const auto c = mesh.point(p);
+        for (std::size_t d = 0; d < 3; ++d) {
+            const double area = mesh.area(d, c);
+            for (bool high : {false, true}) {
+                if (high && c[d] + 1 < mesh.counts[d]) continue;
+                auto face = c;
+                face[d] += high;
+                const auto f = mesh.face(d, face);
+                if (!high && c[d]) {
+                    const auto l = p - mesh.strides[d];
+                    const double cap = .5 * (cell[l] + cell[p]) * area;
+                    const double weight = seed[d][f] + psi[l] - psi[p];
+                    bar.velocity[d][f] = weight * cap;
+                    // d[c G phi/(c+eta)]/dc at fixed phi includes the denominator term.
+                    const double delta = projection.potential[p] - projection.potential[l];
+                    const double den = cap + capacity_shift;
+                    const double dc = weight * velocity[d][f] + seed[d][f] * delta * capacity_shift / (den * den);
+                    bar.coefficient[l] += .5 * area * dc;
+                    bar.coefficient[p] += .5 * area * dc;
+                } else {
+                    double weight = seed[d][f] + (high ? psi[p] : -psi[p]);
+                    if (d == axis) {
+                        const double di = sign * gamma_bar / rates.outlet;
+                        weight = high == reverse ? weight + di : rates.scale() * (weight - di);
+                    }
+                    bar.velocity[d][f] = weight * cell[p] * area;
+                    bar.coefficient[p] += weight * velocity[d][f] * area;
+                }
+            }
+        }
+    }
+    return bar;
 }
 
 MacProjectionResult MacFaceProjector::project_capacity_faces(const GridView& grid,
