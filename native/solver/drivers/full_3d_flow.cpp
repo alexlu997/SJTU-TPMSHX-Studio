@@ -609,15 +609,20 @@ void FlowRun::prepare(std::size_t s, std::size_t outer, const std::optional<Pres
             p_max = std::max(p_max, ap);
         }
         EosPtTable tbl;
-        const bool have_tbl = tbl.build_transport(a.fluid, t_min, t_max, p_min, p_max, pool, 513, 9);
+        auto* capture = properties.capture;
+        const bool have_tbl = !(capture && capture->locked)
+            && tbl.build_transport(a.fluid, t_min, t_max, p_min, p_max, pool, 513, 9);
+        if (capture) tbl.observe(capture->transport[s]);
         pool.parallel_for_chunks(0, rho_new.size(), 4096, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
             try {
                 PropertyEvaluator local;
+                EnthalpyEOS exact;
                 for (std::size_t p = lo; p < hi; ++p) {
                     const double absolute = flow.pressure_reference + geometry.pressure[p];
                     FluidProperties property{};
                     if (!have_tbl || !tbl.lookup_transport(next_temperature[p], absolute, property))
-                        property = local.transport(a.fluid, next_temperature[p], absolute);
+                        property = capture ? exact.adjoint_transport(a.fluid, next_temperature[p], absolute)
+                                           : local.transport(a.fluid, next_temperature[p], absolute);
                     rho_new[p] = property.rho;
                     mu_new[p] = property.mu;
                 }
@@ -632,7 +637,9 @@ void FlowRun::prepare(std::size_t s, std::size_t outer, const std::optional<Pres
             for (std::size_t p = lo; p < hi; ++p) {
                 const double absolute = flow.pressure_reference + geometry.pressure[p];
                 FluidProperties property;
-                if (local_sco2) property = properties.evaluator.transport(a.fluid, next_temperature[p], absolute);
+                if (local_sco2) property = properties.capture
+                    ? properties.capture->serial.adjoint_transport(a.fluid, next_temperature[p], absolute)
+                    : properties.evaluator.transport(a.fluid, next_temperature[p], absolute);
                 else {
                     std::array<std::size_t, 3> cell{};
                     const auto stream = (p / local_grid.nz) % local_grid.ny;

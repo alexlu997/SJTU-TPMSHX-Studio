@@ -21,13 +21,15 @@ struct Runtime {
     std::array<Values, 3> previous;
 
     Runtime(const Full3DInput& i, const Full3DControl& c)
-        : input(i), control(c), properties(i, c.enthalpy.cpu_threads), ranges{i, result.range_observations},
+        : input(i), control(c), properties(i, c), ranges{i, result.range_observations},
           flow(i, c, result, properties, ranges), thermal(i, c, result, properties, ranges) {}
 
     void initialize() {
         for (std::size_t s = 0; s < 2; ++s) {
             const auto& a = s ? input.b : input.a;
-            properties.inlet[s] = properties.evaluator.evaluate(a.fluid, a.inlet_temperature, a.inlet_pressure);
+            properties.inlet[s] = properties.capture && uses_co2_eos(a.fluid)
+                ? properties.capture->serial.adjoint_transport(a.fluid, a.inlet_temperature, a.inlet_pressure)
+                : properties.evaluator.evaluate(a.fluid, a.inlet_temperature, a.inlet_pressure);
             if (s == 0 || input.solve_b) flow.initialize(s);
             thermal.initialize_side(s);
         }
@@ -737,6 +739,13 @@ Full3DPhase Full3DRun::advance_step(bool drain_flow, bool allow_checkpoint_pair,
             const bool pressure_ok = std::all_of(record.inlet_pressure.begin(), record.inlet_pressure.end(),
                                                  [](const auto& p) { return !p || p->passed; });
             record.coupling_converged = temperature_ok && pressure_ok && runtime.thermal.last_thermal_was_strict;
+            if (auto* capture = runtime.properties.capture;
+                record.coupling_converged && record.thermal_converged && capture && capture->start_polish()) {
+                // Discard interpolated entries even when the next T is bitwise unchanged.
+                for (auto& samples : runtime.properties.sampled_temperature)
+                    std::fill(samples.begin(), samples.end(), std::numeric_limits<double>::quiet_NaN());
+                record.coupling_converged = false;
+            }
             runtime.result.outer.push_back(record);
             if (record.coupling_converged && record.thermal_converged) {
                 runtime.result.outer_ok = true;

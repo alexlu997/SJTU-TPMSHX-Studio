@@ -6,6 +6,7 @@
 #include "tpmshx/ports.hpp"
 #include "../../numerics/contiguous_sum.hpp"
 #include "thermal/closure_ranges.hpp"
+#include "thermal/eos_pt_table.hpp"
 #include "thermal/model_h_common.hpp"
 #include "drivers/engineering_evidence_helper.hpp"
 
@@ -218,7 +219,7 @@ const char* port_check::energy_error(const GridView& g,const Full2DSide& side,
 
 namespace {
 
-void build_physical_evidence(const Full2DProblem& p,std::size_t side,Full2DFlow& f) {
+void build_physical_evidence(const Full2DProblem& p,std::size_t side,Full2DFlow& f,bool capture) {
     const auto& g=p.grid; const auto& s=p.sides[side]; const auto direction=s.direction;
     const std::size_t cross=f.dx.size(),stream=f.dy.size(),count=g.nx*g.ny;
     Vector main(count),transverse(count);
@@ -235,6 +236,7 @@ void build_physical_evidence(const Full2DProblem& p,std::size_t side,Full2DFlow&
         const double depth=1.; const GridView flow_grid{cross,stream,1,view(f.dx),view(f.dy),{&depth,1}};
         const auto state=inlet_pressure_state(flow_grid,view(f.pressure),s.inlet_geometry,s.outlet_geometry,0.,s.inlet_pressure);
         shift=s.inlet_pressure-state.realized_Pa;
+        if (capture) f.reference_pressure=shift;
     }
     for (double& x:f.absolute_pressure) x+=shift;
     const auto rho=to_real(view(f.density),g,direction);
@@ -384,7 +386,7 @@ struct FlowRun {
         if(s.fluid==Fluid::air)
             f.pressure_state=inlet_pressure_state(grid,view(f.pressure),s.inlet_geometry,s.outlet_geometry,
                                                  f.reference_pressure,s.inlet_pressure);
-        build_physical_evidence(p,side,f);
+        build_physical_evidence(p,side,f,AdjointEosCapture::get(callback.control)!=nullptr);
     }
     void advance(bool complete) {
         do {if(solver) {solver->advance();finish();}}while(complete && solver);
@@ -477,7 +479,8 @@ Vector capacity_at_inlet(const GridView& g,int direction,const Full2DThermalStat
 }
 
 void prepare_thermal(const Full2DProblem& p,const std::array<SidePhysics,2>& physics,Full2DResult& r,
-                     PropertyEvaluator& properties,const std::array<FluidProperties,2>& inlet) {
+                     PropertyEvaluator& properties,const std::array<FluidProperties,2>& inlet,
+                     AdjointEosCapture* capture) {
     const auto& g=p.grid; const std::size_t n=g.nx*g.ny;
     auto& t=r.thermal;
     t.property_sampling.clear();
@@ -553,7 +556,9 @@ void prepare_thermal(const Full2DProblem& p,const std::array<SidePhysics,2>& phy
             const double area=s.hx_area.size?s.hx_area[k]:p.area_density[k];
             double re,pr,conductivity;
             if (selected.local_heat_transfer()) {
-                const auto props=properties.transport(selected.transport_fluid,t.temperature[side][k],s.inlet_pressure);
+                const auto props=capture
+                    ?capture->serial.adjoint_transport(selected.transport_fluid,t.temperature[side][k],s.inlet_pressure)
+                    :properties.transport(selected.transport_fluid,t.temperature[side][k],s.inlet_pressure);
                 re=props.rho*std::abs(speed)*diameter/std::max(props.mu,1e-30);
                 pr=props.cp*props.mu/std::max(props.k,1e-30); conductivity=props.k;
             } else {
@@ -777,7 +782,11 @@ struct Runtime {
 void Runtime::initialize() {
     const auto& g=p.grid;const std::size_t n=g.nx*g.ny;
     for (std::size_t side=0;side<2;++side) {
-        const auto& s=p.sides[side]; inlet[side]=properties.evaluate(s.fluid,s.inlet_temperature,s.inlet_pressure);
+        const auto& s=p.sides[side];
+        auto* capture=AdjointEosCapture::get(c);
+        inlet[side]=capture && uses_co2_eos(s.fluid)
+            ?capture->serial.adjoint_transport(s.fluid,s.inlet_temperature,s.inlet_pressure)
+            :properties.evaluate(s.fluid,s.inlet_temperature,s.inlet_pressure);
         temperature_ranges(result.range_observations,s.fluid,side,"property","inlet","scalar",{},
                            {&s.inlet_temperature,1},{"density","cp"});
         record_property_samples(result.property_sampling,side,-1,"initialize",
@@ -814,7 +823,7 @@ void Runtime::finish_flow() {
             temperature_ranges(result.range_observations,Fluid::air,side,"property","main","solver-cell(perp,stream)",
                 {f.dx.size(),f.dy.size()},view(f.temperature),{"viscosity"});
     }
-    prepare_thermal(p,physics,result,properties,inlet);
+    prepare_thermal(p,physics,result,properties,inlet,AdjointEosCapture::get(c));
     if (outer || p.initial_solid_temperature)
         for (std::size_t side=0;side<2;++side)
             temperature_state(result.range_observations,p.sides[side].fluid,side,"main-warm",g,
@@ -855,8 +864,11 @@ void Runtime::finish_thermal() {
             {g.nx,g.ny},view(result.thermal.temperature[side]),{"density","cp","viscosity"});
         double numerator=0.,denominator=0.;
         const auto& f=result.flow[side];
+        auto* capture=AdjointEosCapture::get(c);
         for (std::size_t k=0;k<n;++k) {
-            const auto prop=properties.transport(p.sides[side].fluid,result.thermal.temperature[side][k],f.absolute_pressure[k]);
+            const auto prop=capture && physics[side].eos_energy()
+                ?capture->serial.adjoint_transport(p.sides[side].fluid,result.thermal.temperature[side][k],f.absolute_pressure[k])
+                :properties.transport(p.sides[side].fluid,result.thermal.temperature[side][k],f.absolute_pressure[k]);
             density[side][k]=prop.rho; rho_cp[side][k]=prop.rho*prop.cp; result.viscosity[side][k]=prop.mu;
             const double weight=std::sqrt(f.uc[k]*f.uc[k]+f.vc[k]*f.vc[k])+1e-12;
             numerator+=std::abs((prop.rho-result.density[side][k])/result.density[side][k])*weight;
@@ -874,6 +886,8 @@ void Runtime::finish_thermal() {
         previous[side]=result.thermal.temperature[side];
     }
     record.outer_converged=stable && record.thermal_converged;
+    if (auto* capture=AdjointEosCapture::get(c); record.outer_converged && capture && capture->start_polish())
+        record.outer_converged=false;
     result.outer_history.push_back(record); result.iterations=outer+1;
     if (record.outer_converged) { result.outer_converged=true; return; }
     for (std::size_t side=0;side<2;++side)

@@ -462,7 +462,8 @@ void ThermalRun::start_enthalpy(const EnthalpyRunState* saved) {
     c.context = control.context;
     c.reference_independent_update = true;
     double prev_dt = 0.;
-    const bool relaxed = use_relaxed_intermediate_thermal(run.record.outer_index, prev_dt);
+    const bool relaxed = !(properties.capture && properties.capture->locked)
+        && use_relaxed_intermediate_thermal(run.record.outer_index, prev_dt);
     last_thermal_was_strict = !relaxed;
     if (relaxed) {
         c.skip_final_heos_refresh = true;

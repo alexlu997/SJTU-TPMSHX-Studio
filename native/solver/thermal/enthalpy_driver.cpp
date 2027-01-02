@@ -516,7 +516,8 @@ struct EnthalpyRun::Impl {
                 }
             }
         }
-        if (n < 4096) return;
+        auto* capture = AdjointEosCapture::get(control);
+        if (n < 4096 || (capture && capture->locked)) return;
         const double t_lo = std::min(a.inlet_temperature, b.inlet_temperature);
         const double t_hi = std::max(a.inlet_temperature, b.inlet_temperature);
         for (std::size_t s = 0; s < 2; ++s) {
@@ -529,6 +530,7 @@ struct EnthalpyRun::Impl {
             const std::size_t nt = control.skip_final_heos_refresh ? 513U : 1025U;
             const std::size_t np = ((p_max - p_min) <= 0.02 * std::max(p_min, 1.0)) ? 3U : 9U;
             if (pt_table_[s].build_energy(inp[s]->fluid, inp[s]->energy, t_lo, t_hi, p_min, p_max, pool_, nt, np)) {
+                if (capture) pt_table_[s].observe(capture->energy[s]);
                 using_pt_table_ = true;
             }
         }
@@ -538,7 +540,7 @@ struct EnthalpyRun::Impl {
                                 std::size_t index, const char* tag) const {
         try {
             static const std::string empty;
-            return local.evaluate_state(inp.fluid, t, p, empty, inp.energy);
+            return local.evaluate_state(inp.fluid, t, p, empty, inp.energy, AdjointEosCapture::get(control) != nullptr);
         } catch (const WaterStateError& error) {
             throw WaterStateError(location(grid, index, tag) + error.what());
         } catch (const std::invalid_argument& error) {
@@ -583,8 +585,11 @@ struct EnthalpyRun::Impl {
             auto& sd = *sides[s];
             const auto& inp = sd.input;
             if (!uses_co2_eos(inp.fluid) || inp.energy != EnergyRelation::eos_h_TP) continue;
+            if (auto* capture = AdjointEosCapture::get(control); capture && pt_table_[s].valid())
+                ++capture->energy[s].switches;
             const char* tag = (s == 0) ? "HEOS verify A" : "HEOS verify B";
-            const bool warm_sc = eos.is_verified_supercritical_box(inp.fluid, sd.t.data, inp.pressure.data, n);
+            const bool warm_sc = !AdjointEosCapture::get(control)
+                && eos.is_verified_supercritical_box(inp.fluid, sd.t.data, inp.pressure.data, n);
             const bool local_eos_k = (inp.conductivity_source == ConductivitySource::local_eos);
             property_ranges(false, [&](std::size_t, std::size_t p_lo, std::size_t p_hi,
                                        EnthalpyEOS& local, std::atomic<bool>&, auto&) {
@@ -640,7 +645,8 @@ struct EnthalpyRun::Impl {
             auto& side = *sides[s];
             const auto& f = side.input;
             const std::string name = s == 0 ? "A" : "B";
-            side.hin = eos.evaluate_state(f.fluid,f.inlet_temperature,f.inlet_pressure,"T energy inlet "+name,f.energy).enthalpy;
+            side.hin = eos.evaluate_state(f.fluid,f.inlet_temperature,f.inlet_pressure,"T energy inlet "+name,
+                                          f.energy, AdjointEosCapture::get(control) != nullptr).enthalpy;
             const char* init_tag = s == 0 ? "T energy initial state A" : "T energy initial state B";
             property_cells(false,[&](std::size_t,std::size_t p,EnthalpyEOS& local) {
                 const double initial_temperature = warm[s] ? side.t[p] : f.inlet_temperature;
@@ -1265,8 +1271,13 @@ struct EnthalpyRun::Impl {
     EnthalpyResult take_result(std::array<std::vector<double>,2>* conductivity) {
         if(taken || (phase!=EnthalpyPhase::completed && phase!=EnthalpyPhase::cancelled))
             throw std::logic_error("energy result is not available");
-        if(conductivity && phase==EnthalpyPhase::completed)
+        if(conductivity && phase==EnthalpyPhase::completed) {
+            if (auto* capture = AdjointEosCapture::get(control)) {
+                capture->cp = {std::move(side_a->cp), std::move(side_b->cp)};
+                capture->exact_energy = !using_pt_table_;
+            }
             *conductivity={std::move(side_a->k),std::move(side_b->k)};
+        }
         taken=true;return std::move(result);
     }
 };

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace tpmshx {
@@ -15,6 +16,21 @@ struct EnthalpyProperties {
 
 struct EnthalpyPTState {
     double enthalpy, cp, conductivity;
+};
+
+// SI derivatives at fixed absolute pressure or fixed temperature.
+struct AdjointPTState {
+    double rho, h, cp, mu, k;
+    double drho_dT, drho_dP, dh_dT, dh_dP, dcp_dT, dcp_dP;
+    double dmu_dT, dmu_dP, dk_dT, dk_dP;
+    double transport_error_T, transport_error_P;
+    double transport_step_T, transport_step_P; // Smaller half-width in each accepted pair.
+};
+
+struct PropertyDerivativeError : std::runtime_error {
+    std::string status;
+    PropertyDerivativeError(const char* code, const std::string& reason)
+        : std::runtime_error(reason), status(code) {}
 };
 
 // One evaluator belongs to each run. Direct callers retain HEOS by default.
@@ -48,7 +64,10 @@ public:
     // Unlike mathematical bracket evaluation, this can certify a T update.
     EnthalpyPTState evaluate_state(Fluid fluid, double temperature, double pressure,
                                   const std::string& where,
-                                  EnergyRelation energy=EnergyRelation::eos_h_TP);
+                                  EnergyRelation energy=EnergyRelation::eos_h_TP, bool polish_pt=false);
+    FluidProperties adjoint_transport(Fluid fluid, double temperature, double pressure);
+    // Use HEOS for CO2 and sCO2. Verify both transport stencils before return.
+    AdjointPTState evaluate_adjoint_state(Fluid fluid, double temperature, double pressure);
     double conductivity(Fluid fluid, double temperature, double pressure,
                         EnergyRelation energy=EnergyRelation::eos_h_TP);
     // Mathematical scalar bracket evaluation, intentionally outside the

@@ -36,6 +36,24 @@ void positive(double temperature, double pressure) {
         || temperature <= 0. || pressure <= 0.)
         throw std::invalid_argument("true-h EOS requires finite positive K and Pa(abs)");
 }
+
+// CoolProp 8 can retain properties from the last density iteration even when
+// the returned density has converged. Reuse that root at the same PT input.
+void polish(CoolProp::AbstractState& state, double t, double p) {
+    const auto phase = state.phase();
+    if (phase == CoolProp::iphase_twophase || phase == CoolProp::iphase_critical_point ||
+        phase == CoolProp::iphase_unknown)
+        throw PropertyDerivativeError("nonsmooth", "HEOS requires a single phase");
+    if (t > state.Tmax() || p > state.pmax())
+        throw PropertyDerivativeError("property_derivative_unavailable", "outside the HEOS range");
+    CoolProp::GuessesStructure guess;
+    guess.rhomolar = state.rhomolar();
+    state.update_with_guesses(CoolProp::PT_INPUTS, p, t, guess);
+    if (state.phase() != phase)
+        throw PropertyDerivativeError("nonsmooth", "phase changed during HEOS PT polish");
+    if (!std::isfinite(state.p()) || std::abs(state.p() - p) > 1e-10 * p || state.T() != t)
+        throw PropertyDerivativeError("property_derivative_unavailable", "HEOS PT polish did not converge");
+}
 }  // namespace
 
 EnthalpyEOS::EnthalpyEOS() = default;
@@ -186,7 +204,7 @@ EnthalpyProperties EnthalpyEOS::evaluate(Fluid fluid, double temperature, double
 }
 
 EnthalpyPTState EnthalpyEOS::evaluate_state(Fluid fluid, double temperature, double pressure,
-                                          const std::string& where,EnergyRelation energy) {
+                                          const std::string& where,EnergyRelation energy, bool polish_pt) {
     const bool model=integral(fluid,energy);
     validate(fluid,temperature,pressure,where);
     if(model) {
@@ -200,11 +218,104 @@ EnthalpyPTState EnthalpyEOS::evaluate_state(Fluid fluid, double temperature, dou
         state.update(CoolProp::PT_INPUTS,pressure,temperature);
     if (state.phase() == CoolProp::iphase_twophase)
         throw std::invalid_argument(where+": conservative energy requires a single-phase state");
+    if (polish_pt && uses_co2_eos(fluid)) polish(state, temperature, pressure);
     const EnthalpyPTState result{state.hmass(),state.cpmass(),state.conductivity()};
     if (!std::isfinite(result.enthalpy) || !std::isfinite(result.cp) || result.cp <= 0.
         || !std::isfinite(result.conductivity) || result.conductivity <= 0.)
         throw std::domain_error(where+": invalid actual PT energy state");
     return result;
+}
+
+FluidProperties EnthalpyEOS::adjoint_transport(Fluid fluid, double temperature, double pressure) {
+    if (!uses_co2_eos(fluid)) throw std::invalid_argument("expected CO2 or sCO2");
+    auto& state = transport_state(fluid, temperature, pressure);
+    polish(state, temperature, pressure);
+    FluidProperties v{state.rhomass(), state.viscosity(), state.conductivity(), state.cpmass(), 0.};
+    v.pr = v.mu * v.cp / v.k;
+    for (double x : {v.rho, v.mu, v.k, v.cp, v.pr})
+        if (!std::isfinite(x) || x <= 0.) throw std::domain_error("invalid HEOS transport property");
+    return v;
+}
+
+AdjointPTState EnthalpyEOS::evaluate_adjoint_state(Fluid fluid, double temperature, double pressure) {
+    using namespace CoolProp;
+    constexpr auto unavailable = "property_derivative_unavailable";
+    auto error = [&](const char* status, const std::string& reason) {
+        std::ostringstream message;
+        message.precision(17);
+        message << "HEOS PT derivative at T=" << temperature << " K, P=" << pressure << " Pa: " << reason;
+        return PropertyDerivativeError(status, message.str());
+    };
+    if (!uses_co2_eos(fluid)) throw error(unavailable, "expected CO2 or sCO2");
+    try {
+        auto& state = heos(fluid);
+        auto update = [&](double t, double p) {
+            transport_state(fluid, t, p);
+            polish(state, t, p);
+            return state.phase();
+        };
+        const auto phase = update(temperature, pressure);
+        AdjointPTState v{};
+        v.rho = state.rhomass();
+        v.h = state.hmass();
+        v.cp = state.cpmass();
+        v.mu = state.viscosity();
+        v.k = state.conductivity();
+        v.drho_dT = state.first_partial_deriv(iDmass, iT, iP);
+        v.drho_dP = state.first_partial_deriv(iDmass, iP, iT);
+        v.dh_dT = state.first_partial_deriv(iHmass, iT, iP);
+        v.dh_dP = state.first_partial_deriv(iHmass, iP, iT);
+        v.dcp_dT = state.first_partial_deriv(iCpmass, iT, iP);
+        v.dcp_dP = state.first_partial_deriv(iCpmass, iP, iT);
+        for (double x : {v.rho, v.cp, v.mu, v.k})
+            if (!std::isfinite(x) || x <= 0.) throw error(unavailable, "invalid property");
+        for (double x : {v.h, v.drho_dT, v.drho_dP, v.dh_dT, v.dh_dP, v.dcp_dT, v.dcp_dP})
+            if (!std::isfinite(x)) throw error(unavailable, "nonfinite enthalpy or derivative");
+        const auto relative = [](double x, double ref) {
+            return std::abs(x - ref) / std::max(std::abs(ref), 1e-24);
+        };
+        const double hp = (1. + temperature * v.drho_dT / v.rho) / v.rho;
+        if (!std::isfinite(hp) || relative(v.dh_dT, v.cp) > 1e-8 || relative(v.dh_dP, hp) > 1e-8)
+            throw error(unavailable, "enthalpy identity failed");
+
+        // CoolProp does not supply analytic viscosity and conductivity derivatives.
+        auto transport = [&](double t, double p) {
+            if (update(t, p) != phase) throw error("nonsmooth", "transport stencil crosses a phase boundary");
+            const std::array<double, 2> values{state.viscosity(), state.conductivity()};
+            for (double x : values)
+                if (!std::isfinite(x) || x <= 0.) throw error(unavailable, "invalid transport sample");
+            return values;
+        };
+        auto slopes = [&](double dt, double dp, double& mu, double& k, double& step) {
+            const auto central = [&](double scale) {
+                const auto hi = transport(temperature + scale * dt, pressure + scale * dp);
+                const auto lo = transport(temperature - scale * dt, pressure - scale * dp);
+                const double span = 2. * scale * (dt ? dt : dp);
+                return std::array<double, 2>{(hi[0] - lo[0]) / span, (hi[1] - lo[1]) / span};
+            };
+            auto coarse = central(1.);
+            for (double scale : {.5, .25, .125, .0625}) {
+                const auto fine = central(scale);
+                const double em = relative(coarse[0], fine[0]), ek = relative(coarse[1], fine[1]);
+                if (!std::isfinite(em) || !std::isfinite(ek)) throw error(unavailable, "nonfinite transport slope");
+                if (std::max(em, ek) <= 2e-4) {
+                    mu = fine[0];
+                    k = fine[1];
+                    step = scale * (dt ? dt : dp);
+                    return std::max(em, ek);
+                }
+                coarse = fine;
+            }
+            throw error(unavailable, dt ? "unstable T transport stencil" : "unstable P transport stencil");
+        };
+        v.transport_error_T = slopes(1e-4, 0., v.dmu_dT, v.dk_dT, v.transport_step_T);
+        v.transport_error_P = slopes(0., 1., v.dmu_dP, v.dk_dP, v.transport_step_P);
+        return v;
+    } catch (const CoolPropBaseError& e) {
+        throw error(unavailable, e.what());
+    } catch (const std::invalid_argument& e) {
+        throw error(unavailable, e.what());
+    }
 }
 
 double EnthalpyEOS::conductivity(Fluid fluid, double temperature, double pressure,EnergyRelation energy) {

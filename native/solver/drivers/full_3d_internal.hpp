@@ -3,6 +3,7 @@
 #include "tpmshx/full_3d.hpp"
 #include "tpmshx/thread_pool.hpp"
 #include "drivers/full_3d_fields.hpp"
+#include "thermal/eos_pt_table.hpp"
 
 #include <algorithm>
 #include <array>
@@ -204,14 +205,15 @@ struct RangeRecorder {
 
 struct TransportProperties {
     const Full3DInput& input;
+    AdjointEosCapture* capture;
     PropertyEvaluator evaluator;
     std::array<FluidProperties, 2> inlet;
     std::array<Values, 2> sampled_temperature;
     std::array<std::vector<FluidProperties>, 2> sampled_values;
     ThreadPool pool;
-    TransportProperties(const Full3DInput& i, std::size_t threads) : input(i),
+    TransportProperties(const Full3DInput& i, const Full3DControl& c) : input(i), capture(AdjointEosCapture::get(c)),
         pool(i.geometry.grid.nx * i.geometry.grid.ny * i.geometry.grid.nz >= 8192
-                 ? std::min<std::size_t>(threads, 64) : 1) {}
+                 ? std::min<std::size_t>(c.enthalpy.cpu_threads, 64) : 1) {}
     const Full3DSide& side(std::size_t s) const { return s ? input.b : input.a; }
     void check_water(const std::array<Values, 3>& temperature, const Values& pa, const Values& pb);
     void prefetch_parallel(std::size_t s, const Values& temperature, std::size_t cpu_threads);

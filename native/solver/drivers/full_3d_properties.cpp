@@ -257,7 +257,7 @@ void TransportProperties::prefetch_parallel(std::size_t s, const Values& tempera
     const double p_in = side(s).inlet_pressure;
     const std::size_t lanes = std::max<std::size_t>(1, pool.thread_count());
     EosPtTable table;
-    if (uses_co2_eos(fl)) {
+    if (uses_co2_eos(fl) && !(capture && capture->locked)) {
         double t_min = std::numeric_limits<double>::infinity(), t_max = -std::numeric_limits<double>::infinity();
         bool any_stale = false;
         for (std::size_t p = 0; p < n; ++p) {
@@ -272,16 +272,19 @@ void TransportProperties::prefetch_parallel(std::size_t s, const Values& tempera
         if (!any_stale) return;
         if (std::isfinite(t_min) && std::isfinite(t_max))
             table.build_transport(fl, t_min, t_max, p_in, p_in, pool, 513, 1);
+        if (capture) table.observe(capture->transport[s]);
     }
     std::vector<std::exception_ptr> errors(lanes);
     pool.parallel_for_chunks(0, n, 1024, [&](std::size_t lo, std::size_t hi, std::size_t lane) {
         try {
             PropertyEvaluator local;
+            EnthalpyEOS exact;
             for (std::size_t p = lo; p < hi; ++p) {
                 if (sampled[p] != temperature[p]) {
                     FluidProperties prop{};
                     if (!table.lookup_transport(temperature[p], p_in, prop))
-                        prop = local.transport(fl, temperature[p], p_in);
+                        prop = capture && uses_co2_eos(fl) ? exact.adjoint_transport(fl, temperature[p], p_in)
+                                                          : local.transport(fl, temperature[p], p_in);
                     values[p] = prop;
                     sampled[p] = temperature[p];
                 }
@@ -301,7 +304,9 @@ const FluidProperties& TransportProperties::sample(std::size_t s, std::size_t p,
         values.resize(temperature.size());
     }
     if (sampled[p] != temperature[p]) {
-        values[p] = evaluator.transport(side(s).fluid, temperature[p], side(s).inlet_pressure);
+        values[p] = capture && uses_co2_eos(side(s).fluid)
+            ? capture->serial.adjoint_transport(side(s).fluid, temperature[p], side(s).inlet_pressure)
+            : evaluator.transport(side(s).fluid, temperature[p], side(s).inlet_pressure);
         sampled[p] = temperature[p];
     }
     return values[p];

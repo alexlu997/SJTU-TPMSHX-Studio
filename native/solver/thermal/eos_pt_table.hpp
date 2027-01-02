@@ -6,11 +6,44 @@
 #include "tpmshx/thread_pool.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <vector>
 
 namespace tpmshx {
+
+// The full drivers forward this callback and its context to the energy run.
+// Only the owner of this callback can supply an adjoint capture context.
+struct AdjointEosCapture {
+    struct Table {
+        std::atomic<std::size_t> hits{0}, misses{0};
+        std::size_t builds = 0, nt = 0, np = 0, switches = 0;
+    };
+    std::array<Table, 2> energy, transport;
+    std::array<std::vector<double>, 2> cp;
+    EnthalpyEOS serial;
+    const std::atomic<bool>* cancel = nullptr;
+    bool locked = false, exact_energy = false;
+
+    static bool cancelled(void* context) {
+        const auto* token = static_cast<AdjointEosCapture*>(context)->cancel;
+        return token && token->load(std::memory_order_relaxed);
+    }
+    template<class Control> static AdjointEosCapture* get(const Control& c) {
+        return c.cancel == cancelled ? static_cast<AdjointEosCapture*>(c.context) : nullptr;
+    }
+    // After table use, require a complete coupled pass with direct properties.
+    bool start_polish() {
+        if (locked || !(energy[0].hits || energy[1].hits || transport[0].hits || transport[1].hits))
+            return false;
+        locked = true;
+        for (auto& t : transport)
+            if (t.hits) ++t.switches;
+        return true;
+    }
+};
 
 // Per-run adaptive 2D (T, P) Cubic-Hermite lookup cache built directly from exact
 // CoolProp HEOS on the active single-phase (T, P) box.
@@ -23,7 +56,16 @@ class EosPtTable {
 public:
     bool valid() const noexcept { return valid_; }
 
+    void observe(AdjointEosCapture::Table& table) {
+        if (!valid_) return;
+        usage_ = &table;
+        ++table.builds;
+        table.nt = nt_;
+        table.np = np_;
+    }
+
     void clear() {
+        usage_ = nullptr;
         valid_ = false;
         nt_ = np_ = 0;
         h_.clear(); cp_.clear(); k_.clear(); rho_.clear(); mu_.clear();
@@ -132,7 +174,7 @@ public:
     bool lookup_energy(double T, double P, EnthalpyPTState& out) const noexcept {
         if (!valid_ || has_transport_) return false;
         if (!std::isfinite(T) || !std::isfinite(P) || T < t_lo_ || T > t_hi_ || P < p_lo_ || P > p_hi_)
-            return false;
+            return record(false);
 
         const double ft = (T - t_lo_) * inv_dt_;
         const std::size_t it = std::min<std::size_t>(static_cast<std::size_t>(ft), nt_ - 2);
@@ -185,15 +227,15 @@ public:
             out.cp = w0 * cp0 + w1 * cp1 + w2 * cp2;
             out.conductivity = w0 * k0 + w1 * k1 + w2 * k2;
         }
-        return std::isfinite(out.enthalpy) && std::isfinite(out.cp) && out.cp > 0.
-            && std::isfinite(out.conductivity) && out.conductivity > 0.;
+        return record(std::isfinite(out.enthalpy) && std::isfinite(out.cp) && out.cp > 0.
+            && std::isfinite(out.conductivity) && out.conductivity > 0.);
     }
 
     // Fast O(1) bilinear lookup for transport properties (rho, mu, k, cp, pr).
     bool lookup_transport(double T, double P, FluidProperties& out) const noexcept {
         if (!valid_ || !has_transport_) return false;
         if (!std::isfinite(T) || !std::isfinite(P) || T < t_lo_ || T > t_hi_ || P < p_lo_ || P > p_hi_)
-            return false;
+            return record(false);
 
         const double ft = (T - t_lo_) * inv_dt_;
         const std::size_t it = std::min<std::size_t>(static_cast<std::size_t>(ft), nt_ - 2);
@@ -218,14 +260,20 @@ public:
             out.cp = (1. - wp) * interp_1d(cp_, ip) + wp * interp_1d(cp_, ip + 1);
         }
         out.pr = out.cp * out.mu / out.k;
-        return std::isfinite(out.rho) && out.rho > 0.
+        return record(std::isfinite(out.rho) && out.rho > 0.
             && std::isfinite(out.mu) && out.mu > 0.
             && std::isfinite(out.k) && out.k > 0.
             && std::isfinite(out.cp) && out.cp > 0.
-            && std::isfinite(out.pr) && out.pr > 0.;
+            && std::isfinite(out.pr) && out.pr > 0.);
     }
 
 private:
+    AdjointEosCapture::Table* usage_ = nullptr;
+    bool record(bool hit) const noexcept {
+        if (usage_) (hit ? usage_->hits : usage_->misses).fetch_add(1, std::memory_order_relaxed);
+        return hit;
+    }
+
     bool setup_axes(Fluid fluid, double t_min, double t_max, double p_min, double p_max,
                     std::size_t nt, std::size_t np) {
         if (!std::isfinite(t_min) || !std::isfinite(t_max) || !std::isfinite(p_min) || !std::isfinite(p_max)
