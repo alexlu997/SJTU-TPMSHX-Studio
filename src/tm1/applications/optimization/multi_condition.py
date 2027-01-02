@@ -856,13 +856,7 @@ def _evaluate_condition_batch(
                     finally: c_err = None
                 control.report_progress(int(100 * (idx + 1) / len(inputs)))
         check_stop()
-        if any(row['status'] != 'completed' for row in history):
-            record.update(status='failed', reason='One or more conditions failed; no aggregate objectives')
-        elif baseline is not None:
-            try: record['objectives'] = _aggregate_metrics(ids, reference, design)
-            except ValueError as exc: record.update(status='failed', reason=f'Aggregate rejected: {exc}')
-            else: record['status'] = 'completed'
-        else: record['status'] = 'completed'
+        record.update(_batch_outcome(history, reference, design))
     except (CancelledError, PausedRun) as exc:
         primary_error = exc; record.update(status='paused' if isinstance(exc, PausedRun) else 'cancelled', reason=str(exc), objectives=None); raise
     except Exception as exc:
@@ -877,6 +871,20 @@ def _evaluate_condition_batch(
         order = {n: i for i, n in enumerate(ids)}
         results.sort(key=lambda item: order[item[0]])
     return {**record, **({'results': results} if collect_fields else {'summaries': summaries})}
+
+def _batch_outcome(conditions, reference, design):
+    """Use the same completion and aggregation rules for a solve and its audit."""
+    if any(row['status'] != 'completed' for row in conditions):
+        return dict(status='failed', reason='One or more conditions failed; no aggregate objectives', objectives=None)
+    objectives = None
+    if reference:
+        ids = tuple(row['condition_id'] for row in conditions)
+        try:
+            objectives = _aggregate_metrics(ids, reference, design)
+        except ValueError as exc:
+            return dict(status='failed', reason=f'Aggregate rejected: {exc}', objectives=None)
+    return dict(status='completed', reason=None, objectives=objectives)
+
 
 def _condition_metrics(
     rows: Sequence[ConditionResult], condition_ids: tuple[str, ...], label: str, *, qualify=True,

@@ -29,6 +29,51 @@ def _uniform_decision_vector():
     fc = uniform_field(6.0, 0.4, 'Diamond', 17.0, 0.10, 0.05)
     return encode_decision_vector(fc.L_ctrl, fc.t_ctrl, symmetric_y=True)
 
+
+def test_worker_and_study_view_use_the_verified_xyz_front(tmp_path):
+    from tests.python.optimization.test_desktop_hx_continuous import (
+        _reject_selection, _two_conditions, cfg, read,
+    )
+    from tests.python.worker.client import HELLO, worker
+    from tm1.applications.optimization.pareto_io import export_pareto_data
+    from tm1.applications.optimization.study_view import optimization_view
+    from tm1.file_io.text_file import write_json
+
+    folder, parent = tmp_path / 'study', tmp_path / 'exports'
+    parent.mkdir()
+    report = _two_conditions(folder, 1., xyz=True)
+    assert report['pareto_indices'] == [1] and report['n_feasible'] == 2
+    changed = dict(report, pareto_indices=[0])
+    _reject_selection(folder, changed, 0, 'Pareto')
+    with pytest.raises(ValueError, match='Pareto'):
+        export_pareto_data(report, parent / 'stale.csv', study_dir=folder)
+    with pytest.raises(ValueError, match='Pareto'):
+        export_ntop_csv.export_study_design(changed, 0, parent / 'direct', [8, 6, 4])
+    assert not list(parent.iterdir())
+    with worker(tmp_path / 'store') as client:
+        client.call('protocol.hello', HELLO)
+
+        def submit(index):
+            args = dict(study_dir=str(folder), out_parent=str(parent), design_index=index, counts=[8, 6, 4])
+            job = client.call('job.submit', dict(route='optimization.export_ntop', args=args, cpu_limit=1,
+                                                 idempotency_key=f'xyz-{index}'))
+            return client.wait_state(job['job_id'], {'completed', 'failed'})
+
+        bad = submit(0)
+        assert bad['state'] == 'failed' and 'Pareto' in bad['error']['message']
+        assert not bad['outputs'] and not list(parent.iterdir())
+        write_json(folder / 'optimization.json', report)
+        original = dict(kind='continuous', topology='Gyroid', base=dict(config=cfg(layout='').to_dict()))
+        view = optimization_view(folder, original, 'completed')
+        assert [len(d['choices']) for d in view['details']] == [0, 2]
+        assert [p['mark']['coarse_front'] for p in view['points']] == [False, True]
+        good = submit(1)
+        assert good['state'] == 'completed', good
+        directory, = parent.iterdir()
+        assert {p.name for p in directory.iterdir()} == {
+            'Lfield.csv', 'tfield.csv', 'geometry.csv', 'controls.csv', 'provenance.json'}
+        assert read(directory / 'provenance.json')['source']['design_id'] == 1
+
 def test_xyz_export_keeps_depth_variation_and_full_precision(tmp_path):
     x, y, z = np.meshgrid(*([np.linspace(0., 1., 3)] * 3), indexing='ij')
     controls = np.r_[(6.5 + .2*x + .3*y + .7*z).ravel(),

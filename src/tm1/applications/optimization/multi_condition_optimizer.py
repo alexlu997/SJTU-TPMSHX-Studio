@@ -3,7 +3,6 @@ from dataclasses import asdict, replace
 from importlib import import_module
 import json
 import re
-from tm1.file_io.file_snapshot import copy_tree
 from pathlib import Path
 from time import perf_counter
 
@@ -13,15 +12,21 @@ from scipy.stats import qmc
 
 from tm1.applications.optimization import field_smoothness as gradients
 from tm1.applications.optimization.mass_design import (
-    _LIMIT_METRICS, constraint_keys, mass_lower_bound, mass_observation, model_observation, validate_mass_requirements,
+    _LIMIT_METRICS, checked_performance, constraint_keys, mass_lower_bound, mass_observation, model_observation,
+    validate_mass_requirements,
 )
 from tm1.applications.optimization.multi_condition import (
-    DEFAULT_MAX_LOW_RE_HEAT_SHARE, _aggregate_metrics, _check_saved_condition, _condition_metrics,
+    DEFAULT_MAX_LOW_RE_HEAT_SHARE, _batch_outcome, _check_saved_condition, _condition_metrics, _validate_condition_field,
     check_saved_batch_inputs, condition_worker_count, evaluate_compact_condition_batch,
     research_admission_settings, saved_condition_config, validate_inlet_temperatures,
 )
+from tm1.applications.optimization.selection_evidence import (
+    check_front_indices,
+    validate_continuous_selection as validate_continuous_selection,
+)
 from tm1.data_types.compute_config import ComputeConfig, ZoneInputConfig
 from tm1.data_types.portable_data import mutable_data
+from tm1.file_io.file_snapshot import copy_verified_tree, snapshot_manifest
 from tm1.file_io.text_file import read_json, write_text
 from tm1.physical_models.continuous_field import decision_bounds, decision_dim
 from tm1.run_control.cancellation import CancelledError
@@ -334,12 +339,6 @@ def _checked_front(record, mass):
     return expected
 
 
-def _check_front_indices(record, expected):
-    indices = record.get('pareto_indices')
-    _require(isinstance(indices, list) and all(type(i) is int for i in indices) and indices == expected,
-             '归档 Pareto 索引与可行方案的目标观测不一致')
-
-
 def _check_saved_search(record, frozen, designs, lower, upper):
     _check_saved_input(record, frozen)
     n_init, q_batch = frozen['n_init'], frozen['q_batch']
@@ -384,86 +383,124 @@ def _check_saved_search(record, frozen, designs, lower, upper):
 def _read_saved_batch(folder, batch, inputs, frozen, reference):
     from tm1.file_io.case_io import load_case
     from tm1.file_io.metrics_io import load_metrics
-    from tm1.file_io.result_io import load_result_header
+    from tm1.file_io.result_io import load_result
+    from tm1.postprocess.api import evaluate
 
-    allow_nu = frozen.get('mass_requirements', {}).get('allow_nu_re_extrapolation', False)
+    mass = frozen.get('mass_requirements', {})
+    allow_nu = mass.get('allow_nu_re_extrapolation', False)
     check_saved_batch_inputs(folder, batch, inputs, frozen, allow_nu)
+    if batch['status'] == 'failed':
+        _require(isinstance(batch['reason'], str) and batch['reason'].strip() and batch['objectives'] is None,
+                 'failed condition batch must have a reason and no objectives')
+    terminal = batch['status'] in ('completed', 'failed')
+    policy = dict(allow_nu_re_extrapolation=allow_nu,
+                  corner_limit=frozen.get('max_low_re_heat_share') if frozen.get('allow_low_re_corners') else None,
+                  allow_df_speed_admission=frozen.get('allow_df_speed_admission', False),
+                  allow_calibration_transfer=frozen.get('allow_calibration_transfer', False))
     summaries = {}
     for j, (item, (cid, config, fa, fb)) in enumerate(zip(batch['conditions'], inputs, strict=True), 1):
         sub = item['directory']
-        _require(item['status'] == 'completed' and item['condition_id'] == cid and item['mass_flow_A_kg_s'] == fa
-                 and item['mass_flow_B_kg_s'] == fb and item['acceptance']['passed'] is True,
+        _require(item['condition_id'] == cid and item['mass_flow_A_kg_s'] == fa and item['mass_flow_B_kg_s'] == fb
+                 and re.fullmatch(rf'condition_{j:03d}(?:_resume_[0-9]{{3,}})*', sub),
                  'saved batch condition differs from the frozen study')
-        _require(re.fullmatch(rf'condition_{j:03d}(?:_resume_[0-9]{{3,}})*', sub)
+        if item['status'] == 'failed':
+            _require(isinstance(item.get('reason'), str) and item['reason'].strip() and item.get('failure_kind')
+                     and not (item.get('acceptance') or {}).get('passed') and (folder / sub / 'input.json').is_file(),
+                     'failed condition batch lacks a failed condition')
+            run = folder / sub / 'run'
+            if (run / 'results.h5').is_file():
+                # A qualification failure can leave both outputs. A usable native result cannot be hidden.
+                field = load_result(run / 'results.h5')
+                actual = evaluate(field)
+                try:
+                    _condition_metrics([(cid, field, actual)], (cid,), 'saved', **policy)
+                except ValueError:
+                    del field
+                    continue
+                raise ValueError('failed condition batch contains a usable native result')
+            continue
+        if item['status'] != 'completed':
+            _require(not terminal and item['status'] in ('not_run', 'running', 'paused', 'cancelled'),
+                     'terminal condition batch contains unfinished conditions')
+            continue
+        _require(item['acceptance']['passed'] is True and item['reason'] is None
                  and item['case_file'] == f'{sub}/case.yaml' and item['result_file'] == f'{sub}/run/results.h5'
-                 and item['metrics_file'] == f'{sub}/run/metrics.json', 'saved condition paths differ')
+                 and item['metrics_file'] == f'{sub}/run/metrics.json', 'saved condition paths or acceptance differ')
         case = load_case(folder / item['case_file'])
         _check_saved_condition(case, config, fa, fb, item['case_id'])
         result = folder / item['result_file']
-        header = load_result_header(result)
-        _require(header.case_id == case.case_id, 'saved result differs from the prepared condition')
-        perf = load_metrics(folder / item['metrics_file'])
-        _condition_metrics([(cid, header, perf)], (cid,), 'saved', qualify=False)
+        field = load_result(result)
+        _validate_condition_field(field, case, config)
+        limits = mass.get('conditions', {}).get(cid, {})
+        perf = checked_performance(field, load_metrics(folder / item['metrics_file']), limits)
+        _condition_metrics([(cid, field, perf)], (cid,), 'saved', **policy)
         summaries[cid] = dict(performance=perf, acceptance=item['acceptance'], result_file=result,
                               config_snapshot=case.config_snapshot)
-    objectives = None
-    if reference is not None:
-        base = {cid: summary['performance'] for cid, summary in reference.items()}
-        performance = {cid: summary['performance'] for cid, summary in summaries.items()}
-        objectives = _aggregate_metrics(tuple(base), base, performance)
-    _require(batch['objectives'] == objectives, 'batch objectives differ from saved metrics')
-    return objectives, summaries
+        del field
+    if not terminal:
+        _require(batch['objectives'] is None, 'unfinished condition batch has objectives')
+        return None, summaries
+    base = {cid: summary['performance'] for cid, summary in (reference or {}).items()}
+    performance = {cid: summary['performance'] for cid, summary in summaries.items()}
+    expected = _batch_outcome(batch['conditions'], base, performance)
+    _require(batch['status'] == expected['status'] and batch['reason'] == expected['reason'],
+             'saved condition batch status or reason differs from its results')
+    _require(batch['objectives'] == expected['objectives'], 'condition batch objectives differ from saved metrics')
+    return expected['objectives'], summaries
 
 
-def _check_saved_batches(root, frozen, record):
+def _check_saved_batches(root, frozen, record, *, recover=False):
     """Verify every retained observation before copying or publishing the study."""
     inputs = _saved_conditions(frozen)
     mass = frozen.get('mass_requirements')
+    directories = {r['directory'] for r in record['history']}
+    for path in root.glob('design_*/batch.json'):
+        _require(not re.fullmatch(r'design_\d{4,}', path.parent.name) or path.parent.name in directories,
+                 'saved history omits a condition batch')
     reference = None
     for row in (record['baseline'], *record['history']):
-        if row['status'] not in ('completed', 'failed'):
-            continue
         folder = root / row['directory']
+        pending = row['status'] not in ('completed', 'failed')
+        if pending and not (folder / 'batch.json').exists():
+            _require(not folder.exists() or not any(folder.iterdir()), 'unfinished design lacks its condition batch')
+            continue
         try:
             batch = read_json(folder / 'batch.json')
-            _require(batch['format'] == 'condition_batch_v1' and batch['status'] == row['status'],
+            _require(batch['format'] == 'condition_batch_v1' and (pending or batch['status'] == row['status']),
                      'saved design status differs from its condition batch')
-            if row['status'] == 'failed':
-                continue
+            settled = batch['status'] in ('completed', 'failed')
+            _require(settled or batch['status'] in ('running', 'paused', 'cancelled'), 'invalid condition batch status')
+            _require(not pending or not settled or recover, 'unsettled condition batch requires recovery before selection')
             zones = ZoneInputConfig() if reference is None else ZoneInputConfig(
                 enabled=True, axis='continuous', config=dict(frozen['field_spec'], x_decision=row['x_decision']))
             conditions = [(n, replace(cfg, zones=zones), a, b) for n, cfg, a, b in inputs]
             objectives, summaries = _read_saved_batch(folder, batch, conditions, frozen, reference)
+            if not settled:
+                continue
+            if pending:
+                row.update(status=batch['status'], reason=batch['reason'])
+                if batch['status'] == 'failed':
+                    row['failure_kind'] = _batch_failure_kind(batch)
+            if batch['status'] == 'failed':
+                _require(row['reason'] == batch['reason'] and row['failure_kind'] == _batch_failure_kind(batch),
+                         'saved failure differs from its condition batch')
+                continue
             if reference is None:
                 reference = summaries
                 continue
             if mass:
                 objectives, checks = mass_observation(summaries, mass)
+                if pending:
+                    row['constraint_checks'] = checks
                 _require(row['constraint_checks'] == checks, 'retained constraint checks differ from the saved metrics')
+            if pending:
+                values = model_observation(objectives, constrained=bool(mass), constraint_names=constraint_keys(mass) if mass else ())
+                row.update(objectives=objectives, model_y=values)
+                if mass:
+                    row['feasible'] = all(v <= 0 for v in values[1:])
             _require(row['objectives'] == objectives, 'retained design objectives differ from the saved batch')
         except (OSError, KeyError, TypeError) as exc:
             raise ValueError(f'Invalid saved batch evidence in {folder.name}: {exc}') from exc
-
-
-def validate_continuous_front(record, study_dir=None):
-    """Verify an archive, or check the front of an in-memory table export."""
-    if study_dir is None:
-        _check_front_indices(record, _checked_front(record, record.get('mass_requirements')))
-        return
-    root = Path(study_dir).resolve()
-    frozen = _fixed_input(root / 'optimization-input.json')
-    front = validate_continuous_search(frozen, record)
-    _check_front_indices(record, front)
-    _check_saved_batches(root, frozen, record)
-    return frozen
-
-
-def validate_continuous_selection(study_dir, record, design_index):
-    """Use the same verified front for loading and refinement."""
-    indices = record.get('pareto_indices')
-    _require(type(design_index) is int and isinstance(indices, list) and design_index in indices,
-             '所选连续场不属于已完成的 Pareto 方案')
-    return validate_continuous_front(record, study_dir)
 
 
 def _outside_saved_search(search_directory, output_dir, message):
@@ -499,9 +536,10 @@ def resume_multi_condition_optimization(checkpoint_file, *, output_dir, control=
     source = Path(checkpoint_file).resolve(strict=True)
     _require(source.name == 'optimization.json', 'select optimization.json to continue a search')
     dest = _outside_saved_search(source.parent, output_dir, 'the recovery directory must be outside the saved search')
-    record, frozen = json.loads(source.read_text(encoding='utf-8')), _fixed_input(source.with_name('optimization-input.json'))
+    manifest = snapshot_manifest(source.parent)
+    record, frozen = read_json(source), _fixed_input(source.with_name('optimization-input.json'))
     return _run_multi_condition_optimization(_saved_conditions(frozen), output_dir=dest, control=control, workers=workers, on_update=on_update,
-        pause_check=pause_check, on_output_created=on_output_created, resume_from=(source.parent, record, frozen), **_frozen_run_kwargs(frozen))
+        pause_check=pause_check, on_output_created=on_output_created, resume_from=(source.parent, record, frozen, manifest), **_frozen_run_kwargs(frozen))
 
 def repeat_multi_condition_optimization(input_file, *, output_dir, on_output_created, control=RunControl(), workers=None, on_update=None, pause_check=None):
     given = Path(input_file).absolute(); source = given.resolve(strict=True)
@@ -596,21 +634,20 @@ def _run_multi_condition_optimization(
     else:
         designs = _sobol_designs(uniform_x, lower, upper, budget, seed, bound)
     if resume_from is not None:
-        source_root, saved, saved_input = resume_from
+        source_root, saved, saved_input, manifest = resume_from
         if config.flags.desktop_hx_v1:
             # Preserve the original input and report together after verification.
             _validate_resources(saved_input, saved)
             frozen['resources_sha256'] = saved_input['resources_sha256']
         _require(saved_input == frozen, 'saved search input or software versions differ from this execution')
         validate_continuous_search(frozen, saved)
-        _check_saved_batches(source_root, frozen, saved)
-        from tm1.file_io.file_snapshot import copy_saved_file
-        def copy_archive_file(src, dst):
-            nonlocal on_output_created
-            if on_output_created is not None: on_output_created(root); on_output_created = None
-            return copy_saved_file(src, dst)
-        copy_tree(source_root, root, copy_function=copy_archive_file, ignore=lambda d, _: {'optimization.json'} if Path(d) == source_root else set())
-        record = deepcopy(saved)
+        _check_saved_batches(source_root, frozen, deepcopy(saved), recover=True)
+        copy_verified_tree(source_root, root, manifest, exclude='optimization.json', on_output_created=on_output_created)
+        copied_input = _fixed_input(root / 'optimization-input.json')
+        _require(copied_input == frozen, 'copied snapshot input differs from the fixed input')
+        validate_continuous_search(copied_input, saved)
+        record = saved
+        _check_saved_batches(root, copied_input, record, recover=True)
         record.update(status='running', stage='baseline', iteration=0, reason=None, workers=workers, resumed_from=str(source_root))
         record.pop('stop_reason', None)
         history = record['history']
@@ -653,12 +690,14 @@ def _run_multi_condition_optimization(
 
     notifications = {**({'on_update': batch_update} if on_update is not None else {}), **({'pause_check': pause_check} if pause_check is not None else {})}
 
-    def publish(primary_error=None):
+    def publish(primary_error=None, *, verify_prefix=False):
         try:
             _, values, rows = observations()
             record['pareto_indices'], n_feasible = _continuous_front(rows, values, constrained=constrained)
             if constrained: record['n_feasible'] = n_feasible
             record.update(n_evaluated=sum(r['status'] in ('completed', 'failed') for r in history), n_usable=len(rows), elapsed_s=prior_elapsed + perf_counter() - started)
+            if verify_prefix:
+                check_front_indices(record, _checked_front(record, mass_requirements))
             _write_json(root / 'optimization.json', record)
         except Exception as err:
             if primary_error is None: raise
@@ -727,12 +766,14 @@ def _run_multi_condition_optimization(
         except Exception as exc:
             primary_error = exc; row.update(status='failed', failure_kind='other', reason=f'{type(exc).__name__}: {exc}', objectives=None, model_y=None); raise
         finally:
-            row['elapsed_s'] = previous['elapsed_s'] if (previous is not None and previous['status'] == 'completed') else ((previous or {}).get('elapsed_s', 0.) + perf_counter() - batch_started)
+            if previous is None or previous['status'] != 'completed' or 'elapsed_s' not in previous:
+                row['elapsed_s'] = (previous or {}).get('elapsed_s', 0.) + perf_counter() - batch_started
             batch_started = None
             try: publish(primary_error)
             finally: primary_error = None
 
-    publish(); primary_error = None
+    publish(verify_prefix=resume_from is not None)
+    primary_error = None
     try:
         check_stop()
         if record['baseline']['status'] == 'failed': record.update(status='failed', reason='Uniform baseline batch failed'); return record

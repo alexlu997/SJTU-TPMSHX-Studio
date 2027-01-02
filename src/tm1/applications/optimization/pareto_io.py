@@ -219,11 +219,11 @@ def export_pareto_data(report, path, *, study_dir=None):
         raise ValueError('Pareto data export requires .csv or .xlsx')
     if report.get('format') == 'optimization_parametric_v1':
         return _export_parametric_pareto_data(report, path, study_dir=study_dir)
-    from .multi_condition_optimizer import validate_continuous_front
-    validate_continuous_front(report, study_dir)
-    history, front, constrained = report['history'], set(report['pareto_indices']), 'mass_requirements' in report
+    from .selection_evidence import audited_continuous_data
+    selection = audited_continuous_data(report, study_dir)
+    front, constrained = set(selection.front), 'mass_requirements' in report
     rows = []
-    for index, cand in enumerate(history):
+    for index, cand in enumerate(selection.history):
         if cand['status'] != 'completed':
             continue
         obj = cand['objectives']

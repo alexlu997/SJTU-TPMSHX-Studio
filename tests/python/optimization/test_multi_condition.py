@@ -95,6 +95,95 @@ def test_equal_conditions_and_sides_preserve_both_objectives():
     candidate = [_row('high', q=240.0, dp_a=15.0, dp_b=90.0), _row('low', q=90.0, dp_a=10.0, dp_b=20.0)]
     assert aggregate_multi_condition(('low', 'high'), baseline, candidate) == pytest.approx({'heat_gain_percent': 5.0, 'pressure_ratio': 0.75})
 
+
+def test_batch_outcome_distinguishes_condition_and_aggregate_failures():
+    from tm1.applications.optimization.multi_condition import _batch_outcome
+
+    rows = [dict(condition_id='one', status='completed')]
+    values = {'one': _row('one')[2]}
+    assert _batch_outcome(rows, {}, values) == dict(status='completed', reason=None, objectives=None)
+    assert _batch_outcome(rows, values, values)['objectives'] == dict(heat_gain_percent=0., pressure_ratio=1.)
+    invalid = {'one': _row('one', dp_b=0.)[2]}
+    rejected = _batch_outcome(rows, invalid, values)
+    assert rejected == dict(status='failed', reason='Aggregate rejected: baseline condition one: dP_B must be positive',
+                            objectives=None)
+    rows[0]['status'] = 'failed'
+    failed = _batch_outcome(rows, invalid, {})
+    assert failed == dict(status='failed', reason='One or more conditions failed; no aggregate objectives',
+                          objectives=None)
+
+
+def test_saved_batch_accepts_only_a_reproducible_aggregate_failure(tmp_path):
+    from tests.python.optimization.test_desktop_hx_continuous import _two_conditions, read
+    from tm1.applications.optimization.multi_condition_optimizer import _read_saved_batch, _saved_conditions
+    from tm1.data_types.compute_config import ZoneInputConfig
+
+    root = tmp_path / 'source'
+    report = _two_conditions(root, 1.)
+    frozen = read(root / 'optimization-input.json')
+    row = report['history'][1]
+    folder = root / row['directory']
+    batch = read(folder / 'batch.json')
+    assert all(c['status'] == 'completed' for c in batch['conditions'])
+    zones = ZoneInputConfig(enabled=True, axis='continuous',
+                            config=dict(frozen['field_spec'], x_decision=row['x_decision']))
+    inputs = [(cid, replace(cfg, zones=zones), a, b) for cid, cfg, a, b in _saved_conditions(frozen)]
+    # Use real candidate archives and a reference with a zero denominator.
+    reference = {cid: dict(performance=_row(cid, dp_b=0.)[2]) for cid, *_ in inputs}
+    batch.update(status='failed', reason='Aggregate rejected: baseline condition one: dP_B must be positive',
+                 objectives=None)
+    objectives, summaries = _read_saved_batch(folder, batch, inputs, frozen, reference)
+    assert objectives is None and set(summaries) == {'one', 'two'}
+    batch['reason'] = 'Aggregate rejected: baseline condition two: dP_B must be positive'
+    with pytest.raises(ValueError, match='condition batch'):
+        _read_saved_batch(folder, batch, inputs, frozen, reference)
+
+
+def test_all_outlet_limits_bind_native_side_unit_version_and_value(tmp_path):
+    from tests.python.optimization.test_desktop_hx_continuous import _two_conditions, cfg, load_design, read
+    from tm1.file_io.result_io import load_result
+    from tm1.file_io.text_file import write_json
+    from tm1.postprocess.api import evaluate
+
+    limits = {f'{quantity}_{side}_{kind}_{unit}': limit
+              for quantity, unit in [('T_out', 'K'), ('P_out', 'Pa')]
+              for side in 'AB' for kind, limit in [('min', 1.), ('max', 1.e7)]}
+    folder = tmp_path / 'source'
+    report = _two_conditions(folder, 1., outlet_limits=dict(two=limits))
+    config = cfg(layout='').to_dict()
+    assert report['pareto_indices'] == [1]
+    assert load_design(folder, 1, config)['config']['zones']['enabled']
+    run = folder / 'design_0001/condition_002/run'
+    field = load_result(run / 'results.h5')
+    native = evaluate(field).metrics
+    path = run / 'metrics.json'
+    for side, axis, face, sign in [('A', 0, -1, 1.), ('B', 1, 0, -1.)]:
+        # The two outlets in this cross-flow case have opposite outward signs.
+        flux = field.boundary_fluxes['mass_' + side][axis].take(face, axis=axis)
+        temperature = field.fields['T' + side.lower()].take(face, axis=axis)
+        weighted = np.average(temperature, weights=np.maximum(sign * flux, 0.))
+        assert native[f'T_out_{side}'].value == pytest.approx(weighted, rel=1.e-13)
+        assert abs(temperature.mean() - weighted) > 1.e-7
+        for quantity, unit in [('T_out', 'K'), ('P_out', 'Pa')]:
+            key = f'{quantity}_{side}'
+            check = report['history'][1]['constraint_checks']['two']
+            assert check[f'{key}_{unit}'] == native[key].value
+            assert native[key].spec.unit == unit
+            saved = read(path)
+            metric = saved['metrics'][key]
+            original = dict(metric, spec=dict(metric['spec']))
+            for change in ('unit', 'definition_version', 'value'):
+                saved['metrics'][key] = dict(original, spec=dict(original['spec']))
+                if change == 'value':
+                    saved['metrics'][key]['value'] = np.nextafter(original['value'], np.inf)
+                else:
+                    saved['metrics'][key]['spec'][change] = 'invalid'
+                write_json(path, saved)
+                with pytest.raises(ValueError, match=quantity if change == 'unit' else key):
+                    load_design(folder, 1, config)
+            saved['metrics'][key] = original
+            write_json(path, saved)
+
 @pytest.mark.parametrize('pressure', [0.1, 1e7])
 def test_negative_gain_and_pressure_are_not_clamped(pressure):
     result = aggregate_multi_condition(['low'], [_row('low', dp_a=pressure, dp_b=2.0 * pressure)],

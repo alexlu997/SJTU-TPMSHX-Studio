@@ -101,7 +101,7 @@ def test_load_design_rebuilds_continuous_front(tmp_path, q_min, excluded):
         reject(damaged, excluded, "frozen limits")
 
 
-def _two_conditions(folder, q, *, n_init=2, **kwargs):
+def _two_conditions(folder, q, *, n_init=2, xyz=False, outlet_limits=None, **kwargs):
     config = cfg(layout="")
     rows = conditions(config)
     _, c, a, b = rows[0]
@@ -109,10 +109,261 @@ def _two_conditions(folder, q, *, n_init=2, **kwargs):
     limits = dict(Q_min_W=1., dP_A_max_Pa=1e6, dP_B_max_Pa=1e6)
     mass = None if q is None else dict(solid_density_kg_m3=8000., conditions=dict(
         one=limits, two=dict(limits, Q_min_W=q, T_out_B_min_K=300.)))
+    for name, extra in (outlet_limits or {}).items():
+        mass["conditions"][name].update(extra)
     spec = dict(n_ctrl_x=2, n_ctrl_y=2, symmetric_y=False, spline_order=1,
                 L_bounds=[4., 8.], t_bounds=[.3, .6])
+    if xyz:
+        spec["n_ctrl_z"] = 2
     return run(rows, output_dir=folder, method="sobol", n_init=n_init, n_iter=0, field_spec=spec,
                mass_requirements=mass, workers=1, control=control(), **kwargs)
+
+
+def _reject_selection(folder, report, index, match):
+    from tm1.applications.optimization.export_ntop_csv import export_ntop
+    from tm1.applications.optimization.study_view import optimization_view
+
+    config = cfg(layout="").to_dict()
+    original = dict(kind="continuous", topology="Gyroid", base=dict(config=config))
+    fine, table = folder.parent / "fine", folder.parent / "data.csv"
+    write_json(folder / "optimization.json", report)
+    with pytest.raises(ValueError, match=match):
+        load_design(folder, index, config)
+    with pytest.raises(ValueError, match=match if report["status"] == "completed" else "completed 3D"):
+        fine_check(dict(study_dir=folder, output_dir=fine, design_index=index, fine_grid=[9, 7, 5]),
+                   SimpleNamespace(control=control(), cli=False))
+    with pytest.raises(ValueError, match=match):
+        export_pareto_data(report, table, study_dir=folder)
+    with pytest.raises(ValueError, match=match):
+        optimization_view(folder, original, report["status"])
+    context = SimpleNamespace()
+    out = export_ntop(dict(study_dir=folder, out_parent=folder.parent, design_index=index,
+                           counts=[8, 6, 4]), context)
+    assert out["state"] == "failed" and not out["outputs"]
+    assert isinstance(context.cause, ValueError) and match in str(context.cause)
+    assert not fine.exists() and not table.exists() and not list(folder.parent.glob("ntop-*"))
+
+
+def test_failed_label_cannot_hide_a_successful_batch(tmp_path):
+    folder = tmp_path / "source"
+    report = _two_conditions(folder, 1.)
+    assert report["pareto_indices"] == [1]
+    report.update(pareto_indices=[0], n_usable=1, n_feasible=1, stop_reason=None)
+    report["history"][1].update(status="failed", objectives=None, model_y=None)
+    path = folder / "design_0001/batch.json"
+    batch = read(path)
+    assert batch["objectives"] and all(c["acceptance"]["passed"] for c in batch["conditions"])
+    batch["status"] = "failed"
+    for reason in (None, "Aggregate rejected: invented"):
+        if reason:
+            batch.update(reason=reason, objectives=None)
+            report["history"][1].update(reason=reason, failure_kind="other")
+        write_json(path, batch)
+        _reject_selection(folder, report, 0, "condition batch")
+        updates = []
+        with pytest.raises(ValueError, match="condition batch"):
+            resume(folder / "optimization.json", output_dir=tmp_path / "resume",
+                   workers=1, control=control(), on_update=updates.append)
+        assert not updates and not (tmp_path / "resume").exists()
+    # Renaming the real success as a condition failure must not hide its native result.
+    reason = "One or more conditions failed; no aggregate objectives"
+    batch["reason"] = report["history"][1]["reason"] = reason
+    batch["conditions"][1].update(status="failed", reason="rejected", failure_kind="other", acceptance=None)
+    write_json(path, batch)
+    write_json(folder / "optimization.json", report)
+    with pytest.raises(ValueError, match="usable native result"):
+        load_design(folder, 0, cfg(layout="").to_dict())
+    batch["conditions"][1]["directory"] = "condition_002_resume_001"
+    write_json(path, batch)
+    with pytest.raises(ValueError, match="failed condition batch"):
+        load_design(folder, 0, cfg(layout="").to_dict())
+
+
+def test_retained_condition_failure_and_partial_batch(tmp_path, monkeypatch):
+    from tm1.applications.optimization import multi_condition
+
+    prepare = multi_condition.prepare_fixed_mass_flow_case
+
+    def fail_bound(config, **kwargs):
+        if config.zones.enabled and config.zones.config["x_decision"][0] == 8.:
+            raise ValueError("injected preparation failure")
+        return prepare(config, **kwargs)
+
+    folder, updates = tmp_path / "source", []
+    monkeypatch.setattr(multi_condition, "prepare_fixed_mass_flow_case", fail_bound)
+
+    def pause():
+        event = updates[-1]
+        return (event["report"]["stage"] == "initial" and event["conditions"]
+                and [c["status"] for c in event["conditions"]] == ["completed", "not_run"])
+
+    with pytest.raises(PausedRun):
+        _two_conditions(folder, 1., on_update=updates.append, pause_check=pause)
+    batch = read(folder / "design_0000/batch.json")
+    assert batch["status"] == "paused" and batch["conditions"][0]["status"] == "completed"
+    out = tmp_path / "finished"
+    result = resume(folder / "optimization.json", output_dir=out, workers=1, control=control())
+    assert result["status"] == "completed" and result["pareto_indices"] == [0]
+    assert result["history"][1]["failure_kind"] == "preparation"
+    assert load_design(out, 0, cfg(layout="").to_dict())["config"]["zones"]["enabled"]
+    again = resume(out / "optimization.json", output_dir=tmp_path / "again", workers=1, control=control())
+    assert again["history"] == result["history"]
+
+
+def test_unsettled_success_is_replayed_before_first_publication(tmp_path):
+    folder = tmp_path / "source"
+    report = _two_conditions(folder, 1.)
+    best = deepcopy(report["history"][1])
+    report.update(status="paused", stage="initial", pareto_indices=[0], n_evaluated=1,
+                  n_usable=1, n_feasible=1, stop_reason=None)
+    report["history"][1].update(status="paused", objectives=None, model_y=None)
+    _reject_selection(folder, report, 0, "unsettled")
+    # A crash can leave no outer observations for the last batch.
+    for key in ("constraint_checks", "feasible", "elapsed_s"):
+        report["history"][1].pop(key)
+    write_json(folder / "optimization.json", report)
+    out, updates = tmp_path / "paused", []
+    with pytest.raises(PausedRun):
+        resume(folder / "optimization.json", output_dir=out, workers=1, control=control(),
+               on_update=updates.append, pause_check=lambda: True)
+    saved = read(out / "optimization.json")
+    assert saved["status"] == "paused" and saved["pareto_indices"] == [1]
+    assert updates and all(u["report"]["pareto_indices"] == [1] and u["report"]["n_feasible"] == 2
+                           for u in updates)
+    for k in ("status", "feasible", "constraint_checks", "model_y", "objectives"):
+        assert saved["history"][1][k] == best[k]
+    assert load_design(out, 1, cfg(layout="").to_dict())["config"]["zones"]["enabled"]
+    completed = resume(out / "optimization.json", output_dir=tmp_path / "complete", workers=1, control=control())
+    assert completed["pareto_indices"] == [1] and completed["stop_reason"] == "mass_lower_bound"
+
+
+def test_two_matching_reports_cannot_override_native_outlet_temperature(tmp_path):
+    from hashlib import sha256
+    from tm1.file_io.result_io import load_result
+    from tm1.postprocess.api import evaluate
+
+    folder = tmp_path / "source"
+    report = _two_conditions(folder, 1., outlet_limits=dict(
+        one=dict(T_out_B_min_K=300.), two=dict(T_out_B_min_K=320.56)))
+    assert report["pareto_indices"] == [0] and report["n_feasible"] == 1
+    assert load_design(folder, 0, cfg(layout="").to_dict())["config"]["zones"]["enabled"]
+    row = report["history"][1]
+    check = row["constraint_checks"]["two"]
+    run_dir = folder / "design_0001/condition_002/run"
+    result = run_dir / "results.h5"
+    before = sha256(result.read_bytes()).digest()
+    actual = evaluate(load_result(result)).metrics["T_out_B"]
+    assert actual.spec.unit == "K" and actual.value == check["T_out_B_K"] < 320.56
+    report.update(pareto_indices=[1], n_feasible=2, stop_reason="mass_lower_bound")
+    row["feasible"] = check["feasible"] = True
+    check["T_out_B_K"] = 320.56
+    row["objectives"]["outlet_temperature_shortfall_B"] = 0.
+    row["model_y"][4] = check["residuals"][3] = 0.
+    metrics = read(run_dir / "metrics.json")
+    metrics["metrics"]["T_out_B"]["value"] = 320.56
+    write_json(run_dir / "metrics.json", metrics)
+    _reject_selection(folder, report, 1, "T_out_B")
+    for pause in (True, False):
+        out, updates = tmp_path / "resume", []
+        with pytest.raises(ValueError, match="T_out_B"):
+            resume(folder / "optimization.json", output_dir=out, workers=1, control=control(),
+                   on_update=updates.append, pause_check=lambda: pause)
+        assert not updates and not out.exists()
+    assert sha256(result.read_bytes()).digest() == before
+
+
+def test_resume_rejects_source_change_before_publish(tmp_path):
+    folder = tmp_path / "source"
+    report = _two_conditions(folder, 1.)
+    assert report["pareto_indices"] == [1] and report["n_feasible"] == 2
+    checkpoint = folder / "optimization.json"
+    before = checkpoint.read_bytes()
+    rel = Path("design_0001/condition_002/run/metrics.json")
+    original = (folder / rel).read_bytes()
+    for stop in ("pause", "cancel", "normal"):
+        out, updates, created = tmp_path / stop, [], []
+
+        def change_source(root):
+            assert root == out and not (root / rel).exists()
+            created.append(root)
+            metrics = read(folder / rel)
+            assert metrics["metrics"]["Q_B"]["value"] < -1.
+            metrics["metrics"]["Q_B"]["value"] = -.9
+            write_json(folder / rel, metrics)
+
+        with pytest.raises(ValueError, match="snapshot"):
+            resume(checkpoint, output_dir=out, workers=1, on_update=updates.append,
+                   control=replace(control(), cancel_check=lambda: stop == "cancel"),
+                   pause_check=lambda: stop == "pause", on_output_created=change_source)
+        assert created == [out] and not updates
+        assert checkpoint.read_bytes() == before and not (out / "optimization.json").exists()
+        (folder / rel).write_bytes(original)
+
+
+def test_invalid_resume_copy_preserves_desktop_head(tmp_path):
+    from uuid import uuid4
+    from tests.python.worker.test_p2c_history_store import _worker_hook, desktop_worker
+    from tests.python.worker.test_study import call, optimization, submit, view, wait
+
+    # Change bytes after the desktop copy policy has checked each file.
+    env = _worker_hook(tmp_path, '''
+if '--job-child' in sys.argv:
+    from tm1.file_io import file_snapshot
+    copy_tree = file_snapshot.copy_tree
+    def damage(src, dst, **options):
+        output = copy_tree(src, dst, **options)
+        path = Path(dst) / "optimization-input.json"
+        if path.is_file():
+            path.write_bytes(path.read_bytes() + b" ")
+            (Path(__file__).parent / "damaged").touch()
+        return output
+    file_snapshot.copy_tree = damage
+''')
+    with desktop_worker(tmp_path, f"{uuid4()}-1", env=env) as (client, _):
+        job = submit(client, optimization("continuous"))
+        call(client, "control", job=job["job"], action="pause")
+        paused = wait(client, job, "paused")
+        head = view(client, paused)["ref"]
+        failed = wait(client, submit(client, dict(kind="resume", ref=head)), "failed")
+        assert (tmp_path / "hooks/damaged").is_file()
+        current = view(client, failed)["ref"]
+        assert current["attempt_id"] == head["attempt_id"]
+        assert current["evidence_sha256"] == head["evidence_sha256"]
+        attempt = tmp_path / "v1/studies" / failed["study_id"] / "attempts" / failed["attempt_id"]
+        assert not (attempt / "out/optimization.json").exists()
+        assert not read(attempt / "evidence.json")["files"]
+
+
+def test_snapshot_rejects_replacement_and_changes_to_copied_members(tmp_path):
+    import shutil
+    from tm1.file_io.file_snapshot import copy_policy, copy_verified_tree, snapshot_manifest
+
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("optimization.json", "input.json", "results.h5"):
+        (source / name).write_bytes(b"original")
+    for change in ("identity", "source", "extra", "target", "missing"):
+        (source / "results.h5").write_bytes(b"original")
+        (source / "extra").unlink(missing_ok=True)
+        manifest = snapshot_manifest(source)
+
+        def inject(src, dst, **options):
+            shutil.copytree(src, dst, **options)
+            if change == "identity":
+                replacement = tmp_path / "replacement"
+                shutil.copy2(source / "optimization.json", replacement)
+                replacement.replace(source / "optimization.json")
+            elif change == "extra":
+                (source / "extra").touch()
+            elif change == "missing":
+                (dst / "input.json").unlink()
+            else:
+                target = (src if change == "source" else dst) / "results.h5"
+                assert not (dst / "results.h5").samefile(src / "results.h5")
+                target.write_bytes(b"modified")
+
+        with copy_policy(inject), pytest.raises(ValueError, match="snapshot"):
+            copy_verified_tree(source, tmp_path / ("out-" + change), manifest, exclude="optimization.json")
 
 
 @pytest.mark.parametrize("q,excluded", [(1., 0), (140., 1), (None, 0)])

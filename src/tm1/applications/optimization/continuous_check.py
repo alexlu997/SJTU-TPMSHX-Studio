@@ -5,7 +5,8 @@ from tm1.data_types.compute_config import ZoneInputConfig
 from tm1.file_io.file_snapshot import copy_tree, copy_saved_file
 from tm1.file_io.text_file import read_json, write_json
 from .multi_condition import evaluate_compact_condition_batch
-from .multi_condition_optimizer import _saved_conditions, validate_continuous_selection
+from .multi_condition_optimizer import _saved_conditions
+from .selection_evidence import audited_continuous_data
 from .mass_design import mass_observation
 
 
@@ -21,8 +22,8 @@ def recompute(source, out, args, context):
         or len(grid) != 3
     ):
         raise ValueError("Select a completed 3D Pareto design and a new fine grid.")
-    frozen = validate_continuous_selection(source, record, i)
-    row = record["history"][i]
+    selection = audited_continuous_data(record, source)
+    frozen, row = selection.frozen, selection.select(i)
     inputs = _saved_conditions(frozen)
     mass = frozen.get("mass_requirements")
     coarse = inputs[0][1].solver

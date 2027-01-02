@@ -28,6 +28,25 @@ def constraint_keys(requirements):
     selected = set().union(*(row for row in requirements['conditions'].values()))
     return tuple(spec[2] for key, spec in _LIMIT_METRICS.items() if key in selected)
 
+
+def checked_performance(field, saved, limits):
+    """Recompute the aggregate inputs and active limits from the same native field."""
+    if saved.source_result_id != field.result_id:
+        raise ValueError('saved metrics do not belong to the field result')
+    actual = evaluate(field)
+    for key, (name, _, _, _) in _LIMIT_METRICS.items():
+        if key not in LIMIT_KEYS and key not in limits:
+            continue
+        metric = saved.metrics.get(name)
+        expected = actual.metrics[name]
+        if (metric is None or metric.status != 'available' or expected.status != 'available'
+                or metric.spec.unit != expected.spec.unit
+                or metric.spec.definition_version != expected.spec.definition_version
+                or type(metric.value) not in (int, float) or metric.value != expected.value):
+            raise ValueError(f'saved metrics for {name} differ from results.h5')
+    return actual
+
+
 def mass_lower_bound(config, field_spec, density, control_count):
     from tm1.physical_models import co2_correlations, tpms_geometry
     from tm1.cpp_interface import _native_result_checks

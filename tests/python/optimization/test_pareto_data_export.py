@@ -71,3 +71,19 @@ def test_failed_workbook_write_keeps_existing_file(report, tmp_path, monkeypatch
     with pytest.raises(OSError, match='disk full'):
         export_pareto_data(report, path)
     assert path.read_bytes() == b'previous workbook'
+
+
+@pytest.mark.parametrize('suffix', ['csv', 'xlsx'])
+def test_dominated_front_does_not_create_export_parent(report, tmp_path, suffix):
+    from tm1.applications.optimization.selection_evidence import audited_continuous_data
+
+    selection = audited_continuous_data(report)
+    assert selection.front == (2,) and selection.select(2) == report['history'][2]
+    for index in (0, 1, True, 2.):
+        with pytest.raises(ValueError, match='Pareto'):
+            selection.select(index)
+    report['pareto_indices'] = [0]
+    path = tmp_path / 'new' / f'front.{suffix}'
+    with pytest.raises(ValueError, match='Pareto'):
+        export_pareto_data(report, path)
+    assert not path.parent.exists()

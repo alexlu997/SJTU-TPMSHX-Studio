@@ -1,9 +1,11 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import errno
+import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
 
 from .file_set import staged_files
 
@@ -22,6 +24,68 @@ def copy_policy(copy_tree):
 
 def copy_tree(*args, **kwargs):
     return (_policy.get() or shutil.copytree)(*args, **kwargs)
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def snapshot_manifest(root, *, independent=False):
+    """Bind local file contents and identities before reading a recovery archive."""
+    members = {}
+    digests = {}
+
+    def visit(path):
+        info = path.lstat()
+        relative = path.relative_to(root)
+        if stat.S_ISLNK(info.st_mode) or path.is_junction():
+            raise ValueError(f'linked snapshot member: {relative}')
+        identity = _identity(info)
+        if stat.S_ISDIR(info.st_mode):
+            members[relative] = (identity, None)
+            for child in path.iterdir():
+                visit(child)
+        else:
+            if not stat.S_ISREG(info.st_mode) or (independent and info.st_nlink != 1):
+                raise ValueError(f'invalid snapshot member: {relative}')
+            if identity not in digests:
+                with path.open('rb') as stream:
+                    if _identity(os.fstat(stream.fileno())) != identity:
+                        raise ValueError(f'snapshot member changed: {relative}')
+                    digests[identity] = hashlib.file_digest(stream, 'sha256').digest()
+            members[relative] = (identity, digests[identity])
+        if _identity(path.lstat()) != identity:
+            raise ValueError(f'snapshot member changed: {relative}')
+
+    visit(root)
+    return members
+
+
+def copy_verified_tree(source, target, manifest, *, exclude, on_output_created=None):
+    """Copy independent files under the active copy policy. Verify both trees before publication."""
+    def copy_file(src, dst):
+        nonlocal on_output_created
+        if on_output_created is not None:
+            on_output_created(target)
+            on_output_created = None
+        path = Path(src)
+        name = path.relative_to(source)
+        if name not in manifest or _identity(path.lstat()) != manifest[name][0]:
+            raise ValueError(f'source snapshot changed: {name}')
+        with path.open('rb') as original, Path(dst).open('xb') as copy:
+            shutil.copyfileobj(original, copy)
+
+    def ignore(directory, names):
+        return {exclude} if Path(directory) == source else set()
+
+    copy_tree(source, target, copy_function=copy_file, ignore=ignore)
+    if snapshot_manifest(source) != manifest:
+        raise ValueError('source snapshot changed during recovery')
+    copied = snapshot_manifest(target, independent=True)
+    expected = {p: digest for p, (_, digest) in manifest.items() if digest is not None and p != Path(exclude)}
+    if {p: digest for p, (_, digest) in copied.items() if digest is not None} != expected:
+        raise ValueError('copied snapshot differs from the verified source')
+
 
 def copy_snapshot(source, target):
     source, target = Path(source), Path(target)

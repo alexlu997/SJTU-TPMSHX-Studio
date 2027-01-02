@@ -184,8 +184,10 @@ def export_ntop(args, context):
         outputs['directory'] = str(directory)
 
     try:
-        report = read_json(Path(args['study_dir']) / 'optimization.json')
-        summary = export_study_design(report, index, directory, args['counts'], create_directory=create_directory)
+        study_dir = Path(args['study_dir'])
+        report = read_json(study_dir / 'optimization.json')
+        summary = export_study_design(report, index, directory, args['counts'], study_dir=study_dir,
+                                      create_directory=create_directory)
         outputs.update({key: summary[key] for key in ('csv_L', 'csv_t', 'csv_geometry', 'csv_controls')})
         outputs['provenance'] = str(directory / 'provenance.json')
     except Exception as error:
@@ -195,14 +197,11 @@ def export_ntop(args, context):
         return outcome
     return dict(state='completed', outputs=outputs, summary={}, error=None)
 
-def continuous_export_input(report, history_index, counts):
+def continuous_export_input(report, history_index, counts, *, study_dir=None):
     from tm1.data_types.compute_config import ComputeConfig
+    from .selection_evidence import select_continuous_field
 
-    if history_index not in report['pareto_indices']:
-        raise ValueError('select a Pareto design from the archived study')
-    row = report['history'][history_index]
-    if row['status'] != 'completed':
-        raise ValueError('geometry export requires a completed design')
+    row = select_continuous_field(report, history_index, study_dir=study_dir)
     evidence = {}
     if 'mass_requirements' in report:
         from .mass_design import constraint_keys
@@ -235,8 +234,8 @@ def continuous_export_input(report, history_index, counts):
     return cfg, row, evidence
 
 
-def _study_geometry(report, history_index, counts):
-    cfg, row, evidence = continuous_export_input(report, history_index, counts)
+def _study_geometry(report, history_index, counts, *, study_dir=None):
+    cfg, row, evidence = continuous_export_input(report, history_index, counts, study_dir=study_dir)
     geom = cfg.geometry
     depth = {} if not cfg.is_3d else dict(Lz_domain_m=geom.Lz_m, Nz_export=counts[2])
     return row, evidence, dict(
@@ -245,8 +244,8 @@ def _study_geometry(report, history_index, counts):
         tpms_type=geom.tpms, k_s=geom.k_s_W_mK)
 
 
-def export_study_design(report, history_index, out_dir, counts, *, create_directory=None):
-    row, evidence, geometry = _study_geometry(report, history_index, counts)
+def export_study_design(report, history_index, out_dir, counts, *, study_dir=None, create_directory=None):
+    row, evidence, geometry = _study_geometry(report, history_index, counts, study_dir=study_dir)
     return export_decision_vector(row['x_decision'], out_dir, **report['field_spec'], **geometry,
         create_directory=create_directory,
         extra_metadata=dict(design_id=row['index'], history_index=history_index,

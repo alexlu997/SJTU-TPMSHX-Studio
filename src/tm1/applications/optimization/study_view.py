@@ -7,6 +7,7 @@ from pathlib import Path
 from tm1.applications.worker.study_protocol import reject
 from tm1.applications.worker.study_security import digest, read, relative
 from tm1.file_io.text_file import read_json
+from .selection_evidence import audited_continuous_data
 
 
 def available(ok=True, reason="当前证据不支持此操作。"):
@@ -450,7 +451,8 @@ def layer_mark(
 
 def live(report):
     ax = axes(report)
-    front = set(report["pareto_indices"])
+    front = set(audited_continuous_data(report).front if report.get("format") == "optimization_v1"
+                else report["pareto_indices"])
     return dict(
         axes=ax,
         points=[
@@ -495,38 +497,23 @@ def optimization_view(folder, original, state):
     from .pareto_io import audited_parametric_data
 
     report = read(folder / "optimization.json", 256 * 1024**2)
-    frozen = read(folder / "optimization-input.json")
-    if original["kind"] == "continuous":
-        from copy import deepcopy
-
-        from .multi_condition_optimizer import validate_continuous_search
-        validate_continuous_search(frozen, report, original)
-        for key in ("conditions",):
-            a, b = deepcopy(report[key]), deepcopy(frozen[key])
-            for rows in (a, b):
-                for row in rows:
-                    for side in "AB":
-                        row["config"]["fluid_" + side].update(
-                            u_mps=None, mass_flow_kg_s=None
-                        )
-            if a != b:
-                reject("evidence_invalid")
-            frozen[key] = report[key]
-    if (
-        state != report["status"]
-        or any(
-            report.get(k) != v
-            for k, v in frozen.items()
-            if k not in ("initial_design_policy",)
-        )
-        or report["format"]
-        != (
-            "optimization_parametric_v1"
-            if original["kind"] == "parametric"
-            else "optimization_v1"
-        )
+    if original["kind"] not in ("parametric", "continuous"):
+        reject("evidence_invalid")
+    param = original["kind"] == "parametric"
+    if state != report["status"] or report["format"] != (
+        "optimization_parametric_v1" if param else "optimization_v1"
     ):
         reject("evidence_invalid")
+    if param:
+        frozen = read(folder / "optimization-input.json")
+        if any(report.get(k) != v for k, v in frozen.items() if k != "initial_design_policy"):
+            reject("evidence_invalid")
+        audit, rec = audited_parametric_data(report, folder)
+        history, front = report["history"], rec.get("coarse_pareto_indices", report["pareto_indices"])
+    else:
+        selection = audited_continuous_data(report, folder, original=original, read_input=read)
+        history, front = selection.history, selection.front
+        audit, rec = {}, {}
     view = empty_view(original)
     ax = axes(report)
     view.update(
@@ -541,8 +528,6 @@ def optimization_view(folder, original, state):
         if report["method"] != "sobol":
             for batch in report["proposals"]:
                 certificates.extend(batch["smoothness_checks"])
-    param = original["kind"] == "parametric"
-    audit, rec = audited_parametric_data(report, folder) if param else ({}, {})
     if param:
         view.update(
             track=rec["recommendation_track"],
@@ -550,9 +535,8 @@ def optimization_view(folder, original, state):
             verified_scope="checked_subset_only",
         )
     checks = report.get("continuous_checks", {})
-    front = rec.get("coarse_pareto_indices", report["pareto_indices"])
     verified = rec.get("verified_pareto_indices", [])
-    for i, cand in enumerate(report["history"]):
+    for i, cand in enumerate(history):
         if cand["index"] != i or cand["directory"] != f"design_{i:04d}":
             reject("evidence_invalid")
         complete = cand["status"] == "completed"
@@ -750,12 +734,11 @@ def optimization_view(folder, original, state):
         view["warnings_zh"].append("已达到芯体质量下界，优化提前结束。")
     if state == "paused":
         view["warnings_zh"].append("优化已暂停，结果仅供查看。")
-    rows = report["history"]
     view["counts"].update(
-        total=len(rows),
+        total=len(history),
         usable=report["n_usable"],
-        failed=sum(r["status"] == "failed" for r in rows),
-        feasible=sum(r.get("feasible") is True for r in rows)
+        failed=sum(r["status"] == "failed" for r in history),
+        feasible=sum(r.get("feasible") is True for r in history)
         if param or report.get("mass_requirements")
         else None,
         front=len(front),
