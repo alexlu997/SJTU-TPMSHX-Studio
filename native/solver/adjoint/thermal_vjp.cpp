@@ -27,6 +27,12 @@ Scalar inlet_flux(const Mesh &m, const CoupledSideView &side, const Row &k, cons
 }
 } // namespace
 void System::thermal_rows() {
+#ifdef TPMSHX_ADJOINT_TRUE_H_ROWS
+    if (uses_true_h()) {
+        true_h_rows();
+        return;
+    }
+#endif
     const Mesh m(state.grid);
     const size_t n = m.cells();
     std::array<Values, 3> t;
