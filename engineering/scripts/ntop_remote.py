@@ -2777,23 +2777,46 @@ def _validated_client_manifest(job: dict[str, Any]) -> dict[str, tuple[int, str]
     raise RuntimeError(f'Remote job state {state!r} is not deliverable')
 
 
+def _same_json_value(left, right):
+    """Compare JSON numbers by value. Keep booleans distinct."""
+    if type(left) is not type(right):
+        return type(left) in (int, float) and type(right) in (int, float) and left == right
+    if isinstance(left, dict):
+        if left.keys() != right.keys():
+            return False
+        keys = left.keys()
+    elif isinstance(left, list):
+        if len(left) != len(right):
+            return False
+        keys = range(len(left))
+    else:
+        return left == right and (not isinstance(left, float) or math.isfinite(left))
+    for key in keys:
+        if not _same_json_value(left[key], right[key]):
+            return False
+    return True
+
+
 def _matches_output(job, decoded):
     expected = job.get('output_json_canonical_sha256')
-    if expected is None:
-        if job.get('output_json') is None:
-            return False
-        expected = _canonical_json_sha256(job['output_json'])
-    return hmac.compare_digest(_canonical_json_sha256(decoded), expected)
+    if expected is not None:
+        return hmac.compare_digest(_canonical_json_sha256(decoded), expected)
+    return job.get('output_json') is not None and _same_json_value(job['output_json'], decoded)
+
+
+def _read_verified_output_json(job_url, entry, **options):
+    size, sha = entry
+    status, data = _http_request(job_url + '/files/output.json', limit=size, **options)
+    if status != HTTPStatus.OK or len(data) != size or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), sha):
+        raise RuntimeError('Remote output.json does not match the job manifest')
+    return read_json(data)
 
 
 def _restore_split_output(base, job, **options):
     if 'output_json_canonical_sha256' not in job:
         return
-    size, sha = _validated_client_manifest(job)['output.json']
-    status, data = _http_request(base + _job_path(job['job_id']) + '/files/output.json', limit=size, **options)
-    if status != HTTPStatus.OK or len(data) != size or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), sha):
-        raise RuntimeError('Remote output.json does not match the job manifest')
-    decoded = read_json(data)
+    entry = _validated_client_manifest(job)['output.json']
+    decoded = _read_verified_output_json(base + _job_path(job['job_id']), entry, **options)
     if not _matches_output(job, decoded):
         raise RuntimeError('Remote output.json does not match the job status')
     job['output_json'] = decoded
@@ -2974,6 +2997,7 @@ def submit_remote_build(
     job_id = str(job.get('job_id') or '')
     if not _is_safe_filename(job_id):
         raise RuntimeError('Submit response missing job_id')
+    job_url = f'{base}/v1/jobs/{quote(job_id, safe="")}'
 
     deadline = time.monotonic() + timeout_s
     while job['state'] in ('queued', 'running'):
@@ -2982,7 +3006,7 @@ def submit_remote_build(
         if time.monotonic() > deadline:
             raise TimeoutError(f'Timed out waiting for remote nTop job {job_id}')
         time.sleep(poll_interval_s)
-        st, body = _http_request(f'{base}/v1/jobs/{job_id}', token=token, timeout_s=30, **opts)
+        st, body = _http_request(job_url, token=token, timeout_s=30, **opts)
         if st != HTTPStatus.OK:
             raise RuntimeError(f'Poll failed (HTTP {st}): {body.decode("utf-8", errors="replace")}')
         job = read_json(body)
@@ -2993,7 +3017,8 @@ def submit_remote_build(
 
     ready = _artifact_ready(job)
     download_dir = output_dir if ready else None
-    declares_output = job.get('output_json') is not None or 'output_json_canonical_sha256' in job
+    inline_output = job.get('output_json') is not None
+    declares_output = inline_output or 'output_json_canonical_sha256' in job
     if job.get('state') == 'completed':
         if str(job.get('job_id') or '') != job_id:
             raise RuntimeError(f'Completed response job_id mismatch: {job.get("job_id")!r} != {job_id!r}')
@@ -3018,12 +3043,20 @@ def submit_remote_build(
                 entry = by_name.get(req_name)
                 if entry is None or entry[0] <= 0:
                     raise RuntimeError(f'Remote job missing non-empty required output {req_name!r}')
+            if inline_output and output_dir is None:
+                decoded = _read_verified_output_json(
+                    job_url, by_name['output.json'], token=token, timeout_s=timeout_s, **opts,
+                )
+                if not _matches_output(job, decoded):
+                    raise RuntimeError('Remote output.json disagrees with inline job output_json')
 
     elif ready or declares_output or job.get('output_files'):
         _validated_client_manifest(job)
 
     if download_dir is not None:
-        st, zip_bytes = _http_request(f'{base}/v1/jobs/{job_id}/artifact', token=token, timeout_s=max(120, timeout_s), limit=DEFAULT_MAX_UPLOAD_BYTES, **opts)
+        st, zip_bytes = _http_request(
+            job_url + '/artifact', token=token, timeout_s=max(120, timeout_s), limit=DEFAULT_MAX_UPLOAD_BYTES, **opts,
+        )
         if st != HTTPStatus.OK:
             raise RuntimeError(f'Artifact download failed (HTTP {st})')
         _verify_artifact_zip_against_manifest(

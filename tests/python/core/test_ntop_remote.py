@@ -407,6 +407,67 @@ def _output_entry(value):
 
 
 @pytest.mark.parametrize('module', ['tm1.applications.ntop.bridge', 'engineering.scripts.ntop_remote'])
+@pytest.mark.parametrize('raw, inline, error', [
+    (b'{}', {'wrong': True}, 'disagrees with inline'),
+    (b'{}', {}, None),
+    (b'{\n  "b": 2, "a": 1\n}', {'a': 1, 'b': 2}, None),
+    (b'[1.0, 2e0, 3]', [1, 2, 3.0], None),
+    (b'{"v":[true]}', {'v': [1]}, 'disagrees with inline'),
+    (b'{"v":[0]}', {'v': [False]}, 'disagrees with inline'),
+    (b'[1]', [], 'disagrees with inline'),
+    (b'[1, 2]', [2, 1], 'disagrees with inline'),
+    (b'{"v":1e999}', {'v': 1}, 'Non-finite JSON value'),
+])
+def test_default_submit_cli_verifies_inline_output(tmp_path, monkeypatch, module, raw, inline, error):
+    from importlib import import_module
+
+    bridge = import_module(module)
+    base = 'http://127.0.0.1:1'
+    job_id = '20270102T000000Z-abcdef01'
+    entry = dict(name='output.json', bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    job = dict(job_id=job_id, state='completed', exit_code=0, template='t.ntop',
+               artifact_ready=True, output_files=[entry], output_json=inline)
+    requests = []
+
+    def request(url, *, method='GET', token, **kwargs):
+        assert token == 'tok123456'
+        requests.append((method, url))
+        if method == 'POST':
+            return 202, json.dumps(job).encode()
+        assert kwargs['limit'] == len(raw)
+        return 200, raw
+
+    monkeypatch.setattr(bridge, '_http_request', request)
+    inputs = tmp_path / 'inputs.json'
+    inputs.write_text('{}', encoding='utf-8')
+    args = ['submit', '--server', base, '--token', 'tok123456', '--inputs', str(inputs), '--template', 't.ntop']
+    if error is None:
+        assert bridge.main(args) == 0
+    else:
+        with pytest.raises((RuntimeError, ValueError), match=error):
+            bridge.main(args)
+    assert requests == [('POST', f'{base}/v1/jobs'), ('GET', f'{base}/v1/jobs/{job_id}/files/output.json')]
+
+
+@pytest.mark.parametrize('status, data, size', [(404, b'{}', 2), (200, b'{}', 3), (200, b'{ ', 2)])
+def test_default_submit_checks_output_file_before_parsing(monkeypatch, status, data, size):
+    from engineering.scripts import ntop_remote as bridge
+
+    job = dict(job_id='20270102T000000Z-abcdef01', state='completed', exit_code=0, template='t.ntop',
+               artifact_ready=True, output_files=[dict(_output_entry({}), bytes=size)], output_json={})
+
+    def request(url, *, method='GET', **kwargs):
+        if method == 'POST':
+            return 202, json.dumps(job).encode()
+        assert url.endswith('/files/output.json') and kwargs['limit'] == size
+        return status, data
+
+    monkeypatch.setattr(bridge, '_http_request', request)
+    with pytest.raises(RuntimeError, match='output.json.*manifest'):
+        submit_remote_build('http://127.0.0.1:1', token='tok123456', template='t.ntop', inputs_payload={})
+
+
+@pytest.mark.parametrize('module', ['tm1.applications.ntop.bridge', 'engineering.scripts.ntop_remote'])
 @pytest.mark.parametrize('download', [False, True])
 def test_submit_cli_checks_delivery_before_download(tmp_path, monkeypatch, module, download):
     from importlib import import_module
@@ -448,6 +509,11 @@ def test_submit_cli_checks_delivery_before_download(tmp_path, monkeypatch, modul
             bridge.main(args)
         assert requests == [('POST', 'jobs')]
         assert not output.exists()
+    response = dict(valid, output_json={'v': float('nan')}, output_files=[_output_entry({'v': 1})])
+    requests.clear()
+    with pytest.raises(ValueError, match='Non-finite JSON value'):
+        bridge.main(args)
+    assert requests == [('POST', 'jobs')]
     response = valid
     requests.clear()
     assert bridge.main(args) == 0
@@ -462,7 +528,12 @@ def test_default_submit_checks_diagnostics_and_allows_no_files(monkeypatch):
     from engineering.scripts import ntop_remote as bridge
 
     job = dict(job_id='test', template='test.ntop', state='completed', exit_code=0)
-    monkeypatch.setattr(bridge, '_http_request', lambda *a, **kw: (202, json.dumps(job).encode()))
+
+    def submit(url, **kwargs):
+        assert url.endswith('/v1/jobs') and kwargs['method'] == 'POST'
+        return 202, json.dumps(job).encode()
+
+    monkeypatch.setattr(bridge, '_http_request', submit)
     args = dict(server_url='http://127.0.0.1:1', token='test', template='test.ntop', inputs_payload={})
     assert submit_remote_build(**args) == job
     job.update(state='failed', exit_code=1, output_files=[])
@@ -1785,10 +1856,13 @@ def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tm
         seen_headers: dict[str, str] = {}
         out_payload = native_shell_out if stage_name == 'shell_ntop' else native_phase_out
 
-        def _fake_http(url, *, method='GET', token='', data=None, headers=None, timeout_s=30, _tpl=tpl_name, _out=out_payload):
+        def _fake_http(url, *, method='GET', headers=None, _tpl=tpl_name, _out=out_payload, **kwargs):
             if method == 'POST' and url.endswith('/v1/jobs'):
                 seen_headers.update(headers or {})
                 return 202, json.dumps({'job_id': 'job1', 'state': 'queued'}).encode('utf-8')
+            if url.endswith('/v1/jobs/job1/files/output.json'):
+                return 200, json.dumps(_out).encode('utf-8')
+            assert url.endswith('/v1/jobs/job1')
             return 200, json.dumps({
                 'job_id': 'job1',
                 'state': 'completed',
@@ -1898,21 +1972,26 @@ def test_ntop662_native_output_json_ntop_only_stages_and_single_file_download(tm
         mesh_tol_mm=0.025, t_shell_mm=1.5, schema_file=sh_schema_p,
     )
     assert rec_025['eta_mm'] == 0.05
+
+    def _shell_http(url, *, method='GET', **kwargs):
+        if method == 'POST':
+            return 202, json.dumps({'job_id': 'j25', 'state': 'queued'}).encode('utf-8')
+        if url.endswith('/v1/jobs/j25/files/output.json'):
+            return 200, json.dumps(native_shell_out).encode('utf-8')
+        assert url.endswith('/v1/jobs/j25')
+        return 200, json.dumps({
+            'job_id': 'j25', 'state': 'completed', 'exit_code': 0, 'template': 'tpms_shelled_gyroid.ntop',
+            'template_sha256': tpl_sha, 'output_json': native_shell_out,
+            'output_files': [
+                _output_entry(native_shell_out),
+                {'name': 'FinalBody.stl', 'bytes': 1234, 'sha256': 'a' * 64},
+                {'name': 'probe_values.csv', 'bytes': 3407, 'sha256': 'b' * 64},
+            ],
+            'artifact_ready': True,
+        }).encode('utf-8')
+
     with monkeypatch.context() as mp:
-        mp.setattr(mod, '_http_request', lambda url, method='GET', **k: (
-            (202, json.dumps({'job_id': 'j25', 'state': 'queued'}).encode('utf-8'))
-            if method == 'POST'
-            else (200, json.dumps({
-                'job_id': 'j25', 'state': 'completed', 'exit_code': 0, 'template': 'tpms_shelled_gyroid.ntop',
-                'template_sha256': tpl_sha, 'output_json': native_shell_out,
-                'output_files': [
-                    _output_entry(native_shell_out),
-                    {'name': 'FinalBody.stl', 'bytes': 1234, 'sha256': 'a' * 64},
-                    {'name': 'probe_values.csv', 'bytes': 3407, 'sha256': 'b' * 64},
-                ],
-                'artifact_ready': True,
-            }).encode('utf-8'))
-        ))
+        mp.setattr(mod, '_http_request', _shell_http)
         mp.setattr(mod.time, 'sleep', lambda _s: None)
         assert mod.main([
             'submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456',
