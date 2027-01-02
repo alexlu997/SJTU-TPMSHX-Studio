@@ -302,6 +302,9 @@ def _search(run, args, context):
 
 
 def study(args, context):
+    if args.get('kind') == 'adjoint':
+        from .adjoint_study import execute
+        return execute(args, context)
     return _search(_study, args, context)
 
 
@@ -344,14 +347,26 @@ def _repeat(input_file, **kwargs):
 
 
 def resume(args, context):
+    from tm1.applications.worker.study_protocol import ADJOINT_REPORT_FORMAT
+    if _saved_study_format(Path(args['checkpoint_file'])) == ADJOINT_REPORT_FORMAT:
+        from .adjoint_study import execute
+        return execute(args, context)
     return _search(_resume, args, context)
 
 
 def repeat(args, context):
+    from tm1.applications.worker.study_protocol import ADJOINT_REPORT_FORMAT
+    if _saved_study_format(Path(args['input_file'])) == ADJOINT_REPORT_FORMAT:
+        return failed_outcome('study.unsupported', '伴随研究不支持重复搜索。')
     return _search(_repeat, args, context)
 
 
 def fine_check(args, context):
+    from tm1.applications.worker.study_protocol import ADJOINT_REPORT_FORMAT
+    path = Path(args['study_dir']) / 'optimization.json'
+    fmt = _saved_study_format(path) if path.is_file() else None
+    if fmt == ADJOINT_REPORT_FORMAT:
+        return failed_outcome('study.unsupported', '伴随研究不支持单端加密复核。')
     from tm1.postprocess.verification_policy import FINE_DP_METRIC_TOL, FINE_METRIC_TOL
     from .parametric_fine_check import (
         DEFAULT_K_FINE, DEFAULT_MAX_EXTRA_AFTER_FLIPS, FineCheckBudgetConflictError,
@@ -364,7 +379,7 @@ def fine_check(args, context):
         err = FileExistsError(f'The fine-check output directory exists: {target_dir}')
         context.cause = err
         return failed_outcome('job.output_exists', err)
-    if out_raw is not None and _saved_study_format(study_dir / 'optimization.json') == 'optimization_v1':
+    if out_raw is not None and fmt == 'optimization_v1':
         from .continuous_check import recompute
         return recompute(study_dir, target_dir, args, context)
     design_index = args.get('design_index')

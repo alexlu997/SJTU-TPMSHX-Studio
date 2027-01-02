@@ -493,7 +493,47 @@ def batch_conditions(folder, rel):
         )
 
 
+def _adjoint_view(folder, original, state):
+    from .adjoint_study import ROLES, checked_report
+
+    report = checked_report(folder, original, state)
+    cert = report["certification"]
+    view = empty_view(original)
+    view.update(conditions=["base"], mode="adjoint_q_dp", certification=cert, budget=report["budget"],
+                termination=report["termination"], reason=report["reason"], restart_count=report["restart_count"],
+                curvature_reset=report["curvature_reset"], selected_index=report["selected_index"],
+                last_committed_seq=len(report["history"]), trace_sha256=report["trace_sha256"])
+    for index, role in enumerate(ROLES):
+        item = report["official"][role]
+        if item is None:
+            continue
+        eligible = item["qualification"]["design"]["eligible"]
+        row = make_row(index, {k: v for k, v in item.items() if k != "row_sha256"},
+                       ("基线 · 原网格官方复算", "候选 · 原网格官方复算")[index],
+                       original["topology"], "completed", {}, mark(formal_eligible=eligible),
+                       item["config"]["geometry"])
+        row.update(role=role, source="official", source_step=item["source_step"], states=cert["states"],
+                   config_sha256=item["config_sha256"], control_sha256=item["control_sha256"],
+                   sampled_sha256=item["sampled_sha256"], result_id=item["result_id"])
+        d = detail(row)
+        d.update(certification=cert, qualification=item["qualification"], smoothness_checks=item["smoothness"],
+                 inlet_mass_kg_s=item["inlet_mass_kg_s"], inlet_velocity_m_s=item["inlet_velocity_m_s"])
+        if role == "candidate":
+            d["quality"] = report["quality"]
+        values = {f"{name}_{item['units'][name]}": value for name, value in item["metrics"].items()}
+        can_preview = role == "candidate" and cert["handoff_if_qc_passes"] != "disabled"
+        add_evidence(d, "base", "coarse", "field", item["actual_grid"], values, eligible=eligible,
+                     case=item["case_id"], result=item["result_id"], export=can_preview,
+                     evidence=item["calibration_evidence"])
+        d["choices"][0].update(read=available(), handoff=cert["states"]["handoff"])
+        view["details"].append(d)
+    view["counts"].update(total=len(view["details"]), usable=len(view["details"]))
+    return view
+
+
 def optimization_view(folder, original, state):
+    if original["kind"] == "adjoint":
+        return _adjoint_view(folder, original, state)
     from .pareto_io import audited_parametric_data
 
     report = read(folder / "optimization.json", 256 * 1024**2)

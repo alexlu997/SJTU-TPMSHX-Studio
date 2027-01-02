@@ -29,6 +29,8 @@ class RouteContext:
     output_digests: dict[str, str] = field(default_factory=dict, init=False)
     phase_cancel: object | None = None
     commit_lock: object | None = None
+    set_design_cancel: Callable | None = None
+    adjoint_attempt: dict | None = None
 
     def lock_output(self, directory, *, new):
         self.locks.enter_context(hold_output_dir(directory, new=new, cli=self.cli))
@@ -69,6 +71,10 @@ class ChildChannel:
 
     def emit(self, kind, data):
         data = bounded_event_data(data)
+        if kind == 'update' and 'last_committed_seq' in data:
+            # Stage changes also change the allowed controls. Never delay them behind a timer.
+            self.send('child.event', dict(type=kind, data=data))
+            return
         if kind not in SAMPLES:
             self.send('child.event', dict(type=kind, data=data))
             return
@@ -126,10 +132,21 @@ def run(reader, writer, directory):
     commit_lock = Lock()
     host = {}
     phase_cancel = None
+    design_cancel = None
+    interrupt_trial = False
+
+    def set_design_cancel(token, *, trial=False):
+        nonlocal design_cancel, interrupt_trial
+        with commit_lock:
+            design_cancel, interrupt_trial = token, trial
+            if token and (cancel.is_set() or channel.parent_lost.is_set() or (trial and pause.is_set())):
+                token.cancel()
 
     def stop():
         with commit_lock:
             cancel.set()
+            if design_cancel:
+                design_cancel.cancel()
         if phase_cancel is not None:
             phase_cancel.cancel()
 
@@ -147,13 +164,19 @@ def run(reader, writer, directory):
                         stop()
                     start.set()
                 elif method == 'child.pause':
-                    pause.set()
+                    with commit_lock:
+                        pause.set()
+                        if interrupt_trial and design_cancel:
+                            design_cancel.cancel()
                 else:
                     stop()
         except (OSError, ProtocolError):
             pass
         finally:
             channel.parent_lost.set()
+            with commit_lock:
+                if design_cancel:
+                    design_cancel.cancel()
             if phase_cancel is not None:
                 phase_cancel.cancel()
             start.set()
@@ -205,7 +228,11 @@ def run(reader, writer, directory):
                 publish(directory / 'terminal.json', failed('failed', 'study.invalid', '建模请求无效。'))
                 channel.terminal()
                 return 0
-        if action or mcp:
+        adjoint = job['route'] in ('optimization.study', 'optimization.resume') and (
+            job['args'].get('adjoint_study') or job['args'].get('kind') == 'adjoint')
+        if adjoint and host.get('native_library'):
+            os.environ['TPMSHX_NATIVE_SOLVER_EXTENSION'] = str(host['native_library'])
+        if action or mcp or (adjoint and job['args'].get('adjoint_qc')):
             from tm1.physical_models.tpms_phase import cancel_flag
             phase_cancel = channel.phase_cancel = cancel_flag()
             if cancel.is_set() or channel.parent_lost.is_set():
@@ -223,7 +250,7 @@ def run(reader, writer, directory):
                           outer_iteration=lambda i, n: channel.emit(
                               'outer_iteration', dict(index=i, max=n, iteration=i, total=n)))
         context = RouteContext(control, paused, channel.emit, lifecycle, job_directory=directory, phase_cancel=phase_cancel,
-                               commit_lock=commit_lock)
+                               commit_lock=commit_lock, set_design_cancel=set_design_cancel)
         if expected is not None:
             from .compute_settings import require_capacity
             try:
@@ -251,6 +278,14 @@ def run(reader, writer, directory):
             else:
                 traceback.print_exception(error)
                 outcome = failed('failed', 'internal.error', str(error), type=type(error).__name__)
-        publish(directory / 'terminal.json', outcome)
+        if adjoint:
+            with commit_lock:
+                if cancel.is_set():
+                    outcome = dict(state='cancelled', outputs={}, summary={}, error=None)
+                elif channel.parent_lost.is_set():
+                    outcome = failed('interrupted', 'worker.child_disconnected', 'Worker disconnected')
+                publish(directory / 'terminal.json', outcome)
+        else:
+            publish(directory / 'terminal.json', outcome)
         channel.terminal()
     return 0

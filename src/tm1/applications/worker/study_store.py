@@ -34,18 +34,21 @@ ROUTES = dict(
     quick_verify="quick_design.search",
     parametric="optimization.study",
     continuous="optimization.study",
+    adjoint="optimization.study",
     resume="optimization.resume",
     fine="optimization.fine_check",
     export="optimization.export_ntop",
     ntop_check="optimization.export_ntop",
     ntop_build="optimization.export_ntop",
 )
-LABELS = dict(quick="快速选型", parametric="参数化优化", continuous="连续场优化")
+LABELS = dict(quick="快速选型", parametric="参数化优化", continuous="连续场优化", adjoint="伴随优化")
 META = ("accepted", "evidence", "view")
 RESULT_CACHE_BYTES = 8 * 1024**2
 
 
 def _is_transient_io(error):
+    if isinstance(error, LockBusy):
+        return True
     if getattr(error, "_tm1_persist", False):
         return True
     if isinstance(error, ProtocolError):
@@ -107,6 +110,8 @@ def utc(value):
 
 
 def objective_mode(original):
+    if original["kind"] == "adjoint":
+        return "adjoint_q_dp"
     return original.get("objective_mode") or original.get(
         "parametric_requirements", {}
     ).get("objective_mode")
@@ -181,6 +186,8 @@ def progress(snap):
     if not event:
         return None
     data = (latest.get("update") or {}).get("data", {})
+    if "last_committed_seq" in data:
+        return dict(data, stage_zh=data["message_zh"], supported_actions=snap["supported_actions"])
     phase = event["data"].get("phase")
     if phase in notebooks.PHASES:
         return dict(phase=phase)
@@ -269,6 +276,8 @@ class StudyStore:
         self.deferred_settles = {}
         self._draining = False
         self.locked = None
+        self.generation = secrets.token_hex(16)
+        self.read_tickets = OrderedDict()
         self.hx = history.hx
         self.seeds = set()
         self.origins = set()
@@ -282,6 +291,7 @@ class StudyStore:
         self.reconcile()
 
     def close(self):
+        self.read_tickets.clear()
         self.bindings.clear()
         self.checks.clear()
         self.locked = None
@@ -462,6 +472,7 @@ class StudyStore:
             "quick": (None,),
             "parametric": ("pareto_q_dp", "min_mass", "min_volume"),
             "continuous": ("pareto_q_dp", "min_mass"),
+            "adjoint": ("adjoint_q_dp",),
         }
         if (
             m["mode"] not in modes[family]
@@ -475,7 +486,7 @@ class StudyStore:
         allowed = (
             {family, "quick_verify"}
             if family == "quick"
-            else {family, "fine", "resume"}
+            else {family, "resume"} if family == "adjoint" else {family, "fine", "resume"}
         )
         attempts = {}
         for row in m["attempts"]:
@@ -625,6 +636,7 @@ class StudyStore:
                 or not ledger
                 or ledger["settled"] is not True
                 or ledger["state"] != c["state"]
+                or (m["family"] == "adjoint" and ledger.get("accepted_sha256") != digest(a))
                 or ledger["revision"] != a["revision"] + 1
                 or any(
                     ledger[k] != a[k]
@@ -851,6 +863,7 @@ class StudyStore:
             attempt_state=state,
             can_resume=state == "paused"
             and m["head"] == ref
+            and (m["family"] != "adjoint" or m["state"] != "cancelled")
             and self.hx == self._desktop_task(a["original"])
             and self.software == a["software"]
             and available_threads() >= a["cpu_limit"],
@@ -869,6 +882,35 @@ class StudyStore:
             if len(compact(view).encode()) <= 2 * 1024**2 or limit == 1:
                 return view
             limit = max(1, limit // 2)
+
+    def trace(self, request):
+        from tm1.applications.optimization.adjoint_study import trace_page
+
+        ref = request.get("ref")
+        after, limit = request["after_seq"], request["limit"]
+        if ref is None:
+            r = self.by_job(request["job"])
+            if not r.get("adjoint_study") or r["session_id"] != self.sid:
+                reject("unsupported")
+            if not r["settled"]:
+                if request["job"] != self.active:
+                    reject("not_ready")
+                return trace_page(self.root, self.folder(r) / "out", r["attempt_id"], after, limit, active=True)
+            # A final live poll can cross the terminal commit. Keep the requested attempt.
+            if r["state"] not in ("paused", "completed"):
+                reject("not_ready")
+            m = self.manifest(r["study_id"])
+            ref = self.view(r["study_id"], r["attempt_id"], m["revision"])[0]["ref"]
+        view, a = self.view(ref["study_id"], ref["attempt_id"], ref["revision"], ref["evidence_sha256"])
+        if view["ref"] != ref or a["original"]["kind"] != "adjoint":
+            reject("unsupported")
+        folder = self.folder(a)
+        _, _, evidence, _ = checked_view(self.root, self.final, folder, ref["evidence_sha256"])
+        with pinned_tree(self.root, folder / "out", evidence["files"]):
+            page = trace_page(self.root, folder / "out", ref["attempt_id"], after, limit, active=False)
+            if page["watermark"] != view["last_committed_seq"]:
+                reject("evidence_invalid")
+            return page
 
     def get_detail(self, key):
         view, _ = self.view(
@@ -900,9 +942,6 @@ class StudyStore:
     @contextmanager
     def with_resolved_design(self, study_token, pick, config_sha256, *, expected_result_id=...):
         """Keep the verified design and all artifact handles live until the caller exits."""
-        from .study_api import resolve_design
-        from tm1.applications.optimization import ntop_mapping as nt
-
         if not self.hx or not self.locked:
             reject("stale_source")
         token, expires, folder, origin, result_id = self.locked
@@ -911,26 +950,38 @@ class StudyStore:
         if (study_token != token or pick != origin["pick"] or config_sha256 != origin["config_sha256"]
                 or datetime.now(timezone.utc) >= expires):
             reject("stale_source")
+        with ExitStack() as pins:
+            _pin_members(pins, self.root, self.final, folder, ("locked.json",))
+            doc = read(folder / "locked.json")
+            with self._verified_design(pick) as design:
+                if (design["config_sha256"] != config_sha256 or design["study_result_id"] != result_id
+                        or doc != dict(config=design["config"], token=token, source=origin, result_id=result_id)):
+                    reject("stale_source")
+                yield design
+
+    @contextmanager
+    def _verified_design(self, pick, *, readonly=False):
+        from .study_api import resolve_design
+        from tm1.applications.optimization import ntop_mapping as nt
+
         key = pick["key"]
         ref = key["ref"]
         view, accepted = self.view(ref["study_id"], ref["attempt_id"], ref["revision"], ref["evidence_sha256"])
-        if not any(c["pick"] == pick and c["load"]["enabled"] for c in self._detail(view, key)["choices"]):
+        detail = self._detail(view, key)
+        if not any(c["pick"] == pick and c.get("read" if readonly else "load", c["load"])["enabled"]
+                   for c in detail["choices"]):
             reject("stale_source")
         parent = self.base / ref["study_id"] / "attempts" / ref["attempt_id"]
         commit, a, evidence, _ = checked_view(self.root, self.final, parent, ref["evidence_sha256"])
         if a != accepted or commit["state"] != "completed":
             reject("stale_source")
-        with ExitStack() as pins:
-            _pin_members(pins, self.root, self.final, folder, ("locked.json",))
-            doc = read(folder / "locked.json")
-            source = parent / "out"
-            pins.enter_context(pinned_tree(self.root, source, evidence["files"]))
+        source = parent / "out"
+        with pinned_tree(self.root, source, evidence["files"]):
             cfg, artifact, _ = resolve_design(source, a["original"], pick)
-            if (digest(cfg) != config_sha256 or (artifact[3] if artifact else None) != result_id
-                    or doc != dict(config=cfg, token=token, source=origin, result_id=result_id)):
-                reject("stale_source")
             if (artifact is None) != (pick["grid"] == "screening"):
                 reject("evidence_invalid")
+            if readonly and artifact is None:
+                reject("unsupported")
             from tm1.applications.design.record import FILE_NAME
 
             record = FILE_NAME if a["original"]["kind"] == "quick" else "optimization.json"
@@ -938,11 +989,71 @@ class StudyStore:
             if not source_sha:
                 reject("evidence_invalid")
             verified = nt.verify_result(cfg, nt.field(cfg), artifact) if artifact else None
-            yield dict(config=cfg, pick=pick, config_sha256=config_sha256, study_result_id=result_id,
+            yield dict(config=cfg, pick=pick, config_sha256=digest(cfg), study_result_id=artifact[3] if artifact else None,
+                       role=detail["row"].get("role"), certification=detail.get("certification"), quality=detail.get("quality"),
                        producer_job_id=a["job"]["job_id"], source_sha256=source_sha, verified=verified, artifact=artifact)
+            if readonly:
+                current = checked_view(self.root, self.final, parent, ref["evidence_sha256"])[0]
+                if current != commit:
+                    reject("stale_source")
+                if os.name != "nt":
+                    with pinned_tree(self.root, source, evidence["files"]):
+                        pass
+
+    def open_design(self, pick):
+        from .study_api import TOKEN_TTL
+
+        if not self.hx or pick["grid"] == "screening":
+            reject("unsupported")
+        with self._verified_design(pick, readonly=True) as design:
+            expires = datetime.now(timezone.utc) + TOKEN_TTL
+            token = secrets.token_hex(32)
+            result = dict(study_token=token, pick=pick, config_sha256=design["config_sha256"],
+                          result_id=design["study_result_id"], expires_utc=expires.isoformat().replace("+00:00", "Z"),
+                          read_capabilities=dict(export_field_block=True, export_field_group=True,
+                                                 cached_quality=True, export_study_mesh=True))
+            validate(result, "DesignTicket", "ticket")
+        self._issue_read_ticket(token, dict(session=self.sid, generation=self.generation, role=design["role"],
+                                            expires=expires, ticket=copy.deepcopy(result)))
+        return result
+
+    def _issue_read_ticket(self, token, entry):
+        self.expire_previews()
+        while len(self.read_tickets) >= 2:
+            self.read_tickets.popitem(last=False)
+        self.read_tickets[token] = entry
+
+    def release_read_ticket(self, study_token):
+        return self.read_tickets.pop(study_token, None) is not None
+
+    def _read_ticket(self, token):
+        entry = self.read_tickets.get(token)
+        if (entry is None or entry["session"] != self.sid or entry["generation"] != self.generation
+                or entry["expires"] <= datetime.now(timezone.utc)):
+            reject("stale_source")
+        return entry
+
+    @contextmanager
+    def resolve_read_ticket(self, study_token, pick, config_sha256, *, expected_result_id=...):
+        """Pin a read-only selection through the last array copy. Never authorize a save."""
+        entry = self._read_ticket(study_token)
+        ticket = entry["ticket"]
+        if (ticket["pick"] != pick or ticket["config_sha256"] != config_sha256
+                or expected_result_id is not ... and ticket["result_id"] != expected_result_id):
+            reject("stale_source")
+        with self._verified_design(pick, readonly=True) as design:
+            if (design["role"] != entry["role"] or design["config_sha256"] != config_sha256
+                    or design["study_result_id"] != ticket["result_id"]):
+                reject("stale_source")
+            if isinstance(self, StudyRead):
+                self.used_ticket = study_token
+            yield design
+        if self._read_ticket(study_token) is not entry:
+            reject("stale_source")
 
     def study_mesh(self, study_token, pick, config_sha256, **_):
-        with self.with_resolved_design(study_token, pick, config_sha256) as snapshot:
+        resolve = self.resolve_read_ticket if study_token in self.read_tickets else self.with_resolved_design
+        with resolve(study_token, pick, config_sha256) as snapshot:
             return dict(config=snapshot["config"], pick=pick, config_sha256=config_sha256,
                         study_result_id=snapshot["study_result_id"], quality=self.quality_for(snapshot))
 
@@ -950,9 +1061,12 @@ class StudyStore:
         from tm1.applications.optimization.ntop_mapping import domain
 
         cached = self.quality.entries.get(digest(design["pick"]))
-        if not cached:
+        if cached:
+            item = json.loads(cached)
+        elif design.get("quality"):
+            item = dict(design["quality"], source_sha256=design["source_sha256"])
+        else:
             return None
-        item = json.loads(cached)
         dim, lengths, depth = domain(design["config"], None)
         stamp = design["verified"] or {}
         if (dim != 3 or item["source_sha256"] != design["source_sha256"]
@@ -967,6 +1081,10 @@ class StudyStore:
     def expire_previews(self):
         # The service thread also calls this on the next idle deadline.
         current = datetime.now(timezone.utc)
+        tickets = getattr(self, "read_tickets", {})
+        for token, entry in list(tickets.items()):
+            if entry["expires"] <= current:
+                self.release_read_ticket(token)
         if self.locked and self.locked[1] <= current:
             self.locked = None
         for token, (expires, *_) in list(self.previews.items()):
@@ -979,6 +1097,7 @@ class StudyStore:
             if ticket["expires"] <= current or ticket["preview_token"] not in self.previews:
                 del self.checks[key]
         deadlines = [p[0] for p in self.previews.values()]
+        deadlines.extend(entry["expires"] for entry in tickets.values())
         deadlines.extend(b.expires for b in self.bindings.values())
         deadlines.extend(t["expires"] for t in self.checks.values())
         if self.locked:
@@ -1010,6 +1129,8 @@ class StudyStore:
 
         key = task.get("key") or task.get("source", {}).get("pick", {}).get("key")
         original = task
+        if task["kind"] == "adjoint":
+            self._check_adjoint(task)
         if key:
             ref = key["ref"]
             view, a = self.view(ref["study_id"], ref["attempt_id"], ref["revision"], ref["evidence_sha256"])
@@ -1017,6 +1138,8 @@ class StudyStore:
                 reject("not_ready")
             detail = self._detail(view, key)
             original = a["original"]
+            if original["kind"] == "adjoint" and task["kind"] in ("fine", "quick_verify"):
+                reject("unsupported")
             if task["kind"] == "preview" and not any(c["pick"] == task["source"]["pick"]
                                                       and c["export"]["enabled"] for c in detail["choices"]):
                 reject("stale_source")
@@ -1058,6 +1181,16 @@ class StudyStore:
         return dict(found=True, **{k: r[k] for k in ("origin", "job", "kind", "study_id", "attempt_id",
                                                      "state", "settled")}, quality=r.get("report_quality"))
 
+    def _check_adjoint(self, original):
+        from .study_api import adjoint_caps
+
+        caps = adjoint_caps(self.service)
+        config = original["base"]["config"]
+        if (not caps["enabled"] or not self._desktop_task(original)
+                or any(config["fluid_" + s]["type"] not in caps["fluids"] for s in "AB")
+                or original["adjoint"]["qc"] == "after_solve" and not caps["phase_v2"]):
+            reject("adjoint_unsupported")
+
     def submit(self, q, *, recovery=None):
         rid = q["request_id"]
         intent = digest(dict(workspace=str(self.root), request=q))
@@ -1074,6 +1207,10 @@ class StudyStore:
         ntop = kind in notebooks.KINDS
         uses_preview = (kind == "export" or ntop) and not recovery
         persistent = kind in ROUTES and not ntop and kind != "export"
+        if kind == "adjoint":
+            self._check_adjoint(task)
+        if kind == "repeat":
+            reject("unsupported")
         if kind in ("quick", "seed", "continuous", "parametric", "load") and self.hx != self._desktop_task(task):
             reject("invalid", "task.desktop_hx_v1")
         if kind == "quick":
@@ -1093,6 +1230,15 @@ class StudyStore:
             preview = self.previews.get(task["preview_token"])
             if not preview or preview[1] != task["plan_sha256"]:
                 reject("stale_source")
+            if preview[5]:
+                from .study_protocol import validate_adjoint_export
+                if ntop:
+                    if preview[5]["states"]["handoff"] != "ready":
+                        reject("handoff_disabled")
+                else:
+                    validate_adjoint_export(task, preview[5])
+            elif "research_handoff" in task:
+                reject("handoff_disabled")
             if kind != "ntop_check" and task.get("confirmed_warning_sha256") != preview[3]:
                 reject("invalid", "task.confirmed_warning_sha256")
             effective = preview[2]
@@ -1114,7 +1260,16 @@ class StudyStore:
             if view["ref"] != ref:
                 reject("not_ready")
             original = parent["original"]
+            if original["kind"] == "adjoint":
+                if kind in ("fine", "quick_verify"):
+                    reject("unsupported")
+                if kind == "resume":
+                    self._check_adjoint(original)
+                if kind == "preview" and not phase_preview:
+                    reject("unsupported")
             if persistent:
+                if original["kind"] == "adjoint" and len(view["attempts"]) >= 50:
+                    reject("capacity")
                 if parent["software"] != self.software or self.hx != self._desktop_task(original):
                     reject("build_changed")
                 if kind != "quick_verify" and view["item"]["head"] != ref:
@@ -1197,6 +1352,8 @@ class StudyStore:
                     or q["compute_sha256"] != seal([limit, meta])):
                 reject("request_conflict")
             r["origin"] = q["origin"]
+        if persistent and original["kind"] == "adjoint":
+            r["adjoint_study"] = True
         a = dict(
             r,
             task=task,
@@ -1212,7 +1369,7 @@ class StudyStore:
             input_sha256=digest(task),
             created_utc=now(),
         )
-        if "origin" in r:
+        if r.get("adjoint_study") or "origin" in r:
             r["accepted_sha256"] = digest(a)
             if kind == "preview":
                 r["report_admission"] = a
@@ -1267,6 +1424,8 @@ class StudyStore:
                     del self.checks[task["check_id"]]
             args = dict(
                 desktop_study=True,
+                **(dict(adjoint_study=True) if r.get("adjoint_study") else {}),
+                **(dict(adjoint_qc=True) if r.get("adjoint_study") and original["adjoint"]["qc"] == "after_solve" else {}),
                 **(dict(phase_preview=True) if phase_preview else {}),
                 **(dict(ntop_action=kind[5:], profile_id=task["profile_id"],
                         profile_revision=private_info["profile_revision"]) if ntop else {}),
@@ -1480,6 +1639,8 @@ class StudyStore:
             return
         try:
             self.finish(r, snap, verified=verified)
+        except LockBusy:
+            raise
         except Exception:
             traceback.print_exc()
             r.update(
@@ -1565,10 +1726,17 @@ class StudyStore:
                             r["report_quality"] = qc_summary(json.loads(self.quality.entries[digest(source["pick"])]), ref)
                             r["report_quality_sha256"] = seal(r["report_quality"])
                 if r["kind"] == "preview" and value.get("export_allowed", True):
+                    adjoint = None
+                    if "states" in value:
+                        adjoint = {k: value.get(k) for k in (
+                            "preview_token", "plan_sha256", "route", "export_allowed", "states", "design",
+                            "warning_sha256", "watermark", "research_acknowledgment_sha256",
+                        )}
                     self.previews[value["preview_token"]] = (
                         utc(value["expires_utc"]), value["plan_sha256"],
                         self.get(folder / "accepted.json")["task"], value.get("warning_sha256"),
-                        notebooks.preview_info(value, data["summary"].get("plan_k")),
+                        notebooks.preview_info(value, data["summary"].get("plan_k"))
+                        if not adjoint or value["states"]["handoff"] == "ready" else None, adjoint,
                     )
                 elif r["kind"] == "seed":
                     self.seeds.add(value["base_sha256"])
@@ -1598,8 +1766,19 @@ class StudyStore:
             or m["last_attempt_id"] != aid
         ):
             reject("stale_revision")
+        if r.get("adjoint_study"):
+            accepted = self.get(folder / "accepted.json")
+            parent = accepted["parent"]
+            if (digest(accepted) != r["accepted_sha256"] or accepted["job"] != r["job"]
+                    or accepted["revision"] != r["revision"] or accepted["attempt_id"] != aid
+                    or accepted["study_id"] != sid or accepted["intent"] != r["intent"]
+                    or m["family"] != "adjoint" or parent != m["parent"]):
+                reject("evidence_invalid")
+            if (m["revision"] == r["revision"]
+                    and m["head"] != (dict(parent, revision=r["revision"]) if parent else None)):
+                reject("stale_revision")
         if (folder / "commit.json").exists():
-            c, accepted, e, _ = checked_view(self.root, self.final, folder)
+            c, accepted, e, view = checked_view(self.root, self.final, folder)
             if (
                 accepted["job"] != r["job"]
                 or accepted["intent"] != r["intent"]
@@ -1612,7 +1791,24 @@ class StudyStore:
                 with pinned_tree(self.root, folder / "out", e["files"]):
                     pass
                 r["error"] = None
+                if r.get("adjoint_study"):
+                    r["reason"] = view["reason"]
         else:
+            if r.get("adjoint_study") and r["state"] == "interrupted":
+                from tm1.applications.optimization.adjoint_study import recover_interrupted
+
+                jobdir = self.service.history.job_dir(r["session_id"], r["job"]["job_id"])
+                if r["cancel_requested"]:
+                    r.update(state="cancelled", error=None)
+                elif jobdir.exists() and (folder / "out/trace/head.json").exists():
+                    _ensure_local_subtree(self.root, jobdir / "child.lock", allow_missing_tail=True)
+                    with hold_lock(jobdir / "child.lock"):
+                        try:
+                            data = recover_interrupted(self.root, folder, accepted)
+                        except (ProtocolError, ValueError, KeyError, TypeError, IndexError, FileNotFoundError):
+                            r["error"] = problem("evidence_invalid")
+                        else:
+                            r.update(state="paused", reason="interrupted", error=None)
             if r["state"] in ("completed", "paused") or (data.get("summary") or {}).get(
                 "partial_view"
             ):
@@ -1633,7 +1829,10 @@ class StudyStore:
                     if not path.exists():
                         self.put(path, doc, exclusive=True)
                     elif self.get(path) != doc:
-                        reject("evidence_invalid")
+                        if not r.get("adjoint_study"):
+                            reject("evidence_invalid")
+                        # Cancellation can win after the projection but before the terminal commit.
+                        self.put(path, doc)
             if recovered and r["state"] in ("completed", "paused"):
                 e = self.get(folder / "evidence.json")
                 with pinned_tree(self.root, folder / "out", e["files"]):
@@ -1773,7 +1972,7 @@ class StudyStore:
                     cancel_requested=snap["cancel_requested"],
                     pause_requested=snap["pause_requested"],
                     actions=snap["supported_actions"]
-                    if state in ("submitted", "running")
+                    if state in ("submitted", "running") or (r.get("adjoint_study") and state == "stopping")
                     else [],
                 )
                 self.save(r)
@@ -1824,6 +2023,10 @@ class StudyStore:
             effective_threads=r["cpu_limit"] if r["state"] != "submitted" else None,
             result=self._result(r),
         )
+        if r.get("adjoint_study"):
+            dto["reason"] = r.get("reason")
+            if dto["progress"]:
+                dto["progress"] = dict(dto["progress"], supported_actions=dto["actions"])
         if r["study_id"] and r["settled"] and dto["result"]:
             try:
                 m = self.manifest(r["study_id"])
@@ -1838,6 +2041,10 @@ class StudyRead(StudyStore):
     def __init__(self, store):
         self.root, self.final, self.base, self.requests = store.root, store.final, store.base, store.requests
         self.software, self.hx, self.locked = store.software, store.hx, store.locked
+        self.sid, self.generation, self.active = store.sid, store.generation, store.active
+        self.read_tickets = store.read_tickets.copy()
+        self.used_ticket = None
+        self.pending_ticket = None
         self.audits = {key: value for key, value in store.audits.items() if not isinstance(value, Future)}
         self.invalid_requests = frozenset(store.invalid_requests)
         self.quality = copy.copy(store.quality)
@@ -1851,6 +2058,9 @@ class StudyRead(StudyStore):
         for row in m["attempts"]:
             self.audit_requests.add((m["study_id"], row["attempt_id"]))
 
+    def _issue_read_ticket(self, token, entry):
+        self.pending_ticket = token, entry
+
     def manifest(self, sid, rev=None):
         m = super().manifest(sid, rev)
         if rev is not None:
@@ -1863,11 +2073,18 @@ class StudyRead(StudyStore):
                 store._schedule_audit(key)
         if not success:
             return
-        if mesh and (self.locked is None or self.locked is not store.locked
-                     or self.locked[1] <= datetime.now(timezone.utc)):
+        if self.used_ticket:
+            if store._read_ticket(self.used_ticket) is not self.read_tickets[self.used_ticket]:
+                reject("stale_source")
+        elif mesh and (self.locked is None or self.locked is not store.locked
+                       or self.locked[1] <= datetime.now(timezone.utc)):
             reject("stale_source")
         for sid, revision in self.revisions.items():
             store.manifest(sid, revision)
+        if self.pending_ticket:
+            if self.sid != store.sid or self.generation != store.generation:
+                reject("stale_source")
+            store._issue_read_ticket(*self.pending_ticket)
         for token in self.cursors.keys() - self.original:
             store.cursors[token] = self.cursors[token]
             if len(store.cursors) > 2048:

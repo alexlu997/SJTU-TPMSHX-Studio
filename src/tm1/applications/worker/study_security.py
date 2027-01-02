@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+from time import sleep
+from uuid import uuid4
 
 from .history_store import (
     _ensure_local_subtree,
@@ -236,3 +238,36 @@ def write_once(path, data):
         stream.write((compact(data) + "\n").encode("utf-8"))
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def publish_document(path, data, *, staging, exclusive=False):
+    """Flush and verify a document on the same volume before publication."""
+    temp = staging / f".{uuid4()}.tmp"
+    try:
+        write_once(temp, data)
+        if digest(read(temp)) != digest(data):
+            reject("evidence_invalid")
+        if exclusive:
+            if os.name == "nt":
+                os.rename(temp, path)
+            else:
+                os.link(temp, path)
+                temp.unlink()
+        else:
+            # A Windows trace reader can briefly hold the previous head.
+            for retry in range(21):
+                try:
+                    os.replace(temp, path)
+                    break
+                except PermissionError as error:
+                    if getattr(error, "winerror", None) not in (5, 32) or retry == 20:
+                        raise
+                    sleep(0.01)
+        if os.name != "nt":
+            fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    finally:
+        temp.unlink(missing_ok=True)

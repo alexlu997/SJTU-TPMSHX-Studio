@@ -107,14 +107,15 @@ _PRIVATE = {
 
 
 def _study_dispatch(service, request):
-    """Block new requests until the Worker can enforce their contracts."""
+    """Require a desktop HX store for official evidence and research consent."""
     from tm1.applications.worker.study_protocol import reject
 
     task = request.get('task', {})
-    if request['op'] in ('trace', 'open_design') or task.get('kind') == 'adjoint':
-        reject('adjoint_unsupported')
-    if 'research_handoff' in task:
-        reject('handoff_disabled')
+    if not getattr(getattr(service, 'studies', None), 'hx', False):
+        if request['op'] in ('trace', 'open_design') or task.get('kind') == 'adjoint':
+            reject('adjoint_unsupported')
+        if 'research_handoff' in task:
+            reject('handoff_disabled')
     from tm1.applications.worker.study_api import dispatch
 
     return dispatch(service, request)
@@ -199,7 +200,8 @@ class Catalog:
             research = {'research_handoff', 'research_acknowledgment_sha256'}
             kinds = ('ntop_check', 'ntop_build')
             if isinstance(args, dict) and (
-                    args.keys() & {'desktop_study', 'ntop_action', 'ntop_private', 'desktop_plan'}
+                    args.keys() & {'desktop_study', 'ntop_action', 'ntop_private', 'desktop_plan',
+                                   'adjoint_study', 'adjoint_qc'}
                     or args.keys() & research
                     or args.get('kind') in kinds
                     or isinstance(task, dict) and (task.get('kind') in kinds or task.keys() & research)):
@@ -208,7 +210,9 @@ class Catalog:
                 from tm1.applications.worker.study_protocol import ADJOINT_REPORT_FORMAT, reject, validate_adjoint_job
                 if args.get('kind') == 'adjoint' or 'adjoint' in args or args.get('format') == ADJOINT_REPORT_FORMAT:
                     validate_adjoint_job(args)
-                    reject('adjoint_unsupported')
+                    # Only the desktop adapter owns frozen inputs and study attempts.
+                    if 'study.trace' not in self.operations:
+                        reject('adjoint_unsupported')
         if part == 'params':
             for key in self._required.get(name, ()):
                 if key not in value:
@@ -236,6 +240,11 @@ class Catalog:
                     validate(value[key], spec, 'params.' + key)
             if name.startswith('study.'):
                 from tm1.applications.worker.study_protocol import validate_request
+                request = value['request']
+                if (name == 'study.submit' and isinstance(request, dict)
+                        and isinstance(request.get('task'), dict) and request['task'].get('kind') == 'repeat'):
+                    from tm1.applications.worker.study_protocol import reject
+                    reject('unsupported')
                 validate_request(name, value['request'])
                 if (name == 'study.submit' and value['request']['task']['kind'] in ('ntop_check', 'ntop_build')
                         and 'study.ntop_bind' not in self.operations):

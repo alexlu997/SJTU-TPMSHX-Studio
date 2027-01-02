@@ -19,7 +19,7 @@ from .history_store import (
     open_verified_archive_outputs,
 )
 from .job_store import compact, failed, publish
-from .study_protocol import CONTRACT, LIMITS, reject
+from .study_protocol import ADJOINT_DEFAULTS, ADJOINT_REPORT_FORMAT, CONTRACT, LIMITS, reject
 from .study_security import (
     check_hdf,
     desktop_copies,
@@ -37,7 +37,10 @@ TOKEN_TTL = timedelta(minutes=10)
 def design_read(studies, request, *, exchange, export=None):
     """Keep the verified archive pinned until the last array has been copied."""
     keys = ("study_token", "pick", "config_sha256", "expected_result_id")
-    with studies.with_resolved_design(**{k: request[k] for k in keys}) as design:
+    resolve = studies.with_resolved_design
+    if request["op"] != "export_paraview" and request["study_token"] in studies.read_tickets:
+        resolve = studies.resolve_read_ticket
+    with resolve(**{k: request[k] for k in keys}) as design:
         op = request["op"]
         pick = design["pick"]
         common = dict(source="study", pick=pick, pick_sha256=digest(pick),
@@ -60,6 +63,36 @@ def design_read(studies, request, *, exchange, export=None):
             desc = exchange.verified_block(*args)
         return dict(common, available=True, producer_job_id=job, result_sha256=stamp["result_sha256"],
                     metrics_sha256=stamp["metrics_sha256"], descriptor=desc)
+
+
+def adjoint_caps(service):
+    from tm1.cpp_interface import extensions
+
+    native = {}
+    phase = False
+    if service.studies.hx and getattr(service, "host", None):
+        try:
+            native = extensions.adjoint_capabilities(service.host["native_library"])
+        except (ImportError, RuntimeError, OSError):
+            pass
+        try:
+            extensions.require_phase_capability()
+            phase = True
+        except (ImportError, RuntimeError, OSError):
+            pass
+    enabled = bool(native.get("supports_cancel") and 3 in native["dimensions"]
+                   and "frozen" in native["preconditioners"])
+    limits = dict(native.get("limits", {}))
+    limits.update({k: v for k, v in LIMITS.items() if k.startswith("adjoint_") or k in ("control_axis", "decision_dim")})
+    return dict(
+        enabled=enabled, reason_zh=None if enabled else "当前求解器不支持三维伴随研究。",
+        interface_version=native.get("interface_version"), fluids=list(native.get("fluids", ())),
+        energy_models=list(native.get("energy_models", ())), preconditioners=list(native.get("preconditioners", ())),
+        dimensions=[3] if enabled else [], topologies=["Gyroid", "Diamond"] if enabled else [],
+        inlet_modes=["mass", "velocity"] if enabled else [], limits=limits, default_settings=ADJOINT_DEFAULTS,
+        trace=service.studies.hx, readonly_design=service.studies.hx, certification=enabled,
+        research_handoff=enabled and phase, phase_v2=phase,
+    )
 
 
 def caps(service):
@@ -148,6 +181,7 @@ def caps(service):
         features=features,
         limits=limits,
         defaults=defaults,
+        adjoint=adjoint_caps(service),
         **({"ntop_build_v1": notebooks.capabilities(store)} if store.hx else {}),
     )
 
@@ -224,6 +258,10 @@ def dispatch(service, request):
             result = store.open(request)
         elif op == "detail":
             result = store.get_detail(request["key"])
+        elif op == "trace":
+            result = store.trace(request)
+        elif op == "open_design":
+            result = store.open_design(request["pick"])
         elif op == "lookup":
             result = store.snapshot(store.request(request["request_id"]))
         elif op == "submit":
@@ -238,12 +276,14 @@ def dispatch(service, request):
         else:
             r = store.by_job(request["job"])
             if op == "control":
+                if request["action"] == "cancel" and r.get("adjoint_study") and r["settled"]:
+                    return store.snapshot(r)
                 if (
                     store.active != request["job"]
                     or request["action"] not in store.snapshot(r)["actions"]
                 ):
                     reject("action_unsupported")
-                if r["kind"] in notebooks.KINDS:
+                if r["kind"] in notebooks.KINDS or (r.get("adjoint_study") and request["action"] == "cancel"):
                     r["cancel_requested"] = True
                     store.save(r)
                 service.action(request["job"]["job_id"], request["action"])
@@ -283,6 +323,9 @@ def optimize(task, source, out, context):
         return opt.resume(
             dict(opts, checkpoint_file=str(source / "optimization.json")), context
         )
+    if kind == "adjoint":
+        args = {k: v for k, v in task.items() if k != "base"}
+        return opt.study(dict(args, config=task["base"]["config"], **opts), context)
     if kind == "fine":
         return opt.fine_check(
             dict(
@@ -318,6 +361,19 @@ def optimize(task, source, out, context):
 
 
 def resolve_design(folder, original, pick, current=None):
+    if original["kind"] == "adjoint":
+        from tm1.applications.optimization.adjoint_study import ROLES, checked_report
+
+        index = pick["key"]["index"]
+        if (type(index) is not int or index not in (0, 1)
+                or (pick["condition_id"], pick["grid"], pick["variant"]) != ("base", "coarse", "field")):
+            reject("stale_source")
+        role = ROLES[index]
+        row = checked_report(folder, original, "completed")["official"][role]
+        if row is None or row["row_sha256"] != pick["key"]["row_sha256"]:
+            reject("stale_source")
+        path = folder / "official" / role
+        return row["config"], (path, path, row["case_id"], row["result_id"]), None
     if original["kind"] == "quick":
         from tm1.applications.design.desktop_design import resolve
 
@@ -513,7 +569,20 @@ def helper(root, folder, a, source, stack, cancel=None, context=None):
         return summary
     # The Windows archive pins stay open through planning and publication.
     verified = archive["result_sha256"] if archive and os.name == "nt" else None
-    plan = nt.plan(cfg, effective, a, source, artifact, batch, verified_result_sha256=verified, cancel=cancel)
+    adjoint = a["original"]["kind"] == "adjoint"
+    if adjoint:
+        from tm1.applications.optimization.adjoint_study import phase_plan
+        from .study_protocol import validate_adjoint_export
+
+        plan = phase_plan(cfg, effective, a, source, artifact, cancel)
+        if kind in notebooks.KINDS and plan.preview["states"]["handoff"] != "ready":
+            reject("handoff_disabled")
+        if kind == "export":
+            validate_adjoint_export(task, dict(plan.preview, preview_token=task["preview_token"]))
+    else:
+        if "research_handoff" in task:
+            reject("handoff_disabled")
+        plan = nt.plan(cfg, effective, a, source, artifact, batch, verified_result_sha256=verified, cancel=cancel)
     if cancel is not None and cancel.cancelled():
         raise CancelledError()
     if kind == "ntop_build":
@@ -538,6 +607,8 @@ def helper(root, folder, a, source, stack, cancel=None, context=None):
     if plan.phase is not None:
         receipt.update(format=plan.mapping["format"], include_implicit=plan.implicit_grid is not None,
                        warnings_zh=plan.preview["warnings_zh"], warning_sha256=plan.preview["warning_sha256"])
+    if adjoint:
+        receipt.update(states=plan.preview["states"], watermark=plan.preview["watermark"], design=plan.preview["design"])
     return receipt
 
 
@@ -587,8 +658,7 @@ def execute(job, context, build, private=None):
 
 
 def _execute(job, context, build, stack, private=None):
-    from tm1.applications.optimization.study_view import optimization_view, quick_view
-    from .history_store import _ensure_local_subtree
+    from tm1.applications.optimization.study_view import quick_view
 
     directory = context.job_directory
     root = directory.parents[4]
@@ -624,6 +694,17 @@ def _execute(job, context, build, stack, private=None):
             "paused" if a["kind"] == "resume" else "completed"
         ):
             reject("stale_source")
+        if original["kind"] == "adjoint":
+            if (accepted["study_id"] != ref["study_id"] or accepted["attempt_id"] != ref["attempt_id"]
+                    or accepted["revision"] >= ref["revision"] or evidence["format"] != ADJOINT_REPORT_FORMAT
+                    or evidence["input_sha256"] != accepted["input_sha256"]
+                    or evidence["parent"] != accepted["parent"] or evidence["software"] != accepted["software"]
+                    or evidence["cpu_limit"] != accepted["cpu_limit"]):
+                reject("evidence_invalid")
+            if persistent and (a["kind"] != "resume" or a["software"] != accepted["software"]
+                               or job["cpu_limit"] != accepted["cpu_limit"] or a["compute_meta"] != accepted["compute_meta"]
+                               or a["revision"] != ref["revision"] + 1 or a["study_id"] != ref["study_id"]):
+                reject("stale_source")
         source = parent / "out"
         files = stack.enter_context(pinned_tree(root, source, evidence["files"]))
     if not persistent:
@@ -657,6 +738,9 @@ def _execute(job, context, build, stack, private=None):
                 v3d["port_template"] = task["port_template"]
             task["verify_3d"] = v3d
         outcome = run(task, original, source, out, context)
+    elif original["kind"] == "adjoint":
+        context.adjoint_attempt = a
+        outcome = optimize(task, source, out, context)
     else:
         if original["search"]["method"] != "sobol":
             import torch
@@ -665,6 +749,10 @@ def _execute(job, context, build, stack, private=None):
             torch.set_num_interop_threads(1)
         outcome = optimize(task, source, out, context)
     if outcome["state"] not in ("completed", "paused"):
+        if original["kind"] == "adjoint" and outcome["summary"].get("termination") == "official_recompute_failed":
+            outcome = seal_attempt(root, folder, a, outcome, stack)
+            outcome["summary"]["partial_view"] = True
+            return outcome
         if task["kind"] == "quick" and "record" in outcome["outputs"]:
             with pinned_tree(root, out) as files:
                 partial = quick_view(out, original, task)
@@ -681,8 +769,18 @@ def _execute(job, context, build, stack, private=None):
         "resume",
         "parametric",
         "continuous",
+        "adjoint",
     ):
         reject("evidence_invalid")
+    return seal_attempt(root, folder, a, outcome, stack)
+
+
+def seal_attempt(root, folder, a, outcome, stack):
+    from tm1.applications.optimization.study_view import optimization_view, quick_view
+    from .history_store import _ensure_local_subtree
+
+    original, task, ref = a["original"], a["task"], a["parent"]
+    out = folder / "out"
     _ensure_local_subtree(root, out)
     manifest = stack.enter_context(pinned_tree(root, out))
     if original["kind"] == "quick":
@@ -690,11 +788,8 @@ def _execute(job, context, build, stack, private=None):
         fmt = "quick_design_record_v1"
     else:
         view = optimization_view(out, original, outcome["state"])
-        fmt = (
-            "optimization_parametric_v1"
-            if original["kind"] == "parametric"
-            else "optimization_v1"
-        )
+        fmt = {"parametric": "optimization_parametric_v1", "continuous": "optimization_v1",
+               "adjoint": ADJOINT_REPORT_FORMAT}[original["kind"]]
     for role, path in outcome["outputs"].items():
         if (
             role not in ("input", "record", "report", "fine_check")
@@ -709,7 +804,7 @@ def _execute(job, context, build, stack, private=None):
         parent=ref,
         input_sha256=a["input_sha256"],
         conditions=view["conditions"],
-        cpu_limit=job["cpu_limit"],
+        cpu_limit=a["cpu_limit"],
         checked=True,
         artifacts=[
             {

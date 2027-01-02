@@ -209,7 +209,9 @@ def test_real_quick(tmp_path):
     with desktop_worker(tmp_path, f"{uuid4()}-1") as (client, _):
         hello = client.call("protocol.hello", HELLO)
         assert "study.caps" in hello["operations"]
-        assert call(client, "caps")["features"]["quick"]["enabled"]
+        caps = call(client, "caps")
+        assert caps["features"]["quick"]["enabled"]
+        assert not caps["adjoint"]["enabled"] and not caps["adjoint"]["readonly_design"]
         seed = wait(client, submit(client, dict(kind="seed", base=base())))["result"][
             "value"
         ]
@@ -1158,8 +1160,13 @@ def test_hx_locked_phase_publication(tmp_path):
         assert opened["smoothness"] == task["smoothness"] and opened["proposal_policy"] == "gradient_feasible_v1"
         assert detail["physics_label"] == opened["physics_label"] and detail["smoothness_checks"]["L"]["feasible"]
         pick = detail["choices"][0]["pick"]
+        ticket = call(client, "open_design", pick=pick)
+        assert not list(tmp_path.rglob("locked.json"))
+        assert call(client, "cached_quality", pick=pick, config_sha256=ticket["config_sha256"],
+                    study_token=ticket["study_token"], expected_result_id=ticket["result_id"])["quality"] is None
         load = dict(kind="load", pick=pick, base=task["base"])
         locked = wait(client, submit(client, load))["result"]["value"]
+        assert locked["study_token"] != ticket["study_token"]
         assert locked["geometry_only"] and locked["mode"] == "locked"
         params = dict(study_token=locked["study_token"], pick=pick,
                       config_sha256=locked["source"]["config_sha256"], phase="S", detail="low")

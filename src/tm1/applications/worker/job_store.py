@@ -155,6 +155,14 @@ class Job:
         reclaim = self.directory / 'reclaim.json'
         snap = dict(self.values, last_seq=len(self.log), latest=dict(self.latest),
                     reclaim=read_json(reclaim) if reclaim.exists() else None)
+        if self.record['args'].get('adjoint_study'):
+            update = self.latest.get('update', {}).get('data', {})
+            if self.state in TERMINAL or snap['cancel_requested']:
+                snap['supported_actions'] = []
+            elif snap['pause_requested']:
+                snap['supported_actions'] = ['cancel']
+            else:
+                snap['supported_actions'] = update.get('supported_actions', snap['supported_actions'])
         if self.runtime:
             runtime = dict(self.runtime)
             if self.state in TERMINAL:
@@ -177,7 +185,8 @@ class Job:
                 outcome = read_json(path)
             except FileNotFoundError:
                 if self.values['started_utc'] is not None:
-                    outcome = failed('failed', 'worker.child_crashed', 'The job child ended without a terminal record')
+                    state = 'interrupted' if self.record['args'].get('adjoint_study') else 'failed'
+                    outcome = failed(state, 'worker.child_crashed', 'The job child ended without a terminal record')
                 else:
                     outcome = failed('interrupted', 'worker.child_not_started', 'The job child did not start its route')
             except OSError as exc:
