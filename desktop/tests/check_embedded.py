@@ -73,7 +73,7 @@ for stage, expected_abi in extensions._VERSIONS.items():
     if stage == 'geometry':
         assert callable(getattr(loaded.module, 'lattice_surface', None))
     if stage == 'solver':
-        assert callable(getattr(loaded.module, 'adjoint_v1', None))
+        assert callable(getattr(loaded.module, 'adjoint_v2', None))
     sidecar = json.loads((native_dir / meta_name).read_text(encoding='utf-8'))
     assert set(sidecar.keys()) == sidecar_keys, (stage, sidecar.keys())
     assert sidecar['component'] == stage and sidecar['platform'] == 'windows-x64'
@@ -85,6 +85,7 @@ for stage, expected_abi in extensions._VERSIONS.items():
 extensions.require_phase_capability()
 extensions.require_desktop_hx_capability()
 adjoint_abi = extensions.require_adjoint_capability()
+assert adjoint_abi == 2
 mcp_ws = root.parent / 'mcp-embedded-smoke'
 mcp_ws.mkdir(parents=True, exist_ok=True)
 mcp_req = '\n'.join([

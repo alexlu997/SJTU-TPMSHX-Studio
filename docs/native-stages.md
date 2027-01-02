@@ -7,7 +7,7 @@ All four native extensions are built with CMake + nanobind 3.1.0 via `engineerin
 ```toml
 _tm1_geometry = { INTERFACE_VERSION = 5, PHASE_INTERFACE_VERSION = 3 }
 _tm1_preparation = { INTERFACE_VERSION = 5, A1_INTERFACE_VERSION = 1 }
-_tm1_solver = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1, ADJOINT_INTERFACE_VERSION = 1 }
+_tm1_solver = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1, ADJOINT_INTERFACE_VERSION = 2 }
 _tm1_result = { INTERFACE_VERSION = 3, A1_INTERFACE_VERSION = 1 }
 ```
 
@@ -40,24 +40,47 @@ See [the numerical contract](numerical-contracts.md#route-2-continuous-core-cert
 for the projection and incidence tests. A geometry build with an older
 phase interface cannot issue these certificates.
 
-## Steady discrete adjoint interface 1
+## Steady discrete adjoint interface 2
 
-Use `tm1.solvers.adjoint.prepare_adjoint(config)` for a dual water or air case.
+Use `tm1.solvers.adjoint.prepare_adjoint(config)` for two active fluid sides.
+Call `adjoint_capabilities()` to check the selected solver. It reports
+`air`, `water`, `sco2`, and `co2`. The Python query returns empty feature
+sets and a reason if the solver is missing or incompatible.
+`require_adjoint_capability()` rejects an older adjoint interface.
 The wrapper packs the full saved case and applies private primal tolerances.
 Call `case.solve(objectives, options=..., cancel=...)` or use the native entry
-`adjoint_v1(prepared, controls, objectives, options, cancel=None)`.
+`adjoint_v2(prepared, controls, objectives, options, cancel=None)`.
 The native solver retains the staggered faces. It checks the final residual
 before it solves the coupled transpose. Only `status == "ok"` permits use of
-the gradients. The default budget permits 14,000 flow unknowns per side.
-Controlled benchmarks can use 27,000 subject to the memory limit.
+the gradients of a full solve. A values-only call returns no gradients.
+
+Air and water use `integral_cp_T`. Each CO₂ side uses `eos_h_TP` with exact
+HEOS properties at the final state. For these pairs, use full ports and
+separate side porosities. The CO₂ flow properties use local pressure in 2D
+and inlet pressure in 3D. Heat transfer uses inlet pressure. Enthalpy uses
+local absolute pressure. The 3D local pressure transport option returns
+`unsupported_mode`. Use second-order momentum in 2D and first- or
+second-order momentum in 3D.
+
+The default `auto` backend and `schur` use the coupled Schur complement
+with FGMRES. Select `lu` for a direct comparison up to 6,000 unknowns.
+The default thermal preconditioner is `frozen`. A true-enthalpy case can
+use `continuity_shift` to remove the continuity contribution from the
+thermal preconditioner. The full transpose sets the residual for each
+objective. Check `meta.preconditioner_used` and `diagnostics.preconditioner_switches`.
+Use `AdjointCancel.cancel()` to request cancellation.
+
+The default limits are `max_cells=3456`, `max_flow_dof_per_side=14000`,
+and `max_total_dof=38000`. Each air or CO₂ side adds one pressure
+reference. The plane adds two mean rows. Controlled benchmarks can use
+27,000 cells and 27,000 flow unknowns per side subject to the memory limit.
 
 Select one to eight objectives. Use `Q_adv_A`, `Q_adv_B`, `dP_A`, `dP_B`,
 `T_out_A`, `T_out_B`, or `exchange_A_to_solid`. For a weighted sum, give
 `id`, `weights`, and `unit`. The signed duties use the main boundary powers
 in W/m for the coarse plane and W for a volume. The exchange uses the
 volume integral of A-side heat transfer to the solid. Pressure uses Pa.
-Temperature uses K. The interface excludes Richardson extrapolation and
-the true-enthalpy solver.
+Temperature uses K. The interface excludes Richardson extrapolation.
 
 Each gradient is an owned C-order binary64 array in physical axis order.
 The inputs are `K` (m²), `cF` (1/m), `eps_A/B` (1), `A0_A/B` (1/m),
@@ -76,7 +99,9 @@ Pass all ten fields through `surrogate_fields` for a research design.
 The native result records its source. A research call cannot produce an
 official forward result. Use the private perturbation method only for tests.
 Check `diagnostics` for replay defects, true linear residuals, factor fill,
-memory, and active branches. The raw fingerprint includes roundoff signs.
+memory, and active branches. True-enthalpy solves also report the minimum
+and maximum cell temperature (K) and absolute pressure (Pa) for each side.
+The raw fingerprint includes roundoff signs.
 The active fingerprint ignores fluxes below the relative roundoff threshold
 of 1e-13 and slopes with only roundoff variation. Both use the same Jacobian.
 

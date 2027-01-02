@@ -198,8 +198,8 @@ for stage, path_str in paths.items():
         raise ValueError(f'Missing or dirty staged sidecar for {stage}')
     if stage == 'geometry' and not callable(getattr(loaded.module, 'lattice_surface', None)):
         raise ValueError('Missing lattice_surface')
-    if stage == 'solver' and not callable(getattr(loaded.module, 'adjoint_v1', None)):
-        raise ValueError('Missing adjoint_v1')
+    if stage == 'solver' and not callable(getattr(loaded.module, 'adjoint_v2', None)):
+        raise ValueError('Missing adjoint_v2')
     actual[stage] = loaded.module.INTERFACE_VERSION
 extensions.require_phase_capability(paths['geometry'])
 extensions.require_desktop_hx_capability(
@@ -207,7 +207,8 @@ extensions.require_desktop_hx_capability(
     solver_path=paths['solver'],
     result_path=paths['result'],
 )
-extensions.require_adjoint_capability(paths['solver'])
+if extensions.require_adjoint_capability(paths['solver']) != 2:
+    raise ValueError('Expected adjoint interface 2')
 print(json.dumps(actual))
 '''
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith('TPMSHX_')}

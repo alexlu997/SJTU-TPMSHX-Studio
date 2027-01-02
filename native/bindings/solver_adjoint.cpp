@@ -40,7 +40,8 @@ void read_options(ad::Options &o, nb::dict options, nb::list objectives, bool pl
     if (options.contains("preconditioner"))
         validate(nb::try_cast(options["preconditioner"], o.preconditioner, false) && o.valid_preconditioner(),
                  "invalid adjoint preconditioner");
-    validate(o.backend == "auto" || o.backend == "fgmres" || o.backend == "lu", "invalid adjoint backend");
+    validate(o.backend == "auto" || o.backend == "schur" || o.backend == "fgmres" || o.backend == "lu",
+             "invalid adjoint backend");
     validate(o.branch_policy == "one_sided" || o.branch_policy == "reject", "invalid branch policy");
     validate(o.replay_tol > 0. && o.replay_tol <= 1.e-10 && o.rtol > 0. && o.rtol <= 1.e-10 && o.max_steps >= 1 &&
                  o.max_steps <= 2000,
@@ -129,7 +130,6 @@ nb::dict call(nb::dict prepared, nb::dict controls, nb::list objectives, nb::dic
     const auto settings = identity(nb::make_tuple(controls, objectives, options));
     const auto primal = identity(nb::make_tuple(prepared, controls));
     ad::Output result;
-    size_t variables = 0;
     try {
         if (cancel && cancel->flag.load()) {
             result.status = "cancelled";
@@ -155,8 +155,6 @@ nb::dict call(nb::dict prepared, nb::dict controls, nb::list objectives, nb::dic
                     o.plane_sf[j] = {drag.scale_forchheimer};
             }
             nb::gil_scoped_release release;
-            variables = o.check_budget(data.grid, {data.sides[0].outlet_geometry, data.sides[1].outlet_geometry},
-                                       {data.sides[0].fluid == Fluid::air, data.sides[1].fluid == Fluid::air});
             result = ad::solve(data, c, o);
         } else {
             VolumeInputHolder holder(prepared, controls);
@@ -166,8 +164,6 @@ nb::dict call(nb::dict prepared, nb::dict controls, nb::list objectives, nb::dic
             Full3DControl c{};
             stage.adjoint_input(data, c);
             nb::gil_scoped_release release;
-            variables = o.check_budget(data.geometry.grid, {data.a.outlet_opening, data.b.outlet_opening},
-                                       {data.a.fluid == Fluid::air, data.b.fluid == Fluid::air});
             result = ad::solve(data, c, o);
         }
     } catch (const ad::Failure &e) {
@@ -184,13 +180,9 @@ nb::dict call(nb::dict prepared, nb::dict controls, nb::list objectives, nb::dic
     }
     result.prepare_for_export(o.values_only);
     result.meta["preconditioner"] = o.preconditioner;
-    if (variables && result.diagnostics.count("dof_B")) {
-        result.diagnostics["max_flow_dof_per_side"] = o.max_flow_dof_per_side;
-        result.diagnostics["variables"] = static_cast<double>(variables);
-    }
     nb::dict answer, gradients, units;
     const auto extent = nb::tuple(nb::cast(shape));
-    answer["abi"] = 1;
+    answer["abi"] = 2;
     answer["status"] = result.status;
     answer["reason"] = result.reason;
     answer["shape"] = extent;
@@ -221,7 +213,7 @@ void bind_adjoint(nb::module_ &module) {
     nb::class_<Cancel>(module, "AdjointCancel").def(nb::init<>()).def("cancel", [](Cancel &token) {
         token.flag.store(true, std::memory_order_relaxed);
     });
-    module.def("adjoint_v1", &call, "prepared"_a, "controls"_a, "objectives"_a, "options"_a,
+    module.def("adjoint_v2", &call, "prepared"_a, "controls"_a, "objectives"_a, "options"_a,
                "cancel"_a.none() = nb::none());
 }
 } // namespace tpmshx::bindings

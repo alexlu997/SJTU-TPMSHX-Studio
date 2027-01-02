@@ -74,7 +74,7 @@ struct Options {
                 throw Failure{"resource_limit", "flow DOF limit"};
             total += flow;
         }
-        // The benchmark retains the ABI 1 cell and per-side limits.
+        // Controlled benchmarks use the separate cell and per-side limits.
         if (!benchmark && total > std::min(total_dof_limit, normal_total_dof))
             throw Failure{"resource_limit", "total DOF limit"};
         return total;
@@ -82,9 +82,6 @@ struct Options {
     void poll() const {
         if (cancel && cancel->load(std::memory_order_relaxed))
             throw Failure{"cancelled", "cancel requested"};
-        // ABI 1 must not solve with the frozen block for a different request.
-        if (preconditioner != "frozen")
-            throw Failure{"unsupported_mode", "ABI 1 supports only the frozen preconditioner"};
     }
 };
 struct Output {

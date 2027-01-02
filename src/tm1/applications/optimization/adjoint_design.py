@@ -161,7 +161,7 @@ def _check_resources(config, spec, prepared):
     cells = int(np.prod(shape))
     common = cells + sum(cells - cells // n for n in shape)
     flow = [
-        common + int(np.count_nonzero(side["outlet_opening"] > 0)) + (fluid.type == "air")
+        common + int(np.count_nonzero(side["outlet_opening"] > 0)) + (fluid.type in ("air", "sco2", "co2"))
         for side, fluid in zip(prepared["sides"], (config.fluid_A, config.fluid_B), strict=True)
     ]
     study_protocol.validate_adjoint_resources(spec, shape, flow, 3 * cells + sum(flow))

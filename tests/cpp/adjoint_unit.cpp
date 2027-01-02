@@ -153,9 +153,8 @@ void contract() {
     options.preconditioner = "shift";
     check(!options.valid_preconditioner(), "unknown preconditioner");
     options.preconditioner = "continuity_shift";
-    check(options.valid_preconditioner(), "reserved preconditioner");
-    const auto pending = solve(fixture.data, Full3DControl{}, options);
-    check(pending.status == "unsupported_mode" && pending.gradients.empty(), "no implicit substitution");
+    check(options.valid_preconditioner(), "continuity shift");
+    options.poll();
     options.preconditioner = "frozen";
 
     const std::array<View, 2> exits{view(fixture.opening_a), view(fixture.opening_b)};

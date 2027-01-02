@@ -184,7 +184,7 @@ def verify(case, base, key, where, direction, shift, names=NAMES):
 
 def solve_checked(case):
     base = case.solve(OBJECTIVES, options={'return_fields': True})
-    assert base['abi'] == 1 and base['status'] == 'ok', (base['reason'], base['diagnostics'])
+    assert base['abi'] == 2 and base['status'] == 'ok', (base['reason'], base['diagnostics'])
     diag = base['diagnostics']
     assert diag['replay_defect'] <= 1e-10 and diag['linear_residual'] <= 1e-10
     assert diag['backsolves'] > len(NAMES) and diag['lu_peak_bytes'] > 0
@@ -264,23 +264,36 @@ def test_adjoint_capabilities(monkeypatch):
     module = solver_module()
     caps = adjoint_capabilities()
     assert caps == extensions.adjoint_capabilities(os.getenv('TPMSHX_NATIVE_SOLVER_EXTENSION'))
-    assert caps['interface_version'] == module.ADJOINT_INTERFACE_VERSION == 1
-    assert caps['dimensions'] == (2, 3) and caps['fluids'] == FLUIDS
-    assert caps['energy_models'] == ('integral_cp_T',) and caps['preconditioners'] == ('frozen',)
+    assert caps['interface_version'] == module.ADJOINT_INTERFACE_VERSION == 2
+    assert callable(module.adjoint_v2)
+    assert caps['dimensions'] == (2, 3) and caps['fluids'] == (*FLUIDS, 'sco2', 'co2')
+    assert caps['energy_models'] == ('integral_cp_T', 'eos_h_TP')
+    assert caps['preconditioners'] == ('frozen', 'continuity_shift')
     assert caps['objectives'] == METRICS and caps['supports_cancel'] is True
-    assert caps['limits'] == dict(cell_limit=3456, flow_dof_limit=14000, total_dof_limit=38000,
+    assert caps['limits'] == dict(max_cells=3456, max_flow_dof_per_side=14000, max_total_dof=38000,
                                  memory_bytes=2 << 30)
-    caps['limits']['cell_limit'] = 0
-    assert adjoint_capabilities()['limits']['cell_limit'] == 3456
-    if hasattr(module, 'adjoint_capabilities'):
-        native = module.adjoint_capabilities()
-        assert native == adjoint_capabilities()
-        for version in (2, True):
-            monkeypatch.setattr(module, 'adjoint_capabilities', lambda: dict(native, interface_version=version))
-            with pytest.raises(RuntimeError, match='interface'):
-                adjoint_capabilities()
-        monkeypatch.delattr(module, 'adjoint_capabilities')
-        assert adjoint_capabilities() == native
+    caps['limits']['max_cells'] = 0
+    native = module.adjoint_capabilities()
+    assert native == adjoint_capabilities() and native['limits']['max_cells'] == 3456
+    for version in (1, True, 2.0):
+        monkeypatch.setattr(module, 'adjoint_capabilities', lambda: dict(native, interface_version=version))
+        with pytest.raises(RuntimeError, match='interface'):
+            extensions.require_adjoint_capability()
+        assert not adjoint_capabilities()['fluids']
+
+
+@pytest.mark.parametrize('missing', ['adjoint_capabilities', 'adjoint_v2', 'AdjointCancel', 'ADJOINT_INTERFACE_VERSION'])
+def test_incompatible_solver_disables_adjoint(monkeypatch, missing, tmp_path):
+    module = solver_module()
+    if missing == 'ADJOINT_INTERFACE_VERSION':
+        monkeypatch.setattr(module, missing, 1)
+    else:
+        monkeypatch.delattr(module, missing)
+    with pytest.raises(RuntimeError, match='ADJOINT_INTERFACE_VERSION=.*expected 2'):
+        prepare_adjoint(cfg())
+    for caps in (adjoint_capabilities(), extensions.adjoint_capabilities(tmp_path / 'missing.pyd')):
+        assert caps['interface_version'] is None and caps['reason']
+        assert not caps['fluids'] and not caps['objectives'] and not caps['supports_cancel']
 
 
 @pytest.mark.parametrize('dim', (2, 3))
@@ -293,7 +306,7 @@ def test_preconditioner_and_fingerprints(dim):
     assert r['status'] == 'ok' and r['meta']['preconditioner'] == 'frozen'
     assert r['has_partial_gradient'] is False
     default = case.solve(['Q_adv_A'])
-    raw = solver_module().adjoint_v1(case.prepared, case.controls, [dict(id='Q_adv_A', weights={'Q_adv_A': 1.})], {})
+    raw = solver_module().adjoint_v2(case.prepared, case.controls, [dict(id='Q_adv_A', weights={'Q_adv_A': 1.})], {})
     assert default['settings_sha256'] == raw['settings_sha256']
     assert default['primal_id'] == raw['primal_id'] == r['primal_id']
     assert r['values'] == default['values']
@@ -312,22 +325,18 @@ def test_preconditioner_and_fingerprints(dim):
         with pytest.raises(ValueError, match='unknown adjoint option'):
             case.solve(options={key: 100000})
     shifted = prepare_adjoint(c, preconditioner='continuity_shift')
-    if hasattr(solver_module(), 'adjoint_capabilities'):
-        d = r['diagnostics']
-        assert d['max_flow_dof_per_side'] == max(d['dof_A'], d['dof_B'])
-        assert d['variables'] == d['dof_A'] + d['dof_B'] + 3 * np.prod(r['shape']) + (2 if dim == 2 else 0)
-        for result in (shifted.solve(), case.solve(options={'preconditioner': 'continuity_shift'})):
-            assert result['status'] == 'unsupported_mode' and 'preconditioner' in result['reason']
-            assert not result['gradients'] and not result['partial_u_in'] and not result['partial_reference']
-            assert result['has_partial_gradient'] is False
-    else:
-        with pytest.raises(ValueError, match='continuity_shift'):
-            shifted.solve()
+    d = r['diagnostics']
+    assert d['max_flow_dof_per_side'] == max(d['dof_A'], d['dof_B'])
+    assert d['variables'] == d['dof_A'] + d['dof_B'] + 3 * np.prod(r['shape']) + (2 if dim == 2 else 0)
+    for result in (shifted.solve(), case.solve(options={'preconditioner': 'continuity_shift'})):
+        assert result['status'] == 'unsupported_mode' and 'preconditioner' in result['reason']
+        assert not result['gradients'] and not result['partial_u_in'] and not result['partial_reference']
+        assert result['has_partial_gradient'] is False
 
 
 @pytest.mark.parametrize('dim', (2, 3))
 @pytest.mark.parametrize('fluids', [('sco2', 'sco2'), ('co2', 'water'), ('air', 'co2')])
-def test_true_h_controls_and_abi_1_rejection(dim, fluids):
+def test_true_h_controls(dim, fluids):
     c = cfg(dim, *fluids)
     c = replace(c, solver=replace(c.solver, outer_tol_K=1e-4, mom_tol=1e-5, mass_local_tol=2e-6,
                                  mass_global_tol=3e-6, enthalpy_temperature_tol_K=4e-7,
@@ -344,14 +353,172 @@ def test_true_h_controls_and_abi_1_rejection(dim, fluids):
               ('energy_coupled_tolerance', 'energy_equation_tolerance'))
     assert [case.controls[key] for key in energy] == [tol, tol]
     assert [original.controls[key] for key in energy] == [5e-8, 6e-8]
-    result = case.solve()
-    assert result['status'] == 'unsupported_mode' and result['reason']
-    assert not result['gradients'] and not result['partial_u_in'] and not result['partial_reference']
+
+
+def real_config(dim, a, b, pressure, mass, temperatures, *, speed=.3, grid=None):
+    c = cfg(dim, a, b, layout='XY' if dim == 2 else 'XYZ', top='Diamond' if pressure == 5e6 else 'Gyroid')
+    nx, ny, nz = grid or ((8, 6, 1) if dim == 2 else (6, 4, 3))
+    solver = replace(c.solver, Nx=nx, Ny=ny, Nz=nz, max_outer_ltne=120,
+                     mom_tol=1e-12, mass_local_tol=1e-12, mass_global_tol=1e-12, outer_tol_K=1e-12,
+                     enthalpy_temperature_tol_K=1e-10, ltne_enthalpy_coupled_energy_tol=1e-10,
+                     ltne_enthalpy_equation_energy_tol=1e-10)
+    fluids = {}
+    for label, side, temp in zip('AB', (c.fluid_A, c.fluid_B), temperatures, strict=True):
+        if side.type in ('sco2', 'co2'):
+            side = replace(side, P_in_Pa=pressure, u_mps=speed if label == 'A' else .3)
+        elif side.type == 'air' and label == 'A':
+            side = replace(side, P_in_Pa=6e5)
+        fluids['fluid_' + label] = replace(side, T_in_K=temp)
+    c = replace(c, solver=solver, **fluids)
+    if mass == 'UU':
+        return c
+    caps = prepare_inlet_mass_capacities(c)
+    return replace(c, **{
+        'fluid_' + label: replace(side, mass_flow_kg_s=side.u_mps * caps[label])
+        for label, side, kind in zip('AB', (c.fluid_A, c.fluid_B), mass, strict=True) if kind == 'm'
+    })
+
+
+def check_real_solution(r):
+    assert r['abi'] == 2 and r['status'] == 'ok', (r['status'], r['reason'], r['diagnostics'])
+    d = r['diagnostics']
+    assert d['replay_defect'] <= 1e-10 and d['linear_residual'] <= 1e-10
+    assert d['energy_balance'] <= 1e-8 and d['energy_exchange_balance_A'] <= 1e-8
+    values = r['values']
+    qa = values['Q_adv_A']
+    assert qa > 0 and abs(qa + values['Q_adv_B']) <= 1e-8 * max(1., qa)
+    assert abs(qa - values['exchange_A_to_solid']) <= 1e-8 * max(1., qa)
+    assert not r['has_partial_gradient']
+    for name in METRICS:
+        assert d['linear_' + name] <= 1e-10 and d['iterations_' + name] <= 80
+        assert set(r['gradients'][name]) == {*FIELDS, 'd_scale_F_A', 'd_scale_F_B', 'd_scale_K_A', 'd_scale_K_B'}
+
+
+def gradient_difference(r, reference):
+    def difference(x, y):
+        norm = np.linalg.norm(y)
+        return np.linalg.norm(np.subtract(x, y)) / norm if norm else np.linalg.norm(x)
+
+    errors = []
+    for name in METRICS:
+        for field, expected in reference['gradients'][name].items():
+            errors.append(difference(r['gradients'][name][field], expected))
+        errors.append(difference(r['partial_u_in'][name], reference['partial_u_in'][name]))
+        actual = r['partial_reference'][name]
+        expected = reference['partial_reference'][name]
+        assert actual.keys() == expected.keys()
+        errors.append(difference([actual[k] for k in expected], list(expected.values())))
+    assert np.max(errors) <= 1e-6
+    return max(errors)
+
+
+@pytest.mark.parametrize('dim', [2, 3])
+@pytest.mark.parametrize('a,b,pressure,mass,temperatures', [
+    ('sco2', 'water', 8e6, 'mm', (328., 314.)),
+    ('water', 'sco2', 8e6, 'Um', (328., 314.)),
+    ('sco2', 'sco2', 8e6, 'UU', (310., 305.)),
+    ('sco2', 'air', 8e6, 'Um', (328., 314.)),
+    ('air', 'sco2', 8e6, 'mU', (328., 314.)),
+    ('co2', 'water', 8e6, 'mU', (328., 314.)),
+    ('water', 'co2', 8e6, 'Um', (328., 314.)),
+    ('co2', 'water', 5e6, 'UU', (300., 295.)),
+    ('water', 'co2', 5e6, 'mm', (300., 295.)),
+])
+def test_true_h_coupled_directions(dim, a, b, pressure, mass, temperatures, evidence):
+    c = real_config(dim, a, b, pressure, mass, temperatures)
+    case = prepare_adjoint(c, primal_tol=None, second_order_upwind=dim == 2 or a == b)
+    assert case.controls['fixed_mass'] == tuple(mode == 'm' for mode in mass)
+    r = case.solve(OBJECTIVES, options={'backend': 'schur', 'return_fields': True})
+    lu = case.solve(options={'backend': 'lu'})
+    for result in (r, lu):
+        check_real_solution(result)
+    d = r['diagnostics']
+    assert d['fill_thermal'] > 0 and lu['diagnostics']['fill_full'] > 0
+    assert all(r['values'][name] == lu['values'][name] for name in METRICS)
+    error = gradient_difference(r, lu)
+    assert r['shape'] == ((8, 6) if dim == 2 else (6, 4, 3))
+    cells = np.prod(r['shape'])
+    internal = sum(cells - cells // width for width in r['shape'])
+    for axis, (label, fluid) in enumerate(zip('AB', (a, b), strict=True)):
+        assert d['dof_' + label] == cells + internal + cells // r['shape'][axis] + (fluid != 'water')
+        relation = 'eos_h_TP' if fluid in ('sco2', 'co2') else 'integral_cp_T'
+        assert r['meta']['energy_relation_' + label] == relation and d['exact_final_' + label]
+        assert 0 < d['temperature_min_K_' + label] <= d['temperature_max_K_' + label]
+        assert 0 < d['pressure_min_Pa_' + label] <= d['pressure_max_Pa_' + label]
+        assert d['replay_metric_' + label] <= 1e-10
+    assert d['variables'] == d['dof_A'] + d['dof_B'] + 3 * cells + (2 if dim == 2 else 0)
+    assert d['max_flow_dof_per_side'] == max(d['dof_A'], d['dof_B'])
+    # The official volume uses first-order momentum. The adjoint also tests second-order momentum.
+    if dim == 2 or not d['sou']:
+        _, _, report = compute(c, control=control())
+        for name in METRICS[:6]:
+            assert r['values'][name] == pytest.approx(report.metrics[name.replace('_adv', '')].value, rel=1e-6)
+
+    rng = np.random.default_rng(989)
+    fields = ('K', 'A0_A', 'eps_A', 'eps_B', 'Dh_A', 'k_ss', 'L', 'cF', 'A0_B', 'Dh_B')
+    # Resolve small changes in the plane outlet temperature. Volume faces need smaller steps.
+    steps = (2e-5, 1e-5) if dim == 2 else (3e-6, 1.5e-6)
+    sweeps = []
+    for _ in range(3):
+        direction = {k: r['fields'][k] * rng.uniform(.1, .4, r['shape']) for k in fields}
+        ad, fd, same, raw, replay = scan(case, r, direction, (0., 0.), steps)
+        assert all(same), (d['active_fingerprint'], same)
+        errors = np.abs(fd[:, :len(METRICS)] / ad[:len(METRICS)] - 1)
+        assert np.max(errors) <= 1e-4, (ad, fd, errors)
+        sweeps.append(dict(steps=steps, active=same, raw=raw, replay=replay, errors=errors.tolist()))
+    evidence.append(dict(index='G4', args=(dim, a, b, pressure, mass), primal_id=r['primal_id'],
+                         meta=r['meta'], diagnostics=d, lu_error=error, sweeps=sweeps))
+
+
+@pytest.mark.parametrize('hot,cold,speed', [(315., 300., .15), (308., 295., .10), (330., 305., .05)])
+def test_sco2_near_critical_preconditioners(hot, cold, speed, evidence):
+    c = real_config(3, 'sco2', 'sco2', 8e6, 'UU', (hot, cold), speed=speed, grid=(12, 8, 8))
+    case = prepare_adjoint(c, primal_tol=None)
+    results = []
+    for pc in ('frozen', 'continuity_shift'):
+        r = case.solve(options={'backend': 'schur', 'preconditioner': pc})
+        check_real_solution(r)
+        d = r['diagnostics']
+        assert r['meta']['preconditioner_used'] == pc and d['preconditioner_switches'] == 0
+        assert d['variables'] == 8098 and d['linear_residual'] <= 1e-11
+        assert all(d['linear_' + name] <= 1e-11 for name in METRICS)
+        assert all(0 < d['fill_' + block] <= 16_000_000 for block in ('A', 'B', 'thermal'))
+        assert 0 < d['lu_peak_bytes'] <= d['peak_bytes_bound'] <= 2 << 30
+        results.append(r)
+        evidence.append(dict(index='G5', args=(hot, cold, speed, pc), primal_id=r['primal_id'],
+                             meta=r['meta'], diagnostics=d))
+    frozen, shifted = results
+    assert frozen['values'] == shifted['values']
+    gradient_difference(shifted, frozen)
+    for name in METRICS:
+        assert shifted['diagnostics']['iterations_' + name] < frozen['diagnostics']['iterations_' + name]
+
+
+@pytest.mark.parametrize('b,borders', [('water', 1), ('sco2', 2)])
+def test_real_pressure_borders_before_assembly(b, borders):
+    c = real_config(3, 'sco2', b, 8e6, 'mm', (310., 305.), grid=(24, 12, 12))
+    case = prepare_adjoint(c, primal_tol=None)
+    limited = case.solve(options={'memory_bytes': 1024})
+    assert limited['status'] == 'resource_limit' and limited['reason'] == 'assembly and Krylov workspace'
+    assert limited['diagnostics']['variables'] == 37008 + borders
+    local = replace(case, controls=dict(case.controls, sco2_local_pressure_a=True)).solve()
+    assert local['status'] == 'unsupported_mode' and local['reason'] == '3D local pressure transport'
+    for result in (limited, local):
+        assert not result['values'] and not result['gradients'] and not result['has_partial_gradient']
+        assert not result['partial_u_in'] and not result['partial_reference']
+
+
+def test_true_h_rejects_incomplete_solves():
+    c = real_config(3, 'sco2', 'sco2', 8e6, 'mm', (310., 305.))
+    case = prepare_adjoint(c, primal_tol=None, preconditioner='continuity_shift')
+    for option, status in (({'max_steps': 1}, 'linear_failed'), ({'replay_tol': 1e-16}, 'primal_not_stationary')):
+        result = case.solve(options=option)
+        assert result['status'] == status and result['meta']['preconditioner'] == 'continuity_shift'
+        assert not result['gradients'] and not result['partial_u_in'] and not result['partial_reference']
+        assert not result['has_partial_gradient']
 
 
 def test_native_adjoint_cell_limit():
-    if not hasattr(solver_module(), 'adjoint_capabilities'):
-        pytest.skip('the published ABI 1 build has no joint grid budget')
     c = cfg(3)
     boundary = replace(c, solver=replace(c.solver, Nx=24, Ny=12, Nz=12))
     limited = prepare_adjoint(boundary).solve(options={'memory_bytes': 1024})
@@ -366,7 +533,7 @@ def test_native_adjoint_cell_limit():
 
 @pytest.mark.parametrize('dim', (2, 3))
 def test_exact_report_metrics_and_abi(dim):
-    assert extensions.require_adjoint_capability() == 1
+    assert extensions.require_adjoint_capability() == 2
     module = solver_module()
     assert (module.INTERFACE_VERSION, module.A1_INTERFACE_VERSION) == (3, 1)
     c = cfg(dim)
@@ -444,7 +611,6 @@ def test_fail_closed(dim):
     tied = replace(c, fluid_B=replace(c.fluid_B, T_in_K=c.fluid_A.T_in_K))
     bad = np.zeros(tuple(len(w) for w in case.prepared['widths']))
     for result, status in (
-        (adjoint(cfg(dim, 'sco2', 'water')), 'unsupported_mode'),
         (single.solve(), 'unsupported_mode'),
         (case.solve(cancel=token), 'cancelled'),
         (case.solve(options={'memory_bytes': 1024}), 'resource_limit'),

@@ -90,25 +90,9 @@ class PreparedAdjoint:
         rows = [dict(id=obj, weights={obj: 1.0}) if isinstance(obj, str) else obj for obj in objectives]
         module = _module()
         settings = dict(options or {})
-        # Keep the ABI 1 settings digest for calls with implicit defaults.
         if self.preconditioner != 'frozen':
             settings.setdefault('preconditioner', self.preconditioner)
-        if hasattr(module, 'adjoint_capabilities'):
-            return module.adjoint_v1(data, self.controls, rows, settings, cancel)
-
-        # Published ABI 1 builds only accept the implicit frozen preconditioner.
-        selected = settings.pop('preconditioner', 'frozen')
-        _check_preconditioner(selected)
-        if selected != 'frozen':
-            raise ValueError('the loaded ABI 1 solver does not support the continuity_shift preconditioner')
-        result = module.adjoint_v1(data, self.controls, rows, settings, cancel)
-        diag = result['diagnostics']
-        result['meta'] = dict(preconditioner=selected, branch_fingerprint_str=str(diag['branch_fingerprint']),
-                              active_fingerprint_str=str(diag['active_fingerprint']))
-        if result['status'] != 'ok' or data.get('values_only', False):
-            result.update(gradients={}, partial_u_in={}, partial_reference={})
-        result['has_partial_gradient'] = False
-        return result
+        return module.adjoint_v2(data, self.controls, rows, settings, cancel)
 
     def _test_perturb(self, fields, *, u_shift=(0.0, 0.0), objectives=METRICS, options=None, values_only=True):
         """Rebuild dependent quantities for FD checks. Do not create an official result."""
@@ -161,5 +145,5 @@ def prepare_adjoint(config: ComputeConfig, *, second_order_upwind: bool | None =
 
 def adjoint(config: ComputeConfig, objectives: Sequence[str | dict] = METRICS, *,
             options: dict | None = None, cancel=None, **controls) -> dict:
-    """Return the native ABI 1 result. Check status before use."""
+    """Return the native ABI 2 result. Check status before use."""
     return prepare_adjoint(config, **controls).solve(objectives, options=options, cancel=cancel)

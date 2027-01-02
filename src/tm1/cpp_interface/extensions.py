@@ -15,7 +15,7 @@ from tm1.run_control.provenance import PUBLISHED_LIBRARY_DIR
 
 _VERSIONS = {'result': 3, 'geometry': 5, 'preparation': 5, 'solver': 3}
 A1_INTERFACE_VERSION = 1
-ADJOINT_INTERFACE_VERSION = 1
+ADJOINT_INTERFACE_VERSION = 2
 ADJOINT_METRICS = ('Q_adv_A', 'Q_adv_B', 'dP_A', 'dP_B', 'T_out_A', 'T_out_B', 'exchange_A_to_solid')
 PHASE_INTERFACE_VERSION = 3
 _PHASE_REQUIRED_SYMBOLS = (
@@ -174,37 +174,38 @@ def _adjoint_solver(solver_path: str | Path | None) -> ModuleType:
     loaded = load('solver', selected)
     version = getattr(loaded.module, 'ADJOINT_INTERFACE_VERSION', None)
     if (type(version) is not int or version != ADJOINT_INTERFACE_VERSION
-            or not callable(getattr(loaded.module, 'adjoint_v1', None))
+            or not callable(getattr(loaded.module, 'adjoint_v2', None))
+            or not callable(getattr(loaded.module, 'adjoint_capabilities', None))
             or not callable(getattr(loaded.module, 'AdjointCancel', None))):
         raise RuntimeError(
-            f'native solver at {loaded.path} lacks adjoint_v1 '
+            f'native solver at {loaded.path} lacks adjoint_v2 '
             f'(ADJOINT_INTERFACE_VERSION={version!r}, expected {ADJOINT_INTERFACE_VERSION})'
         )
     return loaded.module
 
 
+def _adjoint_features(module: ModuleType) -> dict:
+    caps = module.adjoint_capabilities()
+    if (not isinstance(caps, dict) or type(caps.get('interface_version')) is not int
+            or caps['interface_version'] != ADJOINT_INTERFACE_VERSION):
+        raise RuntimeError('native adjoint capabilities disagree with the solver interface')
+    return caps
+
+
 def require_adjoint_capability(solver_path: str | Path | None = None) -> int:
     """Require the independent adjoint API in a version 3 solver."""
-    return int(_adjoint_solver(solver_path).ADJOINT_INTERFACE_VERSION)
+    _adjoint_features(_adjoint_solver(solver_path))
+    return ADJOINT_INTERFACE_VERSION
 
 
 def adjoint_capabilities(path: str | Path | None = None) -> dict:
-    """Query the selected solver. Limit older ABI 1 builds to the common feature set."""
-    module = _adjoint_solver(path)
-    if hasattr(module, 'adjoint_capabilities'):
-        caps = module.adjoint_capabilities()
-        if (not isinstance(caps, dict) or type(caps.get('interface_version')) is not int
-                or caps['interface_version'] != ADJOINT_INTERFACE_VERSION):
-            raise RuntimeError('native adjoint capabilities disagree with the solver interface')
-        return caps
-    return dict(
-        interface_version=1, dimensions=(2, 3), fluids=('air', 'water'),
-        energy_models=('integral_cp_T',), flow_pressure_modes=('inlet', 'local'),
-        df_policies=('cfd_smooth', 'experimental'), momentum_orders=('fou', 'sou'),
-        preconditioners=('frozen',), objectives=ADJOINT_METRICS,
-        limits=dict(cell_limit=3456, flow_dof_limit=14000, total_dof_limit=38000, memory_bytes=2 << 30),
-        supports_cancel=True,
-    )
+    """Report no usable features if the selected solver cannot run this interface."""
+    try:
+        return _adjoint_features(_adjoint_solver(path))
+    except (ImportError, OSError, RuntimeError) as error:
+        return dict(interface_version=None, dimensions=(), fluids=(), energy_models=(), flow_pressure_modes=(),
+                    df_policies=(), momentum_orders=(), preconditioners=(), objectives=(), limits={},
+                    supports_cancel=False, reason=str(error))
 
 
 def require_phase_capability(geometry_path: str | Path | None = None) -> int:

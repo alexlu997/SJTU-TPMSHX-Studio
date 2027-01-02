@@ -19,6 +19,7 @@ from tm1.applications.optimization.adjoint_surrogate import (
 )
 from tm1.cpp_interface import _native_df
 from tm1.data_types.compute_config import FluidConfig, PartialBCConfig, ZoneInputConfig
+from tm1.preprocess.api import prepare_inlet_mass_capacities
 from tm1.run_control.cancellation import CancelledError
 from tm1.solvers.adjoint import FIELDS, METRICS
 
@@ -216,11 +217,26 @@ def mass_case():
     )
 
 
+@pytest.fixture
+def resource_counts(monkeypatch):
+    """Record both the prepared counts and the counts from the native solve."""
+    counts = []
+    validate = adjoint_design.study_protocol.validate_adjoint_resources
+
+    def record(spec, grid, flow, total):
+        validate(spec, grid, flow, total)
+        counts.append((*flow, total))
+
+    monkeypatch.setattr(adjoint_design.study_protocol, "validate_adjoint_resources", record)
+    return counts
+
+
 @pytest.mark.parametrize("fluid", ["sco2", "co2"])
-def test_eos_design_preparation_without_native_eos_adjoint(fluid):
+def test_eos_design_preparation(fluid, resource_counts):
     s, base = mass_case()
     cfg = replace(base, fluid_A=FluidConfig(type=fluid, u_mps=.1, T_in_K=335., P_in_Pa=8e6))
     problem = DesignProblem(base_config=cfg, field_spec=s.spec)
+    assert resource_counts == [(337, 344, 969)]
     assert problem.case.controls["fixed_mass"] == (False, True)
     _, _, sampled, g = problem._geometry(problem.x0)
     np.testing.assert_array_equal(g.fields["scale_F_A"],
@@ -532,6 +548,90 @@ def assert_history(history):
     for prev, nxt in zip(history[:-1], history[1:], strict=True):
         assert prev["metrics"]["Q_adv_A"] < nxt["metrics"]["Q_adv_A"]
         assert prev["merit"] > nxt["merit"]
+
+
+def sco2_case(settings, *, fixed):
+    base = compute_config(settings, np.repeat(settings.initial_mm, np.prod(settings.shape)))
+    base = replace(base, solver=replace(base.solver, max_outer_ltne=120),
+                   fluid_A=FluidConfig(type="sco2", u_mps=.3, T_in_K=310., P_in_Pa=8e6),
+                   fluid_B=FluidConfig(type="sco2", u_mps=.3, T_in_K=305., P_in_Pa=8e6))
+    if not fixed:
+        return base
+    capacity = prepare_inlet_mass_capacities(base)
+    return replace(base, fluid_A=replace(base.fluid_A, mass_flow_kg_s=base.fluid_A.u_mps * capacity["A"]),
+                   fluid_B=replace(base.fluid_B, mass_flow_kg_s=base.fluid_B.u_mps * capacity["B"]))
+
+
+def test_sco2_54_control_direction_and_step(resource_counts):
+    settings = Settings(grid=(6, 4, 3), shape=(3, 3, 3))
+    base = sco2_case(settings, fixed=False)
+    problem = DesignProblem(settings, base_config=base)
+    assert resource_counts == [(247, 253, 716)]
+    rng = np.random.default_rng(4519)
+    x = problem.x0 + rng.uniform(-.025, .025, 54)
+    direction = rng.uniform(-1, 1, 54)
+    center = problem.evaluate(x)
+    assert resource_counts == [(247, 253, 716)] * 2
+    assert center.jacobian.shape == (3, 54)
+    assert center.diagnostics["variables"] == 716
+    assert center.diagnostics["energy_relation_A"] == center.diagnostics["energy_relation_B"] == "eos_h_TP"
+    for h in (1e-4, 3e-5):
+        plus, minus = (problem.evaluate(x + sign * h * direction, values_only=True) for sign in (1, -1))
+        for pt in (plus, minus):
+            assert pt.diagnostics["active_fingerprint_str"] == center.diagnostics["active_fingerprint_str"]
+            np.testing.assert_array_equal(pt.geometry.branches, center.geometry.branches)
+        fd = (plus.values - minus.values) / (2*h)
+        assert np.max(relative(fd, center.jacobian @ direction)) <= 1e-4
+    run = optimize_design(settings, base_config=base, steps=1)
+    assert len(run.history) == 2
+    assert_history(run.history)
+
+
+@pytest.mark.slow
+def test_sco2_m3_fixed_mass_official_recompute(tmp_path, resource_counts):
+    settings = Settings(grid=(12, 8, 8), shape=(4, 4, 4))
+    base = sco2_case(settings, fixed=True)
+    target = {"A": base.fluid_A.mass_flow_kg_s, "B": base.fluid_B.mass_flow_kg_s}
+    run = optimize_design(settings, base_config=base, steps=3)
+    assert len(resource_counts) >= 1 + len(run.history)
+    assert set(resource_counts) == {(2881, 2913, 8098)}
+    assert run.first.jacobian.shape == run.best.jacobian.shape == (3, 128)
+    assert [row["step"] for row in run.history] == [0, 1, 2, 3]
+    assert_history(run.history)
+    for row in run.history:
+        assert row["max_grad_L"] <= settings.max_grad_L and row["max_grad_t"] <= settings.max_grad_t
+        diag = row["diagnostics"]
+        assert diag["variables"] == 8098 and diag["energy_balance"] <= 1e-8
+        for label, mass in target.items():
+            assert diag["energy_relation_" + label] == "eos_h_TP"
+            assert diag["mass_flow_set_" + label] == pytest.approx(mass, rel=1e-8, abs=0)
+            assert diag["mass_in_" + label] == pytest.approx(mass, rel=1e-8, abs=0)
+    result = official_recompute(run.baseline_config, run.candidate_config, tmp_path / "official",
+                                pressure_factor=settings.pressure_factor, source_step=3,
+                                smoothness=settings.limits, points=(run.first, run.best))
+    first, last = result["baseline"], result["candidate"]
+    assert first["result_id"] != last["result_id"]
+    assert result["comparison"]["status"] == "improved"
+    assert last["metrics"]["Q_adv_A"] > first["metrics"]["Q_adv_A"]
+    assert result["comparison"]["relative"]["Q_adv_A"] >= .002
+    for label in "AB":
+        assert last["metrics"]["dP_" + label] <= first["metrics"]["dP_" + label]
+    cert = result["certification"]
+    for role, step in (("baseline", 0), ("candidate", 3)):
+        row = result[role]
+        assert row["source"] == "official" and row["source_step"] == step
+        assert row["actual_grid"] == list(settings.grid)
+        assert row["sampled_sha256"] == run.history[step]["sampled_sha256"]
+        assert row["inlet_mass_kg_s"] == pytest.approx(target, rel=1e-8, abs=0)
+        assert cert["physical"][role] == row["qualification"]["physical"]
+        assert cert["design_by_role"][role] == row["qualification"]["design"]
+        assert cert["calibration"][role] == row["calibration_evidence"]["overall"]
+        assert cert["calibration"][role]["status"] == "extrapolated"
+        assert not cert["design_by_role"][role]["eligible"]
+    assert cert["states"] == dict(recompute="passed", comparison="improved", physical="passed", design="rejected",
+                                  qc="not_run", handoff="disabled")
+    assert cert["calibration_verified"] and "calibration_transfer" in cert["design"]["reasons"]
+    assert cert["handoff_if_qc_passes"] == "research_only" and cert["watermark"] == "research_unqualified"
 
 
 def test_real_small_comparison_and_pressure_boundary():

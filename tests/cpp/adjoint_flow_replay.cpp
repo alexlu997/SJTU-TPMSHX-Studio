@@ -222,7 +222,7 @@ struct Case {
             auto &v = j ? p3.b : p3.a;
             const auto fluid = j ? second : first;
             u.fluid = v.fluid = fluid;
-            v.sco2_nusselt_multiplier = alpha;
+            v.sco2_nusselt_multiplier = j || alpha == 1. ? alpha : 1.4;
             u.direction = v.direction = j ? 3 : 0;
             v.solver_axes = j ? std::array<int, 3>{0, 1, 2} : std::array<int, 3>{1, 0, 2};
             u.inlet_pressure = v.inlet_pressure = uses_co2_eos(fluid) ? pressure : 2e6;
@@ -491,14 +491,16 @@ void refusals() {
 
 void selected_multiplier(bool plane) {
     constexpr double alpha = 2.3;
-    Case c(plane, Fluid::water, Fluid::sco2, 8e6, false, alpha);
-    // The frozen Side has no multiplier field. Supply the known forward input independently of hv.
-    c.out.diagnostics["sco2_nu_multiplier_B"] = alpha;
+    Case c(plane, Fluid::sco2, Fluid::sco2, 8e6, false, alpha);
+    check(c.out.diagnostics.at("sco2_nu_multiplier_A") == (plane ? alpha : 1.4) &&
+              c.out.diagnostics.at("sco2_nu_multiplier_B") == alpha, "captured sCO2 multipliers");
     System sys(c.s, c.options, c.out);
     assemble_flow(sys);
     verify_replay(c.options, c.out);
+    check_capture(sys, 0);
     check_capture(sys, 1);
-    check(c.out.diagnostics.at("replay_hv_B") <= 1e-10, "selected sCO2 multiplier");
+    check(c.out.diagnostics.at("replay_hv_A") <= 1e-10 && c.out.diagnostics.at("replay_hv_B") <= 1e-10,
+          "selected sCO2 multipliers");
 }
 
 void symmetry_plane() {

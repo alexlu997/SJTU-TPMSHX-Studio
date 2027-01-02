@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#ifndef TPMSHX_ADJOINT_TRUE_H_ROWS
+#error "Adjoint ABI 2 requires the true-h rows"
+#endif
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -134,6 +137,7 @@ bool cancelled(void *arg) {
 template <class Control>
 bool configure_capture(Control &c, const State &s, Options &opt, AdjointEosCapture &capture) {
     const bool real = s.sides[0].uses_true_h || s.sides[1].uses_true_h;
+    require(opt.valid_preconditioner() && (real || opt.preconditioner == "frozen"), "invalid thermal preconditioner");
     if (real) {
         capture.cancel = opt.cancel;
         c.cancel = AdjointEosCapture::cancelled;
@@ -158,10 +162,17 @@ void capture_energy(State &s, size_t j, const SidePhysics &physics, Values h, Va
     a.cp = std::move(capture.cp[j]);
     a.kf_actual = std::move(k);
     a.k = a.kf_actual;
-    if (!a.exact_final || a.h.size() != s.count() || a.cp.size() != s.count() || a.k.size() != s.count() ||
-        a.report.size() != s.count() || a.hv.size() != s.count() || !(a.pref > 0.) || !std::isfinite(a.pref))
+    if (!a.exact_final || s.t[j].size() != s.count() || a.h.size() != s.count() || a.cp.size() != s.count() ||
+        a.k.size() != s.count() || a.report.size() != s.count() || a.hv.size() != s.count() ||
+        !(a.pref > 0.) || !std::isfinite(a.pref))
         throw Failure{"primal_not_stationary", "incomplete exact energy state"};
     const std::string suffix = j ? "_B" : "_A";
+    const auto [t_min, t_max] = std::minmax_element(s.t[j].begin(), s.t[j].end());
+    const auto [p_min, p_max] = std::minmax_element(a.report.begin(), a.report.end());
+    out.diagnostics["temperature_min_K" + suffix] = *t_min;
+    out.diagnostics["temperature_max_K" + suffix] = *t_max;
+    out.diagnostics["pressure_min_Pa" + suffix] = *p_min;
+    out.diagnostics["pressure_max_Pa" + suffix] = *p_max;
     out.meta["energy_relation" + suffix] = a.energy_relation;
     out.meta["pressure_source_flow" + suffix] = a.pressure_source_flow;
     out.meta["pressure_source_nu" + suffix] = a.pressure_source_nu;
@@ -187,10 +198,6 @@ void finish(State &s, const Options &opt, Output &out, State *snapshot) {
         *snapshot = std::move(s);
         return;
     }
-    require(!s.sides[0].local_pressure_transport, "3D local pressure transport");
-#ifndef TPMSHX_ADJOINT_TRUE_H_ROWS
-    require(!s.sides[0].uses_true_h && !s.sides[1].uses_true_h, "true-h adjoint assembly pending");
-#endif
     evaluate(s, opt, out);
 }
 template <class Work> Output run(Work work) {
@@ -246,6 +253,8 @@ Output capture(Full2DProblem p, Full2DControl c, const Options &input, State *sn
             const auto &b = p.sides[j];
             a.axes = b.direction < 2 ? Index{1, 0, 2} : Index{0, 1, 2};
             init_side(s, j, b, b.inlet_geometry, b.outlet_geometry);
+            if (b.fluid == Fluid::sco2)
+                out.diagnostics[j ? "sco2_nu_multiplier_B" : "sco2_nu_multiplier_A"] = p.sco2_nu_multiplier;
             a.profile = copy(b.inlet_profile);
             a.slip_x = copy(b.outlet_u_fraction);
             a.split = j ? 1. - p.split_a : p.split_a;
@@ -382,7 +391,10 @@ Output capture(Full3DInput p, Full3DControl c, const Options &input, State *snap
             for (size_t k = 0; k < 3; ++k)
                 a.axes[k] = static_cast<size_t>(b.solver_axes[k]);
             init_side(s, j, b, b.inlet_opening, b.outlet_opening);
+            if (b.fluid == Fluid::sco2)
+                out.diagnostics[j ? "sco2_nu_multiplier_B" : "sco2_nu_multiplier_A"] = b.sco2_nusselt_multiplier;
             a.local_pressure_transport = !j && b.fluid == Fluid::sco2 && c.sco2_local_pressure_a;
+            require(snapshot || !a.local_pressure_transport, "3D local pressure transport");
             a.profile = a.opening;
             a.ratio = b.heat_transfer_geometry;
             a.dispersion = std::max(0., b.dispersion);
