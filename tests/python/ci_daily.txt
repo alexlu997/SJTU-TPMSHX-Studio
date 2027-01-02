@@ -20,6 +20,8 @@ tests/python/worker/test_report_facts.py
 tests/python/worker/test_transport.py
 tests/python/worker/test_study_fields_and_vtk.py
 tests/python/worker/test_harness_v2_study.py
+tests/python/worker/test_adjoint_contract.py
+tests/python/worker/test_adjoint_study.py
 tests/python/worker/test_queries.py::test_hello_and_queries_match_the_owners
 tests/python/worker/test_p2c_history_store.py::test_single_writer_worker_lock_blocks_second_store
 tests/python/worker/test_p2c_history_store.py::test_batch_finds_exact_visible_and_hidden_entries

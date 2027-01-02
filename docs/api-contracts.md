@@ -38,7 +38,7 @@ server returns in this session.
 |---|---|
 | Queries and control | `tm1_capabilities`, `tm1_validate_config`, `tm1_tpms_point`, `tm1_preview_grid`, `tm1_job_status`, `tm1_job_control` |
 | Simulation and design | `tm1_simulate`, `tm1_design_multi_fidelity`, `tm1_optimize_start`, `tm1_optimize_resume`, `tm1_fine_check`, `tm1_study_load_design` |
-| Geometry | `tm1_lattice_qc`, `tm1_export_ntop_bundle` |
+| Geometry and export | `tm1_lattice_qc`, `tm1_export_ntop_bundle`, `tm1_export_paraview` |
 | Optional modeling | `tm1_ntop_check`, `tm1_ntop_build`, `tm1_ntop_recover` |
 
 Supply a UUIDv4 `request_id` for each job. Retry with the same key and inputs
@@ -52,7 +52,30 @@ Poll `tm1_job_status` by `job_id` or `request_id`. For any section, pass
 `next` as `cursor` in the same session to read the next page. Use `after_seq`
 only with `section="events"` or omit `section` to get events after that
 sequence number. Do not combine `after_seq` with `cursor`. The `metrics`,
-`pareto` and `quality` sections reject `after_seq` with `invalid`.
+`pareto`, `quality`, and `trace` sections reject `after_seq` with `invalid`.
+For an adjoint study (`kind="adjoint"`), use `section="trace"` (`limit` 1–20) to
+read committed accepted surrogate steps sequentially; active cursors pin job,
+section, watermark, and prefix hash, and sealed cursors pin `output_sha256`.
+
+`tm1_optimize_start` separates `parametric`, `continuous`, and `adjoint` into
+closed schema branches. The `adjoint` branch requires `ADJOINT_INTERFACE_VERSION = 2`
+(`air`, `water`, `sco2`, `co2`; no PyTorch dependency), uses `desktop_hx_v1` 3D
+configs with explicit `field_spec` / `smoothness` / `adjoint` bounds, and enforces
+foreground limits (`3,456` cells, `14,000` flow DOF per side, `38,000` total DOF,
+`1,024` decision dimensions, `solves_bound = 4e + 2`, `max_evals <= 127`).
+Pause/cancel via `tm1_job_control` and resume only a verified `paused` parent
+revision via `tm1_optimize_resume`. Official recompute roles map index `0` to
+`baseline` and index `1` to `candidate` (`base / coarse / field`) for
+`tm1_study_load_design`, `tm1_lattice_qc`, `tm1_export_paraview`, and
+`tm1_export_ntop_bundle` (`phase_v2` only; `fine_check`, `csv_v1`, and baseline
+modeling handoff are rejected).
+
+`tm1_export_paraview` streams a single verified RectilinearGrid (`vtr`,
+compression `none` or `zlib`, up to 11 unique fields: `Ta`, `Tb`, `Ts`,
+`P_report_A`, `P_report_B`, `vmag_A`, `vmag_B`, `velocity_A`, `velocity_B`,
+`L_field_m`, `t_field_m`) from an archived `source.design` or `source.run` into
+`exports/<job_id>/result.vtr` and reports `diagnostic_only` and `limitation_zh`
+when design qualification failed.
 
 `tm1_preview_grid` returns the grid construction method in `grid_kind`.
 `nonuniform` is true if cell widths vary along at least one axis.
@@ -99,20 +122,30 @@ Use a host quota for a hard disk limit. The host can register local directories
 separately with `--allow-read-dir alias=path` and `--allow-export-dir alias=path`.
 Both lists start empty. Tools use managed IDs and never accept host paths.
 
-`--ntop-mode none` hides the modeling tools. For `local`, set `--ntop-exe`
-and `--ntop-templates`. For `remote`, set `--ntop-origin` and supply the
-credential in `TM1_NTOP_TOKEN` or the variable named by `--ntop-token-env`.
-Only the host can enable `--ntop-allow-tailscale-http`. The default approval
-mode is `deny`. To authorize a remote check, a build, a fetch or a cancellation,
-set `--ntop-approval-mode file --ntop-approval-dir DIR` to a private directory
-outside the workspace and registered directories. After review, the host
-writes `<request_id>.json` with `request_id`, `action` (`check`, `build`, `fetch`
-or `cancel`), the dry run's `approval_sha256` and ISO 8601 timestamps
-`issued_utc` and `expires_utc` (at most 300 seconds apart). Submit the same
-inputs. The single-use `check_id` expires after 300 seconds. If submission
-loses its reply, use `tm1_ntop_recover` with `action=inspect` and the original
-request ID. Inspection reads only local evidence. A fetch or cancellation
-needs fresh approval and preserves the original remote ID.
+`--ntop-mode none` hides the modeling tools (15 tools visible; 18 with `local`
+or `remote`). For `local`, set `--ntop-exe` and `--ntop-templates`. For
+`remote`, set `--ntop-origin` and supply the credential in `TM1_NTOP_TOKEN` or
+the variable named by `--ntop-token-env`. Only the host can enable
+`--ntop-allow-tailscale-http`. The default approval mode is `deny`. To authorize
+a remote check, build, fetch, cancellation, or an offline `phase_v2`
+`research_handoff` / `phase_warning` export, set
+`--ntop-approval-mode file --ntop-approval-dir DIR` to a private existing
+directory outside the workspace and registered directories (valid even with
+`--ntop-mode none` for offline research handoff). After previewing the bundle
+and reviewing all rejection reasons and geometry warnings, submit the write
+parameters with `dry_run=true` (including `research_handoff=true` and
+independent `research_acknowledgment_sha256`, plus `confirmed_warning_sha256`
+when warnings exist) to obtain `approval_sha256`. After human review, the host
+writes `<request_id>.json` with `request_id`, `action` (`check`, `build`,
+`fetch`, `cancel`, `research_handoff`, or `phase_warning`), the dry run's
+`approval_sha256`, and timezone-aware UTC ISO 8601 timestamps `issued_utc` and
+`expires_utc` (at most 300 seconds apart). Resubmit the exact inputs without
+`dry_run`. Watermarked `research_unqualified` bundles remain strictly offline:
+`tm1_ntop_check` and `tm1_ntop_build` always reject them with `handoff_disabled`.
+The single-use `check_id` expires after 300 seconds. If submission loses its
+reply, use `tm1_ntop_recover` with `action=inspect` and the original request ID.
+Inspection reads only local evidence. A fetch or cancellation needs fresh
+approval and preserves the original remote ID.
 
 ## Desktop
 
@@ -160,6 +193,14 @@ confirmation, `confirmed_warning_sha256`. A null response data value means the u
 canceled folder selection. For `publish_unknown`, check the original request and
 destination before another save. Verify the receipt and use its `reveal_token` with
 `ntop_reveal` in the same generation.
+
+For integrated four-fluid free-form discrete adjoint studies (`kind="adjoint"`,
+`ADJOINT_INTERFACE_VERSION = 2`), read-only `study.open_design` tickets,
+`study.trace` incremental paging, independent 4-layer certification
+(`recompute / comparison / physical / design / qc / handoff`), diagnostic
+ParaView `.vtr` export, and explicit offline `ResearchSave` (`research_handoff=true`
+with independent `research_acknowledgment_sha256`), see
+[06-adjoint-study.md](desktop-contracts/06-adjoint-study.md).
 
 For dual-mode one-click `.ntop` modeling (`tm1.ntop-build/1`), configure a local
 `ntopcl.exe` + templates directory or a remote HTTPS (or explicit Tailscale HTTP)

@@ -1,6 +1,6 @@
 {
   "productName": "TM1 Next",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "identifier": "org.tm1.next.poc",
   "build": { "frontendDist": "../dist" },
   "app": {

@@ -38,7 +38,7 @@ python main.py design examples/cases/design_case.json -o .cache/design
 python main.py optimize INPUT.json .cache/opt
 ```
 
-Start the MCP server from the repository root with `PYTHONPATH=src` and an absolute local workspace path outside the repository, installation, and desktop workspace trees (see [docs/api-contracts.md](api-contracts.md)):
+Start the MCP server from the repository root with `PYTHONPATH=src` and an absolute local workspace path outside the repository, installation, and desktop workspace trees (supports four-fluid simulation, free-form discrete adjoint optimization, and ParaView `.vtr` export without PyTorch; see [docs/api-contracts.md](api-contracts.md)):
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path .\src).Path
