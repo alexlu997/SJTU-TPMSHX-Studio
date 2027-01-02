@@ -21,6 +21,7 @@ pub struct Lease {
     pub request: String,
     pub job: Option<String>,
     pub cancellable: bool,
+    pub(crate) research_plan: Option<String>,
     helper: bool,
     serial: u64,
     deadline: std::sync::Arc<OnceLock<tokio::time::Instant>>,
@@ -34,6 +35,11 @@ impl Lease {
         Some(Self {
             generation,
             request: req["request_id"].as_str().filter(|s| id(s))?.to_owned(),
+            research_plan: if req["task"]["research_handoff"] == true {
+                Some(req["task"]["plan_sha256"].as_str()?.to_owned())
+            } else {
+                None
+            },
             helper: matches!(
                 req["task"]["kind"].as_str(),
                 Some("seed" | "load" | "preview")
@@ -46,6 +52,7 @@ impl Lease {
                         | "quick_verify"
                         | "parametric"
                         | "continuous"
+                        | "adjoint"
                         | "resume"
                         | "fine"
                         | "ntop_check"
@@ -61,6 +68,12 @@ impl Lease {
     }
     pub fn can_cancel(&self) -> bool {
         self.cancellable && self.publishing.get().is_none()
+    }
+    fn controls(&self, generation: u32, job: &Value) -> bool {
+        self.generation == generation
+            && self.can_cancel()
+            && job["request_id"] == self.request
+            && self.job.as_deref().is_some_and(|id| job["job_id"] == id)
     }
     fn stop_deadline(&self) -> tokio::time::Instant {
         *self
@@ -83,6 +96,8 @@ pub fn error(code: &str) -> Value {
         "stale_source" => "来源已变化，请重新选择。",
         "request_conflict" => "请求编号已用于其他操作。",
         "unsupported" => "当前计算服务不支持此操作。",
+        "research_ack_required" => "请单独确认设计资格拒绝原因及研究级实验交接限制。",
+        "handoff_disabled" => "此方案不允许直接建模或交接。",
         "path_denied" => "请选择本地普通文件夹，避开安装目录、工作区和链接。",
         "destination_exists" => "目标文件夹已存在，未覆盖。",
         "disk_full" => "磁盘空间不足。",
@@ -272,12 +287,67 @@ fn count_product(counts: &[Value], minimum: u64) -> Result<u64, &'static str> {
     })
 }
 
+// The Worker checks the training domain and the actual grid and solver limits.
+fn adjoint(task: &Value) -> Result<(), &'static str> {
+    let config = &task["base"]["config"];
+    let geometry = &config["geometry"];
+    let field = &task["field_spec"];
+    let settings = &task["adjoint"];
+    if geometry["tpms"] != task["topology"]
+        || geometry
+            .get("delta_levelset")
+            .is_some_and(|v| v.as_f64() != Some(0.0))
+        || field["symmetric_y"] != false
+        || field["spline_order"] != 1
+        || task["smoothness"]["max_grad_L"].is_null() && task["smoothness"]["max_grad_t"].is_null()
+    {
+        return Err("invalid");
+    }
+    let mut cells = 1u64;
+    let mut controls = 2;
+    for (axis, count) in [("Nx", "n_ctrl_x"), ("Ny", "n_ctrl_y"), ("Nz", "n_ctrl_z")] {
+        let n = config["solver"][axis].as_u64().ok_or("invalid")?;
+        let c = field[count].as_u64().filter(|&x| x >= 2).ok_or("invalid")?;
+        if c > 32 || c > n {
+            return Err("capacity");
+        }
+        cells = cells.saturating_mul(n);
+        controls *= c;
+    }
+    let steps = settings["steps"].as_u64().ok_or("invalid")?;
+    let evaluations = settings["max_evaluations"].as_u64().ok_or("invalid")?;
+    if cells > 3456 || controls > 1024 || steps > 20 || evaluations <= steps || evaluations > 128 {
+        return Err("capacity");
+    }
+    for (i, name) in ["L_bounds", "t_bounds"].into_iter().enumerate() {
+        let lo = field[name][0].as_f64().ok_or("invalid")?;
+        let hi = field[name][1].as_f64().ok_or("invalid")?;
+        let initial = settings["initial_mm"][i].as_f64().ok_or("invalid")?;
+        if lo <= 0.0
+            || initial <= lo
+            || initial >= hi
+            || (i == 1 && initial <= settings["min_wall_mm"].as_f64().ok_or("invalid")?)
+            || settings["filter_radius_m"][i].as_f64().ok_or("invalid")? <= 0.0
+            || settings["pressure_factor"][i].as_f64().ok_or("invalid")? < 1.0
+        {
+            return Err("invalid");
+        }
+    }
+    if settings["smooth_weight"].as_f64().ok_or("invalid")? < 0.0 {
+        return Err("invalid");
+    }
+    Ok(())
+}
+
 pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
     if !fits_json(req, 256 * 1024) {
         return Err("capacity");
     }
     if !valid(req, ty) {
         return Err("invalid");
+    }
+    if ty == "ResearchSave" {
+        return ntop_save::validate_research(req);
     }
     if matches!(ty, "NtopCheck" | "NtopBuild")
         && (req["target"]["t_shell_mm"]
@@ -298,6 +368,17 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
     if ty != "Request" {
         return Ok(());
     }
+    if req["op"] == "trace"
+        && (req.get("job").is_some() == req.get("ref").is_some()
+            || req["limit"].as_u64().is_none_or(|n| n > 64))
+    {
+        return Err("invalid");
+    }
+    if req["op"] == "open_design"
+        && (req["pick"]["grid"] == "screening" || req["pick"]["variant"] == "screening")
+    {
+        return Err("unsupported");
+    }
     let task = &req["task"];
     let kind = task["kind"].as_str().unwrap_or("");
     if matches!(kind, "export" | "ntop_check" | "ntop_build")
@@ -317,6 +398,9 @@ pub fn validate(req: &Value, ty: &str) -> Result<(), &'static str> {
                 return Err("capacity");
             }
         }
+    }
+    if kind == "adjoint" {
+        return adjoint(task);
     }
     if kind == "continuous" {
         let f = &task["field_spec"];
@@ -552,40 +636,69 @@ pub(crate) fn public(mut value: Value) -> Value {
     value
 }
 
-#[tauri::command]
-pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Reply<Value> {
-    let session = app.state::<Session>();
-    if !generation_ok(&session, generation) {
-        return Ok(fail("stale_generation"));
-    }
-    if let Err(code) = validate(&request, "Request") {
-        return Ok(fail(code));
-    }
-    let op = match request["op"].as_str() {
-        Some("caps") => "study.caps",
-        Some("open") => "study.open",
-        Some("list") => "study.list",
-        Some("status") => "study.status",
-        Some("lookup") => "study.lookup",
-        Some("detail") => "study.detail",
-        Some("control") => "study.control",
-        Some("submit") => return start(app.clone(), generation, request, None).await,
-        _ => return Ok(fail("invalid")),
+fn trace_matches(request: &Value, attempt: Option<&str>, page: &Value) -> bool {
+    let (Some(after), Some(limit), Some(watermark), Some(rows)) = (
+        request["after_seq"].as_u64(),
+        request["limit"].as_u64(),
+        page["watermark"].as_u64(),
+        page["rows"].as_array(),
+    ) else {
+        return false;
+    };
+    page["attempt_id"].as_str().is_some_and(id)
+        && attempt.is_none_or(|a| page["attempt_id"] == a)
+        && page["last_committed_seq"] == watermark
+        && watermark >= after
+        && rows.len() as u64 == limit.min(watermark - after)
+        && page["has_more"] == (watermark - after > limit)
+        && rows.iter().enumerate().all(|(offset, row)| {
+            let step = after + offset as u64;
+            row["seq"] == step + 1
+                && row["step"] == step
+                && row["source"] == "geometry_surrogate_v1"
+                && [
+                    "key",
+                    "pick",
+                    "result_id",
+                    "controls_mm",
+                    "x",
+                    "diagnostics",
+                ]
+                .iter()
+                .all(|k| row.get(k).is_none())
+        })
+}
+
+// The transport reserves control slots. Do not enter write admission or publication here.
+async fn read(session: &Session, generation: u32, request: &Value) -> Reply<Value> {
+    let Some(op) = crate::engine::study_read_method(&request["op"]) else {
+        return Ok(fail("invalid"));
     };
     let mut w = session.current(generation).await?;
-    if op == "study.control" {
-        let gate = session.sweep.recover_lock();
-        if !gate.study.as_ref().is_some_and(|lease| {
-            lease.generation == generation
-                && lease.can_cancel()
-                && request["job"]["request_id"] == lease.request
-                && request["job"]["job_id"].as_str() == lease.job.as_deref()
-        }) {
-            return Ok(fail("busy"));
-        }
+    let attempt = if op == "study.trace" {
+        request["ref"]["attempt_id"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| w.study_attempt(&request["job"]))
+    } else {
+        None
+    };
+    let reply = rpc(&mut w, op, request).await;
+    if !generation_ok(session, generation) {
+        return Ok(fail("stale_generation"));
     }
-    let mut result = rpc(&mut w, op, &request).await?;
-    if op == "study.caps" && result["ok"] == true {
+    let mut result = reply?;
+    if result["ok"] != true {
+        return Ok(result);
+    }
+    let data = &result["data"];
+    if op == "study.trace" && !trace_matches(request, attempt.as_deref(), data)
+        || op == "study.open_design"
+            && (validate(data, "DesignTicket").is_err() || data["pick"] != request["pick"])
+    {
+        return Ok(fail("stale_source"));
+    }
+    if op == "study.caps" {
         if !w.supports_ntop() {
             if let Some(caps) = result["data"].as_object_mut() {
                 caps.remove("ntop_build_v1");
@@ -608,19 +721,46 @@ pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Re
             result["data"]["owner"] = json!(owner);
         }
     }
+    Ok(public(result))
+}
+
+#[tauri::command]
+pub async fn study(app: tauri::AppHandle, generation: u32, request: Value) -> Reply<Value> {
+    let session = app.state::<Session>();
+    if !generation_ok(&session, generation) {
+        return Ok(fail("stale_generation"));
+    }
+    if let Err(code) = validate(&request, "Request") {
+        return Ok(fail(code));
+    }
+    let op = match request["op"].as_str() {
+        Some("status") => "study.status",
+        Some("lookup") => "study.lookup",
+        Some("control") => "study.control",
+        Some("submit") => return start(app.clone(), generation, request, None).await,
+        _ => return read(&session, generation, &request).await,
+    };
+    let mut w = session.current(generation).await?;
+    if op == "study.control" {
+        let gate = session.sweep.recover_lock();
+        if !gate
+            .study
+            .as_ref()
+            .is_some_and(|lease| lease.controls(generation, &request["job"]))
+        {
+            return Ok(fail("busy"));
+        }
+    }
+    let mut result = rpc(&mut w, op, &request).await?;
+    if !generation_ok(&session, generation) {
+        return Ok(fail("stale_generation"));
+    }
     if op == "study.control"
         && request["action"] == "cancel"
         && result["data"]["cancel_requested"] == true
     {
         let active = session.sweep.recover_lock().study.clone();
-        if let Some(owner) = active.filter(|a| {
-            a.can_cancel()
-                && a.generation == generation
-                && request["job"]["request_id"] == a.request
-                && a.job
-                    .as_deref()
-                    .is_some_and(|j| request["job"]["job_id"] == j)
-        }) {
+        if let Some(owner) = active.filter(|a| a.controls(generation, &request["job"])) {
             let deadline = owner.stop_deadline();
             if owner.watchdog.set(()).is_err() {
                 return Ok(public(result));
@@ -742,6 +882,9 @@ pub(crate) async fn start_owned(
 
 async fn admit(session: &Session, lease: &mut Lease, req: &Value) -> Reply<Value> {
     let mut w = session.current(lease.generation).await?;
+    if let Err(code) = w.check_study_write(&req["task"]) {
+        return Ok(fail(code));
+    }
     if !try_complete_deferred_recovery(session, &mut w).await? {
         return Ok(fail("busy"));
     }
@@ -1158,6 +1301,293 @@ mod tests {
     }
 
     use super::*;
+    use crate::workspace::uuid;
+
+    fn adjoint_task() -> Value {
+        // Match the fixed-flow case in test_adjoint_study.py.
+        let mut fixture: Value = serde_json::from_str(include_str!(
+            "../../../tests/python/worker/fixtures/study_v1/continuous_hx_request.json"
+        ))
+        .unwrap();
+        let mut base = fixture["request"]["task"]["base"].take();
+        let cfg = &mut base["config"];
+        cfg["solver"]["Nx"] = json!(6);
+        cfg["solver"]["Ny"] = json!(4);
+        cfg["geometry"] = json!({"tpms":"Gyroid","L_cell_mm":7.0,"t_wall_mm":0.6,"k_s_W_mK":22.0,
+            "L_dom_m":0.054,"H_dom_m":0.026,"Lz_m":0.024,"delta_levelset":0.0});
+        for (side, flow, dir) in [("A", 0.004, 0), ("B", 0.06, 3)] {
+            cfg[format!("fluid_{side}")]["mass_flow_kg_s"] = json!(flow);
+            cfg[format!("bc_{side}")] = json!({"dir":dir,"in_ctr":0.0,"in_w":0.0,"out_ctr":0.0,"out_w":0.0,
+                "in_z_ctr":null,"in_z_w":null,"out_z_ctr":null,"out_z_w":null,"uniform_inlet_2d":false});
+        }
+        json!({"kind":"adjoint","base":base,"topology":"Gyroid",
+            "field_spec":{"n_ctrl_x":2,"n_ctrl_y":2,"n_ctrl_z":2,"symmetric_y":false,
+                "spline_order":1,"L_bounds":[7.02,7.6],"t_bounds":[0.405,0.499]},
+            "smoothness":{"kind":"spline_gradient_v1","max_grad_L":0.035,"max_grad_t":0.005},
+            "adjoint":{"initial_mm":[7.251,0.48],"min_wall_mm":0.405,"filter_radius_m":[0.008,0.006],
+                "smooth_weight":0.002,"penalty":2,"pressure_factor":[1.03,1.03],"steps":1,
+                "max_evaluations":32,"branch_policy":"one_sided","qc":"on_demand"}})
+    }
+
+    fn selection() -> Value {
+        json!({"key":{"ref":{"study_id":uuid().unwrap(),"attempt_id":uuid().unwrap(),
+            "revision":2,"evidence_sha256":"a".repeat(64)},"index":1,"row_sha256":"b".repeat(64)},
+            "condition_id":"base","grid":"coarse","variant":"field"})
+    }
+
+    #[test]
+    fn adjoint_and_resume_have_closed_tasks_and_cancellable_leases() {
+        let mut q = json!({"v":1,"op":"submit","request_id":uuid().unwrap(),"task":adjoint_task()});
+        validate(&q, "Request").unwrap();
+        let lease = Lease::new(3, &q).unwrap();
+        assert!(lease.can_cancel() && !lease.helper);
+        for (path, invalid) in [
+            ("/task/field_spec/symmetric_y", json!(true)),
+            ("/task/field_spec/spline_order", json!(2)),
+            ("/task/field_spec/n_ctrl_z", json!(1)),
+            ("/task/field_spec/n_ctrl_y", json!(5)),
+            ("/task/base/config/solver/Nx", json!(217)),
+            ("/task/topology", json!("Diamond")),
+            ("/task/adjoint/steps", json!(true)),
+            ("/task/adjoint/steps", json!(21)),
+            ("/task/adjoint/max_evaluations", json!(1)),
+            ("/task/adjoint/max_evaluations", json!(129)),
+            ("/task/adjoint/initial_mm", json!([7.1, 0.405])),
+            ("/task/adjoint/filter_radius_m", json!([0, 0.1])),
+            ("/task/adjoint/pressure_factor", json!([0.9, 1])),
+            ("/task/adjoint/smooth_weight", json!(-1)),
+            ("/task/smoothness", json!({"kind":"spline_gradient_v1"})),
+        ] {
+            let mut bad = q.clone();
+            *bad.pointer_mut(path).unwrap() = invalid;
+            assert!(validate(&bad, "Request").is_err(), "{path}");
+        }
+        for key in [
+            "search",
+            "conditions",
+            "mass_requirements",
+            "objective_mode",
+            "format",
+            "study_token",
+        ] {
+            let mut bad = q.clone();
+            bad["task"][key] = Value::Null;
+            assert!(validate(&bad, "Request").is_err(), "{key}");
+        }
+        q["task"] = json!({"kind":"resume","ref":selection()["key"]["ref"]});
+        validate(&q, "Request").unwrap();
+        assert!(Lease::new(4, &q).unwrap().can_cancel());
+        q["task"]["adjoint"] = adjoint_task()["adjoint"].take();
+        assert!(validate(&q, "Request").is_err());
+    }
+
+    #[test]
+    fn trace_requires_one_source_and_a_contiguous_committed_prefix() {
+        let pick = selection();
+        let r = &pick["key"]["ref"];
+        let mut q = json!({"v":1,"op":"trace","ref":r,"after_seq":1,"limit":1});
+        validate(&q, "Request").unwrap();
+        let page = json!({"attempt_id":r["attempt_id"],"watermark":3,"last_committed_seq":3,
+            "has_more":true,"rows":[{"seq":2,"step":1,"source":"geometry_surrogate_v1"}]});
+        let attempt = r["attempt_id"].as_str();
+        assert!(trace_matches(&q, attempt, &page));
+        for (path, value) in [
+            ("/attempt_id", json!(uuid().unwrap())),
+            ("/rows/0/seq", json!(3)),
+            ("/has_more", json!(false)),
+            ("/last_committed_seq", json!(1)),
+            ("/rows", json!([])),
+        ] {
+            let mut bad = page.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(!trace_matches(&q, attempt, &bad));
+        }
+        for n in [json!(0), json!(65), json!(1.0)] {
+            q["limit"] = n;
+            assert!(validate(&q, "Request").is_err());
+        }
+        q["limit"] = json!(64);
+        q["job"] = json!({"request_id":uuid().unwrap(),"job_id":uuid().unwrap()});
+        assert!(validate(&q, "Request").is_err());
+        q.as_object_mut().unwrap().remove("ref");
+        validate(&q, "Request").unwrap();
+        q.as_object_mut().unwrap().remove("job");
+        assert!(validate(&q, "Request").is_err());
+        let mut open = json!({"v":1,"op":"open_design","pick":pick});
+        open["pick"]["variant"] = json!("screening");
+        assert_eq!(validate(&open, "Request"), Err("unsupported"));
+        for op in ["submit", "control", "load", "promote", "save", "ntop_build"] {
+            assert!(crate::engine::study_read_method(&json!(op)).is_none());
+        }
+    }
+
+    async fn read_data(s: &Session, g: u32, q: Value) -> Value {
+        validate(&q, "Request").unwrap();
+        let mut reply = read(s, g, &q).await.unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["data"].take()
+    }
+
+    #[tokio::test]
+    async fn adjoint_submit_and_control_bypass_pending_trace_and_ticket_reads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+        async fn frame(io: &mut DuplexStream) -> Value {
+            let mut data = vec![0; io.read_u32().await.unwrap() as usize];
+            io.read_exact(&mut data).await.unwrap();
+            serde_json::from_slice(&data).unwrap()
+        }
+        async fn answer(io: &mut DuplexStream, frame: &Value, value: &Value) {
+            let data =
+                serde_json::to_vec(&json!({"jsonrpc":"2.0","id":frame["id"],"result":value}))
+                    .unwrap();
+            io.write_u32(data.len() as u32).await.unwrap();
+            io.write_all(&data).await.unwrap();
+        }
+        let s = Session::default();
+        let (mut w, mut io, _child) = Worker::study_test_pair(&[
+            "lookup",
+            "submit",
+            "trace",
+            "open_design",
+            "cached_quality",
+            "control",
+            "status",
+        ]);
+        let g = w.generation;
+        let mut q = json!({"v":1,"op":"submit","request_id":uuid().unwrap(),"task":adjoint_task()});
+        let cfg = &mut q["task"]["base"]["config"];
+        cfg["fluid_A"]["mass_flow_kg_s"] = Value::Null;
+        cfg["fluid_B"]["mass_flow_kg_s"] = Value::Null;
+        let grid = json!({"format":"tm1.grid-preview/0","actual_shape":[6,4,4],"dimension":3,"cell_count":96,"axes":{},"errors":[]});
+        let side = |name: &str| json!({"drag":{"mode":"experimental"},"thermal":{},"reasons":[],"resolved_u_mps":cfg[name]["u_mps"]});
+        w.hello = json!({"resources_sha256":"d".repeat(64)});
+        let report = json!({"errors":[],"calibration_evidence":{"version":"CalibrationEvidence/v1","stage":"prepared",
+            "policy_id":"desktop_hx_v1","resources_sha256":w.hello["resources_sha256"],
+            "overall":{"evidence_sha256":"e".repeat(64)},"sides":{"A":side("fluid_A"),"B":side("fluid_B")}}});
+        w.set_validated(
+            1,
+            json!({"config":cfg,"resolved":cfg,"grid":grid,"report":report}),
+        );
+        let normalized = json!({"format":"tm1.compute-config/1","config":cfg,"resources_sha256":w.hello["resources_sha256"]});
+        validate(&q, "Request").unwrap();
+        *s.worker.lock().await = Some(w.clone());
+        s.active_generation.store(g, Ordering::Release);
+        let job = json!({"job_id":uuid().unwrap(),"request_id":q["request_id"]});
+        let attempt = uuid().unwrap();
+        let pick = selection();
+        let trace = json!({"v":1,"op":"trace","job":job,"after_seq":0,"limit":1});
+        let open = json!({"v":1,"op":"open_design","pick":pick});
+        let ticket = json!({"study_token":"9".repeat(64),"config_sha256":"c".repeat(64),"pick":pick,
+            "result_id":uuid().unwrap(),"expires_utc":"2030-01-01T00:00:00Z","read_capabilities":{
+                "export_field_block":true,"export_field_group":true,"cached_quality":true,"export_study_mesh":true}});
+        let (ready, waiting) = oneshot::channel();
+        let client = async {
+            let mut lease = Lease::new(g, &q).unwrap();
+            let start = admit(&s, &mut lease, &q).await.unwrap();
+            assert_eq!(start["data"]["job"], job);
+            let control = async {
+                waiting.await.unwrap();
+                assert_eq!(s.sweep.recover_lock().study.as_ref(), Some(&lease));
+                assert!(lease.controls(g, &job));
+                assert!(!lease.controls(g + 1, &job));
+                assert!(!lease.controls(
+                    g,
+                    &json!({"request_id":lease.request,"job_id":uuid().unwrap()})
+                ));
+                assert!(s.worker.try_lock().is_ok());
+                let other = Lease::new(
+                    g,
+                    &json!({"request_id":uuid().unwrap(),"task":{"kind":"load"}}),
+                )
+                .unwrap();
+                assert_eq!(reserve(&s, &other), Err("busy"));
+                for action in ["pause", "cancel"] {
+                    let control = json!({"v":1,"op":"control","job":job,"action":action});
+                    assert_eq!(
+                        rpc(&mut w, "study.control", &control).await.unwrap()["ok"],
+                        true
+                    );
+                }
+                let status = drive(&s, &lease, job.clone(), None).await.unwrap().unwrap();
+                assert_eq!(status["data"]["state"], "cancelled");
+            };
+            let (page, t, _) = tokio::join!(
+                read_data(&s, g, trace.clone()),
+                read_data(&s, g, open.clone()),
+                control
+            );
+            assert_eq!(page["attempt_id"], attempt);
+            assert_eq!(t, ticket);
+            assert!(s.sweep.recover_lock().study.is_none());
+            for kind in ["export", "ntop_check", "ntop_build"] {
+                assert_eq!(
+                    w.check_study_write(
+                        &json!({"kind":kind,"preview_token":ticket["study_token"]})
+                    ),
+                    Err("stale_source")
+                );
+            }
+            let identity = json!({"v":1,"op":"cached_quality","study_token":ticket["study_token"],"pick":pick,
+                "config_sha256":ticket["config_sha256"],"expected_result_id":ticket["result_id"]});
+            for (key, value) in [
+                ("pick", selection()),
+                ("config_sha256", json!("4".repeat(64))),
+                ("expected_result_id", json!(uuid().unwrap())),
+            ] {
+                let mut wrong = identity.clone();
+                wrong[key] = value;
+                assert!(w.design_read("cached_quality", wrong).await.is_err());
+            }
+            let stale = read(&s, g, &trace).await.unwrap();
+            assert_eq!(stale["error"]["code"], "stale_generation");
+        };
+        let server = async {
+            let mut snap = json!({"kind":"adjoint","job":job,"attempt_id":attempt,"state":"running","settled":false,"seq":1});
+            for (method, value) in [
+                ("study.lookup", &Value::Null),
+                ("case.normalize_config", &normalized),
+                ("case.preview_grid", &grid),
+                ("case.preflight", &report),
+                ("study.submit", &snap),
+            ] {
+                let f = frame(&mut io).await;
+                assert_eq!(f["method"], method);
+                if method == "study.submit" {
+                    assert_eq!(f["params"]["request"], q);
+                }
+                answer(&mut io, &f, value).await;
+            }
+            let mut pending = [frame(&mut io).await, frame(&mut io).await];
+            pending.sort_by(|a, b| a["method"].as_str().cmp(&b["method"].as_str()));
+            assert_eq!(pending[0]["params"]["request"], open);
+            assert_eq!(pending[1]["params"]["request"], trace);
+            ready.send(()).unwrap();
+            for method in ["study.control", "study.control", "study.status"] {
+                let f = frame(&mut io).await;
+                assert_eq!(f["method"], method);
+                assert_eq!(f["params"]["request"]["job"], job);
+                if method == "study.status" {
+                    snap["state"] = json!("cancelled");
+                    snap["settled"] = json!(true);
+                    snap["seq"] = json!(2);
+                }
+                answer(&mut io, &f, &snap).await;
+            }
+            let page = json!({"attempt_id":attempt,"watermark":0,"last_committed_seq":0,"rows":[],"has_more":false});
+            answer(&mut io, &pending[1], &page).await;
+            answer(&mut io, &pending[0], &ticket).await;
+            let late = frame(&mut io).await;
+            assert_eq!(late["method"], "study.trace");
+            s.active_generation.store(g + 1, Ordering::Release);
+            answer(&mut io, &late, &page).await;
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(client, server);
+        })
+        .await
+        .unwrap();
+    }
+
     async fn run(
         s: &Session,
         g: u32,
@@ -1925,7 +2355,161 @@ mod tests {
                 .join("ntop_mapping.json")
                 .is_file());
         }
+        adjoint_publication(&s, g, parent).await;
         s.stop(Duration::from_secs(6)).await;
+    }
+
+    async fn adjoint_publication(s: &Session, g: u32, parent: std::path::PathBuf) {
+        let mut w = s.current(g).await.unwrap();
+        let caps = read_data(s, g, json!({"v":1,"op":"caps"})).await;
+        let a = &caps["adjoint"];
+        assert_eq!(a["enabled"], true, "{a}");
+        assert_eq!(a["interface_version"], 2);
+        for (name, item) in [
+            ("fluids", "air"),
+            ("fluids", "water"),
+            ("fluids", "sco2"),
+            ("fluids", "co2"),
+            ("energy_models", "eos_h_TP"),
+            ("preconditioners", "continuity_shift"),
+        ] {
+            assert!(a[name].as_array().unwrap().contains(&json!(item)));
+        }
+        assert_eq!(a["limits"]["adjoint_max_cells"], 3456);
+        assert_eq!(a["default_settings"]["adjoint"]["steps"], 3);
+        let mut task = adjoint_task();
+        let preview = w
+            .preview_revision(task["base"]["config"].take(), false, 2, false)
+            .await
+            .unwrap();
+        task["base"] = json!({"revision":2,"config":preview["config"]});
+        let snap = run(s, g, task.clone(), None).await;
+        let out = crate::workspace::paths()
+            .v1
+            .join("studies")
+            .join(snap["study_id"].as_str().unwrap())
+            .join("attempts")
+            .join(snap["attempt_id"].as_str().unwrap())
+            .join("out/optimization.json");
+        let report: Value = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+        assert_eq!(report["format"], "optimization_adjoint_v1");
+        assert!(report.get("pareto_indices").is_none());
+        let opened = read_data(
+            s,
+            g,
+            json!({"v":1,"op":"open","study_id":snap["study_id"],
+            "revision":snap["revision"],"attempt_id":snap["attempt_id"],"limit":2,"cursor":null}),
+        )
+        .await;
+        assert_eq!(opened["input"]["kind"], "adjoint");
+        assert_eq!(opened["last_committed_seq"], 2);
+        let first = read_data(
+            s,
+            g,
+            json!({"v":1,"op":"trace","job":snap["job"],"after_seq":0,"limit":1}),
+        )
+        .await;
+        let last = read_data(
+            s,
+            g,
+            json!({"v":1,"op":"trace","ref":opened["ref"],"after_seq":1,"limit":64}),
+        )
+        .await;
+        assert_eq!(first["has_more"], true);
+        assert_eq!(last["rows"][0]["seq"], 2);
+        assert_eq!(last["has_more"], false);
+        let pick = json!({"key":opened["rows"]["items"][1]["key"],"condition_id":"base","grid":"coarse","variant":"field"});
+        let ticket = read_data(s, g, json!({"v":1,"op":"open_design","pick":pick})).await;
+        let mut req = json!({"v":1,"op":"cached_quality","pick":pick,"study_token":ticket["study_token"],
+            "config_sha256":ticket["config_sha256"],"expected_result_id":ticket["result_id"]});
+        let quality = w.design_read("cached_quality", req.clone()).await.unwrap();
+        assert_eq!(quality["result_id"], ticket["result_id"]);
+        req["op"] = json!("export_field_block");
+        let field = w
+            .design_read("export_field_block", req.clone())
+            .await
+            .unwrap();
+        w.consume(field["descriptor"]["resource_id"].as_str().unwrap(), false)
+            .await
+            .unwrap();
+        req["op"] = json!("export_field_group");
+        req["group"] = json!("pressure");
+        let group = w
+            .design_read("export_field_group", req.clone())
+            .await
+            .unwrap();
+        w.consume_group(group["descriptor"]["resource_id"].as_str().unwrap(), false)
+            .await
+            .unwrap();
+        let desc = w
+            .describe_mesh(
+                crate::engine::MeshRequest::Study {
+                    study_token: ticket["study_token"].as_str().unwrap().into(),
+                    pick: pick.clone(),
+                    config_sha256: ticket["config_sha256"].as_str().unwrap().into(),
+                },
+                "S".into(),
+                "low".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(desc["study_result_id"], ticket["result_id"]);
+        w.consume_mesh(desc["resource_id"].as_str().unwrap(), false)
+            .await
+            .unwrap();
+        for index in [0, 1] {
+            let mut p = pick.clone();
+            p["key"] = opened["rows"]["items"][index]["key"].clone();
+            let load = run(
+                s,
+                g,
+                json!({"kind":"load","base":task["base"],"pick":p}),
+                None,
+            )
+            .await;
+            let locked = &load["result"]["value"];
+            assert_ne!(locked["study_token"], ticket["study_token"]);
+            crate::result_export::verify_staged_volume(&w,json!({"study_token":locked["study_token"],
+                "pick":p,"config_sha256":locked["source"]["config_sha256"],"expected_result_id":locked["result_id"]})).await;
+        }
+        let plan = run(
+            s,
+            g,
+            json!({"kind":"preview","source":{"kind":"candidate","pick":pick},
+            "sample":{"route":"phase_v2","counts":[9,5,5],"sampling":"boundaries"}}),
+            None,
+        )
+        .await;
+        let p = &plan["result"]["value"];
+        assert_eq!(p["states"]["handoff"], "research_only", "{p}");
+        for kind in ["ntop_check", "ntop_build"] {
+            assert_eq!(
+                w.check_study_write(
+                    &json!({"kind":kind,"mode":"remote","preview_token":p["preview_token"]})
+                ),
+                Err("handoff_disabled")
+            );
+        }
+        let req = ntop_save::save_request(&json!({"v":1,"request_id":uuid().unwrap(),"preview_token":p["preview_token"],
+            "plan_sha256":p["plan_sha256"],"confirmed_warning_sha256":p["warning_sha256"],"route":"phase_v2",
+            "research_handoff":true,"research_acknowledgment_sha256":p["research_acknowledgment_sha256"]})).unwrap();
+        let done = run(
+            s,
+            g,
+            req["task"].clone(),
+            Some(ntop_save::destination(parent.clone()).unwrap()),
+        )
+        .await;
+        let m = &done["result"]["value"];
+        assert_eq!(m["files"].as_array().unwrap().len(), 14);
+        assert_eq!(m["watermark"], "research_unqualified");
+        assert_eq!(m["design"], p["design"]);
+        let file = parent
+            .join(m["folder_label"].as_str().unwrap())
+            .join("provenance.json");
+        let provenance: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(provenance["watermark"], m["watermark"]);
+        assert_eq!(provenance["plan_sha256"], p["plan_sha256"]);
     }
 
     #[tokio::test]

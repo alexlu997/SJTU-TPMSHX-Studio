@@ -569,6 +569,149 @@ pub async fn export_paraview(
     .map_err(|_| "导出任务中断")?
 }
 
+struct OfficialVtr {
+    role: &'static str,
+    grid: Value,
+    diagnostic: bool,
+}
+
+// A continuous study can use the same Pick shape. Get the role and the grid
+// from the committed row before the Worker stages the file.
+async fn official_vtr(
+    w: &mut crate::engine::Worker,
+    request: &Value,
+) -> Reply<Option<OfficialVtr>> {
+    let pick = &request["pick"];
+    if request["options"]["format"] != "vtr"
+        || pick["condition_id"] != "base"
+        || pick["grid"] != "coarse"
+        || pick["variant"] != "field"
+    {
+        return Ok(None);
+    }
+    let reply = study::rpc(
+        w,
+        "study.detail",
+        &json!({"v":1,"op":"detail","key":pick["key"]}),
+    )
+    .await?;
+    let detail = &reply["data"];
+    let row = &detail["row"];
+    if reply["ok"] != true || row["key"] != pick["key"] {
+        return Err(STALE.into());
+    }
+    if row.get("role").is_none()
+        && row["source"] != "official"
+        && detail.get("certification").is_none()
+    {
+        return Ok(None);
+    }
+    let role = match pick["key"]["index"].as_u64() {
+        Some(0) => "baseline",
+        Some(1) => "candidate",
+        _ => return Err(STALE.into()),
+    };
+    let metric = &detail["metrics"][0];
+    if row["source"] != "official"
+        || row["role"] != role
+        || row["result_id"] != request["expected_result_id"]
+        || row["config_sha256"] != request["config_sha256"]
+        || metric["result_id"] != row["result_id"]
+        || detail["choices"][0]["pick"] != *pick
+        || detail["certification"]["states"]["recompute"] != "passed"
+    {
+        return Err(STALE.into());
+    }
+    Ok(Some(OfficialVtr {
+        role,
+        grid: metric["shape"].clone(),
+        diagnostic: detail["qualification"]["design"]["eligible"] != true
+            || detail["certification"]["design"]["eligible"] != true,
+    }))
+}
+
+fn verify_receipt(
+    receipt: &Value,
+    request_id: &str,
+    result: &str,
+    options: &Value,
+    official: Option<&OfficialVtr>,
+) -> Reply<(u64, String)> {
+    let fields = options["fields"].as_array().ok_or(STALE)?;
+    let arrays = receipt["arrays"].as_array().ok_or(STALE)?;
+    if receipt["request_id"] != request_id
+        || receipt["result_id"] != result
+        || receipt["format"] != options["format"]
+        || receipt["compression"] != options["compression"]
+        || !receipt["source_sha256"].as_str().is_some_and(study::hash)
+        || !["points", "cells"]
+            .iter()
+            .all(|k| receipt[*k].as_u64().is_some_and(|n| n > 0))
+        || arrays.len() != fields.len()
+        || arrays
+            .iter()
+            .zip(fields)
+            .any(|(item, f)| item["name"] != *f)
+    {
+        return Err(STALE.into());
+    }
+    if let Some(expected) = official {
+        let grid = &receipt["grid"];
+        study::validate(grid, "Grid").map_err(|_| STALE)?;
+        let product = |extra: u64| {
+            grid.as_array()?.iter().try_fold(1u64, |n, axis| {
+                n.checked_mul(axis.as_u64()?.checked_add(extra)?)
+            })
+        };
+        if options["format"] != "vtr"
+            || receipt["role"] != expected.role
+            || !study::id(result)
+            || *grid != expected.grid
+            || receipt["cells"].as_u64() != product(0)
+            || receipt["points"].as_u64() != product(1)
+            || receipt["diagnostic_only"] != expected.diagnostic
+            || (if expected.diagnostic {
+                receipt["limitation_zh"]
+                    != "设计资格未通过或未核实。仅限诊断，禁止用于设计放行或制造。"
+            } else {
+                receipt.get("limitation_zh").is_some()
+            })
+        {
+            return Err(STALE.into());
+        }
+        for item in arrays {
+            let (unit, components) = match item["name"].as_str() {
+                Some("Ta" | "Tb" | "Ts") => ("K", 1),
+                Some("P_report_A" | "P_report_B") => ("Pa", 1),
+                Some("vmag_A" | "vmag_B") => ("m/s", 1),
+                Some("velocity_A" | "velocity_B") => ("m/s", 3),
+                Some("L_field_m" | "t_field_m") => ("m", 1),
+                _ => return Err(STALE.into()),
+            };
+            if item["unit"] != unit
+                || item["components"] != components
+                || item["tuples"] != receipt["cells"]
+            {
+                return Err(STALE.into());
+            }
+        }
+    } else if ["role", "grid", "diagnostic_only", "limitation_zh"]
+        .iter()
+        .any(|k| receipt.get(k).is_some())
+    {
+        return Err(STALE.into());
+    }
+    let bytes = receipt["bytes"]
+        .as_u64()
+        .filter(|n| (1..=2 << 30).contains(n))
+        .ok_or(STALE)?;
+    let hash = receipt["sha256"]
+        .as_str()
+        .filter(|s| study::hash(s))
+        .ok_or(STALE)?;
+    Ok((bytes, hash.to_owned()))
+}
+
 async fn stage_and_publish(
     window: &WebviewWindow,
     s: &Session,
@@ -591,7 +734,12 @@ async fn stage_and_publish(
         Some("vtu") => SaveKind::ParaviewVtu,
         _ => return Err("导出格式无效".into()),
     };
-    let w = s.current(t.generation).await?;
+    let mut w = s.current(t.generation).await?;
+    if let ExportSource::Study { study_token, .. } = &source {
+        if w.read_only_token(study_token) {
+            return Err("预览票据仅供读取，请先载入研究构型。".into());
+        }
+    }
     drain_pending_paraview_release(s, &w).await?;
     let target = {
         let _guard = s.dialog.try_lock().map_err(|_| BUSY)?;
@@ -601,7 +749,7 @@ async fn stage_and_publish(
         save::StreamTarget::new(path, kind)?
     };
     verify_export(s, t)?;
-    let (method, params, result) = match source {
+    let (method, params, result, official) = match source {
         ExportSource::History {
             job_id,
             row_version,
@@ -613,7 +761,7 @@ async fn stage_and_publish(
             p["request_id"] = json!(t.request_id);
             p["options"] = options.clone();
             study::validate(&p, "ResultExport").map_err(|_| STALE)?;
-            ("result.export_paraview", p, expected_result_id)
+            ("result.export_paraview", p, expected_result_id, None)
         }
         ExportSource::Study {
             study_token,
@@ -624,10 +772,12 @@ async fn stage_and_publish(
             let p = json!({"v":1,"op":"export_paraview","request_id":t.request_id,"study_token":study_token,
               "pick":pick,"config_sha256":config_sha256,"expected_result_id":expected_result_id,"options":options});
             study::validate(&p, "DesignRead").map_err(|_| STALE)?;
+            let official = official_vtr(&mut w, &p).await?;
             (
                 "study.export_paraview",
                 json!({"request":p}),
                 expected_result_id,
+                official,
             )
         }
     };
@@ -644,26 +794,13 @@ async fn stage_and_publish(
     let published = async {
         let mut receipt = doc?;
         verify_export(s, t)?;
-        if receipt["request_id"] != t.request_id
-            || receipt["result_id"] != result
-            || receipt["format"] != options["format"]
-            || receipt["compression"] != options["compression"]
-            || !receipt["source_sha256"].as_str().is_some_and(study::hash)
-            || !["points", "cells"]
-                .iter()
-                .all(|k| receipt[*k].as_u64().is_some_and(|n| n > 0))
-            || !receipt["arrays"].as_array().is_some_and(|a| {
-                a.len() == fields.len() && a.iter().zip(fields).all(|(item, f)| item["name"] == *f)
-            })
-        {
-            return Err(STALE.into());
-        }
-        let bytes = receipt["bytes"].as_u64().ok_or(STALE)?;
-        let hash = receipt["sha256"]
-            .as_str()
-            .filter(|s| study::hash(s))
-            .ok_or(STALE)?
-            .to_owned();
+        let (bytes, hash) = verify_receipt(
+            &receipt,
+            &t.request_id,
+            &result,
+            &options,
+            official.as_ref(),
+        )?;
         let name = format!("export-{}.{}", t.request_id, kind.info().0);
         receipt["label"] = json!(target.path.file_name().ok_or(STALE)?.to_string_lossy());
         let t = t.clone();
@@ -732,8 +869,17 @@ pub(crate) async fn verify_staged_volume(worker: &crate::engine::Worker, mut req
     };
     let dir = paths().v1.join("tmp").join(worker.study_session().unwrap());
     let pins = pin_chain(&dir).unwrap();
+    let official = official_vtr(&mut worker.clone(), &request).await.unwrap();
     let doc = worker.rpc(method, params).await.unwrap();
     assert_eq!(doc["request_id"], rid);
+    verify_receipt(
+        &doc,
+        &rid,
+        request["expected_result_id"].as_str().unwrap(),
+        &request["options"],
+        official.as_ref(),
+    )
+    .unwrap();
     let leaf = format!("export-{rid}.vtr");
     let to = crate::block::Pinned::new(std::env::temp_dir())
         .unwrap()
@@ -807,6 +953,80 @@ pub(crate) async fn verify_staged_volume(worker: &crate::engine::Worker, mut req
 mod paraview_recovery_tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn official_vtr_requires_matching_role_grid_arrays_and_diagnostic_notice() {
+        let rid = crate::workspace::uuid().unwrap();
+        let result = crate::workspace::uuid().unwrap();
+        let options = json!({"format":"vtr","compression":"zlib","fields":["Ts","velocity_B"]});
+        let legacy = json!({"request_id":rid,"result_id":result,"format":"vtr","compression":"zlib",
+            "points":175,"cells":96,"bytes":1234,"sha256":"a".repeat(64),"source_sha256":"b".repeat(64),
+            "arrays":[{"name":"Ts","unit":"K","components":1,"tuples":96},
+                {"name":"velocity_B","unit":"m/s","components":3,"tuples":96}]});
+        let verify = |doc: &Value, official: Option<&OfficialVtr>| {
+            verify_receipt(doc, &rid, &result, &options, official)
+        };
+        assert_eq!(verify(&legacy, None).unwrap(), (1234, "a".repeat(64)));
+        let mut expected = OfficialVtr {
+            role: "candidate",
+            grid: json!([6, 4, 4]),
+            diagnostic: true,
+        };
+        assert!(verify(&legacy, Some(&expected)).is_err());
+        let mut receipt = legacy.clone();
+        receipt["role"] = json!("candidate");
+        receipt["grid"] = expected.grid.clone();
+        receipt["diagnostic_only"] = json!(true);
+        receipt["limitation_zh"] =
+            json!("设计资格未通过或未核实。仅限诊断，禁止用于设计放行或制造。");
+        assert!(verify(&receipt, None).is_err());
+        assert!(verify(&receipt, Some(&expected)).is_ok());
+        for (path, value) in [
+            ("/role", json!("baseline")),
+            ("/role", json!("design")),
+            ("/result_id", json!(crate::workspace::uuid().unwrap())),
+            ("/request_id", json!(crate::workspace::uuid().unwrap())),
+            ("/grid", json!([4, 6, 4])),
+            ("/grid", json!([6, 4])),
+            ("/cells", json!(95)),
+            ("/points", json!(176)),
+            ("/arrays/0/name", json!("Ta")),
+            ("/arrays/0/unit", json!("C")),
+            ("/arrays/1/components", json!(1)),
+            ("/arrays/1/tuples", json!(175)),
+            ("/diagnostic_only", json!(false)),
+            ("/diagnostic_only", json!(1)),
+            ("/limitation_zh", json!(" ")),
+            ("/sha256", json!("A".repeat(64))),
+            ("/bytes", json!(0)),
+            ("/bytes", json!(-1)),
+        ] {
+            let mut bad = receipt.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(verify(&bad, Some(&expected)).is_err(), "{path}");
+        }
+        for key in [
+            "role",
+            "grid",
+            "arrays",
+            "diagnostic_only",
+            "limitation_zh",
+            "result_id",
+            "sha256",
+            "bytes",
+        ] {
+            let mut bad = receipt.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(verify(&bad, Some(&expected)).is_err(), "{key}");
+        }
+        expected.role = "baseline";
+        expected.diagnostic = false;
+        receipt["role"] = json!("baseline");
+        receipt["diagnostic_only"] = json!(false);
+        assert!(verify(&receipt, Some(&expected)).is_err());
+        receipt.as_object_mut().unwrap().remove("limitation_zh");
+        assert!(verify(&receipt, Some(&expected)).is_ok());
+    }
 
     #[test]
     fn pending_paraview_release_is_generation_scoped_and_cleared_on_retire() {

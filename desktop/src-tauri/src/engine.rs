@@ -35,6 +35,18 @@ const PROTOCOL: &str = "tm1.protocol/1";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const LIB: &str = "native/lib/windows-x64";
 
+pub(crate) fn study_read_method(op: &Value) -> Option<&'static str> {
+    Some(match op.as_str()? {
+        "caps" => "study.caps",
+        "list" => "study.list",
+        "open" => "study.open",
+        "detail" => "study.detail",
+        "trace" => "study.trace",
+        "open_design" => "study.open_design",
+        _ => return None,
+    })
+}
+
 fn io_error(e: std::io::Error) -> String {
     format!("本机计算服务：{e}")
 }
@@ -552,6 +564,9 @@ fn decode(method: &str, mut reply: Value) -> Reply<Value> {
             if business.is_object() {
                 return Ok(json!({"study_error":business}));
             }
+            if error["data"]["code"] == "block.busy" {
+                return Ok(json!({"study_error":crate::study::error("busy")}));
+            }
             return Ok(json!({"study_error":crate::study::error("invalid")}));
         }
         let code = error["data"]["code"].as_str().unwrap_or("internal.error");
@@ -669,6 +684,7 @@ struct JobState {
     sample_revision: u64,
     early: std::collections::VecDeque<Value>,
     studies: std::collections::VecDeque<Value>,
+    read_tickets: std::collections::VecDeque<Value>,
     owner: Option<(Gate, Owner)>,
     profiles: Arc<Mutex<crate::ntop_config::Profiles>>,
 }
@@ -704,6 +720,7 @@ impl Default for JobState {
             sample_revision: 0,
             early: Default::default(),
             studies: Default::default(),
+            read_tickets: Default::default(),
             owner: None,
             profiles: Default::default(),
         }
@@ -995,6 +1012,24 @@ impl Worker {
     pub fn online(&self) {
         self.transport.advance(Phase::Online);
     }
+    #[cfg(test)]
+    pub(crate) fn study_test_pair(ops: &[&str]) -> (Self, tokio::io::DuplexStream, Self) {
+        let child = tests::mock_worker();
+        let mut w = child.clone();
+        let (client, peer) = tokio::io::duplex(64 << 10);
+        let (reader, writer) = tokio::io::split(client);
+        w.transport = RpcTransport::new(
+            w.generation,
+            writer,
+            reader,
+            w.state.clone(),
+            w.handles.clone(),
+        );
+        w.study_ops = ops.iter().map(|op| format!("study.{op}")).collect();
+        w.online();
+        // Keep the mock child's original stdin open while the test drives the duplex pipe.
+        (w, peer, child)
+    }
     pub fn drain(&self) {
         self.transport.advance(Phase::Draining);
     }
@@ -1087,6 +1122,75 @@ impl Worker {
         }
         Ok(hash.to_owned())
     }
+    pub(crate) fn study_attempt(&self, job: &Value) -> Option<String> {
+        self.state
+            .recover_lock()
+            .studies
+            .iter()
+            .find(|s| s["job"] == *job)?["attempt_id"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    // Only the Worker can grant access. Mirror its last two tickets to check the
+    // immutable result on mesh replies, which have no request-side result ID.
+    fn ticket_result(&self, op: &str, request: &Value) -> Reply<Option<Value>> {
+        let state = self.state.recover_lock();
+        let Some(ticket) = state
+            .read_tickets
+            .iter()
+            .find(|t| t["study_token"] == request["study_token"])
+        else {
+            return Ok(None);
+        };
+        if ticket["read_capabilities"][op] != true
+            || ticket["pick"] != request["pick"]
+            || ticket["config_sha256"] != request["config_sha256"]
+            || (op != "export_study_mesh" && ticket["result_id"] != request["expected_result_id"])
+        {
+            return Err("研究只读票据与所选结果不匹配".into());
+        }
+        Ok(Some(ticket["result_id"].clone()))
+    }
+
+    pub(crate) fn read_only_token(&self, token: &str) -> bool {
+        self.state
+            .recover_lock()
+            .read_tickets
+            .iter()
+            .any(|t| t["study_token"] == token)
+    }
+
+    pub(crate) fn check_study_write(&self, task: &Value) -> Result<(), &'static str> {
+        let notebook = matches!(task["kind"].as_str(), Some("ntop_check" | "ntop_build"));
+        if notebook
+            && (task.get("research_handoff").is_some()
+                || task.get("research_acknowledgment_sha256").is_some())
+        {
+            return Err("handoff_disabled");
+        }
+        let Some(token) = task["preview_token"].as_str() else {
+            return Ok(());
+        };
+        if self.read_only_token(token) {
+            return Err("stale_source");
+        }
+        // Reject known research plans before profile binding. The Worker checks
+        // every preview, including plans that left the status cache.
+        if notebook
+            && self.state.recover_lock().studies.iter().any(|snap| {
+                let plan = &snap["result"]["value"];
+                snap["kind"] == "preview"
+                    && plan["preview_token"] == token
+                    && plan.get("states").is_some()
+                    && plan["states"]["handoff"] != "ready"
+            })
+        {
+            return Err("handoff_disabled");
+        }
+        Ok(())
+    }
+
     pub fn supports_ntop(&self) -> bool {
         [
             "study.caps",
@@ -1897,6 +2001,7 @@ impl JobState {
         self.completed.clear();
         self.opens.clear();
         self.studies.clear();
+        self.read_tickets.clear();
         self.early.clear();
         self.resume_origin = None;
         self.resume_terminal = None;
@@ -1948,6 +2053,19 @@ impl JobState {
         Ok(())
     }
     fn study(&mut self, method: &str, v: &mut Value) -> Reply<()> {
+        if method == "study.open_design" {
+            // Keep issuance order even if callers resume in the opposite order.
+            if crate::study::validate(v, "DesignTicket").is_ok() {
+                if self.read_tickets.len() == 2 {
+                    self.read_tickets.pop_front();
+                }
+                self.read_tickets.push_back(v.clone());
+            }
+            return Ok(());
+        }
+        if method == "study.trace" {
+            return Ok(());
+        }
         self.profiles.recover_lock().observe_reply(method, v);
         if !matches!(
             method,
@@ -2359,6 +2477,19 @@ impl Worker {
         }
         Ok(())
     }
+    pub(crate) fn finish_read(&self, session: &crate::Session, reply: Value) -> Reply<Value> {
+        if crate::study::generation_ok(session, self.generation) {
+            return Ok(reply);
+        }
+        if let Some(id) = reply["descriptor"]["resource_id"]
+            .as_str()
+            .or_else(|| reply["resource_id"].as_str())
+        {
+            self.transport.release_later(id.to_owned());
+        }
+        Err(OFFLINE.into())
+    }
+
     pub async fn design_read(&self, op: &str, request: Value) -> Reply<Value> {
         use crate::study::{fits_json, hash, id, same_design, validate};
         const BAD: &str = "研究场来源或身份不匹配";
@@ -2367,6 +2498,7 @@ impl Worker {
         if request["op"] != op || !self.study_ops.contains(&method) {
             return Err(BAD.into());
         }
+        self.ticket_result(op, &request)?;
         let check = |v: &Value| {
             fits_json(v, 2 << 20)
                 && same_design(&request, v)
@@ -2543,6 +2675,11 @@ impl Worker {
                 )
             }
         };
+        let ticket = if method == "geometry.export_study_mesh" {
+            self.ticket_result("export_study_mesh", &params)?
+        } else {
+            None
+        };
         let claim = self.prepare_transfer(view.clone(), BlockKind::Mesh).await?;
         let mut wire = params.clone();
         wire["generation"] = json!(self.generation);
@@ -2559,9 +2696,11 @@ impl Worker {
         self.offer(
             claim,
             id,
-            if auth.is_some_and(|run| {
-                !self.authorized(params["job_id"].as_str().unwrap_or_default(), &run)
-            }) {
+            if ticket.is_some_and(|rid| desc["study_result_id"] != rid)
+                || auth.is_some_and(|run| {
+                    !self.authorized(params["job_id"].as_str().unwrap_or_default(), &run)
+                })
+            {
                 Err("任务已失效".into())
             } else {
                 layout
@@ -2748,6 +2887,16 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saturated_study_reads_report_retryable_busy() {
+        let msg = json!({"error":{"data":{"code":"block.busy"}}});
+        for method in ["study.trace", "study.open_design"] {
+            let reply = decode(method, msg.clone()).unwrap();
+            assert_eq!(reply["study_error"]["code"], "busy");
+            assert_eq!(reply["study_error"]["retryable"], true);
+        }
+    }
+
     #[test]
     fn public_history_rows_keep_only_known_verification_states() {
         for status in ["ok", "verifying"] {

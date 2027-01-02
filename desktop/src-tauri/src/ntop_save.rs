@@ -216,6 +216,16 @@ struct PackageMeta {
     #[serde(default)]
     warnings_zh: Vec<String>,
     warning_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adjoint: Option<AdjointReceipt>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct AdjointReceipt {
+    states: Value,
+    design: Value,
+    watermark: Option<String>,
 }
 
 impl PackageMeta {
@@ -223,7 +233,10 @@ impl PackageMeta {
         serde_json::from_value(json!({
             "format":staged["format"], "include_implicit":staged["include_implicit"],
             "warnings_zh":staged.get("warnings_zh").cloned().unwrap_or_else(|| json!([])),
-            "warning_sha256":staged["warning_sha256"]
+            "warning_sha256":staged["warning_sha256"],
+            "adjoint":staged.get("states").map(|states| json!({
+                "states":states, "design":staged["design"], "watermark":staged["watermark"]
+            }))
         }))
         .map_err(|_| IO.into())
     }
@@ -242,6 +255,28 @@ impl PackageMeta {
         });
         if warning != self.warning_sha256 || !study::hash(plan) {
             return Err(IO.into());
+        }
+        if let Some(a) = &self.adjoint {
+            let research = a.states["handoff"] == "research_only";
+            let status = if research { "rejected" } else { "eligible" };
+            if a.states
+                != json!({
+                    "recompute":"passed", "comparison":"improved", "physical":"passed",
+                    "qc":if warning.is_some() { "warn" } else { "pass" },
+                    "design":status, "handoff":if research { "research_only" } else { "ready" }
+                })
+                || a.watermark.as_deref() != research.then_some("research_unqualified")
+                || a.design["status"] != status
+                || a.design["eligible"] != !research
+                || !a.design["reasons"].as_array().is_some_and(|reasons| {
+                    reasons.is_empty() != research
+                        && reasons
+                            .iter()
+                            .all(|r| r.as_str().is_some_and(|s| !s.trim().is_empty()))
+                })
+            {
+                return Err(IO.into());
+            }
         }
         Ok(names)
     }
@@ -378,8 +413,14 @@ impl Intent {
         Ok(pins)
     }
     fn receipt(&self, reveal: Option<&str>) -> Value {
-        json!({"request_id":self.job["request_id"],"folder_label":self.folder_label,"plan_sha256":self.plan_sha256,
-            "provenance_sha256":self.files.last().unwrap().sha256,"files":self.files,"reveal_token":reveal,"warnings_zh":self.metadata.warnings_zh,"warning_sha256":self.metadata.warning_sha256,"format":self.metadata.format,"include_implicit":self.metadata.include_implicit})
+        let mut data = json!({"request_id":self.job["request_id"],"folder_label":self.folder_label,"plan_sha256":self.plan_sha256,
+            "provenance_sha256":self.files.last().unwrap().sha256,"files":self.files,"reveal_token":reveal,"warnings_zh":self.metadata.warnings_zh,"warning_sha256":self.metadata.warning_sha256,"format":self.metadata.format,"include_implicit":self.metadata.include_implicit});
+        if let Some(a) = &self.metadata.adjoint {
+            data["states"] = a.states.clone();
+            data["design"] = a.design.clone();
+            data["watermark"] = json!(a.watermark);
+        }
+        data
     }
 }
 
@@ -715,7 +756,15 @@ pub async fn publish(
 ) -> Reply<()> {
     let generation = owner.generation;
     let task = snap.clone();
+    let research_plan = owner.research_plan.clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> Reply<Intent> {
+        let staged = &task["staged"];
+        if research_plan.is_some() != (staged["states"]["handoff"] == "research_only")
+            || research_plan.is_some() != (staged["watermark"] == "research_unqualified")
+            || research_plan.is_some_and(|plan| staged["plan_sha256"] != plan)
+        {
+            return Err(IO.into());
+        }
         if !sid
             .rsplit_once('-')
             .is_some_and(|(id, pid)| study::id(id) && pid.parse::<u32>().is_ok())
@@ -869,6 +918,39 @@ pub(crate) fn choose_native(owner: isize, purpose: &str) -> windows::core::Resul
     }
 }
 
+pub(crate) fn validate_research(request: &Value) -> Result<(), &'static str> {
+    let digest = hex(&Sha256::digest(
+        serde_json::to_vec(&json!([
+            "research_unqualified",
+            "phase_v2",
+            request["plan_sha256"]
+        ]))
+        .map_err(|_| "invalid")?,
+    ));
+    if request["research_handoff"] != true
+        || request["route"] != "phase_v2"
+        || request["research_acknowledgment_sha256"] != digest
+        || request["confirmed_warning_sha256"] == digest
+    {
+        return Err("research_ack_required");
+    }
+    Ok(())
+}
+
+pub(crate) fn save_request(request: &Value) -> Result<Value, &'static str> {
+    let ty = if request.get("route").is_some() {
+        "ResearchSave"
+    } else {
+        "Save"
+    };
+    study::validate(request, ty)?;
+    let mut task = request.as_object().ok_or("invalid")?.clone();
+    task.remove("v");
+    task.remove("request_id");
+    task.insert("kind".into(), json!("export"));
+    Ok(json!({"v":1,"op":"submit","request_id":request["request_id"],"task":task}))
+}
+
 #[tauri::command]
 pub async fn ntop_save(
     app: tauri::AppHandle,
@@ -880,9 +962,10 @@ pub async fn ntop_save(
     if !study::generation_ok(&session, generation) {
         return Ok(fail("stale_generation"));
     }
-    if let Err(code) = study::validate(&request, "Save") {
-        return Ok(fail(code));
-    }
+    let req = match save_request(&request) {
+        Ok(req) => req,
+        Err(code) => return Ok(fail(code)),
+    };
     let rid = request["request_id"].as_str().unwrap();
     let Ok(_dialog) = session.dialog.try_lock() else {
         return Ok(fail("busy"));
@@ -894,13 +977,11 @@ pub async fn ntop_save(
             fail("request_conflict")
         });
     }
-    let mut req = json!({"v":1,"op":"submit","request_id":rid,"task":{"kind":"export",
-        "preview_token":request["preview_token"],"plan_sha256":request["plan_sha256"]}});
-    if let Some(warning) = request.get("confirmed_warning_sha256") {
-        req["task"]["confirmed_warning_sha256"] = warning.clone();
-    }
     {
         let mut w = session.current(generation).await?;
+        if let Err(code) = w.check_study_write(&req["task"]) {
+            return Ok(fail(code));
+        }
         if !study::try_complete_deferred_recovery(&session, &mut w).await? {
             return Ok(fail("busy"));
         }
@@ -1002,6 +1083,90 @@ pub async fn ntop_reveal(app: tauri::AppHandle, generation: u32, request: Value)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn research_save_binds_consent_to_the_plan_and_keeps_the_warning_separate() {
+        let ack = "d4242e3ad9a4b553e941ab76167f66b4e8ef5df29062c57ba4d8233782211e47";
+        let ordinary = json!({"v":1,"request_id":workspace::uuid().unwrap(),
+            "preview_token":"b".repeat(64),"plan_sha256":"c".repeat(64),"confirmed_warning_sha256":"a".repeat(64)});
+        let mut request = ordinary.clone();
+        request["route"] = json!("phase_v2");
+        request["research_handoff"] = json!(true);
+        request["research_acknowledgment_sha256"] = json!(ack);
+        assert!(study::validate(&request, "Save").is_err());
+        assert!(study::validate(&ordinary, "ResearchSave").is_err());
+        for save in [&ordinary, &request] {
+            let submitted = save_request(save).unwrap();
+            let task = &submitted["task"];
+            study::validate(task, "Task").unwrap();
+            assert_eq!(submitted["request_id"], save["request_id"]);
+            assert_eq!(submitted["op"], "submit");
+            assert_eq!(task["kind"], "export");
+            for k in [
+                "route",
+                "research_handoff",
+                "research_acknowledgment_sha256",
+                "confirmed_warning_sha256",
+                "plan_sha256",
+                "preview_token",
+            ] {
+                assert_eq!(task.get(k), save.get(k), "{k}");
+            }
+            assert!(study::validate(&submitted, "Request").is_err());
+        }
+        let mut no_warning = request.clone();
+        no_warning
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmed_warning_sha256");
+        assert!(save_request(&no_warning).unwrap()["task"]
+            .get("confirmed_warning_sha256")
+            .is_none());
+        for key in [
+            "route",
+            "research_handoff",
+            "research_acknowledgment_sha256",
+        ] {
+            let mut bad = request.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(save_request(&bad).is_err(), "{key}");
+        }
+        for (key, value) in [
+            ("route", json!("csv")),
+            ("research_handoff", json!(false)),
+            ("research_handoff", json!(1)),
+            ("confirmed_warning_sha256", json!(ack)),
+            ("research_acknowledgment_sha256", json!("a".repeat(64))),
+            ("plan_sha256", json!("d".repeat(64))),
+            ("mode", json!("remote")),
+            ("study_token", json!("e".repeat(64))),
+        ] {
+            let mut bad = request.clone();
+            bad[key] = value;
+            assert!(save_request(&bad).is_err(), "{key}");
+        }
+        let mut remote = json!({"v":1,"request_id":workspace::uuid().unwrap(),"mode":"remote",
+            "preview_token":request["preview_token"],"plan_sha256":request["plan_sha256"],
+            "target":{"stage":"phase_ntop"},"profile_id":workspace::uuid().unwrap()});
+        for ty in ["NtopCheck", "NtopBuild"] {
+            if ty == "NtopBuild" {
+                remote["check_id"] = json!(workspace::uuid().unwrap());
+                remote["execution_sha256"] = json!("a".repeat(64));
+                remote["confirmed_transfer_sha256"] = json!("1".repeat(64));
+            }
+            study::validate(&remote, ty).unwrap();
+            for key in [
+                "route",
+                "research_handoff",
+                "research_acknowledgment_sha256",
+            ] {
+                let mut bad = remote.clone();
+                bad[key] = request[key].clone();
+                assert!(study::validate(&bad, ty).is_err(), "{ty} {key}");
+            }
+        }
+    }
+
     #[test]
     fn poisoned_export_lock_preserves_failure_receipts() {
         let session = Session::default();
@@ -1042,10 +1207,14 @@ mod tests {
     #[test]
     fn directory_commit_recovery_and_no_replace() {
         for names in [&NAMES[..], &V2_NAMES[..], &V2_IMPLICIT_NAMES[..]] {
-            exercise_commit(names);
+            exercise_commit(names, false);
         }
     }
-    fn exercise_commit(names: &[&str]) {
+    #[test]
+    fn research_receipt_survives_reconciliation() {
+        exercise_commit(&V2_NAMES, true);
+    }
+    fn exercise_commit(names: &[&str], research: bool) {
         let base = Pinned::new(std::env::temp_dir())
             .unwrap()
             .absolute_name()
@@ -1074,6 +1243,15 @@ mod tests {
             s["warning_sha256"] = json!(hex(&Sha256::digest(
                 serde_json::to_vec(&json!([s["plan_sha256"], s["warnings_zh"]])).unwrap()
             )));
+            if research {
+                s["states"] = json!({"recompute":"passed","comparison":"improved","physical":"passed",
+                    "design":"rejected","qc":"warn","handoff":"research_only"});
+                s["watermark"] = json!("research_unqualified");
+                s["design"] = json!({"status":"rejected","eligible":false,"reasons":["calibration_transfer"]});
+                let mut forged = s.clone();
+                forged["design"]["eligible"] = json!(true);
+                assert!(members(&forged).is_err());
+            }
             let mut changed = s.clone();
             changed["warnings_zh"] = json!([]);
             assert!(members(&changed).is_err());
@@ -1094,6 +1272,9 @@ mod tests {
         let j = Pinned::new(crash).unwrap();
         let recovered = reconcile(&j, &snap["job"], &snap["staged"], &[]).unwrap();
         assert_eq!(recovered, published);
+        for k in ["states", "watermark", "design"] {
+            assert_eq!(recovered.receipt(None).get(k), snap["staged"].get(k));
+        }
         assert_eq!(
             ack(&snap, "published")["provenance_sha256"],
             recovered.receipt(None)["provenance_sha256"]

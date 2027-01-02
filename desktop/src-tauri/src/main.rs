@@ -476,12 +476,9 @@ async fn describe_study_field(
     view_id: String,
     request: Value,
 ) -> Reply<Value> {
-    session
-        .current(generation)
-        .await?
-        .viewport(Some(view_id))?
-        .design_read("export_field_block", request)
-        .await
+    let w = session.current(generation).await?.viewport(Some(view_id))?;
+    let reply = w.design_read("export_field_block", request).await?;
+    w.finish_read(&session, reply)
 }
 #[tauri::command]
 async fn describe_study_group(
@@ -490,12 +487,9 @@ async fn describe_study_group(
     view_id: String,
     request: Value,
 ) -> Reply<Value> {
-    session
-        .current(generation)
-        .await?
-        .viewport(Some(view_id))?
-        .design_read("export_field_group", request)
-        .await
+    let w = session.current(generation).await?.viewport(Some(view_id))?;
+    let reply = w.design_read("export_field_group", request).await?;
+    w.finish_read(&session, reply)
 }
 #[tauri::command]
 async fn study_cached_quality(
@@ -503,11 +497,9 @@ async fn study_cached_quality(
     generation: u32,
     request: Value,
 ) -> Reply<Value> {
-    session
-        .current(generation)
-        .await?
-        .design_read("cached_quality", request)
-        .await
+    let w = session.current(generation).await?;
+    let reply = w.design_read("cached_quality", request).await?;
+    w.finish_read(&session, reply)
 }
 async fn block_response(
     app: tauri::AppHandle,
@@ -563,12 +555,9 @@ async fn describe_mesh(
     generation: u32,
     session: State<'_, Session>,
 ) -> Reply<Value> {
-    session
-        .current(generation)
-        .await?
-        .viewport(view_id)?
-        .describe_mesh(request, phase, detail)
-        .await
+    let mut w = session.current(generation).await?.viewport(view_id)?;
+    let reply = w.describe_mesh(request, phase, detail).await?;
+    w.finish_read(&session, reply)
 }
 #[tauri::command]
 async fn mesh_bytes(
