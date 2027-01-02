@@ -927,6 +927,8 @@ def _phase_ntop_schema(mod):
 
 def assert_research_bundle_offline(folder, tmp_path, monkeypatch):
     """Replay an original bundle and a receipt made before the remote gate existed."""
+    import shutil
+
     from engineering.scripts import ntop_remote
     from tm1.applications.ntop import bridge
 
@@ -954,6 +956,11 @@ def assert_research_bundle_offline(folder, tmp_path, monkeypatch):
                 old.setattr(module, '_assert_remote_delivery_eligible', lambda verified: None)
                 receipt = module.prepare_remote_job(**options, schema_doc=_phase_ntop_schema(module))
                 module.verify_preparation(receipt)
+                old_zip = io.BytesIO()
+                module.pack_verified_upload(
+                    old_zip, Path(receipt['upload_dir']), receipt['upload_manifest'],
+                    json.loads(Path(receipt['inputs_json']).read_text(encoding='utf-8')),
+                )
             with pytest.raises(ValueError, match='Remote delivery denied'):
                 module.verify_preparation(receipt)
             with pytest.raises(SystemExit, match='Remote delivery denied'):
@@ -964,6 +971,31 @@ def assert_research_bundle_offline(folder, tmp_path, monkeypatch):
             with pytest.raises(ValueError, match='Remote delivery denied'):
                 module.submit_remote_build(server, token='tok123456', template=receipt['template'], inputs_payload={},
                                            bundle_dir=Path(receipt['upload_dir']), upload_manifest=receipt['upload_manifest'])
+            with pytest.raises(ValueError, match='Remote delivery denied'):
+                module.remote_submit(
+                    server, template=receipt['template'], template_sha256=receipt['template_sha256'],
+                    request_id='12345678-1234-4123-8123-123456789abc', stage='phase_ntop',
+                    archive=old_zip, token='tok123456',
+                )
+            stripped_zip = io.BytesIO()
+            with zipfile.ZipFile(stripped_zip, 'w') as zf:
+                zf.writestr('_bridge_inputs.json', b'{}\n')
+            with pytest.raises(ValueError, match='Remote delivery denied'):
+                module.remote_submit(
+                    server, template=receipt['template'], template_sha256=receipt['template_sha256'],
+                    request_id='12345678-1234-4123-8123-123456789abc', stage='phase_ntop',
+                    archive=stripped_zip, token='tok123456',
+                )
+            degraded = tmp_path / (module.__name__ + '_degraded')
+            shutil.copytree(Path(receipt['upload_dir']), degraded)
+            for name in ('ntop_mapping.json', 'provenance.json'):
+                doc = json.loads((degraded / name).read_text(encoding='utf-8'))
+                for key in ('source_format', 'certification', 'watermark', 'disclaimer_zh', 'states', 'design'):
+                    doc.pop(key, None)
+                (degraded / name).write_text(json.dumps(doc, ensure_ascii=False), encoding='utf-8')
+            with pytest.raises(ValueError, match='Remote delivery denied'):
+                module.main([*submit, '--template', receipt['template'], '--inputs', receipt['inputs_json'],
+                             '--bundle-dir', str(degraded)])
             assert calls == []
 
 
@@ -1054,7 +1086,19 @@ def test_adjoint_remote_requires_two_identical_positive_certificates(tmp_path, m
             with pytest.raises(RuntimeError, match='stop at transport'):
                 mod.main(['submit', '--server', 'http://127.0.0.1:1', '--token', 'tok123456',
                           '--receipt', str(run / 'build_receipt.json')])
-        assert posted == [('POST', 'http://127.0.0.1:1/v1/jobs')]
+            good_zip = io.BytesIO()
+            mod.pack_verified_upload(
+                good_zip, Path(receipt['upload_dir']), receipt['upload_manifest'],
+                json.loads(Path(receipt['inputs_json']).read_text(encoding='utf-8')),
+            )
+            with pytest.raises(RuntimeError, match='stop at transport'):
+                mod.remote_submit(
+                    'https://127.0.0.1:1', template=receipt['template'],
+                    template_sha256=receipt['template_sha256'],
+                    request_id='12345678-1234-4123-8123-123456789abc', stage='phase_ntop',
+                    archive=good_zip, token='tok123456',
+                )
+        assert posted == [('POST', 'http://127.0.0.1:1/v1/jobs'), ('POST', 'https://127.0.0.1:1/v1/jobs')]
 
 
 def test_verify_sealed_v2_bundle_accepts_valid_and_rejects_a06_a07_counterexamples(tmp_path: Path):

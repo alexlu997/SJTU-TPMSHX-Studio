@@ -2413,6 +2413,7 @@ def remote_submit(origin, *, template, template_sha256, request_id, stage, archi
     size = archive.seek(0, 2)
     if not 0 < size <= DEFAULT_MAX_UPLOAD_BYTES:
         raise ValueError('capacity')
+    _assert_archive_delivery_eligible(archive)
     archive.seek(0)
     headers = {
         'Content-Type': 'application/zip', 'Content-Length': str(size), 'X-TM1-Stage': stage,
@@ -2493,10 +2494,25 @@ def _assert_remote_delivery_eligible(verified: dict[str, Any]) -> None:
                 or ('design' in doc and design.get('eligible') is not True)
                 or doc.get('calibration_verified', True) is not True):
             raise ValueError(message)
+        if 'design_by_role' in doc:
+            roles = doc['design_by_role']
+            if not isinstance(roles, dict) or not roles:
+                raise ValueError(message)
+            for gate in roles.values():
+                if (not isinstance(gate, dict) or gate.get('status') != 'eligible'
+                        or gate.get('eligible') is not True or gate.get('reasons') != []):
+                    raise ValueError(message)
+
+    def has_adjoint_marker(doc):
+        source = doc.get('source')
+        return (doc.get('source_format') == adjoint or 'certification' in doc or 'design_by_role' in doc
+                or (isinstance(source, dict) and (
+                    source.get('source_kind') == 'adjoint' or source.get('role') in ('baseline', 'candidate')
+                )))
 
     for doc in docs:
         check_flags(doc)
-    if not any(doc.get('source_format') == adjoint or 'certification' in doc for doc in docs):
+    if not any(has_adjoint_marker(doc) for doc in docs):
         return
     cert = docs[0].get('certification')
     check_flags(cert)
@@ -2545,8 +2561,46 @@ def _delivery_metadata(paths):
             metadata[path] = raw
             pair[key] = read_json(raw)
     for pair in documents.values():
-        _assert_remote_delivery_eligible(dict(mapping={}, provenance={}) | pair)
+        if set(pair) != {'mapping', 'provenance'}:
+            raise ValueError('Invalid upload metadata')
+        _assert_remote_delivery_eligible(pair)
     return metadata
+
+
+def _assert_archive_delivery_eligible(archive) -> None:
+    """Verify actual bundle metadata inside a ZIP archive before any remote submit."""
+    pos = archive.tell()
+    try:
+        archive.seek(0)
+        try:
+            with zipfile.ZipFile(archive, 'r') as zf:
+                documents: dict[str, dict[str, Any]] = {}
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    parts = info.filename.replace('\\', '/').split('/')
+                    key = {'ntop_mapping.json': 'mapping', 'provenance.json': 'provenance'}.get(parts[-1].casefold())
+                    if not key:
+                        continue
+                    parent = '/'.join(parts[:-1])
+                    pair = documents.setdefault(parent, {})
+                    if key in pair or info.file_size > DEFAULT_MAX_UPLOAD_BYTES:
+                        raise ValueError('Invalid upload metadata')
+                    with zf.open(info, 'r') as member:
+                        raw = member.read(DEFAULT_MAX_UPLOAD_BYTES + 1)
+                    if len(raw) > DEFAULT_MAX_UPLOAD_BYTES:
+                        raise ValueError('Invalid upload metadata')
+                    pair[key] = read_json(raw)
+        except zipfile.BadZipFile as exc:
+            raise ValueError('Invalid upload archive') from exc
+        if not documents:
+            raise ValueError('Remote delivery denied: missing bundle metadata')
+        for pair in documents.values():
+            if set(pair) != {'mapping', 'provenance'}:
+                raise ValueError('Invalid upload metadata')
+            _assert_remote_delivery_eligible(pair)
+    finally:
+        archive.seek(pos)
 
 
 def pack_verified_upload(stream, directory, manifest, inputs, *, cancel=None):

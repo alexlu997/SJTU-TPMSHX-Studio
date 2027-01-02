@@ -355,15 +355,25 @@ export async function study<R extends Request>(generation:number,request:R):Prom
         'active_fingerprint branch_fingerprint')
       requireValue(count(row.seq,1,value.watermark)&&row.step===row.seq-1&&row.source==='geometry_surrogate_v1'&&
         count(row.evaluation,1,128)&&sha(row.control_sha256)&&sha(row.sampled_sha256)&&
+        typeof row.active_fingerprint==='string'&&row.active_fingerprint.length>0&&
+        typeof row.branch_fingerprint==='string'&&row.branch_fingerprint.length>0&&
         Array.isArray(row.pressure_residuals)&&row.pressure_residuals.length===2&&row.pressure_residuals.every(Number.isFinite)&&
         [row.Q_adv_A_W,row.Q_adv_B_W,row.dP_A_Pa,row.dP_B_Pa,row.T_out_A_K,row.T_out_B_K,row.max_grad_L,row.max_grad_t,
           row.replay_defect,row.linear_residual,row.merit,row.penalties?.smooth,row.penalties?.pressure].every(Number.isFinite)&&
         Array.isArray(row.node_distance_mm)&&row.node_distance_mm.length===2&&row.node_distance_mm.every(Number.isFinite)&&
         (row.df_side==='right'||row.df_side===null&&row.df_crossings===0&&row.snap_changes===0)&&
         Number.isFinite(row.heat_objective)&&[row.df_crossings,row.snap_changes,row.backtracks].every(n=>count(n,0))&&
-        row.iterations_by_rhs&&Object.values(row.iterations_by_rhs).every(n=>count(n,0))&&
+        row.penalties&&row.metrics&&row.iterations_by_rhs&&
+        row.metrics.Q_adv_A===row.Q_adv_A_W&&row.metrics.Q_adv_B===row.Q_adv_B_W&&
+        row.metrics.dP_A===row.dP_A_Pa&&row.metrics.dP_B===row.dP_B_Pa&&
+        row.metrics.T_out_A===row.T_out_A_K&&row.metrics.T_out_B===row.T_out_B_K&&
+        Object.values(row.iterations_by_rhs).every(n=>count(n,0))&&
         Array.isArray(row.df_patches)&&row.df_patches.every(p=>count(p.cells)&&[p.L_mm,p.t_mm].every(pair=>
           Array.isArray(pair)&&pair.length===2&&pair.every(Number.isFinite))),'代理接受行')
+      exact(row.penalties,'smooth pressure')
+      exact(row.metrics,'Q_adv_A Q_adv_B dP_A dP_B T_out_A T_out_B')
+      exact(row.iterations_by_rhs,'Q_adv_A dP_A dP_B')
+      for(const p of row.df_patches)exact(p,'L_mm t_mm cells')
     }
   }
   if(value&&'job' in value){

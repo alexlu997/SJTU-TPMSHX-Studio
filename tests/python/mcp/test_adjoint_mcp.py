@@ -438,7 +438,7 @@ def test_sco2_pause_resume_vtr_offline_and_denied_station(tmp_path):
             c.call(name, dict(request_id=uid(), bundle=bundle, **args), rejected="handoff_disabled")
 
 
-@pytest.mark.parametrize("names", [("L_cell_mm", "t_wall_mm"), ("L", "t")])
+@pytest.mark.parametrize("names", [("L_cell_mm", "t_wall_mm"), ("L", "t"), ("L", "t_wall_mm")])
 def test_legacy_grid_simulation_and_vtr(tmp_path, names):
     from .test_jobs import cube
 
@@ -471,6 +471,18 @@ def test_grid_aliases_must_agree(key, alias):
     cell[key] += .01
     with pytest.raises(ValueError, match=key + " conflicts with " + alias):
         cfg.validate()
+
+
+@pytest.mark.parametrize("present", [{"L_cell_mm": 7.25}, {"t_wall_mm": 0.48}, {}])
+def test_legacy_grid_missing_dimension_rejected_at_preflight_and_submit(tmp_path, present):
+    from .test_jobs import cube
+
+    cfg = cube()
+    cell = dict(x0=0., x1=.65, y0=0., y1=.55, **present)
+    cfg["zones"] = dict(enabled=True, axis="grid", grid=dict(cells=[cell]))
+    with Client(tmp_path / "root") as c:
+        c.call("simulate", dict(request_id=uid(), profile="legacy", config=cfg, dry_run=True), rejected="invalid")
+        c.call("simulate", dict(request_id=uid(), profile="legacy", config=cfg), rejected="invalid")
 
 
 def test_paraview_run_and_closed_destination(tmp_path):

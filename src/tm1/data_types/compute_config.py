@@ -277,6 +277,11 @@ class ZoneInputConfig:
                     ok = False
                 if not ok:
                     raise ValueError(f'Zone grid cell {idx}: {axis} coordinates must be finite and satisfy 0 <= start < end <= 1')
+            if self.pareto_x_decision is None:
+                for key, alias in (('L', 'L_cell_mm'), ('t', 't_wall_mm')):
+                    val = cell.get(key)
+                    if not (_is_finite_real(val) and float(val) > 0):
+                        raise ValueError(f'Zone grid cell {idx}: requires positive finite {key} or {alias}')
         return self
 
 

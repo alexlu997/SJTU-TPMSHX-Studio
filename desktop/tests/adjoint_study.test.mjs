@@ -43,7 +43,8 @@ function row(seq){
     max_grad_L:.02,max_grad_t:.002,node_distance_mm:[.125,.02],df_side:'right',df_crossings:1,snap_changes:2,
     df_patches:[{L_mm:[7,8],t_mm:[.4,.5],cells:768}],elapsed_ms:1234,replay_defect:1e-10,
     iterations_by_rhs:{Q_adv_A:6,dP_A:5,dP_B:7},linear_residual:1e-12,merit:-1,heat_objective:-1,
-    penalties:{smooth:0,pressure:0},active_fingerprint:'4',branch_fingerprint:'5',metrics:{},feasible:false}
+    penalties:{smooth:0,pressure:0},active_fingerprint:'4',branch_fingerprint:'5',
+    metrics:{Q_adv_A:95+seq,Q_adv_B:-95-seq,dP_A:3600,dP_B:310,T_out_A:326,T_out_B:320},feasible:false}
 }
 const page=(seq,watermark=4,has_more=false)=>({attempt_id,rows:seq.map(row),watermark,last_committed_seq:watermark,has_more})
 const ticket=(index=1)=>({pick:{key:{ref,index,row_sha256:sha(index?'b':'a')},condition_id:'base',variant:'field',grid:'coarse'},
@@ -174,7 +175,10 @@ test('study.trace accepts job or ref exclusively and keeps proxy rows out of off
   for(const bad of [{job,ref},{ref,limit:65},{ref,after_seq:-1},{job,x_decision:[]},{}])await assert.rejects(trace(bad))
   for(const bad of [{attempt_id:randomUUID()},{last_committed_seq:3},{rows:[{...row(1),df_side:'left'}]},
     {rows:[{...row(1),df_side:null}]},{rows:[{...row(1),result_id:randomUUID()}]},
-    {rows:[{...row(1),x_decision:[1]}]},{rows:[{...row(1),source:'official'}]},{rows:[{...row(1),iterations_by_rhs:null}]}]){
+    {rows:[{...row(1),x_decision:[1]}]},{rows:[{...row(1),source:'official'}]},
+    {rows:[{...row(1),iterations_by_rhs:null}]},{rows:[{...row(1),iterations_by_rhs:{}}]},
+    {rows:[{...row(1),metrics:{}}]},{rows:[{...row(1),metrics:{...row(1).metrics,Q_adv_A:0}}]},
+    {rows:[{...row(1),branch_fingerprint:5}]}]){
     response={...page([1],1),...bad}
     await assert.rejects(trace({ref}))
   }

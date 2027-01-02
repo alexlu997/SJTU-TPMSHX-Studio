@@ -99,8 +99,10 @@ For a terminal branch failure, return `state="failed"` and
 available physical evidence and the explicit policy choice. Preserve
 `error.nonsmooth={stage, branch, branch_policy, ...}` in the job status.
 For a native branch, use `flow`, `thermal`, `enthalpy` or `replay` as the
-stage. Include `side` and `active_margin` for an active tie. A limiter also
-reports `flux_kg_s` and `roundoff_kg_s`. For `geometry`, require `df_knot`
+stage. Include `side` and `active_margin` for an active tie. Thermal and
+enthalpy limiters (`thermal_minmod`, `enthalpy_minmod`) also report
+`flux_kg_s` and `roundoff_kg_s`; `momentum_minmod` reports `side` and
+`active_margin=0`. For `geometry`, require `df_knot`
 or `df_snap` as the branch and include `axis`, `coefficient`,
 `node_distance_mm`, `affected_cells`, `left_derivative`, `right_derivative`
 and `jump`. Use the first coefficient with a jump as the witness and count
